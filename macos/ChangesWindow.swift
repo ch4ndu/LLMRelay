@@ -35,10 +35,12 @@ struct ChangeTarget {
     let single: Bool
     let resultID: String
     let reviewScope: DesktopForm.Scope?
+    let progressionOnly: Bool
 
     init?(_ context: DecisionContext) {
         guard context.exactSnapshot, let identity = context.identity, !context.attempt.id.isEmpty,
               !context.single || context.boundResult else { return nil }
+        progressionOnly = false
         resultID = context.run["result"].id
         reviewScope = DesktopForm.Scope.review(identity: identity, project: context.project, task: context.task)
         let publication = context.attempt["candidate_publication"]
@@ -53,7 +55,30 @@ struct ChangeTarget {
         title = context.task["title"].text
     }
 
+    init?(progression context: DecisionContext) {
+        let saved = context.progressionSnapshot
+        guard context.page == .decisions, context.current, context.targetMatches,
+              context.task["project_id"] == context.project["id"], !saved.isNull else { return nil }
+        let view = context.attempt["progression"]
+        progressionOnly = true
+        reviewScope = nil
+        resultID = ""
+        single = false
+        main = context.main
+        title = context.task["title"].text
+        key = context.key + ["progression", view["revision"].text, saved["kind"].text, saved.id,
+                             saved["manifest_hash"].text, view["candidate"]["snapshot_id"].text,
+                             view["workspace_mode"].text, context.project["base_revision"].text,
+                             context.project["repository_identity"].text, context.project["repository_path"].text]
+        request = ["task_id": context.task["id"], "attempt_id": context.attempt["id"],
+                   "snapshot_id": saved["id"], "candidate_hash": saved["manifest_hash"]]
+    }
+
     func isCurrent(_ model: DesktopModel) -> Bool {
+        if progressionOnly {
+            guard !model.readOnly, let current = ChangeTarget(progression: DecisionContext(model)) else { return false }
+            return current.key == key && current.request == request && current.main == main
+        }
         guard !model.readOnly, let identity = model.identity, identity.instanceKey == key[0], identity.incarnation == key[1],
               let task = model.state["tasks"].items.first(where: { $0["id"] == request["task_id"] }),
               task["project_id"].text == key[2] else { return false }
@@ -62,9 +87,12 @@ struct ChangeTarget {
            reviewScope != DesktopForm.Scope.review(identity: identity, project: model.state.row("projects", key[2]), task: task) {
             return false
         }
-        guard attempt["id"] == request["attempt_id"], attempt["candidate_hash"] == request["candidate_hash"],
+        let accepted = attempt["accepted_snapshot_id"]
+        let kind: J = single || accepted.isNull ? "candidate" : "accepted"
+        guard single == (task["workflow"]["family"] == "single_agent"),
+              attempt["id"] == request["attempt_id"], attempt["candidate_hash"] == request["candidate_hash"],
               task["snapshots"].items.contains(where: {
-                  $0["id"] == request["snapshot_id"] && $0["attempt_id"] == request["attempt_id"] &&
+                  $0["kind"] == kind && $0["id"] == request["snapshot_id"] && $0["attempt_id"] == request["attempt_id"] &&
                   $0["manifest_hash"] == request["candidate_hash"] && ($0["complete"].flag || $0["complete"] == 1)
               }) else { return false }
         if single {
@@ -72,7 +100,7 @@ struct ChangeTarget {
                 result["candidate_hash"] == request["candidate_hash"] &&
                 task["workflow"]["run"]["attempt_id"] == request["attempt_id"]
         }
-        return attempt["accepted_snapshot_id"].text.isEmpty || attempt["accepted_snapshot_id"] == request["snapshot_id"]
+        return accepted.isNull || accepted == request["snapshot_id"]
     }
 }
 
@@ -348,7 +376,9 @@ private struct AcceptedReceipt: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: studio.gap) {
-            StudioBadge(context.main ? "Accepted · Worked in your folder" : "Accepted · Separate copy", .success)
+            let outcome = context.attempt["progression"]
+            StudioBadge((outcome.acceptanceLabel ?? "Accepted") + (context.main ? " · Worked in your folder" : " · Separate copy"),
+                        outcome.exceptionAccepted ? .pending : .success)
             VStack(alignment: .leading, spacing: 5) {
                 Text(context.main ? "Accepting didn’t publish the work in your folder." :
                      "Accepting saved a separate copy. Check below to see if it’s been applied to your folder.")
@@ -357,6 +387,9 @@ private struct AcceptedReceipt: View {
                 if !context.main && comparison.setupCount > 0 {
                     Text("Copies and patches include setup files. In View accepted changes, turn on Show setup files already present to review them.")
                 }
+            }
+            if outcome.exceptionAccepted {
+                WorkspaceComparisonCheck(context: context, snapshot: context.snapshot["id"], accepted: true)
             }
             ViewChanges(context: context, comparison: comparison)
             if !context.main {
@@ -589,7 +622,7 @@ private struct ComparisonRange: View {
         let previous = original.listing["review_snapshot_id"].text
         let selected = history?.previous == previous ? history ?? original : original
         VStack(spacing: 0) {
-            if !previous.isEmpty && original.target.isCurrent(model) {
+            if !original.target.progressionOnly && !previous.isEmpty && original.target.isCurrent(model) {
                 HStack {
                     Label("Compare", systemImage: "rectangle.split.2x1").font(.headline)
                     Picker("Compare changes", selection: Binding(
@@ -662,6 +695,7 @@ private struct ChangesView: View {
         return rows.first { $0["index"].number == selected } ?? rows.first ?? .null
     }
     private var commentBlock: String? {
+        if target.progressionOnly { return "Read-only saved candidate · Return to Decisions to choose an action." }
         if comparison.previous != nil {
             return "Choose All changes to add or review comments."
         }
@@ -692,8 +726,8 @@ private struct ChangesView: View {
                         .buttonStyle(.borderless).desktopIcon("About this comparison")
                         .popover(isPresented: $showDetails) { comparisonDetails.desktopDialog() }
                     Spacer()
-                    UnsentReviewDrafts(model: model, excluding: target.reviewScope)
-                    if comparison.previous == nil && !review.text.isEmpty {
+                    if !target.progressionOnly { UnsentReviewDrafts(model: model, excluding: target.reviewScope) }
+                    if !target.progressionOnly && comparison.previous == nil && !review.text.isEmpty {
                         Button(review.title) { showNotes.toggle() }
                             .desktopAction(.secondary)
                             .disabled(model.confirmation != nil || model.busy)
@@ -704,7 +738,7 @@ private struct ChangesView: View {
                     }
                 }.padding(.horizontal, studio.inset).padding(.vertical, studio.compact ? 4 : 8)
                 PreviewStatus(comparison: comparison)
-                if comparison.previous == nil {
+                if !target.progressionOnly && comparison.previous == nil {
                     ReviewSaveStatus(model: model, target: target).font(.callout)
                 }
                 if let commentBlock {
@@ -746,7 +780,8 @@ private struct ChangesView: View {
             VStack(alignment: .leading, spacing: 12) {
                 StudioBadge("Comparison unavailable", .error)
                 Text(model.readOnly ? "Reconnect to the service to check the saved files." :
-                        "The result changed. Open the task and choose View changes.")
+                     target.progressionOnly ? "The selection or evidence changed. Return to Decisions and choose View saved changes." :
+                     "The result changed. Open the task and choose View changes.")
                 if !review.text.isEmpty {
                     Text("Your feedback stays with the original result. Open Saved drafts to review it.")
                     UnsentReviewDrafts(model: model)
@@ -992,6 +1027,7 @@ private struct ChangesView: View {
         guard !term.isEmpty else { return }
         var found = ChangeSearch(filter: scope)
         for item in scope.candidates(files) {
+            if target.progressionOnly && !target.isCurrent(model) { return }
             do {
                 try Task.checkCancellation()
                 let value = try await comparison.fetch(item, model: model)["content"]
@@ -1347,6 +1383,52 @@ private struct CheckoutDelivery: View {
                      detail: effect + "\nAgentPane won’t commit or push these changes.\n\n" + preview["root"].text + "\n\n" + list) { _ in
             preview = .null
             refresh += 1
+        }
+    }
+}
+
+@MainActor
+struct WorkspaceComparisonCheck: View {
+    let context: DecisionContext
+    let snapshot: J
+    let accepted: Bool
+    @State private var checking = false
+    @State private var message = ""
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Button("Compare workspace with saved files") { checking = true }
+                .desktopAction(.secondary).disabled(checking || !snapshot.present || context.model.readOnly)
+            if checking { ProgressView("Checking files…").controlSize(.small) }
+            if !message.isEmpty { Text(verbatim: message).textSelection(.enabled) }
+        }
+        .task(id: checking) {
+            guard checking else { return }
+            defer { checking = false }
+            message = ""
+            do {
+                let body: J = ["kind": "snapshot_verify", "snapshot_id": snapshot]
+                let reply = try await context.model.read("/api/operation", body: body)["result"]
+                guard context.current, !Task.isCancelled else { return }
+                if accepted {
+                    guard reply["verified"].flag else { throw DesktopError.invalid }
+                    if reply["live_drift"].isNull {
+                        message = "Saved files verified. The current workspace could not be compared."
+                        return
+                    }
+                }
+                let changed = accepted ? reply["live_drift"].flag : !reply["verified"].flag
+                if !changed {
+                    message = "The workspace matched the saved files at the last check."
+                } else if accepted {
+                    message = "The workspace differs from the verified accepted files."
+                } else {
+                    message = context.main ? "Main changed. Refresh Main and inspect the new version." :
+                        "The workspace changed. To exclude later edits, choose only the saved version."
+                }
+            } catch {
+                if !Task.isCancelled { message = "Couldn’t compare these files. Refresh the task and check the workspace before deciding." }
+            }
         }
     }
 }

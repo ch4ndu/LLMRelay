@@ -955,3 +955,143 @@ fn validate_relative(path: &str) -> Result<()> {
     }
     Ok(())
 }
+
+/// The current index may have drifted. Every original or candidate tree leaf
+/// must still have an explicit saved entry, including removed files.
+pub(crate) fn verify_tree_coverage(manifest: &SnapshotManifest, repository: &Path) -> Result<()> {
+    let commits = BTreeSet::from([
+        manifest.original_base.as_str(),
+        manifest.candidate_head.as_str(),
+    ]);
+    for commit in commits {
+        for path in git_paths(
+            repository,
+            &["ls-tree", "-r", "-z", "--name-only", commit],
+            "checking saved snapshot deletions",
+        )? {
+            if manifest
+                .entries
+                .binary_search_by(|entry| entry.path.cmp(&path))
+                .is_err()
+            {
+                bail!("The saved snapshot omits a tracked path: {path}")
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A saved candidate can outlive its checkout. Read only manifest leaves and
+/// create new leaves exclusively, never replacing a previous publication.
+pub(crate) fn verify_saved(
+    manifest: &SnapshotManifest,
+    expected: &str,
+    source: &Path,
+    copy_to: Option<&Path>,
+) -> Result<()> {
+    if manifest.schema != 2
+        || manifest.snapshot_base != manifest.candidate_head
+        || manifest.original_base.is_empty()
+        || manifest.candidate_head.is_empty()
+        || hex::encode(Sha256::digest(serde_json::to_vec(manifest)?)) != expected
+        || !std::fs::symlink_metadata(source)?.is_dir()
+        || !std::fs::symlink_metadata(source.join(METADATA_DIR))?.is_dir()
+    {
+        bail!("The saved snapshot identity changed. Review a new snapshot.")
+    }
+    let stored: SnapshotManifest = serde_json::from_slice(&read_snapshot_file(
+        &source.join(METADATA_DIR).join("manifest.json"),
+    )?)?;
+    if serde_json::to_vec(&stored)? != serde_json::to_vec(manifest)? {
+        bail!("The saved snapshot manifest changed.")
+    }
+    let mut total = 0u64;
+    let mut prior = "";
+    for entry in &manifest.entries {
+        validate_relative(&entry.path)?;
+        let relative = Path::new(&entry.path);
+        if entry.path.as_str() <= prior
+            || entry.path.split('/').any(|part| {
+                matches!(part, "" | "." | METADATA_DIR) || part.eq_ignore_ascii_case(".git")
+            })
+            || !entry_matches_path(entry, source)?
+        {
+            bail!(
+                "The saved snapshot entry changed or is unsafe: {}",
+                entry.path
+            )
+        }
+        prior = &entry.path;
+        if entry.deleted {
+            if entry.kind != "deleted"
+                || entry.bytes != 0
+                || entry.mode != 0
+                || entry.hash.is_some()
+                || entry.symlink_target.is_some()
+            {
+                bail!("Invalid saved deletion: {}", entry.path)
+            }
+            continue;
+        }
+        let destination = copy_to.map(|root| root.join(relative));
+        if let Some(root) = copy_to {
+            let mut parent = root.to_path_buf();
+            for component in relative
+                .parent()
+                .context("Missing snapshot parent")?
+                .components()
+            {
+                parent.push(component);
+                if !parent.try_exists()? {
+                    std::fs::create_dir(&parent)?;
+                }
+                if !std::fs::symlink_metadata(&parent)?.is_dir() {
+                    bail!("Unsafe snapshot parent")
+                }
+            }
+        }
+        if entry.kind == "file" {
+            total = total
+                .checked_add(entry.bytes)
+                .context("Snapshot size overflow")?;
+            if entry.bytes > FILE_LIMIT
+                || total > SNAPSHOT_LIMIT
+                || entry.symlink_target.is_some()
+                || std::fs::symlink_metadata(source.join(relative))?.len() != entry.bytes
+            {
+                bail!("Invalid snapshot size or file type")
+            }
+            if let Some(path) = destination {
+                use std::io::Write;
+                let mut file = std::fs::File::create_new(path)?;
+                file.write_all(&read_snapshot_file(&source.join(relative))?)?;
+                file.set_permissions(std::fs::Permissions::from_mode(entry.mode & 0o777))?;
+            }
+        } else {
+            let target = Path::new(
+                entry
+                    .symlink_target
+                    .as_deref()
+                    .context("Missing link target")?,
+            );
+            if target.is_absolute()
+                || target.components().any(|c| c == Component::ParentDir)
+                || entry.hash.is_some()
+                || entry.bytes != 0
+            {
+                bail!("Unsafe snapshot link")
+            }
+            if let Some(path) = destination {
+                std::os::unix::fs::symlink(target, path)?;
+            }
+        }
+    }
+    if total != manifest.total_bytes {
+        bail!("Saved snapshot size changed")
+    }
+    if let Some(root) = copy_to {
+        write_manifest(manifest, root)?;
+        verify_saved(manifest, expected, root, None)?;
+    }
+    Ok(())
+}

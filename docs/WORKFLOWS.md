@@ -89,8 +89,9 @@ for restart previews, capacity delays and recovery records.
 
 ### How AgentPane runs TRIP
 
-AgentPane bundles TRIP Explorer 0.16.0 from upstream commit
-`3a5a25066b800dfe1baf3de7a19c6e7d085618ff`. The source manifest pins the
+AgentPane bundles a local TRIP Explorer 0.17.0 development snapshot based on
+`47a05f5b88ea1e3491abee1195a24b369ff64bd8` with local changes.
+The source manifest pins the
 templates and optional helpers by content. A separate AgentPane overlay
 controls role launch, context, build ownership, reviews and approval gates.
 Reviewers check the evidence for the selected changes and flag missing inputs.
@@ -172,9 +173,49 @@ Draft → Task access review → Queue → Planning / conditional Explorer
 → Manager handoff → Your acceptance or rework → Done
 ```
 
-Agent terminal prose is visible output. Only authenticated structured role results, stable review requests, verified check records, and your explicit decisions change workflow state. Plan and code review begin with two calls each; explicit extensions can raise either total to at most five. Final verification starts with one fresh invocation. A second fresh invocation requires the dedicated repair cycle, retained code-review approval, and refreshed manager conformance. Retries, role switches, and recovery do not reset consumed allowances. A structural NEEDS_REWORK result leaves the task incomplete.
+### Review choices
 
-The final-repair recheck is a separate one-shot accounting lane. It is never an extension or reset of the ordinary five-call allowance. When the first final review requests changes, the transaction that applies that verdict also records the recheck receipt and opens the repair round. The receipt binds the final request and its authenticated structured result, the one finished code approval of the same candidate, the approved plan and configuration, and the approving code reviewer's generation, session, settings revision and profile. The coordinator and a manual verdict apply the same rule. A missing or ambiguous approval, a changed reviewer profile, an existing receipt or an earlier repair round rejects the verdict without changing anything. The repaired candidate then receives exactly one code recheck under that retained reviewer, whether the ordinary count is below or at five. The recheck never adopts a newer code-reviewer profile. A newer activation, a changed reviewer binding or stale capability evidence holds the task for input without reserving a request or spending either count. In the repair round a missing or mismatched receipt holds the same way; it never falls back to the ordinary allowance. Delivery or ambiguous delivery spends that recheck and leaves the ordinary count unchanged; a failure proven before delivery retries the same request. Only an explicit approval continues to verification, refreshed manager conformance, and the second final verification. Any other verdict, malformed output, a reviewer that exits without an accepted result, or failure after delivery closes the recheck without a replacement and leaves the task incomplete. For history recorded before receipts existed, where an ordinary code review was used on the repaired candidate instead, the TRIP service action `authorize_final_repair_recheck` opens this lane once. It requires the exact task version, attempt, prior code approval, final change request, rejected review, and retained reviewer that the service derives from history, and an ordinary code count of exactly six allowed and six spent, as the removed exception left it. It keeps every earlier verdict and the ordinary count as recorded and returns only that attempt to implementation.
+A new TRIP task includes up to **five plan reviews and five ordinary code
+reviews**. Each stops on approval. The first final review uses a fresh
+verifier. One repair cycle is included if needed. It has its own recheck
+with the original approving code reviewer and a fresh follow-up verifier.
+The recheck must resume the original stopped reviewer conversation.
+Each cycle keeps its own request, verdict, reviewer and charge. A changed
+reviewer or uncertain delivery can hold the next step.
+
+Open **Decisions → TRIP decisions → View saved changes** to compare the
+saved files with their starting version, including after a rejected review.
+Match the revision to the findings and checks before choosing how to proceed. A review limit pauses automatic
+work. It does not prevent you from finishing the task.
+
+- **Extend** the selected allowance by a positive number of rounds or
+  continue until approval with a task review limit. You can revoke unused
+  extensions. Adding capacity alone does not request a repair.
+- **Repair** requests a correction and further review. Check which agents
+  could run and whether the next review needs additional capacity.
+- **Waive** a specific recommendation. Skipping plan review still requires
+  authorization for edits. Skipping a check leaves the actual result visible.
+- **Accept** the displayed saved candidate to finish with all remaining
+  exceptions recorded. A missing or negative final review remains visible
+  as **Accepted without independent verification**. A final approval with
+  other exceptions shows **Accepted with exceptions**. Normal handoff
+  and acceptance remain available for work that clears its reviews.
+- **Replan** from a saved candidate when available. Fresh planning without
+  carryover leaves earlier files behind. You can also inspect, pause or cancel.
+
+A task review limit counts all delivered or possibly delivered reviews,
+including final reviews, dedicated rechecks and paid native review
+resumes, across attempts. It does
+not limit writer calls or cost in dollars. Reservations take capacity
+before delivery. Proven nondelivery frees the reservation. Restarting,
+switching profiles and replanning preserve spend and unused allowances.
+
+For a separate workspace, if later edits exist, confirm explicitly to take
+only the saved bytes. Later edits stay in the workspace. In the original
+folder, refresh the candidate and examine the new changes before accepting.
+Missing or corrupted saved files require recovery. Acceptance satisfies
+the task prerequisite. Dependent work still needs the normal integration
+and identity checks. Acceptance never applies changes automatically.
 
 For retained team checks, the coordinator waits for a native stop on the
 exact generation, credential, transcript, session and invocation. Pending

@@ -387,6 +387,28 @@ struct DecisionContext {
         if id.filled { return records.first { $0["id"] == id } ?? .null }
         return records.last { $0["kind"] == "candidate" && $0["manifest_hash"] == attempt["candidate_hash"] } ?? .null
     }
+    var progressionSnapshot: J {
+        let view = attempt["progression"], candidate = view["candidate"]
+        let accepted = attempt["accepted_snapshot_id"]
+        guard !single, live, view["live"].yes, view["revision"].digest,
+              view["task_id"] == task["id"], view["attempt_id"] == attempt["id"],
+              version.number != nil, view["expected_version"] == version, view["candidate_hash"] == attempt["candidate_hash"],
+              view["accepted_snapshot_id"] == accepted,
+              candidate["snapshot_id"].filled, candidate["manifest_hash"].digest,
+              (accepted.isNull && attempt["candidate_hash"].isNull) ||
+                attempt["candidate_hash"] == candidate["manifest_hash"] else { return .null }
+        if !accepted.isNull {
+            let saved = snapshot
+            guard accepted.filled, saved["id"] == accepted, saved["kind"] == "accepted",
+                  saved["complete"].yes, saved["manifest_hash"] == candidate["manifest_hash"] else { return .null }
+            return saved
+        }
+        return task["snapshots"].items.first {
+            $0["attempt_id"] == attempt["id"] && $0["kind"] == "candidate" && $0["complete"].yes &&
+                $0["id"] == candidate["snapshot_id"] && $0["manifest_hash"] == candidate["manifest_hash"]
+        } ?? .null
+    }
+
     var exactSnapshot: Bool {
         let saved = snapshot
         return !saved.id.isEmpty && saved["complete"].yes && attempt["candidate_hash"].digest &&
@@ -491,7 +513,10 @@ struct DecisionContext {
             if single { return detail["check_id"] == request["check_id"] }
             return entity == request["check_id"] && detail["source"] == "service_check" &&
                 detail["exact_command_hash"] == request["exact_command_hash"] && detail["lifetime"] == request["lifetime"]
-        case "extend_review_budget": return taskResult && advanced && state == "review_budget_extended"
+        case "progression":
+            return taskResult && advanced && detail["decision"]["revision"] == request["revision"] &&
+                (request["action"] != "accept" || state == attempt["progression"]["prospective_acceptance_outcome"]) &&
+                detail["decision"]["action"] == request["action"] && detail["decision"]["gate"] == request["gate"]
         case "human_review", "accept_result", "request_rework", "replan_missing_checks":
             if operation == "accept_result" || request["decision"] == "accept" {
                 return taskResult && advanced && state == "accepted"
@@ -688,7 +713,7 @@ struct DecisionsView: View {
                         Spacer()
                         let status = task["lifecycle"] == "backlog" ? "Draft" : task["lifecycle"].words.capitalized
                         VStack(alignment: .trailing) {
-                            StudioBadge(status)
+                            StudioBadge(task["active_attempt"]["progression"].acceptanceLabel ?? status)
                             Text(verbatim: task.id).font(.caption.monospaced()).foregroundColor(studio.muted)
                         }
                         Image(systemName: "chevron.right").foregroundColor(studio.muted)
@@ -877,8 +902,9 @@ private struct TaskDecisions: View {
         let progress = task["progress"]
         let family = context.single ? "Single agent" : "TRIP"
         let status: String
-        if context.terminal { status = task["archived"].flag ? "Archived" : task["lifecycle"].words.capitalized }
-        else if task["lifecycle"] == "backlog" { status = "Draft" }
+        if context.terminal {
+            status = attempt["progression"].acceptanceLabel ?? (task["archived"].flag ? "Archived" : task["lifecycle"].words.capitalized)
+        } else if task["lifecycle"] == "backlog" { status = "Draft" }
         else if context.queuedWriterTest { status = "Agent check" }
         else if task["lifecycle"] == "ready" { status = "Queued" }
         else if checksFirst { status = "Selected checks" }
@@ -942,6 +968,7 @@ private struct TaskDecisions: View {
                      context.run["guidance_change_hash"].text, context.run["resume"]["session_id"].text,
                      context.run["resume"]["transcript_epoch"].text, attempt["content_revision"].text])
         } else if !attempt.id.isEmpty {
+            if !attempt["progression"].isNull { ProgressionPanel(context: context) }
             TripDecisions(context: context)
         } else {
             Text("Plan and result decisions appear after work starts.")
@@ -1294,6 +1321,9 @@ private struct TaskControls: View {
                     Text("Check the AI tool’s version and sign-in. If this run can’t resume, start a new task with a supported agent.")
                     Button("Check AI tools") { context.model.openProviders(.overview) }
                 }
+            } else if action["kind"] == "exact_resume",
+                      let issue = task.reviewerResumeLimit(for: context.sessions.first { $0["id"] == binding["session_id"] } ?? .null) {
+                prose(issue).foregroundColor(studio.colors.warning)
             } else if context.offered(action) {
                 continuation(action, binding)
             } else if !action["enabled"].flag {
@@ -1365,10 +1395,6 @@ private struct TaskControls: View {
                     }
                 }
             }
-        case ("authorization_required", "extend_review_budget"):
-            if exact && binding["review_request_id"].filled && !context.single {
-                budgetButton(binding, session)
-            }
         case ("retry_graceful_stop", "retry_graceful_stop"), ("force_stop_exact_process", "force_stop_exact_process"):
             if exact && !binding["process_identity"].fields.isEmpty && binding["process_identity"] == session["process_identity"] &&
                 context.recoveries.contains(where: { $0["id"] == binding["recovery_id"] && $0["session_id"] == session["id"] }) {
@@ -1404,19 +1430,6 @@ private struct TaskControls: View {
         }
     }
 
-    @ViewBuilder private func budgetButton(_ binding: J, _ session: J) -> some View {
-        let kind = binding["review_kind"]
-        let review = task["reviews"].items.first { $0["id"] == binding["review_request_id"] } ?? .null
-        let budget = task["review_budgets"].items.first { $0["attempt_id"] == attempt["id"] && $0["kind"] == kind } ?? .null
-        if review["kind"] == kind &&
-            review["session_id"] == session["id"] && review["role_generation_id"] == session["role_generation_id"] &&
-            review["delivery_state"] == "delivered" && review["settings_revision"] == binding["config_revision"] &&
-            binding["config_revision"] == session["config_revision"] && binding["resume_count"] == session["resume_count"] &&
-            review["candidate_hash"] == (kind == "plan" ? attempt["plan_hash"] : attempt["candidate_hash"]) {
-            ReviewExtension(context: context, budget: budget, previous: review.id)
-        }
-    }
-
     private func workspaceActions(_ binding: J) -> some View {
         HStack {
             ForEach(["retry", "cancel"], id: \.self) { action in
@@ -1443,30 +1456,6 @@ private struct TaskControls: View {
                 facts("Session \(member["session_id"].text)")
             }
             Button("Review recovery and restart options in Diagnostics") { context.model.navigate(.diagnostics) }
-        }
-    }
-}
-
-@MainActor
-private struct ReviewExtension: View {
-    let context: DecisionContext
-    let budget: J
-    let previous: String
-
-    var body: some View {
-        let kind = budget["kind"]
-        if context.live && !context.single && ["plan", "code"].contains(kind.text) &&
-            ["running", "held", "needs_input"].contains(context.attempt["status"].text) &&
-            ["in_progress", "validation", "awaiting_review"].contains(context.task["lifecycle"].text) &&
-            budget["attempt_id"] == context.attempt["id"] && budget["remaining"] == 0 &&
-            (budget["spent"].number ?? 5) < 5 && context.attempt["final_repair_round"] == 0 {
-            let title = "Allow one more paid \(kind.text) review"
-            let prior = previous.isEmpty ? "" : "\nPrevious request \(previous)"
-            Button(title) {
-                context.submit(title, ["kind": "extend_review_budget", "task_id": context.task["id"],
-                    "attempt_id": context.attempt["id"], "expected_version": context.version, "review_kind": kind, "additional": 1],
-                    "Allow one additional paid review. This does not launch it.\nSpent \(budget["spent"].digits) of 5\(prior)")
-            }
         }
     }
 }
@@ -1620,6 +1609,9 @@ private extension DecisionContext {
     }
 
     var acceptanceBlock: String? {
+        if !single && !attempt["progression"].currentWaivers.isEmpty {
+            return "This run includes a waiver. Open Decisions to review and accept with exceptions."
+        }
         if let reviewBlock { return reviewBlock }
         if single {
             if !guidanceValid { return "Refresh to verify the instruction file changes." }
@@ -1893,6 +1885,10 @@ private struct ResultActions: View {
             request = ["kind": "human_review", "task_id": context.task["id"], "attempt_id": attempt["id"],
                 "expected_version": context.version, "decision": rework ? "request_changes" : "accept",
                 "feedback": .string(rework ? draft : ""), "carry_plan_approval": .bool(rework && carry)]
+            if !attempt["progression"].isNull {
+                effect += rework ? "\nOnly unused allowances carry over. " + attempt["progression"].reviewCapacity :
+                    "\nDependent tasks still need verified integration. Acceptance does not merge files."
+            }
             if rework {
                 effect += carry ? " Keep plan approval if still valid." : " Require new planning."
                 effect += "\n\n" + draft
@@ -1910,18 +1906,17 @@ struct PlanChangeBudget {
     let spent: Int64
     let allowance: Int64
     let needsExtraReview: Bool
-    var canRequest: Bool { !needsExtraReview || allowance < 5 }
 
     init?(_ task: J, attempt: J) {
         let rows = task["review_budgets"].items.filter { $0["kind"] == "plan" && $0["attempt_id"] == attempt["id"] }
         guard !attempt.id.isEmpty, rows.count == 1, let row = rows.first,
-              let initial = row["initial_allowance"].number, (0...5).contains(initial),
-              let extra = row["extension_allowance"].number, (0...5).contains(extra), initial + extra <= 5,
-              let used = row["spent"].number, used >= 0, used <= initial + extra,
+              let initial = row["initial_allowance"].number, initial >= 0,
+              let extra = row["extension_allowance"].number, extra >= 0, extra <= Int64.max - initial,
+              let used = row["spent"].number, used >= 0, used < Int64.max, used <= initial + extra,
               row["remaining"].number == initial + extra - used else { return nil }
         spent = used
         allowance = initial + extra
-        needsExtraReview = extra == 0 || used == allowance
+        needsExtraReview = used == allowance
     }
 
     var effect: String {
@@ -2031,8 +2026,10 @@ private struct PlanConsent: View {
               context.exactPlanAction(context.decision["next_action"], "approve_plan") else {
             return "Check the current task status before requesting changes."
         }
-        guard let budget else { return "Refresh to check how many plan reviews remain." }
-        guard budget.canRequest else { return "All five plan reviews are used. Start a new task for further changes." }
+        guard budget != nil else { return "Refresh to check how many plan reviews remain." }
+        if attempt["progression"]["delivery_remaining"] == 0 {
+            return "The task review limit is reached. Review the limit in Decisions."
+        }
         return context.allows("request_plan_changes") ? nil : "The service can’t request changes now. Refresh and review the task."
     }
 
@@ -2137,12 +2134,12 @@ private struct TripDecisions: View {
             } else if attempt["plan"].filled {
                 StudioDisclosure("Plan and file assignments") { plan }
             }
-            if !migration.isNull { migrate }
+            if !migration.isNull && (attempt["progression"].isNull || attempt["plan_hash"].isNull && attempt["legacy_migration_required"].no) { migrate }
             if let draft = feedback, !needsChecks || draft.decision != decisionKey {
                 earlierDraft("Missing check feedback", draft) {
                     if feedback == draft { feedback = nil }
                 }
-            } else if needsChecks {
+            } else if needsChecks && attempt["progression"].isNull {
                 missingChecks
             }
             if let draft = justification, explorer.map(explorerKey) != draft.decision {
@@ -2193,7 +2190,9 @@ private struct TripDecisions: View {
         DecisionPanel("TRIP plan", "list.number") {
             if attempt["plan"].filled {
                 if context.planDecision {
-                    if context.planMatches, let review = context.currentReview("plan"),
+                    if attempt["progression"].planReviewWaived {
+                        StudioBadge("Plan review waived by you", .pending)
+                    } else if context.planMatches, let review = context.currentReview("plan"),
                        review["delivery_state"] == "finished", review["verdict"] == "approved" {
                         StudioBadge("Independent review passed", .success)
                     }
@@ -2354,16 +2353,8 @@ private struct TripDecisions: View {
         let budgets = task["review_budgets"].items.filter { $0["attempt_id"] == attempt["id"] }
         let history = Array(task["reviews"].items.reversed())
         return DecisionPanel("TRIP reviews", "checkmark.seal") {
-            rows(budgets) { budget in
+            rows(attempt["progression"].isNull ? budgets : []) { budget in
                 prose("\(budget["kind"].words.capitalized) · \(budget["spent"].digits) spent · \(budget["remaining"].digits) left · \(budget["initial_allowance"].digits) initial + \(budget["extension_allowance"].digits) extra")
-                if task["attention"] == "needs_review_budget" && attempt["status"] == "needs_input" &&
-                    context.phase == budget["kind"].text + "_review" && migration.isNull &&
-                    !context.actions.contains(where: { $0["operation"] == "extend_review_budget" }) {
-                    ReviewExtension(context: context, budget: budget, previous: "")
-                }
-            }
-            if (attempt["final_repair_round"].number ?? 0) > 0 {
-                Text("A final repair includes one code recheck. Extra reviews don’t renew it.")
             }
             if history.isEmpty { Text("No reviews have been requested.") }
             if !history.isEmpty {
@@ -2391,7 +2382,7 @@ private struct TripDecisions: View {
             }
             if context.live && (task["attention"] == "needs_input" || task["attention"] == "needs_review_budget" ||
                 history.contains(where: { $0["verdict"] == "needs_rework" && $0["candidate_hash"] == attempt["candidate_hash"] })) {
-                Button("Review recovery and replan options in Diagnostics") { context.model.navigate(.diagnostics) }
+                Button("Review recovery in Diagnostics") { context.model.navigate(.diagnostics) }
             }
         }
     }
@@ -2559,7 +2550,7 @@ private struct CandidateFiles: View {
     @State private var filter = ""
 
     var body: some View {
-        let saved = context.snapshot
+        let saved = context.snapshot.isNull ? context.progressionSnapshot : context.snapshot
         let manifest = saved["manifest"]
         let entries = manifest["entries"].items
         let files = entries.filter { filter.isEmpty || $0["path"].text.localizedCaseInsensitiveContains(filter) }
@@ -2567,11 +2558,13 @@ private struct CandidateFiles: View {
             if saved.isNull {
                 Text("No files are available for this result. Refresh after the agent finishes.")
             } else {
-                if !context.exactSnapshot {
+                if context.snapshot.isNull {
+                    Text("Open View saved changes in TRIP decisions to inspect this candidate.")
+                } else if !context.exactSnapshot {
                     Text("This file list is incomplete or out of date. Refresh the task.").foregroundColor(studio.colors.warning)
                 }
                 evidence("Files changed by this task", manifest["task_changed_paths"])
-                if !context.showsResultDecision && !context.acceptedResult { ViewChanges(context: context) }
+                if !context.snapshot.isNull && !context.showsResultDecision && !context.acceptedResult { ViewChanges(context: context) }
                 Text("The saved file list includes unchanged files.")
                 StudioDisclosure("Snapshot details") {
                     if context.attempt["base_revision"].filled { facts("Starting commit \(context.attempt["base_revision"].text)") }
@@ -3321,5 +3314,462 @@ private struct TaskComments: View {
             if draft == text { draft = "" }
             reload()
         }
+    }
+}
+
+extension J {
+    func reviewerResumeLimit(for session: J) -> String? {
+        let attempt = self["active_attempt"], view = attempt["progression"]
+        guard self["workflow"]["family"] != "single_agent",
+              session["role"].oneOf("plan_reviewer", "code_reviewer", "final_verifier"),
+              session["task_id"] == self["id"], session["attempt_id"] == attempt["id"],
+              view["delivery_remaining"] == 0 else { return nil }
+        return view.reviewLimitNotice
+    }
+
+    fileprivate var reviewLimitNotice: String {
+        let next = self["actions"].items.contains { $0["action"] == "set_cap" }
+            ? "In Decisions, choose Set task review limit. Raising the limit does not start or resume work."
+            : "Open Decisions to check pending deliveries and recovery before changing the limit."
+        return "No review deliveries remain under the task limit. Resuming a reviewer needs another delivery. " + next
+    }
+
+    var acceptanceLabel: String? {
+        let outcome = self["acceptance_outcome"]
+        return outcome == "accepted" ? "Accepted" : outcome.exceptionOutcomeLabel
+    }
+
+    fileprivate var exceptionOutcomeLabel: String? {
+        switch text {
+        case "accepted_with_exceptions": return "Accepted with exceptions"
+        case "accepted_without_independent_verification": return "Accepted without independent verification"
+        default: return nil
+        }
+    }
+
+    var exceptionAccepted: Bool { acceptanceLabel != nil && self["acceptance_outcome"] != "accepted" }
+
+    fileprivate var currentWaivers: [J] {
+        self["decisions"].items.filter {
+            $0["decision"]["attempt_id"] == self["attempt_id"] && $0["decision"]["action"] == "waive"
+        }
+    }
+
+    var planReviewWaived: Bool {
+        currentWaivers.contains { $0["decision"]["gate"] == "plan_review" && $0["plan_hash"] == self["plan_hash"] }
+    }
+
+    fileprivate var reviewCapacity: String {
+        let budgets = self["budgets"].items.map {
+            "\($0["kind"].words.capitalized) · \($0["spent"].digits) used · \($0["remaining"].digits) left (\($0["initial"].digits) initial + \($0["extension"].digits) added)"
+        }
+        let repairs = "Repair cycles · \(self["repair_remaining"].digits) of \(self["repair_allowance"].digits) left"
+        let limit = self["delivery_cap"].isNull ? "no task limit set" :
+            "\(self["delivery_remaining"].digits) left under limit of \(self["delivery_cap"].digits)"
+        let total = "Task reviews · \(self["spent"].digits) charged · \(self["reserved"].digits) reserved · " + limit
+        return (budgets + [repairs, total]).joined(separator: "\n")
+    }
+
+    fileprivate var waivesExploration: Bool { self["action"] == "waive" && self["gate"] == "exploration" }
+
+    fileprivate var explorerWaiverScope: String? {
+        let scope = self["explorer_scope"]
+        guard scope["id"].filled, scope["id"] == self["explorer"],
+              scope["stage"].filled, scope["question"].filled else { return nil }
+        return "Explorer stage · \(scope["stage"].text)\nQuestion · \(scope["question"].text)\nDecision ID · \(scope.id)"
+    }
+
+    fileprivate func choiceTitle(in view: J) -> String {
+        guard waivesExploration, view.explorerWaiverScope != nil else { return progressionTitle }
+        return progressionTitle + " · " + view["explorer_scope"]["stage"].text
+    }
+
+    fileprivate var progressionTitle: String {
+        let gate = self["gate"].words
+        switch self["action"].text {
+        case "grant": return "Add capacity · " + gate
+        case "until_approved": return "Allow until approved · " + gate
+        case "set_cap": return "Set task review limit"
+        case "revoke": return "Revoke unused extras · " + gate
+        case "repair": return "Repair and continue · " + gate
+        case "review": return "Request " + gate
+        case "waive": return "Waive " + gate
+        case "accept": return "Accept saved result"
+        case "refresh": return "Refresh Main for inspection"
+        case "retire": return "Close pending review request"
+        case "replan": return "Start linked plan from saved files"
+        case "fresh_plan": return "Return to drafts without copying files"
+        case "adopt": return "Adopt current policy"
+        default: return self["action"].words + " · " + gate
+        }
+    }
+}
+
+@MainActor
+struct ProgressionSummary: View {
+    let view: J
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            if let outcome = view.acceptanceLabel {
+                StudioBadge(outcome, view.exceptionAccepted ? .pending : .success)
+            }
+            if view["live"].yes {
+                prose(view["phase"].words.capitalized + " · " + view["status"].words + " · " + view["attention"].words)
+                if view["blocker"].filled { Label(view["blocker"].text, systemImage: "pause.circle") }
+                if !view["current_policy"].flag {
+                    Text("Older workflow. Review adoption or start a new plan before paid work. Check activation and team settings in Project setup.")
+                }
+                if view["actions"].items.isEmpty {
+                    Text("No workflow choice is available now. Check Task controls and recovery in Diagnostics.")
+                } else {
+                    StudioDisclosure("Available decisions and potential paid work") {
+                        rows(view["actions"].items) { offer in
+                            prose(offer.choiceTitle(in: view) + " · " + offer["potential_paid_work"].text)
+                        }
+                    }
+                }
+            }
+            if view["decisions"].items.contains(where: {
+                $0["decision"]["attempt_id"] == view["attempt_id"] && $0["effect"]["live_drift"].flag
+            }) {
+                Text("You accepted only the saved files. Later workspace edits were excluded.")
+            }
+            if !view.currentWaivers.isEmpty {
+                prose("Waived in this run · " + view.currentWaivers.map { $0["decision"]["gate"].words }.joined(separator: ", "))
+            }
+            prose(view.reviewCapacity).font(.callout)
+            if view["live"].yes && view["delivery_remaining"] == 0 {
+                Label(view.reviewLimitNotice, systemImage: "pause.circle")
+            }
+            Text("The task limit counts delivered and uncertain reviews across all runs, including reviewer resumes, rechecks and final reviews. Writer calls and dollar costs are separate. Project limits still apply.")
+                .font(.caption).foregroundColor(.secondary)
+            latestEvidence
+            StudioDisclosure("Review history and human decisions") {
+                history
+            }
+            if view["live"].yes && view["actions"].items.contains(where: { $0.waivesExploration }) {
+                if let scope = view.explorerWaiverScope {
+                    prose("Waive only this exploration\n" + scope)
+                } else {
+                    Text("The exploration could not be identified. Refresh the task before waiving it.")
+                }
+            }
+        }
+    }
+
+    private var latestEvidence: some View {
+        let latest = view["latest_review"]
+        let candidate = view["candidate"]
+        return VStack(alignment: .leading, spacing: 5) {
+            if latest.isNull {
+                Text("No review recorded for this run.")
+            } else {
+                let verdict = latest["verdict"].filled ? latest["verdict"].words : "no verdict"
+                prose("Latest \(latest["kind"].words) review · \(latest["delivery_state"].words) · " + verdict).font(.headline)
+                if latest["feedback"].filled {
+                    let feedback = latest["feedback"].text
+                    if feedback.count > 480 {
+                        prose(String(feedback.prefix(480)) + "…")
+                        StudioDisclosure("Complete reviewer feedback") { prose(feedback) }
+                    } else { prose(feedback) }
+                }
+                let subject = latest["kind"] == "plan" ? view["plan"]["hash"] : candidate["manifest_hash"]
+                if latest["candidate_hash"] != subject {
+                    Text("This review covers a different version.")
+                }
+            }
+            if !candidate.isNull {
+                facts("Saved candidate · " + candidate["manifest_hash"].text)
+            } else if view["live"].yes {
+                Text("No complete candidate is available. A fresh plan will not copy prior files.")
+            }
+            if !view["plan"].isNull { facts("Plan · " + view["plan"]["hash"].text) }
+            if view["selected_checks"].items.isEmpty { Text("No checks selected for this revision.") }
+            if view["checks"].items.contains(where: {
+                $0["candidate_hash"] == candidate["manifest_hash"] && $0["revision"] == view["checks_revision"] &&
+                    ($0["freshness"] != "current" || $0["exit_code"] != 0 || $0["status"] != "finished")
+            }) {
+                Text("Some check runs for this version have no current pass. Inspect Check runs and any later results.")
+            }
+            if view["checks"].items.isEmpty {
+                Text("No check runs recorded for this attempt.")
+            } else {
+                StudioDisclosure("Check runs (\(view["checks"].items.count))") {
+                    rows(view["checks"].items) { check in
+                        let current = check["candidate_hash"] == candidate["manifest_hash"] && check["revision"] == view["checks_revision"]
+                        prose("\(check["check_id"].text) · \(check["status"].words) · \(check["freshness"].words) · exit \(check["exit_code"].digits)" +
+                              (current ? "" : " · other version"))
+                    }
+                }
+            }
+            StudioDisclosure("Inspect revision and evidence") {
+                if view["unanswered_request"].filled { facts("Unanswered request " + view["unanswered_request"].text) }
+                if view["unlaunched_request"].filled { facts("Reserved request " + view["unlaunched_request"].text) }
+                facts("Workflow \(view["workflow_version"].text) · Policy \(view["policy_version"].text)\nRevision \(view["revision"].text)\nBase \(view["base_revision"].text)")
+                evidence("Saved plan", view["plan"])
+                evidence("Candidate", candidate)
+                evidence("Latest request", latest)
+                evidence("Selected checks", view["selected_checks"])
+                evidence("Check results", view["checks"])
+                evidence("Reviewer settings", view["profiles"])
+            }
+        }
+    }
+
+    @ViewBuilder private var history: some View {
+        rows(Array(view["review_history"].items.reversed())) { request in
+            let kind = request["cycle"].isNull ? request["kind"].words.capitalized : "Recheck " + request["cycle"].digits
+            let result = request["verdict"].filled ? request["verdict"].words : "no verdict"
+            let charge = request["spent_at"].isNull ? "no charge recorded" : "charged " + request["spent_at"].localTime
+            let epoch = evidenceLines(request["epoch"])
+            StudioDisclosure("\(kind) · \(request["delivery_state"].words) · \(result) · \(charge) · Epoch \(epoch)") {
+                facts(evidenceLines(request))
+            }
+        }
+        if !view["review_resumes"].items.isEmpty {
+            Text("Reviewer resumes").font(.headline)
+            Text("Each dedicated recheck records its first charge on the review request. A charged resume uses one more delivery.")
+                .font(.callout)
+            rows(Array(view["review_resumes"].items.reversed())) { invocation in
+                reviewResume(invocation)
+            }
+        }
+        rows(Array(view["repair_cycles"].items.reversed())) { cycle in
+            evidence("Repair \(cycle["cycle"].digits) · \(cycle["state"].words)", cycle)
+        }
+        rows(Array(view["decisions"].items.reversed())) { receipt in
+            let decision = receipt["decision"]
+            StudioDisclosure(decision.progressionTitle + " · " + receipt["at"].localTime) {
+                prose(decision["note"].text)
+                prose("Recorded outcome · " + receipt["effect"]["outcome"].words)
+                if receipt["effect"]["live_drift"].flag { Text("Later workspace edits were excluded.") }
+                evidence("Scope, charges and evidence", receipt)
+            }
+        }
+    }
+
+    private func reviewResume(_ invocation: J) -> some View {
+        let kind = invocation["dedicated"].flag ? "Dedicated recheck" : "Reviewer resume"
+        let charge: String
+        switch invocation["charged"] {
+        case .bool(true): charge = "charged"
+        case .bool(false): charge = "no additional charge"
+        default: charge = "charge unknown"
+        }
+        return VStack(alignment: .leading, spacing: 3) {
+            prose("\(kind) · \(invocation["state"].words) · \(charge)")
+            facts("Request \(evidenceLines(invocation["request_id"])) · Epoch \(evidenceLines(invocation["epoch"]))")
+            facts("Invocation \(evidenceLines(invocation["invocation_id"])) · Run \(evidenceLines(invocation["attempt_id"]))")
+        }
+    }
+}
+
+@MainActor
+private struct ProgressionPanel: View {
+    let context: DecisionContext
+    @State private var selection: J = .null
+    @State private var revision: J = .null
+    @State private var note = ""
+    @State private var rounds = ""
+    @State private var limit = ""
+    @State private var savedOnly = false
+
+    private var view: J { context.attempt["progression"] }
+    private var prospectiveOutcome: String? { view["prospective_acceptance_outcome"].exceptionOutcomeLabel }
+    private var action: J { selection["action"] }
+    private var gate: J { selection["gate"] }
+    private var offers: [J] { view["actions"].items }
+    private var main: Bool { view["workspace_mode"] == "main_checkout" && context.main }
+    private var isolated: Bool { view["workspace_mode"] == "isolated_worktree" && !context.main }
+    private var usesFiles: Bool { action.oneOf("accept", "replan") }
+    private var canAdd: Bool { action.oneOf("grant", "review", "repair", "replan") }
+    private var needsLimit: Bool { action.oneOf("until_approved", "set_cap") }
+    private var canSetLimit: Bool { canAdd || needsLimit || action == "fresh_plan" }
+    private var stale: Bool {
+        revision != view["revision"] || !offers.contains(selection) || !context.targetMatches ||
+            view["task_id"] != context.task["id"] || view["attempt_id"] != context.attempt["id"] ||
+            view["expected_version"] != context.version || !revision.digest || (!isolated && !main)
+    }
+
+    var body: some View {
+        DecisionPanel("TRIP decisions", "person.crop.circle.badge.checkmark") {
+            ProgressionSummary(view: view)
+            if context.live && !view["candidate"].isNull {
+                if let target = ChangeTarget(progression: context) {
+                    Button {
+                        guard context.current, target.isCurrent(context.model) else {
+                            context.model.showError(DesktopError.stale.localizedDescription)
+                            return
+                        }
+                        ChangesWindow.show(model: context.model, comparison: .review(target))
+                    } label: {
+                        Label("View saved changes", systemImage: "macwindow.on.rectangle")
+                    }.desktopAction(.secondary).help("Compare this saved candidate with its starting version in a read-only window.")
+                } else {
+                    Text("The saved candidate could not be matched. Refresh the task before comparing files.")
+                }
+            }
+            if !selection.isNull {
+                if stale {
+                    Label("The task, selection or evidence changed. Copy your note and choose again.", systemImage: "exclamationmark.triangle")
+                    prose(note)
+                } else {
+                    editor
+                }
+                Button("Clear choice and note") { clear() }.desktopAction(.secondary)
+            } else if context.live && view["live"].yes && !offers.isEmpty {
+                Menu("Choose a human decision…") {
+                    rows(offers) { offer in
+                        Button(offer.choiceTitle(in: view)) {
+                            selection = offer
+                            revision = view["revision"]
+                        }.disabled(offer.waivesExploration && view.explorerWaiverScope == nil)
+                    }
+                }
+                Text("Use Task controls to pause or cancel when available.").font(.caption)
+            }
+        }
+        .protectEdits(context.model, name: "workflow decision", when: !note.isEmpty || !rounds.isEmpty || !limit.isEmpty || savedOnly)
+    }
+
+    private var consequence: String {
+        switch action.text {
+        case "grant", "until_approved", "revoke", "set_cap":
+            return "Change capacity only. This does not launch work or change permissions. The total limit applies to all review types across runs."
+        case "replan":
+            return "Start a linked run with the saved files. Only unused allowances carry over. Additional rounds apply to plan review. Approvals do not carry over."
+        case "fresh_plan":
+            return "End this run without copying files. History and charges remain. Choose Queue task separately to start again."
+        case "refresh":
+            return "Save the current Main files as a new candidate. Inspect the new revision before deciding. Files stay in place."
+        case "accept":
+            guard let prospectiveOutcome else { return "The service could not confirm how this acceptance will be recorded." }
+            return prospectiveOutcome + "\nFinish this task with the saved version. Skip all remaining recommendations and Manager handoff. Missing or failed checks and reviews stay on record. Dependencies still require verified integration. No files are merged."
+        case "waive":
+            if selection.waivesExploration, let scope = view.explorerWaiverScope {
+                return scope + "\nSkip only this Explorer request. Other pending explorations remain open."
+            }
+            return gate == "plan_review" ? "Approve this plan without requiring a passing review. Allow file changes separately." :
+                "Skip only this step. No passing result is recorded. Remaining steps can still require approval."
+        case "repair":
+            return gate == "final_repair" ? "Authorize correction, affected checks, a retained recheck and a fresh final review. Each cycle needs two review deliveries." :
+                "Authorize correction and review. Further work stays subject to the task’s permissions and limits."
+        case "retire":
+            return view["unanswered_request"].filled ? "Close the unanswered request. Keep its charge and missing verdict." :
+                "Release this unlaunched reservation."
+        case "adopt": return "Use the current policy in this run. Keep previous charges and allowances."
+        case "review": return "Resume review on this revision using the available allowance."
+        default: return "This app cannot explain the selected decision. Refresh the task."
+        }
+    }
+
+    private var effect: String {
+        var lines = [consequence, "Potential paid work · " + selection["potential_paid_work"].text]
+        if usesFiles {
+            lines.append(main ? "Main must match. If it changed, choose Refresh Main for inspection." :
+                savedOnly ? "Use saved files even if the workspace changed. Exclude later edits and leave them in place." :
+                "Stop if the separate workspace differs from the saved version.")
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    @ViewBuilder private var editor: some View {
+        Text(verbatim: selection.choiceTitle(in: view)).font(.headline)
+        if usesFiles {
+            WorkspaceComparisonCheck(context: context, snapshot: view["candidate"]["snapshot_id"], accepted: false)
+                .id(revision.text)
+        }
+        if usesFiles && isolated {
+            Toggle("Use only the saved version even if the separate workspace changed", isOn: $savedOnly)
+        }
+        prose(effect)
+        if canAdd {
+            let label = action == "replan" ? "Additional plan reviews" : "Additional rounds"
+            TextField(action == "grant" ? "Additional rounds required" : label + " (blank uses existing capacity)", text: $rounds)
+                .accessibilityLabel(label)
+        }
+        if canSetLimit {
+            TextField(needsLimit ? "Total task review limit required" : "Total task review limit (blank keeps current limit)", text: $limit)
+                .accessibilityLabel("Total task review limit across all runs")
+        }
+        entry("Reason for this decision", $note, limit: 4096)
+        if let issue { Text(verbatim: issue).foregroundColor(.secondary) }
+        Button("Review decision…") { submit() }.desktopAction(.primary).disabled(issue != nil)
+    }
+
+    private var issue: String? {
+        if selection.waivesExploration && view.explorerWaiverScope == nil {
+            return "Refresh the task to identify the exploration before waiving it."
+        }
+        if action == "accept" && prospectiveOutcome == nil {
+            return "Refresh the task and check the acceptance outcome before deciding."
+        }
+        guard action.oneOf("grant", "until_approved", "set_cap", "revoke", "review", "repair", "waive",
+                           "accept", "replan", "fresh_plan", "refresh", "retire", "adopt") else {
+            return "Check for an app update before choosing this action."
+        }
+        if !rounds.isEmpty || action == "grant" {
+            guard let value = Int64(rounds), value > 0 else { return "Enter a positive whole number of additional rounds." }
+        }
+        if !limit.isEmpty || needsLimit {
+            guard let cap = Int64(limit), cap > 0, let spent = view["spent"].number, let reserved = view["reserved"].number,
+                  spent >= 0, reserved >= 0, cap >= spent, cap - spent >= reserved else {
+                return "Enter a positive task limit that covers charged and reserved reviews."
+            }
+        }
+        if action.oneOf("review", "repair") {
+            let repair = gate == "final_repair"
+            let budget = view["budgets"].items.first { $0["kind"].text + "_review" == gate.text }
+            let remaining = repair ? view["repair_remaining"].number : budget?["remaining"].number
+            if remaining == 0 && rounds.isEmpty { return "Add rounds to continue. This allowance is exhausted." }
+            if let cap = Int64(limit) ?? view["delivery_cap"].number,
+               let spent = view["spent"].number, let reserved = view["reserved"].number,
+               spent >= 0, reserved >= 0, cap >= spent, cap - spent - reserved < (repair ? 2 : 1) {
+                return "Increase the total task review limit to cover this choice."
+            }
+        }
+        if note.trimmed.isEmpty || note.utf8.count > 4096 || note.contains("\0") {
+            return "Enter a reason of 1 to 4096 bytes."
+        }
+        return nil
+    }
+
+    private func submit() {
+        guard context.current, !stale, issue == nil, context.live, view["live"].yes else {
+            context.model.showError(DesktopError.stale.localizedDescription)
+            return
+        }
+        let request: J = [
+            "kind": "progression", "task_id": view["task_id"], "attempt_id": view["attempt_id"],
+            "expected_version": context.version, "revision": revision, "action": action, "gate": gate,
+            "additional": .int(Int64(rounds) ?? 0), "delivery_cap": Int64(limit).map(J.int) ?? .null,
+            "accept_saved_bytes": .bool(usesFiles && isolated && savedOnly), "note": .string(note)
+        ]
+        var details = [effect, view.reviewCapacity]
+        if !rounds.isEmpty { details.append("Add \(rounds) rounds for \(gate.words).") }
+        if !limit.isEmpty { details.append("Set the total task review limit to " + limit) }
+        if !view["candidate"].isNull { details.append(evidenceLines(view["candidate"])) }
+        if action.oneOf("waive", "accept", "repair", "review", "replan") {
+            let latest = view["latest_review"]
+            let verdict = latest["verdict"].filled ? latest["verdict"].words : "no verdict"
+            details.append("Latest review · " + latest["kind"].words + " · " + verdict + "\n" + latest["candidate_hash"].text)
+            if !view.currentWaivers.isEmpty {
+                details.append("Prior waivers · " + view.currentWaivers.map { $0["decision"]["gate"].words }.joined(separator: ", "))
+            }
+        }
+        if view["plan"]["hash"].filled { details.append("Plan " + view["plan"]["hash"].text) }
+        details.append("Evidence revision " + revision.text)
+        details.append("Your reason\n" + note)
+        context.submit(selection.choiceTitle(in: view), request, details.joined(separator: "\n\n"), success: clear)
+    }
+
+    private func clear() {
+        selection = .null
+        revision = .null
+        rounds = ""
+        limit = ""
+        note = ""
+        savedOnly = false
     }
 }

@@ -1900,6 +1900,17 @@ impl Application {
                 }));
                 continue;
             }
+            if let Err(error) = crate::store::require_restart_role_authority(
+                &tx,
+                &facts.attempt_id,
+                &facts.role_generation_id,
+            ) {
+                omitted.push(session.clone());
+                outcomes.push(serde_json::json!({
+                    "session_id":session,"state":"omitted","reason":error.to_string(),"reason_code":"restart.explorer_inactive"
+                }));
+                continue;
+            }
             if accepted.len() == MAX_RESTART_BATCH {
                 omitted.push(session.clone());
                 outcomes.push(serde_json::json!({
@@ -2140,6 +2151,15 @@ impl Application {
             .admission_gate(automatic)
             .map(|gate| (gate.reason_code().to_owned(), gate.message().to_owned()))
             .or_else(|| {
+                crate::store::require_restart_role_authority(
+                    &tx,
+                    &facts.attempt_id,
+                    &facts.role_generation_id,
+                )
+                .err()
+                .map(|error| ("restart.explorer_inactive".to_owned(), error.to_string()))
+            })
+            .or_else(|| {
                 crate::trip::require_attempt_ready(&tx, &facts.attempt_id, None)
                     .err()
                     .map(|error| ("restart.trip_not_ready".to_owned(), format!("{error:#}")))
@@ -2278,7 +2298,14 @@ impl Application {
             RestartAdmissionStart::Finished(result) => return Ok(result),
         };
         let resume = self
-            .resume_role_session_inner(&ticket.session_id, "", None, false, Some(ticket.binding()))
+            .resume_role_session_inner(
+                &ticket.session_id,
+                "",
+                None,
+                false,
+                Some(ticket.binding()),
+                None,
+            )
             .and_then(browser_launch_dispatch_result);
         self.record_restart_admission_outcome(ticket, resume)
     }
@@ -3356,9 +3383,7 @@ impl Application {
             ),
             &now,
         )?;
-        for (kind, allowance) in [("plan", 2), ("code", 2), ("final", 1)] {
-            tx.execute("INSERT INTO review_budgets(id,attempt_id,review_kind,initial_allowance) VALUES(?1,?2,?3,?4)",params![uuid::Uuid::new_v4().to_string(),attempt,kind,allowance])?;
-        }
+        crate::workflow::progression::seed(&tx, &attempt)?;
         tx.execute("INSERT INTO claims(id,task_id,attempt_id,repository_identity,state,created_at,updated_at) VALUES(?1,?2,?3,?4,'reserved',?5,?5)",params![claim,task,attempt,identity,now])?;
         tx.execute("INSERT INTO workspaces(id,attempt_id,repository_identity,path,base_revision,worktree_head,policy_json,state,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?5,?6,'reserved',?7,?7)",params![workspace_id,attempt,repository.identity,workspace.to_string_lossy(),base,serde_json::json!({"validation":true,"no_auto_commit":true,"no_auto_merge":true}).to_string(),now])?;
         tx.execute("UPDATE tasks SET lifecycle='validation',attention='paused',version=version+1,updated_at=?1 WHERE id=?2",params![now,task])?;
@@ -3412,7 +3437,7 @@ impl Application {
     ) -> Result<ValidationLaunchResult> {
         self.store.require_execution_unheld("role session resume")?;
         let result = self
-            .resume_role_session_inner(session_id, prompt, None, true, None)
+            .resume_role_session_inner(session_id, prompt, None, true, None, None)
             .and_then(browser_launch_dispatch_result);
         if let Err(error) = &result {
             self.record_permanent_resume_rejection(session_id, None, error, None)?;
@@ -3511,7 +3536,8 @@ impl Application {
             launch: receipt,
             expected_epoch,
         };
-        let result = self.resume_role_session_inner(session_id, prompt, Some(target), true, None);
+        let result =
+            self.resume_role_session_inner(session_id, prompt, Some(target), true, None, None);
         if let Err(error) = &result {
             self.record_permanent_resume_rejection(session_id, expected_epoch, error, None)?;
         }
@@ -3525,6 +3551,7 @@ impl Application {
         browser_receipt: Option<ResumeReceipt<'_>>,
         record_permanent_rejection: bool,
         restart_admission: Option<RestartAdmissionBinding<'_>>,
+        retained: Option<&crate::review::RetainedReview>,
     ) -> Result<BrowserLaunchDispatch> {
         if !self.dispatch_enabled() {
             bail!("service is draining; role resume is disabled")
@@ -3617,13 +3644,27 @@ impl Application {
             .ok_or_else(|| {
                 anyhow!("session has no persisted invocation input; exact resume is blocked")
             })?;
-        if !verification_resume && !prompt.trim().is_empty() && prompt != persisted_prompt {
+        if let Some(turn) = retained {
+            if verification_resume
+                || native_id.as_deref() != Some(turn.native.as_str())
+                || record["transcript_epoch"] != turn.epoch
+                || prior.role != crate::domain::RoleKind::CodeReviewer
+            {
+                bail!("The retained reviewer conversation changed.")
+            }
+            // The previous review is finished. Validate its saved workflow and
+            // prompt provenance while binding the new request in the transaction.
+            self.store
+                .validate_resume_provenance(session_id, &invocation)?;
+        } else if !verification_resume && !prompt.trim().is_empty() && prompt != persisted_prompt {
             bail!("resume input differs from the persisted invocation; create a fresh role or review request")
         }
-        if !verification_resume {
+        if !verification_resume && retained.is_none() {
             self.store.validate_resume_input(session_id, &invocation)?;
         }
-        let mut delivered_prompt = if verification_resume {
+        let mut delivered_prompt = if let Some(turn) = retained {
+            turn.prompt.clone()
+        } else if verification_resume {
             prompt.to_owned()
         } else {
             persisted_prompt.to_owned()
@@ -3747,6 +3788,7 @@ impl Application {
                     &launch.config,
                     &prompt_hash,
                     &token,
+                    retained,
                 )
                 .map(|()| BrowserLaunchReservation::Reserved)
         };
@@ -3822,6 +3864,24 @@ impl Application {
             process,
             status: "running_resumed".into(),
         }))
+    }
+
+    pub(crate) fn dispatch_explorer(
+        &self,
+        attempt: &str,
+        decision: &str,
+        prompt: &str,
+    ) -> Result<ValidationLaunchResult> {
+        let role = crate::domain::RoleKind::Explorer;
+        let context = self.store.role_launch_context(attempt, role)?;
+        if context.explorer_decision_id.as_deref() != Some(decision) {
+            self.store.release_unconsumed_launch_permits(
+                Some(&context.permit_id),
+                "Explorer decision changed before dispatch",
+            )?;
+            bail!("The Explorer decision changed. Refresh the task.")
+        }
+        self.dispatch_context(attempt, role, prompt, None, context, None, None, None)
     }
 
     pub fn dispatch_attempt_role(
@@ -4470,8 +4530,49 @@ impl Application {
         &self,
         request: &crate::review::ReviewDispatch,
     ) -> Result<ValidationLaunchResult> {
-        let prompt=format!("{}\n\nReview request: {}\nCandidate hash: {}\nStructured handoff: {}\nInclude review_request_id, review_kind, and candidate_hash in report metadata.",
-            request.prompt,request.request_id,request.candidate_hash,serde_json::to_string(&request.handoff)?);
+        let retained = {
+            let db = self.store.lock()?;
+            crate::review::retained_review(&db, &request.request_id)
+        };
+        if !matches!(&retained, Ok(None)) {
+            let result = retained.and_then(|turn| {
+                let turn = turn.context("Missing retained reviewer")?;
+                if request.attempt_id != turn.attempt
+                    || request.role != crate::domain::RoleKind::CodeReviewer
+                    || request.invocation_prompt() != turn.prompt
+                {
+                    bail!("The dispatch differs from the reserved retained review.")
+                }
+                self.store
+                    .require_execution_unheld("dedicated review resume")?;
+                self.resume_role_session_inner(&turn.session, "", None, false, None, Some(&turn))
+                    .and_then(browser_launch_dispatch_result)
+            });
+            if let Err(error) = &result {
+                let mut connection = self.store.lock()?;
+                let db = connection
+                    .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                let pending = db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM final_repair_rechecks f JOIN review_requests r
+                       ON r.id=f.review_request_id WHERE f.attempt_id=?1 AND r.id=?2
+                       AND f.state='reserved' AND r.delivery_state IN ('reserved','nondelivered'))",
+                    rusqlite::params![request.attempt_id, request.request_id],
+                    |row| row.get::<_, bool>(0),
+                )?;
+                if pending {
+                    let now = Utc::now().to_rfc3339();
+                    crate::review::hold_final_repair_recheck(
+                        &db,
+                        &request.attempt_id,
+                        &error.to_string(),
+                        &now,
+                    )?;
+                    db.commit()?;
+                }
+            }
+            return result;
+        }
+        let prompt = request.invocation_prompt();
         self.dispatch_role(
             &request.attempt_id,
             request.role,
@@ -4540,7 +4641,7 @@ impl Application {
                 prompt,
                 serde_json::from_str(&handoff)?,
             )?;
-            invocation_prompt = format!("{}\n\nReview request: {}\nCandidate hash: {}\nStructured handoff: {}\nInclude review_request_id, review_kind, and candidate_hash in report metadata.",dispatch.prompt,dispatch.request_id,dispatch.candidate_hash,serde_json::to_string(&dispatch.handoff)?);
+            invocation_prompt = dispatch.invocation_prompt();
             Some(dispatch.request_id)
         } else {
             None
@@ -4894,12 +4995,16 @@ impl Application {
         self.store
             .bind_invocation_input(&context.session_id, prompt, review_request)?;
         if let Some(request) = review_request {
-            self.reviews.bind_launch_intent(
+            if let Err(error) = self.reviews.bind_launch_intent(
                 request,
                 &context.session_id,
                 &context.role_generation_id,
                 context.settings_revision,
-            )?;
+            ) {
+                self.store
+                    .update_session_launch_failed(&context.session_id, &error.to_string())?;
+                return Err(error);
+            }
         }
         if let Some(intent) = switch_intent {
             self.store
@@ -5389,7 +5494,12 @@ impl Application {
             self.paths.role_socket.clone(),
             self.executable.clone(),
         );
-        let result = crate::workflow::execute_with_runtime(&self.store, command, Some(&runtime))?;
+        let result = crate::workflow::execute_in(
+            &self.store,
+            command,
+            Some(&runtime),
+            Some(&self.paths.artifacts),
+        )?;
         if !recovery_prior_receipt {
             if let HumanCommand::ResolveRecovery {
                 recovery_id,
@@ -6082,7 +6192,7 @@ impl Application {
 /// created or the repository claim moves. `?1` is the parent attempt. A
 /// generation must be terminal and its sessions must have recorded process-group
 /// quiescence; an exited session alone cannot release role capacity.
-const REWORK_PARENT_FENCES: &[(&str, &str)] = &[
+pub(crate) const REWORK_PARENT_FENCES: &[(&str, &str)] = &[
     ("a parent role is still live",
      "SELECT EXISTS(SELECT 1 FROM role_generations WHERE attempt_id=?1
         AND status NOT IN ('exited','launch_failed','replaced','revoked'))"),
@@ -7933,7 +8043,7 @@ impl Application {
                     params![task],
                 )?;
                 drop(connection);
-                self.resume_role_session_inner(&session, &prompt, None, false, None)?;
+                self.resume_role_session_inner(&session, &prompt, None, false, None, None)?;
             }
             self.hold_main_verification(control, attempt, &task)?;
             return Ok(Some(

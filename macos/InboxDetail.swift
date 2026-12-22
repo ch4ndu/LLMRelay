@@ -119,7 +119,8 @@ private struct TaskPage: View {
                         .help(context.workspace)
                 }.lineLimit(2).font(.callout).foregroundColor(studio.muted)
             }
-            StudioBadge(ticket.status, ticket.lane == .attention ? .pending :
+            let progression = attempt["progression"]
+            StudioBadge(progression.acceptanceLabel ?? ticket.status, ticket.lane == .attention || progression.exceptionAccepted ? .pending :
                         task["lifecycle"] == "done" ? .success : .neutral)
                 .frame(maxWidth: 210, alignment: .trailing)
             if ticket.liveCount > 0 {
@@ -175,6 +176,15 @@ private struct TaskPage: View {
     private var mainColumn: some View {
         VStack(alignment: .leading, spacing: studio.gap) {
             VStack(alignment: .leading, spacing: 10) {
+                if !context.single && context.live && !attempt["progression"].isNull {
+                    if attempt["progression"]["blocker"].present {
+                        Text(verbatim: attempt["progression"]["blocker"].text)
+                    }
+                    StudioDisclosure("TRIP review limits and decisions") {
+                        ProgressionSummary(view: attempt["progression"])
+                        Button("Open Decisions") { open(.decisions) }.desktopAction(.navigation)
+                    }
+                }
                 if context.boundResult {
                     Label("Agent’s result", systemImage: "doc.text").font(.title3.bold())
                     Text(verbatim: context.run["result"]["summary"].text).textSelection(.enabled)

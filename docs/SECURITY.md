@@ -5,6 +5,20 @@
 AgentPane checks the selected agents and their access for the task. A local
 sign-in check alone cannot confirm either. See [preparing a task](PROJECT_SETUP.md).
 
+## Human workflow decisions
+
+Only a human command can grant extra rounds, waive a recommendation or
+accept work with exceptions. Check the named attempt, revision, proposed
+paid activity and outstanding findings before confirming. A changed
+revision requires a new decision. Retrying the identical command with the
+same operation ID returns its recorded result. Provider text and role
+results cannot supply a human waiver.
+
+These decisions confer no new filesystem, command, credential, network,
+Git or release permissions. They cannot settle uncertain process ownership
+or prove that a missing check ran. Notes become part of task history.
+Keep secrets out of them.
+
 ## Private review and progress data
 
 The Mac app keeps unsent feedback, progress summaries and evidence links

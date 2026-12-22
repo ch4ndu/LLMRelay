@@ -1443,10 +1443,7 @@ impl Scheduler {
             task_runtime,
             now,
         )?;
-        for (kind, allowance) in [("plan", 2), ("code", 2), ("final", 1)] {
-            transaction.execute("INSERT INTO review_budgets(id,attempt_id,review_kind,initial_allowance) VALUES(?1,?2,?3,?4)",
-                params![uuid::Uuid::new_v4().to_string(),attempt_id,kind,allowance])?;
-        }
+        crate::workflow::progression::seed(transaction, attempt_id)?;
         Ok(())
     }
 

@@ -755,7 +755,9 @@ private extension DesktopRequest {
                 && value["text"].isString && value["high_water_sequence"].nonnegative
         case "history_pane_views":
             return value.isArray && value.items.allSatisfy { $0.matches(body, "session_id", "transcript_epoch") && $0.has("id", "state") }
-        case "snapshot_verify": return value.matches(body, "snapshot_id") && value["verified"].isBool
+        case "snapshot_verify":
+            return value.matches(body, "snapshot_id") && value["verified"].isBool &&
+                (value["live_drift"].isNull || value["live_drift"].isBool)
         case "legacy_preview": return value.has("source", "source_hash") && value["source_text"].isString
         case "provider_validation_preview":
             return value.has("preview_hash") && value["checks"].isArray && value["installations"].isArray
@@ -1110,6 +1112,25 @@ private extension DesktopRequest {
         case "request_plan_changes":
             return task && advanced && state == "plan_changes_requested" &&
                 detail.matches(command, "project_id", "attempt_id", "plan_hash", "feedback", "authorize_extra_review")
+        case "progression":
+            let effect = detail["effect"]
+            guard task, advanced, detail["actor"] == "human_control", detail["decision"] == command,
+                  state == effect["outcome"] else { return false }
+            switch command["action"].text {
+            case "grant", "until_approved", "revoke", "set_cap": return state == "capacity_updated"
+            case "review", "repair", "waive": return state == command["action"]
+            case "accept":
+                return state.oneOf("accepted_with_exceptions", "accepted_without_independent_verification")
+                    && effect["accepted_snapshot_id"].present && effect["live_drift"].isBool
+            case "refresh": return state == "inspect_refreshed_main" && effect["snapshot_id"].present && effect["manifest_hash"].present
+            case "retire": return state.oneOf("reservation_retired", "review_retired")
+            case "replan":
+                return state == "replan_created_pending_quiescence" && effect["intent_id"].present
+                    && effect["child_attempt_id"].present && effect["child_attempt_id"] != command["attempt_id"]
+            case "fresh_plan": return state == "queue_required_without_file_carryover"
+            case "adopt": return state == "policy_adopted"
+            default: return false
+            }
         case "extend_review_budget": return task && advanced && state == "review_budget_extended"
         case "verify_main_checkout":
             return task && state == "main_verification_requested" && version == command["expected_version"]
@@ -1527,7 +1548,7 @@ extension DesktopRequest {
                  "set_queue_paused", "set_run_controls", "create_task", "update_task", "archive", "restore", "delete_draft_task", "make_ready",
                  "add_dependency", "remove_dependency", "record_integration", "set_role_settings", "activate_task_profile",
                  "normalize_legacy_task",
-                 "approve_plan", "request_plan_changes", "extend_review_budget", "human_review", "replan_missing_checks", "add_task_comment",
+                 "approve_plan", "request_plan_changes", "progression", "extend_review_budget", "human_review", "replan_missing_checks", "add_task_comment",
                  "guidance", "edit_guidance", "cancel_guidance", "set_task_knowledge", "prepare_next_run_knowledge",
                  "reauthorize_attempt_guidance", "upsert_profile_set", "archive_profile_set", "upsert_task_recipe",
                  "upsert_single_agent_recipe", "archive_task_recipe", "create_draft_from_recipe", "upsert_recipe_schedule",
@@ -2875,6 +2896,18 @@ final class DesktopModel: ObservableObject {
             if let block = pending.ticketRetryBlock(in: state) { return block }
         }
         guard let pending, pending.recovery == .resend, let request = pending.request else { return nil }
+        if request.kind == "progression" {
+            guard pending.projectID == projectID, pending.taskID == taskID, task["project_id"].text == projectID else {
+                return "Select the original project and task to check this decision."
+            }
+            let decisions = task["active_attempt"]["progression"]["decisions"].items
+            if decisions.contains(where: { $0["decision"]["operation_id"].text == pending.operationID }) {
+                return "This decision is in History. Check the saved outcome before clearing the request."
+            }
+            guard let body = request.body, body["revision"] == task["active_attempt"]["progression"]["revision"] else {
+                return "The evidence changed. Check History before choosing a new decision."
+            }
+        }
         if let scope = request.scopedProject {
             guard pending.projectID == projectID, scope == projectID, !project.isNull else {
                 return "Select the original project to review this request."
@@ -3777,8 +3810,11 @@ final class DesktopModel: ObservableObject {
         return try await readSavedChange(target, path: "/api/snapshot-diff", body: request)
     }
 
-    // A saved result remains valid across unrelated revisions and main-window selections.
+    // Progression inspection is tied to the selected revision and can only read the full comparison.
     private func readSavedChange(_ target: ChangeTarget, path: String, body: J) async throws -> J {
+        if target.progressionOnly {
+            guard path == "/api/snapshot-diff", body.fields["review_snapshot_id"] == nil else { throw DesktopError.invalid }
+        }
         guard let client, target.isCurrent(self) else { throw DesktopError.stale }
         let origin = generation
         do {
@@ -4276,6 +4312,17 @@ final class DesktopModel: ObservableObject {
         guard storageAvailable else { showError(DesktopError.storage.localizedDescription); return }
         guard pending == nil else { showError(DesktopError.pending.localizedDescription); return }
         let request = DesktopRequest(path: path, body: body)
+        if path == "/api/operation", request.kind == "role_resume" || request.kind == "restart_resume" {
+            let ids = request.kind == "role_resume" ? [body["session_id"]] : body["session_ids"].items
+            for id in ids {
+                let session = state.row("active_sessions", id.text)
+                let owner = state.row("tasks", session["task_id"].text)
+                if let issue = owner.reviewerResumeLimit(for: session) {
+                    showError(issue)
+                    return
+                }
+            }
+        }
         do {
             try validateSelection(request)
             var saved = try SavedMutation(identity: identity, revision: binding.revision,
@@ -4481,6 +4528,14 @@ final class DesktopModel: ObservableObject {
                 throw DesktopError.stale
             }
         }
+        if request.kind == "progression" {
+            let task = state.row("tasks", taskID)
+            let attempt = task["active_attempt"], view = attempt["progression"]
+            guard page == .decisions, task["project_id"].text == projectID, body["task_id"].text == taskID,
+                  attempt["id"] == body["attempt_id"], view.matches(body, "task_id", "attempt_id", "expected_version", "revision"),
+                  view["actions"].items.contains(where: { $0.matches(body, "action", "gate") })
+            else { throw DesktopError.stale }
+        }
         if request.kind == "request_plan_changes" {
             let task = state.row("tasks", taskID)
             guard !task.isNull, body["task_id"].text == taskID, body["project_id"].text == projectID,
@@ -4540,7 +4595,14 @@ final class DesktopModel: ObservableObject {
                 try apply(snapshot, selectInitial: false)
                 checkedRequest = saved.id
                 checkedRevision = snapshot["revision"].text
-                message = "Workspace checked. Delivery is still unknown. Inspect the affected item before deciding. Nothing was resent."
+                if let request = saved.request, request.kind == "progression", let command = request.body,
+                   let receipt = snapshot.row("tasks", saved.taskID)["active_attempt"]["progression"]["decisions"].items.first(where: {
+                       $0["decision"] == command && $0["actor"] == "human_control"
+                   }) {
+                    message = "Decision recorded · " + desktopWords(receipt["effect"]["outcome"].text) + ". Check History. Nothing was resent."
+                } else {
+                    message = "Workspace checked. Delivery is still unknown. Inspect the affected item before deciding. Nothing was resent."
+                }
             } catch {
                 guard generation == origin.generation, !Task.isCancelled else { return }
                 if case DesktopError.changed = error { readFailed(.changed) }

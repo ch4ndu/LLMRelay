@@ -6,6 +6,7 @@ use crate::domain::{
     RoleResultReport, TripHumanAction,
 };
 use crate::store::{json_hash, Store};
+use crate::workflow::progression;
 use crate::workflow_resources::{OVERLAY, WORKFLOW};
 use anyhow::{anyhow, bail, Context, Result};
 use chrono::Utc;
@@ -24,8 +25,8 @@ use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 
-pub const WORKFLOW_ID: &str = "trip-explorer-0.16.0-agentpane-1";
-pub const PACKAGE_VERSION: &str = "0.16.0";
+pub const WORKFLOW_ID: &str = "trip-explorer-0.17.0-agentpane-1";
+pub const PACKAGE_VERSION: &str = "0.17.0";
 
 pub(crate) fn human_approval_context(
     connection: &Connection,
@@ -45,7 +46,12 @@ pub(crate) fn human_approval_context(
         |row| row.get(0),
     )?;
     let mut context: serde_json::Value = serde_json::from_str(&raw)?;
-    let approved = context["reviewed_at"].is_string()
+    let waived = match context["plan_hash"].as_str() {
+        Some(hash) => progression::waived(connection, attempt_id, "plan_review", hash)?,
+        None => false,
+    };
+    context["plan_review_waived"] = waived.into();
+    let approved = (context["reviewed_at"].is_string() || waived)
         && context["approved_at"].is_string()
         && context["attempt_plan_approved_at"].is_string();
     context["plan_approved"] = approved.into();
@@ -60,7 +66,7 @@ pub(crate) fn human_approval_context(
 
 pub(crate) fn plan_revision_notice(request: &serde_json::Value) -> serde_json::Value {
     serde_json::json!({
-        "instruction":"The user requested a revised plan. Review the feedback, select enabled project checks with select_checks, and report a changed plan_ready with the required metadata and matching structured_plan.verification_matrix. A new independent review and user approvals are required before any implementation.",
+        "instruction":"The user requested a revised plan. Review the feedback, select enabled project checks with select_checks, and report a changed plan_ready with the required metadata and matching structured_plan.verification_matrix. Request independent review of the new plan unless the user explicitly waives it for that revision. Wait for plan approval and implementation authorization before any edits.",
         "required_metadata":{"supersedes_plan_hash":request["plan_hash"]},
         "feedback":request["feedback"],
     })
@@ -130,18 +136,27 @@ pub(crate) fn plan_revision_extension(
         params![project_id, task_id, attempt_id, plan_hash],
         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     ).optional()?;
-    Ok(budget.and_then(|(initial, extension, spent)| {
-        let total = initial + extension;
-        let needs_extra = extension == 0 || spent == total;
-        (spent <= total && total + i64::from(needs_extra) <= 5).then_some(needs_extra)
-    }))
+    let Some((initial, extension, spent)) = budget else {
+        return Ok(None);
+    };
+    let total = initial
+        .checked_add(extension)
+        .context("Invalid plan review allowance")?;
+    if spent < 0
+        || spent > total
+        || spent == i64::MAX
+        || !progression::has_capacity(connection, attempt_id, 1)?
+    {
+        return Ok(None);
+    }
+    Ok(Some(spent == total))
 }
 
 const MAX_LANE_SOURCE_BINDINGS: usize = 4096;
 const MAX_LANE_SOURCE_BINDING_BYTES: usize = 128 * 1024;
 
 const SOURCE_MANIFEST: &str =
-    include_str!("../resources/trip-explorer/0.16.0/source-manifest.json");
+    include_str!("../resources/trip-explorer/0.17.0/source-manifest.json");
 
 const DELEGATED_ROLES: [RoleKind; 5] = [
     RoleKind::Explorer,
@@ -167,37 +182,38 @@ struct PackageFile {
 }
 
 const PACKAGE_FILES: &[PackageFile] = &[
-    PackageFile { relative: "bin/agy_cli.py", bytes: include_bytes!("../resources/trip-explorer/0.16.0/bin/agy_cli.py"), sha256: "7adebc09aea891b8e76620f0459d8c9ae401a5a82bec1d31e25d2f4f3d375434" },
-    PackageFile { relative: "bin/candidate.py", bytes: include_bytes!("../resources/trip-explorer/0.16.0/bin/candidate.py"), sha256: "695a069ec6d25cf34ddd66a52c1fdf7510ac7c44e9b571133d510a5112230744" },
-    PackageFile { relative: "bin/check_evidence.py", bytes: include_bytes!("../resources/trip-explorer/0.16.0/bin/check_evidence.py"), sha256: "c7b13ecd2e0dffeaf5f6d31c94ab53492b93ba6c43575a9052e8263b86bb2250" },
-    PackageFile { relative: "bin/claude_console.py", bytes: include_bytes!("../resources/trip-explorer/0.16.0/bin/claude_console.py"), sha256: "a67970d0756dfabff7279757d86cf0ba22e98ec10032cb6c5f6abf740309c08e" },
-    PackageFile { relative: "bin/cmux_observer.py", bytes: include_bytes!("../resources/trip-explorer/0.16.0/bin/cmux_observer.py"), sha256: "04560e9b43897c767976599a793ff7aaf7b58297530a0a4ca5dba6032529d2b8" },
-    PackageFile { relative: "bin/cmux_role_runner.py", bytes: include_bytes!("../resources/trip-explorer/0.16.0/bin/cmux_role_runner.py"), sha256: "180b2d1c578ac3925541de3d8adc58cddfbb841813cb6a915237ac2d5cb34ece" },
-    PackageFile { relative: "bin/global_state.py", bytes: include_bytes!("../resources/trip-explorer/0.16.0/bin/global_state.py"), sha256: "1a41c4ae898a5195a56c20fbea51e5049a75b4640d9f5d89722f8662ced45eda" },
-    PackageFile { relative: "bin/project_context.py", bytes: include_bytes!("../resources/trip-explorer/0.16.0/bin/project_context.py"), sha256: "f97717f4cb97c918950c0ebcb41af2254910b83991040bb4d4fad18c5ac9b4c2" },
-    PackageFile { relative: "bin/qualify.py", bytes: include_bytes!("../resources/trip-explorer/0.16.0/bin/qualify.py"), sha256: "2794fb23705d0292bf1a3967a99bb320ad2b5c0bcad56cc69d77802a8a1963bc" },
-    PackageFile { relative: "bin/role_config.py", bytes: include_bytes!("../resources/trip-explorer/0.16.0/bin/role_config.py"), sha256: "b3babf22032170ce7e446bee795f8bccf25931d03b1c1c95001202b31df27ec0" },
-    PackageFile { relative: "bin/run_report.py", bytes: include_bytes!("../resources/trip-explorer/0.16.0/bin/run_report.py"), sha256: "a99677aafdb382292a69caa7ea21a93a1e2708d9b762f9d3b7648c995518b431" },
-    PackageFile { relative: "bin/runtime_storage.py", bytes: include_bytes!("../resources/trip-explorer/0.16.0/bin/runtime_storage.py"), sha256: "ed85523c6edfd36091f6b66c8626725f7d92c301333aeba6a9b899998777a006" },
-    PackageFile { relative: "bin/upgrade_preview.py", bytes: include_bytes!("../resources/trip-explorer/0.16.0/bin/upgrade_preview.py"), sha256: "d39a06326481466b81652ce02352280af6a50dbde1d1c9c3c9c1572dbfc8a2a4" },
-    PackageFile { relative: "bin/validate_installed.py", bytes: include_bytes!("../resources/trip-explorer/0.16.0/bin/validate_installed.py"), sha256: "d4678136097bbf20b48e01c81fc9f303020014222050515ecc550cbdae8b2891" },
-    PackageFile { relative: "bin/workflow_doctor.py", bytes: include_bytes!("../resources/trip-explorer/0.16.0/bin/workflow_doctor.py"), sha256: "d545b55fed8478e3edaf78a4d918c97c456c95bd16345bb2a582f0f9e46c06d8" },
-    PackageFile { relative: "skills/trip-explorer-init/SKILL.md", bytes: include_bytes!("../resources/trip-explorer/0.16.0/skills/trip-explorer-init/SKILL.md"), sha256: "e5449611a851d31eb83c73a55d4e8d41889601990aa8aaeb75d200f141b5a998" },
-    PackageFile { relative: "skills/trip-explorer-init/agents/openai.yaml", bytes: include_bytes!("../resources/trip-explorer/0.16.0/skills/trip-explorer-init/agents/openai.yaml"), sha256: "680e238c90633f55b137807a5b7369ed278ac7b7f4b99d7f2d18105b6103a414" },
-    PackageFile { relative: "skills/trip-explorer-upgrade/SKILL.md", bytes: include_bytes!("../resources/trip-explorer/0.16.0/skills/trip-explorer-upgrade/SKILL.md"), sha256: "01858c646dbf31d5b2d03ec5ee5a910706e7e9880ee9e39608fdd7478e46fc11" },
-    PackageFile { relative: "skills/trip-explorer-upgrade/agents/openai.yaml", bytes: include_bytes!("../resources/trip-explorer/0.16.0/skills/trip-explorer-upgrade/agents/openai.yaml"), sha256: "1c6941574cf99cdcfee2f372aad1c9ad45dcf3434a654767d9f255ad8ca7c320" },
-    PackageFile { relative: "skills/trip-explorer-workflow/SKILL.md", bytes: include_bytes!("../resources/trip-explorer/0.16.0/skills/trip-explorer-workflow/SKILL.md"), sha256: "173da7b3136b434c7a25bfad564c5aae1ea7e55db029d99b25967a3e4931d2ba" },
-    PackageFile { relative: "skills/trip-explorer-workflow/agents/openai.yaml", bytes: include_bytes!("../resources/trip-explorer/0.16.0/skills/trip-explorer-workflow/agents/openai.yaml"), sha256: "6e13b92dd5a756d1e30d68148027c4ca804bcd9de7b5396ba40202c0ab25e6b3" },
-    PackageFile { relative: "skills/trip-explorer-workflow/assets/report.html", bytes: include_bytes!("../resources/trip-explorer/0.16.0/skills/trip-explorer-workflow/assets/report.html"), sha256: "200c1018638988129f49a46c728c9d4dadbec095dcf17373f628416e949072df" },
-    PackageFile { relative: "skills/trip-explorer-workflow/references/behavior-testing.md", bytes: include_bytes!("../resources/trip-explorer/0.16.0/skills/trip-explorer-workflow/references/behavior-testing.md"), sha256: "7168535ec60a7ae124c59eec2f408734688e0204860dfbcf3f9aa77e53cfb1c0" },
-    PackageFile { relative: "skills/trip-explorer-workflow/references/cmux-recovery.md", bytes: include_bytes!("../resources/trip-explorer/0.16.0/skills/trip-explorer-workflow/references/cmux-recovery.md"), sha256: "9937f157f12a24c876cd96d3723519424c5786e594561a732287e7c427ff0350" },
-    PackageFile { relative: "skills/trip-explorer-workflow/references/engineering-baseline.md", bytes: include_bytes!("../resources/trip-explorer/0.16.0/skills/trip-explorer-workflow/references/engineering-baseline.md"), sha256: "9bf488d906705ca29c6754b431fb10ebaf2cc1eb2287e89e04eb22c95d97f281" },
-    PackageFile { relative: "skills/trip-explorer-workflow/references/evidence-format.md", bytes: include_bytes!("../resources/trip-explorer/0.16.0/skills/trip-explorer-workflow/references/evidence-format.md"), sha256: "56f80418dba6327643b0e7ac118e6b5376391e0099e47602f6edc9f6e34d2019" },
-    PackageFile { relative: "skills/trip-explorer-workflow/references/explorer-activation.md", bytes: include_bytes!("../resources/trip-explorer/0.16.0/skills/trip-explorer-workflow/references/explorer-activation.md"), sha256: "88b6f3d7b127fc47e2102f342829bd337d51cf081d9e26ec9f2e6d055d602ce6" },
-    PackageFile { relative: "skills/trip-explorer-workflow/references/guidance-quality.md", bytes: include_bytes!("../resources/trip-explorer/0.16.0/skills/trip-explorer-workflow/references/guidance-quality.md"), sha256: "dd3d9b09b76f80f54441e92f260cc801093830581119b7fbe923e0f84bd993ed" },
-    PackageFile { relative: "skills/trip-explorer-workflow/references/maintenance.md", bytes: include_bytes!("../resources/trip-explorer/0.16.0/skills/trip-explorer-workflow/references/maintenance.md"), sha256: "62f5810f183c04d30331821bca799d1029d7978a5f087af656aa1d282312cdd0" },
-    PackageFile { relative: "skills/trip-explorer-workflow/references/reports.md", bytes: include_bytes!("../resources/trip-explorer/0.16.0/skills/trip-explorer-workflow/references/reports.md"), sha256: "7f74764fa67a60b3bcd11d0e53b06ee059c62d3b3f36494e1058f161f323d419" },
-    PackageFile { relative: "skills/trip-explorer-workflow/references/review-budgets.md", bytes: include_bytes!("../resources/trip-explorer/0.16.0/skills/trip-explorer-workflow/references/review-budgets.md"), sha256: "68261f05e1e44c5e462834a49fbfcaf0e8fdbadd4e291ada1df1631405e6ce9d" },
+    PackageFile { relative: "bin/agy_cli.py", bytes: include_bytes!("../resources/trip-explorer/0.17.0/bin/agy_cli.py"), sha256: "7adebc09aea891b8e76620f0459d8c9ae401a5a82bec1d31e25d2f4f3d375434" },
+    PackageFile { relative: "bin/candidate.py", bytes: include_bytes!("../resources/trip-explorer/0.17.0/bin/candidate.py"), sha256: "695a069ec6d25cf34ddd66a52c1fdf7510ac7c44e9b571133d510a5112230744" },
+    PackageFile { relative: "bin/check_evidence.py", bytes: include_bytes!("../resources/trip-explorer/0.17.0/bin/check_evidence.py"), sha256: "467c333261804f4c6d071735775b5625e519cab00e35d411d250a90deadff969" },
+    PackageFile { relative: "bin/claude_console.py", bytes: include_bytes!("../resources/trip-explorer/0.17.0/bin/claude_console.py"), sha256: "a67970d0756dfabff7279757d86cf0ba22e98ec10032cb6c5f6abf740309c08e" },
+    PackageFile { relative: "bin/cmux_observer.py", bytes: include_bytes!("../resources/trip-explorer/0.17.0/bin/cmux_observer.py"), sha256: "40c323c026069ce7cbb0e0cbd3cc9c92d88fdefc6886d14e1bbc59175584b55d" },
+    PackageFile { relative: "bin/cmux_role_runner.py", bytes: include_bytes!("../resources/trip-explorer/0.17.0/bin/cmux_role_runner.py"), sha256: "6a6b06200c71b1dabb4f4dd3766675cc962437f81c8778d95ad5f546d1b3fd67" },
+    PackageFile { relative: "bin/global_state.py", bytes: include_bytes!("../resources/trip-explorer/0.17.0/bin/global_state.py"), sha256: "1a41c4ae898a5195a56c20fbea51e5049a75b4640d9f5d89722f8662ced45eda" },
+    PackageFile { relative: "bin/project_context.py", bytes: include_bytes!("../resources/trip-explorer/0.17.0/bin/project_context.py"), sha256: "f97717f4cb97c918950c0ebcb41af2254910b83991040bb4d4fad18c5ac9b4c2" },
+    PackageFile { relative: "bin/qualify.py", bytes: include_bytes!("../resources/trip-explorer/0.17.0/bin/qualify.py"), sha256: "2794fb23705d0292bf1a3967a99bb320ad2b5c0bcad56cc69d77802a8a1963bc" },
+    PackageFile { relative: "bin/role_config.py", bytes: include_bytes!("../resources/trip-explorer/0.17.0/bin/role_config.py"), sha256: "b3babf22032170ce7e446bee795f8bccf25931d03b1c1c95001202b31df27ec0" },
+    PackageFile { relative: "bin/run_report.py", bytes: include_bytes!("../resources/trip-explorer/0.17.0/bin/run_report.py"), sha256: "a99677aafdb382292a69caa7ea21a93a1e2708d9b762f9d3b7648c995518b431" },
+    PackageFile { relative: "bin/runtime_storage.py", bytes: include_bytes!("../resources/trip-explorer/0.17.0/bin/runtime_storage.py"), sha256: "ed85523c6edfd36091f6b66c8626725f7d92c301333aeba6a9b899998777a006" },
+    PackageFile { relative: "bin/upgrade_preview.py", bytes: include_bytes!("../resources/trip-explorer/0.17.0/bin/upgrade_preview.py"), sha256: "d39a06326481466b81652ce02352280af6a50dbde1d1c9c3c9c1572dbfc8a2a4" },
+    PackageFile { relative: "bin/validate_installed.py", bytes: include_bytes!("../resources/trip-explorer/0.17.0/bin/validate_installed.py"), sha256: "0e589513e034fcae1edf321e08e38f7580bca1e7215f77fa68ead384dd72a93a" },
+    PackageFile { relative: "bin/workflow_doctor.py", bytes: include_bytes!("../resources/trip-explorer/0.17.0/bin/workflow_doctor.py"), sha256: "d545b55fed8478e3edaf78a4d918c97c456c95bd16345bb2a582f0f9e46c06d8" },
+    PackageFile { relative: "skills/trip-explorer-init/SKILL.md", bytes: include_bytes!("../resources/trip-explorer/0.17.0/skills/trip-explorer-init/SKILL.md"), sha256: "9add00657b2519d0219069aa9847a19afb301fb135d3f54330f948fb666c3f4e" },
+    PackageFile { relative: "skills/trip-explorer-init/agents/openai.yaml", bytes: include_bytes!("../resources/trip-explorer/0.17.0/skills/trip-explorer-init/agents/openai.yaml"), sha256: "680e238c90633f55b137807a5b7369ed278ac7b7f4b99d7f2d18105b6103a414" },
+    PackageFile { relative: "skills/trip-explorer-upgrade/SKILL.md", bytes: include_bytes!("../resources/trip-explorer/0.17.0/skills/trip-explorer-upgrade/SKILL.md"), sha256: "bf73f536054ae798f401f4bb0f4a7dc30d1dcb106a714844cd492bf1d5ac170e" },
+    PackageFile { relative: "skills/trip-explorer-upgrade/agents/openai.yaml", bytes: include_bytes!("../resources/trip-explorer/0.17.0/skills/trip-explorer-upgrade/agents/openai.yaml"), sha256: "1c6941574cf99cdcfee2f372aad1c9ad45dcf3434a654767d9f255ad8ca7c320" },
+    PackageFile { relative: "skills/trip-explorer-workflow/SKILL.md", bytes: include_bytes!("../resources/trip-explorer/0.17.0/skills/trip-explorer-workflow/SKILL.md"), sha256: "97e7f6d8f8a5be210dbe70b20fa419fef205268de9874b537d3a80fced0d0774" },
+    PackageFile { relative: "skills/trip-explorer-workflow/agents/openai.yaml", bytes: include_bytes!("../resources/trip-explorer/0.17.0/skills/trip-explorer-workflow/agents/openai.yaml"), sha256: "6e13b92dd5a756d1e30d68148027c4ca804bcd9de7b5396ba40202c0ab25e6b3" },
+    PackageFile { relative: "skills/trip-explorer-workflow/assets/progression-policy.json", bytes: include_bytes!("../resources/trip-explorer/0.17.0/skills/trip-explorer-workflow/assets/progression-policy.json"), sha256: "ce456fe52d35e3e1a4f74cf5ee14a7b5cfcc87909f5fbc32361e39b194c89145" },
+    PackageFile { relative: "skills/trip-explorer-workflow/assets/report.html", bytes: include_bytes!("../resources/trip-explorer/0.17.0/skills/trip-explorer-workflow/assets/report.html"), sha256: "200c1018638988129f49a46c728c9d4dadbec095dcf17373f628416e949072df" },
+    PackageFile { relative: "skills/trip-explorer-workflow/references/behavior-testing.md", bytes: include_bytes!("../resources/trip-explorer/0.17.0/skills/trip-explorer-workflow/references/behavior-testing.md"), sha256: "72cf656482fb974f59398cfdf72df5d0c0d20d85e01be0a1ff2680822c7006a9" },
+    PackageFile { relative: "skills/trip-explorer-workflow/references/cmux-recovery.md", bytes: include_bytes!("../resources/trip-explorer/0.17.0/skills/trip-explorer-workflow/references/cmux-recovery.md"), sha256: "41fe19254cf2a4291b2eece4d2f0ee132daa17c487c6f095bd509d0b99b705c2" },
+    PackageFile { relative: "skills/trip-explorer-workflow/references/engineering-baseline.md", bytes: include_bytes!("../resources/trip-explorer/0.17.0/skills/trip-explorer-workflow/references/engineering-baseline.md"), sha256: "015d2cb9c62c56a5ec8a01564bdda49e1e111f8e6ccc50094260516d33dad70d" },
+    PackageFile { relative: "skills/trip-explorer-workflow/references/evidence-format.md", bytes: include_bytes!("../resources/trip-explorer/0.17.0/skills/trip-explorer-workflow/references/evidence-format.md"), sha256: "107454ced676b7c148fe4d57ef8188a1db4758c763d2aa7935a92ef1a8932a35" },
+    PackageFile { relative: "skills/trip-explorer-workflow/references/explorer-activation.md", bytes: include_bytes!("../resources/trip-explorer/0.17.0/skills/trip-explorer-workflow/references/explorer-activation.md"), sha256: "77e4c61d50032fc6175802864b95698eb1f348a768d71590b8e2a4fc2e853da2" },
+    PackageFile { relative: "skills/trip-explorer-workflow/references/guidance-quality.md", bytes: include_bytes!("../resources/trip-explorer/0.17.0/skills/trip-explorer-workflow/references/guidance-quality.md"), sha256: "6ff5e63fcf1f0751c7825ada8242fbf8220bb043fc07d8c9ff60c8010fa5a66f" },
+    PackageFile { relative: "skills/trip-explorer-workflow/references/maintenance.md", bytes: include_bytes!("../resources/trip-explorer/0.17.0/skills/trip-explorer-workflow/references/maintenance.md"), sha256: "adba7473a16b4f310375f93147046273677d71fe3587a894d77afd38f2a7d0d6" },
+    PackageFile { relative: "skills/trip-explorer-workflow/references/reports.md", bytes: include_bytes!("../resources/trip-explorer/0.17.0/skills/trip-explorer-workflow/references/reports.md"), sha256: "53aa0a6580c6609fded4efbf2602ffa06fbc4479bb08b3c1de30ef00ca0ff50b" },
+    PackageFile { relative: "skills/trip-explorer-workflow/references/review-budgets.md", bytes: include_bytes!("../resources/trip-explorer/0.17.0/skills/trip-explorer-workflow/references/review-budgets.md"), sha256: "3c98393c17c6ab551faf1a005417db6ccbdad8eba6ecc57a6e8cd35876b5dca0" },
 ];
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -486,6 +502,7 @@ pub(crate) fn matches_bundle(
 pub(crate) const TEAM_CHECK_REQUIRED: &str = "This team needs a check before the task can start.";
 
 pub fn require_project_ready(connection: &Connection, project_id: &str) -> Result<()> {
+    crate::workflow_resources::require_progression_policy()?;
     let state: Option<(
         String,
         Option<String>,
@@ -8584,11 +8601,16 @@ pub(crate) fn initial_attempt_migration_blocker(
     attempt_id: &str,
     reviewed_plan_hash: &str,
 ) -> Result<Option<&'static str>> {
-    let final_repair: bool = connection.query_row(
-        "SELECT final_repair_round>0 OR EXISTS(SELECT 1 FROM final_repair_rechecks f WHERE f.attempt_id=a.id)
+    let (linked, final_repair): (bool, bool) = connection.query_row(
+        "SELECT workflow_version IS 'trip-explorer-0.16.0-agentpane-1',
+            final_repair_round>0 OR EXISTS(SELECT 1 FROM final_repair_rechecks f WHERE f.attempt_id=a.id)
          FROM attempts a WHERE a.id=?1",
-        params![attempt_id], |row| row.get(0),
+        params![attempt_id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
+    if linked {
+        return Ok(Some("Keep this attempt as history. Replan from the saved files or start a fresh plan without carrying files over. Activate the current workflow and verify the team before starting new work."));
+    }
     if final_repair {
         return Ok(Some("This older attempt has prior final-repair authority. Keep it as history and start a fresh task under the current workflow."));
     }
@@ -9099,29 +9121,20 @@ fn extend_review_budget(
     additional: i64,
 ) -> Result<OperationResult> {
     let operation_id = receipt.operation_id;
-    if !matches!(kind, "plan" | "code") {
-        bail!("only ordinary plan and code review budgets can be explicitly extended")
-    }
-    if additional <= 0 {
-        bail!("review extension must be positive")
-    }
     let now = Utc::now().to_rfc3339();
     let mut connection = store.lock()?;
     let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     if let Some(result) = lookup_trip_receipt(&tx, receipt)? {
         return Ok(result);
     }
-    let (initial, extension): (i64,i64) = tx.query_row(
-        "SELECT initial_allowance,extension_allowance FROM review_budgets b JOIN attempts a ON a.id=b.attempt_id
-         JOIN tasks t ON t.id=a.task_id WHERE b.attempt_id=?1 AND b.review_kind=?2 AND t.id=?3 AND t.version=?4",
-        params![attempt_id,kind,task_id,expected_version], |row| Ok((row.get(0)?,row.get(1)?))
+    let total = progression::extend_review_budget(
+        &tx,
+        task_id,
+        attempt_id,
+        expected_version,
+        kind,
+        additional,
     )?;
-    // The final-repair recheck is a separate one-shot lane
-    // (`authorize_final_repair_recheck`), never an ordinary extension.
-    if initial + extension + additional > 5 {
-        bail!("ordinary review allowance cannot exceed five total calls")
-    }
-    tx.execute("UPDATE review_budgets SET extension_allowance=extension_allowance+?1,version=version+1 WHERE attempt_id=?2 AND review_kind=?3",params![additional,attempt_id,kind])?;
     tx.execute(
         "UPDATE tasks SET version=version+1,updated_at=?1 WHERE id=?2 AND version=?3",
         params![now, task_id, expected_version],
@@ -9132,7 +9145,7 @@ fn extend_review_budget(
         task_id,
         Some(expected_version + 1),
         "review_budget_extended",
-        serde_json::json!({"review_kind":kind,"total_allowance":initial+extension+additional}),
+        serde_json::json!({"review_kind":kind,"total_allowance":total}),
     );
     persist_trip_receipt(&tx, receipt, &result)?;
     tx.commit()?;
@@ -9309,8 +9322,8 @@ fn authorize_final_repair_recheck(
     let mut connection = store.lock()?;
     let workspace_binding = attempt_workspace_binding(&connection, attempt_id)?;
     let recorded_domain: bool = connection.query_row(
-        "SELECT EXISTS(SELECT 1 FROM final_repair_rechecks WHERE attempt_id=?1)",
-        params![attempt_id],
+        "SELECT EXISTS(SELECT 1 FROM trip_repair_cycles WHERE attempt_id=?1 AND operation_id=?2)",
+        params![attempt_id, operation_id],
         |row| row.get(0),
     )?;
     if !recorded_domain {
@@ -9323,8 +9336,8 @@ fn authorize_final_repair_recheck(
     let recorded: Option<(String, String, i64, String)> = tx
         .query_row(
             "SELECT operation_id,request_hash,authorized_task_version,detail_json
-             FROM final_repair_rechecks WHERE attempt_id=?1",
-            params![attempt_id],
+             FROM trip_repair_cycles WHERE attempt_id=?1 AND operation_id=?2",
+            params![attempt_id, operation_id],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )
         .optional()?;
@@ -9343,6 +9356,13 @@ fn authorize_final_repair_recheck(
         persist_trip_receipt(&tx, receipt, &result)?;
         tx.commit()?;
         return Ok(result);
+    }
+    if tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM final_repair_rechecks WHERE attempt_id=?1)",
+        [attempt_id],
+        |row| row.get::<_, bool>(0),
+    )? {
+        bail!("a final-repair recheck was already authorized for this attempt")
     }
     require_attempt_ready_state(&tx, attempt_id, None)?;
     if attempt_workspace_binding(&tx, attempt_id)? != workspace_binding {
@@ -9692,9 +9712,11 @@ pub(crate) fn record_structured_plan(
         .pointer("/explorer_disposition/activated")
         .and_then(|value| value.as_bool())
         != Some(explorer.0)
-        || (explorer.0 && explorer.1.is_none())
+        || (explorer.0
+            && explorer.1.is_none()
+            && !progression::waived(connection, &context.attempt_id, "exploration", explorer_id)?)
     {
-        bail!("structured plan Explorer disposition must match the activation decision and completed evidence outcome")
+        bail!("structured plan Explorer disposition must match the activation decision and include an outcome or an explicit waiver")
     }
     let matrix_ids = structured["verification_matrix"]
         .as_array()
@@ -9962,11 +9984,28 @@ pub(crate) fn record_explorer_outcome(
         .get("explorer_decision_id")
         .and_then(|value| value.as_str())
         .ok_or_else(|| anyhow!("Explorer reports require the exact explorer_decision_id"))?;
+    let pending = progression::pending_explorer(connection, &context.attempt_id)?;
+    if !matches!(pending, Some((id, Some(owner)))
+        if id == decision_id && owner == context.role_generation_id)
+    {
+        bail!("Explorer result does not match the current decision assigned to this generation")
+    }
+    let outcome = serde_json::json!({
+        "outcome": report.outcome,
+        "summary": report.summary,
+        "evidence": report.evidence,
+    });
     let changed = connection.execute(
-        "UPDATE trip_explorer_decisions SET role_generation_id=?1,outcome_json=?2
-         WHERE id=?3 AND attempt_id=?4 AND activated=1 AND outcome_json IS NULL
-           AND candidate_hash IS (SELECT candidate_hash FROM attempts WHERE id=?4)",
-        params![context.role_generation_id, serde_json::json!({"outcome":report.outcome,"summary":report.summary,"evidence":report.evidence}).to_string(), decision_id, context.attempt_id],
+        "UPDATE trip_explorer_decisions SET outcome_json=?1
+         WHERE id=?2 AND attempt_id=?3 AND role_generation_id=?4
+           AND activated=1 AND outcome_json IS NULL
+           AND candidate_hash IS (SELECT candidate_hash FROM attempts WHERE id=?3)",
+        params![
+            outcome.to_string(),
+            decision_id,
+            context.attempt_id,
+            context.role_generation_id
+        ],
     )?;
     if changed != 1 {
         bail!("Explorer result does not match one current activated decision")

@@ -26,7 +26,7 @@ pub(crate) fn ordinary_code_review_cap_reached(
          JOIN review_budgets b ON b.attempt_id=a.id AND b.review_kind='code'
          WHERE a.id=?1 AND a.phase IN ('implementation','code_review')
            AND a.candidate_hash IS NOT NULL AND a.final_repair_round=0
-           AND b.initial_allowance+b.extension_allowance=5 AND b.spent>=5
+           AND b.spent>=b.initial_allowance+b.extension_allowance
            AND NOT EXISTS(SELECT 1 FROM review_requests r WHERE r.attempt_id=a.id
              AND r.review_kind='code' AND (r.delivery_state IN ('reserved','launching','delivered','ambiguous')
                OR (r.candidate_hash=a.candidate_hash AND r.delivery_state='finished' AND r.verdict='approved'))))",
@@ -101,6 +101,21 @@ pub struct ReviewDispatch {
     pub prompt: String,
     pub handoff: serde_json::Value,
     pub state: String,
+}
+
+impl ReviewDispatch {
+    pub(crate) fn invocation_prompt(&self) -> String {
+        review_prompt(
+            &self.prompt,
+            &self.request_id,
+            &self.candidate_hash,
+            &self.handoff.to_string(),
+        )
+    }
+}
+
+fn review_prompt(prompt: &str, request: &str, hash: &str, handoff: &str) -> String {
+    format!("{prompt}\n\nReview request: {request}\nCandidate hash: {hash}\nStructured handoff: {handoff}\nInclude review_request_id, review_kind, and candidate_hash in report metadata.")
 }
 
 #[derive(Clone)]
@@ -923,6 +938,31 @@ impl ReviewService {
         }))
     }
 
+    fn exception_snapshot(&self, snapshot_id: &str) -> Result<bool> {
+        let db = self.store.lock()?;
+        if !crate::workflow::progression::installed(&db)? {
+            return Ok(false);
+        }
+        Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM trip_progression_decisions d
+            JOIN attempts a ON a.id=d.attempt_id AND a.accepted_snapshot_id=?1
+            WHERE d.action='accept' AND json_extract(d.detail_json,'$.effect.accepted_snapshot_id')=?1)",
+            [snapshot_id],|r|r.get(0))?)
+    }
+
+    pub(crate) fn exception_live_drift(&self, snapshot_id: &str) -> Result<Option<bool>> {
+        if !self.exception_snapshot(snapshot_id)? {
+            return Ok(None);
+        }
+        let (raw,path): (String,String) = self.store.lock()?.query_row(
+            "SELECT s.manifest_json,w.path FROM snapshots s JOIN workspaces w ON w.id=s.workspace_id
+             WHERE s.id=?1",[snapshot_id],|r|Ok((r.get(0)?,r.get(1)?)))?;
+        Ok(
+            crate::snapshot::verify_materialized(&serde_json::from_str(&raw)?, Path::new(&path))
+                .ok()
+                .map(|same| !same),
+        )
+    }
+
     pub fn verify(&self, snapshot_id: &str) -> Result<bool> {
         Ok(self.verify_with_missing_files(snapshot_id)?.0)
     }
@@ -946,6 +986,15 @@ impl ReviewService {
             return Ok((hex::encode(Sha256::digest(bytes)) == manifest_hash, vec![]));
         }
         let expected: SnapshotManifest = serde_json::from_str(&manifest_json)?;
+        if kind == "accepted" && self.exception_snapshot(snapshot_id)? {
+            crate::snapshot::verify_saved(
+                &expected,
+                &manifest_hash,
+                &self.snapshots_root.join(snapshot_id),
+                None,
+            )?;
+            return Ok((true, vec![]));
+        }
         let temp = self
             .snapshots_root
             .join(format!("verify-{}", uuid::Uuid::new_v4()));
@@ -1083,7 +1132,24 @@ impl ReviewService {
                 )
                 .optional()?
         };
-        let manifest_json = single_agent_manifest.or(terminal_manifest).ok_or_else(|| {
+        let human_source: Option<String> = {
+            let db = self.store.lock()?;
+            db.query_row(
+                "SELECT s.manifest_json FROM rework_intents ri
+                 JOIN trip_progression_decisions d ON d.operation_id=ri.operation_id
+                   AND d.attempt_id=ri.parent_attempt_id AND d.action='replan'
+                   AND json_extract(d.detail_json,'$.effect.child_attempt_id')=ri.new_attempt_id
+                   AND json_extract(d.detail_json,'$.effect.intent_id')=ri.id
+                 JOIN snapshots s ON s.id=ri.snapshot_id AND s.attempt_id=ri.parent_attempt_id
+                   AND s.kind='candidate' AND s.complete=1
+                   AND s.id=json_extract(d.detail_json,'$.candidate.snapshot_id')
+                   AND s.manifest_hash=json_extract(d.detail_json,'$.candidate.manifest_hash')
+                 JOIN attempts child ON child.id=ri.new_attempt_id AND child.task_id=d.task_id
+                   AND child.parent_attempt_id=ri.parent_attempt_id AND child.accepted_snapshot_id IS NULL
+                 WHERE ri.id=?1 AND ri.carry_plan_approval=0",[intent_id],|r|r.get(0),
+            ).optional()?
+        };
+        let manifest_json = single_agent_manifest.or(terminal_manifest).or(human_source).ok_or_else(|| {
             anyhow!("the rework source is not the exact rejected candidate of a recorded terminal replan")
         })?;
         let manifest: SnapshotManifest = serde_json::from_str(&manifest_json)?;
@@ -1146,6 +1212,15 @@ impl ReviewService {
         // including one that is already launching, delivered or ambiguous.
         let mut retained_recheck = false;
         if kind == "code" {
+            if switch_dispatch
+                && transaction.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM final_repair_rechecks WHERE attempt_id=?1)",
+                    [attempt_id],
+                    |row| row.get::<_, bool>(0),
+                )?
+            {
+                bail!("A dedicated recheck cannot switch reviewers.")
+            }
             match final_repair_code_review_binding(
                 &transaction,
                 attempt_id,
@@ -1154,13 +1229,16 @@ impl ReviewService {
                     .map(|request| (request.0.as_str(), request.3 != "reserved")),
             )? {
                 RecheckBinding::Held(reason) => {
-                    hold_final_repair_recheck(
+                    let released = hold_final_repair_recheck(
                         &transaction,
                         attempt_id,
                         &reason,
                         &Utc::now().to_rfc3339(),
                     )?;
                     transaction.commit()?;
+                    if let Some(request_id) = released {
+                        return Err(ReleasedRecheck { request_id, reason }.into());
+                    }
                     bail!("final-repair recheck held: {reason}")
                 }
                 RecheckBinding::Retained => retained_recheck = true,
@@ -1204,6 +1282,18 @@ impl ReviewService {
                     .unwrap_or(handoff),
                 state,
             });
+        }
+        if !crate::workflow::progression::has_capacity(&transaction, attempt_id, 1)? {
+            let now = Utc::now().to_rfc3339();
+            transaction.execute(
+                "UPDATE tasks SET attention='needs_review_budget',version=version+1,updated_at=?1
+                WHERE id=(SELECT task_id FROM attempts WHERE id=?2) AND attention='none'",
+                params![now, attempt_id],
+            )?;
+            transaction.commit()?;
+            bail!(
+                "The task review limit is exhausted. Increase the limit or decide how to proceed."
+            )
         }
         if kind == "code" {
             let now = Utc::now().to_rfc3339();
@@ -1298,22 +1388,18 @@ impl ReviewService {
         settings_revision: i64,
     ) -> Result<()> {
         let connection = self.store.lock()?;
-        let retained: Option<i64> = connection
-            .query_row(
-                "SELECT reviewer_settings_revision FROM final_repair_rechecks
-                 WHERE review_request_id=?1",
-                params![request_id],
-                |row| row.get(0),
-            )
-            .optional()?;
-        if retained.is_some_and(|revision| revision != settings_revision) {
-            bail!("the final-repair recheck must launch under the retained code reviewer's settings revision")
+        if final_repair_recheck_request(&connection, request_id)? {
+            bail!("A dedicated recheck must resume the retained reviewer through native dispatch.")
         }
         // Lineage guard: the launch must use the reviewer settings the attempt
         // is bound to now, not a revision replaced after the request was made.
         let changed = connection.execute(
             "UPDATE review_requests SET role_generation_id=?1,session_id=?2,settings_revision=?3,delivery_state='launching',updated_at=?4
              WHERE id=?5 AND delivery_state IN ('reserved','nondelivered')
+               AND budget_spent_at IS NULL
+               AND NOT EXISTS(SELECT 1 FROM review_requests newer
+                 WHERE newer.attempt_id=review_requests.attempt_id AND newer.review_kind=review_requests.review_kind
+                   AND newer.rowid>review_requests.rowid)
                AND NOT EXISTS(SELECT 1 FROM trip_attempt_profiles ap
                  WHERE ap.attempt_id=review_requests.attempt_id
                    AND ap.role=CASE review_requests.review_kind WHEN 'plan' THEN 'plan_reviewer'
@@ -1364,6 +1450,25 @@ impl ReviewService {
                 ))
             },
         )?;
+        let (state, bound_session): (String, Option<String>) = transaction.query_row(
+            "SELECT delivery_state,session_id FROM review_requests WHERE id=?1",
+            [request_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        if let (Some(bound), Some(supplied)) = (bound_session.as_deref(), session_id) {
+            if bound != supplied {
+                bail!("This review belongs to a different session. Check the request status.")
+            }
+        }
+        let session_id = session_id.or(bound_session.as_deref());
+        if (ambiguous && state == "ambiguous") || (!ambiguous && state == "nondelivered") {
+            return Ok(());
+        }
+        if !matches!(state.as_str(), "reserved" | "launching" | "delivered")
+            || (!ambiguous && spent_at.is_some())
+        {
+            bail!("This delivery is settled or requires recovery. Check the request status.")
+        }
         let recheck = final_repair_recheck_request(&transaction, request_id)?;
         if ambiguous && recheck {
             spend_final_repair_recheck(&transaction, request_id, &now)?;
@@ -1458,6 +1563,150 @@ impl ReviewService {
         transaction.commit()?;
         Ok(())
     }
+}
+
+/// Native rechecks start a new turn of the exact stopped reviewer. Re-read
+/// this binding under the resume transaction after provider preparation.
+#[derive(PartialEq)]
+pub(crate) struct RetainedReview {
+    pub attempt: String,
+    pub request: String,
+    pub session: String,
+    pub native: String,
+    pub epoch: String,
+    pub prompt: String,
+}
+
+pub(crate) fn retained_review(db: &Connection, request: &str) -> Result<Option<RetainedReview>> {
+    if !final_repair_recheck_request(db, request)? {
+        return Ok(None);
+    }
+    let (turn, prompt, hash, handoff, prompt_hash, handoff_hash):
+        (RetainedReview, String, String, String, String, String) = db.query_row(
+        "SELECT a.id,s.id,s.native_session_id,s.transcript_epoch,r.prompt_text,r.candidate_hash,r.handoff_json,
+                r.prompt_hash,r.handoff_hash
+         FROM final_repair_rechecks f JOIN trip_recheck_lineage pin ON pin.operation_id=f.operation_id
+         JOIN attempts a ON a.id=f.attempt_id AND a.phase='code_review' AND a.status='running'
+         JOIN tasks t ON t.id=a.task_id AND t.attention='none' AND t.archived_at IS NULL
+         JOIN review_requests r ON r.id=f.review_request_id AND r.attempt_id=a.id
+           AND r.review_kind='code' AND r.candidate_hash=a.candidate_hash AND r.candidate_hash=f.candidate_hash
+         JOIN snapshots snap ON snap.id=f.candidate_snapshot_id AND snap.attempt_id=a.id
+           AND snap.kind='candidate' AND snap.complete=1 AND snap.manifest_hash=r.candidate_hash
+         JOIN role_generations g ON g.id=f.reviewer_generation_id AND g.attempt_id=a.id
+           AND g.status='exited' AND g.role='code_reviewer' AND g.config_revision=f.reviewer_settings_revision
+         JOIN role_settings rs ON rs.task_id=t.id AND rs.role=g.role AND rs.effective_generation_id=g.id
+         JOIN sessions s ON s.id=f.reviewer_session_id AND s.role_generation_id=g.id
+           AND s.native_session_id=pin.native_session_id AND s.native_session_id!=''
+           AND s.transcript_epoch=pin.prior_epoch AND s.status='exited' AND s.validation_cell IS NULL
+           AND EXISTS(SELECT 1 FROM review_requests previous
+             WHERE previous.id=json_extract(s.invocation_input_json,'$.review_request_id')
+               AND previous.session_id=s.id AND previous.role_generation_id=g.id
+               AND previous.attempt_id=a.id AND previous.review_kind='code'
+               AND (previous.id=r.id OR previous.delivery_state IN ('finished','abandoned')))
+           AND json_extract(s.exit_json,'$.process_group_quiescent')=1
+         WHERE f.review_request_id=?1 AND f.state='reserved' AND r.budget_spent_at IS NULL
+           AND r.delivery_state IN ('reserved','nondelivered')
+           AND a.id=(SELECT id FROM attempts WHERE task_id=t.id ORDER BY created_at DESC,rowid DESC LIMIT 1)",
+        [request], |row| {
+            let prompt: String = row.get(4)?;
+            let hash: String = row.get(5)?;
+            let handoff: String = row.get(6)?;
+            Ok((RetainedReview {
+                attempt: row.get(0)?,
+                request: request.to_owned(), session: row.get(1)?, native: row.get(2)?, epoch: row.get(3)?,
+                prompt: review_prompt(&prompt, request, &hash, &handoff),
+            }, prompt, hash, handoff, row.get(7)?, row.get(8)?))
+        },
+    ).optional()?.ok_or_else(|| anyhow!("The original reviewer's stopped native conversation is unavailable. Review the task."))?;
+    let handoff: serde_json::Value = serde_json::from_str(&handoff)?;
+    if hash.is_empty()
+        || turn.prompt.len() > 512 * 1024
+        || prompt_hash != crate::store::json_hash(&prompt)?
+        || handoff_hash != crate::store::json_hash(&handoff)?
+    {
+        bail!("The retained review request no longer matches its saved input.")
+    }
+    match final_repair_code_review_binding(db, &turn.attempt, None)? {
+        RecheckBinding::Retained => Ok(Some(turn)),
+        RecheckBinding::Held(reason) => bail!("{reason}"),
+        RecheckBinding::Ordinary => bail!("The retained recheck changed. Refresh the task."),
+    }
+}
+
+impl RetainedReview {
+    pub(crate) fn bind(&self, db: &Connection, now: &str) -> Result<()> {
+        if retained_review(db, &self.request)?.as_ref() != Some(self) {
+            bail!("The retained review changed during resume preparation.")
+        }
+        if db.execute(
+            "UPDATE review_requests SET session_id=?1,role_generation_id=f.reviewer_generation_id,
+                settings_revision=f.reviewer_settings_revision,delivery_state='launching',updated_at=?2
+             FROM final_repair_rechecks f WHERE review_requests.id=?3 AND f.review_request_id=?3
+               AND review_requests.delivery_state IN ('reserved','nondelivered')",
+            params![self.session, now, self.request],
+        )? != 1 {
+            bail!("The dedicated review was already dispatched.")
+        }
+        db.execute(
+            "UPDATE sessions SET invocation_input_json=json_set(invocation_input_json,
+                '$.prompt',?1,'$.prompt_hash',?2,'$.review_request_id',?3) WHERE id=?4",
+            params![
+                self.prompt,
+                crate::store::json_hash(&self.prompt)?,
+                self.request,
+                self.session
+            ],
+        )?;
+        Ok(())
+    }
+}
+
+pub(crate) fn reserve_review_resume(
+    db: &Connection,
+    session: &str,
+    epoch: &str,
+    dedicated: bool,
+) -> Result<()> {
+    let (request, attempt, kind): (String, String, String) = db.query_row(
+        "SELECT r.id,a.id,r.review_kind FROM review_requests r
+         JOIN attempts a ON a.id=r.attempt_id JOIN sessions s ON s.id=r.session_id
+         JOIN role_generations g ON g.id=s.role_generation_id AND g.id=r.role_generation_id
+           AND g.attempt_id=a.id AND g.config_revision=r.settings_revision
+         WHERE s.id=?1 AND s.transcript_epoch=?2 AND r.delivery_state=?3
+           AND r.review_kind=CASE g.role WHEN 'plan_reviewer' THEN 'plan' WHEN 'code_reviewer' THEN 'code' END
+           AND r.candidate_hash=CASE r.review_kind WHEN 'plan' THEN a.plan_hash ELSE a.candidate_hash END
+           AND r.id=json_extract(s.invocation_input_json,'$.review_request_id')
+           AND (?3='launching' OR r.budget_spent_at IS NOT NULL)
+           AND a.id=(SELECT id FROM attempts WHERE task_id=a.task_id ORDER BY created_at DESC,rowid DESC LIMIT 1)
+           AND NOT EXISTS(SELECT 1 FROM role_results rr WHERE rr.session_id=s.id
+             AND json_extract(rr.metadata_json,'$.review_request_id')=r.id AND rr.consumed_at IS NULL)",
+        params![session,epoch,if dedicated { "launching" } else { "delivered" }],
+        |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)),
+    ).optional()?.ok_or_else(||anyhow!("Only the exact outstanding review may resume."))?;
+    if dedicated != final_repair_recheck_request(db, &request)? {
+        bail!("A delivered dedicated recheck cannot spend another review.")
+    }
+    if !crate::workflow::progression::has_capacity(db, &attempt, if dedicated { 0 } else { 1 })? {
+        bail!("The task review limit is exhausted. Increase it before resuming.")
+    }
+    if !dedicated
+        && !db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM review_budgets WHERE attempt_id=?1 AND review_kind=?2
+         AND spent<initial_allowance+extension_allowance)",
+            params![attempt, kind],
+            |row| row.get::<_, bool>(0),
+        )?
+    {
+        bail!("The review budget is exhausted. Add capacity before resuming.")
+    }
+    if db.execute(
+        "INSERT INTO trip_review_resumes(invocation_id,request_id,dedicated)
+         SELECT id,?1,?2 FROM resume_invocations WHERE session_id=?3 AND transcript_epoch=?4 AND state='reserved'",
+        params![request,dedicated,session,epoch],
+    )? != 1 {
+        bail!("Missing native review reservation.")
+    }
+    Ok(())
 }
 
 fn insert_review_request(
@@ -1668,18 +1917,22 @@ pub(crate) fn close_unanswered_final_repair_recheck(
 
 fn final_repair_recheck_request(connection: &Connection, request_id: &str) -> Result<bool> {
     Ok(connection.query_row(
-        "SELECT EXISTS(SELECT 1 FROM final_repair_rechecks WHERE review_request_id=?1)",
+        "SELECT EXISTS(SELECT 1 FROM trip_repair_cycles WHERE review_request_id=?1)",
         params![request_id],
         |row| row.get(0),
     )?)
 }
 
 fn spend_final_repair_recheck(connection: &Connection, request_id: &str, now: &str) -> Result<()> {
-    connection.execute(
+    if connection.execute(
         "UPDATE final_repair_rechecks SET state='spent',spent_at=?1,updated_at=?1
          WHERE review_request_id=?2 AND state='reserved'",
         params![now, request_id],
-    )?;
+    )? != 1 && !connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM final_repair_rechecks WHERE review_request_id=?1 AND state='spent')",
+        [request_id],|r|r.get::<_,bool>(0))? {
+        bail!("The recheck delivery is no longer current.")
+    }
     Ok(())
 }
 
@@ -1708,20 +1961,22 @@ pub(crate) fn settle_final_repair_recheck(
     Ok(true)
 }
 
-/// Opens the one dedicated final repair when the first final review asks for
+/// Opens a dedicated final repair when a final review asks for
 /// changes. Both result consumers call this in the transaction that then
 /// consumes `final_result_id` and applies the verdict, so the receipt, the
 /// repair round and the verdict commit together or not at all. Every binding
 /// is derived from the ledger: the delivered final request and its unconsumed
-/// authenticated result, the single finished code approval of the same
+/// authenticated result, the latest finished code approval of the same
 /// candidate, and that approval's reviewer, who is retained for the recheck.
-pub(crate) fn begin_normal_final_repair(
+/// Invalid evidence aborts the transaction. A valid rejection with no available
+/// repair returns false so the caller can record the verdict and wait.
+pub(crate) fn try_begin_normal_final_repair(
     connection: &Connection,
     attempt_id: &str,
     final_request_id: &str,
     final_result_id: &str,
     now: &str,
-) -> Result<()> {
+) -> Result<bool> {
     type AttemptState = (
         String,
         i64,
@@ -1747,20 +2002,9 @@ pub(crate) fn begin_normal_final_repair(
                 ))
             },
         )?;
-    if round != 0 {
-        bail!("final request_changes exceeds the one dedicated repair cycle")
-    }
     let (Some(plan_hash), Some(candidate)) = (plan_hash, candidate) else {
         bail!("final request_changes requires the approved plan and the frozen candidate")
     };
-    let receipt_exists: bool = connection.query_row(
-        "SELECT EXISTS(SELECT 1 FROM final_repair_rechecks WHERE attempt_id=?1)",
-        params![attempt_id],
-        |row| row.get(0),
-    )?;
-    if receipt_exists {
-        bail!("a final-repair recheck receipt already exists for this attempt")
-    }
     let final_bound: bool = connection.query_row(
         "SELECT EXISTS(SELECT 1 FROM review_requests r
            JOIN role_generations g ON g.id=r.role_generation_id AND g.attempt_id=r.attempt_id
@@ -1768,8 +2012,11 @@ pub(crate) fn begin_normal_final_repair(
            JOIN sessions s ON s.id=r.session_id AND s.role_generation_id=g.id
            JOIN role_results rr ON rr.id=?3 AND rr.role_generation_id=g.id AND rr.session_id=s.id
            WHERE r.id=?2 AND r.attempt_id=?1 AND r.review_kind='final'
-             AND r.delivery_state='delivered' AND r.candidate_hash=?4
-             AND rr.outcome='request_changes' AND rr.consumed_at IS NULL
+             AND r.candidate_hash=?4 AND rr.outcome IN ('request_changes','needs_rework')
+             AND NOT EXISTS(SELECT 1 FROM role_result_supersessions x WHERE x.role_result_id=rr.id)
+             AND ((r.delivery_state='delivered' AND rr.consumed_at IS NULL AND rr.outcome='request_changes')
+               OR (r.delivery_state='finished' AND r.verdict=rr.outcome AND rr.consumed_at IS NOT NULL))
+             AND r.rowid=(SELECT MAX(rowid) FROM review_requests WHERE attempt_id=?1)
              AND json_extract(rr.metadata_json,'$.review_request_id')=r.id
              AND json_extract(rr.metadata_json,'$.review_kind')='final'
              AND json_extract(rr.metadata_json,'$.candidate_hash')=r.candidate_hash)",
@@ -1779,31 +2026,34 @@ pub(crate) fn begin_normal_final_repair(
     if !final_bound {
         bail!("final request_changes is not the delivered final request's unconsumed authenticated result for the frozen candidate")
     }
-    let approvals = {
-        let mut statement = connection.prepare(
+    let approval: Option<(String, String, String, i64)> = connection
+        .query_row(
             "SELECT id,role_generation_id,session_id,settings_revision FROM review_requests
-             WHERE attempt_id=?1 AND review_kind='code' AND delivery_state='finished'
-               AND verdict='approved' AND candidate_hash=?2",
+         WHERE attempt_id=?1 AND review_kind='code' AND delivery_state='finished'
+           AND verdict='approved' AND candidate_hash=?2
+           AND rowid=(SELECT MAX(rowid) FROM review_requests WHERE attempt_id=?1
+             AND review_kind='code' AND delivery_state='finished')",
+            params![attempt_id, candidate],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()?;
+    let Some((approved, generation, session, revision)) = approval else {
+        // A later final request has superseded the waiver as the latest review.
+        // Its saved publication can still explain the absence of a code approval.
+        let waived: bool = connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM trip_progression_decisions d
+             WHERE d.attempt_id=?1 AND d.action='waive' AND d.gate='code_review'
+               AND json_extract(d.detail_json,'$.candidate.manifest_hash')=?2
+               AND json_extract(d.detail_json,'$.candidate.freeze_id') IS
+                 (SELECT id FROM freeze_intents WHERE attempt_id=?1 AND kind='candidate'
+                   AND state='complete' ORDER BY rowid DESC LIMIT 1))",
+            params![attempt_id, candidate],
+            |row| row.get(0),
         )?;
-        let rows = statement
-            .query_map(params![attempt_id, candidate], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, Option<String>>(1)?,
-                    row.get::<_, Option<String>>(2)?,
-                    row.get::<_, Option<i64>>(3)?,
-                ))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        rows
-    };
-    let (approved, generation, session, revision) = match approvals.as_slice() {
-        [(approved, Some(generation), Some(session), Some(revision))] => {
-            (approved.clone(), generation.clone(), session.clone(), *revision)
+        if waived {
+            return Ok(false);
         }
-        [] => bail!("final request_changes lacks a finished code approval of the frozen candidate"),
-        [_] => bail!("the code approval of the frozen candidate has no recorded reviewer binding"),
-        _ => bail!("the frozen candidate has more than one code approval, so the retained reviewer is ambiguous"),
+        bail!("The latest code review does not approve this candidate.")
     };
     let reviewer_bound: bool = connection.query_row(
         "SELECT EXISTS(SELECT 1 FROM role_generations g JOIN sessions s ON s.role_generation_id=g.id
@@ -1814,17 +2064,51 @@ pub(crate) fn begin_normal_final_repair(
     if !reviewer_bound {
         bail!("the approving code reviewer's generation and session do not belong to this attempt")
     }
-    let profile_hash: String = connection
+    if round > 0 {
+        let approved_recheck: bool = connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM final_repair_rechecks WHERE attempt_id=?1
+               AND state='approved' AND review_request_id=?2 AND candidate_hash=?3
+               AND reviewer_generation_id=?4 AND reviewer_session_id=?5)",
+            params![attempt_id, approved, candidate, generation, session],
+            |r| r.get(0),
+        )?;
+        if !approved_recheck {
+            bail!("The latest approval is not the prior repair's exact recheck.")
+        }
+    }
+    if !crate::workflow::progression::repair_available(connection, attempt_id)? {
+        return Ok(false);
+    }
+    let profile_hash: Option<String> = connection
         .query_row(
-            "SELECT profile_hash FROM trip_attempt_profiles
-             WHERE attempt_id=?1 AND role='code_reviewer' AND settings_revision=?2",
-            params![attempt_id, revision],
+            "SELECT p.profile_hash FROM trip_attempt_profiles p JOIN sessions s ON s.id=?3
+         WHERE p.attempt_id=?1 AND p.role='code_reviewer' AND p.settings_revision=?2
+           AND CASE WHEN json_valid(s.invocation_input_json)
+             THEN json_extract(s.invocation_input_json,'$.review_request_id')=?4 ELSE 0 END
+           AND (?5=0 OR EXISTS(SELECT 1 FROM final_repair_rechecks f
+             JOIN trip_recheck_lineage pin ON pin.operation_id=f.operation_id
+             WHERE f.attempt_id=?1 AND pin.native_session_id=s.native_session_id))",
+            params![attempt_id, revision, session, approved, round],
             |row| row.get(0),
         )
-        .optional()?
-        .ok_or_else(|| {
-            anyhow!("the attempt's code reviewer profile changed after the approving review")
-        })?;
+        .optional()?;
+    let Some(profile_hash) = profile_hash else {
+        return Ok(false);
+    };
+    if !matches!(
+        retained_reviewer_binding(
+            connection,
+            attempt_id,
+            &task_id,
+            &generation,
+            &session,
+            revision,
+            &profile_hash,
+        )?,
+        RecheckBinding::Retained
+    ) {
+        return Ok(false);
+    }
     let budget: Option<(i64, i64)> = connection
         .query_row(
             "SELECT initial_allowance+extension_allowance,spent FROM review_budgets
@@ -1833,7 +2117,19 @@ pub(crate) fn begin_normal_final_repair(
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()?;
+    let epoch: String = connection.query_row(
+        "SELECT transcript_epoch FROM sessions WHERE id=?1",
+        [&session],
+        |r| r.get(0),
+    )?;
+    if round > 0 {
+        archive_repair(connection, attempt_id, round)?;
+    }
+    let cycle = round
+        .checked_add(1)
+        .ok_or_else(|| anyhow!("Repair history is out of range"))?;
     let detail = serde_json::json!({
+        "cycle":cycle,"reviewer_epoch":epoch,
         "provenance_kind":"normal_final_request_changes",
         "attempt_id":attempt_id,"task_version":task_version,"plan_hash":plan_hash,
         "configuration_hash":configuration_hash,
@@ -1874,8 +2170,8 @@ pub(crate) fn begin_normal_final_repair(
         ],
     )?;
     if connection.execute(
-        "UPDATE attempts SET final_repair_round=1 WHERE id=?1 AND final_repair_round=0",
-        params![attempt_id],
+        "UPDATE attempts SET final_repair_round=final_repair_round+1 WHERE id=?1 AND final_repair_round=?2",
+        params![attempt_id,round],
     )? != 1
     {
         bail!("the attempt's final repair round changed before the receipt was created")
@@ -1890,6 +2186,22 @@ pub(crate) fn begin_normal_final_repair(
             detail.to_string(),
             now
         ],
+    )?;
+    Ok(true)
+}
+
+pub(crate) fn archive_repair(db: &Connection, attempt: &str, round: i64) -> Result<()> {
+    if db.execute(
+        "INSERT INTO trip_repair_history SELECT ?1,f.* FROM final_repair_rechecks f
+         WHERE attempt_id=?2 AND state IN ('approved','closed') AND spent_at IS NOT NULL",
+        params![round, attempt],
+    )? != 1
+    {
+        bail!("Resolve the previous repair delivery before starting another cycle.")
+    }
+    db.execute(
+        "DELETE FROM final_repair_rechecks WHERE attempt_id=?1",
+        [attempt],
     )?;
     Ok(())
 }
@@ -1967,12 +2279,12 @@ pub(crate) fn final_repair_code_review_binding(
     let held = |reason: &str| Ok(RecheckBinding::Held(reason.to_owned()));
     let receipt = match (round, receipt) {
         (0, None) => return Ok(RecheckBinding::Ordinary),
-        (1, Some(receipt)) => receipt,
+        (1.., Some(receipt)) => receipt,
         (0, Some(_)) => {
             return held("a final-repair recheck receipt exists outside the final repair round")
         }
-        (1, None) => return held("the final repair round has no dedicated recheck receipt, and an ordinary code review cannot replace it"),
-        (_, _) => return held("the final repair round exceeds the one dedicated repair"),
+        (1.., None) => return held("the final repair round has no dedicated recheck receipt, and an ordinary code review cannot replace it"),
+        (_, _) => return held("invalid final repair round"),
     };
     let (
         receipt_task,
@@ -2007,25 +2319,107 @@ pub(crate) fn final_repair_code_review_binding(
             return held("the attempt's active code review is not its receipt's dedicated recheck of the repaired candidate");
         }
         if launched {
+            if !connection.query_row(
+                "SELECT count(*)=2 FROM sqlite_schema WHERE type='table'
+                 AND name IN ('trip_recheck_lineage','trip_review_resumes')",
+                [],
+                |row| row.get::<_, bool>(0),
+            )? {
+                return held("The retained conversation has no native invocation proof.");
+            }
+            let exact: bool = connection.query_row(
+                "SELECT EXISTS(SELECT 1 FROM review_requests r
+                 JOIN final_repair_rechecks f ON f.review_request_id=r.id
+                 JOIN trip_recheck_lineage pin ON pin.operation_id=f.operation_id
+                 JOIN sessions s ON s.id=f.reviewer_session_id AND s.native_session_id=pin.native_session_id
+                   AND s.role_generation_id=f.reviewer_generation_id
+                   AND json_extract(s.invocation_input_json,'$.review_request_id')=r.id
+                 JOIN trip_review_resumes m ON m.request_id=r.id AND m.dedicated=1
+                 JOIN resume_invocations i ON i.id=m.invocation_id AND i.session_id=s.id
+                   AND i.transcript_epoch=s.transcript_epoch AND i.prior_transcript_epoch=pin.prior_epoch
+                   AND i.resume_ordinal=s.resume_count
+                   AND ((r.delivery_state='launching' AND i.state IN ('reserved','spawning'))
+                     OR (r.delivery_state IN ('delivered','ambiguous') AND f.state='spent'
+                       AND i.state IN ('running','exited','delivery_unknown')))
+                 WHERE r.id=?1 AND r.session_id=s.id AND r.role_generation_id=f.reviewer_generation_id
+                   AND r.settings_revision=f.reviewer_settings_revision)",
+                [request_id], |row| row.get(0),
+            )?;
+            if !exact {
+                return held("The dedicated review lost its retained conversation binding.");
+            }
             return Ok(RecheckBinding::Retained);
         }
     }
     if !matches!(state.as_str(), "authorized" | "reserved") {
         return Ok(RecheckBinding::Retained);
     }
-    // A later code-reviewer generation before reservation means the retained
-    // reviewer was replaced; afterwards it is the recheck's own launch.
-    let lineage: bool = connection.query_row(
-        "SELECT EXISTS(SELECT 1 FROM role_generations g JOIN sessions s ON s.role_generation_id=g.id
-           WHERE g.id=?2 AND s.id=?3 AND g.attempt_id=?1 AND g.role='code_reviewer'
-             AND (?4!='authorized' OR NOT EXISTS(SELECT 1 FROM role_generations newer
-               WHERE newer.attempt_id=g.attempt_id AND newer.role=g.role
-                 AND newer.lane_id=g.lane_id AND newer.generation>g.generation)))",
-        params![attempt_id, generation, session, state],
-        |row| row.get(0),
+    if !connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='trip_recheck_lineage')",
+        [],
+        |row| row.get::<_, bool>(0),
+    )? {
+        return held("The original reviewer conversation has no saved identity.");
+    }
+    let pinned: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM final_repair_rechecks f
+         JOIN trip_recheck_lineage pin ON pin.operation_id=f.operation_id
+         JOIN sessions s ON s.id=f.reviewer_session_id AND s.native_session_id=pin.native_session_id
+           AND s.transcript_epoch=pin.prior_epoch
+         WHERE f.attempt_id=?1 AND COALESCE(json_extract(f.detail_json,'$.reviewer_epoch'),pin.prior_epoch)=pin.prior_epoch)",
+        [attempt_id], |row| row.get(0),
     )?;
-    if !lineage {
-        return held("the retained code reviewer's generation, session or lineage changed");
+    if !pinned {
+        return held("The original code reviewer conversation is unavailable.");
+    }
+    retained_reviewer_binding(
+        connection,
+        attempt_id,
+        &task_id,
+        &generation,
+        &session,
+        revision,
+        &profile,
+    )
+}
+
+fn retained_reviewer_binding(
+    connection: &Connection,
+    attempt_id: &str,
+    task_id: &str,
+    generation: &str,
+    session: &str,
+    revision: i64,
+    profile: &str,
+) -> Result<RecheckBinding> {
+    let held = |reason: &str| Ok(RecheckBinding::Held(reason.to_owned()));
+    let input: Option<String> = connection.query_row(
+        "SELECT s.invocation_input_json FROM role_generations g
+         JOIN role_settings rs ON rs.task_id=?4 AND rs.role=g.role AND rs.effective_generation_id=g.id
+         JOIN sessions s ON s.role_generation_id=g.id AND s.id=?3
+         JOIN review_requests r ON r.id=CASE WHEN json_valid(s.invocation_input_json)
+             THEN json_extract(s.invocation_input_json,'$.review_request_id') END
+           AND r.role_generation_id=g.id AND r.session_id=s.id AND r.attempt_id=g.attempt_id
+           AND r.review_kind='code' AND r.settings_revision=g.config_revision
+         WHERE g.id=?2 AND g.attempt_id=?1 AND g.role='code_reviewer' AND g.config_revision=?5
+           AND g.status='exited' AND s.status='exited' AND s.validation_cell IS NULL
+           AND length(trim(s.native_session_id))>0 AND length(s.transcript_epoch)>0
+           AND CASE WHEN json_valid(s.exit_json) THEN json_extract(s.exit_json,'$.process_group_quiescent')=1 ELSE 0 END
+           AND NOT EXISTS(SELECT 1 FROM recovery_records WHERE session_id=s.id AND state!='resolved_quiescent')
+           AND NOT EXISTS(SELECT 1 FROM role_generations newer WHERE newer.attempt_id=g.attempt_id
+               AND newer.role=g.role AND newer.lane_id=g.lane_id AND newer.generation>g.generation)",
+        params![attempt_id, generation, session, task_id, revision], |row| row.get(0),
+    ).optional()?;
+    let Some(input) = input else {
+        return held(
+            "The original code reviewer is unavailable. Review the task before continuing.",
+        );
+    };
+    let input = serde_json::from_str(&input)?;
+    if let Err(error) = Store::validate_resume_provenance_in(connection, session, &input) {
+        return held(&format!(
+            "The original reviewer input could not be verified. Review the task before continuing. {error}"
+        ));
     }
     let bound: Option<(i64, String, String, String)> = connection
         .query_row(
@@ -2060,21 +2454,44 @@ pub(crate) fn final_repair_code_review_binding(
         params![capability],
         |row| row.get(0),
     )?;
-    if !current_capability || !crate::store::session_capability_is_current_in(connection, &session)?
+    if !current_capability || !crate::store::session_capability_is_current_in(connection, session)?
     {
         return held("the retained code reviewer's capability evidence is no longer current");
     }
     Ok(RecheckBinding::Retained)
 }
 
-/// Makes a held recheck visible and stops dispatch. The receipt, requests and
-/// both counters are left untouched.
+#[derive(Debug, thiserror::Error)]
+#[error("final-repair recheck held: {reason}")]
+pub(crate) struct ReleasedRecheck {
+    pub request_id: String,
+    reason: String,
+}
+
+/// Release only an untouched reservation. Native binding writes the session,
+/// invocation and launch state atomically, so any of them fences recovery.
 pub(crate) fn hold_final_repair_recheck(
     connection: &Connection,
     attempt_id: &str,
     reason: &str,
     now: &str,
-) -> Result<()> {
+) -> Result<Option<String>> {
+    let released: Option<String> = connection.query_row(
+        "UPDATE review_requests SET delivery_state='nondelivered',
+            ambiguity_state='proven_nondelivery',updated_at=?2
+         WHERE attempt_id=?1 AND review_kind='code' AND delivery_state='reserved'
+           AND ambiguity_state='none' AND budget_spent_at IS NULL AND verdict IS NULL
+           AND session_id IS NULL AND role_generation_id IS NULL AND settings_revision IS NULL
+           AND EXISTS(SELECT 1 FROM final_repair_rechecks f WHERE f.attempt_id=?1
+             AND f.review_request_id=review_requests.id AND f.state='reserved' AND f.spent_at IS NULL
+             AND f.candidate_hash=review_requests.candidate_hash)
+           AND NOT EXISTS(SELECT 1 FROM trip_review_resumes m WHERE m.request_id=review_requests.id)
+           AND NOT EXISTS(SELECT 1 FROM role_results rr JOIN final_repair_rechecks f
+               ON f.reviewer_session_id=rr.session_id AND f.attempt_id=?1
+               WHERE json_extract(rr.metadata_json,'$.review_request_id')=review_requests.id)
+         RETURNING id",
+        params![attempt_id, now], |row| row.get(0),
+    ).optional()?;
     connection.execute(
         "UPDATE tasks SET version=version+1,
          attention=CASE WHEN attention IN ('paused','pause_requested','needs_recovery')
@@ -2089,11 +2506,11 @@ pub(crate) fn hold_final_repair_recheck(
             uuid::Uuid::new_v4().to_string(),
             uuid::Uuid::new_v4().to_string(),
             attempt_id,
-            serde_json::json!({"reason":reason}).to_string(),
+            serde_json::json!({"reason":reason,"released_request_id":released}).to_string(),
             now
         ],
     )?;
-    Ok(())
+    Ok(released)
 }
 
 #[cfg(test)]
@@ -2182,6 +2599,229 @@ fn desktop_checkpoint_requires_the_reviewed_quiescent_source_and_stored_snapshot
         );
     }
     std::fs::remove_dir(&app.paths.socket_dir)?;
+    std::fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn dedicated_review_pins_native_conversation_and_invalidates_same_hash_conformance() -> Result<()> {
+    use crate::server::web_operation_tests::{seed_binding, server_test_application};
+
+    let (root, app, _, _) = server_test_application();
+    let code = seed_binding(&app, "code_reviewer", 1, "code");
+    let verifier = seed_binding(&app, "final_verifier", 1, "final");
+    let db = app.store.lock()?;
+    db.execute_batch(
+        "UPDATE attempts SET phase='code_review',plan_hash='plan',candidate_hash='same',
+            final_repair_round=0,manager_conformance_revision=7 WHERE id='attempt';
+         INSERT INTO snapshots(id,attempt_id,kind,snapshot_base,manifest_hash,manifest_json,complete,created_at)
+            VALUES('snapshot','attempt','candidate','base','same','{}',1,'now');",
+    )?;
+    db.execute(
+        "UPDATE sessions SET native_session_id='original' WHERE id=?1",
+        [&code.session_id],
+    )?;
+    for (id, binding, verdict) in [
+        ("code", &code, "approved"),
+        ("final", &verifier, "request_changes"),
+    ] {
+        db.execute(
+            "INSERT INTO review_requests(id,attempt_id,review_kind,candidate_hash,role_generation_id,
+                session_id,settings_revision,prompt_hash,handoff_hash,delivery_state,verdict,created_at,updated_at)
+             VALUES(?1,'attempt',?1,'same',?2,?3,1,'p','h','finished',?4,'now','now')",
+            params![id, binding.role_generation_id, binding.session_id, verdict],
+        )?;
+    }
+    db.execute(
+        "INSERT INTO role_results(id,operation_id,session_id,role_generation_id,outcome,summary,
+            evidence_json,metadata_json,created_at,consumed_at)
+         VALUES('result','report',?1,?2,'request_changes','repair','[]',
+            json_object('review_request_id','final','review_kind','final','candidate_hash','same'),'now','now')",
+        params![verifier.session_id, verifier.role_generation_id],
+    )?;
+    // The unavailable profile must not mask evidence from a foreign session.
+    let open = || try_begin_normal_final_repair(&db, "attempt", "final", "result", "now");
+    assert!(!open()?);
+    db.execute(
+        "UPDATE review_requests SET session_id=?1 WHERE id='code'",
+        [&verifier.session_id],
+    )?;
+    assert!(open()
+        .unwrap_err()
+        .to_string()
+        .contains("generation and session"));
+    db.execute(
+        "UPDATE review_requests SET session_id=?1 WHERE id='code'",
+        [&code.session_id],
+    )?;
+    db.execute(
+        "UPDATE attempts SET final_repair_round=1 WHERE id='attempt'",
+        [],
+    )?;
+    db.execute(
+        "INSERT INTO final_repair_rechecks(attempt_id,task_id,provenance_kind,operation_id,request_hash,
+            authorized_task_version,plan_hash,approved_code_request_id,prior_candidate_hash,final_request_id,
+            final_result_id,reviewer_generation_id,reviewer_session_id,reviewer_settings_revision,
+            reviewer_profile_hash,detail_json,state,created_at,updated_at)
+         VALUES('attempt','task','normal_final_request_changes','cycle','request',1,'plan','code','same',
+            'final','result',?1,?2,1,'profile','{}','authorized','now','now')",
+        params![code.role_generation_id, code.session_id],
+    )?;
+    let revision: i64 = db.query_row(
+        "SELECT manager_conformance_revision FROM attempts WHERE id='attempt'",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_eq!(revision, 8);
+    assert!(matches!(
+        final_repair_code_review_binding(&db, "attempt", None)?,
+        RecheckBinding::Held(_)
+    ));
+    let RecheckLane::Dispatch(request, _) = final_repair_recheck_lane(
+        &db,
+        "attempt",
+        "same",
+        "review",
+        &serde_json::json!({}),
+        "now",
+    )?
+    else {
+        bail!("Expected a dedicated recheck")
+    };
+    drop(db);
+    assert!(app
+        .reviews
+        .bind_launch_intent(&request, &code.session_id, &code.role_generation_id, 1)
+        .is_err());
+    let db = app.store.lock()?;
+    let pin: (String, String) = db.query_row(
+        "SELECT native_session_id,prior_epoch FROM trip_recheck_lineage WHERE operation_id='cycle'",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    assert_eq!(pin, ("original".to_owned(), code.transcript_epoch));
+    drop(db);
+    let error = app
+        .reviews
+        .reserve_request("attempt", "code", "review", serde_json::json!({}))
+        .unwrap_err();
+    let held = error
+        .downcast_ref::<ReleasedRecheck>()
+        .expect("Expected released recheck");
+    assert_eq!(held.request_id, request);
+    let db = app.store.lock()?;
+    let released: bool = db.query_row(
+        "SELECT r.delivery_state='nondelivered' AND r.ambiguity_state='proven_nondelivery'
+           AND r.budget_spent_at IS NULL AND f.state='reserved' AND f.spent_at IS NULL
+           AND u.reserved=0 FROM review_requests r JOIN final_repair_rechecks f ON f.review_request_id=r.id
+           JOIN trip_review_usage u ON u.task_id=f.task_id WHERE r.id=?1",
+        [&request], |row| row.get(0),
+    )?;
+    assert!(released);
+    drop(db);
+    drop(app);
+    std::fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn native_review_resume_charges_one_delivery_and_releases_proven_nondelivery() -> Result<()> {
+    use crate::server::web_operation_tests::{seed_binding, server_test_application};
+    use crate::workflow::progression::{has_capacity, ordinary_correction_held};
+
+    let (root, app, _, _) = server_test_application();
+    let reviewer = seed_binding(&app, "code_reviewer", 1, "reviewer");
+    let db = app.store.lock()?;
+    db.execute_batch(
+        "UPDATE attempts SET phase='code_review',candidate_hash='hash' WHERE id='attempt';
+         INSERT INTO review_budgets(id,attempt_id,review_kind,initial_allowance,spent)
+            VALUES('budget','attempt','code',5,4);
+         INSERT INTO trip_review_limits(task_id,delivery_cap) VALUES('task',1);",
+    )?;
+    db.execute(
+        "INSERT INTO review_requests(id,attempt_id,review_kind,candidate_hash,role_generation_id,
+            session_id,settings_revision,prompt_hash,handoff_hash,delivery_state,budget_spent_at,created_at,updated_at)
+         VALUES('review','attempt','code','hash',?1,?2,1,'p','h','delivered','now','now','now')",
+        params![reviewer.role_generation_id, reviewer.session_id],
+    )?;
+    let reserve = |epoch: &str, ordinal: i64| -> Result<()> {
+        db.execute(
+            "UPDATE sessions SET transcript_epoch=?1,invocation_input_json=json_object('review_request_id','review')
+             WHERE id=?2",
+            params![epoch, reviewer.session_id],
+        )?;
+        db.execute(
+            "INSERT INTO resume_invocations(id,session_id,resume_ordinal,transcript_epoch,
+                launch_config_json,capability_key,capability_identity_json,state,created_at,updated_at)
+             VALUES(?1,?2,?3,?1,'{}','key','{}','reserved','now','now')",
+            params![epoch, reviewer.session_id, ordinal],
+        )?;
+        reserve_review_resume(&db, &reviewer.session_id, epoch, false)
+    };
+    assert!(reserve("blocked", 1)
+        .unwrap_err()
+        .to_string()
+        .contains("task review limit"));
+    db.execute("UPDATE trip_review_limits SET delivery_cap=2", [])?;
+    assert!(!ordinary_correction_held(&db, "attempt", "code")?);
+    reserve("retry", 2)?;
+    assert!(!has_capacity(&db, "attempt", 1)?);
+    db.execute(
+        "UPDATE resume_invocations SET state='proven_nondelivery' WHERE id='retry'",
+        [],
+    )?;
+    assert!(has_capacity(&db, "attempt", 1)?);
+    reserve("sent", 3)?;
+    db.execute_batch(
+        "UPDATE resume_invocations SET state='spawning' WHERE id='sent';
+         UPDATE resume_invocations SET state='running' WHERE id='sent';
+         UPDATE resume_invocations SET state='delivery_unknown' WHERE id='sent';",
+    )?;
+    let usage: (i64, i64, i64) = db.query_row(
+        "SELECT u.spent,u.reserved,b.spent FROM trip_review_usage u,review_budgets b WHERE b.id='budget'",
+        [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )?;
+    assert_eq!(usage, (2, 0, 5));
+    db.execute("UPDATE trip_review_limits SET delivery_cap=3", [])?;
+    assert!(ordinary_correction_held(&db, "attempt", "code")?);
+    assert!(reserve("exhausted", 4)
+        .unwrap_err()
+        .to_string()
+        .contains("review budget"));
+    db.execute("UPDATE review_budgets SET extension_allowance=1", [])?;
+    reserve("unknown", 5)?;
+    db.execute(
+        "UPDATE resume_invocations SET state='delivery_unknown' WHERE id='unknown'",
+        [],
+    )?;
+    assert!(!has_capacity(&db, "attempt", 1)?);
+    let spent: i64 = db.query_row(
+        "SELECT spent FROM review_budgets WHERE id='budget'",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(spent, 6);
+    db.execute(
+        "UPDATE resume_invocations SET prior_transcript_epoch=?1 WHERE resume_ordinal=1",
+        [&reviewer.transcript_epoch],
+    )?;
+    let view = crate::workflow::progression::projection(&db, "attempt")?;
+    assert_eq!(
+        view["review_history"][0]["epoch"],
+        reviewer.transcript_epoch
+    );
+    let resumes = view["review_resumes"]
+        .as_array()
+        .expect("review resume history");
+    assert_eq!(resumes.len(), 3);
+    assert_eq!(resumes[0]["charged"], false);
+    assert_eq!(resumes[1]["charged"], true);
+    assert_eq!(resumes[2]["charged"], true);
+    assert_eq!(resumes[2]["dedicated"], false);
+    drop(db);
+    drop(app);
     std::fs::remove_dir_all(root)?;
     Ok(())
 }

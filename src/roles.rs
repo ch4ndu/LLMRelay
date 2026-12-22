@@ -743,7 +743,8 @@ impl RoleService {
                 params![attempt, candidate_hash, review_kind],
                 |row| row.get(0),
             )?;
-            if !eligible {
+            if !eligible || !crate::workflow::progression::has_capacity(&transaction, &attempt, 1)?
+            {
                 bail!("supplemental {review_kind} review requires an approved exact-candidate review and explicit remaining budget")
             }
         }

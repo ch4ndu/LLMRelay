@@ -4466,6 +4466,22 @@ fn approved_check_decision() -> String {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum HumanCommand {
+    Progression {
+        operation_id: String,
+        task_id: String,
+        attempt_id: String,
+        expected_version: i64,
+        revision: String,
+        gate: String,
+        action: String,
+        #[serde(default)]
+        additional: i64,
+        #[serde(default)]
+        delivery_cap: Option<i64>,
+        #[serde(default)]
+        accept_saved_bytes: bool,
+        note: String,
+    },
     EditGuidance {
         operation_id: String,
         task_id: String,
@@ -4985,6 +5001,7 @@ impl HumanCommand {
             | Self::ApprovePlan { operation_id, .. }
             | Self::RequestPlanChanges { operation_id, .. }
             | Self::ReviewVerdict { operation_id, .. }
+            | Self::Progression { operation_id, .. }
             | Self::ExtendReviewBudget { operation_id, .. }
             | Self::HumanReview { operation_id, .. }
             | Self::Guidance { operation_id, .. }

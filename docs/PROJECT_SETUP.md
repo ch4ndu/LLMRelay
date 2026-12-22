@@ -182,7 +182,7 @@ resumed CLI may prompt again.
 
 ### Standalone skills and earlier team configurations
 
-AgentPane includes TRIP Explorer 0.16.0. It needs no separate installation.
+AgentPane includes a local TRIP Explorer 0.17.0 snapshot. It needs no separate installation.
 If you also run the standalone skill from a terminal, its global location is
 `~/.codex/skills/trip-explorer-workflow`. The global runner may still read
 project preferences in `.agents/trip-explorer/config.json`. That file alone
@@ -206,22 +206,15 @@ team to the bundled workflow, source and transport rules. When those change,
 prepare the affected task again. Older history remains available. A global
 skill upgrade alone never updates the app.
 
-Project activation can proceed with older attempts only after their processes
-are positively quiescent and pending review, recovery, permission, control and
-provider-failure holds are settled. Those attempts then require explicit migration.
-Migration is limited to quiescent attempts with a recorded reviewed plan and no
-prior final-repair authority. Attempts without a reviewed plan or with prior
-final-repair authority remain history; start a fresh task under the current
-workflow for that work. Project activation does not itself migrate an attempt.
-
-An eligible migration returns the attempt to planning, clears prior approval and
-candidate authority, and preserves history, spent review budgets, source edits
-and verified guidance authorizations. Workflow files may be replaced only when
-their prior bytes and the target bytes match the authorized migration. Unexpected
-changes block replacement. If migration is interrupted, startup holds it for
-explicit recovery. The migration action retains the original reviewed-plan and
-configuration binding; recovery does not restore old plan approval or start an
-agent automatically.
+Activating a new team leaves older attempts and their original evidence in
+place. Settle process, delivery and recovery holds before changing authority.
+For a 0.16.0 attempt, inspect the history and eligible saved files, accept
+with recorded exceptions or cancel. To resume paid work after the workflow
+identity changes, activate and qualify the current team and explicitly
+replan. A linked attempt carries the pinned files and remaining allowances.
+Fresh planning starts without the old files. When identity still matches,
+the service can offer adoption in place. Existing migration receipts keep
+their original recovery requirements.
 
 **Project settings → History** shows recorded project and task checks.
 A saved result can be stale even when the currently installed CLI is supported.

@@ -21,6 +21,7 @@ use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 mod history_reads;
+pub(crate) mod progression;
 pub(crate) mod project_setup;
 pub(crate) mod task_access;
 
@@ -162,6 +163,7 @@ const FRESH_ROUTE_AUTHORITY: &str = "SELECT EXISTS(
                                     WHERE review.id=json_extract(event.detail_json,'$.review_request_id')
                                       AND review.attempt_id=current_attempt.id
                                       AND review.role_generation_id=generation.id
+                                      AND NOT EXISTS(SELECT 1 FROM final_repair_rechecks f WHERE f.review_request_id=review.id)
                                       AND review.session_id=session.id
                                       AND review.delivery_state=CASE WHEN ?8 IS NULL THEN 'delivered' ELSE 'superseded_after_rejected_resume' END
                                       AND review.review_kind=CASE generation.role
@@ -230,6 +232,35 @@ pub(crate) fn fresh_route_authorized(
     if !allowed {
         return Ok(false);
     }
+    if connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM role_generations WHERE id=?1 AND role='explorer')",
+        [generation_id],
+        |row| row.get::<_, bool>(0),
+    )? {
+        let Some((decision, owner)) = progression::pending_explorer(connection, attempt_id)? else {
+            return Ok(false);
+        };
+        if let Some(operation) = reserved_operation_id {
+            if owner.is_some()
+                || !connection.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM audit_events WHERE operation_id=?1
+                 AND event_code='session.resume.fresh_route.reserved'
+                 AND json_extract(detail_json,'$.explorer_decision_id')=?2)",
+                    params![operation, decision],
+                    |row| row.get::<_, bool>(0),
+                )?
+            {
+                return Ok(false);
+            }
+        } else if owner.as_deref() != Some(generation_id) {
+            return Ok(false);
+        }
+    }
+    if !progression::has_capacity(connection,attempt_id,1)? && connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM role_generations WHERE id=?1 AND role IN ('code_reviewer','plan_reviewer'))",
+        [generation_id],|r|r.get::<_,bool>(0))? {
+        return Ok(false);
+    }
     let (capability, key): (String, String) = connection.query_row(
         "SELECT c.id,c.config_hash FROM audit_events event JOIN capabilities c
            ON c.config_hash=json_extract(event.detail_json,'$.observed_capability_key')
@@ -261,6 +292,11 @@ pub(crate) fn ordinary_control_allowed(
     let Some(status) = attempt_status else {
         return false;
     };
+    if matches!(attempt_phase, Some("needs_input" | "exception_review")) {
+        return matches!(action, "cancel" | "pause_now" | "pause_after_role")
+            && !matches!(status, "done" | "failed" | "cancelled")
+            && rework.is_none();
+    }
     if matches!(attempt_phase, Some("awaiting_review" | "review_running")) {
         if rework.is_some()
             || !matches!(lifecycle, "in_progress" | "awaiting_review")
@@ -2177,6 +2213,9 @@ pub(crate) fn execute_authorized(
                 },
             ..
         } if attempt_id == attempt => {
+            if progression::waived(&tx, attempt, "plan_review", plan_hash)? {
+                bail!("Allow file changes separately after waiving plan review.")
+            }
             crate::trip::require_attempt_ready(&tx, attempt, None)?;
             crate::trip::authorize_implementation_in(
                 &tx,
@@ -2206,6 +2245,15 @@ pub fn execute_with_runtime(
     store: &Store,
     command: &HumanCommand,
     runtime: Option<&crate::trip::CapabilityRuntime>,
+) -> Result<OperationResult> {
+    execute_in(store, command, runtime, None)
+}
+
+pub(crate) fn execute_in(
+    store: &Store,
+    command: &HumanCommand,
+    runtime: Option<&crate::trip::CapabilityRuntime>,
+    artifacts: Option<&std::path::Path>,
 ) -> Result<OperationResult> {
     if matches!(command, HumanCommand::StopFailedSession { .. }) {
         bail!("failed-session stop requires the application runtime authority")
@@ -2243,6 +2291,11 @@ pub fn execute_with_runtime(
         HumanCommand::AuthorizeRecipeScheduleExecution { .. }
     ) {
         store.require_execution_unheld("schedule execution authorization")?;
+    }
+    if matches!(command,HumanCommand::Progression {action,..}
+        if matches!(action.as_str(),"review"|"repair"|"replan"|"waive"))
+    {
+        store.require_execution_unheld("workflow progression")?;
     }
     if matches!(command, HumanCommand::RequestPlanChanges { .. }) {
         store.require_execution_unheld("plan revision")?;
@@ -2422,7 +2475,16 @@ pub fn execute_with_runtime(
         return Ok(serde_json::from_str(&result)?);
     }
     let now = Utc::now().to_rfc3339();
+    let mut publication = None;
     let result = match command {
+        HumanCommand::Progression { .. } => progression::apply(
+            &transaction,
+            command,
+            runtime,
+            artifacts,
+            &mut publication,
+            &now,
+        )?,
         HumanCommand::SetTaskKnowledge {
             request,
             preview_fingerprint,
@@ -3538,14 +3600,8 @@ pub fn execute_with_runtime(
                         |row| row.get(0),
                     )?;
                         let explorer_decision_id: Option<String> = if rejected_role == "explorer" {
-                            transaction.query_row(
-                                "SELECT id FROM trip_explorer_decisions
-                                 WHERE attempt_id=?1 AND role_generation_id=?2 AND activated=1
-                                   AND outcome_json IS NULL
-                                   AND candidate_hash IS (SELECT candidate_hash FROM attempts WHERE id=?1)",
-                                params![attempt, rejected_generation_id],
-                                |row| row.get(0),
-                            ).optional()?
+                            progression::pending_explorer(&transaction, &attempt)?
+                                .map(|(decision, _)| decision)
                         } else {
                             None
                         };
@@ -3720,7 +3776,7 @@ pub fn execute_with_runtime(
                         || crate::review::unanswered_ordinary_review(&transaction, &attempt)?
                             .is_some())
                 {
-                    bail!("this review needs its specific recovery action or has reached the five-review limit; Continue and Retry cannot resolve it")
+                    bail!("this review needs its specific recovery action or has reached its review allowance; Continue and Retry cannot resolve it")
                 }
                 let unfinished_rework: Option<(String, bool)> = transaction
                     .query_row(
@@ -4120,10 +4176,13 @@ pub fn execute_with_runtime(
                 bail!("Refresh the task and confirm the required review allowance")
             }
             if needs_extra {
-                transaction.execute(
-                    "UPDATE review_budgets SET extension_allowance=extension_allowance+1,version=version+1
-                     WHERE attempt_id=?1 AND review_kind='plan'",
-                    params![attempt_id],
+                progression::extend_review_budget(
+                    &transaction,
+                    task_id,
+                    attempt_id,
+                    *expected_version,
+                    "plan",
+                    1,
                 )?;
             }
             let detail = serde_json::json!({
@@ -4230,13 +4289,21 @@ pub fn execute_with_runtime(
                     bail!("final-repair recheck held: {reason}")
                 }
             }
-            if review_kind == "final" && verdict == "request_changes" {
-                crate::review::begin_normal_final_repair(
-                    &transaction,
-                    attempt_id,
-                    &request_id,
-                    &result_id,
-                    &now,
+            let repair_held = progression::prepare_correction(
+                &transaction,
+                attempt_id,
+                review_kind,
+                verdict,
+                &request_id,
+                &result_id,
+                &now,
+            )?;
+            if repair_held {
+                transaction.execute(
+                    "INSERT INTO audit_events(id,operation_id,actor_kind,event_code,entity_kind,entity_id,detail_json,created_at)
+                     VALUES(?1,?2,'service','review.result.applied','review_request',?3,?4,?5)",
+                    params![uuid::Uuid::new_v4().to_string(), operation_id, request_id,
+                        serde_json::json!({"kind":review_kind,"verdict":verdict,"repair_held":true}).to_string(), now],
                 )?;
             }
             let recheck = review_kind == "code"
@@ -4255,7 +4322,7 @@ pub fn execute_with_runtime(
                 attempt_id,
                 review_kind,
                 verdict,
-                recheck,
+                recheck || repair_held,
                 &now,
             )?;
             if review_kind == "plan" && verdict == "approved" {
@@ -4265,7 +4332,7 @@ pub fn execute_with_runtime(
                     params![request_id, now, attempt_id, candidate_hash],
                 )?;
             }
-            if review_kind == "plan" && verdict != "approved" {
+            if review_kind == "plan" && verdict != "approved" && !repair_held {
                 crate::store::record_plan_rejection(
                     &transaction,
                     attempt_id,
@@ -4292,7 +4359,7 @@ pub fn execute_with_runtime(
                  END,
                  updated_at=?2 WHERE id=?3 AND version=?4",
                 params![
-                    verdict == "needs_rework" || (recheck && verdict != "approved"),
+                    verdict == "needs_rework" || repair_held || (recheck && verdict != "approved"),
                     now,
                     task_id,
                     expected_version
@@ -4318,32 +4385,14 @@ pub fn execute_with_runtime(
             ..
         } => {
             task_version(&transaction, task_id, *expected_version)?;
-            if !matches!(review_kind.as_str(), "plan" | "code") || *additional <= 0 {
-                bail!("only plan and code review budgets accept positive explicit extensions")
-            }
-            let current_attempt: bool = transaction.query_row(
-                "SELECT EXISTS(
-                   SELECT 1 FROM attempts a JOIN tasks t ON t.id=a.task_id
-                   WHERE a.id=?1 AND a.task_id=?2 AND t.archived_at IS NULL
-                     AND t.lifecycle IN ('in_progress','validation','awaiting_review')
-                     AND a.status IN ('running','held','needs_input')
-                     AND NOT EXISTS(
-                       SELECT 1 FROM attempts newer
-                       WHERE newer.task_id=a.task_id
-                         AND (newer.created_at>a.created_at OR (newer.created_at=a.created_at AND newer.id>a.id))
-                     )
-                 )",
-                params![attempt_id, task_id],
-                |row| row.get(0),
+            progression::extend_review_budget(
+                &transaction,
+                task_id,
+                attempt_id,
+                *expected_version,
+                review_kind,
+                *additional,
             )?;
-            if !current_attempt {
-                bail!("review budget extensions require the current live task attempt")
-            }
-            let changed = transaction.execute("UPDATE review_budgets SET extension_allowance=extension_allowance+?1 WHERE attempt_id=?2 AND review_kind=?3 AND initial_allowance+extension_allowance+?1<=5",
-                params![additional, attempt_id, review_kind])?;
-            if changed != 1 {
-                bail!("review budget is missing or the five-call cap would be exceeded")
-            }
             bump_task(&transaction, task_id, *expected_version, &now)?;
             result(
                 operation_id,
@@ -4419,6 +4468,14 @@ pub fn execute_with_runtime(
                         params![attempt_id],
                         |row| row.get(0),
                     )?;
+                    if transaction.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM trip_progression_decisions
+                        WHERE attempt_id=?1 AND action='waive')",
+                        [attempt_id],
+                        |r| r.get::<_, bool>(0),
+                    )? {
+                        bail!("Review the recorded exceptions and use Accept with exceptions.")
+                    }
                     if !(snapshot_matches && final_gate && checks_ok && conformance_ok && handoff) {
                         bail!("accept requires the exact immutable snapshot, final review, selected-check matrix, current manager conformance, yielded lanes, and manager handoff evidence")
                     }
@@ -4907,7 +4964,12 @@ pub fn execute_with_runtime(
                         SELECT 1 FROM recovery_records r JOIN attempts a ON a.id=r.attempt_id
                         WHERE a.task_id=?6 AND r.state='attention_required'
                           AND json_extract(r.detail_json,'$.kind')='database_restore_preparation')
-                        THEN 'needs_recovery' WHEN ?2 OR ?3 THEN 'paused' WHEN ?4 THEN 'restart_parked' ELSE 'none' END,version=version+1,updated_at=?5 WHERE id=?6",params![remaining,return_to_validation_hold,restore_hold_active,park_restart,now,task_id])?;
+                        THEN 'needs_recovery' WHEN ?2 OR ?3 THEN 'paused' WHEN ?4 THEN 'restart_parked'
+                        WHEN EXISTS(SELECT 1 FROM final_repair_rechecks f JOIN attempts a ON a.id=f.attempt_id
+                          WHERE a.id=?7 AND a.phase='needs_input' AND f.state='closed'
+                            AND f.closed_reason='ambiguous_delivery_resolved') THEN 'needs_input'
+                        ELSE 'none' END,version=version+1,updated_at=?5 WHERE id=?6",
+                        params![remaining,return_to_validation_hold,restore_hold_active,park_restart,now,task_id,attempt_id])?;
                     if remaining == 0 && !restore_hold_active && !explicit_restart_hold {
                         Store::release_restart_hold_for_fresh_dispatch_in(
                             &transaction,
@@ -5382,6 +5444,9 @@ pub fn execute_with_runtime(
     transaction.execute("INSERT INTO operation_receipts(operation_id,actor_key,operation_kind,request_hash,result_json,created_at)
         VALUES(?1,'human_control','human_command',?2,?3,?4)", params![operation_id, request_hash, serde_json::to_string(&result)?, now])?;
     transaction.commit()?;
+    if let Some(mut saved) = publication {
+        saved.commit();
+    }
     Ok(result)
 }
 
@@ -6317,6 +6382,20 @@ pub fn state(store: &Store) -> Result<AppStateDto> {
         task.observed_usage = Some(observed_usage(&connection, "task_id", &id, None)?);
         task.recipe_provenance = crate::recipes::task_provenance(&connection, &id)?;
         task.dependencies = json_rows(&connection, "SELECT json_object('task_id',depends_on_task_id,'integration_ref',integration_ref,'verified_at',verified_at) FROM task_dependencies WHERE task_id=?1", &id)?;
+        if progression::installed(&connection)? {
+            for dependency in &mut task.dependencies {
+                let outcome: Option<String> = connection.query_row(
+                    "SELECT CASE d.action WHEN 'accept' THEN json_extract(d.detail_json,'$.effect.outcome')
+                            ELSE 'accepted_with_exceptions' END
+                     FROM trip_progression_decisions d JOIN attempts a ON a.id=d.attempt_id
+                     WHERE d.task_id=?1 AND d.action IN ('accept','waive')
+                       AND a.human_acceptance_at IS NOT NULL AND a.status='done'
+                     ORDER BY a.rowid DESC,d.rowid DESC LIMIT 1",
+                    [dependency["task_id"].as_str()], |row|row.get(0),
+                ).optional()?;
+                dependency["acceptance_outcome"] = serde_json::json!(outcome);
+            }
+        }
         task.active_attempt = connection
             .query_row(
                 &format!(
@@ -6349,7 +6428,7 @@ pub fn state(store: &Store) -> Result<AppStateDto> {
             'legacy_migration_required',a.legacy_migration_required,
             'human_acceptance_at',a.human_acceptance_at
         ) FROM attempts a JOIN tasks t ON t.id=a.task_id
-          WHERE a.task_id=?1 ORDER BY a.created_at DESC LIMIT 1"
+          WHERE a.task_id=?1 ORDER BY a.created_at DESC,a.rowid DESC LIMIT 1"
                 ),
                 params![id],
                 |row| row.get::<_, String>(0),
@@ -6364,7 +6443,10 @@ pub fn state(store: &Store) -> Result<AppStateDto> {
                     .is_some_and(|value| {
                         value.as_bool() == Some(true) || value.as_i64() == Some(1)
                     });
-                if required || pending.is_some() {
+                let linked_adoption = attempt["workflow_version"]
+                    == "trip-explorer-0.16.0-agentpane-1"
+                    && crate::trip::WORKFLOW_ID != "trip-explorer-0.16.0-agentpane-1";
+                if (required && !linked_adoption) || pending.is_some() {
                     let (plan, config, blocker) = match pending {
                         Some(Ok((plan, config))) => (Some(plan), Some(config), None),
                         None => {
@@ -6428,6 +6510,12 @@ pub fn state(store: &Store) -> Result<AppStateDto> {
             manifest.insert("entries_truncated".into(), (total > 100).into());
         }
         task.review_budgets = json_rows(&connection, "SELECT json_object('id',b.id,'attempt_id',b.attempt_id,'kind',b.review_kind,'initial_allowance',b.initial_allowance,'extension_allowance',b.extension_allowance,'spent',b.spent,'remaining',b.initial_allowance+b.extension_allowance-b.spent,'version',b.version) FROM review_budgets b JOIN attempts a ON a.id=b.attempt_id WHERE a.task_id=?1 ORDER BY b.review_kind", &id)?;
+        if let Some(attempt) = task.active_attempt.as_mut() {
+            if let Some(key) = attempt["id"].as_str() {
+                let projection = progression::projection(&connection, key)?;
+                attempt["progression"] = projection;
+            }
+        }
         tasks.push(task);
     }
     let production_role_restrictions = vec![serde_json::json!({
@@ -7514,7 +7602,11 @@ fn reviewer_fresh_route(
                             .get("extension_allowance")
                             .and_then(serde_json::Value::as_i64),
                     )
-                    .is_some_and(|(initial, extension)| initial + extension < 5)
+                    .is_some_and(|(initial, extension)| {
+                        initial
+                            .checked_add(extension)
+                            .is_some_and(|total| total < i64::MAX)
+                    })
         })
     {
         ReviewerFreshRoute::AllowanceExtendable
@@ -8295,17 +8387,18 @@ fn missing_report_requirement(
             ReportRequirement::ImplementerCandidate { plan_hash }
         }
         RoleKind::Explorer => {
-            let id: Option<String> = connection.query_row(
-                "SELECT d.id FROM trip_explorer_decisions d JOIN attempts a ON a.id=d.attempt_id
-                 WHERE d.attempt_id=?1 AND d.role_generation_id=?2 AND d.activated=1
-                   AND d.outcome_json IS NULL AND d.candidate_hash IS a.candidate_hash
-                   AND a.phase IN ('planning','implementation','code_review','checks','final_review')
-                 ORDER BY d.created_at DESC,d.id DESC LIMIT 1",
-                params![attempt_id,generation], |row| row.get(0),
-            ).optional()?;
-            let Some(decision_id) = id else {
+            let Some((decision_id, owner)) = progression::pending_explorer(connection, attempt_id)?
+            else {
                 return Ok(None);
             };
+            if owner.as_deref() != Some(generation)
+                || !matches!(
+                    phase.as_str(),
+                    "planning" | "implementation" | "code_review" | "checks" | "final_review"
+                )
+            {
+                return Ok(None);
+            }
             ReportRequirement::Explorer { decision_id }
         }
         RoleKind::PlanReviewer | RoleKind::CodeReviewer => {
@@ -9822,7 +9915,7 @@ fn continuation_actions(
                                 true,
                                 "The previous review used the last authorized round without producing a verdict. You can allow one more review, then choose Start a fresh session.",
                                 "human", "extend_review_budget",
-                                Some("Allows one additional paid review within the five-review limit. This button does not launch it."),
+                                Some("Allows one additional paid review. This button does not launch it."),
                             ),
                             ReviewerFreshRoute::AllowanceExhausted if same_profile_authority => (
                                 ContinuationActionKind::AuthorizationRequired,
@@ -9830,7 +9923,7 @@ fn continuation_actions(
                                 "This review was already delivered and no reviews are left for a new request.",
                                 "external",
                                 "authorization_required",
-                                Some("The five-review limit has been reached. Keep the task held or choose Cancel; recorded work is preserved."),
+                                Some("The current review allowance is exhausted. Keep the task held or choose Cancel; recorded work is preserved."),
                             ),
                             ReviewerFreshRoute::Stale if same_profile_authority => (
                                 ContinuationActionKind::ReplaceStaleAuthority,
@@ -18335,9 +18428,6 @@ fn validate_task(title: &str, criteria: &[String]) -> Result<()> {
     Ok(())
 }
 
-/// Fresh ordinary review allowances of every new attempt lineage.
-const LINEAGE_REVIEW_BUDGETS: [(&str, i64); 3] = [("plan", 2), ("code", 2), ("final", 1)];
-
 /// The task scope and complete role configuration a new lineage child binds.
 struct LineageScope {
     scope_hash: String,
@@ -18401,7 +18491,7 @@ struct LineageChild<'a> {
 }
 
 /// Stages a rework child and its reserved intent in the caller's transaction:
-/// the child copies the parent's attempt profiles and gets fresh review
+/// the child copies the parent's attempt profiles and inherits unspent review
 /// allowances, and the parent's roles are revoked and asked to stop. The
 /// workspace is materialized later by `prepare_rework`. Returns the child and
 /// intent ids.
@@ -18459,10 +18549,7 @@ fn stage_rework_lineage(
     transaction.execute("INSERT INTO trip_attempt_profiles(attempt_id,role,settings_revision,activation_id,source,profile_json,profile_hash,project_config_revision_id,project_configuration_hash,adapter_name,adapter_hash,capability_id,capability_key,capability_proof_hash,bound_at)
         SELECT ?1,role,settings_revision,activation_id,source,profile_json,profile_hash,project_config_revision_id,project_configuration_hash,adapter_name,adapter_hash,capability_id,capability_key,capability_proof_hash,?2 FROM trip_attempt_profiles WHERE attempt_id=?3",
         params![new_attempt, now, child.parent_attempt_id])?;
-    for (kind, allowance) in LINEAGE_REVIEW_BUDGETS {
-        transaction.execute("INSERT INTO review_budgets(id,attempt_id,review_kind,initial_allowance) VALUES(?1,?2,?3,?4)",
-            params![uuid::Uuid::new_v4().to_string(), new_attempt, kind, allowance])?;
-    }
+    progression::seed(transaction, &new_attempt)?;
     transaction.execute("UPDATE tasks SET lifecycle='in_progress',attention='none',version=version+1,description=description,updated_at=?1 WHERE id=?2", params![now, child.task_id])?;
     transaction.execute(
         "UPDATE attempts SET status='rework_staging',updated_at=?1 WHERE id=?2",
@@ -18574,7 +18661,7 @@ pub(crate) const TERMINAL_REPLAN_FENCES: &[(&str, &str)] = &[
 /// the ledger: the parent's latest review, its single consumed result, the
 /// complete reviewed candidate snapshot, and a closed dedicated recheck when
 /// one exists. The child starts from that candidate as a source only, with no
-/// plan, approval, checks, conformance or accepted snapshot, and fresh
+/// plan, approval, checks, conformance or accepted snapshot, and remaining
 /// allowances. Parent requests, results, budgets, receipts and snapshots are
 /// not changed. Returns the child and its immutable provenance.
 fn stage_terminal_replan(
@@ -18609,7 +18696,10 @@ fn stage_terminal_replan(
                AND t.lifecycle IN ('in_progress','validation')
                AND t.attention IN ('none','needs_input')
                AND a.status IN ('running','needs_input','held')
-               AND ((a.phase='needs_input' AND a.candidate_hash IS NULL) OR ?4)
+               AND ((a.phase='needs_input' AND a.candidate_hash IS NULL) OR ?4
+                 OR (a.phase IN ('implementation','code_review') AND a.candidate_hash IS NULL
+                   AND EXISTS(SELECT 1 FROM review_budgets b WHERE b.attempt_id=a.id
+                     AND b.review_kind='code' AND b.spent>=b.initial_allowance+b.extension_allowance)))
                AND a.id=(SELECT latest.id FROM attempts latest WHERE latest.task_id=t.id
                  ORDER BY latest.created_at DESC,latest.rowid DESC LIMIT 1)",
             params![
@@ -18670,8 +18760,15 @@ fn stage_terminal_replan(
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )
         .optional()?;
+    let exhausted: bool = transaction.query_row(
+        "SELECT EXISTS(SELECT 1 FROM review_budgets WHERE attempt_id=?1 AND review_kind=?2
+           AND spent>=initial_allowance+extension_allowance)",
+        params![request.attempt_id, review_kind],
+        |r| r.get(0),
+    )?;
     match &recheck {
-        None if verdict == "needs_rework" || missing_checks => {}
+        None if verdict == "needs_rework" || missing_checks || exhausted => {}
+        Some((state,_,_,_)) if state=="approved" && review_kind=="final" => {}
         None => bail!("a request_changes verdict leaves the attempt open for repair; only a terminal review can be replanned"),
         Some((state, Some(recheck_request), _, _))
             if state == "closed" && recheck_request == request.review_request_id => {}
@@ -18747,16 +18844,19 @@ fn stage_terminal_replan(
         now,
     )?
     .context("The validated terminal continuation could not freeze knowledge")?;
-    if missing_checks {
+    {
         // A check-only correction can advance the project's active revision
         // while this parent stays frozen. Only the new child takes current
         // settings and ordinary capability proofs. Failure rolls back staging.
         let rebind_root: Option<String> = transaction.query_row(
             "SELECT p.repository_path FROM projects p JOIN tasks t ON t.project_id=p.id
              JOIN trip_project_state ps ON ps.project_id=p.id
-             WHERE t.id=?1 AND EXISTS(SELECT 1 FROM trip_attempt_profiles ap
-               WHERE ap.attempt_id=?2 AND ap.project_config_revision_id!=ps.active_config_revision_id)",
-            params![request.task_id,child], |r|r.get(0)
+             WHERE t.id=?1 AND (EXISTS(SELECT 1 FROM trip_attempt_profiles ap
+               WHERE ap.attempt_id=?2 AND ap.project_config_revision_id!=ps.active_config_revision_id)
+               OR EXISTS(SELECT 1 FROM attempts WHERE id=?3 AND (legacy_migration_required=1
+                 OR workflow_version!=?4 OR workflow_hash!=?5)))",
+            params![request.task_id,child,request.attempt_id,crate::workflow_resources::WORKFLOW_VERSION,
+                crate::workflow_resources::workflow_hash()], |r|r.get(0)
         ).optional()?;
         if let Some(root) = rebind_root {
             let runtime = runtime
@@ -18788,15 +18888,10 @@ fn stage_terminal_replan(
         serde_json::json!({"state":state,"review_request_id":recheck_request,
             "verdict":recheck_verdict,"closed_reason":closed_reason})
     });
-    let child_budgets = LINEAGE_REVIEW_BUDGETS
-        .iter()
-        .map(|(kind, allowance)| {
-            (
-                (*kind).to_owned(),
-                serde_json::json!({"allowance":allowance,"spent":0}),
-            )
-        })
-        .collect::<serde_json::Map<_, _>>();
+    let child_budgets: String = transaction.query_row(
+        "SELECT json_group_object(review_kind,json_object('allowance',initial_allowance+extension_allowance,'spent',spent))
+         FROM review_budgets WHERE attempt_id=?1", [&child], |row| row.get(0))?;
+    let child_budgets: serde_json::Value = serde_json::from_str(&child_budgets)?;
     let parent_budgets: serde_json::Value = serde_json::from_str(&parent_budgets)?;
     let child_profiles: serde_json::Value = serde_json::from_str(&child_profiles)?;
     let detail = serde_json::json!({

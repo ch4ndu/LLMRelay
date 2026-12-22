@@ -29,6 +29,17 @@ Quick and full verification both run `python3 -B scripts/test_provider_compatibi
 release compilation, live service installation and the full Rust suite.
 It cannot issue a release receipt.
 
+### Checking the bundled TRIP policy
+
+The 0.17.0 directory is a local snapshot. Its `source-manifest.json`
+records the upstream base, local changes and exact file hashes. Keep prior
+snapshots intact. Compare the policy in
+`skills/trip-explorer-workflow/assets/progression-policy.json` under that
+directory with the upstream template, the AgentPane workflow definition
+and new task allowances. Run `cargo test --locked --test contracts progression`
+for the decision paths and check the number of matching tests.
+A global skill update leaves the bundled files unchanged.
+
 ### Lesson timing
 
 The full script runs `trip_lesson_binds_only_the_reviewed_freeze_even_after_same_byte_repair`

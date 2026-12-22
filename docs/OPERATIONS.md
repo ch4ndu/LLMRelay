@@ -4,6 +4,32 @@
 
 Examples below use `agentpane` on PATH. You can also use the full path to `bin/agentpane` from the ZIP or `AgentPane.app/Contents/Helpers/agentpane` from the app. Building a development executable is covered in [Building AgentPane](BUILDING.md).
 
+## TRIP decisions from the CLI
+
+Run `agentpane progression inspect --task T` and review the selected
+attempt, outstanding evidence, remaining allowances and available actions.
+Copy the current values into your decision. For example, to grant two
+additional code reviews when that action is available, use a new operation
+ID and the exact version and revision shown by inspection.
+
+```sh
+agentpane progression decide --task T --attempt A --expected-version 12 \
+  --revision REVISION --operation-id UNIQUE_ID --action grant \
+  --gate code_review --additional 2 --note "Allow two more code reviews"
+```
+
+Use `until_approved` with `--delivery-cap` to bound all task review
+deliveries, including those already spent. A grant supplies capacity.
+Review the proposed paid work before choosing `review` or `repair`.
+To finish with exceptions, inspect the latest saved changes before choosing
+`accept` at `acceptance`. Only use `--accept-saved-bytes` if you intend
+to leave later edits out of an isolated workspace result. In the original
+folder use `refresh` and inspect again after changes.
+
+Use `agentpane progression --help` for control options and other actions.
+If a response is lost, retry only the identical command and operation ID.
+If the evidence changed, inspect again and make a new decision.
+
 ## Review a saved result
 
 Open the task from the board, select **Changes** and choose **View changes**
@@ -753,8 +779,8 @@ authorize a replacement or bypass an approval.
 | Role, candidate, configuration, hook trust, native history or invocation provenance changed | Review the current role authority or prepare corrected verification. Old approval evidence cannot be reused as replacement authority. |
 | Resume or review authority already spent | New explicit authorization is required; AgentPane cannot reset the allowance. Unknown permanent rejections remain terminal with their reason. |
 | Reviewer exited without a verdict | A known conversation offers **Resume the stopped session**. If no resumable conversation was established, the service measures the current profile and records recovery without starting another agent. The delivered review remains spent. |
-| Failed reviewer has used its authorized rounds, below the five-review limit | **Allow one more paid code review** or **Allow one more paid plan review** adds exactly one authorized round. It does not launch an agent; refresh and use **Start a fresh session** only when the exact recovery binding qualifies. |
-| Saved candidate needs code review after all five ordinary reviews were spent | The task explains **Code review limit reached**. Continue, Run next and Retry cannot add a sixth review. Leave the candidate held for inspection or use **Cancel**, which preserves recorded work and history. The dedicated final-repair recheck retains its separate receipt rules. |
+| Reviewer has used the authorized rounds | Open **Decisions** and inspect [review choices](WORKFLOWS.md#review-choices). Extend the allowance or change the task review limit before requesting further review. A retry cannot add capacity. |
+| Saved work is ready but a reviewer rejected it or never answered | Resolve pending delivery or session recovery first. Inspect the saved revision, retire a settled unanswered request if offered, then choose repair, replan or acceptance with the recorded exceptions. A delivered call stays charged. |
 | Interrupted installation or uncertain workspace creation | Open project/task recovery and follow its journal or reservation action; see [project recovery](PROJECT_SETUP.md#interrupted-setup-and-workspace-recovery). |
 | Workspace preparation refused to overwrite changed workflow or guidance files | The task explains which case applies. A guidance file that differs from the commit can be restored and the reservation retried. Workflow files changed again after setup cannot be fixed by retrying, because the workspace always starts from the recorded commit: choose **Check workspace and cancel reservation** (this cancels the task), commit the changes, choose **Review folder change…**, then create the task again. The failed reservation stays recorded. |
 | Service cannot prove process exit | Resolve exact process ownership before resuming or replacing work. A quiet terminal is not proof of exit. |

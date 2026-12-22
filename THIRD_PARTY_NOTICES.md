@@ -2,11 +2,14 @@
 
 AgentPane uses the Rust dependencies pinned in `Cargo.lock`.
 
-The current TRIP Explorer package in `resources/trip-explorer/0.16.0/` contains
-verbatim templates, runtime scripts and the adaptation contract from the local
-`trip-explorer-workflow` checkout at `3a5a25066b800dfe1baf3de7a19c6e7d085618ff`.
-The source manifest records the SHA-256 of each file. AgentPane maintains its
-own workflow definition and transport overlay separately.
+The local TRIP Explorer 0.17.0 development snapshot in
+`resources/trip-explorer/0.17.0/` contains verbatim templates, runtime scripts
+and the adaptation contract from `trip-explorer-workflow` with local changes
+on top of `47a05f5b88ea1e3491abee1195a24b369ff64bd8`. Its source manifest
+identifies the local inventory and pins each included file by SHA-256.
+The earlier 0.16.0 snapshot came from
+`3a5a25066b800dfe1baf3de7a19c6e7d085618ff`. AgentPane maintains its
+workflow definition and transport overlay separately.
 
 The TRIP Explorer skills, references, and optional helper scripts bundled under `resources/trip-explorer/0.9.0/` come from the selected local `trip-explorer-workflow` v0.9.0 checkout. That checkout contained local changes, so the bundled content hashes identify the snapshot; the upstream Git commit alone does not. These resources are preserved verbatim. AgentPane's transport and enforcement overlay is maintained separately in `resources/prompts/trip-overlay.md` and `resources/workflows/trip-explorer-0.9.0-agentpane-1.json`. The selected source checkout did not include a license file; this notice does not assign a license to its contents.
 

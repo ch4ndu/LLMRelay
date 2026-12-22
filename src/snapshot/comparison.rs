@@ -40,13 +40,15 @@ pub(crate) struct Request {
 // Single agent keeps its candidate on acceptance. TRIP freezes a separate
 // accepted snapshot and older TRIP attempts have no workflow_run_bindings row.
 // ?5 requires the additional acceptance and isolation checks for both exports.
-const CURRENT: &str = "
+macro_rules! inventory_sql {
+    () => {
+        "
     SELECT s.manifest_json, p.repository_identity, a.base_revision,
            b.id AS baseline_id, b.manifest_hash, b.manifest_json,
            CASE WHEN a.parent_attempt_id IS NULL AND COALESCE(run.family,'trip')='trip'
                      AND json_extract(w.policy_json,'$.kind')='activated_project'
                      AND b.id IS NULL THEN w.policy_json END,
-           p.repository_path, w.policy_json
+           p.repository_path, w.policy_json, w.id, a.candidate_hash
     FROM tasks t JOIN projects p ON p.id=t.project_id
     JOIN attempts a ON a.task_id=t.id
     JOIN workspaces w ON w.attempt_id=a.id AND w.repository_identity=p.repository_identity
@@ -57,7 +59,7 @@ const CURRENT: &str = "
        AND b.kind='baseline' AND b.complete=1
        AND b.attempt_id IN (SELECT id FROM attempts WHERE task_id=t.id)
     WHERE t.id=?1 AND a.id=?2 AND s.id=?3 AND s.manifest_hash=?4 AND s.complete=1
-      AND s.manifest_hash=a.candidate_hash AND s.original_base=a.base_revision
+      AND s.original_base=a.base_revision
       AND (?6 IS NULL OR p.id=?6)
       AND (?5=0 OR (
           t.lifecycle='done' AND a.status='done' AND a.human_acceptance_at IS NOT NULL
@@ -79,7 +81,30 @@ const CURRENT: &str = "
                           ORDER BY created_at DESC,rowid DESC LIMIT 1))
           WHEN a.accepted_snapshot_id IS NOT NULL THEN
               s.kind='accepted' AND s.id=a.accepted_snapshot_id
-          ELSE s.kind='candidate' END";
+          ELSE s.kind='candidate' END"
+    };
+}
+
+const CURRENT: &str = concat!(inventory_sql!(), " AND s.manifest_hash=a.candidate_hash");
+
+// Only inspection may recover a cleared pointer. The selected snapshot row
+// supplies both the id and hash checked against the request in inventory_sql.
+fn comparison_sql() -> String {
+    let projected = crate::workflow::progression::PROJECTED_CANDIDATE;
+    format!(
+        "{} AND (s.manifest_hash=a.candidate_hash OR (
+           a.candidate_hash IS NULL AND a.accepted_snapshot_id IS NULL
+           AND COALESCE(run.family,'trip')='trip' AND COALESCE(sel.family,'trip')='trip'
+           AND t.archived_at IS NULL AND t.lifecycle IN ('in_progress','validation','awaiting_review')
+           AND a.status IN ('held','needs_input','running')
+           AND s.kind='candidate' AND w.state='ready' AND w.base_revision=a.base_revision
+           AND s.workspace_hash=s.manifest_hash AND s.snapshot_base=s.candidate_head
+           AND s.candidate_head=json_extract(s.manifest_json,'$.candidate_head')
+           AND EXISTS(SELECT 1 FROM sqlite_schema WHERE name='trip_progression_decisions')
+           AND s.id=json_extract(({projected}),'$.snapshot_id')))",
+        inventory_sql!()
+    )
+}
 
 struct LessonInventory {
     repository: String,
@@ -407,8 +432,10 @@ pub(crate) fn read(store: &Store, artifacts: &Path, request: Request, view: View
         export,
         request.project_id
     ];
-    let (raw, repository, base, original, policy) =
-        store.lock()?.query_row(CURRENT, args, |row| {
+    let comparison = (view == View::Comparison).then(comparison_sql);
+    let sql = comparison.as_deref().unwrap_or(CURRENT);
+    let (raw, repository, base, original, policy, workspace_id, active_hash, workspace_policy) =
+        store.lock()?.query_row(sql, args, |row| {
             let original = match row.get::<_, Option<String>>(3)? {
                 Some(id) => Some((id, row.get::<_, String>(4)?, row.get::<_, String>(5)?)),
                 None => None,
@@ -419,6 +446,9 @@ pub(crate) fn read(store: &Store, artifacts: &Path, request: Request, view: View
                 row.get::<_, String>(2)?,
                 original,
                 row.get::<_, Option<String>>(6)?,
+                row.get::<_, String>(9)?,
+                row.get::<_, Option<String>>(10)?,
+                row.get::<_, String>(8)?,
             ))
         })?;
     let candidate = manifest(
@@ -438,7 +468,7 @@ pub(crate) fn read(store: &Store, artifacts: &Path, request: Request, view: View
             response["baseline"] = json!(id);
             Some(review)
         }
-        View::Comparison if request.index.is_none() => {
+        View::Comparison if request.index.is_none() && active_hash.is_some() => {
             if let Some(review) = previous_review(&*store.lock()?, &request, &repository, false)? {
                 response["review_snapshot_id"] = json!(review.id);
             }
@@ -492,12 +522,12 @@ pub(crate) fn read(store: &Store, artifacts: &Path, request: Request, view: View
             "Not isolated"
         );
         accepted_files(artifacts, &candidate, &request, &mut response)?;
-    } else if let Some((id, hash, raw)) = original {
+    } else if let Some((id, hash, raw)) = &original {
         ensure!(
             candidate.baseline_snapshot_id.as_deref() == Some(id.as_str()),
             "Incorrect baseline"
         );
-        let baseline = manifest(&id, &raw, &hash, &repository)?;
+        let baseline = manifest(id, raw, hash, &repository)?;
         visit(&mut main_changes(&baseline, &candidate, request.index)?)?;
     } else {
         ensure!(candidate.baseline_snapshot_id.is_none(), "Missing baseline");
@@ -517,12 +547,20 @@ pub(crate) fn read(store: &Store, artifacts: &Path, request: Request, view: View
     // The store lock is released during filesystem and Git reads.
     let db = store.lock()?;
     ensure!(
-        db.query_row(CURRENT, args, |row| {
+        db.query_row(sql, args, |row| {
+            let baseline = match row.get::<_, Option<String>>(3)? {
+                Some(id) => Some((id, row.get::<_, String>(4)?, row.get::<_, String>(5)?)),
+                None => None,
+            };
             Ok(
                 row.get_ref(0)? == rusqlite::types::ValueRef::Text(raw.as_bytes())
                     && row.get::<_, String>(1)? == repository
                     && row.get::<_, String>(2)? == base
-                    && row.get::<_, Option<String>>(6)? == policy,
+                    && baseline == original
+                    && row.get::<_, Option<String>>(6)? == policy
+                    && row.get::<_, String>(8)? == workspace_policy
+                    && row.get::<_, String>(9)? == workspace_id
+                    && row.get::<_, Option<String>>(10)? == active_hash,
             )
         })?,
         "Candidate changed"
@@ -968,4 +1006,55 @@ fn saved_bytes(artifacts: &Path, id: &str, entry: &SnapshotEntry) -> Result<Vec<
         "Snapshot hash mismatch"
     );
     Ok(data)
+}
+
+#[cfg(test)]
+#[test]
+fn snapshot_diff_cleared_trip_pointer_only_inspects_latest_saved_candidate() -> Result<()> {
+    let (root, app, _, _) = crate::server::web_operation_tests::server_test_application();
+    let db = app.store.lock()?;
+    db.execute_batch(
+        "UPDATE attempts SET phase='needs_input',candidate_hash=NULL WHERE id='attempt';
+         INSERT INTO workspaces(id,attempt_id,repository_identity,path,base_revision,worktree_head,
+            policy_json,state,created_at,updated_at)
+         VALUES('w','attempt','server-boundary-project','unused','base','base','{}','ready','now','now');
+         INSERT INTO snapshots(id,attempt_id,kind,snapshot_base,manifest_hash,manifest_json,complete,
+            created_at,original_base,candidate_head,workspace_id,workspace_hash)
+         VALUES('old','attempt','candidate','base','first','{\"candidate_head\":\"base\"}',1,'now','base','base','w','first'),
+               ('new','attempt','candidate','base','second','{\"candidate_head\":\"base\"}',1,'now','base','base','w','second');",
+    )?;
+    let comparison = comparison_sql();
+    let matches = |sql: &str, id: &str, hash: &str| -> Result<bool> {
+        Ok(db
+            .query_row(
+                sql,
+                params!["task", "attempt", id, hash, false, Option::<String>::None],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some())
+    };
+    assert!(matches(&comparison, "new", "second")?);
+    assert!(!matches(CURRENT, "new", "second")?);
+    assert!(!matches(&comparison, "old", "first")?);
+    assert!(!matches(&comparison, "new", "first")?);
+    db.execute(
+        "UPDATE snapshots SET workspace_hash='changed' WHERE id='new'",
+        [],
+    )?;
+    assert!(!matches(&comparison, "new", "second")?);
+    assert!(!matches(&comparison, "old", "first")?);
+    // A new publication can reuse an older immutable snapshot.
+    db.execute(
+        "INSERT INTO freeze_intents(id,attempt_id,kind,state,result_snapshot_id,created_at,updated_at)
+         VALUES('republished','attempt','candidate','complete','old','now','now')",
+        [],
+    )?;
+    assert!(matches(&comparison, "old", "first")?);
+    db.execute("UPDATE attempts SET candidate_hash='different'", [])?;
+    assert!(!matches(&comparison, "old", "first")?);
+    drop(db);
+    drop(app);
+    std::fs::remove_dir_all(root)?;
+    Ok(())
 }

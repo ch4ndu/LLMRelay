@@ -1,6 +1,8 @@
 import Foundation
 import SwiftUI
 
+let tripReviewTerms = "New TRIP tasks include up to five automatic plan reviews, five code reviews and one fresh final review. Approval stops each review sequence. One final repair includes a retained recheck and a fresh final follow-up. These calls can use credits. Later runs share unused allowances. Review limits and exceptions in Decisions."
+
 func taskAccessIssue(main: Bool, providers: [String]) -> String? {
     if main {
         return "Original folder edits take effect immediately and need the usual prompts. Choose Separate workspace for full access."
@@ -154,6 +156,7 @@ extension PreparationScope {
             "Starts when eligible, even in Manual mode. Work, checks, resumes and reviewer-requested repairs can use credits without asking again.",
             "Separate workspace · " + access["folder"].text,
             usesClaude ? "Before stepping away, check folder trust in Claude Code. The team’s test folder can be different from this project.\nProject · " + project["repository_path"].text : "",
+            writer == nil ? tripReviewTerms : "",
             authority + " Agents can run commands within their existing restrictions. The Mac and provider still control network access.",
             "Pause or revoke access on the task. Access ends at review or cancellation. You decide whether to accept, apply or publish changes.",
             "Open Needs you for failed checks or Watch for folder trust and hook prompts. Sign in through your usual CLI. Your Mac or organization may require approval when work starts.",
@@ -193,6 +196,7 @@ extension PreparationScope {
         } else {
             effects += "\n\nWork starts in a separate copy of the saved commit. Local edits stay in the original folder."
         }
+        if writer == nil { effects += "\n\n" + tripReviewTerms }
         if let notice = roles["manager"]?.managerWatchNotice { effects += "\n\n" + notice }
         let grant = PreparationGrant("queue", "Queue task", task["title"].text + "\n\n" + effects)
         return .send(PreparationCommand("queue", "Queuing task", command, grant: grant) { response in

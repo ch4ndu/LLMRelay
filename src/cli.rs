@@ -46,6 +46,8 @@ enum Command {
     Capability(CapabilityArgs),
     /// Submit a HumanCommand JSON object from a file or standard input.
     Apply(ApplyArgs),
+    /// Inspect TRIP evidence and decide how a task should proceed.
+    Progression(ProgressionArgs),
     /// Single agent setup, task selection and result decisions.
     Workflow(WorkflowArgs),
     /// Show workspace state or recovery details for one task.
@@ -423,6 +425,116 @@ struct ApplyArgs {
     data_dir: Option<PathBuf>,
     #[arg(long)]
     file: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+#[command(
+    after_help = "Inspect first. Check actions, potential_paid_work, evidence and remaining allowances.
+Use only an offered action and gate together. Copy the attempt, version and revision exactly.
+Use a new operation ID per decision. After a lost response inspect before retrying.
+Replay only with the original ID and identical arguments.
+
+Examples (replace IDs and revision with inspected values)
+  agentpane progression inspect --task T
+  agentpane progression decide --task T --attempt A --expected-version 12 --revision HASH --operation-id op1 --action grant --gate code_review --additional 2 --note 'Allow two more reviews'
+  agentpane progression decide --task T --attempt A --expected-version 12 --revision HASH --operation-id op2 --action waive --gate checks --note 'Accept the listed check gaps'
+  agentpane progression control --task T --expected-version 12 --operation-id op3 --action pause_now"
+)]
+struct ProgressionArgs {
+    #[arg(long, global = true)]
+    data_dir: Option<PathBuf>,
+    #[command(subcommand)]
+    command: ProgressionCommand,
+}
+
+#[derive(Debug, Subcommand)]
+enum ProgressionCommand {
+    /// Print the saved evidence, allowances, decisions and currently offered choices as JSON.
+    Inspect {
+        #[arg(long)]
+        task: String,
+    },
+    /// Confirm one decision against the exact inspected evidence.
+    #[command(
+        after_help = "Choose an action and gate listed together by progression inspect.
+grant requires --additional. until_approved requires --delivery-cap. Both grant capacity only.
+set_cap sets the task limit with --delivery-cap. revoke removes unused extra rounds.
+review resumes a review. repair continues corrections and review. Both may incur charges.
+waive skips only the selected gate and preserves verdicts. File changes need separate authority.
+accept ends the task with any remaining exceptions and preserves missing evidence.
+refresh saves changed Main files for inspection. retire resolves an outstanding request
+and keeps any delivery charge. adopt opts into current policy under unchanged identity.
+replan carries saved files and remaining allowances into linked planning and may incur charges.
+fresh_plan returns to backlog without copying prior files. Queue separately to start."
+    )]
+    Decide(ProgressionDecision),
+    /// Request a task pause or cancellation at the inspected task version.
+    Control {
+        #[command(flatten)]
+        target: ProgressionTarget,
+        #[arg(long, value_parser = ["pause_now", "pause_after_role", "cancel"])]
+        action: String,
+    },
+}
+
+#[derive(Debug, Args)]
+struct ProgressionTarget {
+    #[arg(long)]
+    task: String,
+    #[arg(long)]
+    expected_version: i64,
+    /// Unique request ID. Reuse only for an identical retry.
+    #[arg(long)]
+    operation_id: String,
+}
+
+#[derive(Debug, Args)]
+struct ProgressionDecision {
+    #[command(flatten)]
+    target: ProgressionTarget,
+    #[arg(long)]
+    attempt: String,
+    /// Exact revision returned by inspect.
+    #[arg(long)]
+    revision: String,
+    #[arg(long, value_parser = ["grant", "until_approved", "revoke", "set_cap", "review",
+        "repair", "waive", "accept", "refresh", "retire", "replan", "fresh_plan", "adopt"])]
+    action: String,
+    #[arg(long, value_parser = ["exploration", "planning", "plan_review", "code_review",
+        "checks", "final_review", "final_repair", "manager_handoff", "acceptance"])]
+    gate: String,
+    /// Extra paid rounds for grant, review, repair or replan (plan reviews for replan).
+    #[arg(long, required_if_eq("action", "grant"), value_parser = clap::value_parser!(i64).range(1..))]
+    additional: Option<i64>,
+    /// Set the absolute task review delivery limit across attempts, including ambiguous deliveries,
+    /// rechecks and final reviews. This does not limit writer calls or dollars.
+    #[arg(long, required_if_eq_any([("action", "until_approved"), ("action", "set_cap")]),
+        value_parser = clap::value_parser!(i64).range(1..))]
+    delivery_cap: Option<i64>,
+    /// Confirm accept or replan from saved bytes despite later isolated workspace edits.
+    #[arg(long)]
+    accept_saved_bytes: bool,
+    /// Explain the authorization or exceptions (1 to 4096 bytes).
+    #[arg(long)]
+    note: String,
+}
+
+impl ProgressionDecision {
+    fn into_command(self) -> HumanCommand {
+        HumanCommand::Progression {
+            operation_id: self.target.operation_id,
+            task_id: self.target.task,
+            expected_version: self.target.expected_version,
+            attempt_id: self.attempt,
+            revision: self.revision,
+            action: self.action,
+            gate: self.gate,
+            additional: self.additional.unwrap_or(0),
+            delivery_cap: self.delivery_cap,
+            accept_saved_bytes: self.accept_saved_bytes,
+            note: self.note,
+        }
+    }
 }
 
 #[derive(Debug, Args)]
@@ -1288,6 +1400,7 @@ pub async fn run(cli: Cli) -> Result<()> {
         Command::History(args) => run_history(args).await,
         Command::Capability(args) => run_capability(args).await,
         Command::Apply(args) => run_apply(args).await,
+        Command::Progression(args) => run_progression(args).await,
         Command::Workflow(args) => run_workflow(args).await,
         Command::State(args) => {
             let request = match args.task {
@@ -2567,6 +2680,44 @@ async fn run_attach(args: AttachArgs) -> Result<()> {
     }
 }
 
+fn task_progression<'a>(
+    state: &'a serde_json::Value,
+    task_id: &str,
+) -> Result<&'a serde_json::Value> {
+    let task = state["tasks"]
+        .as_array()
+        .context("Missing task list in service response")?
+        .iter()
+        .find(|task| task["id"] == task_id)
+        .context("Task not found. Check the task ID and instance.")?;
+    let view = &task["active_attempt"]["progression"];
+    if !view.is_object() || view["task_id"] != task_id {
+        bail!("No matching TRIP progression is available. Check the attempt in agentpane state.")
+    }
+    Ok(view)
+}
+
+async fn run_progression(args: ProgressionArgs) -> Result<()> {
+    let paths = InstancePaths::resolve(args.data_dir)?;
+    let command = match args.command {
+        ProgressionCommand::Inspect { task } => {
+            let state = control::request(&paths.control_socket, &ControlRequest::State).await?;
+            let view = task_progression(&state.result, &task)?;
+            println!("{}", serde_json::to_string_pretty(view)?);
+            return Ok(());
+        }
+        ProgressionCommand::Decide(decision) => decision.into_command(),
+        ProgressionCommand::Control { target, action } => HumanCommand::Control {
+            operation_id: target.operation_id,
+            task_id: target.task,
+            expected_version: target.expected_version,
+            action,
+            payload: serde_json::json!({}),
+        },
+    };
+    print_control(&paths, ControlRequest::HumanCommand { command }).await
+}
+
 async fn run_apply(args: ApplyArgs) -> Result<()> {
     let mut input = String::new();
     if let Some(path) = args.file {
@@ -3245,6 +3396,56 @@ fn env_path(name: &str) -> Result<PathBuf> {
     Ok(PathBuf::from(
         std::env::var_os(name).with_context(|| format!("{name} is not set"))?,
     ))
+}
+
+#[cfg(test)]
+mod progression_tests {
+    use super::{task_progression, Cli, Command, ProgressionCommand};
+    use clap::Parser;
+    use serde_json::json;
+
+    #[test]
+    fn inspect_selects_only_the_requested_projection() {
+        let view = json!({"task_id":"T","revision":"seen","actions":[]});
+        let state = json!({"tasks":[
+            {"id":"other","active_attempt":{"progression":null}},
+            {"id":"T","active_attempt":{"progression":view}}
+        ]});
+        assert_eq!(task_progression(&state, "T").unwrap(), &view);
+        assert!(task_progression(&state, "other").is_err());
+        assert!(task_progression(&state, "missing").is_err());
+    }
+
+    #[test]
+    fn decision_preserves_operator_revision_and_explicit_paid_scope() {
+        let parse = |options: &str| {
+            Cli::try_parse_from(
+                "agentpane progression decide --task T --attempt A --expected-version 12 \
+                 --operation-id op --gate code_review --note reason"
+                    .split_whitespace()
+                    .chain(options.split_whitespace()),
+            )
+        };
+        assert!(parse("--action review").is_err());
+        assert!(parse("--revision seen --action grant").is_err());
+        assert!(parse("--revision seen --action until_approved").is_err());
+        assert!(parse("--revision seen --action grant --additional 0").is_err());
+        let cli = parse("--revision seen --action repair --additional 2 --delivery-cap 9").unwrap();
+        let Command::Progression(args) = cli.command else {
+            panic!("expected progression")
+        };
+        let ProgressionCommand::Decide(decision) = args.command else {
+            panic!("expected decision")
+        };
+        assert_eq!(
+            serde_json::to_value(decision.into_command()).unwrap(),
+            json!({
+                "kind":"progression","task_id":"T","attempt_id":"A","expected_version":12,
+                "operation_id":"op","revision":"seen","gate":"code_review","action":"repair",
+                "additional":2,"delivery_cap":9,"accept_saved_bytes":false,"note":"reason"
+            })
+        );
+    }
 }
 
 #[cfg(test)]

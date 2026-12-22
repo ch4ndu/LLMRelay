@@ -783,7 +783,8 @@ private struct RestartRow: Identifiable {
     let action: J
     var id: String { candidate["session_id"].text }
     let current: Bool
-    var resumable: Bool { action["kind"] == "exact_resume" && action["operation"] == "restart_resume" }
+    var resumeLimit: String? { current ? task.reviewerResumeLimit(for: session) : nil }
+    var resumable: Bool { action["kind"] == "exact_resume" && action["operation"] == "restart_resume" && resumeLimit == nil }
     var selectionKey: J {
         ["binding": action["binding"], "transcript_epoch": session["transcript_epoch"],
          "project": project["display_name"], "path": project["repository_path"],
@@ -1099,7 +1100,9 @@ private struct RestartPanel: View {
         Divider()
         Text(verbatim: [project["display_name"].text, task["title"].text, session["role"].words, entry["classification"].words]
             .filter { !$0.isEmpty }.joined(separator: " · ")).font(.headline)
-        if entry["can_resume_now"].flag {
+        if entry["can_resume_now"].flag, let issue = task.reviewerResumeLimit(for: session) {
+            Text(verbatim: issue)
+        } else if entry["can_resume_now"].flag {
             Text("Eligible for a new check. Review the restart list before requesting resume.")
         } else if entry["could_resume_after_confirmed_shutdown"].flag {
             Text("This session must stop first. Wait for a confirmed shutdown and check again after restart.")
@@ -1137,7 +1140,9 @@ private struct RestartPanel: View {
                 }
             }
             Text(verbatim: row.project["repository_path"].text).font(.callout).textSelection(.enabled)
-            if row.resumable {
+            if let issue = row.resumeLimit, row.candidate["state"].oneOf("parked", "failed") {
+                Text(verbatim: issue)
+            } else if row.resumable {
                 Text("Eligible for another check. Resume continues this session with its original provider.")
             } else if row.candidate["state"] == "skipped" {
                 Text("This skipped session can’t resume. If it still blocks work, see the recovery instructions for stale sessions in Operations.")
@@ -1626,10 +1631,12 @@ private struct RecoveryPanel: View {
                         RecoveryRecord(model: model, task: task, record: record, target: target)
                             .id([record.id, record["updated_at"].text, task["version"].metric, record["attempt_id"].text])
                     }
-                    if target.isNull {
-                        ReplanPanel(model: model, task: task)
-                            .id([task.id, task["version"].metric, task["active_attempt"].id,
-                                 task["active_attempt"]["content_revision"].text])
+                    let progression = task["active_attempt"]["progression"]
+                    if !progression.isNull {
+                        DiagnosticCard(title: "TRIP decisions", symbol: "list.bullet") {
+                            ProgressionSummary(view: progression)
+                            Text("Open Decisions to inspect saved files, change limits or choose an available action.")
+                        }
                     }
                 }
                 if target.isNull { ProviderFailures(model: model) }
@@ -2139,155 +2146,6 @@ private struct ProviderFailures: View {
             case "already_released": model.showError("The hold was already released. Nothing changed.")
             default: model.showError("This hold was superseded. Nothing changed.")
             }
-        })
-    }
-}
-
-@MainActor
-private struct ReplanPanel: View {
-    @ObservedObject var model: DesktopModel
-    let task: J
-    @State private var reason = ""
-    private var attempt: J { task["active_attempt"] }
-    private var review: J { task["reviews"].items.last ?? .null }
-    private var session: J { model.state["active_sessions"].named(review["session_id"].text) }
-    private var report: J { session["latest_invocation_report"] }
-    private var snapshot: J {
-        task["snapshots"].items.last {
-            $0["attempt_id"] == attempt["id"] && $0["kind"] == "candidate"
-                && $0["manifest_hash"] == review["candidate_hash"] && $0["complete"].asserted
-        } ?? .null
-    }
-    private var missingChecks: Bool {
-        attempt["phase"] == "checks" && attempt["status"] == "needs_input" && task["attention"] == "needs_input"
-            && attempt["candidate_hash"].recorded && !model.state["trip_task_verification"].items.contains {
-                $0["attempt_id"] == attempt["id"] && $0["required"].asserted
-            }
-    }
-    private var terminal: Bool {
-        attempt["phase"] == "needs_input" && attempt["candidate_hash"].isNull
-            && ["code", "final"].contains(review["kind"].text)
-            && (review["verdict"] == "needs_rework" || (review["kind"] == "code"
-                && review["verdict"] == "request_changes" && attempt["final_repair_round"] == 1))
-    }
-    private var matches: Bool {
-        guard review["id"].recorded, review["candidate_hash"].recorded, snapshot["id"].recorded,
-              review["delivery_state"] == "finished" else { return false }
-        if missingChecks {
-            return review["kind"] == "code" && review["verdict"] == "approved"
-                && review["candidate_hash"] == attempt["candidate_hash"]
-        }
-        return terminal && session["task_id"] == task["id"] && session["attempt_id"] == attempt["id"]
-            && session.agrees(with: review, on: "role_generation_id")
-            && report["consumed_at"].recorded && report["id"].recorded && report["outcome"] == review["verdict"]
-    }
-
-    private var held: Bool {
-        let state = model.state
-        let pendingControl = state["controls"].items.contains { control in
-            guard control["attempt_id"] == attempt["id"] else { return false }
-            switch control["kind"].text {
-            case "transition_proposal": return false
-            case "manager_stop", "manager_change":
-                return !["finished", "cancelled", "superseded", "rejected"].contains(control["state"].text)
-            default: return ["requested", "draining", "held", "recovery_required"].contains(control["state"].text)
-            }
-        }
-        if pendingControl || state["switches"].items.contains(where: {
-            $0["attempt_id"] == attempt["id"] && !["dispatched", "completed", "cancelled", "rejected", "superseded"].contains($0["state"].text)
-        }) { return true }
-        return state["recovery"].items.contains { $0["attempt_id"] == attempt["id"] && $0["state"] == "attention_required" }
-            || state["restart_candidates"].items.contains {
-                $0["attempt_id"] == attempt["id"] && !["resumed", "released_fresh_dispatch", "cancelled"].contains($0["state"].text)
-            } || state["active_sessions"].items.contains {
-                $0["attempt_id"] == attempt["id"] && (!$0["provider_failure_holds"].items.isEmpty ||
-                    ($0["role"] == "implementer" && ["launch_reserved", "running", "stopping"].contains($0["generation_status"].text)))
-            }
-    }
-
-    var body: some View {
-        if !task["archived"].flag, !model.state.retiredExecution(for: task),
-           task["workflow"].isNull || task["workflow"]["family"] == "trip",
-           ["in_progress", "validation"].contains(task["lifecycle"].text), ["needs_input", "none"].contains(task["attention"].text),
-           ["needs_input", "running", "held"].contains(attempt["status"].text), !attempt.id.isEmpty,
-           attempt["accepted_snapshot_id"].isNull, !attempt["legacy_migration_required"].asserted, missingChecks || terminal {
-            DiagnosticCard(title: "Request a new plan", symbol: "list.bullet") {
-                VStack(alignment: .leading, spacing: 7) {
-                    Text(missingChecks ? "The reviewed candidate has no required check. Configure a check in Projects if necessary." :
-                            "The latest review ended this attempt without approval.")
-                    Text(verbatim: review["feedback"].text).textSelection(.enabled)
-                    Text("A new run starts from the reviewed changes once the previous agents stop. It needs a new plan, checks and approvals and may use provider quota.")
-                    DiagnosticDetails("Review " + review.id, "Candidate " + review["candidate_hash"].text,
-                                      "Snapshot " + snapshot.id, missingChecks ? "" : "Result " + report.id)
-                    if !matches {
-                        Text("The exact review evidence is unavailable. Refresh recovery and check History.")
-                    } else if held {
-                        Text("Resolve recovery, restart and provider holds. Wait for pending controls, role changes and implementation work to finish.")
-                    } else {
-                        let reviewedReport = report
-                        Text("Why do you need a new plan?").font(.headline)
-                        TextField("Reason for a new plan", text: $reason)
-                            .protectEdits(model, name: "planning note", when: !reason.isEmpty)
-                        if reason.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                            Text("Enter a reason before requesting a new plan.").font(.callout)
-                        }
-                        if reason.utf8.count > 4096 { Text("Shorten the reason to 4 KiB or less.") }
-                        Button("Request a new plan…") { submit(review: review, snapshot: snapshot, report: reviewedReport) }
-                            .desktopAction(.primary)
-                            .disabled(reason.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                                      || reason.utf8.count > 4096 || model.pending != nil)
-                    }
-                }.frame(maxWidth: .infinity, alignment: .leading)
-            }
-        }
-    }
-
-    private func submit(review: J, snapshot: J, report: J) {
-        let reason = self.reason.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard task == model.task, !model.state.retiredExecution(for: task), matches, !held,
-              review == self.review, snapshot == self.snapshot, report == self.report,
-              !reason.isEmpty, reason.utf8.count <= 4096, let version = task["version"].number, version < Int64.max
-        else { return model.changedSelection() }
-        let missing = missingChecks
-        var command: J = ["kind": missing ? "replan_missing_checks" : "replan_after_terminal_review",
-                          "operation_id": .string(UUID().uuidString), "expected_version": task["version"],
-                          "task_id": task["id"], "attempt_id": attempt["id"], "candidate_hash": review["candidate_hash"],
-                          "reason": .string(reason)]
-        if !missing {
-            command["review_request_id"] = review["id"]
-            command["role_result_id"] = report["id"]
-            command["snapshot_id"] = snapshot["id"]
-        }
-        let detail = """
-        Request a new plan and stop the previous agents. The changes stay unaccepted. No approval carries over. Planning may use provider quota.
-        \(model.project["display_name"].text) · \(task["title"].text) · Ticket \(task.id) · Version \(version)
-        Run \(attempt.id) · Review \(review.id)
-        Candidate \(review["candidate_hash"].text)
-        Snapshot \(snapshot.id)\(missing ? "" : " · Result " + report.id)
-
-        \(reason)
-        """
-        model.submit("/api/command", body: command, confirm: "Request a new plan", detail: detail, validate: { reply in
-            let result = reply["result"], info = result["detail"]
-            guard result["entity_kind"] == "attempt" else { return false }
-            if result["state"] == "knowledge_hold" {
-                return result["entity_id"] == attempt["id"] && result["version"] == task["version"] && info["state"] == "knowledge_hold"
-            }
-            let verdict = info["terminal_review"]
-            guard result["state"] == "replan_created_pending_quiescence", result["version"].number == version + 1,
-                  info["intent_id"].recorded, info["reason"].text == reason,
-                  result["entity_id"] != attempt["id"], info["child_attempt_id"] == result["entity_id"],
-                  info["parent_attempt_id"] == attempt["id"], info["candidate_hash"] == review["candidate_hash"],
-                  info["source_snapshot_id"] == snapshot["id"], info["missing_required_checks"] == .bool(missing),
-                  info["plan_approval_carried"] == false, info["accepted_authority_inherited"] == false else { return false }
-            return verdict["review_request_id"] == review["id"] && verdict["review_kind"] == review["kind"]
-                && verdict["verdict"] == review["verdict"] && verdict["role_result_id"].recorded
-                && (missing || verdict["role_result_id"] == report["id"])
-        }, onSuccess: { reply in
-            if reply["result"]["state"] != "knowledge_hold" { self.reason = "" }
-            model.showError(reply["result"]["state"] == "knowledge_hold"
-                ? "The new run is paused. Review the selected project knowledge in Automation."
-                : "Planning requested. Check Sessions to see when the previous agents stop.")
         })
     }
 }

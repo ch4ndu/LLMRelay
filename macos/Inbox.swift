@@ -178,8 +178,10 @@ struct AllProjects: View {
                         .frame(maxWidth: 140, alignment: .leading).foregroundColor(.secondary)
                     Text(verbatim: ticket.task["title"].text).fontWeight(.semibold).lineLimit(2)
                     Spacer()
-                    Label(ticket.status, systemImage: ticket.statusSymbol).font(.callout.weight(.medium))
-                        .foregroundColor(ticket.statusColor).lineLimit(2).frame(maxWidth: 190, alignment: .trailing)
+                    let outcome = ticket.task["active_attempt"]["progression"]
+                    Label(outcome.acceptanceLabel ?? ticket.status, systemImage: outcome.exceptionAccepted ? "exclamationmark.triangle" : ticket.statusSymbol)
+                        .font(.callout.weight(.medium)).foregroundColor(outcome.exceptionAccepted ? studio.colors.warning : ticket.statusColor)
+                        .frame(maxWidth: 190, alignment: .trailing)
                     Image(systemName: "chevron.right").foregroundColor(.secondary)
                 }.taskPanel().contentShape(Rectangle())
             }.buttonStyle(.plain).help(ticket.id)

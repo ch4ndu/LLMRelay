@@ -904,7 +904,10 @@ private struct TicketDraft: Equatable {
                 if workflow.main { detail += " You’ll also review access to the original folder." }
             }
             detail += "\n\n" + workflow.summary(execution)
-            if !workflow.single { detail += teamSummary }
+            if !workflow.single {
+                detail += teamSummary
+                if queue || preparing { detail += "\n\n" + tripReviewTerms }
+            }
             detail += "\n\n" + text
             if ordinaryCreate {
                 command["ready"] = .bool(queue)
@@ -2812,6 +2815,10 @@ private struct TicketDetail: View {
             let other = all.first { $0.id == id }
             let name = other?.ticketName ?? id
             if let other { taskLink(other) } else { Text(verbatim: name) }
+            if let outcome = row.acceptanceLabel {
+                StudioBadge(outcome, .pending)
+                Text("Check the dependency’s review history. Integration is verified separately.")
+            }
             if row["verified_at"].isNull { Text("Waiting for the accepted changes to appear in this project.") }
             else { Text(verbatim: "Verified · \(row["integration_ref"].text) · \(row["verified_at"].localTime)").textSelection(.enabled) }
             if task.editable && !id.isEmpty {

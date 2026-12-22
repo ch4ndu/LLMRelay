@@ -1443,7 +1443,8 @@ fn execute_operation(
         WebOperation::SnapshotVerify { snapshot_id } => {
             let (verified, missing) = app.reviews.verify_with_missing_files(&snapshot_id)?;
             Ok(serde_json::json!({
-                "snapshot_id":snapshot_id, "verified":verified, "missing_files":missing
+                "snapshot_id":snapshot_id, "verified":verified, "missing_files":missing,
+                "live_drift":app.reviews.exception_live_drift(&snapshot_id)?
             }))
         }
         WebOperation::RoleDispatch {
@@ -4640,10 +4641,30 @@ updated: 2026-01-01T00:00:00Z
 
     #[test]
     fn trip_application_replays_exact_receipts_before_unavailable_inventory() {
+        use crate::workflow_resources::{progression_allowances, workflow_hash, WORKFLOW_VERSION};
+
         let (root, app, _, _) = server_test_application();
-        app.store.lock().unwrap().execute_batch(
-            "INSERT INTO review_budgets(id,attempt_id,review_kind,initial_allowance,spent) VALUES('trip-budget','attempt','plan',2,0);"
-        ).unwrap();
+        {
+            let connection = app.store.lock().unwrap();
+            connection
+                .execute(
+                    "UPDATE attempts SET workflow_version=?1,workflow_hash=?2,legacy_migration_required=0
+                     WHERE id='attempt' AND task_id='task'",
+                    rusqlite::params![WORKFLOW_VERSION, workflow_hash()],
+                )
+                .unwrap();
+            let (_, allowance) = progression_allowances()
+                .into_iter()
+                .find(|(kind, _)| *kind == "plan")
+                .unwrap();
+            connection
+                .execute(
+                    "INSERT INTO review_budgets(id,attempt_id,review_kind,initial_allowance,spent)
+                     VALUES('trip-budget','attempt','plan',?1,0)",
+                    [allowance],
+                )
+                .unwrap();
+        }
         let action = crate::domain::TripHumanAction::ExtendReviewBudget {
             task_id: "task".into(),
             attempt_id: "attempt".into(),

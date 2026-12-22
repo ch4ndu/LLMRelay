@@ -604,7 +604,7 @@ fn read_tasks(
                 LEFT JOIN workflow_run_bindings b ON b.attempt_id=a.id
                 WHERE a.task_id=t.id AND
                   COALESCE(b.family, CASE WHEN a.workflow_version IN (
-                    ?, 'trip-explorer-0.15.3-agentpane-1', 'trip-explorer-0.12.0-agentpane-1',
+                    ?, 'trip-explorer-0.16.0-agentpane-1', 'trip-explorer-0.15.3-agentpane-1', 'trip-explorer-0.12.0-agentpane-1',
                     'trip-explorer-0.11.0-agentpane-1', 'trip-explorer-0.9.0-agentpane-1', 'trip-v1'
                   ) THEN 'trip' END)=?)",
         );
@@ -1337,8 +1337,13 @@ fn decision_facts(
         } else {
             None
         };
+        let cycles = if crate::workflow::progression::installed(connection)? {
+            "trip_repair_cycles"
+        } else {
+            "final_repair_rechecks"
+        };
         let dedicated_recheck: bool = connection.query_row(
-            "SELECT EXISTS(SELECT 1 FROM final_repair_rechecks WHERE review_request_id=?1)",
+            &format!("SELECT EXISTS(SELECT 1 FROM {cycles} WHERE review_request_id=?1)"),
             [&id],
             |row| row.get(0),
         )?;
@@ -1354,19 +1359,46 @@ fn decision_facts(
                 verdict: verdict.clone(),
             },
         ));
+        let human_repair: Option<String> = if cycles == "trip_repair_cycles" {
+            connection
+                .query_row(
+                    "SELECT created_at FROM trip_progression_decisions
+                WHERE attempt_id=?1 AND action='repair'
+                  AND json_extract(detail_json,'$.latest_review.id')=?2 ORDER BY rowid LIMIT 1",
+                    params![run.id, id],
+                    |r| r.get(0),
+                )
+                .optional()?
+        } else {
+            None
+        };
         if matches!(kind.as_str(), "code" | "final")
-            && verdict == "request_changes"
-            && !dedicated_recheck
+            && ((verdict == "request_changes" && !dedicated_recheck) || human_repair.is_some())
         {
-            let applied: Option<String> = connection.query_row(
-                "SELECT created_at FROM audit_events WHERE entity_id=?1 AND event_code='review.result.applied'
-                 ORDER BY created_at,rowid LIMIT 1", [&id], |row| row.get(0),
-            ).optional()?;
+            let applied: Option<(String, bool)> = connection
+                .query_row(
+                    "SELECT created_at,COALESCE(json_extract(detail_json,'$.repair_held'),0)
+                 FROM audit_events WHERE entity_id=?1 AND event_code='review.result.applied'
+                 ORDER BY created_at,rowid LIMIT 1",
+                    [&id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
             let final_receipt: Option<String> = connection.query_row(
-                "SELECT created_at FROM final_repair_rechecks WHERE attempt_id=?1 AND final_request_id=?2",
+                &format!("SELECT created_at FROM {cycles} WHERE attempt_id=?1 AND final_request_id=?2 ORDER BY created_at LIMIT 1"),
                 params![run.id, id], |row| row.get(0),
             ).optional()?;
-            if let Some(authorized_at) = applied.or(final_receipt).or(consumed_at) {
+            let held = matches!(applied, Some((_, true)));
+            let authorization = if kind == "final" {
+                human_repair.or(final_receipt)
+            } else if held {
+                human_repair
+            } else {
+                human_repair
+                    .or_else(|| applied.map(|(at, _)| at))
+                    .or(consumed_at)
+            };
+            if let Some(authorized_at) = authorization {
                 let started = repair_start(reads, &run.id, &authorized_at, Some(&id))?;
                 facts.push(evidence_row(unit, Some(run), format!("repair:{id}"), None,
                     ComparisonEvidenceFact::Repair {
@@ -1374,7 +1406,7 @@ fn decision_facts(
                         classification_reason: started.is_none().then(|| "No exact subsequent implementer execution is linked to this transition.".into()),
                         started_session_id: started,
                     }));
-            } else {
+            } else if kind != "final" && !held {
                 facts.push(evidence_row(
                     unit,
                     Some(run),

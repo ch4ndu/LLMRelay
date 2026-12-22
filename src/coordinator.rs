@@ -180,17 +180,18 @@ fn tick_steps(app: &Application) -> Result<serde_json::Value> {
         };
         let advanced = match advance {
             AttemptAdvance::None => Ok(legacy),
-            AttemptAdvance::DispatchExplorer { prompt } => {
-                match app.dispatch_attempt_role(&attempt.id, RoleKind::Explorer, &prompt) {
-                    Ok(launch) => Ok(
-                        serde_json::json!({"action":"explorer_dispatched","attempt_id":attempt.id,"session_id":launch.session_id}),
-                    ),
-                    Err(error) if format!("{error:#}").contains("profile change pending") => Ok(
-                        serde_json::json!({"action":"waiting","for":"role_profile_change","attempt_id":attempt.id,"role":RoleKind::Explorer}),
-                    ),
-                    Err(error) => Err(error),
-                }
-            }
+            AttemptAdvance::DispatchExplorer {
+                decision_id,
+                prompt,
+            } => match app.dispatch_explorer(&attempt.id, &decision_id, &prompt) {
+                Ok(launch) => Ok(
+                    serde_json::json!({"action":"explorer_dispatched","attempt_id":attempt.id,"session_id":launch.session_id}),
+                ),
+                Err(error) if format!("{error:#}").contains("profile change pending") => Ok(
+                    serde_json::json!({"action":"waiting","for":"role_profile_change","attempt_id":attempt.id,"role":RoleKind::Explorer}),
+                ),
+                Err(error) => Err(error),
+            },
             AttemptAdvance::QuiesceExplorer { session_id } => {
                 app.interrupt_completed_role(&session_id)
                     .map_err(&advance_failure)?;
@@ -670,7 +671,7 @@ enum AttemptDecisionFlow {
 
 enum AttemptAdvance {
     None,
-    DispatchExplorer { prompt: String },
+    DispatchExplorer { decision_id: String, prompt: String },
     QuiesceExplorer { session_id: String },
     ConsumeBlockedResult,
     SupersedeUnapprovedPlan { result_id: String },
@@ -1242,8 +1243,8 @@ fn evaluate_attempt_owner(connection: &Connection, attempt: &Attempt) -> Result<
         return Ok(blocked_attempt_decision(
             attempt, "workflow.review_budget_exhausted", DecisionDisposition::Held,
             DecisionEvidenceState::Pending, DecisionOwner::Human,
-            serde_json::json!({"review_kind":"code","spent":5,"maximum":5,"remaining":0,"candidate_hash":attempt.candidate_hash}),
-            Some("This attempt has used 5 of 5 allowed code reviews. The latest candidate is saved but has not passed code review. Continue and Retry cannot add another review. You can leave the work held for inspection or choose Cancel to stop the task; cancellation keeps its recorded work and history.".into()),
+            serde_json::json!({"review_kind":"code","remaining":0,"candidate_hash":attempt.candidate_hash}),
+            Some("The code review allowance is exhausted. Inspect the saved candidate, add reviews or choose how to finish.".into()),
             prerequisites,
             serde_json::json!({"action":"held","for":"review_budget_exhausted","attempt_id":attempt.id}),
             AttemptDecisionFlow::Skip, None, Vec::new(),
@@ -1611,7 +1612,14 @@ fn evaluate_attempt_owner(connection: &Connection, attempt: &Attempt) -> Result<
         }
         "awaiting_implementation_authorization" => {
             if let Some(hash) = &attempt.plan_hash {
-                if task_access::authorized_in(connection, &attempt.id)? {
+                if task_access::authorized_in(connection, &attempt.id)?
+                    && !crate::workflow::progression::waived(
+                        connection,
+                        &attempt.id,
+                        "plan_review",
+                        hash,
+                    )?
+                {
                     let mut decision = ready_attempt_decision(
                         attempt,
                         prerequisites,
@@ -1643,7 +1651,7 @@ fn evaluate_attempt_owner(connection: &Connection, attempt: &Attempt) -> Result<
                 vec!["authorize_implementation".into()],
             ))
         }
-        "awaiting_human_review" => Ok(blocked_attempt_decision(
+        "awaiting_human_review" | "exception_review" => Ok(blocked_attempt_decision(
             attempt,
             "workflow.awaiting_human_review",
             DecisionDisposition::Waiting,
@@ -1716,7 +1724,10 @@ fn superseding_plan_eligibility(
         ],
         |row| row.get(0),
     )?;
-    Ok(eligible.then_some(candidate))
+    Ok(
+        (eligible && crate::workflow::progression::has_capacity(connection, attempt_id, 1)?)
+            .then_some(candidate),
+    )
 }
 
 fn supersede_unapproved_plan(
@@ -2167,19 +2178,16 @@ fn evaluate_activated_explorer(
     ) {
         return Ok(None);
     }
-    let pending: Option<(String, String, String, String, Option<String>, bool)> = connection.query_row(
-        "SELECT d.id,d.stage,d.census_json,d.limits_json,d.role_generation_id,d.outcome_json IS NOT NULL
-         FROM trip_explorer_decisions d WHERE d.attempt_id=?1 AND d.activated=1
-           AND d.candidate_hash IS ?2
-           AND (d.outcome_json IS NULL OR EXISTS(SELECT 1 FROM role_generations g
-             WHERE g.id=d.role_generation_id AND g.status IN ('launch_reserved','running','stopping')))
-         ORDER BY d.created_at DESC,d.id DESC LIMIT 1",
-        params![attempt.id, attempt.candidate_hash],
-        |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?,row.get(5)?)),
-    ).optional()?;
-    let Some((id, stage, census, limits, generation, completed)) = pending else {
+    let Some(obligation) =
+        crate::workflow::progression::explorer_obligation(connection, &attempt.id)?
+    else {
         return Ok(None);
     };
+    let id = obligation.id;
+    let (stage, census, limits): (String, String, String) = connection.query_row(
+        "SELECT stage,census_json,limits_json FROM trip_explorer_decisions WHERE id=?1 AND attempt_id=?2",
+        params![id, attempt.id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )?;
     let mut decision = phase_wait_decision(
         attempt,
         prerequisites.clone(),
@@ -2193,8 +2201,8 @@ fn evaluate_activated_explorer(
     if let Some(blocker) = decision.explanation.primary_blocker.as_mut() {
         blocker.message = Some("The task is waiting for its requested source review. Check the Explorer session in Workspace if it needs attention; implementation will continue after the review returns.".into());
     }
-    if let Some(generation) = generation {
-        if completed {
+    if let Some(generation) = obligation.generation {
+        if obligation.quiesce {
             let session: Option<String> = connection.query_row(
                 "SELECT id FROM sessions WHERE role_generation_id=?1 AND status='running' ORDER BY created_at DESC LIMIT 1",
                 params![generation], |row| row.get(0),
@@ -2250,6 +2258,7 @@ fn evaluate_activated_explorer(
         "workflow.explorer_dispatch_available",
     )?;
     decision.advance = AttemptAdvance::DispatchExplorer {
+        decision_id: id.clone(),
         prompt: format!(
             "You are already the assigned Explorer. Perform this bounded read-only evidence task directly, without delegation, edits, builds, tests, or workflow invocation. Read your current role context and obey its authority and reporting schema. Decision: {id}. Stage: {stage}. Census: {census}. Limits and question: {limits}. Return evidence_ready with metadata.explorer_decision_id set to {id}. Evidence is not approval or permission to expand scope."
         ),
@@ -2631,18 +2640,20 @@ fn classify_checks(connection: &Connection, attempt: &Attempt) -> Result<ChecksS
     let Some(candidate) = attempt.candidate_hash.as_deref() else {
         return Ok(ChecksSelection::MissingCandidate);
     };
-    if let Some((check_id, status)) = blocked_check_on(connection, attempt, candidate)? {
-        return Ok(ChecksSelection::CheckFailed { check_id, status });
-    }
-    if let Some(check_id) = next_required_check_on(connection, attempt, candidate)? {
-        return Ok(ChecksSelection::RunCheck { check_id });
-    }
-    let (configured, unsettled) = selected_check_completion_on(connection, attempt, candidate)?;
-    if configured == 0 {
-        return Ok(ChecksSelection::NoSelectedChecks);
-    }
-    if unsettled {
-        return Ok(ChecksSelection::CheckExecutionUnsettled);
+    if !crate::workflow::progression::waived(connection, &attempt.id, "checks", candidate)? {
+        if let Some((check_id, status)) = blocked_check_on(connection, attempt, candidate)? {
+            return Ok(ChecksSelection::CheckFailed { check_id, status });
+        }
+        if let Some(check_id) = next_required_check_on(connection, attempt, candidate)? {
+            return Ok(ChecksSelection::RunCheck { check_id });
+        }
+        let (configured, unsettled) = selected_check_completion_on(connection, attempt, candidate)?;
+        if configured == 0 {
+            return Ok(ChecksSelection::NoSelectedChecks);
+        }
+        if unsettled {
+            return Ok(ChecksSelection::CheckExecutionUnsettled);
+        }
     }
     if !manager_conformance_ready_on(connection, attempt)? {
         if let Some(session_id) = manager_interrupt_pending_on(connection, &attempt.id)? {
@@ -4400,11 +4411,40 @@ fn advance_review_request(
                 "role":role,
             }))
         }
-        Err(error) => return Err(error),
+        Err(error)
+            if error.to_string().contains("review budget exhausted")
+                || error.to_string().contains("task review limit is exhausted") =>
+        {
+            return Ok(
+                serde_json::json!({"action":"held","for":"review_budget_exhausted",
+                "attempt_id":attempt.id,"review_kind":kind}),
+            )
+        }
+        Err(error) => {
+            if let Some(held) = error.downcast_ref::<crate::review::ReleasedRecheck>() {
+                return Ok(serde_json::json!({"action":"final_repair_recheck_held",
+                    "request_id":held.request_id,"detail":error.to_string()}));
+            }
+            return Err(error);
+        }
     };
     match request.state.as_str() {
         "reserved" | "nondelivered" => {
-            let launch = app.dispatch_reserved_review(&request)?;
+            let launch = match app.dispatch_reserved_review(&request) {
+                Ok(launch) => launch,
+                Err(error) => {
+                    let held: bool = app.store.lock()?.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM final_repair_rechecks f JOIN tasks t ON t.id=f.task_id
+                         WHERE f.review_request_id=?1 AND f.state='reserved' AND t.attention='needs_input')",
+                        [&request.request_id], |row| row.get(0),
+                    )?;
+                    if held {
+                        return Ok(serde_json::json!({"action":"final_repair_recheck_held",
+                            "request_id":request.request_id,"detail":error.to_string()}));
+                    }
+                    return Err(error);
+                }
+            };
             Ok(serde_json::json!({
                 "action":"review_dispatched",
                 "kind":kind,
@@ -4472,15 +4512,15 @@ fn consume_review_result(
             })));
         }
     }
-    if kind == "final" && verdict == "request_changes" {
-        crate::review::begin_normal_final_repair(
-            &transaction,
-            &attempt.id,
-            &request_id,
-            &result_id,
-            &now,
-        )?;
-    }
+    let repair_held = crate::workflow::progression::prepare_correction(
+        &transaction,
+        &attempt.id,
+        kind,
+        &verdict,
+        &request_id,
+        &result_id,
+        &now,
+    )?;
     let plan_revision_grant = if kind == "plan" && verdict == "needs_rework" {
         task_access::grant_id_in(&transaction, &attempt.id)?
     } else {
@@ -4492,7 +4532,7 @@ fn consume_review_result(
     let clearing = verdict != "approved";
     // A nonapproving final-repair recheck ends incomplete; it never reopens
     // implementation for another repair or ordinary review.
-    let phase = if recheck && clearing {
+    let phase = if repair_held || (recheck && clearing) {
         "needs_input"
     } else {
         crate::workflow::review_transition_phase(kind, &verdict)?
@@ -4520,7 +4560,7 @@ fn consume_review_result(
         "UPDATE role_results SET consumed_at=?1 WHERE id=?2 AND consumed_at IS NULL",
         params![now, result_id],
     )?;
-    if kind == "plan" && verdict != "approved" {
+    if kind == "plan" && verdict != "approved" && !repair_held {
         crate::store::record_plan_rejection(
             &transaction,
             &attempt.id,
@@ -4550,7 +4590,9 @@ fn consume_review_result(
          END,
          updated_at=?2 WHERE id=?3",
         params![
-            (verdict == "needs_rework" && plan_revision_grant.is_none()) || (recheck && clearing),
+            (verdict == "needs_rework" && plan_revision_grant.is_none())
+                || repair_held
+                || (recheck && clearing),
             now,
             attempt.task_id
         ],
@@ -4571,7 +4613,7 @@ fn consume_review_result(
         )?;
     }
     let op = uuid::Uuid::new_v4().to_string();
-    let mut detail = serde_json::json!({"kind":kind,"verdict":verdict,"metadata":serde_json::from_str::<serde_json::Value>(&metadata)?});
+    let mut detail = serde_json::json!({"kind":kind,"verdict":verdict,"repair_held":repair_held,"metadata":serde_json::from_str::<serde_json::Value>(&metadata)?});
     if let Some(grant) = plan_revision_grant {
         detail["plan_revision_grant_id"] = grant.into();
     }
@@ -4696,6 +4738,15 @@ fn final_explorer_ready_on(
     attempt: &Attempt,
     candidate: &str,
 ) -> Result<Option<bool>> {
+    let decision: Option<String> = connection.query_row(
+        "SELECT id FROM trip_explorer_decisions WHERE attempt_id=?1 AND stage='final' AND candidate_hash=?2
+         ORDER BY created_at DESC LIMIT 1", params![attempt.id,candidate], |r|r.get(0),
+    ).optional()?;
+    if let Some(id) = decision {
+        if crate::workflow::progression::waived(connection, &attempt.id, "exploration", &id)? {
+            return Ok(Some(true));
+        }
+    }
     Ok(connection
         .query_row(
             "SELECT activated=0 OR outcome_json IS NOT NULL FROM trip_explorer_decisions
@@ -6339,6 +6390,9 @@ pub(crate) fn blocked_manager_change(
     generation: &str,
     operation: &str,
 ) -> Result<Option<String>> {
+    if crate::workflow::progression::explorer_obligation(connection, attempt)?.is_some() {
+        return Ok(None);
+    }
     let row: Option<(String, String)> = connection.query_row(
         &format!("SELECT change.id,s.id FROM attempts a JOIN tasks t ON t.id=a.task_id
          JOIN controls change ON change.attempt_id=a.id AND change.kind='manager_change'
@@ -6352,10 +6406,6 @@ pub(crate) fn blocked_manager_change(
            AND change.state IN ('waiting_safe_boundary','switch_requested')
            AND json_extract(change.payload_json,'$.switch_operation_id')=?3
            AND json_extract(change.payload_json,'$.old_generation_id')=rg.id
-           AND NOT EXISTS(SELECT 1 FROM trip_explorer_decisions d
-             LEFT JOIN role_generations g ON g.id=d.role_generation_id
-             WHERE d.attempt_id=a.id AND d.activated=1 AND d.candidate_hash IS a.candidate_hash
-               AND (d.outcome_json IS NULL OR g.status IN ('launch_reserved','running','stopping')))
            AND NOT EXISTS(SELECT 1 FROM recovery_records r WHERE r.attempt_id=a.id AND r.state='attention_required')
            AND NOT EXISTS(SELECT 1 FROM claims cl WHERE cl.attempt_id=a.id AND cl.state='unknown')
            AND NOT EXISTS(SELECT 1 FROM controls c WHERE c.attempt_id=a.id AND c.id!=change.id
@@ -7763,7 +7813,7 @@ fn consume_completed_checks(app: &Application, attempt: &Attempt, candidate: &st
         "SELECT
            a.phase='checks' AND a.status='running' AND a.candidate_hash=?2
            AND t.attention='none' AND t.archived_at IS NULL
-           AND (SELECT COUNT(*) FROM trip_selected_checks selected
+           AND (?3 OR ((SELECT COUNT(*) FROM trip_selected_checks selected
                 WHERE selected.attempt_id=a.id AND selected.revision=a.selected_checks_revision
                   AND selected.required=1)>0
            AND NOT EXISTS(SELECT 1 FROM trip_selected_checks selected
@@ -7774,15 +7824,15 @@ fn consume_completed_checks(app: &Application, attempt: &Attempt, candidate: &st
                    AND run.check_id=selected.check_id
                    AND run.selected_check_revision=selected.revision
                    AND run.status='finished' AND run.exit_code=0
-                   AND run.freshness_state='current'))
+                   AND run.freshness_state='current'))))
            AND EXISTS(SELECT 1 FROM trip_conformance_receipts conformance
              WHERE conformance.attempt_id=a.id
                AND conformance.revision=a.manager_conformance_revision
                AND conformance.candidate_hash=a.candidate_hash)
-           AND EXISTS(SELECT 1 FROM trip_explorer_decisions explorer
+           AND (?4 OR EXISTS(SELECT 1 FROM trip_explorer_decisions explorer
              WHERE explorer.attempt_id=a.id AND explorer.stage='final'
                AND explorer.candidate_hash=a.candidate_hash
-               AND (explorer.activated=0 OR explorer.outcome_json IS NOT NULL))
+               AND (explorer.activated=0 OR explorer.outcome_json IS NOT NULL)))
            AND NOT EXISTS(SELECT 1 FROM implementation_lanes lane
              WHERE lane.attempt_id=a.id AND lane.required=1 AND lane.state!='yielded')
            AND NOT EXISTS(SELECT 1 FROM role_generations writer
@@ -7805,13 +7855,15 @@ fn consume_completed_checks(app: &Application, attempt: &Attempt, candidate: &st
                        AND COALESCE(json_extract(session.exit_json,'$.process_group_quiescent'),0)=1))),
            a.final_repair_round
          FROM attempts a JOIN tasks t ON t.id=a.task_id WHERE a.id=?1",
-        params![attempt.id, candidate],
+        params![attempt.id, candidate,
+            crate::workflow::progression::waived(&transaction,&attempt.id,"checks",candidate)?,
+            final_explorer_ready_on(&transaction,attempt,candidate)?==Some(true)],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
     if !eligible {
         return Ok(false);
     }
-    if final_repair_round == 1 {
+    if final_repair_round > 0 {
         // The repair round reaches its second final verification only through
         // the receipt's approved recheck of this exact candidate; an ordinary
         // approval without one never opens the extra final allowance.
@@ -7845,25 +7897,15 @@ fn consume_completed_checks(app: &Application, attempt: &Attempt, candidate: &st
         if !retained_repair_evidence {
             bail!("second final verifier requires retained code approval and refreshed manager conformance for the repaired candidate")
         }
-        let changed = transaction.execute(
-            "UPDATE review_budgets SET extension_allowance=1,version=version+1
-             WHERE attempt_id=?1 AND review_kind='final' AND initial_allowance=1
-               AND extension_allowance=0 AND spent=1",
+        transaction.execute(
+            "UPDATE review_budgets SET extension_allowance=extension_allowance+1,version=version+1
+             WHERE attempt_id=?1 AND review_kind='final'
+               AND initial_allowance+extension_allowance<9223372036854775807
+               AND NOT EXISTS(SELECT 1 FROM review_requests r JOIN final_repair_rechecks f
+                 ON f.attempt_id=r.attempt_id JOIN review_requests c ON c.id=f.review_request_id
+                 WHERE r.attempt_id=?1 AND r.review_kind='final' AND r.rowid>c.rowid)",
             params![attempt.id],
         )?;
-        if changed != 1 {
-            let already: bool = transaction.query_row(
-                "SELECT extension_allowance=1 AND spent=1 FROM review_budgets
-                 WHERE attempt_id=?1 AND review_kind='final'",
-                params![attempt.id],
-                |row| row.get(0),
-            )?;
-            if !already {
-                bail!("conditional final-review allowance is not in the required one-used plus one-repair state")
-            }
-        }
-    } else if final_repair_round > 1 {
-        bail!("final repair round exceeds the product final-repair contract")
     }
     if transaction.execute(
         "UPDATE attempts SET phase='final_review',updated_at=?1

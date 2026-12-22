@@ -358,6 +358,39 @@ fn lane_yield_schema() -> serde_json::Value {
     })
 }
 
+fn current_explorer_decision(
+    db: &rusqlite::Connection,
+    attempt: &str,
+    explorer_generation: Option<&str>,
+) -> Result<Option<String>> {
+    use crate::workflow::progression::{pending_explorer, waived};
+
+    if let Some(generation) = explorer_generation {
+        let assigned = pending_explorer(db, attempt)?
+            .filter(|(_, owner)| owner.as_deref() == Some(generation));
+        if let Some((id, _)) = assigned {
+            return Ok(Some(id));
+        }
+    }
+
+    // After submission the reporting Explorer may still read its own evidence.
+    // Other roles retain the latest unwaived evidence for the current candidate.
+    let mut statement = db.prepare(
+        "SELECT d.id FROM trip_explorer_decisions d JOIN attempts a ON a.id=d.attempt_id
+         WHERE d.attempt_id=?1 AND d.activated=1 AND d.candidate_hash IS a.candidate_hash
+           AND (?2 IS NULL OR (d.role_generation_id=?2 AND d.outcome_json IS NOT NULL))
+         ORDER BY d.created_at DESC,d.id DESC",
+    )?;
+    let mut rows = statement.query(rusqlite::params![attempt, explorer_generation])?;
+    while let Some(row) = rows.next()? {
+        let id: String = row.get(0)?;
+        if !waived(db, attempt, "exploration", &id)? {
+            return Ok(Some(id));
+        }
+    }
+    Ok(None)
+}
+
 impl Application {
     pub fn role_context_payload(&self, context: &RoleContext) -> Result<Value> {
         self.project_context(
@@ -611,12 +644,13 @@ impl Application {
                        AND g.role=CASE r.review_kind WHEN 'plan' THEN 'plan_reviewer'
                          WHEN 'code' THEN 'code_reviewer' WHEN 'final' THEN 'final_verifier' END
                        AND rr.consumed_at IS NOT NULL
+                       AND NOT EXISTS(SELECT 1 FROM role_result_supersessions x WHERE x.role_result_id=rr.id)
                        AND json_extract(rr.metadata_json,'$.review_request_id')=r.id
                        AND json_extract(rr.metadata_json,'$.review_kind')=r.review_kind
                        AND json_extract(rr.metadata_json,'$.candidate_hash')=r.candidate_hash
-                     ORDER BY rr.created_at DESC,rr.id DESC LIMIT 1)))
+                     GROUP BY rr.session_id HAVING COUNT(*)=1)))
                  FROM review_requests r WHERE r.attempt_id=?1 AND r.delivery_state='finished'
-                   AND r.verdict!='approved' ORDER BY r.updated_at DESC LIMIT 10",
+                   AND r.verdict!='approved' ORDER BY r.rowid DESC LIMIT 10",
             )?;
             let rows = statement
                 .query_map(params![context.attempt_id], |row| row.get::<_, String>(0))?
@@ -639,6 +673,23 @@ impl Application {
                 .query_map(params![context.attempt_id], |row| row.get::<_, String>(0))?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             rows
+        };
+        let repair_cycles = crate::workflow::progression::cycles(&connection, &context.task_id)?;
+        let review_scope: Option<String> = if crate::workflow::progression::installed(&connection)?
+        {
+            connection.query_row(
+                "SELECT json_object('spent',u.spent,'reserved',u.reserved,'delivery_cap',l.delivery_cap,
+                    'waivers',json((SELECT json_group_array(json_object('gate',gate,
+                      'plan_hash',json_extract(detail_json,'$.plan_hash'),
+                      'candidate_hash',json_extract(detail_json,'$.candidate.manifest_hash'),
+                      'checks_revision',json_extract(detail_json,'$.checks_revision')))
+                      FROM trip_progression_decisions WHERE attempt_id=?1 AND action='waive')))
+                 FROM trip_review_usage u JOIN attempts a ON a.task_id=u.task_id
+                 LEFT JOIN trip_review_limits l ON l.task_id=u.task_id WHERE a.id=?1",
+                [&context.attempt_id],|r|r.get(0),
+            ).optional()?
+        } else {
+            None
         };
         let final_repair_recheck: Option<String> = connection
             .query_row(
@@ -691,6 +742,13 @@ impl Application {
                 )?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             rows
+        };
+        let explorer_generation = (context.role == crate::domain::RoleKind::Explorer)
+            .then_some(context.role_generation_id.as_str());
+        let current_explorer = if ordinary_task && !independent_review {
+            current_explorer_decision(&connection, &context.attempt_id, explorer_generation)?
+        } else {
+            None
         };
         let (project_policy, verification_catalog, selected_checks, explorer_decisions) =
             if ordinary_task {
@@ -789,15 +847,19 @@ impl Application {
                     rows
                 };
                 let decisions = {
-                    let mut statement=connection.prepare(
+                    let mut statement = connection.prepare(
                         "SELECT json_object('decision_id',id,'stage',stage,'trigger',trigger,
                          'activated',json(CASE activated WHEN 1 THEN 'true' ELSE 'false' END),
                          'census',json(census_json),'limits',json(limits_json),'candidate_hash',candidate_hash,
                          'evidence_submitted',json(CASE WHEN outcome_json IS NULL THEN 'false' ELSE 'true' END))
                          FROM trip_explorer_decisions WHERE attempt_id=?1
+                           AND (?2 IS NULL OR (role_generation_id=?2 AND id=?3))
                          ORDER BY created_at,id LIMIT 10")?;
                     let rows = statement
-                        .query_map(params![context.attempt_id], |row| row.get::<_, String>(0))?
+                        .query_map(
+                            params![context.attempt_id, explorer_generation, current_explorer],
+                            |row| row.get::<_, String>(0),
+                        )?
                         .collect::<rusqlite::Result<Vec<_>>>()?;
                     rows
                 };
@@ -825,7 +887,7 @@ impl Application {
             } else {
                 (None, None, None, Vec::new())
             };
-        let current_explorer_evidence = if ordinary_task && !independent_review {
+        let current_explorer_evidence = if let Some(decision_id) = current_explorer {
             let current: Option<(
                 String,
                 String,
@@ -843,9 +905,9 @@ impl Application {
                  FROM trip_explorer_decisions d JOIN attempts a ON a.id=d.attempt_id
                  JOIN tasks t ON t.id=a.task_id
                  WHERE a.id=?1 AND t.id=?2 AND t.project_id=?3 AND d.activated=1
-                   AND d.candidate_hash IS a.candidate_hash
-                 ORDER BY d.created_at DESC,d.id DESC LIMIT 1",
-                params![context.attempt_id, context.task_id, context.project_id],
+                   AND d.candidate_hash IS a.candidate_hash AND d.id=?4
+                   AND (?5 IS NULL OR d.role_generation_id=?5)",
+                params![context.attempt_id, context.task_id, context.project_id, decision_id, explorer_generation],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?)),
             ).optional()?;
             current
@@ -1128,10 +1190,20 @@ impl Application {
                             }
                         }
                     }
+                    let plan_waived = match plan_hash {
+                        Some(hash) => crate::workflow::progression::waived(
+                            &connection,
+                            &context.attempt_id,
+                            "plan_review",
+                            hash,
+                        )?,
+                        None => false,
+                    };
                     let ownership = structured_plan
                         .as_ref()
                         .filter(|plan| {
-                            plan["plan_review_receipt"]["availability"] == "recorded"
+                            (plan_waived
+                                || plan["plan_review_receipt"]["availability"] == "recorded")
                                 && plan["human_plan_approval_receipt"]["availability"] == "recorded"
                                 && plan["implementation_authorization_receipt"]["availability"]
                                     == "recorded"
@@ -1235,7 +1307,10 @@ impl Application {
                              JOIN tasks t ON t.id=a.task_id
                              JOIN trip_structured_plans plan ON plan.id=a.structured_plan_id
                                AND plan.attempt_id=a.id AND plan.plan_hash=a.plan_hash
-                               AND plan.reviewed_at IS NOT NULL AND plan.approved_at IS NOT NULL
+                               AND plan.approved_at IS NOT NULL
+                               AND (plan.reviewed_at IS NOT NULL OR EXISTS(SELECT 1 FROM trip_progression_decisions d
+                                 WHERE d.attempt_id=a.id AND d.action='waive' AND d.gate='plan_review'
+                                   AND json_extract(d.detail_json,'$.plan_hash')=a.plan_hash))
                                AND plan.implementation_authorized_at IS NOT NULL
                              JOIN snapshots snapshot ON snapshot.attempt_id=a.id
                                AND snapshot.manifest_hash=review.candidate_hash
@@ -1380,7 +1455,10 @@ impl Application {
                  WHERE a.id=?1 AND t.id=?2 AND t.project_id=?3
                    AND ((?6='implementer' AND a.phase='implementation' AND a.candidate_hash IS NULL)
                      OR (?6='manager' AND a.phase IN ('implementation','code_review','checks','final_review','manager_handoff')))
-                   AND p.reviewed_at IS NOT NULL AND p.approved_at IS NOT NULL AND p.implementation_authorized_at IS NOT NULL
+                   AND (p.reviewed_at IS NOT NULL OR EXISTS(SELECT 1 FROM trip_progression_decisions d
+                     WHERE d.attempt_id=a.id AND d.action='waive' AND d.gate='plan_review'
+                       AND json_extract(d.detail_json,'$.plan_hash')=p.plan_hash))
+                   AND p.approved_at IS NOT NULL AND p.implementation_authorized_at IS NOT NULL
                    AND g.status NOT IN ('replaced','revoked')",
                 params![context.attempt_id,context.task_id,context.project_id,context.role_generation_id,context.session_id,context.role.to_string()],|row|row.get(0),
             ).optional()?
@@ -1491,8 +1569,13 @@ impl Application {
         if let Some(approvals) = human_approval_context {
             value["human_approval_context"] = approvals;
         }
+        if let Some(scope) = review_scope {
+            value["attempt"]["review_scope"] = serde_json::from_str(&scope)?;
+        }
+        value["repair_cycles"] = serde_json::json!(repair_cycles);
         if let Some(recheck) = final_repair_recheck {
             value["final_repair_recheck"] = serde_json::from_str(&recheck)?;
+            value["final_repair_recheck"]["cycles"] = value["repair_cycles"].clone();
         }
         if let Some(feedback) = repair_feedback {
             if context.role == crate::domain::RoleKind::Implementer {

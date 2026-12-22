@@ -281,6 +281,9 @@ struct HistoryView: View {
         VStack(alignment: .leading, spacing: 8) {
             historyText(task["title"].text).font(.title2.bold())
             HistoryNote(projectName(task) + "  ·  " + historyLabel(task["lifecycle"].text) + (task["archived"].flag ? "  ·  Archived" : ""))
+            if !task["active_attempt"]["progression"].isNull {
+                ProgressionSummary(view: task["active_attempt"]["progression"])
+            }
             StudioDisclosure("Task details") { historyFields(task, ["id", "project_id"]) }
             HStack {
                 CurrentTaskLink(model: model, taskID: task.id, projectID: task["project_id"].text)
@@ -328,7 +331,9 @@ struct HistoryView: View {
                             historyText(row["title"].text).font(.headline)
                             HistoryNote(projectName(row) + (row["archived"].flag ? "  ·  Archived" : ""))
                         }
-                        StudioBadge(historyLabel(row["lifecycle"].text), row["lifecycle"] == "done" ? .success : .neutral)
+                        let outcome = row["active_attempt"]["progression"]
+                        StudioBadge(outcome.acceptanceLabel ?? historyLabel(row["lifecycle"].text),
+                                    outcome.exceptionAccepted ? .pending : row["lifecycle"] == "done" ? .success : .neutral)
                     }
                     HStack {
                         Button("Activity") { open(row, .activity) }
@@ -1219,7 +1224,7 @@ private struct WorkflowGroup: View {
                     + group["attribution"]["values"].items.map(\.text).joined(separator: ", "))
             }
             historyText(counts.historySummary(["units", "accepted", "cancelled", "failed", "incomplete"]))
-            HistoryNote("Accepted counts include only recorded approvals of the result.")
+            HistoryNote("Accepted counts can include human exceptions. Check each task’s review history.")
             StudioDisclosure("Changes, checks, timing and coverage") { metrics(counts) }
             HistoryNote(counts.historySummary(["matching_sessions", "sessions_with_usage", "sessions_without_usage"]))
             UsageReading(usage: group["usage"], label: "Matching executions")

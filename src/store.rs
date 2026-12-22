@@ -2718,6 +2718,7 @@ pub struct RoleLaunchContext {
     pub permit_id: String,
     pub lane_id: String,
     integration_request_id: Option<String>,
+    pub(crate) explorer_decision_id: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -7462,7 +7463,20 @@ impl Store {
         Ok(connection.query_row("SELECT a.status='capability_validation' FROM sessions s JOIN role_generations rg ON rg.id=s.role_generation_id JOIN attempts a ON a.id=rg.attempt_id WHERE s.id=?1",params![session_id],|row|row.get(0))?)
     }
 
-    pub fn validate_resume_input(&self, session_id: &str, input: &serde_json::Value) -> Result<()> {
+    pub(crate) fn validate_resume_provenance(
+        &self,
+        session_id: &str,
+        input: &serde_json::Value,
+    ) -> Result<()> {
+        let connection = self.lock()?;
+        Self::validate_resume_provenance_in(&connection, session_id, input)
+    }
+
+    pub(crate) fn validate_resume_provenance_in(
+        connection: &Connection,
+        session_id: &str,
+        input: &serde_json::Value,
+    ) -> Result<()> {
         let prompt = input
             .get("prompt")
             .and_then(|value| value.as_str())
@@ -7480,7 +7494,6 @@ impl Store {
             String,
             String,
         ) = {
-            let connection = self.lock()?;
             connection.query_row(
                 "SELECT s.prompt_hash,s.workflow_version,s.workflow_hash,rg.role FROM sessions s JOIN role_generations rg ON rg.id=s.role_generation_id WHERE s.id=?1",
                 params![session_id],
@@ -7507,6 +7520,11 @@ impl Store {
         {
             bail!("workflow or role-prompt revision changed; exact native resume is blocked")
         }
+        Ok(())
+    }
+
+    pub fn validate_resume_input(&self, session_id: &str, input: &serde_json::Value) -> Result<()> {
+        self.validate_resume_provenance(session_id, input)?;
         if let Some(request_id) = input
             .get("review_request_id")
             .and_then(|value| value.as_str())
@@ -8529,16 +8547,16 @@ impl Store {
         if !allowed {
             bail!("role {role} cannot launch during attempt phase {phase}")
         }
-        if role == RoleKind::Explorer && !validation_dispatch && !main_verification {
-            let authorized: bool = transaction.query_row(
-                "SELECT EXISTS(SELECT 1 FROM trip_explorer_decisions d JOIN attempts a ON a.id=d.attempt_id
-                 WHERE d.attempt_id=?1 AND d.activated=1 AND d.outcome_json IS NULL AND d.candidate_hash IS a.candidate_hash)",
-                params![attempt_id], |row| row.get(0),
-            )?;
-            if !authorized {
-                bail!("Explorer launch requires a current activated planning, rescue, or final decision")
-            }
-        }
+        let explorer_decision_id = if role == RoleKind::Explorer
+            && !validation_dispatch
+            && !main_verification
+        {
+            let (id, _) = crate::workflow::progression::pending_explorer(&transaction, attempt_id)?
+                .context("Explorer launch requires a current activated planning, rescue, or final decision")?;
+            Some(id)
+        } else {
+            None
+        };
         let reviewed_parallel_lanes =
             if role == RoleKind::Implementer && setup_permit_id.is_none() && !main_verification {
                 crate::trip::reviewed_parallel_lane_count(&transaction, attempt_id)?
@@ -8655,6 +8673,7 @@ impl Store {
             permit_id,
             lane_id,
             integration_request_id,
+            explorer_decision_id,
         })
     }
 
@@ -8748,6 +8767,14 @@ impl Store {
                 bail!("writer switch is fenced by an active or unresolved snapshot freeze")
             }
         }
+        let explorer_decision_id = if role == RoleKind::Explorer && !validation_dispatch {
+            let (id, _) =
+                crate::workflow::progression::pending_explorer(&transaction, &attempt_id)?
+                    .context("This Explorer decision is no longer active. Refresh the task.")?;
+            Some(id)
+        } else {
+            None
+        };
         let old_lane: String = transaction.query_row(
             "SELECT lane_id FROM role_generations WHERE id=(SELECT old_generation_id FROM switch_intents WHERE id=?1)",
             params![intent_id], |row| row.get(0)
@@ -8804,6 +8831,7 @@ impl Store {
             permit_id,
             lane_id: old_lane,
             integration_request_id: None,
+            explorer_decision_id,
         })
     }
 
@@ -9273,29 +9301,30 @@ impl Store {
         if !allowed {
             bail!("role phase changed before authoritative reservation")
         }
-        let explorer_decision: Option<String> = if config.role == RoleKind::Explorer
+        let explorer_decision = if config.role == RoleKind::Explorer
             && !validation_dispatch
+            && !main_verification
         {
-            transaction.query_row(
-                "SELECT d.id FROM trip_explorer_decisions d
-                 WHERE d.attempt_id=?1 AND d.activated=1 AND d.outcome_json IS NULL
-                   AND d.candidate_hash IS (SELECT candidate_hash FROM attempts WHERE id=?1)
-                   AND (d.role_generation_id IS NULL OR d.role_generation_id IN (
-                     SELECT si.old_generation_id FROM launch_permits lp JOIN switch_intents si ON si.id=lp.switch_intent_id
-                     WHERE lp.id=?2))
-                 ORDER BY d.created_at DESC LIMIT 1",
-                params![attempt_id,context.permit_id], |row| row.get(0),
-            ).optional()?
+            let (decision, owner) =
+                crate::workflow::progression::pending_explorer(&transaction, &attempt_id)?
+                    .context("This Explorer decision is no longer active. Refresh the task.")?;
+            if context.explorer_decision_id.as_ref() != Some(&decision) {
+                bail!("The Explorer decision changed. Refresh the task.")
+            }
+            if let Some(generation) = owner {
+                let replacing: bool = transaction.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM launch_permits lp JOIN switch_intents si ON si.id=lp.switch_intent_id
+                     WHERE lp.id=?1 AND si.old_generation_id=?2)",
+                    params![context.permit_id, generation], |row| row.get(0),
+                )?;
+                if !replacing {
+                    bail!("Another Explorer already owns this decision. Refresh the task.")
+                }
+            }
+            Some(decision)
         } else {
             None
         };
-        if config.role == RoleKind::Explorer
-            && !validation_dispatch
-            && !main_verification
-            && explorer_decision.is_none()
-        {
-            bail!("Explorer reservation no longer matches a current activated decision")
-        }
         let mut integration_request_id = None;
         if config.role == RoleKind::Implementer {
             let freeze_active: bool = transaction.query_row("SELECT EXISTS(SELECT 1 FROM freeze_intents WHERE attempt_id=?1 AND state IN ('reserved','capturing','recovery_required'))",params![attempt_id],|row|row.get(0))?;
@@ -12745,6 +12774,9 @@ impl Store {
                           WHERE decision.attempt_id=a.id AND decision.activated=1
                             AND decision.outcome_json IS NULL
                             AND decision.role_generation_id=rg.id
+                            AND NOT EXISTS(SELECT 1 FROM trip_progression_decisions waiver
+                              WHERE waiver.attempt_id=a.id AND waiver.action='waive' AND waiver.gate='exploration'
+                                AND json_extract(waiver.detail_json,'$.explorer')=decision.id)
                             AND decision.candidate_hash IS a.candidate_hash))
              )",
             params![session_id, generation_id],
@@ -13654,6 +13686,9 @@ impl Store {
         let standalone_validation_resume = typed_setup_resume
             || (authorized_validation_resume
                 && (attempt_status == "capability_validation" || runtime_validation_resume));
+        if role_text == "explorer" && !authorized_validation_resume && !main_verification {
+            require_explorer_resume(&transaction, &attempt, &generation)?;
+        }
         let review_current: bool = !matches!(
             role_text.as_str(),
             "plan_reviewer" | "code_reviewer" | "final_verifier"
@@ -13800,6 +13835,14 @@ impl Store {
             params![uuid::Uuid::new_v4().to_string(),session_id,ordinal,epoch,launch_json,capability_key,capability_identity_json,prior_exit,prior_epoch,prior_boot,prior_anchor,prior_root,prior_group,hook_event_boundary_rowid,now],
         )?;
         transaction.execute("UPDATE role_generations SET status='launch_reserved',updated_at=?1 WHERE id=(SELECT role_generation_id FROM sessions WHERE id=?2)",params![now,session_id])?;
+        if matches!(
+            role_text.as_str(),
+            "plan_reviewer" | "code_reviewer" | "final_verifier"
+        ) && !standalone_validation_resume
+            && !main_verification
+        {
+            crate::review::reserve_review_resume(&transaction, session_id, epoch, false)?;
+        }
         transaction.execute("UPDATE review_requests SET resume_count=resume_count+1,updated_at=?1 WHERE session_id=?2 AND delivery_state='delivered'",params![now,session_id])?;
         transaction.commit()?;
         Ok(BrowserLaunchReservation::Reserved)
@@ -13852,7 +13895,9 @@ impl Store {
         launch: &LaunchConfig,
         token: &str,
     ) -> Result<()> {
-        match self.reserve_role_resume_inner(session_id, epoch, launch, token, None, None, None)? {
+        match self
+            .reserve_role_resume_inner(session_id, epoch, launch, token, None, None, None, None)?
+        {
             BrowserLaunchReservation::Reserved => Ok(()),
             BrowserLaunchReservation::Existing(_) => {
                 bail!("non-browser role resume unexpectedly found a browser receipt")
@@ -13867,6 +13912,7 @@ impl Store {
         launch: &LaunchConfig,
         prompt_hash: &str,
         token: &str,
+        retained: Option<&crate::review::RetainedReview>,
     ) -> Result<()> {
         match self.reserve_role_resume_inner(
             session_id,
@@ -13876,6 +13922,7 @@ impl Store {
             None,
             None,
             Some(prompt_hash),
+            retained,
         )? {
             BrowserLaunchReservation::Reserved => Ok(()),
             BrowserLaunchReservation::Existing(_) => {
@@ -13901,6 +13948,7 @@ impl Store {
             None,
             Some(admission),
             Some(prompt_hash),
+            None,
         )? {
             BrowserLaunchReservation::Reserved => Ok(()),
             BrowserLaunchReservation::Existing(_) => {
@@ -13926,6 +13974,7 @@ impl Store {
             Some(receipt),
             None,
             Some(prompt_hash),
+            None,
         )
     }
 
@@ -13938,6 +13987,7 @@ impl Store {
         browser_receipt: Option<ResumeReceipt<'_>>,
         restart_admission: Option<RestartAdmissionBinding<'_>>,
         prompt_hash: Option<&str>,
+        retained: Option<&crate::review::RetainedReview>,
     ) -> Result<BrowserLaunchReservation> {
         self.require_execution_unheld("role resume reservations")?;
         self.check_checkout_preparation(launch.security_policy.get("checkout_scope"))?;
@@ -14102,6 +14152,22 @@ impl Store {
         if generation_status != "exited" || !generation_current {
             bail!("role generation was replaced or otherwise lost current authority")
         }
+        if role_text == "explorer" && !main_verification {
+            require_explorer_resume(&tx, &attempt, &generation)?;
+        }
+        if let Some(turn) = retained {
+            if turn.session != session_id
+                || turn.epoch != prior_epoch
+                || turn.attempt != attempt
+                || launch.role != RoleKind::CodeReviewer
+            {
+                bail!("The retained session or transcript changed.")
+            }
+            if prompt_hash != Some(json_hash(&turn.prompt)?.as_str()) {
+                bail!("The prepared reviewer input differs from the reserved recheck.")
+            }
+            turn.bind(&tx, &now)?;
+        }
         let (lifecycle_current, phase_allowed, review_current, held_workflow_validation): (bool, bool, bool, bool) = tx.query_row(
             "SELECT a.status IN ('running','needs_input','held') AND t.lifecycle IN ('in_progress','validation','awaiting_review') AND t.archived_at IS NULL,
                     CASE ?2 WHEN 'manager' THEN a.phase IN ('planning','plan_review','awaiting_plan_approval','awaiting_implementation_authorization','implementation','code_review','checks','final_review','manager_handoff')
@@ -14109,10 +14175,10 @@ impl Store {
                       WHEN 'explorer' THEN a.phase IN ('planning','implementation','code_review','checks','final_review')
                       WHEN 'code_reviewer' THEN a.phase='code_review' WHEN 'final_verifier' THEN a.phase='final_review' ELSE 0 END,
                     ?2 NOT IN ('plan_reviewer','code_reviewer','final_verifier') OR EXISTS(
-                      SELECT 1 FROM review_requests r WHERE r.session_id=?3 AND r.role_generation_id=?4 AND r.delivery_state='delivered'),
+                      SELECT 1 FROM review_requests r WHERE r.session_id=?3 AND r.role_generation_id=?4 AND r.delivery_state=?5),
                     a.status='held' AND t.lifecycle='validation' AND t.attention='paused'
              FROM attempts a JOIN tasks t ON t.id=a.task_id WHERE a.id=?1",
-            params![attempt,&role_text,session_id,generation],
+            params![attempt,&role_text,session_id,generation,if retained.is_some() { "launching" } else { "delivered" }],
             |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?)),
         )?;
         if !lifecycle_current || (!main_verification && (!phase_allowed || !review_current)) {
@@ -14212,6 +14278,9 @@ impl Store {
             "UPDATE role_generations SET status='launch_reserved',updated_at=?1 WHERE id=?2",
             params![now, generation],
         )?;
+        if role.is_reviewer() && !main_verification {
+            crate::review::reserve_review_resume(&tx, session_id, epoch, retained.is_some())?;
+        }
         tx.execute("UPDATE review_requests SET resume_count=resume_count+1,updated_at=?1 WHERE session_id=?2 AND delivery_state='delivered'",params![now,session_id])?;
         tx.commit()?;
         Ok(BrowserLaunchReservation::Reserved)
@@ -16586,6 +16655,7 @@ pub(crate) fn reserve_browser_launch_receipt_in(
 }
 
 fn install_current_extensions(tx: &Transaction<'_>) -> Result<()> {
+    tx.execute_batch(include_str!("workflow/progression.sql"))?;
     tx.execute_batch(task_reports::SCHEMA)?;
     tx.execute_batch(include_str!("scheduler/run_controls.sql"))?;
     Ok(())
@@ -19602,6 +19672,31 @@ struct AcceptedResumeAuthority {
     task_version: i64,
     attention: String,
     attempt_status: String,
+}
+
+pub(crate) fn require_restart_role_authority(
+    db: &Connection,
+    attempt: &str,
+    generation: &str,
+) -> Result<()> {
+    let explorer: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM role_generations WHERE id=?1 AND role='explorer')",
+        [generation],
+        |row| row.get(0),
+    )?;
+    if explorer {
+        require_explorer_resume(db, attempt, generation)?;
+    }
+    Ok(())
+}
+
+fn require_explorer_resume(db: &Connection, attempt: &str, generation: &str) -> Result<()> {
+    let owner =
+        crate::workflow::progression::pending_explorer(db, attempt)?.and_then(|(_, owner)| owner);
+    if owner.as_deref() != Some(generation) {
+        bail!("This Explorer no longer owns an active decision. Refresh the task.")
+    }
+    Ok(())
 }
 
 fn require_current_restart_admission(

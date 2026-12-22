@@ -100,19 +100,26 @@ struct TaskReport: Identifiable, Equatable {
         let planHash = attempt["plan_hash"].text
         if !plan.isEmpty && desktopDigest(plan) == planHash {
             let approved = attempt["plan_approved_at"].timestampDate != nil
-            reports.append(Self(sourceKey: key(.plan, planHash), entry: nil, kind: "plan", title: approved ? "Approved plan" : "Plan",
+            let waived = attempt["progression"].planReviewWaived
+            let approval = waived ? "Review waived" : "Approved"
+            reports.append(Self(sourceKey: key(.plan, planHash), entry: nil, kind: "plan", title: approved && !waived ? "Approved plan" : "Plan",
                                 taskTitle: title, source: attempt.id, revision: planHash,
-                                status: approved ? "Approved · " + attempt["plan_approved_at"].localTime : "For review",
+                                status: approved ? approval + " · " + attempt["plan_approved_at"].localTime : "For review",
                                 text: plan))
         }
         for (kind, label) in [("plan", "Plan review"), ("code", "Code review"), ("final", "Final verification")] {
-            let revision = kind == "plan" ? planHash : attempt["candidate_hash"].text
+            let current = kind == "plan" ? planHash : attempt["candidate_hash"].text
+            let view = attempt["progression"]
+            let pinned = kind == "plan" ? view["plan"]["hash"] : view["candidate"]["manifest_hash"]
+            let revision = current.isEmpty ? pinned.text : current
             // The bounded session list can omit old reviewers. Use the recorded
             // attempt and hash for display only. Decision checks remain separate.
             guard !revision.isEmpty, let review = context.task["reviews"].items.last(where: {
                 $0["kind"].text == kind && $0["attempt_id"].text == attempt.id && $0["candidate_hash"].text == revision
             }), review["delivery_state"] == "finished", !review["verdict"].text.isEmpty, !review.id.isEmpty else { continue }
-            reports.append(Self(sourceKey: key(.review, review.id), entry: nil, kind: kind == "plan" ? "plan-review" : kind, title: label,
+            let recheck = view["repair_cycles"].items.contains { $0["review_request_id"] == review["id"] }
+            reports.append(Self(sourceKey: key(.review, review.id), entry: nil, kind: kind == "plan" ? "plan-review" : kind,
+                                title: recheck ? "Retained code recheck" : label,
                                 taskTitle: title, source: review.id, revision: revision,
                                 status: desktopWords(review["verdict"].text).capitalized,
                                 text: review["feedback"].text.isEmpty ? "No additional comments were recorded." : review["feedback"].text))

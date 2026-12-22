@@ -1,11 +1,128 @@
 use crate::domain::RoleKind;
-use anyhow::Result;
+use anyhow::{ensure, Result};
+use serde::Deserialize;
 use sha2::{Digest, Sha256};
+use std::sync::OnceLock;
 
 pub const WORKFLOW_VERSION: &str = crate::trip::WORKFLOW_ID;
 pub const WORKFLOW: &str =
-    include_str!("../resources/workflows/trip-explorer-0.16.0-agentpane-1.json");
+    include_str!("../resources/workflows/trip-explorer-0.17.0-agentpane-1.json");
 pub const OVERLAY: &str = include_str!("../resources/prompts/trip-overlay.md");
+const PROGRESSION_POLICY: &str = include_str!(
+    "../resources/trip-explorer/0.17.0/skills/trip-explorer-workflow/assets/progression-policy.json"
+);
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProgressionPolicy {
+    schema: u32,
+    version: String,
+    review_budgets: ReviewBudgets,
+    user_overridable: Vec<String>,
+    preserve_verdicts: bool,
+    scope: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReviewBudgets {
+    plan: ReviewAllowance,
+    code: ReviewAllowance,
+    #[serde(rename = "final")]
+    final_review: FinalAllowance,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReviewAllowance {
+    initial: i64,
+    user_extendable: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FinalAllowance {
+    initial: i64,
+    automatic_repair_cycles: i64,
+    separate_recheck: bool,
+    user_extendable: bool,
+}
+
+fn progression_policy() -> Result<&'static ReviewBudgets> {
+    static POLICY: OnceLock<Result<ReviewBudgets>> = OnceLock::new();
+    POLICY
+        .get_or_init(|| {
+            let policy: ProgressionPolicy = serde_json::from_str(PROGRESSION_POLICY)?;
+            let budgets = policy.review_budgets;
+            ensure!(
+                policy.schema == 1
+                    && policy.version == crate::trip::PACKAGE_VERSION
+                    && policy.scope == "task"
+                    && policy.preserve_verdicts
+                    && policy.user_overridable
+                        == [
+                            "exploration",
+                            "planning",
+                            "plan_review",
+                            "code_review",
+                            "checks",
+                            "final_review",
+                            "final_repair",
+                            "manager_handoff",
+                            "acceptance",
+                        ]
+                    && budgets.plan.initial == 5
+                    && budgets.plan.user_extendable
+                    && budgets.code.initial == 5
+                    && budgets.code.user_extendable
+                    && budgets.final_review.initial == 1
+                    && budgets.final_review.automatic_repair_cycles == 1
+                    && budgets.final_review.separate_recheck
+                    && budgets.final_review.user_extendable,
+                "Unsupported embedded task review policy"
+            );
+            Ok(budgets)
+        })
+        .as_ref()
+        .map_err(|error| anyhow::anyhow!("Invalid bundled TRIP policy: {error}"))
+}
+
+pub(crate) fn require_progression_policy() -> Result<()> {
+    progression_policy().map(|_| ())
+}
+
+pub fn progression_allowances() -> [(&'static str, i64); 3] {
+    // Read-only projections remain available if admission rejects a damaged bundle.
+    let Ok(budgets) = progression_policy() else {
+        return [("plan", 0), ("code", 0), ("final", 0)];
+    };
+    [
+        ("plan", budgets.plan.initial),
+        ("code", budgets.code.initial),
+        ("final", budgets.final_review.initial),
+    ]
+}
+
+#[test]
+fn progression_policy_matches_workflow_and_seed_allowances() -> Result<()> {
+    require_progression_policy()?;
+    let workflow: serde_json::Value = serde_json::from_str(WORKFLOW)?;
+    let policy: serde_json::Value = serde_json::from_str(PROGRESSION_POLICY)?;
+    assert_eq!(workflow["id"], WORKFLOW_VERSION);
+    assert_eq!(workflow["package_version"], policy["version"]);
+    for key in [
+        "review_budgets",
+        "user_overridable",
+        "preserve_verdicts",
+        "scope",
+    ] {
+        assert_eq!(workflow[key], policy[key], "{key}");
+    }
+    for (kind, allowance) in progression_allowances() {
+        assert_eq!(workflow["review_budgets"][kind]["initial"], allowance);
+    }
+    Ok(())
+}
 
 pub fn workflow_hash() -> String {
     let identity = serde_json::json!({
