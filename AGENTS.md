@@ -8,7 +8,7 @@ Read the current implementation and only the guides relevant to the task.
 | Area | Guide |
 | --- | --- |
 | Scope, completion verification, Git identity/authority, completion-driven waits | [Engineering workflow](docs/ENGINEERING_WORKFLOW.md) |
-| Rust implementation/tests, general code quality, TypeScript rules, deslop | [Coding standards](docs/CODING_STANDARDS.md) |
+| Rust implementation/tests, general code quality, Swift client rules, deslop | [Coding standards](docs/CODING_STANDARDS.md) |
 | Product architecture and design decisions | [Research and plan](RESEARCH_AND_PLAN.md) |
 | Application TRIP workflow, roles and review gates | [Workflows](docs/WORKFLOWS.md) |
 | Project initialization and configuration | [Project setup](docs/PROJECT_SETUP.md) |

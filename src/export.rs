@@ -3,6 +3,8 @@ use crate::diagnostics::{sanitize_value, DiagnosticSink};
 use crate::store::Store;
 use anyhow::{bail, Context, Result};
 use chrono::Utc;
+use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, Metadata};
 use std::io::ErrorKind;
@@ -15,8 +17,8 @@ pub fn export_sanitized(paths: &InstancePaths, output: &Path) -> Result<serde_js
     let destination = export_destination(&paths.database, output)?;
     let store = Store::open_current_readonly(&paths.database)?;
     let state = sanitize_state(serde_json::to_value(crate::workflow::state(&store)?)?);
-    let diagnostics =
-        sanitize_diagnostics(DiagnosticSink::new(paths.logs.clone())?.read_sanitized(2_000)?);
+    let events = DiagnosticSink::new(paths.logs.clone())?.read_sanitized(2_000)?;
+    let diagnostics = sanitize_diagnostics(Value::Array(events));
     let manifest = serde_json::json!({
         "schema":1,
         "created_at":Utc::now().to_rfc3339(),
@@ -191,8 +193,95 @@ fn same_file(left: &Metadata, right: &Metadata) -> bool {
     (left.dev(), left.ino()) == (right.dev(), right.ino())
 }
 
-fn sanitize_diagnostics(events: Vec<serde_json::Value>) -> serde_json::Value {
-    serde_json::Value::Array(
+// Only a previous projection carries this type. Deserialized JSON always
+// enters through the raw path, even when an ID looks like an exported alias.
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+#[serde(transparent)]
+struct Projected(Value);
+
+impl std::ops::Deref for Projected {
+    type Target = Value;
+
+    fn deref(&self) -> &Value {
+        &self.0
+    }
+}
+
+type IdentifierProjection = fn(&Value, bool) -> Option<Value>;
+
+trait ProjectionInput {
+    fn into_parts(self) -> (Value, IdentifierProjection);
+}
+
+impl ProjectionInput for Value {
+    fn into_parts(self) -> (Value, IdentifierProjection) {
+        (self, export_identifier)
+    }
+}
+
+impl ProjectionInput for Projected {
+    fn into_parts(self) -> (Value, IdentifierProjection) {
+        (self.0, |id, _| Some(id.clone()))
+    }
+}
+
+// Log records can contain arbitrary JSON. Only export labels used by the
+// corresponding emitter, even when an unknown label looks like a code.
+fn diagnostic_labels(code: &str) -> Option<(&'static str, &'static [&'static str])> {
+    Some(match code {
+        "diagnostics.corrupt_record" => ("diagnostics", &["gap"]),
+        "service.started" => ("server", &["success"]),
+        "human.command.rejected" | "web.operation.rejected" => ("server", &["rejected"]),
+        "control.ipc.rejected" => ("control", &["rejected"]),
+        "role.ipc.rejected" => ("task_cli", &["rejected"]),
+        "recovery.prior_boot" => ("recovery", &["attention_required"]),
+        "recipe.intake" => ("recipe_schedule", &["deferred"]),
+        "coordinator.tick" => ("coordinator", &["success", "deferred"]),
+        "attention.observation" | "attention.episode_count" => {
+            ("attention_observation", &["deferred"])
+        }
+        "backup.configuration" => ("database_backup", &["configured"]),
+        "backup.started" => ("database_backup", &["started"]),
+        "backup.finished" => (
+            "database_backup",
+            &[
+                "unpublished",
+                "verified",
+                "publication_durability_unconfirmed",
+                "retention_incomplete",
+            ],
+        ),
+        "cmux.control.desired" => ("cmux", &["pending"]),
+        "cmux.surface.unknown_discarded" => ("cmux", &["retired"]),
+        "cmux.workspace.loss_classified" | "cmux.surface.loss_classified" => ("cmux", &["lost"]),
+        "cmux.surface.created_and_focused" | "cmux.surface.focused" => ("cmux", &["ok"]),
+        "cmux.history_pane" => (
+            "cmux",
+            &["reserved", "opened", "unknown", "failed", "closed"],
+        ),
+        "cmux.view" => (
+            "cmux",
+            &[
+                "failed",
+                "pending",
+                "unknown_live",
+                "unknown",
+                "control",
+                "blocked",
+                "view_only",
+                "recorded_output",
+            ],
+        ),
+        _ => return None,
+    })
+}
+
+fn sanitize_diagnostics(input: impl ProjectionInput) -> Projected {
+    let (events, identifier) = input.into_parts();
+    let Value::Array(events) = events else {
+        return Projected(Value::Array(Vec::new()));
+    };
+    Projected(Value::Array(
         events
             .into_iter()
             .map(|event| {
@@ -200,16 +289,38 @@ fn sanitize_diagnostics(events: Vec<serde_json::Value>) -> serde_json::Value {
                 if let Some(schema) = event["schema"].as_u64() {
                     exported.insert("schema".into(), schema.into());
                 }
-                for key in [
-                    "timestamp",
-                    "severity",
-                    "event_code",
-                    "component",
-                    "outcome",
-                    "operation_id",
-                ] {
-                    if let Some(value) = event[key].as_str() {
-                        exported.insert(key.to_owned(), value.into());
+                if let Some((component, outcomes)) =
+                    event["event_code"].as_str().and_then(diagnostic_labels)
+                {
+                    exported.insert("event_code".into(), event["event_code"].clone());
+                    if event["component"] == component {
+                        exported.insert("component".into(), component.into());
+                    }
+                    if let Some(outcome) =
+                        event["outcome"].as_str().filter(|s| outcomes.contains(s))
+                    {
+                        exported.insert("outcome".into(), outcome.into());
+                    }
+                }
+                for key in ["timestamp", "severity", "operation_id"] {
+                    let Some(value) = event.get(key) else {
+                        continue;
+                    };
+                    let allowed = match key {
+                        "timestamp" => timestamp(value),
+                        "operation_id" => {
+                            if let Some(id) = identifier(value, true) {
+                                exported.insert(key.into(), id);
+                            }
+                            continue;
+                        }
+                        "severity" => {
+                            matches!(value.as_str(), Some("info" | "warn" | "error" | "debug"))
+                        }
+                        _ => false,
+                    };
+                    if allowed {
+                        exported.insert(key.to_owned(), value.clone());
                     }
                 }
                 let mut detail = serde_json::Map::new();
@@ -219,10 +330,8 @@ fn sanitize_diagnostics(events: Vec<serde_json::Value>) -> serde_json::Value {
                     "configuration_hash",
                     "scope_hash",
                 ] {
-                    if let Some(hash) = event["detail"][key].as_str().filter(|hash| {
-                        hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit())
-                    }) {
-                        detail.insert(key.to_owned(), hash.into());
+                    if valid_hash(&event["detail"][key]) {
+                        detail.insert(key.to_owned(), event["detail"][key].clone());
                     }
                 }
                 if event["event_code"] == "diagnostics.corrupt_record" {
@@ -239,309 +348,531 @@ fn sanitize_diagnostics(events: Vec<serde_json::Value>) -> serde_json::Value {
                 sanitize_value(exported.into())
             })
             .collect(),
-    )
+    ))
 }
 
-fn sanitize_state(value: serde_json::Value) -> serde_json::Value {
-    fn omit(value: serde_json::Value) -> serde_json::Value {
-        match value {
-            serde_json::Value::Object(entries) => serde_json::Value::Object(
-                entries
-                    .into_iter()
-                    .map(|(key, value)| {
-                        let omitted = [
-                            "acceptance_criteria",
-                            "acceptance_coverage",
-                            "account_identity",
-                            // These payloads accept authored extension fields. Their
-                            // surrounding DTOs retain the diagnostic IDs and hashes.
-                            "adapters",
-                            "capsule",
-                            "census",
-                            "config",
-                            "invalidation",
-                            "limits",
-                            "scope_json",
-                            "authorization_scope",
-                            "stop_process_identity_json",
-                            "process",
-                            "process_identity",
-                            "process_identity_json",
-                            "recovery_anchor_json",
-                            "profile",
-                            "proof",
-                            "receipt",
-                            "roles",
-                            "verification",
-                            "arguments",
-                            "actual_outcomes",
-                            "body",
-                            "statement",
-                            "text",
-                            "excerpt",
-                            "excerpts",
-                            "source_excerpt",
-                            "source_excerpts",
-                            "block",
-                            "assembled_input",
-                            "user_text",
-                            "preview_user_text",
-                            "category",
-                            "tags",
-                            "author",
-                            "admission_hold",
-                            "hold_reason",
-                            "warning",
-                            "capability_identity",
-                            "command",
-                            "command_display",
-                            "content",
-                            "criterion",
-                            "description",
-                            "documentation_policy",
-                            "decision_reason",
-                            "detail",
-                            "details",
-                            "display_name",
-                            "display_family",
-                            "evidence",
-                            "error",
-                            "executable",
-                            "exit_reason",
-                            "family_preview",
-                            "family_unavailable_reason",
-                            "feedback",
-                            "failure_reason",
-                            "fixture_root",
-                            "gaps",
-                            "handoff",
-                            "justification",
-                            "last_error",
-                            "launch",
-                            "launch_error",
-                            "legacy",
-                            "manifest",
-                            "message",
-                            "model_evidence",
-                            "name",
-                            "native_session_id",
-                            "nonce",
-                            "payload",
-                            "preimage_content",
-                            "plan",
-                            "proposal",
-                            "provider_error",
-                            "input",
-                            "reason",
-                            "recipe_name",
-                            "requested_access",
-                            "relevant_inputs",
-                            "retry_prerequisite",
-                            "repository_identity",
-                            "repository_path",
-                            "repository_root",
-                            "shell",
-                            "shell_command",
-                            "signal_delivery_error",
-                            "role_overrides",
-                            "scope",
-                            "settings",
-                            "summary",
-                            "suite_name",
-                            "testing_coverage",
-                            "entries",
-                            "canonical_root",
-                            "checkout_root",
-                            "alternate_roots",
-                            "partial_paths",
-                            "owned_paths",
-                            "shared_paths",
-                            "protected_paths",
-                            "source_hashes",
-                            "conflicts",
-                            "relative_path",
-                            "path",
-                            "staged_path",
-                            "service_sentinel_path",
-                            "control_socket_path",
-                            "control_socket",
-                            "fixture_repository_identity",
-                            "permission_policy",
-                            "role_socket",
-                            "workspace_path",
-                            "title",
-                            "task_title",
-                            "stage_reason",
-                            "waiting_reason",
-                            "original_text",
-                            "cwd",
-                        ]
-                        .contains(&key.as_str());
-                        let value = if omitted {
-                            serde_json::Value::String("[OMITTED FROM SANITIZED EXPORT]".to_owned())
-                        } else if key == "schedule_stop_target" {
-                            let mut target = value;
-                            if let Some(fields) = target.as_object_mut() {
-                                for key in ["anchor", "targets"] {
-                                    if let Some(payload) = fields.get_mut(key) {
-                                        *payload = serde_json::Value::String(
-                                            "[OMITTED FROM SANITIZED EXPORT]".to_owned(),
-                                        );
-                                    }
-                                }
-                            }
-                            omit(target)
-                        } else if key == "acceptance_rows" {
-                            // Check rows allow arbitrary JSON; only result statuses
-                            // have a fixed public vocabulary.
-                            match value {
-                                serde_json::Value::Array(rows) => serde_json::Value::Array(
-                                    rows.into_iter()
-                                        .map(|row| {
-                                            match row
-                                                .get("status")
-                                                .and_then(serde_json::Value::as_str)
-                                            {
-                                                Some(status @ ("met" | "unmet")) => {
-                                                    serde_json::json!({"status": status})
-                                                }
-                                                _ => serde_json::Value::String(
-                                                    "[OMITTED FROM SANITIZED EXPORT]".to_owned(),
-                                                ),
-                                            }
-                                        })
-                                        .collect(),
-                                ),
-                                _ => serde_json::Value::String(
-                                    "[OMITTED FROM SANITIZED EXPORT]".to_owned(),
-                                ),
-                            }
-                        } else if key == "manager_control" {
-                            // Setup duplicates selected profile JSON under these aliases.
-                            let mut control = value;
-                            if let Some(fields) = control.as_object_mut() {
-                                for key in ["current", "requested"] {
-                                    if let Some(profile) = fields.get_mut(key) {
-                                        *profile = serde_json::Value::String(
-                                            "[OMITTED FROM SANITIZED EXPORT]".to_owned(),
-                                        );
-                                    }
-                                }
-                            }
-                            omit(control)
-                        } else if key == "hashes" {
-                            match value {
-                                serde_json::Value::Object(hashes) => serde_json::Value::Array(
-                                    hashes.into_values().map(omit).collect(),
-                                ),
-                                value => omit(value),
-                            }
-                        } else {
-                            omit(value)
-                        };
-                        (key, value)
-                    })
-                    .collect(),
+fn timestamp(value: &Value) -> bool {
+    value
+        .as_str()
+        .is_some_and(|s| s.len() <= 35 && chrono::DateTime::parse_from_rfc3339(s).is_ok())
+}
+
+const OMITTED: &str = "[OMITTED FROM SANITIZED EXPORT]";
+
+fn valid_hash(value: &Value) -> bool {
+    value
+        .as_str()
+        .is_some_and(|hash| hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit()))
+}
+
+// Main verification reuses the caller's operation ID as a control ID. Keep
+// those references joinable even when the caller chose a UUID.
+fn export_identifier(value: &Value, caller_controlled: bool) -> Option<Value> {
+    let id = value.as_str()?;
+    if id.is_empty() {
+        return None;
+    }
+    if !caller_controlled
+        && (id.len() > 128
+            || !id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b':'))
+            || sanitize_value(value.clone()) != *value)
+    {
+        return None;
+    }
+    let generated = uuid::Uuid::parse_str(id)
+        .is_ok_and(|uuid| uuid.get_version_num() == 4 && uuid.to_string() == id)
+        || id.strip_prefix("AP-").is_some_and(|suffix| {
+            suffix.len() == 8 && suffix.bytes().all(|b| b.is_ascii_hexdigit())
+        });
+    if !caller_controlled && generated {
+        return Some(value.clone());
+    }
+    let digest = Sha256::digest(id.as_bytes());
+    Some(format!("anon:{}", hex::encode(&digest[..16])).into())
+}
+
+fn sanitize_state(input: impl ProjectionInput) -> Projected {
+    let (value, identifier) = input.into_parts();
+    Projected(project("state", &value, identifier))
+}
+
+// Each edge names a DTO position. Never descend into an object just because
+// one of its members has a familiar name.
+fn scalar_fields(context: &str) -> &'static [&'static str] {
+    match context {
+        "state" => &["schema", "revision", "generated_at"],
+        "projects" => &["id", "version", "queue_paused"],
+        "trip" => &["active_config_revision_id", "manifest_hash"],
+        "detected" => &[
+            "kind",
+            "customized",
+            "observation_hash",
+            "configuration",
+            "configuration_error",
+        ],
+        "configuration" => &["id", "revision", "configuration_hash", "state"],
+        "tasks" => &["id", "project_id", "version", "archived", "lifecycle"],
+        "dependencies" => &["task_id"],
+        "active_attempt" => &[
+            "id",
+            "parent_attempt_id",
+            "status",
+            "candidate_hash",
+            "plan_hash",
+        ],
+        "workflow" => &[
+            "selection_revision",
+            "execution_config_revision_id",
+            "profile_revision_id",
+        ],
+        "checkout_scope" => &[
+            "task_id",
+            "project_id",
+            "scope_hash",
+            "configuration_hash",
+            "selection_hash",
+            "writer_policy_hash",
+        ],
+        "run" => &["attempt_id", "parent_attempt_id", "integration_recorded"],
+        "result" => &[
+            "id",
+            "state",
+            "snapshot_id",
+            "candidate_hash",
+            "selected_check_revision",
+        ],
+        "manifests" => &[
+            "id",
+            "block_hash",
+            "availability",
+            "selected_count",
+            "included_count",
+            "omitted_count",
+        ],
+        "selection_items" => &["entry_id", "revision_id", "expected_entry_version"],
+        "profile_sets" => &[
+            "id",
+            "project_id",
+            "revision_id",
+            "configuration_hash",
+            "roles",
+        ],
+        "task_recipes" => &["id", "project_id", "revision_id", "configuration_hash"],
+        "recipe_schedules" => &[
+            "id",
+            "project_id",
+            "recipe_revision_id",
+            "paused",
+            "version",
+        ],
+        "execution_grant" => &["id", "state"],
+        "fire" => &[
+            "id",
+            "task_id",
+            "attempt_id",
+            "outcome",
+            "allowance_reserved",
+            "invocations_spent",
+            "missed_count",
+        ],
+        "stop_binding" => &[
+            "occurrence_id",
+            "attempt_id",
+            "session_id",
+            "role_generation_id",
+        ],
+        "stop_intent" => &["schedule_id", "occurrence_id", "expected_version"],
+        "stop_targets" => &["attempt_id", "check_run_id", "status"],
+        "capabilities" => &["id", "provider", "config_hash", "status"],
+        "active_sessions" => &[
+            "id",
+            "attempt_id",
+            "role_generation_id",
+            "provider",
+            "status",
+            "exit_code",
+        ],
+        "cmux_surface" => &["id", "surface_state", "binding_revision"],
+        "failure" => &["hook_event_id"],
+        "controls" | "guidance" | "switches" => &["id", "attempt_id", "state"],
+        "check_suites" => &["id", "project_id", "version"],
+        "checks" => &[
+            "id",
+            "attempt_id",
+            "check_id",
+            "candidate_hash",
+            "failure_category",
+            "status",
+            "exit_code",
+            "elapsed_millis",
+        ],
+        "recovery" => &["id", "attempt_id", "state", "retry_prerequisite"],
+        "binding" => &[
+            "recovery_id",
+            "attempt_id",
+            "retry_enabled",
+            "retry_prerequisite",
+        ],
+        "target" => &["project_id", "task_id", "attempt_id", "session_id"],
+        "trip_setups" => &[
+            "setup_operation_id",
+            "project_id",
+            "state",
+            "proposal_hash",
+            "selected_profiles_hash",
+            "approved_preimages_hash",
+        ],
+        "target_inventory" => &["head"],
+        "final_files" => &["source_sha256", "preimage_sha256"],
+        "sessions" => &["id", "attempt_id", "status"],
+        "probe_receipts" => &["id", "profile_hash", "generation_id", "result"],
+        "manager_control" => &["current", "requested", "quiescent"],
+        "hold" => &["id", "state", "signal_delivery_state"],
+        "selected_profiles" => &["profile_hash", "state"],
+        "probes" => &[
+            "profile_hash",
+            "state",
+            "project_configuration_hash",
+            "adapter_hash",
+            "capability_key",
+            "failure_category",
+        ],
+        "runtime_admissions" => &["id", "state", "scope_hash", "fresh_call_count"],
+        "trip_explorer" => &["id", "attempt_id", "activated", "candidate_hash"],
+        "trip_lanes" => &["id", "attempt_id", "state", "frozen_seams_hash"],
+        "integration_request" => &["id", "state", "requested_by_generation_id"],
+        "trip_checks" => &["id", "project_id", "config_revision_id", "timeout_seconds"],
+        "trip_task_verification" => &[
+            "attempt_id",
+            "check_id",
+            "selected_revision",
+            "exact_command_hash",
+            "scope_hash",
+        ],
+        "proofs" => &["provider", "account_identity", "expired"],
+        "workflow_execution" => &["project_id", "trip_ready", "single_agent_ready"],
+        "configurations" => &["id", "revision", "content_hash"],
+        "execution_checks" => &["id", "timeout_seconds"],
+        "guidance_files" => &["sha256", "bytes"],
+        _ => &[],
+    }
+}
+
+fn project(context: &str, input: &Value, identifier: IdentifierProjection) -> Value {
+    let mut output = serde_json::Map::new();
+    for &key in scalar_fields(context) {
+        let Some(value) = input.get(key) else {
+            continue;
+        };
+        let keep = match key {
+            "configuration"
+            | "configuration_error"
+            | "roles"
+            | "retry_prerequisite"
+            | "current"
+            | "requested"
+            | "account_identity" => {
+                output.insert(key.into(), OMITTED.into());
+                continue;
+            }
+            key if key == "id" || key.ends_with("_id") => {
+                let control = key == "id" && matches!(context, "controls" | "hold");
+                if let Some(id) = identifier(value, control) {
+                    output.insert(key.into(), id);
+                }
+                continue;
+            }
+            "sha256" | "source_sha256" | "preimage_sha256" | "capability_key" => valid_hash(value),
+            key if key.ends_with("_hash") => valid_hash(value),
+            "head" => value.as_str().is_some_and(|head| {
+                matches!(head.len(), 40 | 64) && head.bytes().all(|b| b.is_ascii_hexdigit())
+            }),
+            "availability" => value == "Frozen and available in context",
+            "result" => matches!(value.as_str(), Some("success" | "failed")),
+            "failure_category" if context == "checks" => value == "launch_failed",
+            "failure_category" => matches!(
+                value.as_str(),
+                Some(
+                    "os_denial"
+                        | "provider_denial"
+                        | "shell_construction"
+                        | "model_refusal"
+                        | "observation_unavailable"
+                        | "unexpected_result"
+                        | "authentication_missing"
+                )
             ),
-            serde_json::Value::Array(values) => {
-                serde_json::Value::Array(values.into_iter().map(omit).collect())
-            }
-            other => other,
+            "generated_at" => timestamp(value),
+            "revision" if context == "state" => value
+                .as_str()
+                .is_some_and(|s| s.parse::<u64>().is_ok_and(|number| number.to_string() == s)),
+            "provider" => matches!(value.as_str(), Some("codex" | "claude" | "agy")),
+            "kind" => matches!(
+                value.as_str(),
+                Some(
+                    "partial"
+                        | "invalid"
+                        | "compatible"
+                        | "customized"
+                        | "alternate_root"
+                        | "absent"
+                        | "incompatible"
+                )
+            ),
+            "state" if context == "execution_grant" => matches!(
+                value.as_str(),
+                Some("recorded" | "revoked" | "restore_invalidated")
+            ),
+            "state"
+            | "status"
+            | "surface_state"
+            | "signal_delivery_state"
+            | "lifecycle"
+            | "outcome" => matches!(
+                value.as_str(),
+                Some(
+                    "backlog"
+                        | "ready"
+                        | "in_progress"
+                        | "done"
+                        | "pending"
+                        | "queued"
+                        | "running"
+                        | "held"
+                        | "blocked"
+                        | "paused"
+                        | "needs_input"
+                        | "exited"
+                        | "finished"
+                        | "interrupted"
+                        | "launch_failed"
+                        | "failed"
+                        | "cancelled"
+                        | "completed"
+                        | "supported"
+                        | "unsupported"
+                        | "unverified"
+                        | "unknown"
+                        | "prepared"
+                        | "activated"
+                        | "yielded"
+                        | "requested"
+                        | "dispatched"
+                        | "superseded"
+                        | "accepted"
+                        | "recorded"
+                        | "restore_invalidated"
+                        | "revoked"
+                        | "quiescent"
+                        | "recovery_required"
+                        | "attention_required"
+                        | "resolved"
+                        | "reserved"
+                        | "stop_requested"
+                        | "skipped"
+                        | "missed"
+                        | "started"
+                        | "succeeded"
+                        | "created"
+                )
+            ),
+            "exit_code" => value.as_i64().is_some_and(|n| i32::try_from(n).is_ok()),
+            "allowance_reserved" => value.is_boolean() || matches!(value.as_u64(), Some(0 | 1)),
+            "queue_paused"
+            | "customized"
+            | "archived"
+            | "integration_recorded"
+            | "paused"
+            | "retry_enabled"
+            | "quiescent"
+            | "activated"
+            | "expired"
+            | "trip_ready"
+            | "single_agent_ready" => value.is_boolean(),
+            _ => value.is_u64(),
+        };
+        if keep {
+            output.insert(key.into(), value.clone());
         }
     }
-    let mut value = value;
-    if let Some(schedules) = value
-        .get_mut("recipe_schedules")
-        .and_then(serde_json::Value::as_array_mut)
-    {
-        for schedule in schedules {
-            if let Some(fields) = schedule.as_object_mut() {
-                if let Some(id) = fields.remove("active_authorization_id") {
-                    fields.insert("active_grant_id".into(), id);
-                }
-                if let Some(grant) = fields
-                    .remove("authorization")
-                    .filter(|grant| grant.is_object())
-                {
-                    fields.insert("execution_grant".into(), serde_json::json!({
-                        "id":grant["id"],
-                        "state":if !grant["restore_invalidated_at"].is_null() { "restore_invalidated" }
-                            else if !grant["revoked_at"].is_null() { "revoked" } else { "recorded" },
-                    }));
-                }
-            }
-            if let Some(fires) = schedule
-                .get_mut("occurrences")
-                .and_then(serde_json::Value::as_array_mut)
-            {
-                for fire in fires {
-                    if let Some(fields) = fire.as_object_mut() {
-                        if let Some(id) = fields.remove("authorization_id") {
-                            fields.insert("grant_id".into(), id);
-                        }
-                    }
-                }
-            }
-            if let Some(fields) = schedule
-                .get_mut("last_fire")
-                .and_then(serde_json::Value::as_object_mut)
-            {
-                if let Some(id) = fields.remove("authorization_id") {
-                    fields.insert("grant_id".into(), id);
-                }
-            }
+
+    let objects: &[(&str, &str)] = match context {
+        "state" => &[("provider_validation", "provider_validation")],
+        "projects" => &[("trip", "trip")],
+        "trip" => &[("detected", "detected"), ("configuration", "configuration")],
+        "tasks" => &[
+            ("active_attempt", "active_attempt"),
+            ("workflow", "workflow"),
+            ("knowledge", "knowledge"),
+        ],
+        "workflow" => &[("run", "run"), ("checkout_scope", "checkout_scope")],
+        "run" => &[("result", "result")],
+        "knowledge" => &[
+            ("selection", "confirmation"),
+            ("preparation", "preparation"),
+        ],
+        "preparation" => &[("confirmation", "confirmation")],
+        "confirmation" => &[("request", "request")],
+        "recipe_schedules" => &[("last_fire", "fire")],
+        "fire" => &[
+            ("stop_binding", "stop_binding"),
+            ("stop_intent", "stop_intent"),
+        ],
+        "active_sessions" => &[
+            ("cmux_surface", "cmux_surface"),
+            ("native_turn", "native_turn"),
+        ],
+        "native_turn" => &[("failure", "failure")],
+        "attention" => &[("target", "target")],
+        "continuation_actions" => &[("binding", "binding")],
+        "trip_setups" => &[
+            ("manager_control", "manager_control"),
+            ("target_inventory", "target_inventory"),
+        ],
+        "target_inventory" => &[("trip_installation", "trip_installation")],
+        "manager_control" => &[("hold", "hold")],
+        "trip_lanes" => &[("integration_request", "integration_request")],
+        "configurations" => &[("configuration", "execution_configuration")],
+        _ => &[],
+    };
+    for &(key, child) in objects {
+        if input[key].is_object() {
+            output.insert(key.into(), project(child, &input[key], identifier));
         }
     }
-    if let Some(projects) = value
-        .get_mut("projects")
-        .and_then(serde_json::Value::as_array_mut)
-    {
-        for project in projects {
-            if let Some(detected) = project
-                .pointer_mut("/trip/detected")
-                .and_then(serde_json::Value::as_object_mut)
-            {
-                // Inspection exposes raw file JSON and path-bearing parse errors;
-                // the observation's status and correlation hash remain useful.
-                for key in ["configuration", "configuration_error"] {
-                    if let Some(field) = detected.get_mut(key) {
-                        *field = "[OMITTED FROM SANITIZED EXPORT]".into();
-                    }
-                }
-            }
-        }
-    }
-    let runtime_scope_hashes = value
-        .get("capabilities")
-        .and_then(serde_json::Value::as_array)
-        .map(|capabilities| {
-            capabilities
+    let arrays: &[&str] = match context {
+        "state" => &[
+            "projects",
+            "tasks",
+            "profile_sets",
+            "task_recipes",
+            "recipe_schedules",
+            "capabilities",
+            "active_sessions",
+            "controls",
+            "guidance",
+            "check_suites",
+            "checks",
+            "switches",
+            "recovery",
+            "trip_setups",
+            "trip_explorer",
+            "trip_lanes",
+            "trip_checks",
+            "trip_task_verification",
+            "continuation_actions",
+            "attention",
+            "workflow_execution",
+        ],
+        "tasks" => &["dependencies"],
+        "knowledge" => &["manifests"],
+        "request" => &["selection"],
+        "recipe_schedules" => &["occurrences"],
+        "fire" => &["stop_targets"],
+        "trip_setups" => &[
+            "selected_profiles",
+            "runtime_admissions",
+            "sessions",
+            "probe_receipts",
+            "final_files",
+        ],
+        "runtime_admissions" => &["probes"],
+        "provider_validation" => &["proofs"],
+        "workflow_execution" => &["configurations"],
+        "configurations" => &["checks"],
+        "execution_configuration" => &["guidance"],
+        _ => &[],
+    };
+    for &key in arrays {
+        if let Some(rows) = input[key].as_array() {
+            let child = match (context, key) {
+                ("request", "selection") => "selection_items",
+                ("recipe_schedules", "occurrences") => "fire",
+                ("configurations", "checks") => "execution_checks",
+                ("execution_configuration", "guidance") => "guidance_files",
+                _ => key,
+            };
+            let rows = rows
                 .iter()
-                .map(|capability| {
-                    capability
-                        .pointer("/proof/runtime_scope/scope_hash")
-                        .and_then(serde_json::Value::as_str)
-                        .filter(|hash| {
-                            hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit())
-                        })
-                        .map(str::to_owned)
-                })
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
-    let mut sanitized = omit(sanitize_value(value));
-    if let Some(capabilities) = sanitized
-        .get_mut("capabilities")
-        .and_then(serde_json::Value::as_array_mut)
-    {
-        for (capability, scope_hash) in capabilities.iter_mut().zip(runtime_scope_hashes) {
-            if let (Some(proof), Some(scope_hash)) = (capability.get_mut("proof"), scope_hash) {
-                // Retain the published runtime binding without restoring its opaque proof.
-                *proof = serde_json::json!({"runtime_scope":{"scope_hash":scope_hash}});
-            }
+                .filter(|row| row.is_object())
+                .map(|row| project(child, row, identifier));
+            output.insert(key.into(), Value::Array(rows.collect()));
         }
     }
-    sanitized
+    match context {
+        "recipe_schedules" | "fire" | "stop_binding" | "stop_intent" => {
+            let (original, alias) = if context != "recipe_schedules" {
+                ("authorization_id", "grant_id")
+            } else {
+                ("active_authorization_id", "active_grant_id")
+            };
+            if let Some(id) = input.get(original).or_else(|| input.get(alias)) {
+                if id.is_null() {
+                    output.insert(alias.into(), Value::Null);
+                } else if let Some(id) = identifier(id, false) {
+                    output.insert(alias.into(), id);
+                }
+            }
+            if context == "recipe_schedules" {
+                let grant = &input["authorization"];
+                if grant.is_object() {
+                    let state = if !grant["restore_invalidated_at"].is_null() {
+                        "restore_invalidated"
+                    } else if !grant["revoked_at"].is_null() {
+                        "revoked"
+                    } else {
+                        "recorded"
+                    };
+                    let mut exported = project("execution_grant", grant, identifier);
+                    exported["state"] = state.into();
+                    output.insert("execution_grant".into(), exported);
+                } else if input["execution_grant"].is_object() {
+                    output.insert(
+                        "execution_grant".into(),
+                        project("execution_grant", &input["execution_grant"], identifier),
+                    );
+                }
+            }
+        }
+        "capabilities" if input.get("proof").is_some() => {
+            let hash = &input["proof"]["runtime_scope"]["scope_hash"];
+            let proof = if valid_hash(hash) {
+                serde_json::json!({"runtime_scope":{"scope_hash":hash}})
+            } else {
+                OMITTED.into()
+            };
+            output.insert("proof".into(), proof);
+        }
+        "detected" | "trip_installation" => {
+            // File names are private. Accept the projected array on a second pass.
+            let hashes = match &input["hashes"] {
+                Value::Object(map) => map.values().filter(|v| valid_hash(v)).cloned().collect(),
+                Value::Array(rows) => rows.iter().filter(|v| valid_hash(v)).cloned().collect(),
+                _ => return output.into(),
+            };
+            output.insert("hashes".into(), Value::Array(hashes));
+        }
+        "trip_checks" | "result" | "execution_checks" if input.get("acceptance_rows").is_some() => {
+            let rows = match input["acceptance_rows"].as_array() {
+                Some(rows) => Value::Array(
+                    rows.iter()
+                        .map(|row| match row["status"].as_str() {
+                            Some(status @ ("met" | "unmet")) => {
+                                serde_json::json!({"status":status})
+                            }
+                            _ => OMITTED.into(),
+                        })
+                        .collect(),
+                ),
+                None => OMITTED.into(),
+            };
+            output.insert("acceptance_rows".into(), rows);
+        }
+        _ => {}
+    }
+    output.into()
 }
 
 pub fn offline_logs(paths: &InstancePaths, lines: usize) -> Result<Vec<serde_json::Value>> {
@@ -630,8 +961,11 @@ mod tests {
     use super::*;
     use clap::Parser;
     use rusqlite::params;
-    use sha2::{Digest, Sha256};
     use std::os::unix::fs::symlink;
+
+    fn fixture_alias(id: &str) -> String {
+        format!("anon:{:.32}", hex::encode(Sha256::digest(id.as_bytes())))
+    }
 
     async fn diagnostics_export_cli(paths: &InstancePaths, output: &Path) -> Result<()> {
         let cli = crate::cli::Cli::try_parse_from([
@@ -687,8 +1021,9 @@ mod tests {
             let state = sanitize_state(serde_json::json!({
                 "recipe_schedules":[{"id":"schedule-safe","active_authorization_id":"grant-safe",
                     "authorization":authorization,"occurrences":[occurrence],"last_fire":occurrence}],
-                "tasks":[{"id":"task-safe","attempts":[{"id":"child-safe","parent_attempt_id":"root-safe",
-                    "check_runs":[check],"schedule_occurrence":occurrence,"authorization":authorization}]}],
+                "tasks":[{"id":"task-safe","active_attempt":{"id":"child-safe","parent_attempt_id":"root-safe",
+                    "schedule_occurrence":occurrence,"authorization":authorization}}],
+                "checks":[check],
                 "operation_receipts":[{"operation_id":"operation-safe","result":{"occurrence":occurrence,"check":check,"authorization":authorization}}],
                 "projections":[{"nested":{"occurrence":occurrence,"check":check,"authorization":authorization}}]
             }));
@@ -701,19 +1036,34 @@ mod tests {
                 "root-safe",
                 "child-safe",
                 "check-safe",
-                "recovery_required",
-                "quiescent",
             ] {
-                assert!(serialized.contains(retained), "omitted {retained}");
+                assert!(
+                    serialized.contains(&fixture_alias(retained)),
+                    "omitted {retained}"
+                );
+                assert!(!serialized.contains(retained));
             }
+            assert!(serialized.contains("recovery_required"));
+            assert!(serialized.contains("quiescent"));
             assert_eq!(
                 state["recipe_schedules"][0]["occurrences"][0]["invocations_spent"],
                 3
             );
             assert_eq!(
-                state["tasks"][0]["attempts"][0]["parent_attempt_id"],
-                "root-safe"
+                state["tasks"][0]["active_attempt"]["parent_attempt_id"],
+                fixture_alias("root-safe")
             );
+            let schedule = &state["recipe_schedules"][0];
+            let grant = fixture_alias("grant-safe");
+            assert_eq!(schedule["active_grant_id"], grant);
+            assert_eq!(schedule["execution_grant"]["state"], "recorded");
+            assert_eq!(schedule["execution_grant"]["id"], grant);
+            assert_eq!(
+                schedule["occurrences"][0]["stop_binding"]["session_id"],
+                fixture_alias("session-safe")
+            );
+            assert_eq!(schedule["last_fire"]["grant_id"], grant);
+            assert_eq!(schedule["occurrences"][0]["grant_id"], grant);
             assert_eq!(sanitize_state(state.clone()), state);
         }
     }
@@ -725,23 +1075,24 @@ mod tests {
             "account_identity": "private@example.invalid",
             "nested": [{"account_identity": "another identity", "status": "signed_in"}]
         });
-        let state = sanitize_state(data.clone());
-        let omitted = "[OMITTED FROM SANITIZED EXPORT]";
+        let state = sanitize_state(serde_json::json!({
+            "provider_validation":{"proofs":[data,{"account_identity":"another identity","expired":true}]}
+        }));
         assert_eq!(
-            state,
-            serde_json::json!({
-                "provider":"codex",
-                "account_identity":omitted,
-                "nested":[{"account_identity":omitted,"status":"signed_in"}]
-            })
+            state["provider_validation"]["proofs"],
+            serde_json::json!([
+                {"provider":"codex","account_identity":OMITTED},
+                {"expired":true,"account_identity":OMITTED}
+            ])
         );
-        let events = sanitize_diagnostics(vec![serde_json::json!({
-            "event_code":"provider.fixture","account_identity":data["account_identity"],"detail":data
-        })]);
+        let events = sanitize_diagnostics(serde_json::json!([{
+            "event_code":"role.ipc.rejected","account_identity":data["account_identity"],"detail":data
+        }]));
         assert_eq!(
-            events,
-            serde_json::json!([{"event_code":"provider.fixture","detail":{}}])
+            events.0,
+            serde_json::json!([{"event_code":"role.ipc.rejected","detail":{}}])
         );
+        assert_eq!(sanitize_diagnostics(events.clone()), events);
         for exported in [state, events] {
             let serialized = serde_json::to_string(&exported).unwrap();
             assert!(!serialized.contains("private@example.invalid"));
@@ -762,7 +1113,11 @@ mod tests {
         });
         let state = sanitize_state(serde_json::json!({
             "knowledge":private,
-            "tasks":[{"id":"retained-task", "knowledge":{"selection":private,"preparation":private,"manifests":[private]}}],
+            "tasks":[{"id":"retained-task", "knowledge":{
+                "selection":{"request":{"selection":[private],"user_text":"PRIVATE-USER-TEXT"}},
+                "preparation":{"confirmation":{"request":{"selection":[private]}}},
+                "manifests":[{"id":"retained-manifest","block_hash":"b".repeat(64),"preview":private}]
+            }}],
             "operation_receipts":[{"operation_id":"retained-operation", "result":private}],
             "projections":[{"nested":private}]
         }));
@@ -771,14 +1126,88 @@ mod tests {
         for retained in [
             "retained-entry",
             "retained-revision",
-            "needs_revalidation",
-            "retained-hash",
-            "retained-source-hash",
+            "retained-manifest",
             "retained-task",
-            "retained-operation",
         ] {
-            assert!(serialized.contains(retained), "omitted {retained}");
+            assert!(
+                serialized.contains(&fixture_alias(retained)),
+                "omitted {retained}"
+            );
+            assert!(!serialized.contains(retained));
         }
+        assert!(serialized.contains(&"b".repeat(64)));
+    }
+
+    #[test]
+    fn projection_rejects_malformed_fields_and_discards_dynamic_keys() {
+        let hash = "a".repeat(64);
+        let operation = uuid::Uuid::new_v4().to_string();
+        let state = sanitize_state(serde_json::json!({
+            "projects":[{"trip":{"detected":{"hashes":{
+                "PRIVATE-PATH":hash,"other":"PRIVATE-HASH","future":{"id":"PRIVATE-NESTED"}
+            }}}}],
+            "tasks":[{"id":"/PRIVATE-ID","version":{"id":"PRIVATE-VERSION"},
+                "lifecycle":"PRIVATE-STATUS","future":{"id":"PRIVATE-ID"},
+                "knowledge":{"manifests":[{"availability":"PRIVATE-AVAILABILITY"}]}},
+                {"id":"AP-1234ABCD"}],
+            "controls":[{"id":operation}],
+            "trip_setups":[{
+                "manager_control":{"hold":{"id":operation}},
+                "target_inventory":{"head":"PRIVATE-HEAD","trip_installation":{
+                    "hashes":{"PRIVATE-KEY":hash,"unexpected":"PRIVATE-INVALID"}
+                }},
+                "final_files":[{"source_sha256":"PRIVATE-SOURCE","preimage_sha256":false}],
+                "sessions":[{"id":"setup-session","launch_error":"PRIVATE-ERROR"}],
+                "probe_receipts":[{"result":"PRIVATE-RESULT","profile_hash":hash}],
+                "runtime_admissions":[{"probes":[{
+                    "failure_category":"PRIVATE-FAILURE","capability_key":"PRIVATE-KEY"
+                }]}]
+            }],
+            "trip_task_verification":[{"exact_command_hash":"PRIVATE-COMMAND","scope_hash":42}],
+            "trip_checks":[{"acceptance_rows":[null,42,{"status":"met","id":"PRIVATE-ROW"}]},
+                {"acceptance_rows":{"status":"PRIVATE-STATUS"}}],
+            "checks":[{"candidate_hash":"PRIVATE-HASH","exit_code":"PRIVATE-EXIT",
+                "failure_category":"PRIVATE-FAILURE"}]
+        }));
+        assert_eq!(
+            state["trip_setups"][0]["target_inventory"]["trip_installation"]["hashes"],
+            serde_json::json!([hash])
+        );
+        assert_eq!(
+            state["trip_setups"][0]["sessions"][0]["id"],
+            fixture_alias("setup-session")
+        );
+        assert_eq!(
+            state["trip_setups"][0]["probe_receipts"][0],
+            serde_json::json!({"profile_hash":hash})
+        );
+        assert_eq!(state["trip_task_verification"][0], serde_json::json!({}));
+        assert_eq!(
+            state["projects"][0]["trip"]["detected"]["hashes"],
+            serde_json::json!([hash])
+        );
+        assert_eq!(
+            state["trip_checks"][0]["acceptance_rows"],
+            serde_json::json!([OMITTED, OMITTED, {"status":"met"}])
+        );
+        assert_eq!(state["trip_checks"][1]["acceptance_rows"], OMITTED);
+        assert_eq!(state["tasks"][1]["id"], "AP-1234ABCD");
+        let alias = fixture_alias(&operation);
+        assert_eq!(state["controls"][0]["id"], alias);
+        assert_eq!(
+            state["trip_setups"][0]["manager_control"]["hold"]["id"],
+            alias
+        );
+        let events = sanitize_diagnostics(serde_json::json!([{"operation_id":operation}]));
+        assert_eq!(events[0]["operation_id"], alias);
+        assert_eq!(sanitize_diagnostics(events.clone()), events);
+        let raw = serde_json::to_value(&events).unwrap();
+        assert_eq!(
+            sanitize_diagnostics(raw)[0]["operation_id"],
+            fixture_alias(&alias)
+        );
+        assert!(!state.to_string().contains("PRIVATE-"));
+        assert_eq!(sanitize_state(state.clone()), state);
     }
 
     #[test]
@@ -807,12 +1236,12 @@ mod tests {
                 "capabilities":[{"id":"capability-id","status":"supported","proof":proof}],
                 "unrelated":{"proof":proof}
             }));
-            assert_eq!(sanitized["capabilities"][0]["id"], "capability-id");
-            assert_eq!(sanitized["capabilities"][0]["status"], "supported");
             assert_eq!(
-                sanitized["unrelated"]["proof"],
-                "[OMITTED FROM SANITIZED EXPORT]"
+                sanitized["capabilities"][0]["id"],
+                fixture_alias("capability-id")
             );
+            assert_eq!(sanitized["capabilities"][0]["status"], "supported");
+            assert!(sanitized.get("unrelated").is_none());
             if retained {
                 assert_eq!(
                     sanitized["capabilities"][0]["proof"],
@@ -954,8 +1383,10 @@ mod tests {
 
     #[tokio::test]
     async fn public_export_omits_freeform_aliases_and_corrupt_log_bytes() {
+        const FAKE_ALIAS: &str = "anon:0123456789abcdef0123456789abcdef";
+        let caller_ids = ["PRIVATE-CUSTOMER-SECRET", FAKE_ALIAS];
         let root =
-            std::env::temp_dir().join(format!("agentpane-export-private-{}", uuid::Uuid::new_v4()));
+            std::env::temp_dir().join(format!("PRIVATE-ACCESS-FOLDER-{}", uuid::Uuid::new_v4()));
         let paths = InstancePaths::resolve(Some(root.clone())).unwrap();
         std::fs::create_dir_all(&paths.state).unwrap();
         let store = Store::open(&paths.database).unwrap();
@@ -977,7 +1408,10 @@ mod tests {
                     '{"success":false,"code":7,"process_group_quiescent":true,"output_tail":"PRIVATE-TRANSCRIPT-TAIL"}',
                     '2026-10-29','2026-10-29');"#).unwrap();
             connection.execute("INSERT INTO execution_config_revisions(id,project_id,revision,config_json,content_hash,approved_at,created_at)
-                VALUES('export-config','export-project',1,?1,'configuration-hash',?2,?2)",params![serde_json::json!({"schema":1,"base_revision":"base","guidance":[{"path":"docs/PRIVATE-GUIDANCE.md","sha256":"guidance-hash","bytes":64}],"documentation_policy":"PRIVATE-DOCUMENTATION","testing_coverage":"moderate"}).to_string(),now]).unwrap();
+                VALUES('export-config','export-project',1,?1,printf('%064d',10),?2,?2)",params![serde_json::json!({"schema":1,"base_revision":"base","guidance":[{"path":"docs/PRIVATE-GUIDANCE.md","sha256":"d".repeat(64),"bytes":64}],"documentation_policy":"PRIVATE-DOCUMENTATION","testing_coverage":"moderate",
+                    "PRIVATE-FUTURE-KEY":{"id":"PRIVATE-FUTURE-VALUE","task_access":"PRIVATE-ACCESS-ALIAS",
+                        "integration_ref":"PRIVATE-REF-ALIAS"}
+                }).to_string(),now]).unwrap();
             connection.execute_batch("INSERT INTO execution_verification_checks(id,execution_config_revision_id,check_key,command_kind,executable,arguments_json,shell_command,cwd,timeout_seconds,acceptance_rows_json,relevant_inputs_json,invalidation_json,original_text)
                 VALUES('export-check','export-config','focused','exact_argv','true','[]',NULL,'.',30,
                     '[\"PRIVATE-ACCEPTANCE-TEXT\"]','[\"src/PRIVATE-REPOSITORY-PATH.rs\"]','[]','PRIVATE-CHECK-DESCRIPTION');
@@ -986,7 +1420,7 @@ mod tests {
             connection.execute("INSERT INTO task_workflow_selections(task_id,family,definition_id,execution_config_revision_id,selection_revision,selection_hash,admission_state,created_at,updated_at)
                 VALUES('export-task','single_agent',?1,'export-config',1,'selection-hash','draft',?2,?2)",params![definition,now]).unwrap();
             connection.execute("INSERT INTO workflow_run_bindings(attempt_id,family,definition_id,definition_hash,definition_state,evaluator_revision,execution_config_revision_id,execution_config_hash,selection_hash,scope_hash,created_at)
-                VALUES('export-attempt','single_agent',?1,?2,'available',1,'export-config','configuration-hash','selection-hash','scope-hash',?3)",params![definition,definition_hash,now]).unwrap();
+                VALUES('export-attempt','single_agent',?1,?2,'available',1,'export-config',printf('%064d',10),'selection-hash','scope-hash',?3)",params![definition,definition_hash,now]).unwrap();
             connection.execute("INSERT INTO role_results(id,operation_id,session_id,role_generation_id,outcome,summary,evidence_json,metadata_json,created_at)
                 VALUES('export-report','export-operation','export-session','export-generation','result_ready','PRIVATE-SUMMARY','[]',?1,?2)",params![serde_json::json!({"acceptance_rows":[{"criterion":"PRIVATE-CRITERION","status":"met","evidence":[]}]}).to_string(),now]).unwrap();
             connection.execute("INSERT INTO workflow_result_bindings(id,attempt_id,role_result_id,role_generation_id,session_id,transcript_epoch,criteria_hash,evidence_hash,profile_binding_hash,selected_check_revision,state,created_at,updated_at)
@@ -1000,7 +1434,7 @@ mod tests {
                     INSERT INTO check_runs(id,attempt_id,candidate_hash,check_id,executable,arguments_json,
                         cwd,status,launch_state,exit_code,suite_name,check_suite_version,
                         acceptance_coverage_json,created_at)
-                    SELECT 'export-run','export-attempt','export-candidate-hash',c.id,c.executable,
+                    SELECT 'export-run','export-attempt',printf('%064d',2),c.id,c.executable,
                         c.arguments_json,c.cwd,'finished','finished',0,s.name,s.version,
                         c.acceptance_rows_json,'2026-10-29'
                     FROM execution_verification_checks c CROSS JOIN check_suites s
@@ -1008,14 +1442,14 @@ mod tests {
                     INSERT INTO trip_config_revisions(id,project_id,revision,state,config_json,adapters_json,
                         preflight_json,verification_json,source_hash,overlay_hash,configuration_hash,created_at)
                     VALUES('export-trip-config','export-project',1,'activated','{}','{}','[]','{}',
-                        'source-hash','overlay-hash','export-recipe-configuration-hash','2026-10-29');
+                        'source-hash','overlay-hash',printf('%064d',1),'2026-10-29');
                     INSERT INTO project_profile_sets(id,project_id,name,current_revision,version,created_at,updated_at)
                     VALUES('export-profile-set','export-project','PRIVATE-PROFILE-SET-NAME',1,1,
                         '2026-10-29','2026-10-29');
                     INSERT INTO project_profile_set_revisions(id,profile_set_id,revision,roles_json,
                         config_revision_id,configuration_hash,created_at)
                     VALUES('export-profile-revision','export-profile-set',1,'{}','export-trip-config',
-                        'export-recipe-configuration-hash','2026-10-29');
+                        printf('%064d',1),'2026-10-29');
                     INSERT INTO task_recipes(id,project_id,name,current_revision,version,created_at,updated_at)
                     VALUES('export-recipe','export-project','PRIVATE-RECIPE-NAME',1,1,
                         '2026-10-29','2026-10-29');
@@ -1024,7 +1458,7 @@ mod tests {
                         config_revision_id,configuration_hash,workflow_version,workflow_hash,created_at)
                     VALUES('export-recipe-revision','export-recipe',1,'PRIVATE-TASK-TITLE','',
                         '[]',0,'export-profile-revision','[]','export-trip-config',
-                        'export-recipe-configuration-hash','fixture','workflow-hash','2026-10-29');
+                        printf('%064d',1),'fixture','workflow-hash','2026-10-29');
                     INSERT INTO recipe_schedules(id,project_id,name,recipe_revision_id,cadence,
                         anchor_utc,paused,version,created_at,updated_at)
                     VALUES('export-schedule','export-project','PRIVATE-SCHEDULE-NAME',
@@ -1053,7 +1487,7 @@ mod tests {
                     protected_paths_json,dependencies_json,source_hashes_json,frozen_seams_hash,state,receipt_json,created_at,updated_at)
                 VALUES('export-lane','export-attempt','lane-one','["src/PRIVATE-OWNED-PATH.rs"]',
                     '["src/PRIVATE-SHARED-PATH.rs"]','["src/PRIVATE-PROTECTED-PATH.rs"]','[]',
-                    '{"src/PRIVATE-SOURCE-KEY.rs":{"hash":"source-hash"}}','export-frozen-seams-hash','yielded',
+                    '{"src/PRIVATE-SOURCE-KEY.rs":{"hash":"source-hash"}}',printf('%064d',3),'yielded',
                     '{"changed_paths":["src/PRIVATE-RECEIPT-PATH.rs"],"source_hashes":{"src/PRIVATE-RECEIPT-KEY.rs":"hash"},"arbitrary":"PRIVATE-RECEIPT-EXTENSION"}',
                     '2026-10-29','2026-10-29');
                 INSERT INTO trip_integration_requests(id,attempt_id,capsule_json,requested_by_generation_id,state,created_at)
@@ -1063,7 +1497,7 @@ mod tests {
                 INSERT INTO trip_explorer_decisions(id,attempt_id,stage,census_json,trigger,activated,limits_json,candidate_hash,created_at)
                 VALUES('export-explorer','export-attempt','planning','{"arbitrary":"PRIVATE-CENSUS-EXTENSION"}',
                     'multi_module',1,'{"question":"PRIVATE-EXPLORER-QUESTION","max_words":100,"arbitrary":"PRIVATE-LIMITS-EXTENSION"}',
-                    'export-explorer-candidate-hash','2026-10-29');
+                    printf('%064d',4),'2026-10-29');
                 INSERT INTO trip_explorer_extensions(id,attempt_id,stage,justification,authorized_at)
                 VALUES('export-extension','export-attempt','rescue','PRIVATE-EXPLORER-JUSTIFICATION','2026-10-29');
                 UPDATE sessions SET process_identity_json='{}' WHERE id='export-session';
@@ -1083,9 +1517,17 @@ mod tests {
                     '{"signal_delivery":{"state":"failed","error":"PRIVATE-SIGNAL-ERROR /private/PRIVATE-SIGNAL-PATH.sock"}}',
                     '2026-10-29','2026-10-29');
             "#).unwrap();
+            for id in caller_ids {
+                connection.execute(
+                    "INSERT INTO controls(id,attempt_id,kind,state,expected_version,payload_json,created_at,updated_at,requested_operation_id)
+                     VALUES(?1,'export-attempt','main_checkout_verify','native_requested',
+                        1,'{}','2026-10-29','2026-10-29',?1)",
+                    params![id],
+                ).unwrap();
+            }
             connection.execute(
                 "INSERT INTO capabilities(id,provider,executable_version,role,mode,config_hash,status,proof_json,checked_at)
-                 VALUES('export-capability','codex','synthetic','implementer','main_checkout','export-capability-hash','supported',?1,?2)",
+                 VALUES('export-capability','codex','synthetic','implementer','main_checkout',printf('%064d',5),'supported',?1,?2)",
                 params![serde_json::json!({
                     "qualification_contract":"functional-v2",
                     "session_id":"export-session",
@@ -1106,7 +1548,7 @@ mod tests {
                 "INSERT INTO trip_verification_checks(id,project_id,config_revision_id,check_key,category,command_kind,
                     shell_command,cwd,timeout_seconds,acceptance_rows_json,relevant_inputs_json,invalidation_json,original_text)
                  VALUES('export-trip-check','export-project','export-trip-config','focused_1','focused','exact_shell',
-                    'true','.',30,?1,'[]',?2,'true')",
+                    'echo PRIVATE-ACCESS-COMMAND','.',30,?1,'[]',?2,'true')",
                 params![serde_json::json!([
                     {"status":"met","note":"PRIVATE-TRIP-ACCEPTANCE-NOTE","extension":{"arbitrary":"PRIVATE-TRIP-ACCEPTANCE-EXTENSION"}},
                     {"status":"unmet","criterion":"PRIVATE-TRIP-UNMET-CRITERION"},
@@ -1121,25 +1563,25 @@ mod tests {
             });
             connection.execute(
                 "INSERT INTO trip_setup_profile_selections(setup_operation_id,role,selection_state,profile_json,profile_hash,selected_at)
-                 VALUES('export-setup','implementer','selected',?1,'export-selected-profile-hash',?2)",
+                 VALUES('export-setup','implementer','selected',?1,printf('%064d',6),?2)",
                 params![profile.to_string(),now],
             ).unwrap();
             connection.execute(
                 "INSERT INTO trip_setup_profile_selections(setup_operation_id,role,selection_state,profile_json,profile_hash,selected_at)
-                 VALUES('export-setup','manager','selected',?1,'export-manager-profile-hash',?2)",
+                 VALUES('export-setup','manager','selected',?1,printf('%064d',7),?2)",
                 params![serde_json::json!({"provider":"codex","model":"PRIVATE-MANAGER-PROFILE-MODEL","effort":"high"}).to_string(),now],
             ).unwrap();
             connection.execute(
                 "INSERT INTO trip_runtime_admissions(id,project_id,scope_hash,state,fresh_call_count,created_at,updated_at)
-                 VALUES('export-runtime-admission','export-project','export-runtime-scope-hash','prepared',0,?1,?1)",
+                 VALUES('export-runtime-admission','export-project',printf('%064d',9),'prepared',0,?1,?1)",
                 params![now],
             ).unwrap();
             connection.execute(
                 "INSERT INTO trip_runtime_probes(admission_id,role,launch_config_json,profile_json,profile_hash,
                     project_config_revision_id,project_configuration_hash,adapter_name,adapter_hash,capability_key,
                     capability_identity_json,fixture_project_id,fixture_repository_identity,fixture_root,nonce,state,created_at,updated_at)
-                 VALUES('export-runtime-admission','implementer','{}',?1,'export-runtime-profile-hash',
-                    'export-trip-config','export-recipe-configuration-hash','codex','export-adapter-hash','export-capability-hash',
+                 VALUES('export-runtime-admission','implementer','{}',?1,printf('%064d',8),
+                    'export-trip-config',printf('%064d',1),'codex','export-adapter-hash',printf('%064d',5),
                     '{}','export-project','export-repository','/unused/export-fixture','fixture-nonce','prepared',?2,?2)",
                 params![profile.to_string(),now],
             ).unwrap();
@@ -1189,7 +1631,7 @@ mod tests {
             "task_profiles":role_names.map(|role|serde_json::json!({
                 "role":role,"settings_revision":1,"profile":{},"source":"project_default",
                 "profile_hash":"profile-hash","project_config_revision_id":"export-trip-config",
-                "project_configuration_hash":"export-recipe-configuration-hash",
+                "project_configuration_hash":format!("{:064}", 1),
                 "adapter":"codex","adapter_hash":"adapter-hash","capability_id":"export-capability",
                 "capability_key":"capability-hash","capability_proof_hash":"proof-hash"
             })),
@@ -1246,7 +1688,38 @@ mod tests {
             saved
         };
         std::fs::write(workspace.join(guidance_path), b"changed guidance\n").unwrap();
+        {
+            let connection = store.lock().unwrap();
+            connection
+                .execute_batch(
+                    r#"
+                INSERT INTO tasks(id,project_id,title,lifecycle,created_at,updated_at)
+                VALUES('export-draft','export-project','Draft','backlog','2026-10-29','2026-10-29');
+                INSERT INTO task_dependencies(task_id,depends_on_task_id,integration_ref,created_at)
+                VALUES('export-draft','export-task','refs/heads/PRIVATE-INTEGRATION','2026-10-29');
+            "#,
+                )
+                .unwrap();
+            for role in role_names {
+                connection.execute(
+                    r#"INSERT INTO role_settings(id,task_id,role,revision,config_json,created_at)
+                       VALUES(?1,'export-draft',?2,1,
+                       '{"provider":"codex","model":"PRIVATE-ACCESS-AGENT","effort":"high"}','2026-10-29')"#,
+                    params![format!("export-{role}"), role],
+                ).unwrap();
+            }
+        }
         let sentinels = [
+            "PRIVATE-CUSTOMER-SECRET",
+            FAKE_ALIAS,
+            "PRIVATE-ACCESS-FOLDER",
+            "PRIVATE-ACCESS-AGENT",
+            "PRIVATE-ACCESS-COMMAND",
+            "PRIVATE-INTEGRATION",
+            "PRIVATE-FUTURE-KEY",
+            "PRIVATE-FUTURE-VALUE",
+            "PRIVATE-ACCESS-ALIAS",
+            "PRIVATE-REF-ALIAS",
             "PRIVATE-SUMMARY",
             "PRIVATE-CRITERION",
             "PRIVATE-DOCUMENTATION",
@@ -1312,6 +1785,28 @@ mod tests {
             "PRIVATE-RECOVERY-GUIDANCE",
         ];
         let projected = crate::workflow::state(&store).unwrap();
+        for id in caller_ids {
+            assert!(projected.controls.iter().any(|control| {
+                control["kind"] == "main_checkout_verify" && control["id"] == id
+            }));
+        }
+        let draft = projected
+            .tasks
+            .iter()
+            .find(|task| task.id == "export-draft")
+            .unwrap();
+        assert_eq!(draft.task_access["state"], "available");
+        for (key, canary) in [
+            ("checks", "PRIVATE-ACCESS-COMMAND"),
+            ("agents", "PRIVATE-ACCESS-AGENT"),
+            ("folder", "PRIVATE-ACCESS-FOLDER"),
+        ] {
+            assert!(draft.task_access[key].to_string().contains(canary));
+        }
+        assert_eq!(
+            draft.dependencies[0]["integration_ref"],
+            "refs/heads/PRIVATE-INTEGRATION"
+        );
         let profiles = projected
             .profile_sets
             .iter()
@@ -1431,6 +1926,7 @@ mod tests {
             );
         }
         let sanitized = sanitize_state(serde_json::to_value(&projected).unwrap());
+        assert_eq!(sanitize_state(sanitized.clone()), sanitized);
         let sanitized_profiles = sanitized["profile_sets"]
             .as_array()
             .unwrap()
@@ -1447,25 +1943,29 @@ mod tests {
         );
         assert_eq!(
             sanitized_profiles["configuration_hash"],
-            "export-recipe-configuration-hash"
+            format!("{:064}", 1)
         );
+        let recovery_alias = fixture_alias("export-guidance-recovery");
         let sanitized_recovery = sanitized["recovery"]
             .as_array()
             .unwrap()
             .iter()
-            .find(|record| record["id"] == "export-guidance-recovery")
+            .find(|record| record["id"] == recovery_alias)
             .unwrap();
         assert_eq!(
             sanitized_recovery["retry_prerequisite"],
             "[OMITTED FROM SANITIZED EXPORT]"
         );
-        assert_eq!(sanitized_recovery["attempt_id"], "export-guidance-attempt");
+        assert_eq!(
+            sanitized_recovery["attempt_id"],
+            fixture_alias("export-guidance-attempt")
+        );
         assert_eq!(sanitized_recovery["state"], "attention_required");
         let sanitized_action = sanitized["continuation_actions"]
             .as_array()
             .unwrap()
             .iter()
-            .find(|action| action["binding"]["recovery_id"] == "export-guidance-recovery")
+            .find(|action| action["binding"]["recovery_id"] == recovery_alias)
             .unwrap();
         assert_eq!(
             sanitized_action["binding"]["retry_prerequisite"],
@@ -1496,21 +1996,24 @@ mod tests {
             selection_revision: 1,
             selection_hash: "selection-hash".into(),
             writer_policy_hash: "writer-policy-hash".into(),
-            configuration_hash: "configuration-hash".into(),
-            scope_hash: "checkout-scope-hash".into(),
+            configuration_hash: format!("{:064}", 10),
+            scope_hash: "c".repeat(64),
         };
         let aliases = sanitize_state(serde_json::json!({
-            "attention": diagnostic_attention,
-            "checkout_scope": checkout_scope,
+            "attention": [diagnostic_attention],
+            "tasks": [{"workflow":{"checkout_scope":checkout_scope}}],
         }));
         for private in ["PRIVATE-PROVIDER-ERROR", "PRIVATE-CHECKOUT-ROOT"] {
             assert!(!aliases.to_string().contains(private), "leaked {private}");
         }
         assert_eq!(
-            aliases["checkout_scope"]["scope_hash"],
-            "checkout-scope-hash"
+            aliases["tasks"][0]["workflow"]["checkout_scope"]["scope_hash"],
+            "c".repeat(64)
         );
-        assert_eq!(aliases["attention"]["target"]["task_id"], "export-task");
+        assert_eq!(
+            aliases["attention"][0]["target"]["task_id"],
+            fixture_alias("export-task")
+        );
         let sink = DiagnosticSink::new(paths.logs.clone()).unwrap();
         std::fs::write(
             paths.logs.join("agentpane.jsonl"),
@@ -1518,10 +2021,41 @@ mod tests {
         )
         .unwrap();
         sink.record(
+            "PRIVATE-SEVERITY",
+            "echo PRIVATE-EVENT",
+            "/private/PRIVATE-COMPONENT",
+            "PRIVATE-OUTCOME",
+            Some("/private/PRIVATE-OPERATION"),
+            serde_json::json!({}),
+        )
+        .unwrap();
+        for code in ["private-customer-code", "coordinator.tick"] {
+            sink.record(
+                "info",
+                code,
+                "private-component",
+                "private-outcome",
+                None,
+                serde_json::json!({}),
+            )
+            .unwrap();
+        }
+        for id in caller_ids {
+            sink.record(
+                "warn",
+                "human.command.rejected",
+                "server",
+                "rejected",
+                Some(id),
+                serde_json::json!({}),
+            )
+            .unwrap();
+        }
+        sink.record(
             "info",
-            "export.fixture",
-            "test",
-            "ok",
+            "service.started",
+            "server",
+            "success",
             Some("export-diagnostic-operation"),
             serde_json::json!({
                 "cause":"PRIVATE-DIAGNOSTIC-CAUSE /private/PRIVATE-DIAGNOSTIC-PATH.rs",
@@ -1537,6 +2071,16 @@ mod tests {
         )
         .contains("PRIVATE-DIAGNOSTIC-PASSWORD"));
         let local_logs = offline_logs(&paths, 2_000).unwrap();
+        assert!(local_logs.iter().any(|event| {
+            event["event_code"] == "private-customer-code"
+                && event["component"] == "private-component"
+                && event["outcome"] == "private-outcome"
+        }));
+        for id in caller_ids {
+            assert!(local_logs.iter().any(|event| {
+                event["event_code"] == "human.command.rejected" && event["operation_id"] == id
+            }));
+        }
         let local_event = local_logs.last().unwrap();
         assert!(local_event["detail"]["cause"]
             .as_str()
@@ -1555,6 +2099,14 @@ mod tests {
         let exported = String::from_utf8_lossy(&bytes);
         for sentinel in sentinels.into_iter().chain([
             "CORRUPT-PRIVATE-BYTES",
+            "PRIVATE-SEVERITY",
+            "PRIVATE-EVENT",
+            "PRIVATE-COMPONENT",
+            "PRIVATE-OUTCOME",
+            "PRIVATE-OPERATION",
+            "private-customer-code",
+            "private-component",
+            "private-outcome",
             "PRIVATE-DIAGNOSTIC-CAUSE",
             "PRIVATE-DIAGNOSTIC-PATH",
             "PRIVATE-DIAGNOSTIC-PASSWORD",
@@ -1563,14 +2115,22 @@ mod tests {
         ]) {
             assert!(!exported.contains(sentinel), "leaked {sentinel}");
         }
-        assert!(exported.contains("export-result"));
-        assert!(exported.contains("export-task"));
-        assert!(exported.contains("export-check"));
+        assert!(!exported.contains("\"task_access\""));
+        assert!(!exported.contains("\"integration_ref\""));
+        assert!(exported.contains("human.command.rejected"));
         assert!(exported.contains(&saved_profiles.entity_id));
         assert!(exported.contains(saved_profiles.detail["revision_id"].as_str().unwrap()));
-        assert!(exported.contains("export-guidance-recovery"));
-        assert!(exported.contains("export-guidance-attempt"));
         for (key, id) in [
+            ("id", "PRIVATE-CUSTOMER-SECRET"),
+            ("operation_id", "PRIVATE-CUSTOMER-SECRET"),
+            ("id", FAKE_ALIAS),
+            ("operation_id", FAKE_ALIAS),
+            ("id", "export-draft"),
+            ("id", "export-result"),
+            ("id", "export-task"),
+            ("id", "export-check"),
+            ("id", "export-guidance-recovery"),
+            ("attempt_id", "export-guidance-attempt"),
             ("id", "export-session"),
             ("id", "export-run"),
             ("id", "export-suite"),
@@ -1592,31 +2152,28 @@ mod tests {
             ("operation_id", "export-diagnostic-operation"),
         ] {
             assert!(
-                exported.contains(&format!("\"{key}\": \"{id}\"")),
+                exported.contains(&format!("\"{key}\": \"{}\"", fixture_alias(id))),
                 "omitted {id}"
             );
         }
-        assert!(exported.contains("export-candidate-hash"));
-        assert!(exported.contains("export-recipe-configuration-hash"));
         assert!(exported.contains("\"exit_code\": 7"));
         assert!(exported.contains("\"status\": \"exited\""));
         assert!(exported.contains("\"status\": \"finished\""));
         assert!(exported.contains("\"status\": \"met\""));
         assert!(exported.contains("\"state\": \"superseded\""));
-        assert!(exported.contains("configuration-hash"));
-        assert!(exported.contains("guidance-hash"));
+        assert!(exported.contains(&"d".repeat(64)));
         assert!(exported.contains("diagnostics.corrupt_record"));
-        assert!(exported.contains("export.fixture"));
-        assert!(exported.contains("export-frozen-seams-hash"));
-        assert!(exported.contains("export-explorer-candidate-hash"));
-        for hash in [
-            "export-capability-hash",
-            "export-selected-profile-hash",
-            "export-manager-profile-hash",
-            "export-runtime-profile-hash",
-            "export-runtime-scope-hash",
-        ] {
-            assert!(exported.contains(hash), "omitted {hash}");
+        assert!(exported.contains("\"event_code\": \"coordinator.tick\""));
+        assert!(exported.contains("\"event_code\": \"service.started\""));
+        assert!(exported.contains("\"component\": \"server\""));
+        assert!(exported.contains("\"outcome\": \"success\""));
+        // Distinct 64-digit hashes for configuration, check, lane, explorer,
+        // capability, both selected profiles, runtime profile/scope and execution.
+        for number in 1..=10 {
+            assert!(
+                exported.contains(&format!("{number:064}")),
+                "omitted hash {number}"
+            );
         }
         assert!(exported.contains("\"status\": \"unmet\""));
         assert!(exported.contains(&"a".repeat(64)));
@@ -1627,9 +2184,9 @@ mod tests {
 
         sink.record(
             "info",
-            "export.replacement_fixture",
-            "test",
-            "ok",
+            "backup.started",
+            "database_backup",
+            "started",
             None,
             serde_json::json!({}),
         )
@@ -1637,8 +2194,8 @@ mod tests {
         diagnostics_export_cli(&paths, &archive).await.unwrap();
         assert_valid_diagnostics_zip(&archive);
         let replacement = fs::read(&archive).unwrap();
-        assert!(!exported.contains("export.replacement_fixture"));
-        assert!(String::from_utf8_lossy(&replacement).contains("export.replacement_fixture"));
+        assert!(!exported.contains("backup.started"));
+        assert!(String::from_utf8_lossy(&replacement).contains("backup.started"));
 
         let database_name = paths.database.file_name().unwrap().to_str().unwrap();
         let wal = paths.state.join(format!("{database_name}-wal"));

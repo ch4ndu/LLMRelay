@@ -7,24 +7,27 @@ permission changes outside those profiles still need an app release. A new
 catalog cannot sign a user in, grant folder trust or carry project verification
 to a changed executable.
 
+The [2.1.354 local candidate](provider-qualification-20261011.md#claude-code-21354-on-apple-silicon)
+needs the updated host for Opus 5.6. No signed update accompanies this check.
+
 ## Check an installed CLI
 
-Sign in through the provider’s own CLI. In **Providers → Overview**,
+Sign in through the provider’s own CLI. In **AI tools → Overview**,
 choose **Check locally** or **Check again**. Expand **Details** to see
 the version. Check sign-in, Single agent writing, TRIP and Codex
 Conversations separately. **Project settings → History** shows past project
 checks. Use **Setup** there to review new checks and their cost.
 
-Expand **Compatibility updates** in Providers to change these options.
-**Check new CLI versions on this Mac** is on by default. For an eligible
+Expand **Compatibility updates** in **AI tools** to change these options.
+**Test new tool versions on this Mac** is on by default. For an eligible
 newer release, the service checks the publisher’s Mac signature and tests
 whether it can reuse a profile shipped with AgentPane. This uses no model
 credits. The result applies on this Mac to those files and features only.
 See [what the service checks](SECURITY.md#provider-compatibility-updates).
 
-If a feature remains unavailable, choose **Check for compatibility updates**
-and inspect the provider again. **Check GitHub for signed updates daily** is
-optional. For an offline update, choose **Import signed update…** and select
+If a feature remains unavailable, choose **Check for updates**
+and inspect the provider again. **Check GitHub daily** is
+optional. For an offline update, choose **Import signed file…** and select
 the signed JSON file. Turning off local checks leaves bundled and signed
 support available. A local check cannot reverse a signed withdrawal.
 

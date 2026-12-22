@@ -16,11 +16,11 @@ receipts. Switch to **Whole project** to look up earlier findings.
 - **Open task** goes to the source task. **Add correction** preserves the
   original assessment and links the new one. A correction describes the
   project. It cannot approve a plan or grant access.
-- **Use in new task** attaches a project-scoped reference. The service
+- **Reference in new task** attaches a project-scoped reference. The service
   resolves its ID when preparing the new task. Check the current files before
   acting on older observations. A separate workspace may contain changes
   that never reached the original folder.
-- **Clarify with Manager** opens the existing task controls. Queued and
+- **Clarify task with Manager** opens the existing task controls. Queued and
   submitted guidance can still be waiting. Only a recorded acknowledgment
   confirms that the Manager acknowledged the message. That receipt says
   nothing about other roles reading the update.
@@ -51,7 +51,7 @@ matching duplicates from future responses. It cannot retract text already
 delivered. A delivery receipt records a local write to the agent connection.
 It cannot establish whether a model read or used the observation.
 
-Choose **Use in new task** to cite a specific entry. Both workflows include
+Choose **Reference in new task** to cite a specific entry. Both workflows include
 the latest correction with that entry. Single agent receives context directly.
 Ordinary TRIP roles can request context pages and search the ledger. The
 service checks scope, invocation and revision. A stale cursor requires a
@@ -69,7 +69,7 @@ alone cannot prove that a historical observation still holds.
 
 ## Manage project memory
 
-Open **Context → Lesson delivery history** on a receiving task. A confirmed
+Open **Context → Lesson delivery for this task** on a receiving task. A confirmed
 receipt means AgentPane wrote and flushed the response. An unconfirmed
 reservation leaves delivery unknown. Opening an index alone creates no
 delivery. Earlier receipts may lack a match reason. Open the source to
@@ -93,9 +93,9 @@ available for a note or comparison.
   exposure to the same lesson. A task that may have repeated a hint does
   not count toward that threshold. Different wording can still support
   the same procedure. [Review and attach a guide](WORKFLOWS.md#project-knowledge-with-explicit-provenance).
-- **Stop using** withdraws the lesson and exact normalized duplicates on
+- **Stop using…** withdraws the lesson and exact normalized duplicates on
   that path, including later submissions. Select disputed items together
-  and use **Stop using selection** to withdraw the whole set in one action.
+  and use **Stop using selected lessons…** to withdraw the whole set in one action.
   **Add correction** also records your explanation. Original reports
   remain in human history. Future agent searches and old citations withhold
   matching assessments.
@@ -103,7 +103,7 @@ available for a note or comparison.
 Under **Project settings → Repository → Project memory**, turn off
 **Automatic memory** to stop capture and recall. You can still manage
 saved lessons. Reports made while off remain ordinary history. Re-enabling
-allows new attempts to select hints again. **Clear learned lessons**
+allows new attempts to select hints again. **Withdraw all lessons…**
 withdraws earlier lessons and pending proposals across this project.
 The same claims stay withdrawn. Different lessons can qualify when enabled.
 
@@ -135,7 +135,7 @@ ordinary 0644 permissions, unambiguous ASCII paths, a previewable diff and
 the same filesystem as the private backup. It accepts up to 256 changed
 files, 512 KiB per side and 8 MiB across both sides. Symbolic links, hard
 links, submodules, unsupported modes, binary content and missing directories
-can block the whole result. Use **Save copy** or **Save patch** to keep or
+can block the whole result. Use **Save project copy…** or **Save patch…** to keep or
 integrate a result separately.
 
 ## If delivery stops
@@ -149,9 +149,8 @@ present. Keep these folders private and intact while investigating a failure.
 Delivery moves one file at a time. An interrupted operation can leave some
 changes in place. Its durable reservation keeps queued work from starting on
 that repository. Archiving the task and relinking its project must also wait.
-Reopen the same task and choose **Resume Apply** or **Resume Undo**. AgentPane
+Reopen the same task and choose **Continue applying changes** or **Continue undoing changes**. AgentPane
 checks the complete backup, staged files and every destination before moving
-another file. If changes conflict, compare the project and backup. **Keep current
-files and stop delivery** explicitly releases the reservation while preserving
+another file. If changes conflict, compare the project and backup. **Stop and keep current files…** explicitly releases the reservation while preserving
 the files exactly as they are. Choose **Manual** under **Start queued tasks** first
 if you still need to reconcile a partial result. Request retries use the saved operation ID.

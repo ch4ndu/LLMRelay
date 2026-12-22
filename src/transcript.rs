@@ -262,16 +262,31 @@ enum PlainTextState {
     StringEscape,
 }
 
-/// Incremental UTF-8 decoding and terminal-control stripping. It mirrors the
-/// dashboard's `PlainRecordedBytes`, so the status summary, the browser reader
-/// and the generated history export show the same text for the same bytes.
+/// Incremental UTF-8 decoding and terminal-control stripping, mirrored by
+/// RecordedDecoder in the desktop history reader.
 #[derive(Default)]
 struct PlainTerminalText {
     state: PlainTextState,
     utf8_pending: Vec<u8>,
+    previous_cr: bool,
 }
 
 impl PlainTerminalText {
+    fn push_frame(&mut self, frame: &TranscriptFrame, out: &mut impl FnMut(char)) -> bool {
+        match frame.encoding.as_str() {
+            "utf8" => self.push_text(&frame.data, out),
+            "base64" => {
+                let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(&frame.data)
+                else {
+                    return false;
+                };
+                self.push_bytes(&bytes, out);
+            }
+            _ => return false,
+        }
+        true
+    }
+
     fn push_bytes(&mut self, bytes: &[u8], out: &mut impl FnMut(char)) {
         for byte in bytes {
             self.push_byte(*byte, out);
@@ -292,9 +307,9 @@ impl PlainTerminalText {
         }
     }
 
-    fn reset(&mut self) {
-        self.state = PlainTextState::Text;
-        self.utf8_pending.clear();
+    fn reset(&mut self, out: &mut impl FnMut(char)) {
+        self.finish(out);
+        *self = Self::default();
     }
 
     fn push_byte(&mut self, byte: u8, out: &mut impl FnMut(char)) {
@@ -337,6 +352,11 @@ impl PlainTerminalText {
     }
 
     fn push_character(&mut self, character: char, out: &mut impl FnMut(char)) {
+        let paired_lf = self.previous_cr && character == '\n';
+        self.previous_cr = matches!(self.state, PlainTextState::Text) && character == '\r';
+        if paired_lf {
+            return;
+        }
         self.state = match self.state {
             PlainTextState::Escape => match character {
                 '\u{1b}' => PlainTextState::Escape,
@@ -422,15 +442,16 @@ impl BoundedPlainText {
         }
     }
 
-    fn push_bytes(&mut self, bytes: &[u8]) {
+    fn push_frame(&mut self, frame: &TranscriptFrame, epoch: &str) {
         let Self {
             decoder,
             text,
             retained_chars,
         } = self;
-        decoder.push_bytes(bytes, &mut |character| {
-            retain_tail(text, *retained_chars, character)
-        });
+        let mut emit = |character| retain_tail(text, *retained_chars, character);
+        if frame.gap || frame.epoch != epoch || !decoder.push_frame(frame, &mut emit) {
+            decoder.reset(&mut emit);
+        }
     }
 
     fn finish(mut self) -> String {
@@ -458,8 +479,7 @@ fn recorded_boundary(frame: &TranscriptFrame, reason: &str) -> String {
     )
 }
 
-/// The authoritative plain text of retained frames, frame for frame the same as
-/// the dashboard's `recordedOutputText`: decoder state carries across adjacent
+/// The authoritative plain text of retained frames. Decoder state carries across adjacent
 /// frames and resets only at an epoch change, a gap or an undecodable frame.
 pub(crate) fn recorded_history_text(frames: &[TranscriptFrame]) -> String {
     let mut output = String::new();
@@ -468,31 +488,21 @@ pub(crate) fn recorded_history_text(frames: &[TranscriptFrame]) -> String {
     let mut epoch: Option<&str> = None;
     for frame in frames {
         if epoch.is_some_and(|epoch| epoch != frame.epoch) {
-            plain.finish(&mut emit);
-            plain.reset();
+            plain.reset(&mut emit);
             recorded_boundary(frame, "changed")
                 .chars()
                 .for_each(&mut emit);
         }
         if frame.gap {
-            plain.finish(&mut emit);
-            plain.reset();
+            plain.reset(&mut emit);
             recorded_boundary(frame, "gap").chars().for_each(&mut emit);
         }
         epoch = Some(frame.epoch.as_str());
-        if frame.encoding != "base64" {
-            plain.push_text(&frame.data, &mut emit);
-            continue;
-        }
-        match base64::engine::general_purpose::STANDARD.decode(&frame.data) {
-            Ok(bytes) => plain.push_bytes(&bytes, &mut emit),
-            Err(_) => {
-                plain.finish(&mut emit);
-                plain.reset();
-                "[recorded output frame could not be decoded]\n"
-                    .chars()
-                    .for_each(&mut emit);
-            }
+        if !plain.push_frame(frame, &mut emit) {
+            plain.reset(&mut emit);
+            "[recorded output frame could not be decoded]\n"
+                .chars()
+                .for_each(&mut emit);
         }
     }
     plain.finish(&mut emit);
@@ -508,27 +518,8 @@ pub fn recent_output_summary(
     let path = transcript_path(root, session_id)?;
     let (frames, _, _) = scan_complete_frames(&path)?;
     let mut plain = BoundedPlainText::new(max_chars);
-    let mut saw_bytes = false;
-    for (frame, _) in frames
-        .into_iter()
-        .filter(|(frame, _)| frame.epoch == epoch && !frame.gap)
-    {
-        match frame.encoding.as_str() {
-            "base64" => {
-                if let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(frame.data) {
-                    saw_bytes |= !decoded.is_empty();
-                    plain.push_bytes(&decoded);
-                }
-            }
-            "utf8" => {
-                saw_bytes |= !frame.data.is_empty();
-                plain.push_bytes(frame.data.as_bytes());
-            }
-            _ => {}
-        }
-    }
-    if !saw_bytes {
-        return Ok(None);
+    for (frame, _) in frames {
+        plain.push_frame(&frame, epoch);
     }
     let printable = plain.finish();
     let normalized = printable
@@ -1262,8 +1253,7 @@ mod summary_tests {
         }
     }
 
-    /// Named literal vectors shared with the dashboard's `recordedOutputText`
-    /// tests; both readers must produce exactly this text for these frames.
+    /// Literal vectors for the Rust and Swift recorded output readers.
     fn recorded_history_vectors() -> Vec<(&'static str, Vec<TranscriptFrame>, &'static str)> {
         vec![
             (
@@ -1298,7 +1288,36 @@ mod summary_tests {
                     frame("epoch-a", 1, b"\x1b]0;unterminated"),
                     frame("epoch-b", 1, b"next\r\n"),
                 ],
-                "\n[recorded output changed at exact epoch epoch-b, frame 1]\nnext\n\n",
+                "\n[recorded output changed at exact epoch epoch-b, frame 1]\nnext\n",
+            ),
+            (
+                "split_crlf_and_controls",
+                vec![
+                    frame("a", 1, b"a\rb\nc\r"),
+                    frame("a", 2, b"\nd\r\x1b[0m\ne\r\r\n"),
+                ],
+                "a\nb\nc\nd\n\ne\n\n",
+            ),
+            (
+                "cr_before_boundaries",
+                vec![
+                    frame("a", 1, b"a\r"),
+                    gap("a", 2, "\nlost\r"),
+                    frame("b", 1, b"\nb"),
+                ],
+                "a\n\n[recorded output gap at exact epoch a, frame 2]\n\nlost\n\n[recorded output changed at exact epoch b, frame 1]\n\nb",
+            ),
+            (
+                "invalid_frame",
+                vec![
+                    frame("a", 1, b"\x1b]hidden"),
+                    TranscriptFrame {
+                        data: "!".into(),
+                        ..frame("a", 2, b"")
+                    },
+                    frame("a", 3, b"visible"),
+                ],
+                "[recorded output frame could not be decoded]\nvisible",
             ),
         ]
     }
@@ -1308,6 +1327,22 @@ mod summary_tests {
         for (name, frames, expected) in recorded_history_vectors() {
             assert_eq!(recorded_history_text(&frames), expected, "{name}");
         }
+    }
+
+    #[test]
+    fn summary_resets_at_missing_or_unrelated_output() {
+        let mut summary = BoundedPlainText::new(128);
+        for item in [
+            frame("a", 1, b"line\r"),
+            frame("a", 2, b"\n\x1b]hidden"),
+            gap("a", 3, "missing"),
+            frame("a", 4, b"visible\x1bP"),
+            frame("b", 1, b"unrelated"),
+            frame("a", 5, b"again"),
+        ] {
+            summary.push_frame(&item, "a");
+        }
+        assert_eq!(summary.finish(), "line\nvisibleagain");
     }
 
     fn history_root(name: &str) -> PathBuf {
@@ -1445,8 +1480,8 @@ mod summary_tests {
         let session = uuid::Uuid::new_v4().to_string();
         let epoch = uuid::Uuid::new_v4().to_string();
         let sink = TranscriptSink::create(&transcripts, &session, &epoch).unwrap();
-        sink.append(b"\x1b[32mgreen\x1b[0m line\r\nFINAL-MARKER\n")
-            .unwrap();
+        sink.append(b"\x1b[32mgreen\x1b[0m line\r").unwrap();
+        sink.append(b"\nFINAL-MARKER\n").unwrap();
 
         let export = write_history_export(&transcripts, &artifacts, &session, &epoch).unwrap();
         assert_eq!(
@@ -1458,11 +1493,11 @@ mod summary_tests {
         let text = std::fs::read_to_string(&export.path).unwrap();
         assert!(text.starts_with("AgentPane recorded output (read-only)\n"));
         assert!(text.contains(
-            "Retained through frame: 1\nAll retained output for this epoch is included."
+            "Retained through frame: 2\nAll retained output for this epoch is included."
         ));
-        assert!(text.ends_with("green line\n\nFINAL-MARKER\n"));
+        assert!(text.ends_with("green line\nFINAL-MARKER\n"));
         assert!(!text.contains('\u{1b}'));
-        assert_eq!(export.high_water_sequence, 1);
+        assert_eq!(export.high_water_sequence, 2);
         assert_eq!(export.retention["complete"], true);
         assert_eq!(
             validated_history_export(&artifacts, &session, &epoch, &export.export_hash).unwrap(),
@@ -1478,7 +1513,7 @@ mod summary_tests {
         sink.append(b"later output\n").unwrap();
         let changed = write_history_export(&transcripts, &artifacts, &session, &epoch).unwrap();
         assert_ne!(changed.export_hash, export.export_hash);
-        assert_eq!(changed.high_water_sequence, 2);
+        assert_eq!(changed.high_water_sequence, 3);
         assert_eq!(pager_input.metadata().unwrap().ino(), inode);
         let mut shown = String::new();
         std::io::Read::read_to_string(&mut pager_input, &mut shown).unwrap();

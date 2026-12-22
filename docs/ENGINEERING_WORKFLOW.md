@@ -33,42 +33,13 @@ Before calling any coding task complete, verify the delivered work against the u
 
 ## Completion-driven engineering waits
 
-For global TRIP Explorer runs, keep the manager active and wait directly for
-the role or its exact receipt. Skip the watcher and queue instructions below.
+Keep the manager active. Continue independent work, then block on the
+running process, a native agent wait or the exact completion receipt.
+For external roles, use unique result and atomic completion paths under
+the project’s ignored `.local/` directory. Verify the invocation, session,
+exit status and result digest before recording each outcome. Read the
+result once. Check the original invocation if evidence is missing or
+ambiguous. Completion alone grants no approval.
 
-### Other workflows
-
-- Prefer supported completion notifications or a blocking tool wait over repeated
-  model turns that sleep, read unchanged logs, and check again.
-- For external CLI roles/jobs, save the result and atomic completion receipt,
-  then use a local watcher to call `codex queue --thread <manager-session-UUID>
-  --message <completion-reference>` once. Bind the exact task/generation and
-  result paths; never infer success from a wake-up message.
-- Use the shared helper `/Users/murali/.codex/bin/codex-completion-wakeup.py`
-  after reading `/Users/murali/.codex/COMPLETION_WAKEUPS.md`. The older
-  `.local/trip-explorer/completion-wakeup/notify.py` is retained local tooling,
-  not the default launcher. Neither helper is shipped application code. Use a
-  unique receipt per invocation, explicit parent thread UUID, and the real Codex
-  executable. Keep its `.wake.json` delivery record.
-- A watcher's `watching` state proves only that receipt monitoring started;
-  it does not prove that `codex queue` can deliver. Detachment does not broaden
-  the launch environment's permissions. Queue submission needs write access to
-  Codex's local state database outside this repository. A previous
-  `attempt to write a readonly database` delivery failure rules out relying on
-  another watcher launched in the same sandbox. For a new job, use an approved,
-  narrowly scoped helper launch outside that sandbox, or use a supported direct
-  completion wait. Never bypass permissions or edit the queue database directly.
-- Read the latest relevant delivery record before reusing a notification route.
-  Do not equate an armed watcher with verified delivery or promise automatic
-  resumption while queue access is unresolved. A failed or ambiguous submission
-  is not authorization to resend the old notification, restart the worker, or
-  repeat completed work; recover its saved result once and record it as handled.
-- Do independent useful work while waiting. Once exhausted, leave only safely
-  detached work running and yield; the completion message should resume the
-  manager. Do not promise automatic resumption until the notification path has
-  been verified. Progress updates should follow actual events, not model polling.
-- On wake-up, inspect the receipt/result once and continue under existing role,
-  approval, review, and accounting gates. A duplicate wake-up must not repeat work.
-- A watcher deadline requests inspection; it never kills or retries the worker.
-  Failed or ambiguous queue delivery remains visible in its delivery record and
-  must not be retried automatically. This helper is not machine-restart recovery.
+Do not start detached watchers, queue wake-up messages, poll unchanged
+logs or repeat work after an uncertain delivery.

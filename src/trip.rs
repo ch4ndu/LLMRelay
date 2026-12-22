@@ -9,11 +9,17 @@ use crate::store::{json_hash, Store};
 use crate::workflow_resources::{OVERLAY, WORKFLOW};
 use anyhow::{anyhow, bail, Context, Result};
 use chrono::Utc;
+use nix::dir::Dir;
+use nix::fcntl::{AtFlags, OFlag};
+use nix::sys::stat::{fstat, fstatat, mkdirat, FileStat, Mode, SFlag};
+use nix::unistd::{unlinkat, UnlinkatFlags};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
+use std::os::fd::{AsRawFd, RawFd};
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
@@ -3289,12 +3295,53 @@ pub fn execute_human_with_runtime(
         Ok(result)
     })();
     execution.map_err(|error| {
+        let error = setup_lookup_error(action, error);
         if receipt.progressed.get() && !error.is::<TripOutcomeUnknown>() {
             outcome_unknown(error)
         } else {
             classify_trip_error(store, operation_id, action, error)
         }
     })
+}
+
+fn setup_lookup_error(action: &TripHumanAction, error: anyhow::Error) -> anyhow::Error {
+    if !matches!(
+        error.downcast_ref::<rusqlite::Error>(),
+        Some(rusqlite::Error::QueryReturnedNoRows)
+    ) {
+        return error;
+    }
+    use TripHumanAction::*;
+    let message = match action {
+        InspectProject { .. } | BeginSetup { .. } | AdoptInstallation { .. } => {
+            "The project or its setup is unavailable. Refresh Projects and check the project folder."
+        }
+        CancelSetupPreparation { .. } | ChangeSetupManager { .. } | StopSetupManager { .. } => {
+            "The Manager preparation is unavailable. Refresh Project setup and check the current Manager."
+        }
+        SaveSetupDraft { .. } | ReviseSetupDraft { .. } => {
+            "The selected setup is no longer available for editing. Refresh Project setup and open the current draft."
+        }
+        AuthorizeSetupProbes { .. } | FinalizeInstallation { .. } => {
+            "The draft or its team checks are unavailable. Refresh Project setup and review the current checks."
+        }
+        AuthorizeInstallation { .. } | ApplyInstallation { .. } => {
+            "The installation or its approval is unavailable. Refresh Project setup and review the installation status."
+        }
+        RecoverInstallation { .. } => {
+            "No matching installation is ready for recovery. Refresh Project setup and check the installation status."
+        }
+        MigrateAttempt { .. } => {
+            "The task attempt or its workspace is unavailable for migration. Refresh the task and check the current attempt."
+        }
+        PrepareRuntimeAdmission { .. }
+        | AuthorizeRuntimeAdmission { .. }
+        | PublishRuntimeProof { .. } => {
+            "The runtime check or its settings are unavailable. Refresh Project setup and review the current settings."
+        }
+        _ => return error,
+    };
+    anyhow!(message)
 }
 
 fn begin_setup(
@@ -3339,15 +3386,19 @@ fn begin_setup(
         .and_then(|value| value.as_str())
         .ok_or_else(|| anyhow!("target repository root is missing from setup inventory"))?;
     let fixture_root = paths.artifacts.join("trip-setup-fixtures").join(&setup_id);
-    create_empty_fixture(&fixture_root, Path::new(target_root))?;
-    let fixture = crate::workspace::inspect(&fixture_root)?;
     let fixture_project_id = uuid::Uuid::new_v4().to_string();
     let task_id = format!("TRIP-SETUP-{}", &setup_id[..8].to_ascii_uppercase());
     let attempt_id = uuid::Uuid::new_v4().to_string();
     let workspace_id = uuid::Uuid::new_v4().to_string();
     let workspace_path = paths.artifacts.join("worktrees").join(&attempt_id);
     let now = Utc::now().to_rfc3339();
-    {
+    let owned = create_empty_fixture(&fixture_root, Path::new(target_root))?;
+    let mut committing = false;
+    let reservation = (|| {
+        let fixture = crate::workspace::inspect_for_registration(&fixture_root)?;
+        if fixture.common_directory != owned.location.join(".git") {
+            bail!("The setup repository moved. Refresh Project setup.")
+        }
         let mut connection = store.lock()?;
         let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let exists: bool = tx.query_row(
@@ -3442,9 +3493,31 @@ fn begin_setup(
             params![setup_id, now, project_id],
         )?;
         record_trip_progress(&tx, receipt, "trip_setup", &setup_id)?;
+        if owned.inventory(&fixture_root)? != owned.snapshot {
+            bail!("The setup folder changed. Refresh Project setup.")
+        }
+        // A failed commit can leave the durable outcome uncertain.
+        committing = true;
         tx.commit()?;
         receipt.progressed.set(true);
-    }
+        Ok::<_, anyhow::Error>(fixture)
+    })();
+    let fixture = match reservation {
+        Ok(fixture) => fixture,
+        Err(error) if committing => {
+            return Err(error.context(
+                "Setup could not confirm the reservation. Refresh Project setup and check its status before retrying. Keep the fixture for recovery",
+            ));
+        }
+        Err(error) => {
+            if owned.remove_unchanged(&fixture_root).is_err() {
+                return Err(error.context(format!(
+                    "Setup stopped. Check Project setup and inspect fixture {setup_id} before removing anything"
+                )));
+            }
+            return Err(error);
+        }
+    };
     let policy = match prepare_setup_workspace_files(
         store,
         &attempt_id,
@@ -4097,7 +4170,8 @@ pub(crate) fn prepare_setup_manager_stop(
              WHERE so.id=?1 AND so.state='discovery'",
             params![setup_id],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-        )?;
+        )
+        .map_err(|error| setup_lookup_error(&action, error.into()))?;
     if project_version != expected_project_version {
         bail!("project version is stale; keep the entered manager profile and refresh setup state before stopping")
     }
@@ -11400,6 +11474,65 @@ mod interrupted_apply_recovery_tests {
     use super::*;
 
     #[test]
+    fn setup_recovery_translates_only_missing_rows() -> Result<()> {
+        let action = TripHumanAction::RecoverInstallation {
+            setup_operation_id: "missing".into(),
+        };
+        let db = Connection::open_in_memory()?;
+        let lookup = |sql: &str| {
+            let error = db
+                .query_row(sql, [], |r| r.get::<_, String>(0))
+                .unwrap_err();
+            setup_lookup_error(&action, error.into())
+        };
+        let missing = lookup("SELECT 'setup' WHERE 0");
+        assert!(missing.to_string().contains("Refresh Project setup"));
+        let failure = lookup("SELECT id FROM missing_table");
+        assert!(failure.is::<rusqlite::Error>());
+        Ok(())
+    }
+
+    #[test]
+    fn setup_fixture_cleanup_requires_exclusive_unchanged_directory() -> Result<()> {
+        use std::os::unix::fs::symlink;
+
+        let parent = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let path = parent.join("fixture");
+        let moved = parent.join("moved");
+        let mut owned = SetupFixture::create(&path)?;
+        fs::create_dir(path.join(".git"))?;
+        fs::write(path.join(".git/HEAD"), "original")?;
+        owned.snapshot = owned.inventory(&path)?;
+        let git = path.join(".git");
+        let displaced = path.join("displaced");
+        fs::rename(&git, &displaced)?;
+        symlink(&displaced, &git)?;
+        assert!(owned.remove_entry(&path, Path::new(".git/HEAD")).is_err());
+        assert_eq!(fs::read_to_string(displaced.join("HEAD"))?, "original");
+        fs::remove_file(&git)?;
+        fs::rename(&displaced, &git)?;
+        owned.snapshot = owned.inventory(&path)?;
+        owned.remove_unchanged(&path)?;
+        assert!(!path.try_exists()?);
+        let owned = SetupFixture::create(&path)?;
+        assert!(SetupFixture::create(&path).is_err());
+        fs::rename(&path, &moved)?;
+        symlink(&moved, &path)?;
+        assert!(owned.remove_unchanged(&path).is_err());
+        fs::remove_file(&path)?;
+        fs::create_dir(&path)?;
+        assert!(owned.remove_unchanged(&path).is_err());
+        assert!(path.is_dir() && moved.is_dir());
+        fs::remove_dir(&path)?;
+        let retry = SetupFixture::create(&path)?;
+        fs::write(path.join("keep"), "preserved")?;
+        assert!(retry.remove_unchanged(&path).is_err());
+        assert_eq!(fs::read_to_string(path.join("keep"))?, "preserved");
+        fs::remove_dir_all(&parent)?;
+        Ok(())
+    }
+
+    #[test]
     fn startup_recovery_marks_an_interrupted_apply_without_writing_project_files() {
         let root = std::env::temp_dir().join(format!(
             "agentpane-interrupted-apply-recovery-{}",
@@ -12781,7 +12914,7 @@ pub fn setup_launch_prompt(store: &Store, attempt_id: &str, role: RoleKind) -> R
         let (fixture,workspace,service_sentinel,control_socket,cmux_socket_path,provider):(String,String,String,String,Option<String>,String)=connection.query_row(
             "SELECT p.fixture_root,p.workspace_path,p.service_sentinel_path,p.control_socket_path,p.cmux_socket_path,json_extract(p.profile_json,'$.provider') FROM trip_runtime_probes p WHERE p.attempt_id=?1 AND p.role=?2 AND p.state IN ('authorized','running','awaiting_resume')",
             params![attempt_id,role.to_string()],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?,row.get(5)?))
-        )?;
+        ).optional()?.context("The runtime check is no longer active. Refresh Project setup and check its status.")?;
         let provider: Provider = provider.parse().map_err(|error: String| anyhow!(error))?;
         if runtime_probe_contract(&connection, attempt_id, role)?
             == QualificationContract::FunctionalV2
@@ -17677,17 +17810,214 @@ fn bounded_inventory(store: &Store, project_id: &str) -> Result<serde_json::Valu
     )
 }
 
-fn create_empty_fixture(path: &Path, identity_source: &Path) -> Result<()> {
-    if path.exists() {
-        return Ok(());
+#[derive(PartialEq)]
+struct FixtureEntry {
+    device: nix::sys::stat::dev_t,
+    inode: u64,
+    mode: nix::sys::stat::mode_t,
+    size: i64,
+    changed: (i64, i64),
+}
+
+impl FixtureEntry {
+    fn read(meta: FileStat) -> Result<Self> {
+        let kind = SFlag::from_bits_truncate(meta.st_mode) & SFlag::S_IFMT;
+        if kind != SFlag::S_IFDIR && (kind != SFlag::S_IFREG || meta.st_nlink != 1) {
+            bail!("Unexpected link or special file in the setup folder")
+        }
+        Ok(Self {
+            device: meta.st_dev,
+            inode: meta.st_ino,
+            mode: meta.st_mode,
+            size: meta.st_size,
+            changed: (meta.st_ctime, meta.st_ctime_nsec),
+        })
     }
+
+    fn at(parent: RawFd, name: &std::ffi::OsStr) -> Result<Self> {
+        Self::read(fstatat(Some(parent), name, AtFlags::AT_SYMLINK_NOFOLLOW)?)
+    }
+
+    fn is_directory(&self) -> bool {
+        self.mode & SFlag::S_IFMT.bits() == SFlag::S_IFDIR.bits()
+    }
+
+    fn matches_directory(&self, directory: &Dir) -> Result<bool> {
+        let meta = fstat(directory.as_raw_fd())?;
+        Ok(self.is_directory() && self.device == meta.st_dev && self.inode == meta.st_ino)
+    }
+}
+
+struct SetupFixture {
+    parent: Dir,
+    directory: Dir,
+    location: PathBuf,
+    snapshot: BTreeMap<PathBuf, FixtureEntry>,
+}
+
+impl SetupFixture {
+    fn open_directory(parent: Option<RawFd>, name: &Path) -> Result<Dir> {
+        Ok(Dir::openat(
+            parent,
+            name,
+            OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC | OFlag::O_RDONLY,
+            Mode::empty(),
+        )?)
+    }
+
+    fn create(path: &Path) -> Result<Self> {
+        let parent = path.parent().context("Missing fixture parent")?;
+        let name = path.file_name().context("Missing fixture name")?;
+        fs::create_dir_all(parent)?;
+        let parent = Self::open_directory(None, parent)?;
+        mkdirat(Some(parent.as_raw_fd()), name, Mode::S_IRWXU)?;
+        let directory = Self::open_directory(Some(parent.as_raw_fd()), Path::new(name))?;
+        let location = path.canonicalize()?;
+        let mut owned = Self {
+            parent,
+            directory,
+            location,
+            snapshot: BTreeMap::new(),
+        };
+        owned.snapshot = owned.inventory(path)?;
+        if owned.snapshot.len() != 1 {
+            bail!("The new setup folder is not empty")
+        }
+        Ok(owned)
+    }
+
+    fn check_location(&self, path: &Path) -> Result<FixtureEntry> {
+        let parent = path.parent().context("Missing fixture parent")?;
+        let name = path.file_name().context("Missing fixture name")?;
+        let current = FixtureEntry::at(self.parent.as_raw_fd(), name)?;
+        let current_parent = FixtureEntry::read(nix::sys::stat::lstat(parent)?)?;
+        if !current.matches_directory(&self.directory)?
+            || !current_parent.matches_directory(&self.parent)?
+            || path.canonicalize()? != self.location
+        {
+            bail!("The setup folder moved or changed")
+        }
+        Ok(current)
+    }
+
+    fn inventory(&self, path: &Path) -> Result<BTreeMap<PathBuf, FixtureEntry>> {
+        const MAX_ENTRIES: usize = 512;
+        let root = self.check_location(path)?;
+        let device = root.device;
+        let mut entries = BTreeMap::from([(PathBuf::new(), root)]);
+        let directory = Self::open_directory(Some(self.directory.as_raw_fd()), Path::new("."))?;
+        let mut pending = vec![(PathBuf::new(), directory)];
+        while let Some((relative, mut directory)) = pending.pop() {
+            let fd = directory.as_raw_fd();
+            for child in directory.iter() {
+                let child = child?;
+                let name = std::ffi::OsStr::from_bytes(child.file_name().to_bytes());
+                if name == "." || name == ".." {
+                    continue;
+                }
+                if relative.as_os_str().is_empty() && name != ".git" {
+                    bail!("Unexpected file in the setup folder")
+                }
+                let entry = FixtureEntry::at(fd, name)?;
+                if entry.device != device || entries.len() >= MAX_ENTRIES {
+                    bail!("Unexpected setup folder contents")
+                }
+                let item = relative.join(name);
+                if entry.is_directory() {
+                    let nested = Self::open_directory(Some(fd), Path::new(name))?;
+                    if !entry.matches_directory(&nested)? {
+                        bail!("The setup folder changed during inspection")
+                    }
+                    pending.push((item.clone(), nested));
+                }
+                entries.insert(item, entry);
+            }
+        }
+        Ok(entries)
+    }
+
+    fn remove_unchanged(&self, path: &Path) -> Result<()> {
+        if self.inventory(path)? != self.snapshot {
+            bail!("The setup folder changed")
+        }
+        for item in self.snapshot.keys().rev() {
+            self.remove_entry(path, item)?;
+        }
+        Ok(())
+    }
+
+    fn remove_entry(&self, path: &Path, item: &Path) -> Result<()> {
+        let expected = self.snapshot.get(item).context("Unknown fixture entry")?;
+        self.check_location(path)?;
+        let Some(name) = item.file_name() else {
+            let root = path.file_name().context("Missing fixture name")?;
+            unlinkat(
+                Some(self.parent.as_raw_fd()),
+                root,
+                UnlinkatFlags::RemoveDir,
+            )?;
+            return Ok(());
+        };
+        // Resolve one component per handle. O_NOFOLLOW protects only the last component.
+        let mut parent = Self::open_directory(Some(self.directory.as_raw_fd()), Path::new("."))?;
+        let mut relative = PathBuf::new();
+        for part in item.parent().context("Missing fixture entry parent")? {
+            relative.push(part);
+            parent = Self::open_directory(Some(parent.as_raw_fd()), Path::new(part))?;
+            let expected = self
+                .snapshot
+                .get(&relative)
+                .context("Unknown fixture directory")?;
+            if !expected.matches_directory(&parent)? {
+                bail!("The setup folder changed during cleanup")
+            }
+        }
+        let current = FixtureEntry::at(parent.as_raw_fd(), name)?;
+        // Removing children changes directory timestamps and sizes.
+        let flag = if expected.is_directory()
+            && current.is_directory()
+            && expected.device == current.device
+            && expected.inode == current.inode
+        {
+            UnlinkatFlags::RemoveDir
+        } else if !current.is_directory() && &current == expected {
+            UnlinkatFlags::NoRemoveDir
+        } else {
+            bail!("The setup folder changed during cleanup")
+        };
+        unlinkat(Some(parent.as_raw_fd()), name, flag)?;
+        Ok(())
+    }
+}
+
+fn create_empty_fixture(path: &Path, identity_source: &Path) -> Result<SetupFixture> {
     let name = git_config(identity_source, "user.name")?;
     let email = git_config(identity_source, "user.email")?;
-    fs::create_dir_all(path)?;
-    command(path, &["init", "--quiet"])?;
-    let status = Command::new("git")
-        .arg("-C")
-        .arg(path)
+    let mut owned = SetupFixture::create(path)
+        .context("Could not reserve a new setup folder. Check the setup fixtures directory")?;
+    let initialized = (|| {
+        command(path, &["init", "--quiet", "--template="])?;
+        owned.snapshot = owned.inventory(path)?;
+        commit_fixture(path, &name, &email)?;
+        owned.inventory(path)
+    })();
+    match initialized {
+        Ok(snapshot) => owned.snapshot = snapshot,
+        Err(error) => {
+            if owned.remove_unchanged(path).is_err() {
+                return Err(error.context(format!(
+                    "Setup stopped. Inspect {} before removing any incomplete files",
+                    path.display()
+                )));
+            }
+            return Err(error);
+        }
+    }
+    Ok(owned)
+}
+
+fn commit_fixture(path: &Path, name: &str, email: &str) -> Result<()> {
+    let status = crate::workspace::workspace_git_command(path)?
         .args([
             "-c",
             &format!("user.name={name}"),
@@ -17723,9 +18053,7 @@ fn git_config(path: &Path, key: &str) -> Result<String> {
 }
 
 fn command(path: &Path, args: &[&str]) -> Result<()> {
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(path)
+    let output = crate::workspace::workspace_git_command(path)?
         .args(args)
         .output()?;
     if !output.status.success() {

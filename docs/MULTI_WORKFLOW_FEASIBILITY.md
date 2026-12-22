@@ -118,6 +118,6 @@ Technical feasibility is well supported by the current architecture. Effort rema
 - [Scheduler](../src/scheduler.rs), [coordinator](../src/coordinator.rs), and [workflow operations](../src/workflow.rs).
 - [Session store](../src/store.rs), [recovery](../src/recovery.rs), and [role switching](../src/roles.rs).
 - [Workflow resources](../src/workflow_resources.rs) and [recipe provenance](../src/recipes.rs).
-- [Task readiness](../frontend/src/components/TaskForm.tsx) and [board progress](../frontend/src/components/TaskBoard.tsx).
+- [Task preparation](../macos/TaskPreparation.swift) and [board progress](../macos/ProjectBoard.swift).
 - [Current product contract](../RESEARCH_AND_PLAN.md) and [project milestones](MILESTONES.md).
 - [Jinn workflow model](https://github.com/hristo2612/jinn/blob/3ae6465715b6195db057d4c23156b696c71dc179/packages/jinn/src/workflows/model.ts) and [session executor](https://github.com/hristo2612/jinn/blob/3ae6465715b6195db057d4c23156b696c71dc179/packages/jinn/src/workflows/session-executor.ts) at the inspected revision.

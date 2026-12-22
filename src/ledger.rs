@@ -896,6 +896,7 @@ pub(crate) fn bind_lesson(
                 || !f.hash.bytes().all(|b| b.is_ascii_hexdigit())
         })
     {
+        lesson_event("bind", "source_or_proof_changed");
         return Ok(false);
     }
     let proof = file.map(serde_json::to_string).transpose()?;
@@ -911,7 +912,14 @@ pub(crate) fn bind_lesson(
          ON CONFLICT(entry_id) DO NOTHING",
         params![source.project_id,source.entry_id,binding.binding_id,binding.freeze_id,proof,
             source.attempt_id,source.task_id,target.snapshot_id,target.candidate_hash,binding.run_id,
-            source.check_id,source.selected_revision])?;
+            source.check_id,source.selected_revision])
+        .inspect_err(|_| lesson_event("bind", "evidence_write_error"))?;
+    let reason = if inserted == 1 {
+        "evidence_written"
+    } else {
+        "unmatched_or_existing"
+    };
+    lesson_event("bind", reason);
     Ok(inserted == 1)
 }
 
@@ -981,11 +989,11 @@ pub(crate) fn reserve_lesson_response(
     let references = serde_json::to_string(&selection.references)?;
     let id = uuid::Uuid::new_v4().to_string();
     // Repeat the physical comparison before reserving, outside the writer transaction.
-    let Some(mut current) = matching_lessons(store, context, deadline, &mut RecallLock::Immediate)
-    else {
+    let mut lock = RecallLock::Immediate("reserve");
+    let Some(mut current) = matching_lessons(store, context, deadline, &mut lock) else {
         return Ok(None);
     };
-    let Ok(mut connection) = store.connection.try_lock() else {
+    let Some(mut connection) = lock.acquire(store, deadline) else {
         return Ok(None);
     };
     let changes = connection.total_changes();
@@ -997,20 +1005,21 @@ pub(crate) fn reserve_lesson_response(
             return Ok(None);
         }
         // File changes during the rebuild do not advance SQLite's counter.
-        let Some(verified) = matching_lessons(store, context, deadline, &mut RecallLock::Immediate)
-        else {
+        let Some(verified) = matching_lessons(store, context, deadline, &mut lock) else {
             return Ok(None);
         };
         if verified.selection != current.selection || verified.hints != current.hints {
+            lesson_event("reserve", "proof_changed");
             return Ok(None);
         }
-        let Ok(db) = store.connection.try_lock() else {
+        let Some(db) = lock.acquire(store, deadline) else {
             return Ok(None);
         };
         connection = db;
     }
     current.truncate(selection.references.len());
     if &current.selection != selection {
+        lesson_event("reserve", "selection_changed");
         return Ok(None);
     }
     let tx = connection.transaction()?;
@@ -1019,6 +1028,7 @@ pub(crate) fn reserve_lesson_response(
         || (changed && memory_stamp(&tx, &invocation.project_id)? != stamp)
         || !still_visible(&tx, context, selection, deadline)?
     {
+        lesson_event("reserve", "visibility_changed");
         return Ok(None);
     }
     let reasons = current
@@ -1187,12 +1197,17 @@ impl Candidate {
         receiver: &Receiver,
         deadline: Instant,
         root_id: [u64; 2],
+        stage: &'static str,
     ) -> Result<bool> {
         let pending;
         let proof = match &self.file {
             Some(proof) => proof,
             None => {
-                let Some(proof) = prepare_lesson_file(store, &self.target, deadline)? else {
+                let proof = prepare_lesson_file(store, &self.target, deadline);
+                if Instant::now() >= deadline {
+                    lesson_event(stage, "deferred_proof_deadline");
+                }
+                let Some(proof) = proof? else {
                     return Ok(false);
                 };
                 pending = proof;
@@ -1421,56 +1436,85 @@ fn selection(receiver: &Receiver, references: Vec<LessonReference>) -> Result<Le
     })
 }
 
+// Only fixed categories belong in diagnostics. Errors may contain paths or authored text.
+pub(crate) fn lesson_event(stage: &'static str, reason: &'static str) {
+    tracing::info!(stage, reason, "lesson selection");
+}
+
 pub(crate) fn prepare_lessons(
     store: &Store,
     attempt: &str,
     deadline: Instant,
 ) -> Option<PreparedLessons> {
-    if Instant::now() >= deadline {
-        return None;
-    }
+    let stage = "prepare";
+    recall_time_left(deadline, stage)?;
     let (receiver, head, candidates) = {
-        let db = store.connection.try_lock().ok()?;
-        let receiver = receiver(&db, attempt, false).ok()??;
+        let db = RecallLock::Immediate(stage).acquire(store, deadline)?;
+        let Some(receiver) = receiver(&db, attempt, false)
+            .inspect_err(|_| lesson_event(stage, "receiver_error"))
+            .ok()?
+        else {
+            lesson_event(stage, "ineligible");
+            return None;
+        };
         let frozen: bool = db
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM lesson_selections WHERE attempt_id=?1)",
                 [attempt],
                 |r| r.get(0),
             )
+            .inspect_err(|_| lesson_event(stage, "selection_read_error"))
             .ok()?;
         if frozen {
+            lesson_event(stage, "already_frozen");
             return None;
         }
-        let head = newest(&db, &receiver.project).ok()?;
-        let candidates = ranked(&db, &receiver, deadline).ok()?;
+        let head = newest(&db, &receiver.project)
+            .inspect_err(|_| lesson_event(stage, "ledger_read_error"))
+            .ok()?;
+        let candidates = ranked(&db, &receiver, deadline)
+            .inspect_err(|_| lesson_event(stage, "ranking_error"))
+            .ok()?;
         (receiver, head, candidates)
     };
+    recall_time_left(deadline, stage)?;
     let mut references = Vec::new();
-    if !candidates.is_empty() {
-        let root_id = lesson_root_id(std::path::Path::new(&receiver.root), deadline).ok()?;
+    if candidates.is_empty() {
+        lesson_event(stage, "no_matches");
+    } else {
+        let root_id = lesson_root_id(std::path::Path::new(&receiver.root), deadline)
+            .inspect_err(|_| lesson_event(stage, "root_proof_error"))
+            .ok()?;
         if let Some(raw) = &receiver.policy_root {
-            let expected: Value = serde_json::from_str(raw).ok()?;
+            let expected: Value = serde_json::from_str(raw)
+                .inspect_err(|_| lesson_event(stage, "invalid_policy"))
+                .ok()?;
             if expected["device"].as_u64() != Some(root_id[0])
                 || expected["inode"].as_u64() != Some(root_id[1])
             {
+                lesson_event(stage, "root_changed");
                 return None;
             }
         }
         for item in candidates {
-            if item
-                .matches(store, &receiver, deadline, root_id)
-                .unwrap_or(false)
-            {
-                references.push(item.reference(root_id).ok()?);
+            let proof = item.matches(store, &receiver, deadline, root_id, stage);
+            recall_time_left(deadline, stage)?;
+            match proof {
+                Ok(true) => references.push(
+                    item.reference(root_id)
+                        .inspect_err(|_| lesson_event(stage, "reference_error"))
+                        .ok()?,
+                ),
+                Ok(false) => lesson_event(stage, "file_mismatch_or_missing"),
+                Err(_) => lesson_event(stage, "file_proof_error"),
             }
         }
     }
-    if Instant::now() >= deadline {
-        return None;
-    }
+    recall_time_left(deadline, stage)?;
     Some(PreparedLessons {
-        selection: selection(&receiver, references).ok()?,
+        selection: selection(&receiver, references)
+            .inspect_err(|_| lesson_event(stage, "selection_error"))
+            .ok()?,
         generation: receiver.generation,
         ledger_head: head,
         deadline,
@@ -1494,16 +1538,23 @@ pub(crate) fn publish_lessons(
     attempt: &str,
     prepared: Option<&PreparedLessons>,
 ) -> Result<()> {
-    let Some(receiver) = receiver(tx, attempt, true)? else {
+    let stage = "publish";
+    let Some(receiver) =
+        receiver(tx, attempt, true).inspect_err(|_| lesson_event(stage, "receiver_error"))?
+    else {
+        lesson_event(stage, "ineligible");
         return Ok(());
     };
     let revalidate = |prepared: &PreparedLessons| -> Result<Option<LessonSelection>> {
         let frozen = &prepared.selection;
-        if Instant::now() >= prepared.deadline
-            || prepared.generation != receiver.generation
+        if recall_time_left(prepared.deadline, stage).is_none() {
+            return Ok(None);
+        }
+        if prepared.generation != receiver.generation
             || frozen.attempt_id != attempt
             || frozen.memory_revision != json_hash(&(&receiver, &frozen.references))?
         {
+            lesson_event(stage, "receiver_changed");
             return Ok(None);
         }
         // Corrections advance the ledger but can invalidate just one key.
@@ -1517,32 +1568,56 @@ pub(crate) fn publish_lessons(
                     |r| r.get::<_, bool>(0),
                 )?)
         {
+            lesson_event(stage, "ledger_changed");
             return Ok(None);
         }
         let mut survivors = Vec::new();
         for reference in &frozen.references {
-            if Instant::now() >= prepared.deadline {
+            if recall_time_left(prepared.deadline, stage).is_none() {
                 return Ok(None);
             }
             if lesson_withdrawn(tx, &receiver.project, &reference.entry_id)? {
+                lesson_event(stage, "withdrawn");
                 continue;
             }
             if current_candidate(tx, &receiver, reference)?.is_none() {
+                lesson_event(stage, "candidate_changed");
                 return Ok(None);
             }
             survivors.push(reference.clone());
         }
         let updated = selection(&receiver, survivors)?;
-        Ok((Instant::now() < prepared.deadline).then_some(updated))
+        Ok(recall_time_left(prepared.deadline, stage).map(|_| updated))
     };
-    let frozen = match prepared.and_then(|p| revalidate(p).ok().flatten()) {
+    let validated = match prepared {
+        Some(p) => revalidate(p)
+            .inspect_err(|_| lesson_event(stage, "validation_error"))
+            .ok()
+            .flatten(),
+        None => {
+            lesson_event(stage, "no_preparation");
+            None
+        }
+    };
+    let frozen = match validated {
         Some(selection) => selection,
         None => selection(&receiver, Vec::new())?,
     };
-    tx.execute(
+    let inserted = tx.execute(
         "INSERT INTO lesson_selections(attempt_id,project_id,workspace_id,memory_revision,references_json,generation)
          VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(attempt_id) DO NOTHING",
-        params![attempt,receiver.project,receiver.workspace,frozen.memory_revision,serde_json::to_string(&frozen.references)?,receiver.generation])?;
+        params![attempt,receiver.project,receiver.workspace,frozen.memory_revision,serde_json::to_string(&frozen.references)?,receiver.generation])
+        .inspect_err(|_| lesson_event(stage, "freeze_write_error"))?;
+    lesson_event(
+        stage,
+        if inserted == 0 {
+            "already_frozen"
+        } else if frozen.references.is_empty() {
+            "empty_selection"
+        } else {
+            "selection_written"
+        },
+    );
     Ok(())
 }
 
@@ -1586,19 +1661,28 @@ fn frozen_selection(
            AND s.validation_cell IS NULL AND s.setup_permit_id IS NULL AND g.status NOT IN ('replaced','revoked')
            AND EXISTS(SELECT 1 FROM json_each(rc.permissions_json)
              WHERE value=CASE g.role WHEN 'single_agent' THEN 'context' ELSE 'read_context' END)
-           AND f.generation=coalesce((SELECT generation FROM project_memory WHERE project_id=f.project_id),0)
-           AND f.references_json!='[]'",
+           AND f.generation=coalesce((SELECT generation FROM project_memory WHERE project_id=f.project_id),0)",
         params![invocation.project_id,task,invocation.attempt_id,invocation.role_generation_id,invocation.session_id,
             invocation.transcript_epoch,role,invocation.provider.to_string(),invocation.credential_id],
         |r|Ok((r.get(0)?,r.get(1)?))).optional()?;
     let Some((revision, raw)) = saved else {
+        lesson_event("freeze", "missing_or_ineligible");
         return Ok(None);
     };
+    if raw == "[]" {
+        lesson_event("freeze", "empty_selection");
+        return Ok(None);
+    }
     let Some(receiver) = receiver(db, &invocation.attempt_id, true)? else {
+        lesson_event("freeze", "receiver_unavailable");
         return Ok(None);
     };
     let frozen = selection(&receiver, serde_json::from_str(&raw)?)?;
-    Ok((revision == frozen.memory_revision).then_some((receiver, frozen)))
+    if revision != frozen.memory_revision {
+        lesson_event("freeze", "revision_changed");
+        return Ok(None);
+    }
+    Ok(Some((receiver, frozen)))
 }
 
 fn still_visible(
@@ -1624,17 +1708,17 @@ fn still_visible(
     Ok(Instant::now() < deadline)
 }
 
-fn recall_time_left(deadline: Instant) -> Option<Duration> {
+fn recall_time_left(deadline: Instant, stage: &'static str) -> Option<Duration> {
     let remaining = deadline.saturating_duration_since(Instant::now());
     if remaining.is_zero() {
-        tracing::info!(reason = "deadline", "lesson recall");
+        lesson_event(stage, "deadline");
         return None;
     }
     Some(remaining)
 }
 
 enum RecallLock<'a> {
-    Immediate,
+    Immediate(&'static str),
     Dispatch {
         remaining: u8,
         wait: &'a mut dyn FnMut(Duration),
@@ -1642,6 +1726,13 @@ enum RecallLock<'a> {
 }
 
 impl RecallLock<'_> {
+    fn stage(&self) -> &'static str {
+        match self {
+            Self::Immediate(stage) => stage,
+            Self::Dispatch { .. } => "paged",
+        }
+    }
+
     fn acquire<'s>(
         &mut self,
         store: &'s Store,
@@ -1649,30 +1740,32 @@ impl RecallLock<'_> {
     ) -> Option<std::sync::MutexGuard<'s, Connection>> {
         use std::sync::TryLockError;
         const STEP: Duration = Duration::from_millis(1);
+        let stage = self.stage();
         let mut retried = false;
         loop {
-            recall_time_left(deadline)?;
+            recall_time_left(deadline, stage)?;
             match store.connection.try_lock() {
                 Ok(db) => {
                     if retried {
-                        tracing::info!(reason = "retry_succeeded", "lesson recall");
+                        lesson_event(stage, "retry_succeeded");
                     }
                     return Some(db);
                 }
                 Err(TryLockError::Poisoned(_)) => {
-                    tracing::info!(reason = "poisoned", "lesson recall");
+                    lesson_event(stage, "poisoned");
                     return None;
                 }
                 Err(TryLockError::WouldBlock) => {
                     let Self::Dispatch { remaining, wait } = self else {
+                        lesson_event(stage, "busy");
                         return None;
                     };
                     if *remaining == 0 {
-                        tracing::info!(reason = "busy", "lesson recall");
+                        lesson_event(stage, "busy");
                         return None;
                     }
-                    if recall_time_left(deadline)? <= STEP {
-                        tracing::info!(reason = "insufficient_time", "lesson recall");
+                    if recall_time_left(deadline, stage)? <= STEP {
+                        lesson_event(stage, "insufficient_time");
                         return None;
                     }
                     *remaining -= 1;
@@ -1690,14 +1783,26 @@ fn matching_lessons(
     deadline: Instant,
     lock: &mut RecallLock<'_>,
 ) -> Option<LessonRecall> {
+    let stage = lock.stage();
     let (receiver, mut selection, items) = {
         let db = lock.acquire(store, deadline)?;
-        let (receiver, selection) = frozen_selection(&db, context).ok()??;
+        let Some((receiver, selection)) = frozen_selection(&db, context)
+            .inspect_err(|_| lesson_event(stage, "freeze_read_error"))
+            .ok()?
+        else {
+            lesson_event(stage, "no_visible_selection");
+            return None;
+        };
         let mut items = Vec::new();
         for reference in &selection.references {
-            recall_time_left(deadline)?;
-            if let Some(item) = current_candidate(&db, &receiver, reference).ok()? {
+            recall_time_left(deadline, stage)?;
+            if let Some(item) = current_candidate(&db, &receiver, reference)
+                .inspect_err(|_| lesson_event(stage, "candidate_read_error"))
+                .ok()?
+            {
                 items.push((reference.clone(), item));
+            } else {
+                lesson_event(stage, "candidate_changed");
             }
         }
         (receiver, selection, items)
@@ -1705,27 +1810,31 @@ fn matching_lessons(
     selection.references.clear();
     let mut hints = Vec::new();
     for (reference, item) in items {
-        let proof = item.matches(store, &receiver, deadline, reference.root_id);
-        recall_time_left(deadline)?;
+        let proof = item.matches(store, &receiver, deadline, reference.root_id, stage);
+        recall_time_left(deadline, stage)?;
         match proof {
             Ok(true) => {}
             Ok(false) => {
-                tracing::info!(reason = "file_mismatch_or_missing", "lesson recall");
+                lesson_event(stage, "file_mismatch_or_missing");
                 continue;
             }
             Err(_) => {
-                tracing::info!(reason = "file_proof_error", "lesson recall");
+                lesson_event(stage, "file_proof_error");
                 continue;
             }
         }
         hints.push(item.hint(&receiver, &reference));
-        if serde_json::to_vec(&hints).ok()?.len() > 2048 {
+        let bytes = serde_json::to_vec(&hints)
+            .inspect_err(|_| lesson_event(stage, "encoding_error"))
+            .ok()?;
+        if bytes.len() > 2048 {
+            lesson_event(stage, "size_limit");
             hints.pop();
             break;
         }
         selection.references.push(reference);
     }
-    recall_time_left(deadline)?;
+    recall_time_left(deadline, stage)?;
     (!hints.is_empty()).then_some(LessonRecall { selection, hints })
 }
 
@@ -1734,7 +1843,7 @@ pub(crate) fn recall_lessons(
     context: &crate::domain::ExecutionContext,
     deadline: Instant,
 ) -> Option<LessonRecall> {
-    recall_with_lock(store, context, deadline, RecallLock::Immediate)
+    recall_with_lock(store, context, deadline, RecallLock::Immediate("immediate"))
 }
 
 pub(crate) fn recall_paged_lessons(
@@ -1761,11 +1870,20 @@ fn recall_with_lock(
     deadline: Instant,
     mut lock: RecallLock<'_>,
 ) -> Option<LessonRecall> {
+    let stage = lock.stage();
     let recall = matching_lessons(store, context, deadline, &mut lock)?;
     let mut db = lock.acquire(store, deadline)?;
-    let tx = db.transaction().ok()?;
-    let visible = still_visible(&tx, context, &recall.selection, deadline).ok()?;
-    recall_time_left(deadline)?;
+    let tx = db
+        .transaction()
+        .inspect_err(|_| lesson_event(stage, "transaction_error"))
+        .ok()?;
+    let visible = still_visible(&tx, context, &recall.selection, deadline)
+        .inspect_err(|_| lesson_event(stage, "visibility_error"))
+        .ok()?;
+    recall_time_left(deadline, stage)?;
+    if !visible {
+        lesson_event(stage, "visibility_changed");
+    }
     visible.then_some(recall)
 }
 

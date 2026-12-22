@@ -14,6 +14,8 @@ pub(crate) const WRITER_VERSION_328: &str = "2.1.328 (Claude Code)";
 pub(crate) const WRITER_VERSION_346: &str = "2.1.346 (Claude Code)";
 pub(crate) const WRITER_VERSION_347: &str = "2.1.347 (Claude Code)";
 pub(crate) const WRITER_VERSION_351: &str = "2.1.351 (Claude Code)";
+pub(crate) const WRITER_VERSION_354: &str = "2.1.354 (Claude Code)";
+pub(super) const OPUS_56: &str = "claude-opus-5-6";
 
 pub(crate) fn check_local_compatibility(
     installation: &super::ProviderInstallation,
@@ -79,6 +81,36 @@ pub(crate) fn uses_isolated_writer_policy(version: &str) -> bool {
 
 pub(crate) const CURRENT_SINGLE_AGENT_MODEL: &str = "claude-opus-5-5";
 pub(crate) const CURRENT_SINGLE_AGENT_EFFORT: &str = "high";
+
+pub(super) fn require_selection(
+    installed: &str,
+    profile: &str,
+    model: &str,
+    effort: &str,
+    isolated: bool,
+) -> Result<()> {
+    let opus_56_available = installed == WRITER_VERSION_354
+        && profile == WRITER_VERSION_351
+        && isolated
+        && cfg!(all(target_os = "macos", target_arch = "aarch64"));
+    if model == OPUS_56 && !opus_56_available {
+        bail!("{OPUS_56} requires Claude Code 2.1.354 with the 2.1.351 profile in a separate worktree on Apple silicon macOS.")
+    }
+    if opus_56_available && model != CURRENT_SINGLE_AGENT_MODEL {
+        if model != OPUS_56 {
+            bail!("Choose {OPUS_56} with High effort.")
+        }
+        if effort != CURRENT_SINGLE_AGENT_EFFORT {
+            bail!("Choose High effort for {OPUS_56}.")
+        }
+    } else if isolated
+        && (model != CURRENT_SINGLE_AGENT_MODEL || effort != CURRENT_SINGLE_AGENT_EFFORT)
+    {
+        bail!("{installed} requires {CURRENT_SINGLE_AGENT_MODEL} with high effort")
+    }
+    Ok(())
+}
+
 pub const OBSERVATION_LAUNCH_REVISION: &str = "llmrelay-claude-observation-launch-v1";
 pub const OBSERVATION_POLICY_REVISION: &str = "claude-observation-no-tools-v1";
 pub const SINGLE_AGENT_LAUNCH_REVISION: &str = "llmrelay-claude-single-agent-launch-v2";
@@ -244,8 +276,9 @@ pub(crate) fn prepare_with_bundles(
         super::executable_and_version(Provider::Claude)?
     };
     let contract_binding = bundles.resolve(Provider::Claude, &version, role)?;
-    super::require_trip_selection(
+    super::require_installed_trip_selection(
         Provider::Claude,
+        &version,
         contract_binding.profile_version(),
         model,
         effort,
@@ -527,20 +560,27 @@ pub(crate) fn prepare_with_bundles(
 }
 
 fn single_agent_revision_and_write_denials<'a>(
-    version: &str,
+    installed: &str,
+    profile: &str,
     request: &super::SingleAgentLaunchRequest<'_>,
     scope: &'a super::SingleAgentReadScope,
 ) -> Result<(&'static str, Option<&'a [PathBuf]>)> {
     let (_, revision) = crate::provider_compatibility::expected_native_revisions(
         Provider::Claude,
-        version,
+        profile,
         crate::provider_compatibility::PolicyMode::SingleAgentWriter,
     )
     .map_err(|()| anyhow::anyhow!("No exact Claude Single agent writer native policy"))?;
-    super::require_writer_selection(Provider::Claude, version, request.model, request.effort)?;
-    if uses_isolated_writer_policy(version) {
+    super::require_installed_writer_selection(
+        Provider::Claude,
+        installed,
+        profile,
+        request.model,
+        request.effort,
+    )?;
+    if uses_isolated_writer_policy(profile) {
         if request.checkout_scope.is_some() {
-            bail!("{version} requires an isolated worktree; Main checkout is not qualified")
+            bail!("{installed} requires an isolated worktree; Main checkout is not qualified")
         }
         Ok((revision, Some(&scope.write_denials)))
     } else {
@@ -580,8 +620,12 @@ pub(crate) fn single_agent_native(
         &version,
         crate::provider_compatibility::PolicyMode::SingleAgentWriter,
     )?;
-    let (policy_revision, write_denials) =
-        single_agent_revision_and_write_denials(binding.profile_version(), request, &scope)?;
+    let (policy_revision, write_denials) = single_agent_revision_and_write_denials(
+        &version,
+        binding.profile_version(),
+        request,
+        &scope,
+    )?;
     let canonical_role_socket = canonical_role_socket(request.role_socket)?;
     let mut settings_argument = native_sandbox_settings_argument(
         &request.assets.claude_implementer_settings,
@@ -1355,6 +1399,13 @@ pub fn require_native_sandbox(
         .ok_or_else(|| {
             anyhow::anyhow!("Claude effective inline settings lost native permission denials")
         })?;
+    super::require_installed_trip_selection(
+        Provider::Claude,
+        &identity.executable_version,
+        identity.profile_version(),
+        &identity.model,
+        &identity.effort,
+    )?;
     if uses_isolated_trip_policy(identity.profile_version()) {
         let roots: Vec<PathBuf> = serde_json::from_value(
             identity.security_policy["native_sandbox"]["filesystem_deny_read"].clone(),
@@ -1364,9 +1415,19 @@ pub fn require_native_sandbox(
             .effective_argv
             .windows(2)
             .filter(|pair| pair[0] == "--tools");
-        if !cfg!(target_os = "macos")
-            || identity.model != CURRENT_SINGLE_AGENT_MODEL
-            || identity.effort != CURRENT_SINGLE_AGENT_EFFORT
+        for (flag, value) in [("--model", &identity.model), ("--effort", &identity.effort)] {
+            let mut args = identity
+                .effective_argv
+                .windows(2)
+                .filter(|pair| pair[0] == flag);
+            if args.next().map(|pair| &pair[1]) != Some(value) || args.next().is_some() {
+                bail!("Claude launch {flag} differs from the bound role settings")
+            }
+        }
+        if identity
+            .compatibility
+            .as_ref()
+            .is_some_and(|binding| binding.exact_version != identity.executable_version)
             || identity.security_policy["native_sandbox"]["policy_revision"] != ISOLATED_ROLE_POLICY
             || identity.security_policy.get("checkout_scope").is_some()
             || value["enabledPlugins"]["cc-plugin-easel@builtin"] != false
@@ -1723,13 +1784,16 @@ mod tests {
             WRITER_VERSION_351,
             "2.1.352 (Claude Code)",
         ] {
-            check_isolated_trip_launches(version)?;
+            check_isolated_trip_launches(version, CURRENT_SINGLE_AGENT_MODEL)?;
+        }
+        if cfg!(target_arch = "aarch64") {
+            check_isolated_trip_launches(WRITER_VERSION_354, OPUS_56)?;
         }
         Ok(())
     }
 
     #[cfg(target_os = "macos")]
-    fn check_isolated_trip_launches(version: &str) -> Result<()> {
+    fn check_isolated_trip_launches(version: &str, model: &str) -> Result<()> {
         let root = std::env::temp_dir()
             .canonicalize()?
             .join(uuid::Uuid::new_v4().to_string());
@@ -1745,7 +1809,7 @@ mod tests {
         std::fs::create_dir_all(&project)?;
         std::fs::create_dir_all(&fixture)?;
         let prepare = |cwd: &Path, role, model: &str, effort: &str, resume| {
-            let bundles = if version == "2.1.352 (Claude Code)" {
+            let bundles = if matches!(version, "2.1.352 (Claude Code)" | WRITER_VERSION_354) {
                 bundles
                     .clone()
                     .with_catalog(crate::catalog::Catalog::for_tests(
@@ -1784,7 +1848,7 @@ mod tests {
             RoleKind::CodeReviewer,
             RoleKind::FinalReviewer,
         ] {
-            let launch = prepare(&project, role, CURRENT_SINGLE_AGENT_MODEL, "high", None)?;
+            let launch = prepare(&project, role, model, "high", None)?;
             let mut identity = super::super::capability_identity(&launch.config)?;
             assert_eq!(identity.executable_version, version);
             if role == RoleKind::Manager {
@@ -1794,7 +1858,7 @@ mod tests {
                 );
             }
             require_current_native_policy(&identity)?;
-            let probe = prepare(&fixture, role, CURRENT_SINGLE_AGENT_MODEL, "high", None)?;
+            let probe = prepare(&fixture, role, model, "high", None)?;
             let probe_identity = super::super::capability_identity(&probe.config)?;
             require_current_native_policy(&probe_identity)?;
             assert_eq!(
@@ -1802,13 +1866,16 @@ mod tests {
                 serde_json::to_value(&probe_identity)?
             );
             if role != RoleKind::FinalReviewer {
-                let resumed = prepare(
-                    &project,
-                    role,
-                    CURRENT_SINGLE_AGENT_MODEL,
-                    "high",
-                    Some("native"),
-                )?;
+                let resumed = prepare(&project, role, model, "high", Some("native"))?;
+                let mut retained = super::super::capability_identity(&resumed.config)?;
+                require_current_native_policy(&retained)?;
+                if model == OPUS_56 {
+                    retained.model = CURRENT_SINGLE_AGENT_MODEL.into();
+                    assert!(require_current_native_policy(&retained).is_err());
+                    retained.model = model.into();
+                    retained.executable_version = WRITER_VERSION_351.into();
+                    assert!(require_current_native_policy(&retained).is_err());
+                }
                 assert_eq!(
                     super::super::capability_key(&launch.config)?,
                     super::super::capability_key(&resumed.config)?
@@ -1846,14 +1913,10 @@ mod tests {
             assert!(require_current_native_policy(&altered).is_err());
         }
         assert!(prepare(&project, RoleKind::Manager, "other", "high", None).is_err());
-        assert!(prepare(
-            &project,
-            RoleKind::Manager,
-            CURRENT_SINGLE_AGENT_MODEL,
-            "low",
-            None
-        )
-        .is_err());
+        assert!(prepare(&project, RoleKind::Manager, model, "low", None).is_err());
+        if version != WRITER_VERSION_354 {
+            assert!(prepare(&project, RoleKind::Manager, OPUS_56, "high", None).is_err());
+        }
         std::fs::remove_dir_all(root)?;
         Ok(())
     }
@@ -2113,19 +2176,25 @@ mod tests {
             .write_denials
             .iter()
             .all(|root| !worktree.starts_with(root)));
-        let (revision, write_denials) =
-            single_agent_revision_and_write_denials(CURRENT_SINGLE_AGENT_VERSION, &request, &scope)
-                .unwrap();
+        let guard = |installed, profile, request: &super::super::SingleAgentLaunchRequest<'_>| {
+            single_agent_revision_and_write_denials(installed, profile, request, &scope)
+        };
+        let (revision, write_denials) = guard(
+            CURRENT_SINGLE_AGENT_VERSION,
+            CURRENT_SINGLE_AGENT_VERSION,
+            &request,
+        )
+        .unwrap();
         assert_eq!(revision, "claude-single-agent-writer-v3");
         for version in [WRITER_VERSION_346, WRITER_VERSION_347, WRITER_VERSION_351] {
             assert_eq!(
-                single_agent_revision_and_write_denials(version, &request, &scope).unwrap(),
+                guard(version, version, &request).unwrap(),
                 ("claude-single-agent-writer-v5", write_denials)
             );
         }
         assert_eq!(write_denials, Some(expected_roots.as_slice()));
         assert_eq!(
-            single_agent_revision_and_write_denials(WRITER_VERSION_328, &request, &scope).unwrap(),
+            guard(WRITER_VERSION_328, WRITER_VERSION_328, &request).unwrap(),
             (revision, write_denials)
         );
         let settings: serde_json::Value = serde_json::from_str(
@@ -2148,8 +2217,7 @@ mod tests {
             .unwrap()
             .contains(&serde_json::json!(service_root)));
         assert_eq!(
-            single_agent_revision_and_write_denials(EXACT_CLAUDE_VERSION, &request, &scope)
-                .unwrap(),
+            guard(EXACT_CLAUDE_VERSION, EXACT_CLAUDE_VERSION, &request).unwrap(),
             (SINGLE_AGENT_POLICY_REVISION, None)
         );
         let historical_settings: serde_json::Value = serde_json::from_str(
@@ -2172,6 +2240,17 @@ mod tests {
         );
 
         let main_scope = serde_json::json!({"workspace_mode":"main_checkout"});
+        request.model = OPUS_56;
+        assert!(guard(WRITER_VERSION_354, WRITER_VERSION_347, &request).is_err());
+        assert!(guard(WRITER_VERSION_351, WRITER_VERSION_351, &request).is_err());
+        if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+            assert_eq!(
+                guard(WRITER_VERSION_354, WRITER_VERSION_351, &request).unwrap(),
+                ("claude-single-agent-writer-v5", write_denials)
+            );
+            request.checkout_scope = Some(&main_scope);
+            assert!(guard(WRITER_VERSION_354, WRITER_VERSION_351, &request).is_err());
+        }
         for (model, effort, main) in [
             ("claude-opus-4-1", "high", false),
             (CURRENT_SINGLE_AGENT_MODEL, "medium", false),
@@ -2185,9 +2264,7 @@ mod tests {
                 WRITER_VERSION_328,
                 WRITER_VERSION_346,
             ] {
-                assert!(
-                    single_agent_revision_and_write_denials(version, &request, &scope).is_err()
-                );
+                assert!(guard(version, version, &request).is_err());
             }
         }
         request.model = CURRENT_SINGLE_AGENT_MODEL;

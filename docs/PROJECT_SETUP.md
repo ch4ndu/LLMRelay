@@ -137,7 +137,7 @@ creating new TRIP tasks. The Manager selects applicable tests for each plan.
 ### Choose an exact model
 
 In **Saved teams**, create or edit a team. Choose a provider, **Exact model**
-and effort. Use **Load local models** for Codex or Claude, or **Load AGY
+and effort. Use **Find model suggestions** for Codex or Claude, or **Load AGY
 models** for Antigravity. AGY may contact Google to list models. A suggestion
 does not confirm account access or project permissions. Changing the saved
 preset leaves earlier tasks alone.
@@ -230,7 +230,7 @@ A saved result can be stale even when the currently installed CLI is supported.
 
 In **Watch → Needs you**, review the exact command and folder
 for each request a supported Implementer sends. Choose **Allow once** or
-**Deny**. If **Allow future commands…** appears, review the scope and
+**Deny**. If **Allow matching commands in future…** appears, review the scope and
 duration before saving a rule.
 
 Codex may already allow a command under its native policy or sandbox.
@@ -312,7 +312,7 @@ settings. If the session has exited, use AgentPane's recovery controls.
 Resuming AGY directly cannot reconnect an expired role credential.
 The sign-in check in AI tools runs from an empty folder.
 
-In **Watch → Sessions**, **Check AGY session status** inspects the displayed
+In **Watch → Sessions**, **Check Antigravity status** inspects the displayed
 invocation. It shows when the tool list is waiting, when the keyboard can
 be returned, and when the native hook received the task release. If AGY
 reports that a turn ended with an error while the session is still open,
@@ -383,7 +383,7 @@ Refreshing never repeats a model call.
   local edits. Single agent requires this choice. You can run additional
   tasks in separate workspaces with explicit permission and available capacity.
   Accepting a result leaves the original folder unchanged. To bring the
-  edits back, review [Apply to project, Save copy or Save patch](TASKDECK_LEDGER_DELIVERY.md#applying-a-result).
+  edits back, review [Apply to project, Save project copy… or Save patch…](TASKDECK_LEDGER_DELIVERY.md#applying-a-result).
 - **Original folder** lets a compatible TRIP team work directly in the
   project, including on uncommitted changes. Check the path, agents and
   scope before queueing. One task at a time can use this folder. Later
@@ -444,8 +444,13 @@ defaults before saving them.
 The following records describe tested profiles. Check the installed version
 in **AI tools** for current support, including local checks and signed updates.
 
-The Single agent writer contracts are qualified for Codex CLI 0.162.1 and
-Claude Code 2.1.289. Claude Code [2.1.325](provider-qualification-20261011.md#claude-21325-single-agent-writer)
+The original writer checks covered Codex CLI 0.162.1 and Claude Code
+2.1.289. For current versions, start with the [provider table](../README.md)
+and verify the installed executable and each selected role. Signed update 2
+covered Codex 0.179.0 and Claude Code 2.1.352 on Apple Silicon for Single
+agent and all six TRIP roles. Local 2.1.354 checks are separate.
+
+Claude Code [2.1.325](provider-qualification-20261011.md#claude-21325-single-agent-writer)
 and [2.1.346](provider-qualification-20261011.md#claude-21346-single-agent-writer)
 also support the writer with `claude-opus-5-5` at `high` effort in an isolated
 worktree. Neither version supports Main checkout or six-role TRIP.
@@ -456,6 +461,12 @@ check **AI tools → Overview** again. If the service cannot report profile comp
 update the service first. Sign-in is reported separately.
 The Mac app checks AGY sign-in again before a paid AGY probe. It also
 checks version compatibility before requesting Main checkout verification.
+
+To test Claude Code 2.1.354 on Apple Silicon, check the installation locally.
+In the writer or team settings, enter `claude-opus-5-6` in **Exact model name**,
+choose **High** and use a separate workspace. Verify the writer or each
+selected role again for this project. Existing Opus 5.5 choices stay in place.
+See the [qualification limits](provider-qualification-20261011.md#claude-code-21354-on-apple-silicon).
 
 The first signed [Claude Code 2.1.352 update](provider-qualification-20261011.md#claude-21352-single-agent-writer)
 covers sign-in and Single agent writing on the reviewed Apple Silicon Mac
@@ -640,7 +651,7 @@ each file before continuing. Unexpected changes block recovery.
 In **Project settings → Workspaces**, an uncertain reservation holds the workspace, repository claim, attempt
 and task together for recovery. A failed first repository inspection or identity
 check after reservation records that complete tuple immediately; a service
-restart is not required to expose recovery. **Inspect and retry reservation**
+restart is not required to expose recovery. **Check workspace and retry**
 checks the recorded repository, path and base revision. It can recognize the
 expected existing worktree or recreate an absent reservation under the same
 current authority. A mismatched path stays in recovery.
@@ -661,17 +672,17 @@ also have workflow files to check. A change in the working folder can conflict
 with the copy in Git. AgentPane checks before queueing, when a task is
 created as Ready, and again when it is picked up. It names the affected files
 and leaves them alone. Review and commit or restore the intended changes,
-then choose **Validate and relink** under **Project settings → Repository**. The same check reports
+then choose **Review folder change…** under **Project settings → Repository**. The same check reports
 a project folder that has moved past the registered commit.
 
 A reservation that already failed this way is kept as recorded history. When
 only a guidance file differs, restoring it to the committed version lets
-**Inspect and retry reservation** succeed. Changed workflow files
+**Check workspace and retry** succeed. Changed workflow files
 cannot be fixed by retrying, because the recorded commit cannot change: choose
-**Verify and cancel reservation**, commit the changes, relink, and create the
+**Check workspace and cancel reservation**, commit the changes, relink, and create the
 task again.
 
-**Verify and cancel reservation** checks ownership, abandons the reservation,
+**Check workspace and cancel reservation** checks ownership, abandons the reservation,
 releases its exact claim and cancels the attempt/task without deleting worktree
 contents. Any surviving path is reported for separate cleanup. Startup cannot
 reactivate a cancelled attempt's workspace claim. Generic Cancel is not a

@@ -6,6 +6,7 @@ case "$#:${1:-}" in
     0:) ;;
     1:--quick)
         # Development checks never create or refresh a package receipt.
+        python3 -B scripts/test_provider_compatibility.py
         cargo fmt --check
         cargo check --locked
         cargo test --locked --lib -- service::tests:: catalog::tests:: permissions::tests:: task_access_ \
@@ -30,9 +31,14 @@ fi
 if [ "$(uname -s)" = Darwin ]; then
     sh "$root/scripts/build-macos-menu.sh" prepare
 fi
+python3 -B scripts/test_provider_compatibility.py
 cargo fmt --check
 cargo check --locked
-cargo test --locked
+# This contract rebuilds missing proof with real Git inside the 100 ms lesson
+# budget. Run it once without competing repositories, then the rest of the suite.
+lesson=trip_lesson_binds_only_the_reviewed_freeze_even_after_same_byte_repair
+cargo test --locked --test contracts -- --exact "$lesson"
+cargo test --locked -- --exact --skip "$lesson"
 if [ "$(uname -s)" = Darwin ]; then
     cargo build --locked --release
     sh "$root/scripts/build-macos-menu.sh" compile

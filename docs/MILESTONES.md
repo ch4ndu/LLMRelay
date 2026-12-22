@@ -193,7 +193,7 @@ shortcuts on Overview. [Read the guide](WORKFLOWS.md#task-reports-and-documents)
 - [x] **B · Read and export.** Add a **Reports** tab to both workflows.
   Group workflow reports and generated documents separately. Preview HTML
   and Markdown, switch to source, search with ⌘F and open a separate window
-  alongside the diff. Offer **Save As…**, **Open Externally**, **Show in
+  alongside the diff. Offer **Save As…**, **Open copy in another app**, **Show in
   Finder** and **Copy Path** where applicable. Preserve **Save HTML…** for
   built-in reports.
 - [x] **C · Keep reports with the task.** Capture explicitly submitted
@@ -1289,3 +1289,13 @@ verification approved on October 5. This is verified source delivery. Live nativ
 accuracy remain unverified; Claude usage, quota/reset and cost displays are
 deferred. No execution/approval/model/readiness authority changes or live user
 instance operation are included. Evidence: `.local/trip-explorer/usage_limits_20261005/`.
+
+## Earlier design and audit records
+
+These records describe past milestones. Use the [current roadmap](NEXT_MILESTONE_PLAN.md)
+for outstanding work.
+
+- [Agent workspace design](AGENT_WORKSPACE_PLAN.md)
+- [Milestone 6](MILESTONE_6_PLAN.md)
+- [Milestone 8A](MILESTONE_8A_PLAN.md)
+- [September 2026 audit](V1_CODE_AUDIT_2026-09-26.md)

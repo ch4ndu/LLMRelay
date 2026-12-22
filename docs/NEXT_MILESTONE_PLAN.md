@@ -142,7 +142,13 @@ for [local upgrade checks](BUILDING.md#check-a-codex-candidate-locally).
 After upgrading the installed CLI, verify the affected project profiles
 and check the native app with the new installation.
 
-## Active qualification update — October 15, 2026
+## Historical engineering record
+
+The October checkpoints and earlier plans below describe prior releases.
+Dashboard, web transport and old setup instructions are historical. Follow
+[Building](BUILDING.md) and [Project setup](PROJECT_SETUP.md) for the native app.
+
+## Qualification update — October 15, 2026
 
 The dated records below preserve earlier releases and their evidence.
 For current steps, use the [native walkthrough](#native-release-walkthrough).
@@ -190,7 +196,7 @@ fix requires a native completed Manager handoff progressing without a manual
 stop plus a causal regression for the confirmed app-owned cause. Existing
 explicit stop controls remain the recovery path.
 
-## Current status — October 14 completion checkpoint
+## October 14 completion checkpoint
 
 The finite stabilization/refactoring queue has delivered the draft cleanup fix,
 revision-bound task content/report extraction and coordinator failure-containment
@@ -407,7 +413,7 @@ editing/cancellation, comments/activity, persistent drafts and task search.
 
 Completed October 3: upgraded the installed TRIP Explorer tooling from 0.9.0 to
 0.11.0 using local upstream `c7b360b` at
-`/Users/murali/Private/GitHub/trip-explorer-workflow`. The supported staging and
+`trip-explorer-workflow`. The supported staging and
 manual three-way reconciliation preserved project configuration, adapters,
 guidance and role assignments: Astra High Explorer, Fable High plan reviewer,
 separate Sol 6.1 xhigh implementer/code reviewer sessions, and fresh Fable Medium

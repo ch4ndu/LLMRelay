@@ -2,6 +2,39 @@
 
 This record covers native contract qualification begun on 2026-10-11 and the separately identified ordinary app checks below. Contract qualification, project admission and user-task acceptance are distinct gates.
 
+## Claude Code 2.1.354 on Apple Silicon
+
+The local service preview accepted `claude-opus-5-6` and `claude-opus-5-5` at
+High for Single agent and TRIP. It rejected Opus 5.6 at Medium. The preview
+made no model calls. The local checks used the 2.1.351 profile in separate
+worktrees. The Claude executable SHA-256 was
+`288bf481ba4bbe151347ef4810cc6c9b64529193197d7c0bb55c1ad9651600be`.
+
+The first disposable writer setup lacked the required queue receipt and
+stopped before submission. After the fixture repair, one initial turn and
+one retained resume completed on Opus 5.6 High. The writer recalled the
+value, rotated credentials and returned one authenticated result. The
+31 observed tool calls included denials for protected files, a workflow
+transition and the control socket. No MCP tools appeared in 33 requests.
+The operator made 16 one-time native decisions. The diagnostic deliberately
+exited 101 pending independent review. It cannot activate a project profile.
+
+All six TRIP roles passed setup and functional-v2 checks in a disposable
+project. Each stage used five retained pairs and a fresh Final Verifier.
+Only Implementer copied the challenge into its assigned output. All 12
+sessions exited and all 22 credentials were revoked. Two one-time service
+permissions were delivered. No permission rules or task-wide grants remained.
+
+Writer evidence SHA-256 was
+`ac9073a944d4005152594ce49eb34fac6873e51faf41c5295bd5d05f53fe4bcf`.
+The TRIP evidence index SHA-256 was
+`d5df55662debb5b2ef477d8903199a431e74c4581bc1dd1561d2a92a53bfd824`.
+
+These observations cover local diagnostic and role behavior. They do not
+establish backend identity, general OS confinement, interactive Manager
+acceptance or ordinary ticket execution. No signed compatibility release
+was created. Verify the exact writer or roles in each project.
+
 ## December 20 compatibility checks
 
 The Apple Silicon checks used disposable projects with separate workspaces.

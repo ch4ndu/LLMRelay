@@ -926,14 +926,48 @@ const UNSETTLED_EFFECTS: &str = "
     UNION SELECT 'rework setup that needs recovery' FROM rework_intents
      WHERE new_attempt_id=?1 AND state='recovery_required'
     UNION SELECT 'rework setup that is still underway' FROM rework_intents
-     WHERE new_attempt_id=?1 AND state='materializing'";
+     WHERE new_attempt_id=?1 AND state='materializing' AND id IS NOT ?2";
 
 pub(crate) fn unsettled_effects(connection: &Connection, attempt_id: &str) -> Result<Vec<String>> {
+    effect_blockers(connection, attempt_id, None)
+}
+
+fn effect_blockers(
+    connection: &Connection,
+    attempt: &str,
+    rolled_back_intent: Option<&str>,
+) -> Result<Vec<String>> {
     let mut statement = connection.prepare(UNSETTLED_EFFECTS)?;
     let effects = statement
-        .query_map(params![attempt_id], |row| row.get::<_, String>(0))?
+        .query_map(params![attempt, rolled_back_intent], |row| {
+            row.get::<_, String>(0)
+        })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(effects)
+}
+
+// The synchronous policy call returned before its failure record rolled back.
+// Only the same reservation may re-enter prepare_rework to verify existing bytes.
+fn retry_blockers(connection: &Connection, attempt: &str, recovery: &str) -> Result<Vec<String>> {
+    let binding: Option<String> = connection
+        .query_row(
+            "SELECT json_extract(detail_json,'$.causal_identity.policy_write_rollback')
+             FROM recovery_records WHERE id=?1 AND attempt_id=?2 AND state='attention_required'
+               AND json_extract(detail_json,'$.kind')='coordinator_failure'
+               AND json_extract(detail_json,'$.operation')='rework_materialization'",
+            params![recovery, attempt],
+            |row| row.get(0),
+        )
+        .optional()?
+        .flatten();
+    if let Some(binding) = binding {
+        let binding: serde_json::Value = serde_json::from_str(&binding)?;
+        if crate::operations::policy_failure_owned(connection, attempt, &binding)? {
+            return effect_blockers(connection, attempt, binding["intent"].as_str());
+        }
+        return Ok(vec!["the rework reservation or its owner changed".into()]);
+    }
+    unsettled_effects(connection, attempt)
 }
 
 /// Attempt processes that may run outside every unresolved process recovery record.
@@ -1025,7 +1059,7 @@ fn release_failed_step(
         )
     }
     if effect.as_deref() != Some("none") {
-        let unsettled = unsettled_effects(transaction, attempt_id)?;
+        let unsettled = retry_blockers(transaction, attempt_id, recovery_id)?;
         if !unsettled.is_empty() {
             bail!(
                 "the failed step may have started an agent action, so it cannot be retried until these have a known outcome: {}",
@@ -6819,7 +6853,11 @@ pub fn state(store: &Store) -> Result<AppStateDto> {
         let attempt_id = json_text(record, "attempt_id").map(str::to_owned);
         if possible_effects {
             let blocked_by = match attempt_id.as_deref() {
-                Some(attempt_id) => unsettled_effects(&connection, attempt_id)?,
+                Some(attempt_id) => retry_blockers(
+                    &connection,
+                    attempt_id,
+                    json_text(record, "id").unwrap_or_default(),
+                )?,
                 None => Vec::new(),
             };
             record["retry_blocked_by"] = serde_json::json!(blocked_by);

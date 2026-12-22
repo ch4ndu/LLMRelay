@@ -4,7 +4,7 @@ use crate::domain::{
     DecisionObservedRevision, DecisionOwner, DecisionOwnership, DecisionPrerequisite,
     DecisionSubject, RoleKind, DECISION_SCHEMA_V1,
 };
-use crate::operations::Application;
+use crate::operations::{Application, ReworkPreparation, ReworkSource};
 use crate::scheduler::run_controls::{checks_held, ChecksHeld};
 use crate::store::ProviderFailureHeld;
 use crate::workflow::task_access;
@@ -19,12 +19,11 @@ mod failure_containment;
 #[cfg(test)]
 use failure_containment::record_coordinator_failure;
 pub(crate) use failure_containment::{
-    coordinator_hold_absent, open_tick_deferral, subject_failure, StepEffect, SubjectStep,
-    TickDeferral,
+    coordinator_hold_absent, coordinator_hold_open, hold_failed_subject, open_tick_deferral,
+    shared_infrastructure_failure, subject_failure, StepEffect, SubjectStep, TickDeferral,
 };
 use failure_containment::{
-    coordinator_hold_open, dispose_coordinator_failures, hold_failed_subject,
-    open_coordinator_failure, release_one_settled_hold, shared_infrastructure_failure,
+    dispose_coordinator_failures, open_coordinator_failure, release_one_settled_hold,
 };
 pub use failure_containment::{record_tick_deferred, record_tick_recovered, TickSubject};
 
@@ -5883,7 +5882,15 @@ fn advance_one_single_agent_attempt(app: &Application) -> Result<Option<serde_js
     for attempt_id in attempts {
         let step = {
             let connection = app.store.lock()?;
-            single_agent_step(&connection, &attempt_id)?
+            single_agent_step(&connection, &attempt_id).map_err(|error| {
+                subject_failure(
+                    error,
+                    &attempt_id,
+                    SubjectStep::AttemptClassification,
+                    StepEffect::None,
+                    serde_json::json!({"workflow":"single_agent"}),
+                )
+            })?
         };
         let failure = |error: anyhow::Error, effect: StepEffect| {
             subject_failure(
@@ -6131,13 +6138,14 @@ fn retry_one_rework(
         crate::trip::require_project_ready(&connection, &project)
     })()
     .map_err(|error| rework_failure(error, StepEffect::None))?;
-    let error = match app.prepare_rework(&id) {
-        Ok(true) => {
+    let error = match app.prepare_rework_from(&id, ReworkSource::Coordinator) {
+        Ok(ReworkPreparation::Materialized) => {
             return Ok(Some(
                 serde_json::json!({"action":"rework_materialized","attempt_id":id}),
             ))
         }
-        Ok(false) => return Ok(None),
+        Ok(ReworkPreparation::Deferred) => return Ok(None),
+        Ok(ReworkPreparation::Held(action)) => return Ok(Some(action)),
         Err(error) => error,
     };
     // A failure the rework lifecycle recorded already holds the child for its own

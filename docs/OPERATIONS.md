@@ -86,7 +86,7 @@ While a decision is being delivered, wait for its status before typing.
 Choose **Take keyboard** only for the matching live session. If AGY
 needs its role tools, enter `/mcp`, wait for them to appear and press Escape
 to close the panel. Choose **Finish typing** to release the keyboard. Use
-**Check AGY session status** if the session still looks stuck.
+**Check Antigravity status** if the session still looks stuck.
 
 Choose **Return to setup** or **Return to task** in the banner for decisions.
 No cmux pairing is needed. **Stop setup** or **Stop preparing** prevents
@@ -403,7 +403,7 @@ In **Watch**, choose **Finish typing** to release the keyboard. The
 
 For optional cmux presentation, AgentPane owns one cmux workspace per task in the current service boot and one active, mode-neutral terminal for each exact live role-session binding. **Open in cmux** creates a view-only terminal. **Show in cmux** focuses an existing one. It does not acquire, release, renew, resize, or take over a keyboard lease. **Take keyboard control** requests a revision-bound acquire on the same authenticated attachment connection; **Release keyboard control** or **Ctrl-]** returns that connection to view-only without stopping the provider. Keep the terminal hosting `serve` open: cmux presentation is separate from the service and does not install a background service.
 
-If a bounded create, focus, health, or global-tree observation does not yield the exact validated identity required by the protocol, AgentPane records the reservation as unknown and does not retry or reuse it. **Discard unknown reservation** is an authenticated human action available only while the exact provider binding is still live and no child attachment is live. It retires the durable reservation without addressing, closing, or selecting any possible cmux surface; opening again remains a separate explicit action. If the exact attachment client is live while the surface identity is unknown, AgentPane reports `unknown_live` and keeps that authenticated output connection alive in a distinct Hold state. Hold preserves the durable control record but does not treat it as local authority: the client sends no renew, input, resize, acquire, release, or takeover request until a later exact sync resolves the presentation. Detach or any rejected late input operation clears the connection's in-memory secret and reconciles the durable state. A timeout, denial, malformed response, invalid UTF-8, oversized output, or error text never proves terminal loss.
+If a bounded create, focus, health, or global-tree observation does not yield the exact validated identity required by the protocol, AgentPane records the reservation as unknown and does not retry or reuse it. **Clear unconfirmed connection record…** is an authenticated human action available only while the exact provider binding is still live and no child attachment is live. It retires the durable reservation without addressing, closing, or selecting any possible cmux surface; opening again remains a separate explicit action. If the exact attachment client is live while the surface identity is unknown, AgentPane reports `unknown_live` and keeps that authenticated output connection alive in a distinct Hold state. Hold preserves the durable control record but does not treat it as local authority: the client sends no renew, input, resize, acquire, release, or takeover request until a later exact sync resolves the presentation. Detach or any rejected late input operation clears the connection's in-memory secret and reconciles the durable state. A timeout, denial, malformed response, invalid UTF-8, oversized output, or error text never proves terminal loss.
 
 Only a successful, schema-valid global `system.tree` inventory can prove that an owned workspace or surface disappeared. A validated loss never creates a replacement in the same operation while its exact attachment is live or its matching bounded human lease remains active. The loss first returns `Retire`; the connection clears its in-memory secret/lease and then detaches to record the exact binding ended. A positively observed expiry of that exact bounded lease is the only alternate retirement proof. Only after that durable retirement may a later explicit View reserve one fresh view-only terminal with retained output replayed for the exact transcript epoch. It does not restore a prior lease, focus or inject into the old pane, restart the provider, resume workflow work, or resume the native conversation. A live attachment that ends or fails while its pane still exists follows the same historical-pane rule: a later View creates a fresh view-only surface in the still-owned task workspace.
 
@@ -436,7 +436,7 @@ Leaving the note blank keeps your previous note. While the app receives
 live updates it also saves changing task summaries on this Mac. A provider
 can stop without a quota warning. A summary alone does not save files.
 
-For a separate question, choose **Side question → Review in Chat**.
+For a separate question, choose **Ask separately → Review in Chat**.
 Read the proposed text, choose a read-only Codex profile and decide whether
 to send it. Sending can use credits. Replies stay in Chat.
 Use Watch to steer a live Manager or **Queue guidance** to leave instructions
@@ -446,7 +446,7 @@ To replace a stopped TRIP Implementer in a single lane, use a separate
 workspace and revoke any Full access grant first.
 
 1. In session details, choose **Save file checkpoint** once the agent and
-   its processes have stopped. Choose **Verify checkpoint**.
+   its processes have stopped. Choose **Check saved files**.
 2. Review the saved files, omissions and message for the next agent.
    Edit the message, choose a different provider, model and effort, then
    **Save provider choice**.
@@ -461,6 +461,42 @@ safe checkpoint is unavailable, use **Continue in a new draft** where
 offered. Review the new request and make sure the new workspace has the
 files it needs. The draft carries no worktree, private chat or permissions.
 
+## Removing AgentPane
+
+1. Record each instance’s data folder, custom backup locations and any copies
+   of projects or exports you want to keep. Finish or stop active work and
+   check for unconfirmed requests. Back up anything you still need.
+2. Before removing the app, disable login startup, stop the service and
+   confirm shutdown. Use the matching CLI’s `service --data-dir /absolute/path`
+   commands above for each installation. Run `uninstall` and check its result.
+   Resolve ownership warnings before deleting anything. Quit AgentPane.
+3. Move AgentPane.app, any standalone CLI copies and downloaded archives to
+   Trash. Service uninstall retains the instance and its logs. To remove them,
+   move only the verified instance directories to Trash. The default is
+   `~/Library/Application Support/AgentPane/Instances/Default`.
+4. Check the sibling `<instance-directory>.backups` and any custom backup
+   directories. Delete only this instance’s restore points if you no longer
+   need them. Other instances may share the directory. Check for exported
+   files, saved project copies and delivery backups separately. Preserve
+   repositories, provider tools and provider accounts. Review Trash before
+   emptying it. Deleted history and backups may be unrecoverable.
+
+## Diagnosing missing lessons
+
+Lessons are optional and time bounded. With info-level tracing enabled,
+look for `lesson selection` in the service output. The stage and reason
+separate an empty selection from a busy database, expired deadline,
+changed evidence, projection limit or an unconfirmed delivery. These
+events omit lesson text and paths. A missing lesson is not proof that
+the project has no matching history.
+
+## Conversation limits
+
+A managed conversation can store up to 4,096 events and 4 MiB of event
+payloads. One turn can produce many events. When either bound is reached,
+stop the conversation and start a new one. Source selection also checks
+these bounds and refuses oversized history without truncating it.
+
 ## Restart and restore
 
 Opening a project or task does not resume execution. Check the task page for the last recorded outcome.
@@ -474,7 +510,14 @@ stopped before identifying its conversation, there may be no session to resume.
 
 Guidance that was being delivered when the service stopped is marked as uncertain at the next startup and is never sent again automatically. It becomes submitted only if the agent's own prompt-submit event for the same session and invocation later matches the recorded submitted form; otherwise it stays uncertain and is shown as such. Queued guidance that had not started delivery stays queued for the next safe boundary. A session whose launch never began is recorded as proven nondelivery and may be replaced; a session that had started but whose process ownership is unknown needs recovery before anything is delivered to it.
 
-Automatic resume is off by default. **Settings → Diagnostics → Restart → Turn on automatic resume** enables it across projects and service restarts. Eligible sessions can use provider quota. During a deliberate restart, stop with drain so the service records the exact running native bindings before it interrupts them:
+Under **Diagnostics → Restart**, choose **Select eligible sessions**, review
+the selection across projects and choose **Resume selected**. Ordinary
+ineligible sessions can be skipped. If a selected session has inconsistent
+restart accounting, the service rejects the whole batch before queueing any
+of it. Refresh the list and inspect the affected session. Resolve the recovery
+record or select unaffected sessions separately.
+
+Automatic resume is off by default. **Diagnostics → Restart → Resume interrupted sessions automatically…** enables it across projects and service restarts. Eligible sessions can use provider quota. During a deliberate restart, stop with drain so the service records the exact running native bindings before it interrupts them:
 
 ```sh
 agentpane stop --drain \
@@ -681,7 +724,7 @@ Choose a ZIP destination separate from the instance database and its SQLite side
 
 The export is a standards-compatible ZIP containing `manifest.json`, sanitized application state, and bounded sanitized diagnostics. It excludes the raw database, credentials, native provider history, transcript payloads, repository source, hook payload bodies, and runtime sockets.
 
-Setup previews, runtime proof challenges, local workspace and service paths, and freeform failure details are omitted. Correlation IDs, states, timestamps, hashes, capability keys, and normalized failure categories remain available for debugging.
+The export omits setup previews, runtime proof challenges, local paths, freeform failure details and arbitrary map keys. It preserves selected states, timestamps, validated hashes, capability keys and known failure categories. It replaces freeform correlation IDs with deterministic pseudonyms. Matching pseudonyms can link records across exports, and someone who can guess an ID can check that guess. Review the ZIP before sharing it.
 
 ## Choosing an AgentPane instance
 
@@ -710,10 +753,10 @@ authorize a replacement or bypass an approval.
 | Role, candidate, configuration, hook trust, native history or invocation provenance changed | Review the current role authority or prepare corrected verification. Old approval evidence cannot be reused as replacement authority. |
 | Resume or review authority already spent | New explicit authorization is required; AgentPane cannot reset the allowance. Unknown permanent rejections remain terminal with their reason. |
 | Reviewer exited without a verdict | A known conversation offers **Resume the stopped session**. If no resumable conversation was established, the service measures the current profile and records recovery without starting another agent. The delivered review remains spent. |
-| Failed reviewer has used its authorized rounds, below the five-review limit | **Allow one more code review** or **Allow one more plan review** adds exactly one authorized round. It does not launch an agent; refresh and use **Start a fresh session** only when the exact recovery binding qualifies. |
+| Failed reviewer has used its authorized rounds, below the five-review limit | **Allow one more paid code review** or **Allow one more paid plan review** adds exactly one authorized round. It does not launch an agent; refresh and use **Start a fresh session** only when the exact recovery binding qualifies. |
 | Saved candidate needs code review after all five ordinary reviews were spent | The task explains **Code review limit reached**. Continue, Run next and Retry cannot add a sixth review. Leave the candidate held for inspection or use **Cancel**, which preserves recorded work and history. The dedicated final-repair recheck retains its separate receipt rules. |
 | Interrupted installation or uncertain workspace creation | Open project/task recovery and follow its journal or reservation action; see [project recovery](PROJECT_SETUP.md#interrupted-setup-and-workspace-recovery). |
-| Workspace preparation refused to overwrite changed workflow or guidance files | The task explains which case applies. A guidance file that differs from the commit can be restored and the reservation retried. Workflow files changed again after setup cannot be fixed by retrying, because the workspace always starts from the recorded commit: choose **Verify and cancel reservation** (this cancels the task), commit the changes, choose **Validate and relink**, then create the task again. The failed reservation stays recorded. |
+| Workspace preparation refused to overwrite changed workflow or guidance files | The task explains which case applies. A guidance file that differs from the commit can be restored and the reservation retried. Workflow files changed again after setup cannot be fixed by retrying, because the workspace always starts from the recorded commit: choose **Check workspace and cancel reservation** (this cancels the task), commit the changes, choose **Review folder change…**, then create the task again. The failed reservation stays recorded. |
 | Service cannot prove process exit | Resolve exact process ownership before resuming or replacing work. A quiet terminal is not proof of exit. |
 | Graceful stop exceeds 30 seconds | The service records recovery for the exact managed process. Choose **Ask it to stop again** or explicitly **Force stop this process** when offered. |
 | A request times out | Refresh and reconcile. The operation may have succeeded; retain its operation ID until a definitive result rather than submit a new operation blindly. |
@@ -756,9 +799,10 @@ successfully applied current continuation releases this pause; service restart,
 cooldown expiry, an exited process or an unrelated validation pause cannot
 release it. Independent provider holds still apply.
 
-If the request outcome is uncertain, choose **Refresh session state**, then
-**Check previous stop request**. That action checks the original operation; it
-does not issue a second stop. An unconfirmed signal remains a recovery concern
+If the stop outcome is uncertain, check **Request unconfirmed → Details**.
+Reconnect to the same workspace and choose **Check request status**.
+Refresh recovery and confirm the session exited before doing more work.
+An unconfirmed signal remains a recovery concern
 even though the task pause was reserved. A refusal requires refreshed controls,
 not a new request against the old session details.
 
@@ -781,7 +825,7 @@ unrelated work can proceed only within its own capacity and ownership limits.
 Proven process-group quiescence resolves the exact graceful-stop recovery record,
 so its Retry and Force stop buttons disappear. Pending pause, cancel, manager
 stop, switch, drain and other unresolved ownership still govern the next action.
-Otherwise the task retains a fresh-dispatch hold: **Continue with fresh dispatch**
+Otherwise the task retains a fresh-dispatch hold: **Continue with a new session**
 explicitly releases that hold through the normal control path. Settling the stop
 never automatically resumes the old native session or launches a provider.
 
@@ -877,7 +921,7 @@ After a CLI upgrade, an old native session may fail exact resume because its
 frozen executable or policy identity changed. The service records that mismatch
 without spending a resume or silently starting a replacement. Complete current
 role verification first; only a matching Supported proof and unchanged role
-authority can enable **Start fresh accounted session**. Genuine hook-trust
+authority can enable **Start a fresh session**. Genuine hook-trust
 failures and missing invocation provenance retain their separate recovery routes.
 
 Upgrade-rejection evidence records the actual attempted executable and capability
@@ -1256,7 +1300,7 @@ known reset time. IDs and source bindings remain in Technical details.
 
 For a live failed invocation, choose **Stop failed session and pause task** when
 the service offers its exact binding. Wait for confirmed exit and process-group
-quiescence. AgentPane then permits a separate **Release provider hold**
+quiescence. AgentPane then permits a separate **Lift AgentPane hold…**
 request. Release sends no input. Use **Continue**, **Run next**, or an eligible
 existing resume action separately; queued or blocked receipts are not running
 claims. Pending or uncertain stop/release requests retain their original identity
@@ -1305,9 +1349,8 @@ recognition is source-confirmed, not a live quota-exhaustion qualification.
 
 ### Recovery when a failure cannot be classified
 
-For a live session without a recognized failure, expand **Having trouble?** to
-reach output and the existing task controls. This help does not label the agent
-failed. Use **Pause now** to interrupt current work where the task offers it;
+For a live session without a recognized failure, open **Watch** to inspect
+output, then return to the task to see available controls. Use **Pause now** to interrupt current work where the task offers it;
 **Pause after this step** waits for the step to finish. Cancel remains subject to
 the task's existing rules. Setup and Single agent sessions retain their own
 available controls. A view without task navigation still offers output access.
@@ -1317,13 +1360,10 @@ recorded exit or unfinished accepted turn supports it. Completed, replaced and
 historical sessions are not inferred to have failed. Inspect output and current
 recovery options; an unclassified exit does not establish a provider quota error.
 
-If a release response is lost and the hold subsequently disappears, **Previous
-provider hold release request** keeps **Check previous release request** available
-for that exact saved request. Refresh and reload send nothing. A confirmed receipt
-settles the request; a correlated service refusal ends that request and asks you
-to refresh. Authentication, connection and uncorrelated failures stay uncertain.
-This saved-request display is history, not an active hold or permission to resume.
-It never changes the stored task version or invents another operation identity.
+If the response to lifting a hold is lost, inspect **Request unconfirmed**
+and choose **Check request status** in the original workspace. Check the
+current hold and task state before taking another action. A saved request
+does not establish a current hold or authorize a resume.
 
 ### Durable attention observations
 
@@ -1682,3 +1722,34 @@ An uncertain knowledge mutation retains its operation ID and original body in lo
 Private database backups retain knowledge revisions, approval events, receipts and frozen manifests. Restore preserves those historical bytes, but environmental source observations require a new explicit revalidation before future attachments. An old revalidation receipt cannot clear the restore hold. Direct assertions remain assertions. Revalidating knowledge does not release execution recovery holds or restore conversation admission.
 
 Archive and supersession affect future selection, not an already-frozen attempt or conversation operation. If a task is held on knowledge, inspect its exact revision and source, revalidate or select a valid revision, and use the next-run preparation controls. Historical task attachments report availability separately from delivery. Sanitized diagnostic exports omit knowledge freeform statements, source excerpts and assembled input; private backups retain them.
+
+## Command reference
+
+Start with `agentpane --help`. Use `agentpane <group> <action> --help` to
+inspect arguments before running a command. For example, `agentpane database
+backup --help` shows backup options without creating a backup. Use the same
+absolute data directory as the app. A group’s options can precede the action.
+
+| Command after `agentpane` | Purpose and available actions |
+| --- | --- |
+| `serve`, `status`, `stop` | Run the foreground host, inspect the instance or request shutdown. |
+| `service` | Inspect with `resolve`, `status`, `attention` or `workspace`. Manage the installation with `install`, `start`, `stop`, `login` and `uninstall`. Use `pair-cmux` for terminal pairing. The native client uses `desktop` for one local request. |
+| `compatibility` | Use `review` for unsigned catalog structure and `validate` for signed updates. |
+| `import` | Inspect project import with `preview` before `apply`. |
+| `state`, `history`, `logs` | Read current state, open a history pager or read offline logs. |
+| `diagnostics` | Inspect recent events or use `export` to write a sanitized archive. |
+| `database` | Use `inspect`, `check`, `backup`, `verify` and `restore` for maintenance. Review restore holds before `settle-provider-validation` or `release-hold`. |
+| `restart-preview`, `resume-work` | Check interrupted sessions before requesting a resume. |
+| `attach` | Watch a session and request keyboard control. |
+| `capability` | Inspect with `list`, `inspect` and `transcript`. Manage sessions via `launch`, `workflow-launch`, `resume`, `interrupt`, `resize` and `record-proof`. Keyboard operations are `acquire-input`, `renew-input`, `takeover-input`, `send-input`, `release-input` and `return-keyboard`. |
+| `workflow` | Configure Single agent with `save-configuration`, `save-profile`, `prepare-admission`, `probe-admission`, `activate-admission` and `set-default`. Manage work with `create-task`, `set-task-workflow`, `authorize-check`, `resume`, `accept` and `request-rework`. |
+| `apply` | Send one human command as JSON. Inspect its contents and target first. |
+| `scheduler`, `check` | Run a scheduling pass or start a selected check or suite. |
+| `snapshot` | Use `freeze` or `verify` for an attempt’s files. |
+| `dispatch`, `dispatch-setup`, `deliver-guidance` | Start a role or a setup session, or deliver saved guidance. |
+| `switch-role` | Use `request`, `finish` and `resume` for role changes. |
+| `role` | Authenticated roles use `context`, `setup-read`, `report`, `acknowledge-guidance` and `propose-transition`. Workflow controls include `record-explorer-decision`, `configure-lanes`, `yield-lane`, `request-integration`, `select-checks` and `submit-conformance`. |
+
+Commands that start or resume work can spend provider credits. Check the
+project, task, workspace and command permissions first. Use the app’s setup
+flow for a new project. Role operations require the active role’s credentials.

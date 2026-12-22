@@ -1702,22 +1702,46 @@ impl Scheduler {
         base: &str,
     ) -> Result<()> {
         let connection = self.store.lock()?;
-        let mut statement=connection.prepare("SELECT d.depends_on_task_id,d.integration_commit,d.integration_manifest_hash,s.manifest_json FROM task_dependencies d JOIN attempts a ON a.id=(SELECT accepted.id FROM attempts accepted WHERE accepted.task_id=d.depends_on_task_id AND accepted.status='done' AND accepted.accepted_snapshot_id IS NOT NULL ORDER BY accepted.created_at DESC LIMIT 1) JOIN snapshots s ON s.id=a.accepted_snapshot_id WHERE d.task_id=?1")?;
+        let mut statement = connection.prepare(
+            "SELECT d.depends_on_task_id,d.integration_commit,d.integration_manifest_hash,
+                    s.manifest_json,s.id,s.manifest_hash
+             FROM task_dependencies d
+             JOIN attempts a ON a.id=(SELECT accepted.id FROM attempts accepted
+               WHERE accepted.task_id=d.depends_on_task_id AND accepted.status='done'
+                 AND accepted.accepted_snapshot_id IS NOT NULL
+               ORDER BY accepted.created_at DESC,accepted.rowid DESC LIMIT 1)
+             LEFT JOIN snapshots s ON s.id=a.accepted_snapshot_id AND s.attempt_id=a.id AND s.complete=1
+             WHERE d.task_id=?1",
+        )?;
         let rows = statement
             .query_map(params![task_id], |row| {
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, Option<String>>(1)?,
                     row.get::<_, Option<String>>(2)?,
-                    row.get::<_, String>(3)?,
+                    row.get::<_, Option<String>>(3)?,
+                    row.get::<_, Option<String>>(4)?,
+                    row.get::<_, Option<String>>(5)?,
                 ))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         drop(statement);
         drop(connection);
-        for (depends_on, recorded_commit, expected_hash, manifest_json) in rows {
+        for (depends_on, recorded_commit, expected_hash, manifest_json, snapshot, accepted_hash) in
+            rows
+        {
+            let (Some(manifest_json), Some(snapshot), Some(accepted_hash)) =
+                (manifest_json, snapshot, accepted_hash)
+            else {
+                bail!("The accepted dependency snapshot is missing or incomplete. Review the dependency before starting again.")
+            };
             let manifest: crate::snapshot::SnapshotManifest = serde_json::from_str(&manifest_json)?;
             let observed_hash = crate::store::json_hash(&manifest)?;
+            if observed_hash != accepted_hash || manifest.repository_identity != repository.identity
+            {
+                bail!("accepted dependency snapshot changed")
+            }
+            let automatic = recorded_commit.is_none();
             let commit = match recorded_commit {
                 Some(commit) => commit,
                 None => crate::snapshot::clean_candidate_commit(repository, &manifest)?
@@ -1735,10 +1759,38 @@ impl Scheduler {
                 bail!("accepted dependency snapshot changed")
             }
             crate::snapshot::verify_integration(repository, &manifest, &commit)?;
-            if expected_hash.is_none() {
+            if automatic {
                 let connection = self.store.lock()?;
-                connection.execute("UPDATE task_dependencies SET integration_commit=?1,integration_manifest_hash=?2,verified_at=?3,evidence_json=?4 WHERE task_id=?5 AND depends_on_task_id=?6 AND integration_commit IS NULL",
-                    params![commit,observed_hash,Utc::now().to_rfc3339(),serde_json::json!({"automatic":"clean_candidate_ancestry","candidate_head":commit,"repository_identity":repository.identity}).to_string(),task_id,depends_on])?;
+                let changed = connection.execute(
+                    "UPDATE task_dependencies SET integration_commit=?1,integration_manifest_hash=?2,
+                       verified_at=?3,verification_json=?4
+                     WHERE task_id=?5 AND depends_on_task_id=?6 AND integration_commit IS NULL
+                       AND integration_manifest_hash IS NULL AND EXISTS(
+                         SELECT 1 FROM snapshots s JOIN attempts a ON a.accepted_snapshot_id=s.id
+                         WHERE a.id=(SELECT id FROM attempts WHERE task_id=?6 AND status='done'
+                           AND accepted_snapshot_id IS NOT NULL ORDER BY created_at DESC,rowid DESC LIMIT 1)
+                           AND s.attempt_id=a.id AND s.complete=1 AND s.manifest_json=?7
+                           AND s.id=?8 AND s.manifest_hash=?2
+                           AND EXISTS(SELECT 1 FROM tasks t JOIN projects p ON p.id=t.project_id
+                             WHERE t.id=?5 AND p.repository_identity=?9))",
+                    params![
+                        commit,
+                        observed_hash,
+                        Utc::now().to_rfc3339(),
+                        serde_json::json!({"automatic":"clean_candidate_ancestry",
+                            "candidate_head":commit,"repository_identity":repository.identity}).to_string(),
+                        task_id,
+                        depends_on,
+                        manifest_json,
+                        snapshot,
+                        repository.identity
+                    ],
+                )?;
+                if changed != 1 {
+                    bail!("Dependency integration changed during verification. Review the dependency before starting again.")
+                }
+            } else if expected_hash.is_none() {
+                bail!("Recorded dependency integration has no accepted manifest. Record integration again.")
             }
         }
         Ok(())

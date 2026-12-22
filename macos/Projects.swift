@@ -1,4 +1,5 @@
 import AppKit
+import Darwin
 import Foundation
 import SwiftUI
 
@@ -311,7 +312,15 @@ private struct ProjectFolder {
         guard input.hasPrefix("/"), !input.contains("\0") else {
             return Self(input: input, problem: "Choose a folder or paste its full path, starting with /.")
         }
-        let url = URL(fileURLWithPath: input, isDirectory: true).resolvingSymlinksInPath()
+        // Foundation can shorten /private/tmp and /private/var after resolving links.
+        guard let resolved = realpath(input, nil) else {
+            return Self(input: input, problem: "Can’t resolve this folder. Check its location and permissions.")
+        }
+        defer { free(resolved) }
+        guard let canonical = String(validatingCString: resolved) else {
+            return Self(input: input, problem: "Choose a folder with a valid UTF-8 path.")
+        }
+        let url = URL(fileURLWithPath: canonical, isDirectory: true)
         var directory: ObjCBool = false
         let files = FileManager.default
         guard files.fileExists(atPath: url.path, isDirectory: &directory), directory.boolValue else {
@@ -328,7 +337,7 @@ private struct ProjectFolder {
         guard files.isReadableFile(atPath: directory.boolValue ? head.path : marker.path) else {
             return Self(input: input, problem: "Git information is missing or unreadable. Check the folder and its permissions.")
         }
-        return Self(input: input, path: url.path)
+        return Self(input: input, path: canonical)
     }
 }
 

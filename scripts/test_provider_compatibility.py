@@ -15,6 +15,20 @@ spec.loader.exec_module(publisher)
 
 
 class Publication(unittest.TestCase):
+    def test_claude_writer_evidence_requires_the_version_specific_model(self):
+        for build, model in (("351", "5-5"), ("352", "5-5"), ("354", "5-6")):
+            version = f"2.1.{build} (Claude Code)"
+            evidence = dict(kind="single_agent_writer_candidate_evidence", provider="claude",
+                            requested_model=f"claude-opus-{model}", requested_effort="high",
+                            expected_exact_version=version, workspace_mode="isolated_worktree",
+                            purpose="workspace_writer", trust_preparation={"ready": False})
+            result = publisher.claude_writer.inspect(evidence, version)
+            self.assertEqual(result["status"], "stopped_before_submission")
+            self.assertFalse(result["release_eligible"])
+            evidence["requested_model"] = "claude-opus-5-5" if build == "354" else "claude-opus-5-6"
+            with self.assertRaisesRegex(ValueError, "selected Claude writer profile"):
+                publisher.claude_writer.inspect(evidence, version)
+
     @patch("sys.platform", "darwin")
     def test_new_codex_package_requires_both_local_helpers(self):
         check = runpy.run_path(str(Path(__file__).with_name("check-codex-upgrade.py")))["check_macos_package"]

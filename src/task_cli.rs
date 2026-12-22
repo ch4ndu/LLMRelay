@@ -509,8 +509,12 @@ async fn send_response(
                 return Ok((None, Some("expired")));
             }
             {
-                let Ok(db) = store.connection.try_lock() else {
-                    return Ok((None, Some("unavailable")));
+                let db = match store.connection.try_lock() {
+                    Ok(db) => db,
+                    Err(std::sync::TryLockError::WouldBlock) => return Ok((None, Some("busy"))),
+                    Err(std::sync::TryLockError::Poisoned(_)) => {
+                        return Ok((None, Some("poisoned")))
+                    }
                 };
                 if crate::ledger::memory_stamp(&db, history_scope(&context).0)? != stamp {
                     return Ok((None, Some("context_changed")));
@@ -582,7 +586,7 @@ async fn send_response(
             Err(_) => (None, Some("expired")),
         };
         if let Some(reason) = reason {
-            tracing::info!(reason, "lesson reservation");
+            crate::ledger::lesson_event("reserve", reason);
         }
         if let Some((bytes, receipt)) = reserved {
             frame = bytes;
@@ -636,6 +640,9 @@ async fn write_admitted(
     }
     .await;
     if let Err(error) = write_result {
+        if receipt.is_some() {
+            crate::ledger::lesson_event("delivery", "flush_unknown");
+        }
         if cancelled_wait(waiting, &error) {
             return Ok(());
         }
@@ -655,7 +662,8 @@ async fn write_admitted(
         response_store(app, move |store| {
             crate::ledger::confirm_lesson_response(store, receipt)
         })
-        .await?;
+        .await
+        .inspect_err(|_| crate::ledger::lesson_event("delivery", "confirmation_error"))?;
     } else if !waiting {
         let nonce = connection_nonce.to_owned();
         response_store(app, move |store| {
@@ -929,10 +937,13 @@ async fn dispatch_context(
                 crate::ledger::recall_lessons(store, &actor, deadline)
             })
         });
+        let stage = if paged { "paged" } else { "immediate" };
         match tokio::time::timeout_at(deadline.into(), read).await {
-            Ok(result) => result?,
+            Ok(result) => result.inspect_err(|_| {
+                crate::ledger::lesson_event(stage, "read_error");
+            })?,
             Err(_) => {
-                tracing::info!(reason = "outer_timeout", "lesson recall");
+                crate::ledger::lesson_event(stage, "outer_timeout");
                 None
             }
         }
@@ -952,7 +963,7 @@ async fn dispatch_context(
                 .as_array()
                 .is_some_and(|entries| entries.iter().any(|entry| entry["name"] == "lessons"))
         {
-            tracing::info!(reason = "index_omission", "lesson recall");
+            crate::ledger::lesson_event("paged", "index_omission");
         }
         let lesson = if let Some(selection) = selection {
             let projection_revision = match operation {

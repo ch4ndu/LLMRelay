@@ -22,6 +22,7 @@ impl std::fmt::Display for TickSubject {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum SubjectStep {
+    MainVerification,
     SetupStopTimeout,
     CodexStopReconciliation,
     SetupFirstTurnStop,
@@ -41,6 +42,7 @@ pub(crate) enum SubjectStep {
 impl SubjectStep {
     fn as_str(self) -> &'static str {
         match self {
+            Self::MainVerification => "main_verification",
             Self::SetupStopTimeout => "setup_stop_timeout",
             Self::CodexStopReconciliation => "codex_stop_reconciliation",
             Self::SetupFirstTurnStop => "setup_first_turn_stop",
@@ -99,7 +101,7 @@ pub(crate) fn subject_failure(
 
 /// Shared storage or process-table failures say nothing about the selected
 /// attempt, so they keep the global deferral instead of holding it.
-pub(super) fn shared_infrastructure_failure(error: &anyhow::Error) -> bool {
+pub(crate) fn shared_infrastructure_failure(error: &anyhow::Error) -> bool {
     use rusqlite::ErrorCode;
     error.chain().any(|cause| {
         cause.is::<crate::supervisor::ProcessInventoryUnavailable>()
@@ -128,7 +130,7 @@ pub(super) fn shared_infrastructure_failure(error: &anyhow::Error) -> bool {
 /// Ends a tick whose step failed. An exactly attributed failure becomes that
 /// attempt's durable hold, so later ticks skip it and serve other work; any
 /// other failure keeps the global deferral.
-pub(super) fn hold_failed_subject(
+pub(crate) fn hold_failed_subject(
     app: &Application,
     error: anyhow::Error,
 ) -> Result<serde_json::Value> {
@@ -331,7 +333,7 @@ pub(crate) fn coordinator_hold_absent(attempt_column: &str) -> String {
     )
 }
 
-pub(super) fn coordinator_hold_open(connection: &Connection, attempt_id: &str) -> Result<bool> {
+pub(crate) fn coordinator_hold_open(connection: &Connection, attempt_id: &str) -> Result<bool> {
     Ok(connection.query_row(
         &format!("SELECT NOT {}", coordinator_hold_absent("?1")),
         params![attempt_id],

@@ -338,6 +338,11 @@ pub(crate) enum ProviderCheckOutcome<'a> {
     Cancelled(&'a str),
 }
 
+pub(crate) enum MainTurnOutcome {
+    Failed,
+    Stopped,
+}
+
 /// Compare the CLI package and policy without exporting more local file
 /// metadata or relying on version text alone. Launch rechecks the full proof.
 pub(crate) fn writer_installation_key(
@@ -547,8 +552,9 @@ fn provider_validation_preview_in(
             .and_then(|version| {
                 let profile =
                     bundles.profile_version(selection.provider, version, "trip:explorer")?;
-                crate::providers::require_trip_selection(
+                crate::providers::require_installed_trip_selection(
                     selection.provider,
+                    version,
                     &profile,
                     &selection.model,
                     &selection.effort,
@@ -562,8 +568,9 @@ fn provider_validation_preview_in(
             .filter(|_| installed.writer_unavailable_reason.is_none())
             .and_then(|version| {
                 let profile = bundles.profile_version(selection.provider, version, "writer")?;
-                crate::providers::require_writer_selection(
+                crate::providers::require_installed_writer_selection(
                     selection.provider,
+                    version,
                     &profile,
                     &selection.model,
                     &selection.effort,
@@ -7969,6 +7976,119 @@ impl Store {
             params![proof.operation_id,request_hash,result.to_string(),now])?;
         transaction.commit()?;
         Ok(result)
+    }
+
+    pub(crate) fn settle_main_verification_turn(
+        &self,
+        control: &str,
+        attempt: &str,
+        state: &str,
+        original: &str,
+        reason: Option<&str>,
+        restored_epoch: Option<&str>,
+    ) -> Result<Option<MainTurnOutcome>> {
+        let mut connection = self.lock()?;
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let now = Utc::now().to_rfc3339();
+        // A stop may arrive after the coordinator read the session. Decide under
+        // the same writer lock as the turn checks and never revive a stopped task.
+        let stopping: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM attempts a JOIN tasks t ON t.id=a.task_id
+               WHERE a.id=?1 AND t.lifecycle='cancelled')
+             OR EXISTS(SELECT 1 FROM controls WHERE attempt_id=?1
+               AND kind IN ('pause_now','pause_after_role','cancel')
+               AND state IN ('requested','draining'))
+             OR (?2 IS NULL AND COALESCE(json_extract(?3,'$.deadline_at'),'')<=?4)",
+            params![attempt, reason, original, now],
+            |row| row.get(0),
+        )?;
+        if (!stopping && reason.is_none())
+            || !crate::workflow::unsettled_effects(&tx, attempt)?.is_empty()
+        {
+            return Ok(None);
+        }
+        let changed = tx.execute(
+            "UPDATE controls SET state=CASE WHEN ?7 THEN 'cancelled' ELSE 'failed' END,updated_at=?1,
+               payload_json=CASE WHEN ?2 IS NULL THEN payload_json
+                 WHEN ?6 IS NULL THEN json_set(payload_json,'$.failure_reason',?2)
+                 ELSE json_set(payload_json,'$.failure_reason',?2,
+                   '$.attempted_transcript_epoch',json_extract(?5,'$.transcript_epoch'),
+                   '$.transcript_epoch',?6) END
+             WHERE id=?3 AND attempt_id=?4 AND kind='main_checkout_verify'
+               AND state=?8 AND payload_json=?5
+               AND (state IN ('native_running','native_stopping')
+                 OR (state='awaiting_native_evidence' AND ?7 AND ?2 IS NULL))
+               AND EXISTS(SELECT 1 FROM sessions s JOIN role_generations g ON g.id=s.role_generation_id
+                 JOIN attempts a ON a.id=g.attempt_id JOIN tasks t ON t.id=a.task_id
+                 WHERE a.id=?4 AND t.id=json_extract(?5,'$.task_id')
+                   AND (t.lifecycle='in_progress' OR (?7 AND t.lifecycle='cancelled'))
+                   AND s.id=json_extract(?5,'$.session_id') AND g.id=json_extract(?5,'$.role_generation_id')
+                   AND g.role=json_extract(?5,'$.actor')
+                   AND ((?6 IS NULL AND s.transcript_epoch=json_extract(?5,'$.transcript_epoch'))
+                     OR (s.transcript_epoch=?6 AND s.status='exited' AND s.launch_state='finished'
+                       AND s.transcript_epoch<>json_extract(?5,'$.transcript_epoch')
+                       AND EXISTS(SELECT 1 FROM resume_invocations r WHERE r.session_id=s.id
+                         AND r.resume_ordinal=s.resume_count AND r.prior_transcript_epoch=s.transcript_epoch
+                         AND r.transcript_epoch=json_extract(?5,'$.transcript_epoch')
+                         AND r.state='proven_nondelivery')))
+                   AND ((s.status='exited' AND json_extract(s.exit_json,'$.process_group_quiescent')=1)
+                     OR (s.status='launch_failed' AND s.launch_state='failed' AND s.process_identity_json IS NULL))
+                   AND g.status IN ('exited','launch_failed','replaced')
+                   AND NOT EXISTS(SELECT 1 FROM recovery_records r WHERE r.session_id=s.id
+                     AND r.state='attention_required')
+                   AND NOT EXISTS(SELECT 1 FROM resume_invocations r WHERE r.session_id=s.id
+                     AND r.state NOT IN ('exited','proven_nondelivery'))
+                   AND NOT EXISTS(SELECT 1 FROM restart_candidates r WHERE r.session_id=s.id
+                     AND r.state NOT IN ('resumed','released_fresh_dispatch','cancelled'))
+                   AND NOT EXISTS(SELECT 1 FROM input_leases l WHERE l.session_id=s.id
+                     AND l.revoked_at IS NULL AND julianday(l.expires_at)>julianday('now')))",
+            params![now, reason, control, attempt, original, restored_epoch, stopping, state],
+        )?;
+        if changed != 1 {
+            return Ok(None);
+        }
+        let resolved = tx.execute(
+            "UPDATE recovery_records SET state='resolved_retry',resolved_at=?1,updated_at=?1,
+               detail_json=json_set(detail_json,'$.resolution',
+                 json_object('decision','subject_outcome','outcome',?5))
+             WHERE attempt_id=?2 AND session_id IS NULL AND state='attention_required'
+               AND json_extract(detail_json,'$.task_id')=json_extract(?3,'$.task_id')
+               AND json_extract(detail_json,'$.kind')='coordinator_failure'
+               AND json_extract(detail_json,'$.operation')='main_verification'
+               AND json_extract(detail_json,'$.causal_identity.control_id')=?4",
+            params![
+                now,
+                attempt,
+                original,
+                control,
+                if stopping {
+                    "main_verification_stopped"
+                } else {
+                    "main_verification_failed"
+                }
+            ],
+        )?;
+        if resolved > 0 {
+            tx.execute(
+                "UPDATE tasks SET version=version+1,updated_at=?1 WHERE id=(SELECT task_id FROM attempts WHERE id=?2)",
+                params![now, attempt],
+            )?;
+        }
+        if stopping {
+            tx.commit()?;
+            return Ok(Some(MainTurnOutcome::Stopped));
+        }
+        tx.execute(
+            "UPDATE attempts SET status='needs_input' WHERE id=?1 AND status IN ('running','held')",
+            [attempt],
+        )?;
+        tx.execute(
+            "UPDATE tasks SET attention='needs_input' WHERE id=(SELECT task_id FROM attempts WHERE id=?1)
+             AND lifecycle='in_progress' AND attention IN ('none','paused')",
+            [attempt],
+        )?;
+        tx.commit()?;
+        Ok(Some(MainTurnOutcome::Failed))
     }
 
     pub fn record_functional_main_checkout_proof(

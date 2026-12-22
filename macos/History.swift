@@ -1562,6 +1562,7 @@ private struct RecordedDecoder {
     private var mode = Mode.text
     private var pending = [UInt8]()
     private var previousEpoch: String?
+    private var previousCR = false
 
     mutating func decode(_ frames: [J], final: Bool) -> String {
         var output = ""
@@ -1580,7 +1581,8 @@ private struct RecordedDecoder {
             if frame["encoding"] == "utf8" {
                 finish(&output)
                 for scalar in frame["data"].text.unicodeScalars { emit(scalar, into: &output) }
-            } else if let bytes = Data(base64Encoded: frame["data"].text) {
+            } else if frame["encoding"] == "base64", let bytes = Data(base64Encoded: frame["data"].text),
+                      bytes.base64EncodedString() == frame["data"].text {
                 for byte in bytes { push(byte, into: &output) }
             } else {
                 reset(&output)
@@ -1601,6 +1603,7 @@ private struct RecordedDecoder {
     private mutating func reset(_ output: inout String) {
         finish(&output)
         mode = .text
+        previousCR = false
     }
 
     private mutating func push(_ byte: UInt8, into output: inout String) {
@@ -1625,6 +1628,9 @@ private struct RecordedDecoder {
 
     private mutating func emit(_ scalar: Unicode.Scalar, into output: inout String) {
         let c = scalar.value
+        let pairedLF = previousCR && c == 10
+        previousCR = mode == .text && c == 13
+        if pairedLF { return }
         switch mode {
         case .text:
             switch c {

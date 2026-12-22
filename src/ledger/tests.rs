@@ -625,6 +625,11 @@ fn frozen_lesson_rechecks_bytes_and_correction_before_reservation() -> Result<()
         "UPDATE tasks SET description='Review other/server.rs readiness' WHERE id='t'",
         [],
     )?;
+    {
+        let _held = store.lock()?;
+        assert!(prepare_lessons(&store, "t", deadline).is_none());
+    }
+    assert!(prepare_lessons(&store, "t", Instant::now()).is_none());
     let weak = prepare_lessons(&store, "t", deadline).context("weak topic")?;
     assert!(weak.selection.references.is_empty());
     store.lock()?.execute(
@@ -1270,6 +1275,14 @@ fn memory_publication_retains_survivors_but_rejects_old_generations() -> Result<
             tx.execute("UPDATE workspaces SET state='ready' WHERE id='w'", [])?;
             publish_lessons(&tx, "later", Some(&prepared))?;
             tx.commit()?;
+        }
+        if action == "expired" {
+            let saved: String = store.lock()?.query_row(
+                "SELECT references_json FROM lesson_selections WHERE attempt_id='later'",
+                [],
+                |row| row.get(0),
+            )?;
+            assert_eq!(saved, "[]");
         }
         let recalled = recall_lessons(&store, &context, deadline);
         if action == "subset" {

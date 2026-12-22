@@ -4,6 +4,17 @@ Open a Git project, describe a task and review the result. AgentPane is a native
 
 AgentPane uses Codex, Claude Code and Google Antigravity (AGY) through their command-line tools. Sign in with each tool you want to use. Model calls use your account’s allowance. The Mac app connects to a local service through private sockets. There’s no web dashboard or browser sign-in.
 
+## Before you start
+
+Use macOS 12 or later, Git and a build for your Mac’s processor architecture.
+Each local package targets the architecture on which it was built. Install and
+sign in to the provider tools you intend to use.
+
+Local packages are not notarized. Open AgentPane from Applications. If macOS
+blocks an unidentified developer, first verify the source and integrity of the
+build. For a trusted copy, follow [Apple’s first-open instructions](https://support.apple.com/en-us/102445)
+under **Privacy & Security**. Stop if macOS reports damage or malware.
+
 ## Start AgentPane
 
 1. Extract the [ZIP](docs/BUILDING.md#package-contents) or open the disk image and drag **AgentPane.app** to **Applications**. Open the app, check the data folder and choose **Set up and start**.
@@ -79,12 +90,12 @@ Open any board card, including a task in progress. **Overview** shows the reques
 
 - **Watch** appears when sessions are live. In a supported [Manager terminal](docs/TASKDECK_MANAGER.md), choose **Take keyboard** to ask a question or redirect the current turn. Choose **Finish typing** so automatic steps can continue. Closing a pane leaves the agent running. If you disconnect, check the latest output before typing again.
 - Open **Decisions** on a task to see what needs your input. With the usual prompts in TRIP, **Approve plan** confirms the scope and **Allow file changes** authorizes edits. Read the command and folder before choosing **Allow one check**. Typing in Watch cannot grant these approvals.
-- **Progress** in Watch opens saved notes and [options for continuing with another agent](docs/OPERATIONS.md#continue-with-another-agent). Use **Side question** for a separate read-only conversation.
-- **Overview → Evidence by requirement** shows which expectations have matching tests. Link a local screenshot or recording for reference, or draft a focused follow-up.
+- **Progress** in Watch opens saved notes and [options for continuing with another agent](docs/OPERATIONS.md#continue-with-another-agent). Use **Ask separately** for a separate read-only conversation.
+- **Overview → Checks by requirement…** shows which expectations have matching tests. Link a local screenshot or recording for reference, or draft a focused follow-up.
 - **Changes → View changes** opens a separate comparison window. Check all edits or compare with the last result you returned for changes. [Save comments](docs/OPERATIONS.md#review-a-saved-result), request revisions or accept the result.
 - **Reports** collects the workflow’s reports and the Markdown and HTML documents agents submit. Choose **Open in new window** to read one beside the diff. Press **⌘F** to find text. **History → Reports** keeps [earlier copies](docs/WORKFLOWS.md#task-reports-and-documents) after the workspace is gone.
 
-**Accept result** records your decision. AgentPane never automatically commits, merges or pushes changes. Original-folder edits are already in the project. For a separate workspace, open the completed task’s **Accepted changes**. With the original project idle, clean and still at the starting commit, choose **Apply to project** and confirm the file list. You can also use **Save copy…** or, for supported text changes, **Save patch…**. See [Apply, Undo and recovery](docs/TASKDECK_LEDGER_DELIVERY.md#applying-a-result).
+**Accept result** records your decision. AgentPane never automatically commits, merges or pushes changes. Original-folder edits are already in the project. For a separate workspace, open the completed task’s **Accepted changes**. With the original project idle, clean and still at the starting commit, choose **Apply to project** and confirm the file list. You can also use **Save project copy…** or, for supported text changes, **Save patch…**. See [Apply, Undo and recovery](docs/TASKDECK_LEDGER_DELIVERY.md#applying-a-result).
 
 ## Reuse what the team learned
 
@@ -92,7 +103,7 @@ Search **Memory → History** for a file, agent or earlier task. Open the source
 
 Agents receive cited findings and may get up to three observations from accepted work when a related task has matching files. The Final Verifier starts fresh, so include every requirement in the task or approved plan. Check that earlier findings still match today’s files. See [shared project history](docs/TASKDECK_LEDGER_DELIVERY.md#shared-project-history) and [Project notes](docs/WORKFLOWS.md#project-knowledge-with-explicit-provenance).
 
-Open a task’s **Context → Lesson delivery history** to see which hints AgentPane sent. In **Memory → Lessons**, compare sources, correct a finding, stop using it or draft a guide from multiple tasks. Manage automatic memory in **Project settings → Repository**. [Learn how withdrawal and project guides work](docs/TASKDECK_LEDGER_DELIVERY.md#manage-project-memory).
+Open a task’s **Context → Lesson delivery for this task** to see which hints AgentPane sent. In **Memory → Lessons**, compare sources, correct a finding, stop using it or draft a guide from multiple tasks. Manage automatic memory in **Project settings → Repository**. [Learn how withdrawal and project guides work](docs/TASKDECK_LEDGER_DELIVERY.md#manage-project-memory).
 
 ## After updating a provider CLI
 
@@ -108,6 +119,8 @@ Sign-in, writing files and managing a team have separate checks. The table summa
 | Claude Code | `claude-opus-5-5` | [2.1.347](docs/provider-qualification-20261011.md#claude-21347-trip) and [2.1.351](docs/provider-qualification-20261011.md#claude-21351-trip) have Single agent and TRIP checks. [2.1.325](docs/provider-qualification-20261011.md#claude-21325-single-agent-writer) and [2.1.346](docs/provider-qualification-20261011.md#claude-21346-single-agent-writer) support Single agent only. For [2.1.352](docs/provider-qualification-20261011.md#december-20-compatibility-checks) on Apple Silicon, signed update 2 adds six TRIP roles to the [earlier sign-in and Single agent checks](docs/provider-qualification-20261011.md#claude-21352-single-agent-writer). Update the app and service for automatic Manager shutdown at Review. |
 | Google Antigravity | `gemini-4-neon-high` | 1.5.25, 1.5.30, 1.5.31, [1.5.32 and 1.6.0](docs/provider-qualification-20261011.md#antigravity-1532-and-160-trip-verification) have Single agent and TRIP checks. Check each selected role. |
 
+The [Claude Code 2.1.354 candidate](docs/provider-qualification-20261011.md#claude-code-21354-on-apple-silicon) adds an explicit Opus 5.6 High choice for local testing. Existing selections and defaults stay the same.
+
 Earlier TRIP checks covered a different interaction path. [Full interactive Manager qualification for Claude and AGY](docs/NEXT_MILESTONE_PLAN.md#next-after-the-redesign) is still pending. Check the exact version and role before choosing a team. See [provider compatibility](docs/PROVIDER_COMPATIBILITY.md) and [experimental read-only conversations](docs/SECURITY.md#experimental-structured-conversations).
 
 ## Pause, restart and recover
@@ -115,7 +128,7 @@ Earlier TRIP checks covered a different interaction path. [Full interactive Mana
 - **Pause now** or **Cancel task** stops work on a task. Wait for confirmation. Switching to Manual leaves running tasks, approved checks and separately authorized starts in place.
 - **Close window** (⌘W) leaves the service running. **Quit AgentPane** (⌘Q) stops the selected service and waits for it to exit. **Stop service** keeps the app open.
 - After restarting, open the task and choose **Resume after restart** when offered. If an action’s outcome is unclear, refresh and inspect the recorded result before trying again. See [restart and recovery](docs/OPERATIONS.md#restart-and-restore).
-- If the database is incompatible, **Start fresh…** creates a separate empty instance and preserves the old folder. Use **Service details** to inspect a startup problem.
+- If the database is incompatible, **Start fresh…** creates a separate empty instance and preserves the old folder. Use **Service status → Recovery steps** to inspect a startup problem.
 
 ### Data and command-line tools
 
@@ -124,6 +137,11 @@ This beta starts with a fresh database in `~/Library/Application Support/AgentPa
 The ZIP includes `bin/agentpane`. The app also includes the same CLI at `AgentPane.app/Contents/Helpers/agentpane`. Add the directory containing the CLI to your PATH or use the full path.
 
 Use `agentpane status`, `agentpane service workspace` and `agentpane diagnostics` to inspect the service. To run it in the foreground, stop the background service first and run `agentpane serve`. For a planned shutdown, use `agentpane stop --drain`. Use the same `--data-dir` for every command if you selected a custom folder.
+
+For the complete [command guide](docs/OPERATIONS.md#command-reference), run
+`agentpane --help` and use `--help` after any command to see its options.
+See [removing AgentPane](docs/OPERATIONS.md#removing-agentpane) before deleting
+any data folders or backups.
 
 ## More help
 

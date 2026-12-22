@@ -121,7 +121,7 @@ Automatic memory is project-scoped and enabled by default. Eligible task
 roles may receive short observations across providers. The service keeps
 delivery records locally. A confirmed write cannot establish what the
 provider retained or whether a model followed the hint. Only the authenticated
-desktop can manage memory. **Stop using** and **Clear learned lessons**
+desktop can manage memory. **Stop using…** and **Withdraw all lessons…**
 withhold matching observations and linked assessments from future role
 searches and citation resolution. The original reports, existing frozen
 inputs, separately authored notes and earlier deliveries remain. These
@@ -283,8 +283,8 @@ Earlier implementer proofs without this restriction require fresh verification.
 
 ## Claude terminal permissions
 
-The embedded compatibility bundle accepts exact Claude Code `2.1.289 (Claude
-Code)` for all six roles. Claude Code [2.1.325](provider-qualification-20261011.md#claude-21325-single-agent-writer)
+The original six-role profile uses Claude Code `2.1.289 (Claude
+Code)`. Claude Code [2.1.325](provider-qualification-20261011.md#claude-21325-single-agent-writer)
 and [2.1.346](provider-qualification-20261011.md#claude-21346-single-agent-writer)
 are qualified only for the Single agent writer with `claude-opus-5-5`, `high`
 effort and an isolated worktree. Both deny writes to the original repository
@@ -318,9 +318,17 @@ repository and service database stayed inaccessible. The app does not supply
 this view. Introducing it would change the launch policy and require separate
 review and fresh and resumed native qualification.
 
+The Opus 5.6 candidate requires Claude Code 2.1.354 on Apple Silicon,
+the 2.1.351 profile, High effort and a separate worktree. A shared profile
+alone cannot authorize the model on another CLI version. The launch settings
+record the requested model. They cannot attest which backend served a turn.
+
 Newer Claude builds can use the 2.1.351 profile through local compatibility
 checks or a signed update. The first signed update for Claude Code 2.1.352
-covered only diagnostics and the Single agent writer.
+covered only diagnostics and the Single agent writer. Signed update 2
+also covered all six TRIP roles on the checked Apple Silicon build. The
+local 2.1.354 checks cover the managed writer and setup and runtime role
+probes. They grant no signed compatibility update or project admission.
 Each TRIP role requires separate coverage. Matching a profile makes it
 eligible for verification. The service still requires evidence for the exact
 executable, model, effort, role and policy. Use **Project settings → Setup** to check the
@@ -385,7 +393,7 @@ apply as described below. Opening cmux grants no additional access.
 
 Agents should issue direct executable commands and use supported output capture instead of adding shell wrappers or redirection solely to save logs. This keeps eligible actions matchable against existing human-approved rules. Only the service and provider determine whether an approval applies; an agent cannot declare its own permission. A pending request holds the affected action, while independent eligible work may continue within repository locks, lane ownership, provider capacity, and the single build slot. A waiting process still occupies its actual resources; permission waits do not authorize bypassing those limits.
 
-The **Needs you** tab identifies the project, task, role, native session, requested action, available access details, age, and status. **Allow once** applies to that single native request. **Allow future commands** opens a scope preview without submitting or saving anything. When the backend supplies a valid Project preview, **Project** is the recommended default and covers current and later verified engine-owned worktrees of that registered project; **Session** remains selectable for the exact native role session and worktree and is the fallback when only that preview is available. AgentPane asks for your confirmation before creating a reusable rule. **Deny** remains available, and no suggestion grants blanket agent access. Any provider- or app-originated permission suggestion must preserve these same choices.
+The **Needs you** tab identifies the project, task, role, native session, requested action, available access details, age, and status. **Allow once** applies to that single native request. **Allow matching commands in future…** opens a scope preview without submitting or saving anything. When the backend supplies a valid Project preview, **Project** is the recommended default and covers current and later verified engine-owned worktrees of that registered project; **Session** remains selectable for the exact native role session and worktree and is the fallback when only that preview is available. AgentPane asks for your confirmation before creating a reusable rule. **Deny** remains available, and no suggestion grants blanket agent access. Any provider- or app-originated permission suggestion must preserve these same choices.
 
 A reusable command-family rule identifies one stable, verified absolute or project-relative executable and covers all current and future arguments. Changed filenames, counts, flags, targets, and configuration values therefore do not require tiny new grants when the same executable family remains faithful. The preview shows the executable family, all-arguments coverage, provider and role, complete validated configuration binding, and either the registered Project boundary or exact Session worktree/native identity. The same generic matcher remains in place for every provider; there are no command-specific families. Compounds, redirects, substitutions, shell or interpreter wrappers, different executables, unsafe paths, and ambiguous input cannot inherit a reusable rule. A completely represented action outside the matcher may still receive exact one-time human review. Bare PATH names and shell builtins whose executable identity cannot be verified remain exact-once, deny, or faithful native-fallback decisions; denial never triggers automatic rewriting or rerouting. Saved rules remain bound to the complete validated configuration disclosed in the preview.
 

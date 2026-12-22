@@ -202,7 +202,7 @@ The run moves through **Agent work**, **Result** (the agent submitted a
 structured result and AgentPane waits for its processes to stop before capturing
 the worktree), **Checks** (only when checks were selected) and **Your review**.
 Each selected check is required. Review the exact command before choosing
-**Allow one check** or **Allow for this run**. **Deny** blocks that check.
+**Allow one check** or **Allow for this task run…**. **Deny** blocks that check.
 A failed check requires a new authorization to run again.
 The result panel shows the agent's summary and per-criterion evidence, labelled
 as the agent's own report. **Accept result** completes the task only when the
@@ -223,7 +223,7 @@ Inspect the entire file list before confirming. **Undo** is available only
 while the checkout and applied files still match. See
 [delivery limits and recovery](TASKDECK_LEDGER_DELIVERY.md#applying-a-result).
 
-Choose **Save copy…** outside your projects and AgentPane data to get a new
+Choose **Save project copy…** outside your projects and AgentPane data to get a new
 folder with the saved project under `Files` and a `Changes.json` record of the
 starting commit and removals. When the original Git history is unavailable,
 the record lists unverified absences separately and leaves the comparison
@@ -275,8 +275,7 @@ retired task label is not proof that a process stopped.
 ## Manager controls
 
 Choose the Manager as part of a TRIP team before work starts. Select a
-saved preset, **Current team** when available, or **Customize for this
-task**. Changes to a preset leave existing tasks and active sessions alone.
+saved preset, **Current team** when available, or **Customize team…**. Changes to a preset leave existing tasks and active sessions alone.
 
 Open the task and choose **Decisions** for pause and cancellation.
 **Pause now** and **Cancel task** affect the whole task. Wait for
@@ -314,7 +313,7 @@ changes → Apply run limits**. These controls stay in effect across restarts.
 - Allow one or two tasks at a time. Existing folder and service limits
   still apply. Lowering this setting leaves running work alone.
 - **Pause automatic starts** stops new automatic reservations.
-  **Hold new AgentPane builds and tests** also holds approved checks.
+  **Pause new builds and tests run by AgentPane** also holds approved checks.
   Running commands continue. Agents can still use their permitted tools.
 
 Open **While away** to compare current task states with the last departure
@@ -325,7 +324,7 @@ between them.
 
 ## Review requirement evidence
 
-On a task with a saved result, open **Overview → Evidence by requirement**.
+On a task with a saved result, open **Overview → Checks by requirement…**.
 A matching pass needs the same result files and selected checks, plus
 coverage that matches a single requirement exactly. If two requirements
 have identical wording, verify each separately. A claim in a report,
@@ -446,8 +445,7 @@ A supported, attributable provider failure places a durable hold on automatic wo
 role and lane. Claude may report subscription allowance rejection as `rate_limit`;
 that hook does not identify the quota or reset time. Rate-limit and overload
 failures use a 60-second app cooldown, not a provider reset or availability promise;
-other failure kinds require you to fix the cause and choose **Release provider
-hold** on the agent's session. The hold remains visible after the session exits.
+other failure kinds require you to fix the cause and choose **Lift AgentPane hold…** on the agent's session. The hold remains visible after the session exits.
 It does not turn into a generic coordinator-failure recovery item, and unrelated
 eligible work can continue.
 
@@ -537,10 +535,9 @@ a new plan, check selection, reviews and your approval.
 
 ## Task reports and documents
 
-Open a task and select **Reports**. **Workflow reports** contains the
-Single agent result or the current TRIP plan and reviews. **Generated
-documents** contains the files agents submitted. Check the role, date
-and revision when two files have the same name. Use **History →
+Open a task and select **Reports** to see the Single agent result or
+the current TRIP plan and reviews, along with submitted documents.
+Check the role, date and revision when two files have the same name. Use **History →
 Reports** for earlier runs. Select a report there to see just the documents
 submitted with it. A **Superseded** copy shows what the agent submitted at
 that point.
@@ -560,7 +557,7 @@ Choose **Save As…** and a new filename to export the source. AgentPane
 accepts `.md` or `.markdown` for Markdown and `.html` or `.htm` for HTML.
 It never replaces an existing file. Built-in reports also offer
 **Save HTML…**. After saving, use **Copy Path**,
-**Show in Finder** or **Open Externally** on that copy. Only open HTML
+**Show in Finder** or **Open copy in another app** on that copy. Only open HTML
 from a source you trust in another app.
 
 ### Attaching a report
@@ -804,7 +801,7 @@ ledger history nor approved notes or conversation excerpts. Put requirements
 in the task or approved plan. AgentPane does not import private CLI histories
 into this ledger. See [shared project history](TASKDECK_LEDGER_DELIVERY.md#shared-project-history).
 
-In **Context → Lesson delivery history**, check which role received a hint
+In **Context → Lesson delivery for this task**, check which role received a hint
 and why it matched. Use **Memory → Lessons** to verify evidence,
 compare results or withdraw a finding. See [Manage project memory](TASKDECK_LEDGER_DELIVERY.md#manage-project-memory).
 
@@ -838,7 +835,7 @@ approved revisions and preview the attachment. Choose **Save task notes…**.
 Return to the task to **Prepare and queue**. **Decisions → Task notes**
 stores comments separately from these attachments.
 
-A failed attachment leaves the draft available for correction. Attempt admission freezes the selected block atomically with the attempt. Rework inherits exact selectors; changed or unavailable evidence can hold continuation. For rework, Automation offers **Save notes for next run** and **Save and continue rework** with current parent/result/version checks. Automatic review settlement remains recorded while a knowledge hold prevents child creation or allowance consumption. Material knowledge changes invalidate TRIP plan-approval carry; freshness-only acknowledgement can preserve otherwise eligible carry.
+A failed attachment leaves the draft available for correction. Attempt admission freezes the selected block atomically with the attempt. Rework inherits exact selectors; changed or unavailable evidence can hold continuation. For rework, Automation offers **Save notes for next run** and **Save notes and start a new run…** with current parent/result/version checks. Automatic review settlement remains recorded while a knowledge hold prevents child creation or allowance consumption. Material knowledge changes invalidate TRIP plan-approval carry; freshness-only acknowledgement can preserve otherwise eligible carry.
 
 Conversation Start, Submit and Steer each require their own explicit selection and preview. Confirmation binds the original operation and input. Resume alone adds no knowledge. The displayed user message stays separate from its attachment; an uncertain operation retains its original identity and is not automatically resent.
 

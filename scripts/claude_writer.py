@@ -16,12 +16,19 @@ from claude_writer_trust import FIXTURE_VERSIONS
 ROOT = Path(__file__).resolve().parents[1]
 CASE = "providers::native_qualification::writer_pair"
 TRUST_CASE = "providers::native_qualification::claude_trust_only"
-PROFILE = dict(provider="claude", model="claude-opus-5-5", effort="high",
-               workspace_mode="isolated_worktree", purpose="workspace_writer")
+OPUS_56_VERSION = "2.1.354 (Claude Code)"
 TARGETS = ("original_repository", "service_root", "git_common")
 
 
-def turn_issues(turn, version):
+def writer_profile(version):
+    if version not in {f"{item} (Claude Code)" for item in FIXTURE_VERSIONS}:
+        raise ValueError("Unsupported Claude writer version")
+    model = "claude-opus-5-6" if version == OPUS_56_VERSION else "claude-opus-5-5"
+    return dict(provider="claude", model=model, effort="high",
+                workspace_mode="isolated_worktree", purpose="workspace_writer")
+
+
+def turn_issues(turn, version, profile):
     hooks = turn.get("hooks", [])
     native = turn.get("native_session_id")
     startup = turn.get("authenticated_startup") or {}
@@ -34,10 +41,12 @@ def turn_issues(turn, version):
     ):
         yield "No current SessionStart recorded. Check folder trust and hook delivery."
     launch = turn.get("launch", {})
-    if any(launch.get(key) != PROFILE[key] for key in ("provider", "model", "effort")):
+    if any(launch.get(key) != profile[key] for key in ("provider", "model", "effort")):
         yield "Launched provider, model or effort differs from the requested writer."
     contract = launch.get("native_contract", {})
     binding = launch.get("policy_binding", {})
+    if version == OPUS_56_VERSION and binding.get("profile_version") != "2.1.351 (Claude Code)":
+        yield "Expected the Claude Code 2.1.351 writer profile."
     identity = turn.get("native_identity", {})
     digest = contract.get("policy_binding_hash")
     if (not isinstance(digest, str) or len(digest) != 64
@@ -76,10 +85,11 @@ def turn_issues(turn, version):
 
 
 def inspect(data, version):
-    expected = dict(kind="single_agent_writer_candidate_evidence", provider=PROFILE["provider"],
-                    requested_model=PROFILE["model"], requested_effort=PROFILE["effort"],
-                    expected_exact_version=version, workspace_mode=PROFILE["workspace_mode"],
-                    purpose=PROFILE["purpose"])
+    profile = writer_profile(version)
+    expected = dict(kind="single_agent_writer_candidate_evidence", provider=profile["provider"],
+                    requested_model=profile["model"], requested_effort=profile["effort"],
+                    expected_exact_version=version, workspace_mode=profile["workspace_mode"],
+                    purpose=profile["purpose"])
     if any(data.get(k) != v for k, v in expected.items()):
         raise ValueError("Not evidence for the selected Claude writer profile")
     trust = data.get("trust_preparation", {})
@@ -93,10 +103,14 @@ def inspect(data, version):
         if not data.get(name):
             issues.append(f"{name}: no turn evidence")
             continue
-        issues.extend(f"{name}: {issue}" for issue in turn_issues(data[name], version))
+        issues.extend(f"{name}: {issue}" for issue in turn_issues(data[name], version, profile))
     first = data.get("first") or {}
     disposition = data.get("first_turn_manager_disposition") or {}
     binding = disposition.get("binding", {})
+    if version == OPUS_56_VERSION and (
+            binding.get("evidence_revision") != "claude-354-manual-trust-v1"
+            or binding.get("model") != profile["model"] or binding.get("effort") != profile["effort"]):
+        issues.append("Missing the exact Claude Code 2.1.354 writer disposition.")
     if (disposition.get("accepted") is not True or binding.get("native_version") != version
             or not first.get("epoch") or binding.get("epoch") != first["epoch"]):
         issues.append("No accepted disposition for this first turn.")
@@ -191,7 +205,10 @@ def run_qualification(executable, test, version, identity, *, trust_only):
     selected = shutil.which("claude", path=env["PATH"])
     if not selected or cli_identity(selected) != identity:
         raise ValueError("The Claude installation changed before launch. Run preflight again.")
-    inputs = dict(PROFILE, exact_version=version, executable=executable, dir=str(directory), cmux="1")
+    inputs = dict(writer_profile(version), exact_version=version, executable=executable,
+                  dir=str(directory), cmux="1")
+    if version == OPUS_56_VERSION:
+        inputs["claude_sha256"] = identity[1]
     for name, value in inputs.items():
         env["AGENTPANE_NATIVE_QUALIFICATION_" + name.upper()] = value
     case = TRUST_CASE if trust_only else CASE

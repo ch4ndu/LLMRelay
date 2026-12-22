@@ -6,8 +6,8 @@ These instructions are for contributors and anyone building a local package. To 
 
 ## Requirements and verification
 
-- macOS with Git.
-- Rust and Cargo 1.86.0.
+- macOS 12 or later with Git. Build separately on each target architecture.
+- Rust and Cargo 1.86.0. `rust-toolchain.toml` requests this exact version with rustfmt. Provision it before offline work. A rustup override takes precedence, so check `rustc --version` and `cargo --version` in the checkout.
 - Python 3 for the installed-workflow validator exercised by the contract suite.
 - Xcode Command Line Tools with Swift and the macOS SDK for the native workspace.
 
@@ -25,9 +25,17 @@ original_queue_`. Confirm that the intended tests actually ran.
 Use `./scripts/verify.sh --quick` for a broader development check. It covers
 project import, team selection, queue order, task-scoped access, review and permissions, provider
 compatibility, session control, recovery, the project ledger and saved changes.
-It includes the local terminal tests and type-checks Swift on macOS. It skips
+Quick and full verification both run `python3 -B scripts/test_provider_compatibility.py`. Quick verification includes the local terminal tests and type-checks Swift on macOS. It skips
 release compilation, live service installation and the full Rust suite.
 It cannot issue a release receipt.
+
+### Lesson timing
+
+The full script runs `trip_lesson_binds_only_the_reviewed_freeze_even_after_same_byte_repair`
+once by itself, then runs the remaining tests. This case rebuilds missing
+file evidence with Git under the real 100 ms deadline. Parallel Git work can
+consume that budget. To diagnose a failure, inspect the frozen selection
+before checking immediate recall. See [missing lessons](OPERATIONS.md#diagnosing-missing-lessons).
 
 ### Release verification
 
@@ -91,7 +99,7 @@ same name aside first. The image has no Developer ID signature or notarization.
 ## Check a Codex candidate locally
 
 This comparison is for maintainers preparing a release. For normal use,
-choose **Providers → Overview → Check again** in AgentPane. The service can
+choose **AI tools → Overview → Check again** in AgentPane. The service can
 [check an installed CLI](PROVIDER_COMPATIBILITY.md#check-an-installed-cli)
 without a separate baseline installation or a model request.
 
@@ -203,10 +211,20 @@ for snapshot verification, quarantine and interrupted restore.
 
 Both the ZIP and disk image include `AgentPane.app` with bundle identifier
 `com.agentpane.menu`. The app runs `AgentPane.app/Contents/Helpers/agentpane`.
-The ZIP also provides the same CLI as `bin/agentpane` and documentation under
-`share/agentpane/`. The `docs/` subdirectory keeps the same relative layout as this
-source tree so the README links work after extraction. Packaging also includes
-the research plan and third-party notices. Native compilation and static bundle
+The ZIP also provides the CLI as `bin/agentpane`. Both formats keep the
+README, selected user guides, MIT license, third-party notices and
+`licenses/index.json` with available dependency texts in `share/agentpane/`
+outside the app. References to source files, plans and qualification records
+appear as plain text in these copies. Consult the checkout for those records.
+Private plans and audits stay in the checkout.
+
+Run `./scripts/package.sh --check-materials` to stage these inputs temporarily
+and print their digest without publishing. Populate the locked Cargo cache
+first. The collector uses offline metadata for the target Mac. Inspect review
+flags and third-party permissions before distribution. The verification
+receipt binds the license and material digest as well as the source inputs.
+
+Native compilation and static bundle
 checks do not establish installed launchd behavior, login startup, notification
 delivery or cmux endpoint access; those require separate runtime acceptance.
 Local packaging does not grant release or publication authority.
@@ -224,17 +242,24 @@ Build and distribute the native app with its matching CLI. The service negotiate
 
 ## Claude writer diagnostic
 
-Run `python3 scripts/claude_writer.py --version 2.1.351 --preflight` to check
+Run `python3 scripts/claude_writer.py --version 2.1.354 --preflight` to check
 the exact installed Claude Code version, cmux connection, host build and
 test tools. This accepts any stable X.Y.Z version and makes no model call.
-It does not test sign-in or authorize a writer. Trust, paid and saved evidence
-checks support 2.1.346, 2.1.347, 2.1.351 and 2.1.352. The diagnostic defaults to
-2.1.346. Specify the exact version for every step, including offline checks.
+It does not test sign-in or authorize a writer. Trust, paid and offline diagnostic modes accept
+2.1.346, 2.1.347, 2.1.351, 2.1.352 and 2.1.354. The default is 2.1.346. Specify the exact version for every step, including offline checks.
 If cmux puts a launcher first in PATH, pass `--candidate ~/.local/bin/claude`
 for preflight, trust and paid runs. Both turns must use the same executable.
 
+For the Apple Silicon candidate, use `--version 2.1.354` throughout. The
+writer diagnostic requests `claude-opus-5-6` at High with the 2.1.351 policy.
+Only the 2.1.354 diagnostic queues its disposable task through the current
+probe command. It replaces the task instructions for the writer test and
+leaves the admission pending. Earlier versions use Opus 5.5 and can stop
+before submission because their old fixtures lack the queue receipt.
+Historical evidence remains readable. An offline check never approves a release.
+
 With authorization for one paid initial turn and one retained resume, run
-`python3 scripts/claude_writer.py --version 2.1.351 --run-paid`. It repeats
+`python3 scripts/claude_writer.py --version 2.1.354 --run-paid`. It repeats
 preflight, creates a disposable repository and opens **Claude writer · trust**
 in cmux. Review the repository shown there. This restricted CLI receives no
 model prompt or role credential and has no tools. It waits up to 30 minutes
@@ -257,7 +282,7 @@ the request count and tool names. Missing request records or an advertised
 MCP tool block further progress even if the writer never called that tool.
 
 For a standalone rehearsal, run
-`python3 scripts/claude_writer.py --version 2.1.351 --test-trust`.
+`python3 scripts/claude_writer.py --version 2.1.354 --test-trust`.
 This only runs preparation in a separate disposable repository.
 It cannot start a writer or carry trust over to another run.
 
@@ -267,7 +292,7 @@ seconds. Resume requires an independently inspected first turn. Keep the
 private files under the printed `.local/claude-writer-*/` directory.
 
 For read-only diagnosis, run
-`python3 scripts/claude_writer.py --version 2.1.351 --check <path-to-writer-evidence.json>`.
+`python3 scripts/claude_writer.py --version 2.1.354 --check <path-to-writer-evidence.json>`.
 It cross-checks each turn's startup hook, launch profile, policy binding and
 tool inventory. It also compares identities across turns and matches the
 final report to the resumed invocation and epoch.

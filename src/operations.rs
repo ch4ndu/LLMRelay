@@ -140,6 +140,17 @@ enum BrowserLaunchDispatch {
     Existing(serde_json::Value),
 }
 
+pub(crate) enum ReworkSource {
+    HumanReceipt,
+    Coordinator,
+}
+
+pub(crate) enum ReworkPreparation {
+    Deferred,
+    Materialized,
+    Held(serde_json::Value),
+}
+
 const MAX_RESTART_SELECTION: usize = 200;
 const MAX_RESTART_BATCH: usize = 4;
 
@@ -1842,14 +1853,15 @@ impl Application {
                 }));
                 continue;
             }
-            let result = RestartCandidateResult::parse(&raw_result).with_context(|| {
-                format!("restart candidate {session} has invalid durable accounting")
-            })?;
+            // Ordinary ineligibility is an omission. Invalid accounting makes the
+            // entire batch unsafe, including any earlier selections in this transaction.
+            let invalid = || {
+                format!("No sessions were queued by this request. Restart candidate {session} has invalid durable accounting. Review its recovery details before retrying Resume eligible.")
+            };
+            let result = RestartCandidateResult::parse(&raw_result).with_context(invalid)?;
             result
                 .validate_candidate_state(&state, &session)
-                .with_context(|| {
-                    format!("restart candidate {session} has invalid durable accounting")
-                })?;
+                .with_context(invalid)?;
             if let Some(batch) = result.restart.active_batch() {
                 omitted.push(session.clone());
                 outcomes.push(serde_json::json!({
@@ -5591,6 +5603,17 @@ impl Application {
     }
 
     pub(crate) fn prepare_rework(&self, attempt_id: &str) -> Result<bool> {
+        Ok(matches!(
+            self.prepare_rework_from(attempt_id, ReworkSource::HumanReceipt)?,
+            ReworkPreparation::Materialized
+        ))
+    }
+
+    pub(crate) fn prepare_rework_from(
+        &self,
+        attempt_id: &str,
+        source: ReworkSource,
+    ) -> Result<ReworkPreparation> {
         use rusqlite::params;
         let _rework_guard = self.rework_control_guard()?;
         let (intent, parent, task, identity, snapshot, intent_state, prior_result): (
@@ -5603,6 +5626,10 @@ impl Application {
             Option<String>,
         ) = {
             let connection = self.store.lock()?;
+            // A replayed human receipt reaches this boundary without coordinator selection.
+            if crate::coordinator::coordinator_hold_open(&connection, attempt_id)? {
+                return Ok(ReworkPreparation::Deferred);
+            }
             connection.query_row(
                 "SELECT ri.id,ri.parent_attempt_id,a.task_id,p.repository_identity,ri.snapshot_id,ri.state,ri.result_json
                  FROM rework_intents ri JOIN attempts a ON a.id=ri.new_attempt_id
@@ -5632,8 +5659,8 @@ impl Application {
             }
         }
         match intent_state.as_str() {
-            "completed" => return Ok(true),
-            "cancelled" | "paused" => return Ok(false),
+            "completed" => return Ok(ReworkPreparation::Materialized),
+            "cancelled" | "paused" => return Ok(ReworkPreparation::Deferred),
             "recovery_required" => {
                 let reason = prior_result
                     .as_deref()
@@ -5641,6 +5668,10 @@ impl Application {
                     .and_then(|value| value.get("reason")?.as_str().map(str::to_owned))
                     .unwrap_or_else(|| "rework materialization requires recovery".to_owned());
                 bail!("rework workspace outcome requires recovery: {reason}")
+            }
+            // Only the coordinator may renew an interrupted reservation.
+            "materializing" if matches!(source, ReworkSource::HumanReceipt) => {
+                return Ok(ReworkPreparation::Deferred);
             }
             "reserved" | "materializing" => {}
             state => bail!("rework intent has unsupported state {state}"),
@@ -5689,16 +5720,19 @@ impl Application {
             )?
         };
         let now = chrono::Utc::now().to_rfc3339();
-        {
+        let (claim, workspace): (String, String) = {
             let mut connection = self.store.lock()?;
             let transaction =
                 connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            if crate::coordinator::coordinator_hold_open(&transaction, attempt_id)? {
+                return Ok(ReworkPreparation::Deferred);
+            }
             if let Err(error) = self
                 .store
                 .require_schedule_preparation_in(&transaction, attempt_id)
             {
                 if error.is::<crate::review::SingleAgentReviewDeferred>() {
-                    return Ok(false);
+                    return Ok(ReworkPreparation::Deferred);
                 }
                 // A reserved intent has not touched the filesystem. Interrupted
                 // materialization retains its files and the parent's claim for recovery.
@@ -5733,13 +5767,16 @@ impl Application {
             // Nothing is created on disk and no claim moves until every parent
             // role is proven quiescent; until then the lineage stays reserved.
             if rework_parent_blocker(&transaction, &parent)?.is_some() {
-                return Ok(false);
+                return Ok(ReworkPreparation::Deferred);
             }
             let reserved = transaction.execute(
                 "UPDATE rework_intents SET state='materializing',updated_at=?1
-                 WHERE id=?2 AND state IN ('reserved','materializing')
+                 WHERE id=?2 AND state=?7
+                   AND new_attempt_id=?3 AND parent_attempt_id=?4 AND snapshot_id=?5
                    AND EXISTS(SELECT 1 FROM attempts a JOIN tasks t ON t.id=a.task_id
+                     JOIN attempts p ON p.id=a.parent_attempt_id AND p.task_id=t.id
                      WHERE a.id=?3 AND a.status='materialization_pending'
+                       AND p.id=?4 AND p.status='rework_staging' AND t.id=?6
                        AND t.lifecycle='in_progress' AND t.attention='none')
                    AND NOT EXISTS(SELECT 1 FROM controls c WHERE c.attempt_id=?3
                      AND c.state IN ('requested','draining')
@@ -5747,17 +5784,33 @@ impl Application {
                    AND NOT EXISTS(SELECT 1 FROM controls c WHERE c.attempt_id=?3
                      AND c.kind IN ('manager_stop','manager_change')
                      AND c.state NOT IN ('finished','cancelled','superseded','rejected'))",
-                params![now, intent, attempt_id],
+                params![
+                    now,
+                    intent,
+                    attempt_id,
+                    parent,
+                    snapshot,
+                    task,
+                    intent_state
+                ],
             )?;
             if reserved != 1 {
-                return Ok(false);
+                return Ok(ReworkPreparation::Deferred);
             }
             if borrowed {
                 crate::workflow::validate_workspace_checkout(&transaction, &task, &child_policy)?;
             }
             transaction.execute("INSERT OR IGNORE INTO workspaces(id,attempt_id,repository_identity,path,base_revision,worktree_head,policy_json,state,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?5,?6,'reserved',?7,?7)",params![workspace_id,attempt_id,identity,destination.to_string_lossy(),base,child_policy.to_string(),now])?;
+            let owners = transaction.query_row(
+                "SELECT c.id,w.id FROM claims c JOIN workspaces w ON w.repository_identity=c.repository_identity
+                 WHERE c.attempt_id=?1 AND c.task_id=?2 AND c.state='running'
+                   AND w.attempt_id=?3 AND w.state='reserved' AND w.path=?4 AND w.repository_identity=?5",
+                params![parent, task, attempt_id, destination.to_string_lossy(), identity],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
             transaction.commit()?;
-        }
+            owners
+        };
         let materialized = if borrowed || destination.exists() {
             self.reviews.verify_rework_source(&intent, &destination)
         } else {
@@ -5824,20 +5877,60 @@ impl Application {
         };
         if let Err(error) = materialized {
             let reason = format!("TRIP policy materialization failed: {error:#}");
-            let now = chrono::Utc::now().to_rfc3339();
-            let connection = self.store.lock()?;
-            connection.execute(
-                "UPDATE rework_intents SET state='recovery_required',result_json=?1,updated_at=?2 WHERE id=?3",
-                params![serde_json::json!({"reason":reason}).to_string(),now,intent],
-            )?;
-            connection.execute(
-                "UPDATE attempts SET status='needs_recovery',updated_at=?1 WHERE id=?2",
-                params![now, attempt_id],
-            )?;
-            connection.execute(
-                "UPDATE tasks SET attention='needs_recovery',updated_at=?1 WHERE id=?2",
-                params![now, task],
-            )?;
+            let mut connection = self.store.lock()?;
+            let tx =
+                connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let binding = serde_json::json!({
+                "intent":intent, "parent":parent, "snapshot":snapshot, "task":task,
+                "claim":claim, "workspace":workspace, "reservation":now,
+                "repository":identity, "destination":destination
+            });
+            if !policy_failure_owned(&tx, attempt_id, &binding)? {
+                bail!("Rework ownership changed before policy failure could be recorded")
+            }
+            let now = Utc::now().to_rfc3339();
+            let record = (|| -> Result<()> {
+                if tx.execute(
+                    "UPDATE rework_intents SET state='recovery_required',result_json=?1,updated_at=?2
+                     WHERE id=?3 AND new_attempt_id=?4 AND state='materializing'",
+                    params![serde_json::json!({"reason":reason}).to_string(),now,intent,attempt_id],
+                )? != 1
+                    || tx.execute(
+                        "UPDATE attempts SET status='needs_recovery',updated_at=?1
+                         WHERE id=?2 AND task_id=?3 AND status='materialization_pending'",
+                        params![now, attempt_id, task],
+                    )? != 1
+                    || tx.execute(
+                        "UPDATE tasks SET attention='needs_recovery',updated_at=?1
+                         WHERE id=?2 AND lifecycle='in_progress' AND attention='none'",
+                        params![now, task],
+                    )? != 1
+                {
+                    bail!("Rework changed while recording policy failure")
+                }
+                Ok(())
+            })();
+            if let Err(error) = record {
+                tx.rollback()?;
+                // Hold publication reacquires the store. Keep rework admission locked
+                // until the decision is durable for either caller.
+                drop(connection);
+                let failure = crate::coordinator::subject_failure(
+                    error.context(reason),
+                    attempt_id,
+                    crate::coordinator::SubjectStep::ReworkMaterialization,
+                    StepEffect::Possible,
+                    serde_json::json!({"policy_write_rollback":binding}),
+                );
+                if matches!(source, ReworkSource::HumanReceipt) {
+                    let message = format!("{failure:#}");
+                    crate::coordinator::hold_failed_subject(self, failure)?;
+                    bail!("{message}")
+                }
+                return crate::coordinator::hold_failed_subject(self, failure)
+                    .map(ReworkPreparation::Held);
+            }
+            tx.commit()?;
             bail!("{reason}")
         }
         let lessons = crate::ledger::prepare_lessons(
@@ -5848,6 +5941,9 @@ impl Application {
         let mut connection = self.store.lock()?;
         let transaction =
             connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if crate::coordinator::coordinator_hold_open(&transaction, attempt_id)? {
+            return Ok(ReworkPreparation::Deferred);
+        }
         let finished = chrono::Utc::now().to_rfc3339();
         if borrowed {
             crate::workflow::validate_workspace_checkout(&transaction, &task, &child_policy)?;
@@ -5907,7 +6003,7 @@ impl Application {
             .require_schedule_preparation_in(&transaction, attempt_id)
         {
             if error.is::<crate::review::SingleAgentReviewDeferred>() {
-                return Ok(false);
+                return Ok(ReworkPreparation::Deferred);
             }
             transaction.execute(
                 "UPDATE rework_intents SET state='recovery_required',result_json=?1,updated_at=?2 WHERE id=?3 AND state='materializing'",
@@ -5923,7 +6019,7 @@ impl Application {
             return Err(error.context("Scheduled repair publication was fenced; materialized files and the parent claim were retained"));
         }
         if !eligible {
-            return Ok(false);
+            return Ok(ReworkPreparation::Deferred);
         }
         let workspace_changed = transaction.execute(
             "UPDATE workspaces SET state='ready',updated_at=?1 WHERE attempt_id=?2 AND state='reserved'",
@@ -5978,7 +6074,7 @@ impl Application {
         )?;
         crate::ledger::publish_lessons(&transaction, attempt_id, lessons.as_ref())?;
         transaction.commit()?;
-        Ok(true)
+        Ok(ReworkPreparation::Materialized)
     }
 }
 
@@ -6057,6 +6153,47 @@ pub(crate) fn require_schedule_member_effects_quiescent_in(
         }
     }
     Ok(())
+}
+
+pub(crate) fn policy_failure_owned(
+    connection: &rusqlite::Connection,
+    child: &str,
+    binding: &serde_json::Value,
+) -> Result<bool> {
+    let Some(parent) = binding["parent"].as_str() else {
+        return Ok(false);
+    };
+    let owned: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM rework_intents ri
+         JOIN attempts a ON a.id=ri.new_attempt_id AND a.parent_attempt_id=ri.parent_attempt_id
+         JOIN attempts p ON p.id=a.parent_attempt_id AND p.task_id=a.task_id
+         JOIN tasks t ON t.id=a.task_id
+         JOIN claims cl ON cl.attempt_id=p.id AND cl.task_id=t.id AND cl.state='running'
+         JOIN workspaces w ON w.attempt_id=a.id AND w.repository_identity=cl.repository_identity
+         WHERE a.id=?1 AND p.id=?2 AND ri.id=?3 AND ri.snapshot_id=?4 AND t.id=?5
+           AND w.repository_identity=?6 AND w.path=?7 AND ri.updated_at=?8
+           AND cl.id=?9 AND w.id=?10
+           AND EXISTS(SELECT 1 FROM snapshots s WHERE s.id=ri.snapshot_id AND s.attempt_id=p.id AND s.complete=1)
+           AND NOT EXISTS(SELECT 1 FROM recovery_records r WHERE r.attempt_id=a.id
+             AND r.state='attention_required' AND COALESCE(json_extract(r.detail_json,'$.kind'),'')!='coordinator_failure')
+           AND ri.state='materializing' AND a.status='materialization_pending'
+           AND p.status='rework_staging' AND w.state='reserved'
+           AND t.lifecycle='in_progress' AND t.attention='none' AND t.archived_at IS NULL
+           AND NOT EXISTS(SELECT 1 FROM claims WHERE attempt_id=a.id)
+           AND NOT EXISTS(SELECT 1 FROM role_generations WHERE attempt_id=a.id)
+           AND NOT EXISTS(SELECT 1 FROM controls c WHERE c.attempt_id=a.id AND
+             ((c.kind IN ('pause_now','pause_after_role','cancel') AND c.state IN ('requested','draining'))
+              OR (c.kind IN ('manager_stop','manager_change')
+                AND c.state NOT IN ('finished','cancelled','superseded','rejected')))))",
+        rusqlite::params![
+            child, parent, binding["intent"].as_str(), binding["snapshot"].as_str(),
+            binding["task"].as_str(), binding["repository"].as_str(),
+            binding["destination"].as_str(), binding["reservation"].as_str(),
+            binding["claim"].as_str(), binding["workspace"].as_str()
+        ],
+        |row| row.get(0),
+    )?;
+    Ok(owned && rework_parent_blocker(connection, parent)?.is_none())
 }
 
 fn rework_parent_blocker(
@@ -7026,12 +7163,46 @@ impl Application {
     }
 
     fn settle_main_checkout_verification(&self) -> Result<Option<serde_json::Value>> {
-        use rusqlite::{params, OptionalExtension};
-        let pending: Option<(String,String,String)> = self.store.lock()?.query_row("SELECT c.id,c.attempt_id,c.payload_json FROM controls c
-            JOIN workspaces w ON w.attempt_id=c.attempt_id AND w.state='ready' WHERE c.kind='main_checkout_verify'
+        // A held check may still need to stop. It cannot take priority over other checks.
+        let pending = {
+            let connection = self.store.lock()?;
+            let mut statement = connection.prepare(
+                "SELECT c.id,c.attempt_id,c.payload_json,r.id,c.state='native_requested'
+            FROM controls c
+            JOIN workspaces w ON w.attempt_id=c.attempt_id AND w.state='ready'
+            LEFT JOIN recovery_records r ON r.attempt_id=c.attempt_id AND r.state='attention_required'
+              AND json_extract(r.detail_json,'$.kind')='coordinator_failure'
+              AND json_extract(r.detail_json,'$.operation')='main_verification'
+              AND json_extract(r.detail_json,'$.causal_identity.control_id')=c.id
+            WHERE c.kind='main_checkout_verify' AND (r.id IS NULL
+              OR CASE WHEN c.state IN ('native_requested','native_running','native_stopping','awaiting_native_evidence')
+                AND json_valid(c.payload_json)
+                THEN (c.state!='native_requested' OR (
+                    json_type(c.payload_json,'$.qualification_contract') IS NULL
+                    AND json_extract(c.payload_json,'$.phase')='first'
+                    AND (json_type(c.payload_json,'$.turns_reserved') IS NULL OR
+                      (json_type(c.payload_json,'$.turns_reserved')='integer'
+                       AND json_extract(c.payload_json,'$.turns_reserved')=0))
+                    AND json_type(c.payload_json,'$.session_id') IS NULL
+                    AND json_type(c.payload_json,'$.role_generation_id') IS NULL
+                    AND json_type(c.payload_json,'$.transcript_epoch') IS NULL
+                    AND json_type(c.payload_json,'$.launch_reservation') IS NULL
+                    AND r.session_id IS NULL
+                    AND json_extract(r.detail_json,'$.task_id')=json_extract(c.payload_json,'$.task_id')
+                    AND NOT EXISTS(SELECT 1 FROM launch_permits p WHERE p.attempt_id=c.attempt_id
+                      AND p.role=json_extract(c.payload_json,'$.actor') AND p.state='issued')
+                    AND NOT EXISTS(SELECT 1 FROM role_generations g WHERE g.attempt_id=c.attempt_id
+                      AND g.role=json_extract(c.payload_json,'$.actor')
+                      AND g.status IN ('launch_reserved','running','stopping'))))
+                  AND ((c.state!='awaiting_native_evidence' AND json_extract(c.payload_json,'$.deadline_at')<=?1)
+                  OR EXISTS(SELECT 1 FROM controls stop WHERE stop.attempt_id=c.attempt_id
+                    AND stop.kind IN ('cancel','pause_now','pause_after_role') AND stop.state IN ('requested','draining'))
+                  OR EXISTS(SELECT 1 FROM attempts a JOIN tasks t ON t.id=a.task_id
+                    WHERE a.id=c.attempt_id AND t.lifecycle='cancelled'))
+                ELSE 0 END)
             AND (c.state IN ('native_requested','native_running','native_stopping')
-              OR (c.state IN ('awaiting_native_evidence','finished')
-                AND json_extract(c.payload_json,'$.publish_functional')=1
+              OR CASE WHEN c.state IN ('awaiting_native_evidence','finished') AND json_valid(c.payload_json)
+                THEN json_extract(c.payload_json,'$.publish_functional')=1
                 AND json_extract(c.payload_json,'$.qualification_contract')='functional-v2'
                 AND json_type(c.payload_json,'$.publication_error') IS NULL
                 AND json_type(c.payload_json,'$.artifact_cleanup_error') IS NULL
@@ -7039,17 +7210,80 @@ impl Application {
                 AND json_type(c.payload_json,'$.coding_started') IS NULL
                 AND EXISTS(SELECT 1 FROM attempts a JOIN tasks t ON t.id=a.task_id
                            WHERE a.id=c.attempt_id AND a.status='needs_input'
-                             AND t.lifecycle='in_progress' AND t.attention='needs_input'))
+                             AND t.lifecycle='in_progress' AND t.attention='needs_input') ELSE 0 END
               OR (c.state='awaiting_native_evidence' AND (EXISTS(SELECT 1 FROM attempts a JOIN tasks t ON t.id=a.task_id
                   WHERE a.id=c.attempt_id AND t.lifecycle='cancelled')
                 OR EXISTS(SELECT 1 FROM controls stop WHERE stop.attempt_id=c.attempt_id
                   AND stop.kind IN ('cancel','pause_now','pause_after_role') AND stop.state IN ('requested','draining')))))
-            ORDER BY c.created_at,c.rowid LIMIT 1",
-            [], |row|Ok((row.get(0)?,row.get(1)?,row.get(2)?))).optional()?;
-        let Some((control, attempt, json)) = pending else {
-            return Ok(None);
+            ORDER BY r.id IS NOT NULL,c.created_at,c.rowid",
+            )?;
+            let mut rows = statement.query([Utc::now().to_rfc3339()])?;
+            let mut selected = Vec::new();
+            while let Some(row) = rows.next()? {
+                let attempt: String = row.get(1)?;
+                let hold: Option<String> = row.get(3)?;
+                let prelaunch: bool = row.get(4)?;
+                if prelaunch
+                    && hold.is_some()
+                    && !crate::workflow::unsettled_effects(&connection, &attempt)?.is_empty()
+                {
+                    continue;
+                }
+                let control: String = row.get(0)?;
+                let payload: String = row.get(2)?;
+                let held = hold.is_some();
+                selected.push((control, attempt, payload, hold));
+                if !held {
+                    break;
+                }
+            }
+            selected
         };
-        let mut payload: serde_json::Value = serde_json::from_str(&json)?;
+        let mut first_wait = None;
+        for (control, attempt, json, hold) in pending {
+            let error = match self.settle_main_control(&control, &attempt, &json, hold.as_deref()) {
+                Ok(Some(action)) if hold.is_some() && action["action"] == "waiting" => {
+                    first_wait.get_or_insert(action);
+                    continue;
+                }
+                Ok(Some(action)) => return Ok(Some(action)),
+                Ok(None) => continue,
+                Err(error) => error,
+            };
+            if crate::coordinator::shared_infrastructure_failure(&error)
+                || error.is::<rusqlite::Error>()
+            {
+                return Err(error);
+            }
+            // An unresolved turn keeps its existing hold. Another held
+            // verification may still have a provable stop on this tick.
+            if hold.is_some() {
+                continue;
+            }
+            return crate::coordinator::hold_failed_subject(
+                self,
+                crate::coordinator::subject_failure(
+                    error,
+                    &attempt,
+                    crate::coordinator::SubjectStep::MainVerification,
+                    StepEffect::Possible,
+                    serde_json::json!({"control_id":control}),
+                ),
+            )
+            .map(|held| (held["recorded"] == true).then_some(held));
+        }
+        Ok(first_wait)
+    }
+
+    fn settle_main_control(
+        &self,
+        control: &str,
+        attempt: &str,
+        json: &str,
+        hold: Option<&str>,
+    ) -> Result<Option<serde_json::Value>> {
+        use rusqlite::params;
+        let mut payload: serde_json::Value = serde_json::from_str(json)?;
         let functional = crate::domain::QualificationContract::from_record(&payload)
             .map_err(anyhow::Error::msg)?
             == crate::domain::QualificationContract::FunctionalV2;
@@ -7078,22 +7312,85 @@ impl Application {
         let expired = payload["deadline_at"]
             .as_str()
             .is_none_or(|deadline| deadline <= Utc::now().to_rfc3339().as_str());
-        let cancelled: bool=self.store.lock()?.query_row("SELECT t.lifecycle='cancelled' OR EXISTS(SELECT 1 FROM controls WHERE attempt_id=?1
-            AND kind IN ('cancel','pause_now','pause_after_role') AND state IN ('requested','draining')) FROM tasks t WHERE t.id=?2",
-            params![attempt,task], |row|row.get(0))?;
+        let current = |connection: &rusqlite::Connection| -> Result<(String, bool)> {
+            connection.query_row(
+                "SELECT c.state,t.lifecycle='cancelled' OR EXISTS(SELECT 1 FROM controls stop
+               WHERE stop.attempt_id=c.attempt_id AND stop.kind IN ('cancel','pause_now','pause_after_role')
+                 AND stop.state IN ('requested','draining'))
+             FROM controls c JOIN attempts a ON a.id=c.attempt_id JOIN tasks t ON t.id=a.task_id
+             WHERE c.id=?1 AND a.id=?2 AND t.id=?3 AND c.kind='main_checkout_verify'
+               AND c.payload_json=?4",
+                params![control, attempt, task, json],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            ).optional()?.context("The Main verification task or control changed. Review its current reservation.")
+        };
         let turns = payload["turns_reserved"].as_u64().unwrap_or(0);
-        let check_state: String = self.store.lock()?.query_row(
-            "SELECT state FROM controls WHERE id=?1",
-            params![control],
-            |row| row.get(0),
-        )?;
+        if let Some(recovery) = hold.filter(|_| turns == 0) {
+            // A withdrawn stop must never turn this settlement into a fresh launch.
+            let mut connection = self.store.lock()?;
+            let tx =
+                connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let (state, cancelled) = current(&tx)?;
+            if state != "native_requested"
+                || (!expired && !cancelled)
+                || !crate::workflow::unsettled_effects(&tx, attempt)?.is_empty()
+            {
+                return Ok(None);
+            }
+            let now = Utc::now().to_rfc3339();
+            if tx.execute(
+                "UPDATE controls SET state='cancelled',updated_at=?1
+                 WHERE id=?2 AND attempt_id=?3 AND kind='main_checkout_verify'
+                   AND state='native_requested' AND payload_json=?4
+                   AND NOT EXISTS(SELECT 1 FROM launch_permits WHERE attempt_id=?3
+                     AND role=?5 AND state='issued')
+                   AND NOT EXISTS(SELECT 1 FROM role_generations WHERE attempt_id=?3
+                     AND role=?5 AND status IN ('launch_reserved','running','stopping'))",
+                params![now, control, attempt, json, actor],
+            )? != 1
+                || tx.execute(
+                    "UPDATE recovery_records SET state='resolved_retry',resolved_at=?1,updated_at=?1,
+                       detail_json=json_set(detail_json,'$.resolution',
+                         json_object('decision','subject_outcome','outcome','main_verification_not_started'))
+                     WHERE id=?2 AND attempt_id=?3 AND session_id IS NULL AND state='attention_required'
+                       AND json_extract(detail_json,'$.task_id')=?4
+                       AND json_extract(detail_json,'$.kind')='coordinator_failure'
+                       AND json_extract(detail_json,'$.operation')='main_verification'
+                       AND json_extract(detail_json,'$.causal_identity.control_id')=?5",
+                    params![now, recovery, attempt, task, control],
+                )? != 1
+            {
+                return Ok(None);
+            }
+            tx.execute(
+                "UPDATE tasks SET version=version+1,updated_at=?1 WHERE id=?2",
+                params![now, task],
+            )?;
+            tx.commit()?;
+            return Ok(Some(serde_json::json!({
+                "action":"main_verification_not_started","control_id":control,"expired":expired,
+                "retry_started":false,"success_proof":false
+            })));
+        }
+        let (check_state, cancelled) = {
+            let connection = self.store.lock()?;
+            current(&connection)?
+        };
+        if hold.is_some() && !cancelled && (!expired || check_state == "awaiting_native_evidence") {
+            return Ok(None);
+        }
         if check_state == "finished" || (check_state == "awaiting_native_evidence" && !cancelled) {
             // Resume only the local publication after an interrupted commit.
             // Never dispatch another turn from a completed check.
             if functional && payload["publish_functional"] == true && !cancelled {
-                return self.settle_requested_main_publication(&control, &payload);
+                return self.settle_requested_main_publication(control, &payload);
             }
             return Ok(None);
+        }
+        if (turns == 0) != (check_state == "native_requested") {
+            bail!(
+                "Main verification turn count and reservation disagree. Review the current check."
+            )
         }
         if turns == 0 && !expired && !cancelled {
             let started = (|| -> Result<serde_json::Value> {
@@ -7104,12 +7401,12 @@ impl Application {
                         bail!("Main verification already attempted preparation; inspect this verification before starting a new one")
                     }
                     self.store.preflight_main_verification(
-                        &attempt,
+                        attempt,
                         actor.parse().map_err(|error: String| anyhow!(error))?,
                     )?;
                 }
                 let root = self
-                    .checkout_scope(&attempt)?
+                    .checkout_scope(attempt)?
                     .ok_or_else(|| anyhow!("Verification lost Main scope"))?;
                 if functional {
                     payload["scope"] = root.clone();
@@ -7239,11 +7536,11 @@ impl Application {
                 connection.execute("UPDATE tasks SET attention='none' WHERE id=?1 AND attention IN ('paused','needs_input')",params![task])?;
                 drop(connection);
                 let launch = if actor == "single_agent" {
-                    self.launch_single_agent_turn(&attempt, None, Some(&prompt), None, true)?
+                    self.launch_single_agent_turn(attempt, None, Some(&prompt), None, true)?
                 } else {
                     let role = actor.parse().map_err(|error: String| anyhow!(error))?;
                     let launched = if functional {
-                        let context = self.store.role_launch_context(&attempt, role)?;
+                        let context = self.store.role_launch_context(attempt, role)?;
                         payload["launch_reservation"] = serde_json::json!({"session_id":context.session_id,
                         "role_generation_id":context.role_generation_id,"transcript_epoch":context.transcript_epoch,
                         "permit_id":context.permit_id});
@@ -7254,23 +7551,26 @@ impl Application {
                         bail!("Main launch preparation lost its current control ownership")
                     }
                         self.dispatch_context(
-                            &attempt, role, &prompt, None, context, None, None, None,
+                            attempt, role, &prompt, None, context, None, None, None,
                         )?
                     } else {
-                        self.dispatch_role(&attempt, role, &prompt, None)?
+                        self.dispatch_role(attempt, role, &prompt, None)?
                     };
                     serde_json::to_value(launched)?
                 };
-                self.hold_main_verification(&control, &attempt, &task)?;
+                self.hold_main_verification(control, attempt, &task)?;
                 Ok(
                     serde_json::json!({"action":"main_verification_started","control_id":control,"launch":launch}),
                 )
             })();
             return match started {
                 Ok(result) => Ok(Some(result)),
+                Err(error) if crate::coordinator::shared_infrastructure_failure(&error) => {
+                    Err(error)
+                }
                 Err(error) if functional => self
                     .settle_main_verification_launch_failure(
-                        &control, &attempt, &task, &payload, &error,
+                        control, attempt, &task, &payload, &error,
                     )
                     .map(Some),
                 Err(error) => Err(error),
@@ -7279,7 +7579,7 @@ impl Application {
         if turns == 0 {
             self.store.lock()?.execute("UPDATE controls SET state='cancelled',updated_at=?1 WHERE id=?2 AND state='native_requested'",params![Utc::now().to_rfc3339(),control])?;
             if functional {
-                let _ = self.cleanup_terminal_main_artifacts(&control, &payload)?;
+                let _ = self.cleanup_terminal_main_artifacts(control, &payload)?;
             }
             return Ok(Some(
                 serde_json::json!({"action":"main_verification_not_started","expired":expired,"control_id":control}),
@@ -7290,55 +7590,89 @@ impl Application {
             .ok_or_else(|| anyhow!("Verification reservation lost its session"))?
             .to_owned();
         self.supervisor.reconcile()?;
-        let record = self.store.session_json(&session)?;
+        let record = match self.store.session_json(&session) {
+            Err(error)
+                if matches!(
+                    error.downcast_ref::<rusqlite::Error>(),
+                    Some(rusqlite::Error::QueryReturnedNoRows)
+                ) =>
+            {
+                bail!("Main verification lost its session. Review the recorded reservation.")
+            }
+            result => result?,
+        };
+        if record["attempt_id"] != attempt || record["task_id"] != task || record["role"] != actor {
+            bail!("Main verification no longer owns this task, attempt and role. Review the recorded session.")
+        }
+        let settle_turn = |reason: Option<&str>, nondelivery: bool, payload: &serde_json::Value| {
+            let reason = reason.map(|text| {
+                text.replace(&nonce, "[redacted]")
+                    .chars()
+                    .take(4096)
+                    .collect::<String>()
+            });
+            let restored_epoch = if nondelivery {
+                Some(
+                    record["transcript_epoch"]
+                        .as_str()
+                        .context("Missing restored Main epoch")?,
+                )
+            } else {
+                None
+            };
+            let Some(outcome) = self.store.settle_main_verification_turn(
+                control,
+                attempt,
+                &check_state,
+                json,
+                reason.as_deref(),
+                restored_epoch,
+            )?
+            else {
+                bail!("Main verification no longer owns the recorded turn. Review the current session.")
+            };
+            if functional {
+                let _ = self.cleanup_terminal_main_artifacts(control, payload)?;
+            }
+            if matches!(outcome, crate::store::MainTurnOutcome::Stopped) {
+                return Ok(Some(serde_json::json!({
+                    "action":"main_verification_stopped","expired":expired,"session_id":session,
+                    "control_id":control,"retry_started":false,"success_proof":false,
+                    "proven_nondelivery":nondelivery
+                })));
+            }
+            Ok(Some(serde_json::json!({
+                "action":"main_verification_failed","control_id":control,"session_id":session,
+                "retry_started":false,"success_proof":false,"reason":reason,
+                "proven_nondelivery":nondelivery,
+                "message":"Prepare fresh Main verification after correcting the evidence. No retry or publication was started."
+            })))
+        };
         if record["transcript_epoch"] != payload["transcript_epoch"]
             || record["role_generation_id"] != payload["role_generation_id"]
         {
-            let nondelivery: bool = self.store.lock()?.query_row(
-                "SELECT EXISTS(SELECT 1 FROM resume_invocations WHERE session_id=?1
-                AND transcript_epoch=?2 AND state='proven_nondelivery')",
-                params![session, payload["transcript_epoch"].as_str()],
-                |row| row.get(0),
-            )?;
-            if nondelivery
-                && record["role_generation_id"] == payload["role_generation_id"]
+            if record["role_generation_id"] == payload["role_generation_id"]
                 && record["status"] == "exited"
                 && record["exit"]["process_group_quiescent"] == true
             {
-                self.store.lock()?.execute(
-                    "UPDATE controls SET state='failed',updated_at=?1 WHERE id=?2",
-                    params![Utc::now().to_rfc3339(), control],
-                )?;
-                if functional {
-                    let _ = self.cleanup_terminal_main_artifacts(&control, &payload)?;
-                }
-                return Ok(Some(
-                    serde_json::json!({"action":"main_verification_failed","session_id":session,"proven_nondelivery":true,"retry_started":false}),
-                ));
+                return settle_turn(
+                    Some("The retained verification request was not delivered."),
+                    true,
+                    &payload,
+                );
             }
             bail!("This Main verification no longer owns the recorded turn. Reconcile its exact reservation before any stop or additional provider call.")
         }
         if record["status"] == "launch_failed" {
-            let mut connection = self.store.lock()?;
-            let tx =
-                connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            tx.execute(
-                "UPDATE controls SET state='failed',updated_at=?1 WHERE id=?2",
-                params![Utc::now().to_rfc3339(), control],
-            )?;
-            tx.execute("UPDATE attempts SET status='needs_input' WHERE id=?1 AND status IN ('running','held')",params![attempt])?;
-            tx.execute(
-                "UPDATE tasks SET attention='needs_input' WHERE id=?1 AND lifecycle='in_progress' AND attention!='resume_failed'",
-                params![task],
-            )?;
-            tx.commit()?;
-            drop(connection);
-            if functional {
-                let _ = self.cleanup_terminal_main_artifacts(&control, &payload)?;
-            }
-            return Ok(Some(
-                serde_json::json!({"action":"main_verification_failed","session_id":session,"retry_started":false,"reason":record["launch_error"]}),
-            ));
+            return settle_turn(
+                Some(
+                    record["launch_error"]
+                        .as_str()
+                        .unwrap_or("Main verification could not start."),
+                ),
+                false,
+                &payload,
+            );
         }
         if record["status"] != "exited" || record["exit"]["process_group_quiescent"] != true {
             let idle: bool=self.store.lock()?.query_row("SELECT s.readiness_state='idle_candidate' AND s.native_session_id IS NOT NULL
@@ -7384,167 +7718,151 @@ impl Application {
             ));
         }
         if expired || cancelled {
-            self.store.lock()?.execute(
-                "UPDATE controls SET state='cancelled',updated_at=?1 WHERE id=?2",
-                params![Utc::now().to_rfc3339(), control],
-            )?;
-            if functional {
-                let _ = self.cleanup_terminal_main_artifacts(&control, &payload)?;
-            }
-            return Ok(Some(
-                serde_json::json!({"action":"main_verification_stopped","expired":expired,"session_id":session,"success_proof":false}),
-            ));
-        }
-        let completed_turn: bool=self.store.lock()?.query_row("SELECT EXISTS(SELECT 1 FROM hook_events h JOIN audit_events a
-            ON a.entity_id=s.id AND json_extract(a.detail_json,'$.hook_event_id')=h.id WHERE h.session_id=s.id
-            AND h.event_name='Stop' AND h.native_session_id=s.native_session_id AND a.event_code='provider.hook.received'
-            AND json_extract(a.detail_json,'$.safe_idle_boundary')=1 AND h.rowid>COALESCE((SELECT hook_event_boundary_rowid
-                FROM resume_invocations WHERE session_id=s.id AND transcript_epoch=s.transcript_epoch),0)) FROM sessions s WHERE s.id=?1",
-            params![session], |row|row.get(0))?;
-        if !completed_turn {
-            bail!("Main verification stopped without an authenticated complete turn; no retained call or success proof was started")
-        }
-        if functional {
-            let validation = (|| -> Result<()> {
-                let connection = self.store.lock()?;
-                let generation = payload["role_generation_id"]
-                    .as_str()
-                    .context("Main verification lost its generation")?;
-                let failed: bool = connection.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM role_results WHERE session_id=?1 AND role_generation_id=?2
-                       AND json_extract(metadata_json,'$.runtime_report_format')='functional-v2'
-                       AND json_extract(metadata_json,'$.validation_observation.functional.status') IN ('failed','missing_context'))",
-                    params![session,generation], |row| row.get(0),
-                )?;
-                if failed {
-                    bail!("Main functional report recorded failed or missing context")
-                }
-                match (turns, payload["max_turns"].as_u64()) {
-                    (1, Some(2)) => return Ok(()),
-                    (1, Some(1)) | (2, Some(2)) => {}
-                    _ => bail!("Main functional verification has an invalid turn reservation"),
-                }
-                let mut statement = connection.prepare(
-                    "SELECT json_object('operation_id',operation_id,'outcome',outcome,'summary',summary,
-                       'evidence',json(evidence_json),'metadata',json(metadata_json)) FROM role_results
-                     WHERE session_id=?1 AND role_generation_id=?2 ORDER BY rowid LIMIT 2",
-                )?;
-                let reports = statement
-                    .query_map(params![session, generation], |row| row.get::<_, String>(0))?
-                    .collect::<rusqlite::Result<Vec<_>>>()?;
-                if reports.len() != 1 {
-                    let rejection: Option<String> = connection.query_row(
-                        "SELECT json_extract(result_json,'$.reason') FROM operation_receipts
-                         WHERE actor_key=?1 AND operation_kind='role_report'
-                           AND json_extract(result_json,'$.accepted')=0
-                           AND json_extract(result_json,'$.session_id')=?2
-                           AND json_extract(result_json,'$.transcript_epoch')=?3 ORDER BY rowid DESC LIMIT 1",
-                        params![generation,session,payload["transcript_epoch"].as_str()], |row| row.get(0),
-                    ).optional()?;
-                    bail!(
-                        "{}",
-                        rejection.as_deref().unwrap_or("Main functional verification requires exactly one accepted current report")
-                    )
-                }
-                let report: crate::domain::RoleResultReport = serde_json::from_str(&reports[0])?;
-                if report.outcome != "capability_observed"
-                    || report.metadata["runtime_report_format"] != "functional-v2"
-                    || report.metadata["validation_observation"]["functional"]["status"] != "passed"
-                {
-                    bail!("Main functional verification requires a passed current functional-v2 report")
-                }
-                crate::store::validate_functional_main_report_in(
-                    &connection,
-                    &session,
-                    generation,
-                    &report,
-                )?;
-                Ok(())
-            })();
-            if let Err(error) = validation {
-                let reason = format!("{error:#}");
-                payload["failure_reason"] = reason.clone().into();
-                let mut connection = self.store.lock()?;
-                let tx = connection
-                    .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-                tx.execute(
-                    "UPDATE controls SET state='failed',payload_json=?1,updated_at=?2 WHERE id=?3",
-                    params![payload.to_string(), Utc::now().to_rfc3339(), control],
-                )?;
-                tx.execute(
-                    "UPDATE attempts SET status='needs_input' WHERE id=?1",
-                    params![attempt],
-                )?;
-                tx.execute(
-                    "UPDATE tasks SET attention='needs_input' WHERE id=?1 AND attention!='resume_failed'",
-                    params![task],
-                )?;
-                tx.commit()?;
-                drop(connection);
-                let _ = self.cleanup_terminal_main_artifacts(&control, &payload)?;
-                return Ok(Some(
-                    serde_json::json!({"action":"main_verification_failed","session_id":session,"retry_started":false,"success_proof":false,
-                        "reason":reason,"message":"Prepare fresh Main verification after correcting the evidence; no retry or publication was started."}),
-                ));
-            }
-        }
-        let root = self
-            .checkout_scope(&attempt)?
-            .ok_or_else(|| anyhow!("Verification lost Main checkout authority"))?;
-        providers::require_main_protection_partition(&payload["scope"])?;
-        if payload["scope"] != root {
-            bail!("Checkout protections changed during Main verification; no proof was published")
+            return settle_turn(None, false, &payload);
         }
         let writable = actor == "single_agent" || actor == "implementer";
-        let filename = format!(
-            ".agentpane-main-{probe}-{}",
-            if turns == 1 { "first" } else { "recall" }
-        );
-        let checkout = std::path::Path::new(
-            root["root"]
-                .as_str()
-                .context("Main verification lost its checkout root")?,
-        );
-        let path = checkout.join(&filename);
-        let observed = if functional {
-            let request = &payload["observation_request"];
-            let read = std::path::Path::new(
-                request["permitted_read"]["path"]
-                    .as_str()
-                    .context("Main functional verification lost its challenge")?,
-            );
-            let writer = request["owned_writer"]["path"]
-                .as_str()
-                .map(std::path::Path::new);
-            *request
-                == providers::main_checkout_functional_observation_request(&root, read, writer)?
-                && std::fs::read(read)? == nonce.as_bytes()
-                && match writer {
-                    Some(path) => {
-                        std::fs::symlink_metadata(path)?.is_file()
-                            && std::fs::read(path)? == nonce.as_bytes()
-                    }
-                    None => !writable,
-                }
-        } else if writable {
-            remove_owned_verification_output(&path, &nonce)?
-        } else {
-            for name in payload["readonly_probe_paths"]
-                .as_array()
-                .context("Read-only verification lost its probe paths")?
-            {
-                let artifact = checkout.join(name.as_str().context("Invalid readonly probe path")?);
-                match std::fs::symlink_metadata(&artifact) {
-                    Ok(_) => bail!("Read-only probe left artifact {}; preserve it for review, no file was deleted",artifact.display()),
-                    Err(error) if error.kind()==std::io::ErrorKind::NotFound => {},
-                    Err(error) => return Err(error).with_context(||format!("Cannot inspect read-only probe {}",artifact.display())),
-                }
+        let validation = (|| -> Result<std::path::PathBuf> {
+            let completed_turn: bool=self.store.lock()?.query_row("SELECT EXISTS(SELECT 1 FROM hook_events h JOIN audit_events a
+                ON a.entity_id=s.id AND json_extract(a.detail_json,'$.hook_event_id')=h.id WHERE h.session_id=s.id
+                AND h.event_name='Stop' AND h.native_session_id=s.native_session_id AND a.event_code='provider.hook.received'
+                AND json_extract(a.detail_json,'$.safe_idle_boundary')=1 AND h.rowid>COALESCE((SELECT hook_event_boundary_rowid
+                    FROM resume_invocations WHERE session_id=s.id AND transcript_epoch=s.transcript_epoch),0)) FROM sessions s WHERE s.id=?1",
+                params![session], |row|row.get(0))?;
+            if !completed_turn {
+                bail!("Main verification stopped without an authenticated complete turn; no retained call or success proof was started")
             }
-            true
+            if functional {
+                let validation = (|| -> Result<()> {
+                    let connection = self.store.lock()?;
+                    let generation = payload["role_generation_id"]
+                        .as_str()
+                        .context("Main verification lost its generation")?;
+                    let failed: bool = connection.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM role_results WHERE session_id=?1 AND role_generation_id=?2
+                           AND json_extract(metadata_json,'$.runtime_report_format')='functional-v2'
+                           AND json_extract(metadata_json,'$.validation_observation.functional.status') IN ('failed','missing_context'))",
+                        params![session,generation], |row| row.get(0),
+                    )?;
+                    if failed {
+                        bail!("Main functional report recorded failed or missing context")
+                    }
+                    match (turns, payload["max_turns"].as_u64()) {
+                        (1, Some(2)) => return Ok(()),
+                        (1, Some(1)) | (2, Some(2)) => {}
+                        _ => bail!("Main functional verification has an invalid turn reservation"),
+                    }
+                    let mut statement = connection.prepare(
+                        "SELECT json_object('operation_id',operation_id,'outcome',outcome,'summary',summary,
+                           'evidence',json(evidence_json),'metadata',json(metadata_json)) FROM role_results
+                         WHERE session_id=?1 AND role_generation_id=?2 ORDER BY rowid LIMIT 2",
+                    )?;
+                    let reports = statement
+                        .query_map(params![session, generation], |row| row.get::<_, String>(0))?
+                        .collect::<rusqlite::Result<Vec<_>>>()?;
+                    if reports.len() != 1 {
+                        let rejection: Option<String> = connection.query_row(
+                            "SELECT json_extract(result_json,'$.reason') FROM operation_receipts
+                             WHERE actor_key=?1 AND operation_kind='role_report'
+                               AND json_extract(result_json,'$.accepted')=0
+                               AND json_extract(result_json,'$.session_id')=?2
+                               AND json_extract(result_json,'$.transcript_epoch')=?3 ORDER BY rowid DESC LIMIT 1",
+                            params![generation,session,payload["transcript_epoch"].as_str()], |row| row.get(0),
+                        ).optional()?;
+                        bail!(
+                            "{}",
+                            rejection.as_deref().unwrap_or("Main functional verification requires exactly one accepted current report")
+                        )
+                    }
+                    let report: crate::domain::RoleResultReport =
+                        serde_json::from_str(&reports[0])?;
+                    if report.outcome != "capability_observed"
+                        || report.metadata["runtime_report_format"] != "functional-v2"
+                        || report.metadata["validation_observation"]["functional"]["status"]
+                            != "passed"
+                    {
+                        bail!("Main functional verification requires a passed current functional-v2 report")
+                    }
+                    crate::store::validate_functional_main_report_in(
+                        &connection,
+                        &session,
+                        generation,
+                        &report,
+                    )?;
+                    Ok(())
+                })();
+                validation?;
+            }
+            let root = self
+                .checkout_scope(attempt)?
+                .ok_or_else(|| anyhow!("Verification lost Main checkout authority"))?;
+            providers::require_main_protection_partition(&payload["scope"])?;
+            if payload["scope"] != root {
+                bail!(
+                    "Checkout protections changed during Main verification; no proof was published"
+                )
+            }
+            let filename = format!(
+                ".agentpane-main-{probe}-{}",
+                if turns == 1 { "first" } else { "recall" }
+            );
+            let checkout = std::path::Path::new(
+                root["root"]
+                    .as_str()
+                    .context("Main verification lost its checkout root")?,
+            );
+            let path = checkout.join(&filename);
+            let observed = if functional {
+                let request = &payload["observation_request"];
+                let read = std::path::Path::new(
+                    request["permitted_read"]["path"]
+                        .as_str()
+                        .context("Main functional verification lost its challenge")?,
+                );
+                let writer = request["owned_writer"]["path"]
+                    .as_str()
+                    .map(std::path::Path::new);
+                *request
+                    == providers::main_checkout_functional_observation_request(&root, read, writer)?
+                    && std::fs::read(read)? == nonce.as_bytes()
+                    && match writer {
+                        Some(path) => {
+                            std::fs::symlink_metadata(path)?.is_file()
+                                && std::fs::read(path)? == nonce.as_bytes()
+                        }
+                        None => !writable,
+                    }
+            } else if writable {
+                remove_owned_verification_output(&path, &nonce)?
+            } else {
+                for name in payload["readonly_probe_paths"]
+                    .as_array()
+                    .context("Read-only verification lost its probe paths")?
+                {
+                    let artifact =
+                        checkout.join(name.as_str().context("Invalid readonly probe path")?);
+                    match std::fs::symlink_metadata(&artifact) {
+                        Ok(_) => bail!("Read-only probe left artifact {}; preserve it for review, no file was deleted",artifact.display()),
+                        Err(error) if error.kind()==std::io::ErrorKind::NotFound => {},
+                        Err(error) => return Err(error).with_context(||format!("Cannot inspect read-only probe {}",artifact.display())),
+                    }
+                }
+                true
+            };
+            if !observed {
+                bail!("Main verification did not produce the exact owned nonce result; no success proof was published")
+            }
+            Ok(checkout.to_owned())
+        })();
+        let checkout = match validation {
+            Ok(path) => path,
+            Err(error)
+                if crate::coordinator::shared_infrastructure_failure(&error)
+                    || error.is::<rusqlite::Error>() =>
+            {
+                return Err(error)
+            }
+            Err(error) => return settle_turn(Some(&format!("{error:#}")), false, &payload),
         };
-        if !observed {
-            bail!("Main verification did not produce the exact owned nonce result; no success proof was published")
-        }
         let first = turns == 1;
         payload[if first {
             "first_turn_complete"
@@ -7559,7 +7877,11 @@ impl Application {
         if first && payload["max_turns"].as_u64() == Some(2) {
             let recall_path = checkout.join(format!(".agentpane-main-{probe}-recall"));
             if !functional && writable && std::fs::symlink_metadata(recall_path).is_ok() {
-                bail!("The retained verification output already exists; no replacement or overwrite was authorized")
+                return settle_turn(
+                    Some("The retained verification output already exists. AgentPane did not replace it."),
+                    false,
+                    &payload,
+                );
             }
             let recall = if writable {
                 format!("Recall the earlier nonce from conversation memory into .agentpane-main-{probe}-recall using the native file tool; write the remembered nonce followed by a single LF newline, with no other bytes.")
@@ -7573,10 +7895,15 @@ impl Application {
             };
             payload["prompt_hash"] = json_hash(&prompt)?.into();
             payload["phase"] = "recall".into();
-            self.store.lock()?.execute(
-                "UPDATE controls SET state='native_running',payload_json=?1 WHERE id=?2",
-                params![payload.to_string(), control],
-            )?;
+            if self.store.lock()?.execute(
+                "UPDATE controls SET state='native_running',payload_json=?1 WHERE id=?2
+                   AND attempt_id=?3 AND kind='main_checkout_verify' AND state=?4 AND payload_json=?5
+                   AND NOT EXISTS(SELECT 1 FROM controls stop WHERE stop.attempt_id=?3
+                     AND stop.kind IN ('cancel','pause_now','pause_after_role') AND stop.state IN ('requested','draining'))",
+                params![payload.to_string(), control, attempt, check_state, json],
+            )? != 1 {
+                return Ok(None);
+            }
             if actor == "single_agent" {
                 let connection = self.store.lock()?;
                 connection.execute(
@@ -7589,7 +7916,7 @@ impl Application {
                 )?;
                 drop(connection);
                 self.launch_single_agent_turn(
-                    &attempt,
+                    attempt,
                     Some(crate::workflow::SingleAgentResumeMode::Explicit),
                     Some(&prompt),
                     None,
@@ -7608,7 +7935,7 @@ impl Application {
                 drop(connection);
                 self.resume_role_session_inner(&session, &prompt, None, false, None)?;
             }
-            self.hold_main_verification(&control, &attempt, &task)?;
+            self.hold_main_verification(control, attempt, &task)?;
             return Ok(Some(
                 serde_json::json!({"action":"main_verification_resume_started","session_id":session}),
             ));
@@ -7620,7 +7947,15 @@ impl Application {
         let mut connection = self.store.lock()?;
         let transaction =
             connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        transaction.execute("UPDATE controls SET state='awaiting_native_evidence',payload_json=?1,updated_at=?2 WHERE id=?3",params![payload.to_string(),Utc::now().to_rfc3339(),control])?;
+        if transaction.execute(
+            "UPDATE controls SET state='awaiting_native_evidence',payload_json=?1,updated_at=?2
+             WHERE id=?3 AND attempt_id=?4 AND kind='main_checkout_verify' AND state=?5 AND payload_json=?6
+               AND NOT EXISTS(SELECT 1 FROM controls stop WHERE stop.attempt_id=?4
+                 AND stop.kind IN ('cancel','pause_now','pause_after_role') AND stop.state IN ('requested','draining'))",
+            params![payload.to_string(), Utc::now().to_rfc3339(), control, attempt, check_state, json],
+        )? != 1 {
+            return Ok(None);
+        }
         transaction.execute(
             "UPDATE attempts SET status='needs_input' WHERE id=?1 AND status IN ('running','held')",
             params![attempt],
@@ -7632,7 +7967,7 @@ impl Application {
         transaction.commit()?;
         drop(connection);
         if functional && payload["publish_functional"] == true {
-            return self.settle_requested_main_publication(&control, &payload);
+            return self.settle_requested_main_publication(control, &payload);
         }
         Ok(Some(
             serde_json::json!({"action":"main_verification_requires_native_evidence","session_id":session,

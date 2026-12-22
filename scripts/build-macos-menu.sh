@@ -3,7 +3,7 @@ set -eu
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 cd "$root"
 # Only verify.sh writes the receipt after its complete matrix succeeds.
-python3 - "$root" "${1:-compile}" <<'PY'
+python3 - "$root" "${1:-compile}" "${2:-}" <<'PY'
 import hashlib, json, os, pathlib, plistlib, platform, shutil, subprocess, sys, tempfile, time
 root = pathlib.Path(sys.argv[1]).resolve()
 mode = sys.argv[2]
@@ -21,7 +21,7 @@ def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 def inputs():
-    files = []
+    files = [root / 'LICENSE']
     for folder in ('src', 'tests', 'migrations', 'resources', 'macos', 'scripts', 'docs', '.cargo'):
         directory = root / folder
         for path in directory.rglob('*'):
@@ -48,7 +48,11 @@ def tool_identity(name, arguments, directory=root):
 swiftc = subprocess.run(['/usr/bin/xcrun', '--find', 'swiftc'], check=True,
     stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=10).stdout.strip()
 source = inputs()
+materials = subprocess.check_output(['sh', 'scripts/package.sh', '--check-materials'], text=True).strip()
+if mode == 'validate' and sys.argv[3] and materials != sys.argv[3]:
+    raise SystemExit('Package documentation or dependency notices changed during staging')
 build_config = {'architecture': platform.machine(), 'swift_target': f'{platform.machine()}-apple-macosx12.0',
+    'package_materials_sha256': materials,
     'tools': {'rustc': tool_identity(os.environ.get('RUSTC') or 'rustc', ['--version', '--verbose']),
         'cargo': tool_identity('cargo', ['--version', '--verbose']),
         'swiftc': tool_identity(swiftc, ['--version'])},

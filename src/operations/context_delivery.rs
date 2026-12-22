@@ -78,10 +78,12 @@ fn attach_lessons(
                     )
             })
     {
+        ledger::lesson_event("projection", "reference_mismatch");
         return Ok(None);
     }
     let base = serde_json::to_vec(projection)?.len();
-    for count in (1..=recall.hints.len().min(3)).rev() {
+    let requested = recall.hints.len();
+    for count in (1..=requested.min(3)).rev() {
         recall.truncate(count);
         let content = serde_json::to_string(&recall.hints)?;
         // Required context is a nonempty object, so insertion adds a comma and key.
@@ -96,9 +98,13 @@ fn attach_lessons(
         {
             continue;
         }
+        if count < requested {
+            ledger::lesson_event("projection", "truncated");
+        }
         projection["lessons"] = Value::Array(recall.hints);
         return Ok(Some(recall.selection));
     }
+    ledger::lesson_event("projection", "size_limit");
     Ok(None)
 }
 

@@ -6,7 +6,6 @@ or reviewing code.
 - Rust implementation: [ECC rust-patterns](https://github.com/affaan-m/ECC/blob/main/skills/rust-patterns/SKILL.md).
 - Rust tests: [ECC rust-testing](https://github.com/affaan-m/ECC/blob/main/skills/rust-testing/SKILL.md).
 - General implementation and review: [ECC coding-standards](https://github.com/affaan-m/ECC/blob/main/skills/coding-standards/SKILL.md).
-- TypeScript/JavaScript: [ECC TypeScript rules](https://github.com/affaan-m/ECC/tree/main/rules/typescript), including coding-style, patterns, security, testing and hooks guidance and their applicable common-rule references.
 - Before independent code review: [OpenClaw deslop](https://github.com/openclaw/openclaw/blob/main/.agents/skills/deslop/SKILL.md).
 
 Apply these standards to every task's changed code, including accepted fixes.
@@ -18,9 +17,7 @@ task ledger when relying on a downloaded copy.
 
 Consult these pinned references when relevant to the change.
 
-- Primary reference for TypeScript wire types. [Daniel Teles's core-typescript](https://github.com/danielteles/awesome-agent-skills/blob/2b817480020ca1457f3c93b3509880f932a3cd01/skills/core-typescript/SKILL.md)
 - Optional reference for Rust ownership and error handling. [Apollo GraphQL's Rust best practices](https://github.com/apollographql/skills/blob/9dda1397730370aeb8df4ff8f2015c34c86b5003/skills/rust-best-practices/SKILL.md)
-- Optional reference for client-side React effects. [Vercel Labs' React best practices](https://github.com/vercel-labs/agent-skills/blob/1a2c79d4e6c4a2283dc2c614b6538cbe1ed5ca62/skills/react-best-practices/SKILL.md)
 
 ## Project adaptations
 
@@ -44,30 +41,18 @@ Consult these pinned references when relevant to the change.
   percentages and examples involving rstest, proptest, mockall, Criterion,
   coverage tooling or Playwright do not add dependencies, frameworks, benchmarks
   or mandatory percentage gates to this project without separate scope approval.
-- In TypeScript, use explicit shared/public types and typed component props;
-  narrow untrusted input instead of hiding it with `any` or assertion chains.
-  Use discriminated unions for mutually exclusive states.
-  For changed Rust-to-TypeScript fields, trace persisted and newly created data
-  through Rust projection and serialization to the dashboard. Distinguish `null`,
-  omitted fields and empty values where they carry different meanings. Normalize
-  only where the consumer treats them equivalently. Check mutation semantics
-  separately. In Board Edit, the form accepts a draft with `null` role overrides
-  and sends `role_overrides: null` on `update_task`. The Rust handler preserves
-  the stored overrides.
-  Preserve immutable React state updates, handle asynchronous failures clearly,
-  and validate external boundaries using existing mechanisms. In changed React
-  components, derive pure display values during render and match each subscription
-  to its owner's lifetime by binding setup and cleanup for selected task or project
-  subscriptions to the corresponding ID, ignoring late events from the previous
-  selection, and keeping app-wide subscriptions active for the app's lifetime.
-  Preserve the application's established protocol and secret-handling
-  boundaries; never expose service credentials in browser bundles. Examples
-  using Zod, Next.js, generic repositories or response envelopes are not
-  instructions to replace the current architecture.
+- Trace Swift actions through the native client, Rust handler, stored state
+  and refreshed view. Test both existing and new records. Preserve distinctions
+  between absent fields, JSON `null` and empty values for reads and updates.
+  Validate service replies before applying changes. Keep credentials out of
+  UI state and logs.
+- Bind asynchronous work to the selected workspace, project and task.
+  Cancel obsolete work, reject late results and show actionable failures.
+  Update views on the main actor. Keep blocking operations off it.
+  Verify launch and reconnection separately from view rendering.
 - Prefer clear names and cohesive functions over speculative abstractions.
   Function/file size guidance prompts judgment, not unrelated module splitting.
-  Rust's intentional local mutation and database transactions are not prohibited
-  by JavaScript immutability examples. Add comments only for non-obvious contracts,
+  Add comments only for non-obvious contracts,
   invariants, security boundaries or rationale, consistent with TRIP's readability
   contract; do not add documentation merely because a symbol is public.
 - Run deslop on this task's diff before independent review, preserving behavior.
@@ -83,7 +68,7 @@ Consult these pinned references when relevant to the change.
   in force.
 
 
-## Dashboard labels and instructions
+## Native app labels and instructions
 
 Use the plain-language principles of ASD-STE100 Simplified Technical English.
 Name the actor, use a direct verb and give one action per step. Put the decision
@@ -99,7 +84,7 @@ and a lost response. Use the same button and page names in help procedures.
 
 ## User-visible errors
 
-Dashboard errors must explain what happened and what the user can do next in
+Native app errors must explain what happened and what the user can do next in
 plain language. Use the shared error presentation for request failures and
 stored failure reasons. Keep backend diagnostics available in collapsed
 Technical details; do not make IDs, hashes, protocol terms, or process-ownership

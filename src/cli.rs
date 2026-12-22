@@ -34,28 +34,49 @@ enum Command {
     Service(ServiceArgs),
     #[command(hide = true)]
     ServiceRun(ServiceRunArgs),
+    /// Show the running instance status.
     Status(InstanceArgs),
+    /// Ask the local instance to stop.
     Stop(StopArgs),
+    /// Watch a session or control its input.
     Attach(AttachArgs),
+    /// Open a history view in a read-only pager.
     History(HistoryArgs),
+    /// Manage provider sessions and keyboard access.
     Capability(CapabilityArgs),
+    /// Submit a HumanCommand JSON object from a file or standard input.
     Apply(ApplyArgs),
     /// Single agent setup, task selection and result decisions.
     Workflow(WorkflowArgs),
+    /// Show workspace state or recovery details for one task.
     State(StateArgs),
+    /// Run one scheduling pass.
     Scheduler(SchedulerArgs),
+    /// Freeze or verify attempt snapshots.
     Snapshot(SnapshotArgs),
+    /// Start a role with a prompt file.
     Dispatch(DispatchArgs),
+    /// Start a setup role for an attempt.
     DispatchSetup(DispatchSetupArgs),
+    /// Deliver a saved guidance item by ID.
     DeliverGuidance(GuidanceArgs),
+    /// Manage a role change and resume a session.
     SwitchRole(SwitchRoleArgs),
+    /// Show recent diagnostics or export a support archive.
     Diagnostics(DiagnosticsArgs),
+    /// Inspect, back up or recover the instance database.
     Database(DatabaseArgs),
+    /// Read recent offline logs.
     Logs(LogsArgs),
+    /// Preview or apply a project import.
     Import(ImportArgs),
+    /// Run a check or suite for an attempt.
     Check(CheckArgs),
+    /// Use authenticated operations for the current role.
     Role(RoleArgs),
+    /// Resume selected or eligible sessions after restart.
     ResumeWork(ResumeWorkArgs),
+    /// Preview session recovery before resuming work.
     RestartPreview(InstanceArgs),
     #[command(hide = true)]
     Hook(HookArgs),
@@ -104,6 +125,7 @@ struct ServiceArgs {
 
 #[derive(Debug, Subcommand)]
 enum ServiceAction {
+    /// Show instance paths, key and bundled executable hash.
     Resolve,
     #[command(hide = true)]
     SwitchWorkspace {
@@ -115,20 +137,28 @@ enum ServiceAction {
     },
     #[command(hide = true)]
     Quit,
+    /// Install the background service for this user.
     Install,
+    /// Start the background service.
     Start,
+    /// Stop the background service.
     Stop,
+    /// Show the background service status.
     Status,
+    /// Enable or disable service startup at login.
     Login {
         #[arg(value_parser = ["enable", "disable"])]
         mode: String,
     },
+    /// Remove the background service registration.
     Uninstall,
+    /// Show items that need attention.
     Attention,
     #[command(about = "Show private projects, tasks, attention and running sessions as JSON")]
     Workspace,
     #[command(about = "Read one private native desktop request from standard input")]
     Desktop,
+    /// Request pairing with cmux.
     PairCmux,
 }
 
@@ -246,6 +276,7 @@ struct CapabilityArgs {
 
 #[derive(Debug, Subcommand)]
 enum CapabilityCommand {
+    /// Start a provider session from a prompt file.
     Launch {
         #[arg(long)]
         cell: String,
@@ -264,6 +295,7 @@ enum CapabilityCommand {
         #[arg(long)]
         operation_id: Option<String>,
     },
+    /// Start a provider session for a task and role.
     WorkflowLaunch {
         #[arg(long)]
         cell: String,
@@ -286,11 +318,14 @@ enum CapabilityCommand {
         #[arg(long)]
         operation_id: Option<String>,
     },
+    /// List provider sessions.
     List,
+    /// Show details for one session.
     Inspect {
         #[arg(long)]
         session: String,
     },
+    /// Read a bounded page of session output.
     Transcript {
         #[arg(long)]
         session: String,
@@ -303,6 +338,7 @@ enum CapabilityCommand {
         #[arg(long)]
         raw: bool,
     },
+    /// Claim keyboard input for a limited time.
     AcquireInput {
         #[arg(long)]
         session: String,
@@ -311,6 +347,7 @@ enum CapabilityCommand {
         #[arg(long, default_value_t = 30)]
         seconds: i64,
     },
+    /// Extend an existing keyboard lease.
     RenewInput {
         #[arg(long)]
         session: String,
@@ -319,6 +356,7 @@ enum CapabilityCommand {
         #[arg(long, default_value_t = 30)]
         seconds: i64,
     },
+    /// Replace the current keyboard lease.
     TakeoverInput {
         #[arg(long)]
         session: String,
@@ -327,12 +365,14 @@ enum CapabilityCommand {
         #[arg(long, default_value_t = 30)]
         seconds: i64,
     },
+    /// Forward standard input using a keyboard lease.
     SendInput {
         #[arg(long)]
         session: String,
         #[arg(long)]
         lease: String,
     },
+    /// Give up a keyboard lease.
     ReleaseInput {
         #[arg(long)]
         session: String,
@@ -347,6 +387,7 @@ enum CapabilityCommand {
         #[arg(long)]
         expected_epoch: Option<String>,
     },
+    /// Set the terminal size using a keyboard lease.
     Resize {
         #[arg(long)]
         session: String,
@@ -357,16 +398,19 @@ enum CapabilityCommand {
         #[arg(long)]
         cols: u16,
     },
+    /// Send an interrupt to a session.
     Interrupt {
         #[arg(long)]
         session: String,
     },
+    /// Resume a session with a prompt file.
     Resume {
         #[arg(long)]
         session: String,
         #[arg(long)]
         prompt_file: PathBuf,
     },
+    /// Record capability evidence from a file.
     RecordProof {
         #[arg(long)]
         file: PathBuf,
@@ -414,6 +458,7 @@ enum WorkflowCliCommand {
         #[arg(long)]
         file: PathBuf,
     },
+    /// Prepare a profile and configuration for a probe.
     PrepareAdmission {
         #[arg(long)]
         project: String,
@@ -432,6 +477,7 @@ enum WorkflowCliCommand {
         #[arg(long)]
         admission: String,
     },
+    /// Activate a reviewed provider admission.
     ActivateAdmission {
         #[arg(long)]
         project: String,
@@ -479,6 +525,7 @@ enum WorkflowCliCommand {
         #[command(flatten)]
         selection: WorkflowSelectionArgs,
     },
+    /// Change the workflow selection for a task.
     SetTaskWorkflow {
         #[arg(long)]
         task: String,
@@ -504,6 +551,7 @@ enum WorkflowCliCommand {
         #[arg(long, default_value = "once", value_parser = ["once", "run"])]
         lifetime: String,
     },
+    /// Accept a result and candidate for an attempt.
     Accept {
         #[arg(long)]
         task: String,
@@ -519,6 +567,7 @@ enum WorkflowCliCommand {
         #[arg(long)]
         guidance_change_hash: Option<String>,
     },
+    /// Return a result for revision with feedback.
     RequestRework {
         #[arg(long)]
         task: String,
@@ -591,12 +640,14 @@ struct SnapshotArgs {
 
 #[derive(Debug, Subcommand)]
 enum SnapshotCommand {
+    /// Capture a snapshot for an attempt.
     Freeze {
         #[arg(long)]
         attempt: String,
         #[arg(long)]
         kind: String,
     },
+    /// Verify a saved snapshot by ID.
     Verify {
         #[arg(long)]
         snapshot: String,
@@ -645,6 +696,7 @@ struct SwitchRoleArgs {
 
 #[derive(Debug, Subcommand)]
 enum SwitchRoleCommand {
+    /// Request a role change with a snapshot and handoff.
     Request {
         #[arg(long)]
         operation_id: String,
@@ -663,10 +715,12 @@ enum SwitchRoleCommand {
         #[arg(long)]
         expected_task_version: i64,
     },
+    /// Complete a pending role change by intent ID.
     Finish {
         #[arg(long)]
         intent: String,
     },
+    /// Continue a session with a prompt file after a role change.
     Resume {
         #[arg(long)]
         session: String,
@@ -695,19 +749,22 @@ struct DatabaseArgs {
 
 #[derive(Debug, Subcommand)]
 enum DatabaseCommand {
+    /// Show database information.
     Inspect,
+    /// Check database integrity.
     Check,
+    /// Create a database backup.
     Backup {
         #[arg(long)]
         backup_dir: Option<PathBuf>,
     },
-    Verify {
-        backup: PathBuf,
-    },
-    Restore {
-        backup: PathBuf,
-    },
+    /// Verify a backup before restoring it.
+    Verify { backup: PathBuf },
+    /// Restore the database from a backup.
+    Restore { backup: PathBuf },
+    /// Release the database recovery hold.
     ReleaseHold,
+    /// Settle a provider validation record by ID.
     SettleProviderValidation {
         #[arg(long)]
         record_id: String,
@@ -716,6 +773,7 @@ enum DatabaseCommand {
 
 #[derive(Debug, Subcommand)]
 enum DiagnosticsCommand {
+    /// Write a diagnostics ZIP archive.
     Export {
         #[arg(long)]
         output: PathBuf,
@@ -752,10 +810,12 @@ struct ImportArgs {
 
 #[derive(Debug, Subcommand)]
 enum ImportCommand {
+    /// Inspect an import source before applying it.
     Preview {
         #[arg(long)]
         source: PathBuf,
     },
+    /// Import the reviewed source at the expected project version.
     Apply {
         #[arg(long)]
         operation_id: String,
@@ -786,12 +846,14 @@ enum RoleCommand {
         #[arg(long)]
         for_role: Option<String>,
     },
+    /// Read the role context, index or selected page.
     Context {
         #[arg(long, conflicts_with = "page")]
         index: bool,
         #[arg(long, conflicts_with = "index")]
         page: Option<String>,
     },
+    /// Submit a role result as JSON or a typed report.
     #[command(after_long_help = crate::domain::ROLE_RESULT_REPORT_CONTRACT,
         group(clap::ArgGroup::new("typed_report").args(["runtime_v1", "functional_v2"])))]
     Report {
@@ -909,6 +971,7 @@ enum RoleCommand {
         )]
         actual: Vec<String>,
     },
+    /// Propose a workflow phase change with evidence.
     ProposeTransition {
         #[arg(long)]
         operation_id: String,
@@ -917,44 +980,52 @@ enum RoleCommand {
         #[arg(long = "evidence", required = true)]
         evidence: Vec<String>,
     },
+    /// Confirm receipt of a guidance item.
     AcknowledgeGuidance {
         #[arg(long)]
         guidance: String,
     },
+    /// Read a relative path during project setup.
     SetupRead {
         #[arg(long)]
         relative_path: String,
     },
+    /// Record the Explorer decision for this workflow.
     RecordExplorerDecision {
         #[arg(long, conflicts_with = "file")]
         json: Option<String>,
         #[arg(long, conflicts_with = "json")]
         file: Option<PathBuf>,
     },
+    /// Configure parallel work lanes.
     ConfigureLanes {
         #[arg(long, conflicts_with = "file")]
         json: Option<String>,
         #[arg(long, conflicts_with = "json")]
         file: Option<PathBuf>,
     },
+    /// Request integration of lane work.
     RequestIntegration {
         #[arg(long, conflicts_with = "file")]
         json: Option<String>,
         #[arg(long, conflicts_with = "json")]
         file: Option<PathBuf>,
     },
+    /// Yield the current work lane.
     YieldLane {
         #[arg(long, conflicts_with = "file")]
         json: Option<String>,
         #[arg(long, conflicts_with = "json")]
         file: Option<PathBuf>,
     },
+    /// Select checks for the workflow.
     SelectChecks {
         #[arg(long, conflicts_with = "file")]
         json: Option<String>,
         #[arg(long, conflicts_with = "json")]
         file: Option<PathBuf>,
     },
+    /// Submit workflow conformance evidence.
     SubmitConformance {
         #[arg(long, conflicts_with = "file")]
         json: Option<String>,
@@ -3183,6 +3254,41 @@ mod attach_input_tests {
         Command, PersistentCmuxInputAuthority, RoleArgs, RoleCommand,
     };
     use clap::Parser;
+
+    #[test]
+    fn public_commands_have_help_and_internal_commands_stay_hidden() {
+        use clap::CommandFactory;
+
+        fn check(parent: &clap::Command) {
+            for child in parent.get_subcommands() {
+                if !child.is_hide_set() {
+                    assert!(child.get_about().is_some(), "{}", child.get_name());
+                    check(child);
+                }
+            }
+        }
+
+        let cli = Cli::command();
+        check(&cli);
+        for path in [
+            &["service-run"][..],
+            &["hook"],
+            &["internal-launch"],
+            &["internal-codex-trip"],
+            &["internal-codex-writer"],
+            &["internal-agy-hook"],
+            &["unix-connect-probe"],
+            &["service", "switch-workspace"],
+            &["service", "quit"],
+            &["role", "mcp"],
+        ] {
+            let mut command = &cli;
+            for name in path {
+                command = command.find_subcommand(*name).expect("registered command");
+            }
+            assert!(command.is_hide_set(), "{path:?}");
+        }
+    }
 
     #[test]
     fn desktop_accepts_only_one_bounded_stdin_request() -> anyhow::Result<()> {

@@ -11,7 +11,7 @@ import time
 
 WAIT_SECONDS = 1800
 # Test input only. The Rust fixture selects the actual guarded policy.
-FIXTURE_VERSIONS = ("2.1.346", "2.1.347", "2.1.351", "2.1.352")
+FIXTURE_VERSIONS = ("2.1.346", "2.1.347", "2.1.351", "2.1.352", "2.1.354")
 
 
 def trust_command(cli, session, marker):

@@ -198,6 +198,23 @@ impl ProviderInstallation {
 }
 
 /// Shared by the zero-call preview and role preparation after exact version resolution.
+pub(crate) fn require_installed_trip_selection(
+    provider: Provider,
+    installed: &str,
+    profile: &str,
+    model: &str,
+    effort: &str,
+) -> Result<()> {
+    if provider != Provider::Claude {
+        return require_trip_selection(provider, profile, model, effort);
+    }
+    let isolated = claude::uses_isolated_trip_policy(profile);
+    if isolated && !cfg!(target_os = "macos") {
+        bail!("These Claude Code TRIP roles require an isolated macOS worktree.")
+    }
+    claude::require_selection(installed, profile, model, effort, isolated)
+}
+
 pub(crate) fn require_trip_selection(
     provider: Provider,
     version: &str,
@@ -214,14 +231,7 @@ pub(crate) fn require_trip_selection(
                 )
             }
         }
-        Provider::Claude if claude::uses_isolated_trip_policy(version) => {
-            if !cfg!(target_os = "macos")
-                || model != claude::CURRENT_SINGLE_AGENT_MODEL
-                || effort != claude::CURRENT_SINGLE_AGENT_EFFORT
-            {
-                bail!("These Claude Code TRIP roles require claude-opus-5-5 at high effort in an isolated macOS worktree.")
-            }
-        }
+        Provider::Claude => bail!("Claude selection requires the installed CLI version"),
         Provider::Agy => {
             require_provider_word("model", model)?;
             if !matches!(effort, "low" | "medium" | "high" | "xhigh" | "max") {
@@ -235,6 +245,25 @@ pub(crate) fn require_trip_selection(
 
 /// Shared by the zero-call preview and writer launch. Version qualification,
 /// checkout authority and project admission are independent checks.
+pub(crate) fn require_installed_writer_selection(
+    provider: Provider,
+    installed: &str,
+    profile: &str,
+    model: &str,
+    effort: &str,
+) -> Result<()> {
+    if provider != Provider::Claude {
+        return require_writer_selection(provider, profile, model, effort);
+    }
+    claude::require_selection(
+        installed,
+        profile,
+        model,
+        effort,
+        claude::uses_isolated_writer_policy(profile),
+    )
+}
+
 pub(crate) fn require_writer_selection(
     provider: Provider,
     version: &str,
@@ -254,13 +283,7 @@ pub(crate) fn require_writer_selection(
                 )
             }
         }
-        Provider::Claude if claude::uses_isolated_writer_policy(version) => {
-            let required_model = claude::CURRENT_SINGLE_AGENT_MODEL;
-            let required_effort = claude::CURRENT_SINGLE_AGENT_EFFORT;
-            if model != required_model || effort != required_effort {
-                bail!("{version} requires {required_model} with {required_effort} effort")
-            }
-        }
+        Provider::Claude => bail!("Claude selection requires the installed CLI version"),
         Provider::Agy if model != "gemini-4-neon-high" || effort != "high" => {
             bail!("The AGY Single agent writer requires gemini-4-neon-high with high effort.")
         }

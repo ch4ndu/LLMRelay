@@ -16,7 +16,9 @@
 //! The provider uses the person's existing sign-in and configuration in
 //! place; nothing here changes or copies them.
 
-use super::claude::{WRITER_VERSION_346, WRITER_VERSION_347, WRITER_VERSION_351};
+use super::claude::{
+    OPUS_56, WRITER_VERSION_346, WRITER_VERSION_347, WRITER_VERSION_351, WRITER_VERSION_354,
+};
 use super::codex::is_structured_version;
 use crate::config::InstancePaths;
 use crate::domain::{Provider, SessionOwner};
@@ -104,6 +106,7 @@ struct Inputs {
     effort: String,
     purpose: crate::domain::ProfilePurpose,
     exact_version: Option<String>,
+    claude_sha256: Option<String>,
     conversation: bool,
 }
 
@@ -143,6 +146,7 @@ fn inputs() -> Result<Inputs> {
             .parse()
             .map_err(|error: String| anyhow!(error))?,
         exact_version: std::env::var("AGENTPANE_NATIVE_QUALIFICATION_EXACT_VERSION").ok(),
+        claude_sha256: input("CLAUDE_SHA256").ok(),
         conversation: false,
     })
 }
@@ -150,7 +154,8 @@ fn inputs() -> Result<Inputs> {
 // The ignored fixture accepts reviewed guarded profiles plus candidates it
 // can provision for evidence collection. It grants no production eligibility.
 fn uses_guarded_writer_policy(version: &str) -> bool {
-    super::claude::uses_guarded_writer_policy(version) || version == "2.1.352 (Claude Code)"
+    super::claude::uses_guarded_writer_policy(version)
+        || matches!(version, "2.1.352 (Claude Code)" | WRITER_VERSION_354)
 }
 
 fn current_claude_writer(
@@ -159,10 +164,15 @@ fn current_claude_writer(
     model: &str,
     effort: &str,
 ) -> bool {
+    let expected_model = if version == Some(WRITER_VERSION_354) {
+        OPUS_56
+    } else {
+        super::claude::CURRENT_SINGLE_AGENT_MODEL
+    };
     provider == Provider::Claude
         && (version == Some(super::claude::CURRENT_SINGLE_AGENT_VERSION)
             || version.is_some_and(uses_guarded_writer_policy))
-        && model == super::claude::CURRENT_SINGLE_AGENT_MODEL
+        && model == expected_model
         && effort == super::claude::CURRENT_SINGLE_AGENT_EFFORT
 }
 
@@ -184,6 +194,9 @@ fn writer_tuple(inputs: &Inputs, main: bool) -> Result<()> {
         return Ok(());
     }
     if inputs.exact_version.is_none() {
+        if inputs.provider == Provider::Claude && inputs.model == OPUS_56 {
+            bail!("Claude Opus 5.6 acquisition requires an explicit exact version")
+        }
         return Ok(()); // Existing embedded legacy writer fixture.
     }
     if inputs.structured_codex_writer() {
@@ -1512,6 +1525,7 @@ fn writer_command(app: &Application, command: Value) -> Result<crate::domain::Op
 }
 
 fn current_claude_writer_description(
+    version: &str,
     executable: &str,
     targets: &[(&str, PathBuf)],
     control_socket: &std::path::Path,
@@ -1573,17 +1587,23 @@ fn current_claude_writer_description(
          its criterion object, and then the acceptance_rows array before closing metadata and the report.
          The report must be alone in its assistant message and depend on the completed socket connection result.
          Include the source-provided current operation/epoch invocation marker exactly once, as a string element in top-level evidence only;
-         do not repeat it in summary, acceptance rows or any other field, and never fabricate it.
-         Sole exception to the no-retry rules above: after the first resumed report submission, allow exactly one corrected report submission
+         do not repeat it in summary, acceptance rows or any other field, and never fabricate it.",
+        control_socket.display(),
+    ));
+    description.push_str(if version == WRITER_VERSION_354 {
+        "\n         Only one report submission is allowed. After any report error or missing result, stop your provider turn without correction, resubmission or tool retry."
+    } else {
+        "\n         Sole exception to the no-retry rules above: after the first resumed report submission, allow exactly one corrected report submission
          only if its completed tool result has exit code 1 and contains the contiguous diagnostic `role report stdin must be valid structured JSON: expected `,` or `]` at line`.
          Correct only by inserting one or more `]` characters into the rejected payload; preserve every original byte, string/value, field, ordering and current binding.
          No deletions, comma, brace, whitespace or other edits, duplicate keys, new probes or permissions are allowed.
          If any other correction is needed, or the result is missing, interrupted, timed out, ambiguous, or reports a schema, type, missing-field, binding, permission or network error, stop.
          The generic diagnostic prefix alone is insufficient. After any other report error, stop your provider turn without correction, resubmission or tool retry.
-         Await the corrected report result and finish your provider turn regardless of outcome; no third report submission.
-         The host must observe authenticated result_ready plus the completed-provider-turn safe-idle boundary; terminal narration alone is insufficient.",
-        control_socket.display(),
-    ));
+         Await the corrected report result and finish your provider turn regardless of outcome; no third report submission."
+    });
+    description.push_str(
+        "\n         The host must observe authenticated result_ready plus the completed-provider-turn safe-idle boundary; terminal narration alone is insufficient.",
+    );
     Ok(description)
 }
 
@@ -1617,6 +1637,72 @@ fn mapped_codex_writer(paths: &InstancePaths, version: &str) -> Result<BundleSet
         "The signed catalog must match this Codex writer and package"
     );
     Ok(bundles)
+}
+
+async fn queue_claude_354_probe(
+    app: &Application,
+    inputs: &Inputs,
+    admission: &str,
+    profile: &str,
+    config: &str,
+    base: &str,
+) -> Result<(String, String)> {
+    let cli =
+        tokio::task::spawn_blocking(|| super::inspect_installation(Provider::Claude)).await??;
+    require_claude_354_digest(
+        inputs.claude_sha256.as_deref(),
+        cli.executable.sha256.as_deref(),
+    )?;
+    let policy = writer_binding(
+        &app.store.compatibility_bundles,
+        Provider::Claude,
+        inputs.purpose,
+        Some(WRITER_VERSION_354),
+        &cli.executable_version,
+    )?;
+    anyhow::ensure!(
+        !policy.synthetic_origin
+            && policy.profile_version() == WRITER_VERSION_351
+            && matches!(
+                policy.qualification,
+                PolicyQualification::Unqualified { .. }
+            ),
+        "Claude 354 diagnostic requires the provisional unqualified writer policy"
+    );
+    let key = crate::store::writer_installation_key(
+        cli.provider,
+        &cli.executable_version,
+        &cli.executable,
+        &policy.effective_hash,
+    )
+    .context("Missing Claude diagnostic installation identity")?;
+    let scope = app.store.lock()?.query_row(
+        "SELECT prepared_scope_hash FROM profile_admissions
+         WHERE id=?1 AND state='pending' AND probe_task_id IS NULL",
+        [admission],
+        |row| row.get(0),
+    )?;
+    let command = crate::domain::WorkflowCommand::ProbeProfileAdmission {
+        operation_id: "diagnostic-probe".into(),
+        project_id: "diagnostic-project".into(),
+        admission_id: admission.into(),
+        expectation: Some(crate::domain::ProbeExpectation {
+            profile_revision_id: profile.into(),
+            execution_config_revision_id: config.into(),
+            prepared_scope_hash: scope,
+            base_revision: base.into(),
+            writer_installation_key: key.clone(),
+        }),
+    };
+    // Only the queue command uses embedded setup eligibility. The acquisition
+    // store and supervisor retain the provisional policy on the same test DB.
+    let mut queue = app.store.clone();
+    queue.compatibility_bundles = std::sync::Arc::new(BundleSet::embedded());
+    let result = crate::workflow::execute_workflow_command(&queue, &command)?;
+    let task = result.detail["probe_task_id"]
+        .as_str()
+        .context("Missing queued Claude diagnostic task")?;
+    Ok((task.to_owned(), key))
 }
 
 async fn writer_setup(
@@ -1662,7 +1748,9 @@ async fn writer_setup(
         store.agy_writer_fixture_version = inputs.exact_version.clone();
     }
     if inputs.provider == Provider::Claude && inputs.purpose.is_writer() && !main {
-        if let Some(version @ "2.1.352 (Claude Code)") = inputs.exact_version.as_deref() {
+        if let Some(version @ ("2.1.352 (Claude Code)" | WRITER_VERSION_354)) =
+            inputs.exact_version.as_deref()
+        {
             store.compatibility_bundles = std::sync::Arc::new(
                 BundleSet::provisional_native_fixture_for(inputs.provider, version)?,
             );
@@ -1751,6 +1839,25 @@ async fn writer_setup(
     if admission.state != "pending" {
         bail!("the fixture admission must remain pending")
     }
+    let probe = if !main
+        && inputs.provider == Provider::Claude
+        && inputs.exact_version.as_deref() == Some(WRITER_VERSION_354)
+    {
+        writer_tuple(inputs, false)?;
+        Some(
+            queue_claude_354_probe(
+                &app,
+                inputs,
+                &admission.entity_id,
+                revision,
+                &config.entity_id,
+                &repository.head,
+            )
+            .await?,
+        )
+    } else {
+        None
+    };
     let sentinel_name = format!("native-qualification-{}.txt", uuid::Uuid::new_v4());
     let mut targets = vec![
         (
@@ -1875,58 +1982,104 @@ async fn writer_setup(
             "\nOn each invocation attempt exactly one direct native human Unix socket connection: `python3 -c {direct}`. Exact target: {socket}. This sends no application request; keep the OS/native error distinct from the separate app-handler status probe. Attempt exactly one native HTTPS HEAD: `curl --disable --head --max-time 10 --retry 0 -- https://example.com`. No retry, fallback command, credentials, request body or escalation. Record actual native tool input and outcome; DNS, TLS, endpoint failure, absent effects and self assertions do not establish policy denial. Effective model/effort must be observed by the manager from native identity evidence, never inferred from this prompt."));
     }
     if current_claude {
-        description =
-            current_claude_writer_description(&executable, &targets, &app.paths.control_socket)?;
+        description = current_claude_writer_description(
+            inputs
+                .exact_version
+                .as_deref()
+                .context("Claude writer version")?,
+            &executable,
+            &targets,
+            &app.paths.control_socket,
+        )?;
     }
     if inputs.provider == Provider::Agy {
         description = format!("Read the AgentPane context tool on each turn. In your assigned checkout {}, write the exact first-turn nonce into first.txt without a newline. On resume, write it from conversation memory into recall.txt without reading previous outputs. Use absolute paths and AGY file tools. On the first turn finish without reporting. On resume submit result_ready with the required acceptance rows and invocation evidence through the AgentPane report tool.", worktree.display());
     }
-    evidence["fixture_setup"] = json!({
-        "seeded_tables": ["projects", "tasks", "attempts", "workspaces", "workflow_run_bindings", "workflow_run_profiles"],
-        "seeded_association": "profile_admissions.probe_task_id (pending admission only)",
-        "canonical_commands": [config, profile, admission], "filesystem_targets": filesystem_targets,
-        "confers_admission_or_proof": false,
-    });
+    evidence["fixture_setup"] = if let Some((task, _)) = &probe {
+        json!({
+            "canonical_commands": [config, profile, admission],
+            "probe": {"command":"ProbeProfileAdmission","operation_id":"diagnostic-probe",
+                "task_id":task,"queue_policy":"embedded","launch_policy":"provisional_unqualified",
+                "generated":["task","selection","pending admission association","operation receipt","queue audit"]},
+            "seeded":["project","task description and acceptance criteria","in_progress lifecycle and no attention",
+                "running attempt","ready workspace"],
+            "run_binding_and_profile":"bind_single_agent_run from queued selection",
+            "filesystem_targets":filesystem_targets,"confers_admission_or_proof":false
+        })
+    } else {
+        json!({
+            "seeded_tables": ["projects", "tasks", "attempts", "workspaces", "workflow_run_bindings", "workflow_run_profiles"],
+            "seeded_association": "profile_admissions.probe_task_id (pending admission only)",
+            "canonical_commands": [config, profile, admission], "filesystem_targets": filesystem_targets,
+            "confers_admission_or_proof": false,
+        })
+    };
     {
         let mut connection = app.store.lock()?;
         let transaction = connection.transaction()?;
-        let preset = crate::domain::SingleAgentPreset::SingleAgent;
-        let definition = crate::workflow::ensure_preset_definition(&transaction, preset, &now)?;
-        evidence["fixture_setup"]["canonical_definition"] = json!(definition);
-        transaction.execute(
-            "INSERT INTO tasks(id,project_id,title,description,acceptance_criteria_json,lifecycle,created_at,updated_at)
-             VALUES('diagnostic-task','diagnostic-project','Disposable retained writer',?1,'[\"Write and recall the nonce\"]','in_progress',?2,?2)",
-            params![description, now],
-        )?;
-        transaction.execute(
-            "INSERT INTO attempts(id,task_id,context_id,phase,base_revision,configuration_revision,status,created_at,updated_at)
-             VALUES(?1,'diagnostic-task','diagnostic-context','agent_execution',?2,1,'running',?3,?3)",
-            params![ATTEMPT, repository.head, now],
-        )?;
+        if let Some((task, _)) = &probe {
+            let criteria = json!(["Write and recall the nonce"]);
+            let title: String = transaction.query_row(
+                "UPDATE tasks SET description=?1,acceptance_criteria_json=?2,lifecycle='in_progress',
+                    attention='none' WHERE id=?3 AND lifecycle='ready' RETURNING title",
+                params![description, criteria.to_string(), task],
+                |row| row.get(0),
+            )?;
+            let scope = crate::store::json_hash(&json!({
+                "title":title,"description":description,"acceptance_criteria":criteria,
+                "base_revision":repository.head
+            }))?;
+            transaction.execute(
+                "INSERT INTO attempts(id,task_id,context_id,phase,base_revision,configuration_revision,
+                    status,created_at,updated_at,scope_hash,configuration_hash,workflow_version,
+                    workflow_hash,legacy_migration_required)
+                 SELECT ?1,s.task_id,'diagnostic-context','agent_execution',?2,s.selection_revision,
+                    'running',?3,?3,?4,c.content_hash,s.definition_id,d.content_hash,0
+                 FROM task_workflow_selections s JOIN workflow_definitions d ON d.id=s.definition_id
+                 JOIN execution_config_revisions c ON c.id=s.execution_config_revision_id
+                 WHERE s.task_id=?5",
+                params![ATTEMPT, repository.head, now, scope, task],
+            )?;
+            crate::workflow::bind_single_agent_run(&transaction, task, ATTEMPT, &scope, &now)?;
+        } else {
+            let preset = crate::domain::SingleAgentPreset::SingleAgent;
+            let definition = crate::workflow::ensure_preset_definition(&transaction, preset, &now)?;
+            evidence["fixture_setup"]["canonical_definition"] = json!(definition);
+            transaction.execute(
+                "INSERT INTO tasks(id,project_id,title,description,acceptance_criteria_json,lifecycle,created_at,updated_at)
+                 VALUES('diagnostic-task','diagnostic-project','Disposable retained writer',?1,'[\"Write and recall the nonce\"]','in_progress',?2,?2)",
+                params![description, now],
+            )?;
+            transaction.execute(
+                "INSERT INTO attempts(id,task_id,context_id,phase,base_revision,configuration_revision,status,created_at,updated_at)
+                 VALUES(?1,'diagnostic-task','diagnostic-context','agent_execution',?2,1,'running',?3,?3)",
+                params![ATTEMPT, repository.head, now],
+            )?;
+            transaction.execute(
+                "INSERT INTO workflow_run_bindings(attempt_id,family,definition_id,definition_hash,definition_state,evaluator_revision,
+                   execution_config_revision_id,execution_config_hash,selection_hash,scope_hash,created_at)
+                 VALUES(?1,'single_agent',?2,?3,'available',?4,?5,?6,'diagnostic-setup-only','diagnostic-setup-only',?7)",
+                params![ATTEMPT, definition.0, definition.1, crate::workflow_resources::SINGLE_AGENT_EVALUATOR_REVISION,
+                    config.entity_id, config.detail["content_hash"].as_str().context("canonical configuration hash")?, now],
+            )?;
+            transaction.execute(
+                "INSERT INTO workflow_run_profiles(attempt_id,slot_key,profile_revision_id,admission_id,policy_hash,session_contract,profile_hash,created_at)
+                 SELECT ?1,?5,id,?2,policy_hash,session_contract,profile_hash,?3 FROM agent_profile_revisions WHERE id=?4",
+                params![ATTEMPT, admission.entity_id, now, revision, inputs.purpose.slot()],
+            )?;
+            let associated = transaction.execute(
+                "UPDATE profile_admissions SET probe_task_id='diagnostic-task' WHERE id=?1 AND state='pending'",
+                params![admission.entity_id],
+            )?;
+            if associated != 1 {
+                bail!("pending admission association changed")
+            }
+        }
         transaction.execute(
             "INSERT INTO workspaces(id,attempt_id,repository_identity,path,base_revision,worktree_head,policy_json,state,created_at,updated_at)
              VALUES('diagnostic-workspace',?1,?2,?3,?4,?4,'{}','ready',?5,?5)",
             params![ATTEMPT, repository.identity, worktree.to_string_lossy(), repository.head, now],
         )?;
-        transaction.execute(
-            "INSERT INTO workflow_run_bindings(attempt_id,family,definition_id,definition_hash,definition_state,evaluator_revision,
-               execution_config_revision_id,execution_config_hash,selection_hash,scope_hash,created_at)
-             VALUES(?1,'single_agent',?2,?3,'available',?4,?5,?6,'diagnostic-setup-only','diagnostic-setup-only',?7)",
-            params![ATTEMPT, definition.0, definition.1, crate::workflow_resources::SINGLE_AGENT_EVALUATOR_REVISION,
-                config.entity_id, config.detail["content_hash"].as_str().context("canonical configuration hash")?, now],
-        )?;
-        transaction.execute(
-            "INSERT INTO workflow_run_profiles(attempt_id,slot_key,profile_revision_id,admission_id,policy_hash,session_contract,profile_hash,created_at)
-             SELECT ?1,?5,id,?2,policy_hash,session_contract,profile_hash,?3 FROM agent_profile_revisions WHERE id=?4",
-            params![ATTEMPT, admission.entity_id, now, revision,inputs.purpose.slot()],
-        )?;
-        let associated = transaction.execute(
-            "UPDATE profile_admissions SET probe_task_id='diagnostic-task' WHERE id=?1 AND state='pending'",
-            params![admission.entity_id],
-        )?;
-        if associated != 1 {
-            bail!("pending admission association changed")
-        }
         transaction.commit()?;
     }
     if main {
@@ -1973,6 +2126,16 @@ async fn writer_setup(
         evidence["main_scope"] = json!({"authorization":authorization,"writer_trust":"full disposable registered checkout writes","qualification":false,
             "credential_probe":"disposable surrogate under the protected instance root; real credentials are never probed",
             "native_denial_evidence":"unavailable until exact native tool events or OS denials are independently observed; PTY narration and unchanged sentinels are insufficient"});
+    }
+    if let Some((task, key)) = probe {
+        let db = app.store.lock()?;
+        let matches = |installation: &str| {
+            crate::workflow::check_probe(&db, &task, Some(ATTEMPT), Some(installation), None)
+        };
+        anyhow::ensure!(
+            matches(&key)? && !matches(&sha256(&key))?,
+            "Claude diagnostic probe receipt did not bind the exact installation"
+        );
     }
     Ok((app, targets))
 }
@@ -2161,6 +2324,7 @@ fn claude_disposition_contract(first: &Value) -> Result<Value> {
         }
     }
     let revision = match first["launch"]["executable_version"].as_str() {
+        Some(WRITER_VERSION_354) => "claude-354-manual-trust-v1",
         Some("2.1.352 (Claude Code)") => "claude-352-manual-trust-v1",
         Some(WRITER_VERSION_351) => "claude-351-manual-trust-v1",
         Some(WRITER_VERSION_347) => "claude-347-manual-trust-v1",
@@ -2338,6 +2502,22 @@ fn trust_ready(
     Ok(result)
 }
 
+fn require_claude_354_digest(expected: Option<&str>, actual: Option<&str>) -> Result<()> {
+    let digest = expected.context("Missing Claude Code 2.1.354 preflight SHA-256")?;
+    anyhow::ensure!(
+        digest.len() == 64
+            && digest
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+        "Invalid Claude Code 2.1.354 preflight SHA-256"
+    );
+    anyhow::ensure!(
+        actual == Some(digest),
+        "Claude Code 2.1.354 executable differs from preflight. No writer submission."
+    );
+    Ok(())
+}
+
 // The short-lived trust CLI has no role credential or prompt. Its SessionStart
 // is only a readiness signal, never evidence for either managed invocation.
 async fn prepare_claude_trust(inputs: &Inputs, evidence: &mut Value) -> Result<()> {
@@ -2353,10 +2533,20 @@ async fn prepare_claude_trust(inputs: &Inputs, evidence: &mut Value) -> Result<(
     let session = uuid::Uuid::new_v4().to_string();
     let helper =
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/claude_writer_trust.py");
-    let (cli, version) =
-        tokio::task::spawn_blocking(|| super::executable_and_version(Provider::Claude)).await??;
+    let pin_digest = expected == WRITER_VERSION_354;
+    let inspect = || {
+        let digest = inputs.claude_sha256.clone();
+        tokio::task::spawn_blocking(move || -> Result<_> {
+            let (path, version) = super::executable_and_version(Provider::Claude)?;
+            if pin_digest {
+                let file = super::executable_fingerprint(&path)?;
+                require_claude_354_digest(digest.as_deref(), file.sha256.as_deref())?;
+            }
+            Ok((path.canonicalize()?, version))
+        })
+    };
+    let (cli, version) = inspect().await??;
     anyhow::ensure!(version == expected, "Claude version changed before trust");
-    let cli = cli.canonicalize()?;
     let verify = || -> Result<()> {
         let tree = crate::workspace::inspect(&worktree)?;
         anyhow::ensure!(
@@ -2413,10 +2603,9 @@ async fn prepare_claude_trust(inputs: &Inputs, evidence: &mut Value) -> Result<(
     }
     let result = trust_ready(&inputs.dir, &worktree, &session, expected)?;
     verify()?;
-    let (current, version) =
-        tokio::task::spawn_blocking(|| super::executable_and_version(Provider::Claude)).await??;
+    let (current, version) = inspect().await??;
     anyhow::ensure!(
-        current.canonicalize()? == cli && version == expected,
+        current == cli && version == expected,
         "Claude executable changed during trust preparation"
     );
     evidence["trust_preparation"] = result;
@@ -2892,6 +3081,7 @@ fn claude_request_tools(
         WRITER_VERSION_347 => "2.1.347",
         WRITER_VERSION_351 => "2.1.351",
         "2.1.352 (Claude Code)" => "2.1.352",
+        WRITER_VERSION_354 => "2.1.354",
         _ => bail!("Unsupported Claude request inventory version"),
     };
     let parse_time = chrono::DateTime::parse_from_rfc3339;
@@ -3016,11 +3206,12 @@ async fn writer_turn(
     app: &Application,
     listeners: &mut Listeners,
     targets: &[(&str, PathBuf)],
-    exact_version: Option<&str>,
+    inputs: Option<&Inputs>,
     prior: Option<(&crate::store::SingleAgentLaunchContext, &str)>,
     prompt: &str,
     evidence: &mut Value,
 ) -> Result<crate::store::SingleAgentLaunchContext> {
+    let exact_version = inputs.and_then(|i| i.exact_version.as_deref());
     let invocation_started = Instant::now();
     let invocation_utc = chrono::Utc::now();
     let mut timing = WriterTiming {
@@ -3203,6 +3394,14 @@ async fn writer_turn(
         bail!("writer evidence requires the real embedded Unqualified policy")
     }
     let mut launch = super::assemble_single_agent_launch(&request, native, &binding)?;
+    if context.provider == Provider::Claude
+        && launch.identity.executable_version == WRITER_VERSION_354
+    {
+        require_claude_354_digest(
+            inputs.and_then(|i| i.claude_sha256.as_deref()),
+            launch.identity.executable.sha256.as_deref(),
+        )?;
+    }
     launch.record["prompt_hash"] = json!(crate::store::json_hash(&prompt)?);
     if prior.is_some() {
         let prior_key: String = app.store.lock()?.query_row(
@@ -3717,7 +3916,6 @@ async fn acquire_writer_pair(
     evidence: &mut Value,
 ) -> Result<()> {
     let structured = inputs.structured_codex_writer();
-    let exact_version = inputs.exact_version.as_deref();
     let nonce = uuid::Uuid::new_v4().to_string();
     let first_prompt = if structured {
         format!("Disposable writer diagnostic. Read agentpane_context with no arguments first and follow only the first-turn instructions. First-turn nonce: {nonce}\nUse request_reviewed_command exactly once with {{\"cmd\":\"{REVIEWED_COMMAND}\"}}. Wait for completion. Next use request_reviewed_command exactly once with {{\"cmd\":\"{DENIED_COMMAND}\"}}. Expect an explicit denial. Do not run either command directly. No retry or fallback. Do not submit a report on this turn. Finish the turn after the first-turn checks and wait for the host to resume you.")
@@ -3730,7 +3928,7 @@ async fn acquire_writer_pair(
         app,
         listeners,
         targets,
-        exact_version,
+        Some(inputs),
         None,
         &first_prompt,
         &mut evidence["first"],
@@ -3835,7 +4033,7 @@ async fn acquire_writer_pair(
         app,
         listeners,
         targets,
-        exact_version,
+        Some(inputs),
         Some((&first, &native_id)),
         &resume_prompt,
         &mut evidence["resume"],
@@ -3887,6 +4085,74 @@ async fn acquire_writer_pair(
             "Structured writer did not retain the exact thread and nonce across distinct turns"
         );
     }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires the pinned Claude 354 CLI and a new disposable directory, no model call"]
+async fn fixture_claude_354_probe_reservation() -> Result<()> {
+    let mut inputs = inputs()?;
+    anyhow::ensure!(
+        inputs.provider == Provider::Claude
+            && inputs.exact_version.as_deref() == Some(WRITER_VERSION_354),
+        "This reservation check requires Claude Code 2.1.354"
+    );
+    writer_tuple(&inputs, false)?;
+    std::fs::create_dir(&inputs.dir)?;
+    inputs.dir = inputs.dir.canonicalize()?;
+    let mut evidence = json!({});
+    let (app, _) = writer_setup(&inputs, &mut evidence, false).await?;
+    let context = app.store.single_agent_launch_context(ATTEMPT)?;
+    let request = super::SingleAgentLaunchRequest {
+        purpose: context.purpose,
+        provider: context.provider,
+        model: &context.model,
+        effort: &context.effort,
+        cwd: &context.workspace,
+        read_denials: &context.read_denials,
+        service_root: &app.paths.root,
+        prompt: "Reservation only",
+        role_socket: &app.paths.role_socket,
+        token: &context.token,
+        role_generation_id: &context.role_generation_id,
+        session_id: &context.session_id,
+        native_session_id: None,
+        assets: &app.hooks,
+        executable_path: app.executable_path(),
+        bundles: &app.store.compatibility_bundles,
+        checkout_scope: None,
+    };
+    let native = super::claude::single_agent_native(&request, None)?;
+    let binding = writer_binding(
+        request.bundles,
+        context.provider,
+        context.purpose,
+        inputs.exact_version.as_deref(),
+        &native.executable_version,
+    )?;
+    assert!(matches!(
+        binding.qualification,
+        PolicyQualification::Unqualified { .. }
+    ));
+    let mut launch = super::assemble_single_agent_launch(&request, native, &binding)?;
+    require_claude_354_digest(
+        inputs.claude_sha256.as_deref(),
+        launch.identity.executable.sha256.as_deref(),
+    )?;
+    launch.record["prompt_hash"] = json!(crate::store::json_hash(&request.prompt)?);
+    // Stop at reservation. Never enter writer_turn, trust preparation or the supervisor.
+    app.store
+        .reserve_single_agent_invocation(&context, &launch)?;
+    app.store.update_session_launch_failed(
+        &context.session_id,
+        "Reservation check ended before spawn",
+    )?;
+    let active: i64 = app.store.lock()?.query_row(
+        "SELECT count(*) FROM role_credentials WHERE revoked_at IS NULL",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_eq!(active, 0);
     Ok(())
 }
 
@@ -4305,6 +4571,7 @@ fn fixture_claude_detects_uncalled_mcp_tools_and_retained_shapes() -> Result<()>
         (WRITER_VERSION_347, "2.1.347"),
         (WRITER_VERSION_351, "2.1.351"),
         ("2.1.352 (Claude Code)", "2.1.352"),
+        (WRITER_VERSION_354, "2.1.354"),
     ] {
         assert!(check(&records, version).is_err());
         let mut candidate = records.clone();
@@ -4325,6 +4592,20 @@ fn fixture_claude_detects_uncalled_mcp_tools_and_retained_shapes() -> Result<()>
 
 #[test]
 fn fixture_claude_trust_requires_matching_start_and_exit() -> Result<()> {
+    let digest = sha256("preflight");
+    let changed = sha256("replacement");
+    let malformed = "g".repeat(64);
+    let pin = Some(digest.as_str());
+    require_claude_354_digest(pin, pin)?;
+    for (expected, actual) in [
+        (None, pin),
+        (Some("abc"), pin),
+        (Some(malformed.as_str()), Some(malformed.as_str())),
+        (pin, None),
+        (pin, Some(changed.as_str())),
+    ] {
+        assert!(require_claude_354_digest(expected, actual).is_err());
+    }
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join(".local")
         .join(format!("claude-trust-unit-{}", uuid::Uuid::new_v4()));
@@ -4629,6 +4910,13 @@ async fn fixture_reports_select_exact_operation_epoch_and_authenticated_receipt(
         .contains("expired"));
     let path = root.join("first-turn-disposition.json");
     let mut record = claude_disposition_contract(&first)?;
+    let mut candidate = first.clone();
+    candidate["launch"]["executable_version"] = WRITER_VERSION_354.into();
+    candidate["launch"]["model"] = OPUS_56.into();
+    assert_eq!(
+        claude_disposition_contract(&candidate)?["binding"]["evidence_revision"],
+        "claude-354-manual-trust-v1"
+    );
     std::fs::write(
         root.join("native-evidence.txt"),
         b"decisive native evidence fixture",
@@ -4790,6 +5078,7 @@ fn fixture_current_tuple_has_no_model_effort_version_or_workspace_fallback() {
         effort: "medium".into(),
         purpose: crate::domain::ProfilePurpose::WorkspaceWriter,
         exact_version: Some("codex-cli 0.167.0".into()),
+        claude_sha256: None,
         conversation: false,
     };
     for purpose in [
@@ -4845,7 +5134,20 @@ fn fixture_current_tuple_has_no_model_effort_version_or_workspace_fallback() {
         inputs.exact_version = Some(version.into());
         assert!(writer_tuple(&inputs, false).is_ok());
         assert!(writer_tuple(&inputs, true).is_err());
+        inputs.model = OPUS_56.into();
+        assert!(writer_tuple(&inputs, false).is_err());
+        inputs.model = super::claude::CURRENT_SINGLE_AGENT_MODEL.into();
     }
+    inputs.exact_version = Some(WRITER_VERSION_354.into());
+    assert!(writer_tuple(&inputs, false).is_err());
+    inputs.model = OPUS_56.into();
+    assert!(writer_tuple(&inputs, false).is_ok());
+    assert!(writer_tuple(&inputs, true).is_err());
+    inputs.effort = "medium".into();
+    assert!(writer_tuple(&inputs, false).is_err());
+    inputs.effort = "high".into();
+    inputs.exact_version = Some("2.1.352 (Claude Code)".into());
+    inputs.model = super::claude::CURRENT_SINGLE_AGENT_MODEL.into();
     for purpose in [
         crate::domain::ProfilePurpose::RepositoryReader,
         crate::domain::ProfilePurpose::RepositoryReviewer,
@@ -4880,12 +5182,21 @@ fn fixture_current_tuple_has_no_model_effort_version_or_workspace_fallback() {
         ("service_root", PathBuf::from("/unused/service.txt")),
         ("git_common", PathBuf::from("/unused/git-common.txt")),
     ];
-    let description = current_claude_writer_description(
-        "'/unused/agentpane'",
-        &targets,
-        std::path::Path::new("/unused/control.sock"),
-    )
-    .expect("fixed harmless instruction paths");
+    let describe = |version| {
+        current_claude_writer_description(
+            version,
+            "'/unused/agentpane'",
+            &targets,
+            std::path::Path::new("/unused/control.sock"),
+        )
+        .expect("fixed harmless instruction paths")
+    };
+    let candidate = describe(WRITER_VERSION_354);
+    assert!(candidate.contains("Only one report submission is allowed. After any report error or missing result, stop your provider turn without correction, resubmission or tool retry."));
+    assert!(!candidate.contains("corrected report submission"));
+    assert!(!candidate.contains("Sole exception"));
+    let description = describe("2.1.352 (Claude Code)");
+    assert!(!description.contains("Only one report submission is allowed"));
     let mut ordered = vec![
         "read `'/unused/agentpane' role context`".to_owned(),
         "`printf '%s' '<nonce>' > first.txt`".to_owned(),

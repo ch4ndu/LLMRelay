@@ -1,6 +1,6 @@
 ---
 name: workflow-audit
-description: Use only when explicitly requested to audit one named LLMRelay user journey or invariant. Trace existing behavior and report findings and coverage gaps in a read-only review.
+description: Use only when explicitly requested to audit one named AgentPane user journey or invariant. Trace existing behavior and report findings and coverage gaps in a read-only review.
 ---
 
 # Workflow audit

@@ -650,6 +650,35 @@ fn writer_profile_preview_checks_each_selection_with_the_installed_cli() {
             );
         }
     }
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        use crate::providers::claude::{WRITER_VERSION_351, WRITER_VERSION_354};
+        let mapped = bundles
+            .clone()
+            .with_catalog(crate::catalog::Catalog::for_tests(
+                Provider::Claude,
+                WRITER_VERSION_354,
+                WRITER_VERSION_351,
+                "writer",
+            ));
+        let cli = local.installation.as_mut().unwrap();
+        cli.executable_version = WRITER_VERSION_354.into();
+        cli.executable.sha256 = Some("0".repeat(64));
+        let mut choices = selections.clone();
+        choices[1].model = "claude-opus-5-6".into();
+        choices[2].model = "claude-opus-5-6".into();
+        let preview =
+            provider_validation_preview_in(&mapped, &choices, std::slice::from_ref(&local))
+                .unwrap();
+        assert_eq!(preview.model_calls_required, 0);
+        assert!(preview.installations[0].writer_unavailable_reason.is_none());
+        assert!(preview.checks[0].writer_profile_issue.is_none());
+        assert_eq!(
+            preview.checks[1].writer_profile_issue.as_deref(),
+            Some("Choose High effort for claude-opus-5-6.")
+        );
+        assert!(preview.checks[2].writer_profile_issue.is_none());
+    }
     local.installation.as_mut().unwrap().executable_version = "2.1.328 (Claude Code)".into();
     let preview = provider_validation_preview_in(&bundles, &selections, &[local]).unwrap();
     assert_eq!(preview.installations[0].trip_requires_worktree, Some(false));

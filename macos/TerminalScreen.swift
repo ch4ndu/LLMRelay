@@ -1,4 +1,23 @@
+import Darwin
 import Foundation
+
+// Shared only for read-only width queries. Never install it as the process locale.
+private final class TerminalLocale: @unchecked Sendable {
+    static let shared = TerminalLocale()
+    private let locale: locale_t? = newlocale(Int32(LC_CTYPE_MASK), "en_US.UTF-8", nil)
+        ?? newlocale(Int32(LC_CTYPE_MASK), "UTF-8", nil)
+
+    deinit {
+        if let locale { freelocale(locale) }
+    }
+
+    func width(_ scalar: Unicode.Scalar) -> Int32 {
+        if scalar.value < 128 { return 1 }
+        guard let locale, let previous = uselocale(locale) else { return wcwidth(wchar_t(scalar.value)) }
+        defer { _ = uselocale(previous) }
+        return wcwidth(wchar_t(scalar.value))
+    }
+}
 
 // Output from an agent is untrusted. Only display operations are interpreted.
 // In particular, OSC clipboard, links, file transfers and device queries never
@@ -16,6 +35,20 @@ struct TerminalScreen {
         var style = Style()
     }
 
+    // An empty cell continues the glyph immediately to its left. An edit
+    // cutting between them must leave a blank in either surviving column.
+    private static func clearSplitGlyph(in line: inout [Cell], at boundary: Int) {
+        guard boundary > 0, boundary < line.count, line[boundary].text.isEmpty else { return }
+        line[boundary - 1] = Cell()
+        line[boundary] = Cell()
+    }
+
+    private static func truncate(_ line: inout [Cell], to width: Int) {
+        guard line.count > width else { return }
+        clearSplitGlyph(in: &line, at: width)
+        line.removeSubrange(width...)
+    }
+
     private struct Buffer {
         var lines: [[Cell]]
         var x = 0
@@ -25,6 +58,7 @@ struct TerminalScreen {
     }
 
     private enum Escape { case normal, escape, csi, ignoreOne, string, stringEscape }
+    private var osc = false
     private var escape = Escape.normal
     private var parameters = ""
     private var utf8 = [UInt8]()
@@ -52,7 +86,11 @@ struct TerminalScreen {
         func adjusted(_ buffer: Buffer) -> Buffer {
             var next = buffer
             let shift = max(0, next.y - height + 1)
-            next.lines = next.lines.dropFirst(shift).prefix(height).map { Array($0.prefix(width)) }
+            next.lines = next.lines.dropFirst(shift).prefix(height).map { line in
+                var clipped = line
+                Self.truncate(&clipped, to: width)
+                return clipped
+            }
             next.lines += Array(repeating: [], count: height - next.lines.count)
             next.y -= shift
             next.x = min(next.x, width - 1)
@@ -98,14 +136,14 @@ struct TerminalScreen {
         }
         switch escape {
         case .string, .stringEscape:
-            if ch.value == 7 || ch.value == 156 || (escape == .stringEscape && ch == "\\") { escape = .normal }
+            if (osc && ch.value == 7) || ch.value == 156 || (escape == .stringEscape && ch == "\\") { escape = .normal }
             else { escape = .string }
         case .ignoreOne: escape = .normal
         case .escape:
             escape = .normal
             switch ch {
             case "[": escape = .csi; parameters = ""
-            case "]", "P", "X", "^", "_": escape = .string
+            case "]", "P", "X", "^", "_": osc = ch == "]"; escape = .string
             case "(", ")", "*", "+", "#", "%": escape = .ignoreOne
             case "7": grid.saved = (grid.x, grid.y)
             case "8": restoreCursor()
@@ -132,7 +170,7 @@ struct TerminalScreen {
             case 10...12: lineFeed()
             case 13: grid.x = 0
             case 155: escape = .csi; parameters = ""
-            case 144, 152, 157...159: escape = .string
+            case 144, 152, 157...159: osc = ch.value == 157; escape = .string
             case 32...126, 160...: write(ch)
             default: break
             }
@@ -140,7 +178,7 @@ struct TerminalScreen {
     }
 
     private mutating func write(_ scalar: Unicode.Scalar) {
-        let width = wcwidth(wchar_t(scalar.value))
+        let width = TerminalLocale.shared.width(scalar)
         if width == 0 {
             if grid.x > 0 && grid.x <= grid.lines[grid.y].count {
                 let index = grid.x - (grid.x > 1 && grid.lines[grid.y][grid.x - 1].text.isEmpty ? 2 : 1)
@@ -153,9 +191,12 @@ struct TerminalScreen {
         let wide = width == 2
         if grid.x >= columns || (wide && grid.x == columns - 1) {
             if wrap { grid.x = 0; lineFeed() }
+            else if wide { return }
             else { grid.x = columns - 1 }
         }
-        let last = min(columns - 1, grid.x + (wide ? 1 : 0))
+        let last = grid.x + (wide ? 1 : 0)
+        Self.clearSplitGlyph(in: &grid.lines[grid.y], at: grid.x)
+        Self.clearSplitGlyph(in: &grid.lines[grid.y], at: last + 1)
         while grid.lines[grid.y].count <= last { grid.lines[grid.y].append(Cell()) }
         grid.lines[grid.y][grid.x] = Cell(text: String(scalar), style: style)
         if last > grid.x { grid.lines[grid.y][last] = Cell(text: "", style: style) }
@@ -196,8 +237,9 @@ struct TerminalScreen {
 
     private mutating func eraseLine(_ mode: Int) {
         switch mode {
-        case 0: grid.lines[grid.y] = Array(grid.lines[grid.y].prefix(grid.x))
+        case 0: Self.truncate(&grid.lines[grid.y], to: grid.x)
         case 1:
+            Self.clearSplitGlyph(in: &grid.lines[grid.y], at: grid.x + 1)
             for i in 0..<min(grid.x + 1, grid.lines[grid.y].count) { grid.lines[grid.y][i] = Cell() }
         case 2: grid.lines[grid.y] = []
         default: break
@@ -206,8 +248,18 @@ struct TerminalScreen {
 
     private mutating func control(_ command: Unicode.Scalar) {
         let modes = parameters.first == "?"
-        let p = parameters.dropFirst(modes ? 1 : 0).split(separator: ";", omittingEmptySubsequences: false)
-            .map { min(9_999, max(0, Int($0) ?? 0)) }
+        let body = parameters.dropFirst(modes ? 1 : 0)
+        guard body.utf8.allSatisfy({ (48...57).contains($0) || $0 == 59 || $0 == 58 }) else { return }
+        if command == "m" && !modes {
+            attribute(body.split(separator: ";", omittingEmptySubsequences: false))
+            return
+        }
+        guard !body.contains(":") else { return }
+        var p = [Int]()
+        for field in body.split(separator: ";", omittingEmptySubsequences: false) {
+            guard let value = field.isEmpty ? 0 : Int(field) else { return }
+            p.append(min(9_999, value))
+        }
         let arg = p.first ?? 0, n = max(1, arg)
         if modes {
             guard command == "h" || command == "l" else { return }
@@ -228,7 +280,6 @@ struct TerminalScreen {
             return
         }
         switch command {
-        case "m": attribute(p)
         case "A": grid.y = max(0, grid.y - n)
         case "B", "e": grid.y = min(rows - 1, grid.y + n)
         case "C", "a": grid.x = min(columns - 1, grid.x + n)
@@ -252,25 +303,33 @@ struct TerminalScreen {
         case "T": scrollDown(from: top, count: n)
         case "@", "P", "X":
             let length = min(columns - grid.x, n)
+            Self.clearSplitGlyph(in: &grid.lines[grid.y], at: grid.x)
             while grid.lines[grid.y].count < grid.x + length { grid.lines[grid.y].append(Cell()) }
-            if command != "@" { grid.lines[grid.y].removeSubrange(grid.x..<(grid.x + length)) }
+            if command != "@" {
+                Self.clearSplitGlyph(in: &grid.lines[grid.y], at: grid.x + length)
+                grid.lines[grid.y].removeSubrange(grid.x..<(grid.x + length))
+            }
             if command != "P" {
                 grid.lines[grid.y].insert(contentsOf: Array(repeating: Cell(), count: length), at: grid.x)
-                if grid.lines[grid.y].count > columns { grid.lines[grid.y].removeSubrange(columns...) }
+                Self.truncate(&grid.lines[grid.y], to: columns)
             }
         case "r":
             let end = p.count > 1 && p[1] > 0 ? min(rows, p[1]) : rows
             if n < end { top = n - 1; bottom = end - 1; grid.x = 0; grid.y = 0 }
-        case "s": grid.saved = (grid.x, grid.y)
-        case "u": restoreCursor()
+        case "s" where parameters.isEmpty: grid.saved = (grid.x, grid.y)
+        case "u" where parameters.isEmpty: restoreCursor()
         default: break
         }
     }
 
-    private mutating func attribute(_ values: [Int]) {
+    private mutating func attribute(_ fields: [Substring]) {
+        var style = self.style
         var i = 0
-        while i < values.count {
-            let a = values[i]
+        while i < fields.count {
+            var parts = fields[i].split(separator: ":", omittingEmptySubsequences: false)
+            i += 1
+            guard let code = parts.first, let a = code.isEmpty ? 0 : Int(code) else { return }
+            if parts.count > 1 && a != 38 && a != 48 && a != 58 { continue }
             switch a {
             case 0: style = Style()
             case 1: style.bold = true
@@ -283,19 +342,30 @@ struct TerminalScreen {
             case 100...107: style.background = a - 100 + 8
             case 39: style.foreground = nil
             case 49: style.background = nil
-            case 38, 48:
-                if i + 2 < values.count && values[i + 1] == 5 {
-                    i += 2
-                    if a == 38 { style.foreground = values[i] } else { style.background = values[i] }
-                } else if i + 4 < values.count && values[i + 1] == 2 {
-                    let rgb = 256 + min(255, values[i+2]) * 65536 + min(255, values[i+3]) * 256 + min(255, values[i+4])
-                    if a == 38 { style.foreground = rgb } else { style.background = rgb }
-                    i += 4
+            case 38, 48, 58:
+                // Consume underline colour too, so its components cannot become attributes.
+                if parts.count == 1 {
+                    guard i < fields.count, let mode = Int(fields[i]), mode == 2 || mode == 5 else { return }
+                    let end = i + (mode == 2 ? 4 : 2)
+                    guard end <= fields.count else { return }
+                    parts.append(contentsOf: fields[i..<end])
+                    i = end
                 }
+                let color: Int
+                if parts[1] == "5", parts.count == 3, let index = UInt8(parts[2]) {
+                    color = Int(index)
+                } else if parts[1] == "2", parts.count == 5 ||
+                            (parts.count == 6 && (parts[2].isEmpty || parts[2] == "0")) {
+                    let rgb = parts.suffix(3).compactMap { UInt8($0) }
+                    guard rgb.count == 3 else { return }
+                    color = 256 + Int(rgb[0]) * 65536 + Int(rgb[1]) * 256 + Int(rgb[2])
+                } else { return }
+                if a == 38 { style.foreground = color }
+                if a == 48 { style.background = color }
             default: break
             }
-            i += 1
         }
+        self.style = style
     }
 
     func render(cursor: Bool, _ append: (String, Style) -> Void) {
