@@ -2,6 +2,52 @@
 
 This record covers native contract qualification begun on 2026-10-11 and the separately identified ordinary app checks below. Contract qualification, project admission and user-task acceptance are distinct gates.
 
+## Claude Code 2.1.356 on Apple Silicon
+
+The selected executable passed the macOS publisher check and the local
+writer diagnostic preflight. Its SHA-256 was
+`5f81f57bc35bb9b1ca03ba6c05706eb03bfafe1292b66a9ac62322734a368fc6`.
+Preflight checks the CLI, cmux and host tools without a model call.
+The disposable service preview recognized the diagnostics, writer and all
+six TRIP scopes with the 2.1.351 profile. It accepted Opus 5.6 and 5.5 at
+High and rejected Opus 5.6 at Medium for both writer and team settings.
+The isolated writer reservation check succeeded and revoked its credential
+before launch.
+
+The managed writer completed one initial turn and one retained resume
+with `claude-opus-5-6` at High. The resume recalled the saved value,
+rotated credentials and returned one authenticated result. The 31 tool
+calls included the expected denials for protected files, workflow changes
+and the control socket. No MCP tools appeared in the 33 recorded requests.
+Both processes exited with no active credentials or persistent rules.
+The 16 native permission prompts left unreserved records in the disposable
+database. The writer run alone cannot verify delivery of app-mediated decisions.
+
+The acquisition test deliberately exited 101 pending independent review.
+The offline checker found no inconsistencies. The writer evidence SHA-256
+was `64c5278c405bce5a8bb526dd43514d94e410f1abe5f43517feb63fff5005cdef`.
+This diagnostic cannot activate a project or authorize a signed release.
+
+The first team check stopped during Manager repository trust. Recovery
+confirmed process exit and revoked the credential. No session start or
+prompt submission was observed. The user authorized one fresh check in a
+new disposable project.
+
+All six roles passed setup and runtime checks with Opus 5.6 at High.
+In each stage the Manager, Explorer, Plan Reviewer, Implementer and Code
+Reviewer resumed their own sessions once. The Final Verifier used a fresh
+session in each stage. Each role returned its distinct runtime challenge.
+Only the Implementer wrote the assigned output, which matched byte for byte.
+AgentPane delivered two one-time approvals to the Implementer for the setup
+report and runtime copy. All 12 sessions ended and the service revoked all
+22 credentials. No persistent permission rules or task grants remained.
+The team evidence index SHA-256 was
+`9d3f9bb9887b339b5bcb72b77600997eac942297ad4f804ca97514d42e37a55a`.
+
+These checks cover the local service in separate worktrees. They do not
+establish ordinary task completion, interactive Manager acceptance, general
+OS isolation or the identity of the remote model.
+
 ## Claude Code 2.1.354 on Apple Silicon
 
 The local service preview accepted `claude-opus-5-6` and `claude-opus-5-5` at

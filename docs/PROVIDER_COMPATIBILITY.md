@@ -7,8 +7,10 @@ permission changes outside those profiles still need an app release. A new
 catalog cannot sign a user in, grant folder trust or carry project verification
 to a changed executable.
 
-The [2.1.354 local candidate](provider-qualification-20261011.md#claude-code-21354-on-apple-silicon)
-needs the updated host for Opus 5.6. No signed update accompanies this check.
+For Opus 5.6 High, use the updated host and check the installed Claude Code
+build locally. [2.1.354](provider-qualification-20261011.md#claude-code-21354-on-apple-silicon)
+and [2.1.356](provider-qualification-20261011.md#claude-code-21356-on-apple-silicon) have separate evidence.
+Neither local check publishes a signed compatibility update.
 
 ## Check an installed CLI
 

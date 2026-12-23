@@ -441,7 +441,7 @@ The original writer checks covered Codex CLI 0.162.1 and Claude Code
 2.1.289. For current versions, start with the [provider table](../README.md)
 and verify the installed executable and each selected role. Signed update 2
 covered Codex 0.179.0 and Claude Code 2.1.352 on Apple Silicon for Single
-agent and all six TRIP roles. Local 2.1.354 checks are separate.
+agent and all six TRIP roles. Local checks for 2.1.354 and 2.1.356 are separate.
 
 Claude Code [2.1.325](provider-qualification-20261011.md#claude-21325-single-agent-writer)
 and [2.1.346](provider-qualification-20261011.md#claude-21346-single-agent-writer)
@@ -455,11 +455,12 @@ update the service first. Sign-in is reported separately.
 The Mac app checks AGY sign-in again before a paid AGY probe. It also
 checks version compatibility before requesting Main checkout verification.
 
-To test Claude Code 2.1.354 on Apple Silicon, check the installation locally.
+For Claude Code 2.1.354 or 2.1.356 on Apple Silicon, choose **Check locally**
+in **AI tools → Overview**.
 In the writer or team settings, enter `claude-opus-5-6` in **Exact model name**,
 choose **High** and use a separate workspace. Verify the writer or each
 selected role again for this project. Existing Opus 5.5 choices stay in place.
-See the [qualification limits](provider-qualification-20261011.md#claude-code-21354-on-apple-silicon).
+See the qualification limits for [2.1.354](provider-qualification-20261011.md#claude-code-21354-on-apple-silicon) and [2.1.356](provider-qualification-20261011.md#claude-code-21356-on-apple-silicon).
 
 The first signed [Claude Code 2.1.352 update](provider-qualification-20261011.md#claude-21352-single-agent-writer)
 covers sign-in and Single agent writing on the reviewed Apple Silicon Mac

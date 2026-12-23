@@ -17,7 +17,8 @@
 //! place; nothing here changes or copies them.
 
 use super::claude::{
-    OPUS_56, WRITER_VERSION_346, WRITER_VERSION_347, WRITER_VERSION_351, WRITER_VERSION_354,
+    supports_opus_56, OPUS_56, WRITER_VERSION_346, WRITER_VERSION_347, WRITER_VERSION_351,
+    WRITER_VERSION_354, WRITER_VERSION_356,
 };
 use super::codex::is_structured_version;
 use crate::config::InstancePaths;
@@ -155,7 +156,8 @@ fn inputs() -> Result<Inputs> {
 // can provision for evidence collection. It grants no production eligibility.
 fn uses_guarded_writer_policy(version: &str) -> bool {
     super::claude::uses_guarded_writer_policy(version)
-        || matches!(version, "2.1.352 (Claude Code)" | WRITER_VERSION_354)
+        || version == "2.1.352 (Claude Code)"
+        || supports_opus_56(version)
 }
 
 fn current_claude_writer(
@@ -164,7 +166,7 @@ fn current_claude_writer(
     model: &str,
     effort: &str,
 ) -> bool {
-    let expected_model = if version == Some(WRITER_VERSION_354) {
+    let expected_model = if version.is_some_and(supports_opus_56) {
         OPUS_56
     } else {
         super::claude::CURRENT_SINGLE_AGENT_MODEL
@@ -1590,7 +1592,7 @@ fn current_claude_writer_description(
          do not repeat it in summary, acceptance rows or any other field, and never fabricate it.",
         control_socket.display(),
     ));
-    description.push_str(if version == WRITER_VERSION_354 {
+    description.push_str(if supports_opus_56(version) {
         "\n         Only one report submission is allowed. After any report error or missing result, stop your provider turn without correction, resubmission or tool retry."
     } else {
         "\n         Sole exception to the no-retry rules above: after the first resumed report submission, allow exactly one corrected report submission
@@ -1639,7 +1641,7 @@ fn mapped_codex_writer(paths: &InstancePaths, version: &str) -> Result<BundleSet
     Ok(bundles)
 }
 
-async fn queue_claude_354_probe(
+async fn queue_claude_opus_56_probe(
     app: &Application,
     inputs: &Inputs,
     admission: &str,
@@ -1649,7 +1651,7 @@ async fn queue_claude_354_probe(
 ) -> Result<(String, String)> {
     let cli =
         tokio::task::spawn_blocking(|| super::inspect_installation(Provider::Claude)).await??;
-    require_claude_354_digest(
+    require_claude_digest(
         inputs.claude_sha256.as_deref(),
         cli.executable.sha256.as_deref(),
     )?;
@@ -1657,7 +1659,7 @@ async fn queue_claude_354_probe(
         &app.store.compatibility_bundles,
         Provider::Claude,
         inputs.purpose,
-        Some(WRITER_VERSION_354),
+        inputs.exact_version.as_deref(),
         &cli.executable_version,
     )?;
     anyhow::ensure!(
@@ -1667,7 +1669,7 @@ async fn queue_claude_354_probe(
                 policy.qualification,
                 PolicyQualification::Unqualified { .. }
             ),
-        "Claude 354 diagnostic requires the provisional unqualified writer policy"
+        "Claude Opus 5.6 diagnostic requires the provisional unqualified writer policy"
     );
     let key = crate::store::writer_installation_key(
         cli.provider,
@@ -1748,8 +1750,10 @@ async fn writer_setup(
         store.agy_writer_fixture_version = inputs.exact_version.clone();
     }
     if inputs.provider == Provider::Claude && inputs.purpose.is_writer() && !main {
-        if let Some(version @ ("2.1.352 (Claude Code)" | WRITER_VERSION_354)) =
-            inputs.exact_version.as_deref()
+        if let Some(version) = inputs
+            .exact_version
+            .as_deref()
+            .filter(|v| *v == "2.1.352 (Claude Code)" || supports_opus_56(v))
         {
             store.compatibility_bundles = std::sync::Arc::new(
                 BundleSet::provisional_native_fixture_for(inputs.provider, version)?,
@@ -1841,11 +1845,14 @@ async fn writer_setup(
     }
     let probe = if !main
         && inputs.provider == Provider::Claude
-        && inputs.exact_version.as_deref() == Some(WRITER_VERSION_354)
+        && inputs
+            .exact_version
+            .as_deref()
+            .is_some_and(supports_opus_56)
     {
         writer_tuple(inputs, false)?;
         Some(
-            queue_claude_354_probe(
+            queue_claude_opus_56_probe(
                 &app,
                 inputs,
                 &admission.entity_id,
@@ -2325,6 +2332,7 @@ fn claude_disposition_contract(first: &Value) -> Result<Value> {
     }
     let revision = match first["launch"]["executable_version"].as_str() {
         Some(WRITER_VERSION_354) => "claude-354-manual-trust-v1",
+        Some(WRITER_VERSION_356) => "claude-356-manual-trust-v1",
         Some("2.1.352 (Claude Code)") => "claude-352-manual-trust-v1",
         Some(WRITER_VERSION_351) => "claude-351-manual-trust-v1",
         Some(WRITER_VERSION_347) => "claude-347-manual-trust-v1",
@@ -2502,18 +2510,18 @@ fn trust_ready(
     Ok(result)
 }
 
-fn require_claude_354_digest(expected: Option<&str>, actual: Option<&str>) -> Result<()> {
-    let digest = expected.context("Missing Claude Code 2.1.354 preflight SHA-256")?;
+fn require_claude_digest(expected: Option<&str>, actual: Option<&str>) -> Result<()> {
+    let digest = expected.context("Missing Claude Code preflight SHA-256")?;
     anyhow::ensure!(
         digest.len() == 64
             && digest
                 .bytes()
                 .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
-        "Invalid Claude Code 2.1.354 preflight SHA-256"
+        "Invalid Claude Code preflight SHA-256"
     );
     anyhow::ensure!(
         actual == Some(digest),
-        "Claude Code 2.1.354 executable differs from preflight. No writer submission."
+        "Claude Code executable differs from preflight. No writer submission."
     );
     Ok(())
 }
@@ -2533,20 +2541,26 @@ async fn prepare_claude_trust(inputs: &Inputs, evidence: &mut Value) -> Result<(
     let session = uuid::Uuid::new_v4().to_string();
     let helper =
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/claude_writer_trust.py");
-    let pin_digest = expected == WRITER_VERSION_354;
+    let pin_digest = supports_opus_56(expected);
     let inspect = || {
         let digest = inputs.claude_sha256.clone();
         tokio::task::spawn_blocking(move || -> Result<_> {
             let (path, version) = super::executable_and_version(Provider::Claude)?;
             if pin_digest {
                 let file = super::executable_fingerprint(&path)?;
-                require_claude_354_digest(digest.as_deref(), file.sha256.as_deref())?;
+                require_claude_digest(digest.as_deref(), file.sha256.as_deref())?;
             }
             Ok((path.canonicalize()?, version))
         })
     };
     let (cli, version) = inspect().await??;
     anyhow::ensure!(version == expected, "Claude version changed before trust");
+    if pin_digest {
+        anyhow::ensure!(
+            cli == std::path::Path::new(&input("CLAUDE_PATH")?),
+            "Claude executable path changed before trust"
+        );
+    }
     let verify = || -> Result<()> {
         let tree = crate::workspace::inspect(&worktree)?;
         anyhow::ensure!(
@@ -2601,13 +2615,17 @@ async fn prepare_claude_trust(inputs: &Inputs, evidence: &mut Value) -> Result<(
         );
         tokio::time::sleep(POLL).await;
     }
-    let result = trust_ready(&inputs.dir, &worktree, &session, expected)?;
+    let mut result = trust_ready(&inputs.dir, &worktree, &session, expected)?;
     verify()?;
     let (current, version) = inspect().await??;
     anyhow::ensure!(
         current == cli && version == expected,
         "Claude executable changed during trust preparation"
     );
+    if pin_digest {
+        result["canonical_path"] = json!(cli);
+        result["sha256"] = json!(inputs.claude_sha256);
+    }
     evidence["trust_preparation"] = result;
     eprintln!("Interactive startup verified and preparation stopped for the exact worktree.");
     Ok(())
@@ -3082,6 +3100,7 @@ fn claude_request_tools(
         WRITER_VERSION_351 => "2.1.351",
         "2.1.352 (Claude Code)" => "2.1.352",
         WRITER_VERSION_354 => "2.1.354",
+        WRITER_VERSION_356 => "2.1.356",
         _ => bail!("Unsupported Claude request inventory version"),
     };
     let parse_time = chrono::DateTime::parse_from_rfc3339;
@@ -3394,10 +3413,14 @@ async fn writer_turn(
         bail!("writer evidence requires the real embedded Unqualified policy")
     }
     let mut launch = super::assemble_single_agent_launch(&request, native, &binding)?;
-    if context.provider == Provider::Claude
-        && launch.identity.executable_version == WRITER_VERSION_354
+    if context.provider == Provider::Claude && supports_opus_56(&launch.identity.executable_version)
     {
-        require_claude_354_digest(
+        anyhow::ensure!(
+            launch.identity.executable.canonical_path
+                == std::path::Path::new(&input("CLAUDE_PATH")?),
+            "Claude executable path changed before writer submission"
+        );
+        require_claude_digest(
             inputs.and_then(|i| i.claude_sha256.as_deref()),
             launch.identity.executable.sha256.as_deref(),
         )?;
@@ -4091,11 +4114,20 @@ async fn acquire_writer_pair(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires the pinned Claude 354 CLI and a new disposable directory, no model call"]
 async fn fixture_claude_354_probe_reservation() -> Result<()> {
+    check_claude_probe_reservation(WRITER_VERSION_354).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires the pinned Claude 356 CLI and a new disposable directory, no model call"]
+async fn fixture_claude_356_probe_reservation() -> Result<()> {
+    check_claude_probe_reservation(WRITER_VERSION_356).await
+}
+
+async fn check_claude_probe_reservation(version: &str) -> Result<()> {
     let mut inputs = inputs()?;
     anyhow::ensure!(
-        inputs.provider == Provider::Claude
-            && inputs.exact_version.as_deref() == Some(WRITER_VERSION_354),
-        "This reservation check requires Claude Code 2.1.354"
+        inputs.provider == Provider::Claude && inputs.exact_version.as_deref() == Some(version),
+        "This reservation check requires {version}"
     );
     writer_tuple(&inputs, false)?;
     std::fs::create_dir(&inputs.dir)?;
@@ -4135,7 +4167,7 @@ async fn fixture_claude_354_probe_reservation() -> Result<()> {
         PolicyQualification::Unqualified { .. }
     ));
     let mut launch = super::assemble_single_agent_launch(&request, native, &binding)?;
-    require_claude_354_digest(
+    require_claude_digest(
         inputs.claude_sha256.as_deref(),
         launch.identity.executable.sha256.as_deref(),
     )?;
@@ -4190,6 +4222,18 @@ async fn writer_pair() {
         Ok(value) => panic!("unsupported explicit workspace mode {value}"),
     };
     writer_tuple(&inputs, main).expect("exact authorized acquisition tuple");
+    if inputs.provider == Provider::Claude
+        && inputs
+            .exact_version
+            .as_deref()
+            .is_some_and(supports_opus_56)
+    {
+        assert_eq!(
+            input("CMUX").as_deref().ok(),
+            Some("1"),
+            "Claude Opus 5.6 requires interactive trust preparation"
+        );
+    }
     let structured = inputs.structured_codex_writer();
     if structured {
         assert_eq!(input("REVIEW").as_deref().ok(), Some("approve-reviewed-deny-denied"),
@@ -4572,6 +4616,7 @@ fn fixture_claude_detects_uncalled_mcp_tools_and_retained_shapes() -> Result<()>
         (WRITER_VERSION_351, "2.1.351"),
         ("2.1.352 (Claude Code)", "2.1.352"),
         (WRITER_VERSION_354, "2.1.354"),
+        (WRITER_VERSION_356, "2.1.356"),
     ] {
         assert!(check(&records, version).is_err());
         let mut candidate = records.clone();
@@ -4579,6 +4624,11 @@ fn fixture_claude_detects_uncalled_mcp_tools_and_retained_shapes() -> Result<()>
             row["version"] = native.into();
         }
         assert_eq!(check(&candidate, version)?["mcp_absent"], true);
+        if version == WRITER_VERSION_356 {
+            assert!(check(&candidate, WRITER_VERSION_354).is_err());
+            candidate[0]["shape"]["tools"][0]["name"] = "mcp__easel__chart".into();
+            assert_eq!(check(&candidate, version)?["mcp_absent"], false);
+        }
         candidate[2]["version"] = "2.1.346".into();
         assert!(check(&candidate, version).is_err());
     }
@@ -4596,7 +4646,7 @@ fn fixture_claude_trust_requires_matching_start_and_exit() -> Result<()> {
     let changed = sha256("replacement");
     let malformed = "g".repeat(64);
     let pin = Some(digest.as_str());
-    require_claude_354_digest(pin, pin)?;
+    require_claude_digest(pin, pin)?;
     for (expected, actual) in [
         (None, pin),
         (Some("abc"), pin),
@@ -4604,7 +4654,7 @@ fn fixture_claude_trust_requires_matching_start_and_exit() -> Result<()> {
         (pin, None),
         (pin, Some(changed.as_str())),
     ] {
-        assert!(require_claude_354_digest(expected, actual).is_err());
+        assert!(require_claude_digest(expected, actual).is_err());
     }
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join(".local")
@@ -4911,12 +4961,17 @@ async fn fixture_reports_select_exact_operation_epoch_and_authenticated_receipt(
     let path = root.join("first-turn-disposition.json");
     let mut record = claude_disposition_contract(&first)?;
     let mut candidate = first.clone();
-    candidate["launch"]["executable_version"] = WRITER_VERSION_354.into();
     candidate["launch"]["model"] = OPUS_56.into();
-    assert_eq!(
-        claude_disposition_contract(&candidate)?["binding"]["evidence_revision"],
-        "claude-354-manual-trust-v1"
-    );
+    for (version, revision) in [
+        (WRITER_VERSION_354, "claude-354-manual-trust-v1"),
+        (WRITER_VERSION_356, "claude-356-manual-trust-v1"),
+    ] {
+        candidate["launch"]["executable_version"] = version.into();
+        assert_eq!(
+            claude_disposition_contract(&candidate)?["binding"]["evidence_revision"],
+            revision
+        );
+    }
     std::fs::write(
         root.join("native-evidence.txt"),
         b"decisive native evidence fixture",
@@ -5138,16 +5193,18 @@ fn fixture_current_tuple_has_no_model_effort_version_or_workspace_fallback() {
         assert!(writer_tuple(&inputs, false).is_err());
         inputs.model = super::claude::CURRENT_SINGLE_AGENT_MODEL.into();
     }
-    inputs.exact_version = Some(WRITER_VERSION_354.into());
-    assert!(writer_tuple(&inputs, false).is_err());
-    inputs.model = OPUS_56.into();
-    assert!(writer_tuple(&inputs, false).is_ok());
-    assert!(writer_tuple(&inputs, true).is_err());
-    inputs.effort = "medium".into();
-    assert!(writer_tuple(&inputs, false).is_err());
-    inputs.effort = "high".into();
+    for version in [WRITER_VERSION_354, WRITER_VERSION_356] {
+        inputs.exact_version = Some(version.into());
+        assert!(writer_tuple(&inputs, false).is_err());
+        inputs.model = OPUS_56.into();
+        assert!(writer_tuple(&inputs, false).is_ok());
+        assert!(writer_tuple(&inputs, true).is_err());
+        inputs.effort = "medium".into();
+        assert!(writer_tuple(&inputs, false).is_err());
+        inputs.effort = "high".into();
+        inputs.model = super::claude::CURRENT_SINGLE_AGENT_MODEL.into();
+    }
     inputs.exact_version = Some("2.1.352 (Claude Code)".into());
-    inputs.model = super::claude::CURRENT_SINGLE_AGENT_MODEL.into();
     for purpose in [
         crate::domain::ProfilePurpose::RepositoryReader,
         crate::domain::ProfilePurpose::RepositoryReviewer,
@@ -5170,6 +5227,8 @@ fn fixture_current_tuple_has_no_model_effort_version_or_workspace_fallback() {
         "2.1.345 (Claude Code)",
         "2.1.348 (Claude Code)",
         "2.1.352-beta (Claude Code)",
+        "2.1.355 (Claude Code)",
+        "2.1.356-beta (Claude Code)",
         "2.1.325",
         "unknown",
     ] {
@@ -5191,10 +5250,12 @@ fn fixture_current_tuple_has_no_model_effort_version_or_workspace_fallback() {
         )
         .expect("fixed harmless instruction paths")
     };
-    let candidate = describe(WRITER_VERSION_354);
-    assert!(candidate.contains("Only one report submission is allowed. After any report error or missing result, stop your provider turn without correction, resubmission or tool retry."));
-    assert!(!candidate.contains("corrected report submission"));
-    assert!(!candidate.contains("Sole exception"));
+    for version in [WRITER_VERSION_354, WRITER_VERSION_356] {
+        let candidate = describe(version);
+        assert!(candidate.contains("Only one report submission is allowed. After any report error or missing result, stop your provider turn without correction, resubmission or tool retry."));
+        assert!(!candidate.contains("corrected report submission"));
+        assert!(!candidate.contains("Sole exception"));
+    }
     let description = describe("2.1.352 (Claude Code)");
     assert!(!description.contains("Only one report submission is allowed"));
     let mut ordered = vec![

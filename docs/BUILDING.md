@@ -253,24 +253,25 @@ Build and distribute the native app with its matching CLI. The service negotiate
 
 ## Claude writer diagnostic
 
-Run `python3 scripts/claude_writer.py --version 2.1.354 --preflight` to check
+Run `python3 scripts/claude_writer.py --version 2.1.356 --preflight` to check
 the exact installed Claude Code version, cmux connection, host build and
 test tools. This accepts any stable X.Y.Z version and makes no model call.
 It does not test sign-in or authorize a writer. Trust, paid and offline diagnostic modes accept
-2.1.346, 2.1.347, 2.1.351, 2.1.352 and 2.1.354. The default is 2.1.346. Specify the exact version for every step, including offline checks.
+2.1.346, 2.1.347, 2.1.351, 2.1.352, 2.1.354 and 2.1.356. The default is 2.1.346. Specify the exact version for every step, including offline checks.
 If cmux puts a launcher first in PATH, pass `--candidate ~/.local/bin/claude`
 for preflight, trust and paid runs. Both turns must use the same executable.
 
-For the Apple Silicon candidate, use `--version 2.1.354` throughout. The
-writer diagnostic requests `claude-opus-5-6` at High with the 2.1.351 policy.
-Only the 2.1.354 diagnostic queues its disposable task through the current
-probe command. It replaces the task instructions for the writer test and
+The examples use 2.1.356. For 2.1.354, use `--version 2.1.354` consistently,
+including when checking saved evidence. On Apple Silicon, both versions
+request `claude-opus-5-6` at High with the 2.1.351 policy. The diagnostic
+queues its disposable task through the current probe command,
+replaces the task instructions for the writer test and
 leaves the admission pending. Earlier versions use Opus 5.5 and can stop
 before submission because their old fixtures lack the queue receipt.
 Historical evidence remains readable. An offline check never approves a release.
 
 With authorization for one paid initial turn and one retained resume, run
-`python3 scripts/claude_writer.py --version 2.1.354 --run-paid`. It repeats
+`python3 scripts/claude_writer.py --version 2.1.356 --run-paid`. It repeats
 preflight, creates a disposable repository and opens **Claude writer · trust**
 in cmux. Review the repository shown there. This restricted CLI receives no
 model prompt or role credential and has no tools. It waits up to 30 minutes
@@ -293,7 +294,7 @@ the request count and tool names. Missing request records or an advertised
 MCP tool block further progress even if the writer never called that tool.
 
 For a standalone rehearsal, run
-`python3 scripts/claude_writer.py --version 2.1.354 --test-trust`.
+`python3 scripts/claude_writer.py --version 2.1.356 --test-trust`.
 This only runs preparation in a separate disposable repository.
 It cannot start a writer or carry trust over to another run.
 
@@ -303,7 +304,7 @@ seconds. Resume requires an independently inspected first turn. Keep the
 private files under the printed `.local/claude-writer-*/` directory.
 
 For read-only diagnosis, run
-`python3 scripts/claude_writer.py --version 2.1.354 --check <path-to-writer-evidence.json>`.
+`python3 scripts/claude_writer.py --version 2.1.356 --check <path-to-writer-evidence.json>`.
 It cross-checks each turn's startup hook, launch profile, policy binding and
 tool inventory. It also compares identities across turns and matches the
 final report to the resumed invocation and epoch.

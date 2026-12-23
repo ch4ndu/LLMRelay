@@ -332,7 +332,7 @@ repository and service database stayed inaccessible. The app does not supply
 this view. Introducing it would change the launch policy and require separate
 review and fresh and resumed native qualification.
 
-The Opus 5.6 candidate requires Claude Code 2.1.354 on Apple Silicon,
+The Opus 5.6 candidate requires Claude Code 2.1.354 or 2.1.356 on Apple Silicon,
 the 2.1.351 profile, High effort and a separate worktree. A shared profile
 alone cannot authorize the model on another CLI version. The launch settings
 record the requested model. They cannot attest which backend served a turn.
@@ -342,7 +342,8 @@ checks or a signed update. The first signed update for Claude Code 2.1.352
 covered only diagnostics and the Single agent writer. Signed update 2
 also covered all six TRIP roles on the checked Apple Silicon build. The
 local 2.1.354 checks cover the managed writer and setup and runtime role
-probes. They grant no signed compatibility update or project admission.
+probes. Check [2.1.356 evidence](provider-qualification-20261011.md#claude-code-21356-on-apple-silicon) separately.
+Local checks grant no signed compatibility update or project admission.
 Each TRIP role requires separate coverage. Matching a profile makes it
 eligible for verification. The service still requires evidence for the exact
 executable, model, effort, role and policy. Use **Project settings → Setup** to check the

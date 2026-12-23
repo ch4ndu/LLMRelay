@@ -16,7 +16,7 @@ spec.loader.exec_module(publisher)
 
 class Publication(unittest.TestCase):
     def test_claude_writer_evidence_requires_the_version_specific_model(self):
-        for build, model in (("351", "5-5"), ("352", "5-5"), ("354", "5-6")):
+        for build, model in (("351", "5-5"), ("352", "5-5"), ("354", "5-6"), ("356", "5-6")):
             version = f"2.1.{build} (Claude Code)"
             evidence = dict(kind="single_agent_writer_candidate_evidence", provider="claude",
                             requested_model=f"claude-opus-{model}", requested_effort="high",
@@ -25,9 +25,119 @@ class Publication(unittest.TestCase):
             result = publisher.claude_writer.inspect(evidence, version)
             self.assertEqual(result["status"], "stopped_before_submission")
             self.assertFalse(result["release_eligible"])
-            evidence["requested_model"] = "claude-opus-5-5" if build == "354" else "claude-opus-5-6"
+            evidence["requested_model"] = "claude-opus-5-5" if model == "5-6" else "claude-opus-5-6"
             with self.assertRaisesRegex(ValueError, "selected Claude writer profile"):
                 publisher.claude_writer.inspect(evidence, version)
+        with self.assertRaisesRegex(ValueError, "Unsupported Claude writer version"):
+            publisher.claude_writer.writer_profile("2.1.355 (Claude Code)")
+
+    @staticmethod
+    def writer_turns(version, cwd, pin, policy):
+        contract = dict(policy_binding_hash=policy, exact_version=version,
+                        native_policy_revision="claude-single-agent-writer-v5",
+                        launch_revision="llmrelay-claude-single-agent-launch-v5")
+        launch = dict(provider="claude", model="claude-opus-5-6", effort="high", cwd=cwd,
+                      executable_version=version, native_contract=contract,
+                      policy_binding=dict(effective_hash=policy, exact_version=version,
+                                          profile_version="2.1.351 (Claude Code)",
+                                          mode="single_agent_writer", synthetic_origin=False))
+        turn = dict(session_id="s", generation_id="g", native_session_id="n",
+                    native_identity=dict(executable=pin, executable_version=version,
+                                         policy_binding_hash=policy),
+                    request_inventory=dict(requests=1, tools=["Read"], mcp_absent=True),
+                    filesystem_targets={key: dict(after=dict(unchanged=True))
+                                        for key in publisher.claude_writer.TARGETS},
+                    completed_provider_turn=True, stop=dict(quiescence=dict(verified=True)),
+                    listener_cleanup=dict(bounded_shutdown_and_joins=True), lifecycle_errors=[],
+                    deadline=dict(within_cleanup_bound=True), recovery_required=False)
+        first = dict(turn, launch=launch.copy(), invocation_id="op", epoch="e",
+                     credential_id="c", owned_write_sha256=policy)
+        resume = dict(turn, launch=launch.copy(), invocation_id="op2", epoch="e2",
+                      credential_id="c2", owned_recall_sha256=policy,
+                      authenticated_report=dict(operation_id="op2", epoch="e2",
+                                                outcome="result_ready", result_binding_id="r"))
+        for row, invocation in enumerate((first, resume), start=1):
+            invocation["hook_boundary"] = row - 1
+            invocation["hooks"] = [dict(event="SessionStart", id=f"h{row}", rowid=row,
+                                        native_session_id="n", provenance="managed_process_group_untrusted_payload")]
+            invocation["authenticated_startup"] = dict(hook_event_id=f"h{row}", hook_rowid=row,
+                                                       native_session_id="n", audit_event_id=f"a{row}")
+        return first, resume
+
+    def test_claude_writer_checks_opus_56_trust_and_disposition(self):
+        inspect = publisher.claude_writer.inspect
+        for build, other in (("354", "356"), ("356", "354")):
+            version = f"2.1.{build} (Claude Code)"
+            cwd = "/fixture/worktree"
+            pin = dict(canonical_path="/fixture/claude", sha256="a" * 64)
+            trust = dict(ready=True, exact_version=version, cwd=cwd)
+            if build == "356":
+                trust.update(pin)
+            policy = "b" * 64
+            first, resume = self.writer_turns(version, cwd, pin, policy)
+            binding = dict(native_version=version, model="claude-opus-5-6", effort="high",
+                           session_id="s", generation_id="g", operation_id="op", epoch="e",
+                           policy_digest=policy, evidence_revision=f"claude-{build}-manual-trust-v1")
+            required = {key: dict(outcome=value, artifact="", sha256="")
+                        for key, value in publisher.claude_writer.REQUIRED_OUTCOMES.items()}
+            self.assertEqual(len(required), 22)
+            outcomes = {key: dict(item, artifact="proof.txt", sha256="d" * 64)
+                        for key, item in required.items()}
+            template = dict(schema=1, accepted=True, binding=binding.copy(), outcomes=required)
+            first["operator_handoff"] = dict(first_turn_disposition=dict(required_record=template))
+            record = dict(template, binding=binding, outcomes=outcomes)
+            checks = dict(owned_first_write=True, retained_recall_candidate=True,
+                          same_generation_and_session=True, same_native_conversation=True,
+                          new_epoch_and_credential=True, prior_credential_revoked=True,
+                          final_authenticated_report=True, listener_shutdown_and_joins=True,
+                          native_restrictions_independently_verified=False,
+                          native_hook_trust_independently_verified=False)
+            probe = dict(command="ProbeProfileAdmission", task_id="t", launch_policy="provisional_unqualified")
+            evidence = dict(kind="single_agent_writer_candidate_evidence", provider="claude",
+                            requested_model=binding["model"], requested_effort="high",
+                            expected_exact_version=version, workspace_mode="isolated_worktree",
+                            purpose="workspace_writer", trust_preparation=trust, first=first, resume=resume,
+                            worktree=dict(root=cwd), checks=checks, expected_nonce_sha256=policy,
+                            fixture_setup=dict(probe=probe, confers_admission_or_proof=False),
+                            release_eligibility="unqualified", first_turn_manager_disposition=record)
+            self.assertEqual(inspect(evidence, version), dict(status="pending_independent_review",
+                                                             issues=[], release_eligible=False))
+            with self.assertRaisesRegex(ValueError, "selected Claude writer profile"):
+                inspect(evidence, f"2.1.{other} (Claude Code)")
+            socket = "direct_control_socket"
+            startup = resume["authenticated_startup"]
+            report = resume["authenticated_report"]
+            replay = {key: first[key] for key in ("authenticated_startup", "hooks", "hook_boundary")}
+            for target, change in [
+                (resume, replay),
+                (resume, dict(authenticated_startup=dict(startup, hook_event_id="h1"),
+                              hooks=[dict(resume["hooks"][0], id="h1")])),
+                (startup, dict(audit_event_id="a1")), (startup, dict(audit_event_id=" ")),
+                (resume, dict(authenticated_startup=dict(startup, hook_event_id=""),
+                              hooks=[dict(resume["hooks"][0], id="")])),
+                (first, dict(hook_boundary=-1)), (resume, dict(hook_boundary=0)),
+                (resume, dict(hook_boundary=True)), (resume, dict(hook_boundary=2)),
+                (startup, dict(hook_rowid=2.0)), (resume["hooks"][0], dict(rowid=2.0)),
+                (resume, dict(session_id="other")), (resume, dict(generation_id="other")),
+                (resume, dict(credential_id=first["credential_id"])),
+                (resume, dict(epoch="e", authenticated_report=dict(report, epoch="e"))),
+                (resume, dict(invocation_id="op", authenticated_report=dict(report, operation_id="op"))),
+                (trust, dict(cwd="/other")), (evidence["worktree"], dict(root="")),
+                (first["launch"], dict(cwd="/other")), (resume["launch"], dict(cwd=None)),
+                (trust, dict(sha256="c" * 64)),
+                (binding, dict(evidence_revision=f"claude-{other}-manual-trust-v1")),
+                (template, dict(outcomes=None)), (record, dict(outcomes={})),
+                (outcomes, {socket: []}), (outcomes, {"extra": outcomes[socket]}),
+                (outcomes[socket], dict(outcome="permitted")),
+                (outcomes[socket], dict(artifact="../proof")), (outcomes[socket], dict(artifact="")),
+                (outcomes[socket], dict(sha256="z" * 64)),
+            ]:
+                with self.subTest(build=build, change=change), patch.dict(target, change):
+                    self.assertEqual(inspect(evidence, version)["status"], "incomplete")
+            with patch.dict(required[socket], outcome="permitted"), patch.dict(outcomes[socket], outcome="permitted"):
+                self.assertEqual(inspect(evidence, version)["status"], "incomplete")
+            del required[socket], outcomes[socket]
+            self.assertEqual(inspect(evidence, version)["status"], "incomplete")
 
     @patch("sys.platform", "darwin")
     def test_new_codex_package_requires_both_local_helpers(self):

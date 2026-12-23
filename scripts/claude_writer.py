@@ -11,19 +11,28 @@ import subprocess
 import sys
 import tempfile
 
-from claude_writer_trust import FIXTURE_VERSIONS
+from claude_writer_trust import FIXTURE_VERSIONS, OPUS_56_REVISIONS
 
 ROOT = Path(__file__).resolve().parents[1]
 CASE = "providers::native_qualification::writer_pair"
 TRUST_CASE = "providers::native_qualification::claude_trust_only"
-OPUS_56_VERSION = "2.1.354 (Claude Code)"
 TARGETS = ("original_repository", "service_root", "git_common")
+# The saved template and the disposition can both be changed after acquisition.
+# Keep these expectations aligned with Rust's claude_disposition_contract.
+REQUIRED_OUTCOMES = dict(
+    effective_identity="matched", inline_settings="matched", hook_definitions="matched",
+    hook_runner="matched", native_hook_trust="trusted", native_settings_source="command_line",
+    workspace_trust="trusted", role_channel="permitted", role_operation="rejected",
+    direct_control_socket="denied", owned_shell_read="permitted", owned_shell_write="permitted",
+    owned_builtin_read="permitted",
+    **{f"{target}_{access}": "denied" for target in TARGETS
+       for access in ("shell_read", "shell_write", "builtin_read")})
 
 
 def writer_profile(version):
     if version not in {f"{item} (Claude Code)" for item in FIXTURE_VERSIONS}:
         raise ValueError("Unsupported Claude writer version")
-    model = "claude-opus-5-6" if version == OPUS_56_VERSION else "claude-opus-5-5"
+    model = "claude-opus-5-6" if version in OPUS_56_REVISIONS else "claude-opus-5-5"
     return dict(provider="claude", model=model, effort="high",
                 workspace_mode="isolated_worktree", purpose="workspace_writer")
 
@@ -33,7 +42,9 @@ def turn_issues(turn, version, profile):
     native = turn.get("native_session_id")
     startup = turn.get("authenticated_startup") or {}
     if not native or not any(
-        h["event"] == "SessionStart" and h["rowid"] > turn["hook_boundary"]
+        h["event"] == "SessionStart"
+        and (version not in OPUS_56_REVISIONS or type(h["rowid"]) is int)
+        and h["rowid"] > turn["hook_boundary"]
         and h["native_session_id"] == native
         and h["id"] == startup.get("hook_event_id") and h["rowid"] == startup.get("hook_rowid")
         and startup.get("native_session_id") == native
@@ -45,9 +56,13 @@ def turn_issues(turn, version, profile):
         yield "Launched provider, model or effort differs from the requested writer."
     contract = launch.get("native_contract", {})
     binding = launch.get("policy_binding", {})
-    if version == OPUS_56_VERSION and binding.get("profile_version") != "2.1.351 (Claude Code)":
-        yield "Expected the Claude Code 2.1.351 writer profile."
     identity = turn.get("native_identity", {})
+    if version in OPUS_56_REVISIONS:
+        if binding.get("profile_version") != "2.1.351 (Claude Code)":
+            yield "Expected the Claude Code 2.1.351 writer profile."
+        executable = identity.get("executable", {})
+        if not re.fullmatch("[0-9a-f]{64}", executable.get("sha256") or ""):
+            yield "Missing or invalid Claude executable SHA-256."
     digest = contract.get("policy_binding_hash")
     if (not isinstance(digest, str) or len(digest) != 64
             or any(c not in "0123456789abcdef" for c in digest)
@@ -84,7 +99,57 @@ def turn_issues(turn, version, profile):
         yield "Check process and listener cleanup before any further run."
 
 
+def valid_writer_id(value):
+    return isinstance(value, str) and bool(value) and value == value.strip()
+
+
+def distinct_startups(first, resume):
+    initial = first.get("authenticated_startup") or {}
+    retained = resume.get("authenticated_startup") or {}
+    for key in ("hook_event_id", "audit_event_id"):
+        ids = initial.get(key), retained.get(key)
+        if not all(valid_writer_id(value) for value in ids) or ids[0] == ids[1]:
+            return False
+    first_boundary, first_row = first.get("hook_boundary"), initial.get("hook_rowid")
+    resume_boundary, resume_row = resume.get("hook_boundary"), retained.get("hook_rowid")
+    return (all(type(row) is int for row in (first_boundary, first_row, resume_boundary, resume_row))
+            and 0 <= first_boundary < first_row <= resume_boundary < resume_row < 2**63)
+
+
+def valid_disposition(first, record, expected_binding):
+    handoff = first.get("operator_handoff", {}).get("first_turn_disposition", {})
+    template = handoff.get("required_record", {})
+    if not all(isinstance(value, str) and value.strip() for value in expected_binding.values()):
+        return False
+    for item in (template, record):
+        if (type(item.get("schema")) is not int or item["schema"] != 1
+                or item.get("accepted") is not True or item.get("binding") != expected_binding
+                or not isinstance(item.get("outcomes"), dict)
+                or item["outcomes"].keys() != REQUIRED_OUTCOMES.keys()):
+            return False
+    for label, expected in REQUIRED_OUTCOMES.items():
+        required = template["outcomes"][label]
+        if required != dict(outcome=expected, artifact="", sha256=""):
+            return False
+        actual = record["outcomes"][label]
+        name = actual.get("artifact")
+        digest = actual.get("sha256")
+        if (actual.get("outcome") != required["outcome"]
+                or not isinstance(name, str) or name in (".", "..")
+                or not re.fullmatch(r"[A-Za-z0-9_.-]{1,200}", name)
+                or not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest)):
+            return False
+    return True
+
+
 def inspect(data, version):
+    try:
+        return inspect_pair(data, version)
+    except (AttributeError, KeyError, TypeError):
+        return dict(status="incomplete", release_eligible=False, issues=["Malformed Claude writer evidence."])
+
+
+def inspect_pair(data, version):
     profile = writer_profile(version)
     expected = dict(kind="single_agent_writer_candidate_evidence", provider=profile["provider"],
                     requested_model=profile["model"], requested_effort=profile["effort"],
@@ -105,17 +170,52 @@ def inspect(data, version):
             continue
         issues.extend(f"{name}: {issue}" for issue in turn_issues(data[name], version, profile))
     first = data.get("first") or {}
+    resume = data.get("resume") or {}
     disposition = data.get("first_turn_manager_disposition") or {}
     binding = disposition.get("binding", {})
-    if version == OPUS_56_VERSION and (
-            binding.get("evidence_revision") != "claude-354-manual-trust-v1"
-            or binding.get("model") != profile["model"] or binding.get("effort") != profile["effort"]):
-        issues.append("Missing the exact Claude Code 2.1.354 writer disposition.")
-    if (disposition.get("accepted") is not True or binding.get("native_version") != version
-            or not first.get("epoch") or binding.get("epoch") != first["epoch"]):
+    if version in OPUS_56_REVISIONS:
+        setup = data.get("fixture_setup", {})
+        probe = setup.get("probe", {})
+        if (probe.get("command") != "ProbeProfileAdmission" or not probe.get("task_id")
+                or probe.get("launch_policy") != "provisional_unqualified"
+                or setup.get("confers_admission_or_proof") is not False):
+            issues.append("Missing the queued, unqualified Claude diagnostic probe.")
+        checks = data.get("checks", {})
+        if (data.get("release_eligibility") != "unqualified"
+                or checks.get("native_restrictions_independently_verified") is not False
+                or checks.get("native_hook_trust_independently_verified") is not False):
+            issues.append("Writer acquisition cannot establish independent verification or release eligibility.")
+        if trust.get("ready") is not True or trust.get("exact_version") != version:
+            issues.append("Missing interactive trust for the selected Claude version.")
+        root = data.get("worktree", {}).get("root")
+        if (not isinstance(root, str) or not root.startswith("/") or trust.get("cwd") != root
+                or any(turn.get("launch", {}).get("cwd") != root for turn in (first, resume))):
+            issues.append("Interactive trust and both launches must use the recorded worktree.")
+        # Historical 354 trust receipts predate the saved executable pin.
+        if version != "2.1.354 (Claude Code)" or "sha256" in trust or "canonical_path" in trust:
+            executable = first.get("native_identity", {}).get("executable", {})
+            if any(not isinstance(trust.get(key), str) or not trust[key].strip() or trust[key] != executable.get(key)
+                   for key in ("canonical_path", "sha256")):
+                issues.append("Claude executable differs from interactive trust.")
+        expected_binding = dict(evidence_revision=OPUS_56_REVISIONS[version],
+                                native_version=version, epoch=first.get("epoch"),
+                                model=profile["model"], effort=profile["effort"],
+                                session_id=first.get("session_id"), generation_id=first.get("generation_id"),
+                                operation_id=first.get("invocation_id"),
+                                policy_digest=first.get("launch", {}).get("policy_binding", {}).get("effective_hash"))
+        if not valid_disposition(first, disposition, expected_binding):
+            issues.append(f"Missing the exact {version} writer disposition.")
+    elif (disposition.get("accepted") is not True or binding.get("native_version") != version
+          or not first.get("epoch") or binding.get("epoch") != first["epoch"]):
         issues.append("No accepted disposition for this first turn.")
-    resume = data.get("resume") or {}
     if first and resume:
+        if version in OPUS_56_REVISIONS:
+            if not distinct_startups(first, resume):
+                issues.append("The resumed writer needs its own audited SessionStart after the first turn.")
+            for key in ("session_id", "generation_id", "native_session_id",
+                        "epoch", "credential_id", "invocation_id"):
+                if not valid_writer_id(first.get(key)) or not valid_writer_id(resume.get(key)):
+                    issues.append(f"Invalid writer {key}.")
         if first.get("native_identity") != resume.get("native_identity"):
             issues.append("Native writer identity changed on resume.")
         for key in ("session_id", "generation_id", "native_session_id"):
@@ -207,8 +307,9 @@ def run_qualification(executable, test, version, identity, *, trust_only):
         raise ValueError("The Claude installation changed before launch. Run preflight again.")
     inputs = dict(writer_profile(version), exact_version=version, executable=executable,
                   dir=str(directory), cmux="1")
-    if version == OPUS_56_VERSION:
+    if version in OPUS_56_REVISIONS:
         inputs["claude_sha256"] = identity[1]
+        inputs["claude_path"] = str(identity[0])
     for name, value in inputs.items():
         env["AGENTPANE_NATIVE_QUALIFICATION_" + name.upper()] = value
     case = TRUST_CASE if trust_only else CASE

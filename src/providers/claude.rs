@@ -15,6 +15,7 @@ pub(crate) const WRITER_VERSION_346: &str = "2.1.346 (Claude Code)";
 pub(crate) const WRITER_VERSION_347: &str = "2.1.347 (Claude Code)";
 pub(crate) const WRITER_VERSION_351: &str = "2.1.351 (Claude Code)";
 pub(crate) const WRITER_VERSION_354: &str = "2.1.354 (Claude Code)";
+pub(crate) const WRITER_VERSION_356: &str = "2.1.356 (Claude Code)";
 pub(super) const OPUS_56: &str = "claude-opus-5-6";
 
 pub(crate) fn check_local_compatibility(
@@ -82,6 +83,10 @@ pub(crate) fn uses_isolated_writer_policy(version: &str) -> bool {
 pub(crate) const CURRENT_SINGLE_AGENT_MODEL: &str = "claude-opus-5-5";
 pub(crate) const CURRENT_SINGLE_AGENT_EFFORT: &str = "high";
 
+pub(super) fn supports_opus_56(version: &str) -> bool {
+    matches!(version, WRITER_VERSION_354 | WRITER_VERSION_356)
+}
+
 pub(super) fn require_selection(
     installed: &str,
     profile: &str,
@@ -89,12 +94,12 @@ pub(super) fn require_selection(
     effort: &str,
     isolated: bool,
 ) -> Result<()> {
-    let opus_56_available = installed == WRITER_VERSION_354
+    let opus_56_available = supports_opus_56(installed)
         && profile == WRITER_VERSION_351
         && isolated
         && cfg!(all(target_os = "macos", target_arch = "aarch64"));
     if model == OPUS_56 && !opus_56_available {
-        bail!("{OPUS_56} requires Claude Code 2.1.354 with the 2.1.351 profile in a separate worktree on Apple silicon macOS.")
+        bail!("{OPUS_56} requires Claude Code 2.1.354 or 2.1.356 with the 2.1.351 profile in a separate worktree on Apple silicon macOS.")
     }
     if opus_56_available && model != CURRENT_SINGLE_AGENT_MODEL {
         if model != OPUS_56 {
@@ -1788,6 +1793,7 @@ mod tests {
         }
         if cfg!(target_arch = "aarch64") {
             check_isolated_trip_launches(WRITER_VERSION_354, OPUS_56)?;
+            check_isolated_trip_launches(WRITER_VERSION_356, OPUS_56)?;
         }
         Ok(())
     }
@@ -1809,7 +1815,7 @@ mod tests {
         std::fs::create_dir_all(&project)?;
         std::fs::create_dir_all(&fixture)?;
         let prepare = |cwd: &Path, role, model: &str, effort: &str, resume| {
-            let bundles = if matches!(version, "2.1.352 (Claude Code)" | WRITER_VERSION_354) {
+            let bundles = if version == "2.1.352 (Claude Code)" || supports_opus_56(version) {
                 bundles
                     .clone()
                     .with_catalog(crate::catalog::Catalog::for_tests(
@@ -1914,7 +1920,7 @@ mod tests {
         }
         assert!(prepare(&project, RoleKind::Manager, "other", "high", None).is_err());
         assert!(prepare(&project, RoleKind::Manager, model, "low", None).is_err());
-        if version != WRITER_VERSION_354 {
+        if !supports_opus_56(version) {
             assert!(prepare(&project, RoleKind::Manager, OPUS_56, "high", None).is_err());
         }
         std::fs::remove_dir_all(root)?;
@@ -2241,15 +2247,21 @@ mod tests {
 
         let main_scope = serde_json::json!({"workspace_mode":"main_checkout"});
         request.model = OPUS_56;
-        assert!(guard(WRITER_VERSION_354, WRITER_VERSION_347, &request).is_err());
         assert!(guard(WRITER_VERSION_351, WRITER_VERSION_351, &request).is_err());
-        if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        assert!(guard("2.1.355 (Claude Code)", WRITER_VERSION_351, &request).is_err());
+        for version in [WRITER_VERSION_354, WRITER_VERSION_356] {
+            assert!(guard(version, WRITER_VERSION_347, &request).is_err());
+            if !cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+                assert!(guard(version, WRITER_VERSION_351, &request).is_err());
+                continue;
+            }
             assert_eq!(
-                guard(WRITER_VERSION_354, WRITER_VERSION_351, &request).unwrap(),
+                guard(version, WRITER_VERSION_351, &request).unwrap(),
                 ("claude-single-agent-writer-v5", write_denials)
             );
             request.checkout_scope = Some(&main_scope);
-            assert!(guard(WRITER_VERSION_354, WRITER_VERSION_351, &request).is_err());
+            assert!(guard(version, WRITER_VERSION_351, &request).is_err());
+            request.checkout_scope = None;
         }
         for (model, effort, main) in [
             ("claude-opus-4-1", "high", false),
