@@ -73842,6 +73842,78 @@ fn task_knowledge_admission_rejects_stale_preview_and_rolls_back_attempt_claim_a
 }
 
 #[test]
+fn progression_fresh_plan_freezes_reconfirmed_knowledge_before_linking_parent() {
+    let fixture = Fixture::new("progression-fresh-knowledge");
+    let project = add_project(&fixture, fixture.repository("repo"), "knowledge");
+    let task = create_task(&fixture, &project, "fresh-task", 1);
+    let entry = approved_task_knowledge(&fixture, &project, "Use this approved revision");
+    let request = || {
+        task_knowledge_request(
+            &fixture,
+            &project,
+            &task,
+            vec![task_knowledge_selection(&fixture, &entry)],
+            None,
+        )
+    };
+    confirm_task_knowledge(&fixture, request());
+    let paths = instance_paths(&fixture);
+    let parent = claim(&fixture, paths.artifacts.clone());
+    std::fs::write(parent.workspace_path.join("parent-only.txt"), "prior work").unwrap();
+    fixture.execute(
+        "UPDATE review_budgets SET initial_allowance=5,spent=2,extension_allowance=1
+         WHERE attempt_id=?1 AND review_kind='plan'",
+        params![parent.attempt_id],
+    );
+    let view = progression_view(&fixture.store, &task);
+    let fresh = progression_command(&view, "fresh", "fresh_plan", "planning", 0, None, false);
+    workflow::execute(&fixture.store, &fresh).unwrap();
+
+    let current = request();
+    let preview = fixture.store.knowledge_preview(&current).unwrap();
+    let saved = confirm_knowledge_preview(&fixture, current, preview.fingerprint);
+    workflow::execute_with_runtime(
+        &fixture.store,
+        &HumanCommand::MakeReady {
+            operation_id: "fresh-plan-make-ready".into(),
+            task_id: task.clone(),
+            expected_version: saved.version.unwrap(),
+            checkout_authorization: None,
+        },
+        Some(&capability_runtime(&fixture)),
+    )
+    .unwrap();
+    let child = scheduler(&fixture, paths.artifacts)
+        .claim_next()
+        .unwrap()
+        .unwrap();
+    assert_eq!(child.task_id, task);
+    assert_ne!(child.attempt_id, parent.attempt_id);
+    assert!(parent.workspace_path.join("parent-only.txt").is_file());
+    assert!(!child.workspace_path.join("parent-only.txt").exists());
+    let (linked_parent, initial, extension, spent, raw): (String, i64, i64, i64, String) = fixture
+        .connection()
+        .query_row(
+            "SELECT a.parent_attempt_id,b.initial_allowance,b.extension_allowance,b.spent,m.manifest_json
+             FROM attempts a
+             JOIN knowledge_manifests m ON m.attempt_id=a.id
+             JOIN review_budgets b ON b.attempt_id=a.id AND b.review_kind='plan'
+             WHERE a.id=?1 AND a.phase='planning'",
+            params![child.attempt_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+        )
+        .unwrap();
+    assert_eq!(linked_parent, parent.attempt_id);
+    assert_eq!((initial, extension, spent), (3, 1, 0));
+    let manifest: agentpane::domain::KnowledgeManifest = serde_json::from_str(&raw).unwrap();
+    assert_eq!(manifest.preview.effective_digest, preview.effective_digest);
+    assert_eq!(
+        manifest.request.selection[0].revision_id,
+        entry.approved_revision_id.unwrap()
+    );
+}
+
+#[test]
 fn task_knowledge_confirmation_survives_ready_and_run_next_with_exact_replay() {
     let (fixture, repository) = single_agent_fixture("knowledge-run-next");
     let setup = admitted_single_agent_project(&fixture, &repository);

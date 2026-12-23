@@ -1309,9 +1309,8 @@ impl Scheduler {
         let scope_hash = crate::store::json_hash(
             &serde_json::json!({"title":scope.0,"description":scope.1,"acceptance_criteria":serde_json::from_str::<serde_json::Value>(&scope.2)?,"base_revision":base_revision}),
         )?;
-        if crate::workflow::task_family(&transaction, &task_id)?
-            == crate::domain::WorkflowFamily::SingleAgent
-        {
+        let family = crate::workflow::task_family(&transaction, &task_id)?;
+        if family == crate::domain::WorkflowFamily::SingleAgent {
             let (selection_revision, configuration_hash): (i64, Option<String>) = transaction
                 .query_row(
                     "SELECT s.selection_revision,c.content_hash FROM task_workflow_selections s
@@ -1343,6 +1342,11 @@ impl Scheduler {
         }
         if let Some(knowledge) = &knowledge {
             crate::knowledge::freeze_task_knowledge_in(&transaction, knowledge, &attempt_id)?;
+        }
+        // Fresh planning confirms knowledge without a continuation parent.
+        // Attach the prior attempt for review accounting only after that exact freeze.
+        if family == crate::domain::WorkflowFamily::Trip {
+            crate::workflow::progression::seed(&transaction, &attempt_id)?;
         }
         crate::recipes::bind_schedule_claim_in(
             &transaction,
@@ -1443,7 +1447,6 @@ impl Scheduler {
             task_runtime,
             now,
         )?;
-        crate::workflow::progression::seed(transaction, attempt_id)?;
         Ok(())
     }
 
