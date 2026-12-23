@@ -1,0 +1,178 @@
+# AgentPane product requirements
+
+AgentPane lets me give an agent a job on my Mac, decide where it can work,
+follow its progress and keep or reject the result. I should be able to
+answer four questions at any time.
+
+- Which project, files and agents are involved?
+- What has actually happened, and what will happen next?
+- Is anything waiting for me? What can keep going while I am away?
+- How do I stop, recover or finish without losing my work?
+
+These are the promises we test when changing the product. Some agents and
+versions support fewer choices. The [current limits](#current-limits) are
+gaps or conditions to explain to the user. They do not retire a promise.
+
+## 1. Get ready without spending credits by surprise
+
+I can open an existing Git project and see its real folder, starting version,
+setup status and tasks. I can work with one agent without setting up a team.
+I can save a team and choose it again. Each task keeps its own choices even
+if I later change the defaults.
+
+I sign in with each provider through its own tool. AgentPane tells me
+separately whether it found the tool, recognizes its version, sees my sign-in
+and has checked the features I want. A local check should be safe to run
+without asking an AI to do any work. Before a paid check I see what it
+will do, where, with which account and how much it can use.
+
+## 2. Describe the job and choose who does it
+
+I can save an unfinished draft on this Mac, add a task to the project
+without starting it, or review it for the queue. I can reopen it, edit the
+request, set priorities and specify what success looks like. Saving a draft
+never starts work.
+
+- **Single agent** lets me ask one agent to make a change. I can select
+  checks and review the result without a team planning process.
+- **TRIP** lets a Manager coordinate exploration, planning, implementation,
+  review and a fresh final opinion. I can see who does each job, which
+  model they use, what they concluded and where they disagree.
+
+I choose which project guidance, files, prior findings and checks apply.
+I can inspect the information sent along with the task. Advice in a document
+cannot give an agent permission to act. Changing the request, team or files
+after review must bring affected decisions back for review.
+
+I can reuse task text, agent settings and checks in a template. A schedule
+creates drafts for me to review. Changing the template does not change
+drafts or schedules I already approved. I can find a lesson from an earlier
+task, check its source, correct it or stop using it. Private conversations
+stay separate from shared project history.
+
+## 3. Choose where work happens
+
+**Where to work** belongs on every task, for both workflows. I can see and
+change it before queueing. Editing, switching agents, reopening a draft or
+restarting the app must preserve my choice. If the new team cannot use it,
+show the blocking role and my alternatives. Never silently switch folders.
+
+| My choice | What happens | What I need to know |
+| --- | --- | --- |
+| **Original folder** | The agent works where I already work. I can see changes in my editor as they happen. | Local changes and files Git ignores may be visible. I approve the actual folder for this task. I should save important work and avoid editing the same files at the same time. Stopping leaves changes on disk. |
+| **Separate workspace** | The agent gets its own working copy from the selected saved version. | My uncommitted changes stay behind. I can compare, export or apply the result later. |
+
+One task at a time can use the original folder. An original-folder task starts
+when the project is idle. Any additional task starting alongside it must use
+its own separate workspace **and** have my permission to run in parallel.
+Choosing a copy alone does not give that permission. Project and agent limits
+still apply. Multiple windows or two ways of opening the same folder must
+never let two tasks take it over.
+
+**Example.** A is editing my project. B is next in line for the original
+folder. C can start in a separate workspace if I allow parallel work and
+there is room. If I accept A while C is still running, B waits for C. The
+queue should name what B is waiting for. More parallel starts can delay B.
+Once the project is free, B should see A's accepted edits. If the folder
+changed unexpectedly, ask me to inspect it before continuing.
+
+## 4. Set limits and step away
+
+I can choose **Manual** or **Automatic** for each project. I can see which
+tasks could start, the order, the limits on starts and simultaneous work,
+and what would stop the queue. I can hold new builds and tests, pause new
+starts, or stop a specific task. The app distinguishes these actions.
+
+I can review a single request or, where available, give **Full access for
+this task** within stated limits. I can revoke it. My decision does not
+authorize another task, a different folder or a permanent provider rule.
+AgentPane must respect separate provider decisions about sign-in, folder
+trust and tools.
+
+I should only have to approve the same scope once. When an approved agent
+asks AgentPane to run another covered command, reuse the task decision and
+record what it allowed. If it asks for more access, explain what changed
+and who needs to approve it. A one-time decision stays one-time. Revoking
+access must stop a pending approval from being delivered.
+
+**The overnight test.** Before I leave, show known blockers and actions
+that may still need me. If an agent never starts, show that separately
+from an agent working or waiting for input. Show the last confirmed progress,
+when the wait began, what is blocked and how to continue or cancel. For an
+unrecognized wait, say what is unknown and let me inspect the session.
+Alert me to supported requests when notifications are enabled. Keep unrelated
+eligible work moving within my limits. When I return, **While away** should
+distinguish work completed, work attempted and work that never started.
+Silence is never approval or evidence of success.
+
+## 5. Follow, steer and finish the work
+
+I can see the current step, session, decisions and progress on the task.
+I can open a supported live session, take the keyboard, give guidance and
+hand control back. Closing the viewer should leave the job running.
+The app tells me whether guidance is queued, delivered or acknowledged.
+I can ask a separate read-only question where supported.
+
+TRIP helps me decide. It should never trap me at a review limit. New tasks
+allow up to five plan reviews and five ordinary code reviews automatically,
+stopping on approval. If reviewers disagree or the allowance runs out, I
+can inspect the work, extend reviews, ask for corrections, waive a
+recommendation or accept the saved result with exceptions recorded. I can
+start a fresh plan. A skipped or failed check stays visible. Waiving advice
+does not grant access to files or turn a failed check into a pass.
+
+## 6. Recover without guessing
+
+After a restart, lost connection, provider limit or interrupted action, I
+can tell which tasks and sessions survived. Show me the last confirmed step
+and the safe options for continuing, changing agents or stopping. Keep
+drafts, decisions, reports and existing edits. If the app cannot tell whether
+an action ran, it must resolve the uncertainty or ask me before repeating it.
+Do not release a folder to another writer while the previous one might
+still be active.
+
+## 7. Decide what to keep
+
+I can compare the result with where it started, inspect checks against my
+expectations, read reports, leave comments and ask for revisions. I can
+tell which changes predated the task. I can accept a specific result.
+Accepting records my decision. It never automatically commits, merges,
+pushes or publishes my work.
+
+Original-folder changes are already there. For a separate workspace, I can
+review the file list before applying changes to a clean, unchanged project,
+or save a copy. If applying would clobber other work, stop and explain how
+to keep both. I can find past decisions and saved reports after cleanup.
+Private conversations, credentials and unrelated project data should stay
+out of notifications and shared diagnostics.
+
+## Current limits
+
+- Availability depends on the installed provider, model, job and folder.
+  A check in a separate workspace does not prove the original folder works.
+  See [provider compatibility](docs/PROVIDER_COMPATIBILITY.md).
+- Original-folder work uses Automatic mode. Full access for this task is
+  limited to eligible separate workspaces. These are independent choices.
+- A Mac that sleeps cannot keep local work moving. A provider can ask for
+  input inside its terminal. The app cannot guarantee detection or a
+  notification for every such prompt. Open **Watch** to inspect a quiet
+  session. Reliable identification of all overnight waits remains a goal.
+
+## Hands-on regression checklist
+
+Use a disposable project. Record the app and agent versions, workflow,
+folder, expected result and what you observed. Mark untried cases openly.
+
+| Check | What to try | What must happen |
+| --- | --- | --- |
+| 1. Setup | Open a project with one signed-in agent and one unavailable agent. Repeat local checks. | See the reason for each unavailable feature. No paid work starts. The usable agent still works. |
+| 2. Drafts | Save a local draft and a project draft. Reopen them and switch between Single agent and TRIP. | Text and location survive. No task starts. A change needing fresh approval says so. |
+| 3. Original | Leave a staged change, an unsaved-to-Git edit and a new file. Ask for a change to a different file. Repeat for each supported workflow. | The requested edit appears in the chosen folder. Existing work survives. No hidden copy or automatic commit. |
+| 3. Parallel | Run A, B and C from the example above. First leave parallel off, then enable it for C. Restart during the wait. | C needs explicit permission and capacity. Its copy excludes local edits. B waits in order, names the blocker and starts only when eligible. |
+| 3. Unsupported | Change one role or install a version lacking original-folder support. | Preserve the selection, identify the problem and require my choice. No agent starts in another folder. |
+| 4. Away | Leave a permission unanswered before launch and another during a session. Queue independent eligible work. Return after a pause. | Identify each wait, show what actually ran, allow independent progress and offer a safe next action. Record any invisible terminal wait as a gap. |
+| 4. Limits | Set a start limit, revoke task access and pause the queue. | Show which tasks can continue. Respect all limits without cancelling unrelated work. |
+| 4. Reuse | With Full access, request two ordinary builds with different tool options, then ask for more access. | Covered commands do not ask twice. Extra access needs a separate decision. Other tasks inherit nothing. |
+| 5. Reviews | Reach the plan or code review allowance. Extend one review, then waive a recommendation and inspect the result. | I can finish. The record distinguishes my decision from independent approval. |
+| 5–6. Control | Take and return the keyboard. Disconnect during a request, reopen the app and cancel. | No duplicate submission, guessed permission or second writer. Existing edits remain available. |
+| 7. Delivery | Accept a separate result, change the original project and try to apply. Reopen history after cleanup. | Accepting leaves the project alone. Applying stops on conflict. Reports and decisions remain readable. |

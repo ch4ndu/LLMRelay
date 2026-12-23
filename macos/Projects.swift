@@ -995,7 +995,7 @@ private struct ProjectWorktrees: View {
         }
         VStack(alignment: .leading, spacing: 12) {
             Label("Task workspaces", systemImage: "folder").font(.title3.bold())
-            Text("Only one task can use the original folder at a time. To run another task alongside it, choose Separate workspace and allow parallel work on that task.")
+            Text("Original folder tasks need Automatic starts and wait for other tasks to finish. To run another task alongside one, choose Separate workspace and allow parallel work on that task.")
             TextField("Filter tasks by title or ID", text: $filter).desktopFind()
             if tasks.isEmpty {
                 Text(filter.isEmpty ? "No tasks yet. Create a task to choose where the agent works." : "No tasks match this filter.")

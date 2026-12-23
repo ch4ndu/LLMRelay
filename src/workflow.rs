@@ -35,8 +35,13 @@ pub use history_reads::{historical_source, history_search, task_activity, usage_
 pub(crate) const SETTLED_FAILED_MAIN_VERIFICATION_SQL: &str = "CASE
     WHEN c.kind='main_checkout_verify' AND c.state='failed' AND json_valid(c.payload_json)
     THEN COALESCE(json_type(c.payload_json)='object'
-      AND json_extract(c.payload_json,'$.actor') IN
+      AND (json_extract(c.payload_json,'$.actor') IN
         ('manager','explorer','plan_reviewer','implementer','code_reviewer','final_verifier')
+        OR (json_extract(c.payload_json,'$.actor')='single_agent'
+            AND json_type(c.payload_json,'$.local_writer_check')='true'
+            AND json_extract(c.payload_json,'$.max_turns')=0
+            AND json_extract(c.payload_json,'$.launch_disposition')='not_started'
+            AND json_type(c.payload_json,'$.session_id') IS NULL))
       AND (
         EXISTS(SELECT 1 FROM sessions settled_session
           JOIN role_generations settled_generation ON settled_generation.id=settled_session.role_generation_id
@@ -6840,7 +6845,8 @@ pub fn state(store: &Store) -> Result<AppStateDto> {
     }
     let mut controls = json_rows_no_param(&connection, "SELECT json_object('id',id,'attempt_id',attempt_id,'role_generation_id',role_generation_id,'kind',kind,'state',state,'payload',json(payload_json),'updated_at',updated_at)
         FROM controls WHERE state NOT IN ('finished','cancelled')
-          OR (kind='main_checkout_verify' AND state='finished' AND json_extract(payload_json,'$.actor') IN ('manager','explorer','plan_reviewer','implementer','code_reviewer','final_verifier')
+          OR (kind='main_checkout_verify' AND state='finished' AND (json_extract(payload_json,'$.actor') IN ('manager','explorer','plan_reviewer','implementer','code_reviewer','final_verifier')
+            OR json_type(payload_json,'$.local_writer_check')='true')
             AND COALESCE(json_extract(payload_json,'$.coding_started'),0)=0)
           OR (kind='main_checkout_verify' AND state='cancelled'
           AND NOT EXISTS(SELECT 1 FROM controls newer WHERE newer.kind='main_checkout_verify'
@@ -7173,6 +7179,7 @@ pub fn state(store: &Store) -> Result<AppStateDto> {
                         | "actor"
                         | "authorization"
                         | "actor_settings"
+                        | "local_writer_check"
                         | "publish_functional"
                         | "queued_task_version"
                         | "claimed_task_version"
@@ -12127,7 +12134,7 @@ pub(crate) fn plain_scheduler_reason(reason_code: &str) -> Option<String> {
             "The maximum number of tasks is already running. This task starts automatically when one finishes."
         }
         "scheduler.queue_paused" => {
-            "Automatic start is off for this project. You can prepare just this ticket, then choose Continue to start it."
+            "Automatic start is off for this project. Original folder tasks need Automatic. Eligible separate workspaces can be prepared individually."
         }
         "scheduler.run_paused" => {
             "You paused automatic starts for this run. Resume starts in the queue."
@@ -13242,15 +13249,20 @@ pub(crate) fn require_workspace_execution_supported(
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         let verified = proofs.iter().any(|(id, key, proof)| {
-            let contract = serde_json::from_str::<serde_json::Value>(proof)
-                .ok()
-                .and_then(|proof| crate::domain::QualificationContract::from_record(&proof).ok());
-            contract
-                == Some(if functional {
-                    crate::domain::QualificationContract::FunctionalV2
-                } else {
-                    crate::domain::QualificationContract::Legacy
-                })
+            let Ok(proof) = serde_json::from_str::<serde_json::Value>(proof) else {
+                return false;
+            };
+            let selected = if proof.get("direct_writer_contract").is_some() {
+                !functional && proof["actor"] == "single_agent"
+            } else {
+                crate::domain::QualificationContract::from_record(&proof)
+                    == Ok(if functional {
+                        crate::domain::QualificationContract::FunctionalV2
+                    } else {
+                        crate::domain::QualificationContract::Legacy
+                    })
+            };
+            selected
                 && crate::store::require_capability_record_contract_in(connection, id, key).is_ok()
         });
         if !verified && !pending && pending_checkout_verification(connection, task_id)?.is_none() {
@@ -16200,6 +16212,7 @@ pub fn execute_workflow_command(
             task_id,
             expected_version,
             role,
+            writer_admission_id,
             publish_functional,
             ..
         } => {
@@ -16218,15 +16231,15 @@ pub fn execute_workflow_command(
             {
                 bail!("Authorize this Main checkout with Queue task before verifying its native permissions")
             }
-            if *publish_functional && role.is_none() {
-                bail!("Automatic recording requires one explicitly selected TRIP role. Single agent checks need reviewed native evidence.")
-            }
             let actor = match task_family(&transaction, task_id)? {
                 crate::domain::WorkflowFamily::SingleAgent if role.is_none() => {
                     "single_agent".to_owned()
                 }
                 crate::domain::WorkflowFamily::SingleAgent => {
                     bail!("Single agent verification has no TRIP role")
+                }
+                crate::domain::WorkflowFamily::Trip if *publish_functional && role.is_none() => {
+                    bail!("Automatic recording requires one explicitly selected TRIP role.")
                 }
                 crate::domain::WorkflowFamily::Trip => role
                     .unwrap_or(crate::domain::RoleKind::Implementer)
@@ -16249,8 +16262,33 @@ pub fn execute_workflow_command(
                 "actor_settings":serde_json::from_str::<serde_json::Value>(&actor_settings)?,
                 "phase":"first","deadline_at":(Utc::now()+chrono::Duration::seconds(300)).to_rfc3339(),
                 "max_turns":if actor=="final_verifier" {1} else {2},"nonce":uuid::Uuid::new_v4().simple().to_string(),"probe_id":uuid::Uuid::new_v4().simple().to_string()});
+            if writer_admission_id.is_some() && (actor != "single_agent" || !*publish_functional) {
+                bail!("A writer admission applies only to a local Single agent folder check.")
+            }
             if actor != "single_agent" {
                 detail["qualification_contract"] = "functional-v2".into();
+            } else if *publish_functional {
+                detail["local_writer_check"] = true.into();
+                detail["max_turns"] = 0.into();
+                detail["writer_admission"] = crate::store::direct_writer::admission(
+                    &transaction,
+                    &store.compatibility_bundles,
+                    task_id,
+                )?;
+                if writer_admission_id
+                    .as_deref()
+                    .is_none_or(|id| id.is_empty() || detail["writer_admission"]["id"] != id)
+                {
+                    bail!("The approved writer changed. Review Single agent access again.")
+                }
+            } else if crate::store::direct_writer::admission(
+                &transaction,
+                &store.compatibility_bundles,
+                task_id,
+            )
+            .is_ok()
+            {
+                bail!("This writer uses a local folder check. Choose Check original folder access.")
             }
             if *publish_functional {
                 detail["publish_functional"] = true.into();
@@ -16300,6 +16338,9 @@ pub fn execute_workflow_command(
                     let retained: bool=transaction.query_row("SELECT EXISTS(SELECT 1 FROM role_generations WHERE attempt_id=?1 AND role='single_agent')",params![attempt], |row|row.get(0))?;
                     if retained {
                         bail!("This run already owns a retained writer. Finish its recorded Main evidence, or cancel and verify fresh authorized lineage when native inputs changed")
+                    }
+                    if *publish_functional && attention != "none" {
+                        bail!("This run is on hold. Review its status and cancel it before starting a new task.")
                     }
                 }
                 let active: bool=transaction.query_row("SELECT EXISTS(SELECT 1 FROM sessions s JOIN role_generations g ON g.id=s.role_generation_id

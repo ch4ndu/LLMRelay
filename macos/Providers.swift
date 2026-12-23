@@ -441,7 +441,7 @@ struct InlineSetupTools: View {
                 if checking { StudioBadge("Checking", .pending) }
                 else if failure != nil || item == nil { StudioBadge("Unknown", .pending) }
                 else if let item, item.version.isEmpty { StudioBadge("Unavailable", .error) }
-                else if let item, item.signedIn, item.installation["ready"].flag,
+                else if let item, item.signedIn, item.localInstallationReady,
                         item.modeIssue("writer", choice: choice) == nil || item.modeIssue("trip", choice: choice) == nil {
                     StudioBadge("Ready locally", .success)
                 } else { StudioBadge("Review details", .pending) }
@@ -677,11 +677,12 @@ func inspectSelection(_ selection: J, model: DesktopModel) async throws -> (J, J
 }
 
 @MainActor
-func inspectWriterProbe(_ profile: J, model: DesktopModel, fullAccess: Bool) async throws -> WriterInspection {
+func inspectWriterProbe(_ profile: J, model: DesktopModel, fullAccess: Bool, main: Bool = false) async throws -> WriterInspection {
     let (installation, check) = try await inspectSelection(profile, model: model)
     let version = installation["executable_version"].text
     let key = installation["writer_installation_key"].text
-    if let issue = try writerProbeIssue(installation, check: check) { return (version, key, issue) }
+    let issue = try main ? mainCheckoutIssue(installation, check: check, single: true) : writerProbeIssue(installation, check: check)
+    if let issue { return (version, key, issue) }
     if fullAccess, let issue = taskAccessProfileIssue(installation, single: true) { return (version, key, issue) }
     return (version, key, try await checkAgySignIn(installation, model: model))
 }
@@ -760,7 +761,9 @@ func mainCheckoutIssue(_ installation: J, check: J, single: Bool) throws -> Stri
     let mode = single ? "writer" : "trip"
     if let issue = try versionIssue(installation, mode: mode) { return issue }
     if installation[mode + "_requires_worktree"].flag {
-        return "\(installation["executable_version"].text) requires a separate copy. Choose Separate workspace for this task."
+        let provider = providerName(installation["provider"].text)
+        let feature = single ? "Single agent" : "TRIP"
+        return "AgentPane can’t verify original folder access for \(provider) \(installation["executable_version"].text) in \(feature). Choose a different agent or Separate workspace."
     }
     return try profileIssue(installation, check: check, mode: mode)
 }
@@ -929,7 +932,7 @@ private extension ProviderObservation {
     func modeStatus(_ mode: String, choice: ModelChoice) -> String {
         if let issue = modeIssue(mode, choice: choice) { return issue }
         let support = checkedLocally(mode) ? "Checked on this Mac" : "Supported version"
-        return support + (installation[mode + "_requires_worktree"].flag ? " · Separate copy required" : "")
+        return support + (installation[mode + "_requires_worktree"].flag ? " · Separate workspace only" : " · Both workspace options")
     }
 
     func features(_ choice: ModelChoice, conversations: [String]?) -> String {
@@ -948,6 +951,12 @@ private extension ProviderObservation {
         if provider == "agy" { return agy["sign_in"] == "cli_available" }
         return installation["authentication"] == "cli_available" ||
             (provider == "codex" && installation["authentication"].oneOf("chatgpt_free", "chatgpt_plus", "chatgpt_pro"))
+    }
+
+    var localInstallationReady: Bool {
+        // AGY reports sign-in and runtime separately from the general preview.
+        if provider == "agy" { return agyProbeIssue(installation, status: agy) == nil }
+        return installation["ready"].flag
     }
 }
 
@@ -1023,6 +1032,9 @@ private struct InstallationFacts: View {
                 facts("Local settings · \(choice.model.trimmed) · \(choice.effort.trimmed.readable) effort")
                 Text(verbatim: "Single agent · " + item.modeStatus("writer", choice: choice))
                 Text(verbatim: "TRIP · " + item.modeStatus("trip", choice: choice))
+                if installation["writer_requires_worktree"].flag || installation["trip_requires_worktree"].flag {
+                    facts("AgentPane creates and manages a separate workspace from the saved commit. Your local edits stay in the original folder.")
+                }
                 if let issue = managerTerminalIssue(installation), installation["trip_unavailable_reason"].isNull {
                     Text(verbatim: issue).foregroundColor(.orange)
                 }

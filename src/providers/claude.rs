@@ -3,6 +3,11 @@ use crate::domain::{CapabilityIdentity, CapabilityStatus, LaunchConfig, Provider
 use anyhow::{bail, Context, Result};
 use std::path::{Path, PathBuf};
 
+mod main;
+pub(crate) use main::{
+    bind_main_guard, is_main_listing, main_tool_in_scope, require_main_probe_authority,
+};
+
 pub const NATIVE_SANDBOX_POLICY_REVISION: &str = "claude-native-sandbox-role-socket-v1";
 pub(crate) const ISOLATED_ROLE_POLICY: &str = "claude-isolated-role-sandbox-v2";
 pub const LAUNCH_CONTRACT_REVISION: &str = "llmrelay-claude-launch-v2";
@@ -99,7 +104,7 @@ pub(super) fn require_selection(
         && isolated
         && cfg!(all(target_os = "macos", target_arch = "aarch64"));
     if model == OPUS_56 && !opus_56_available {
-        bail!("{OPUS_56} requires Claude Code 2.1.354 or 2.1.356 with the 2.1.351 profile in a separate worktree on Apple silicon macOS.")
+        bail!("{OPUS_56} requires Claude Code 2.1.354 or 2.1.356 with the 2.1.351 profile on Apple silicon macOS.")
     }
     if opus_56_available && model != CURRENT_SINGLE_AGENT_MODEL {
         if model != OPUS_56 {
@@ -1251,7 +1256,9 @@ pub fn require_native_sandbox(
             }
         }
     }
-    if let Some(policy) = identity.security_policy.get("main_readonly_command_policy") {
+    let main_commands = if let Some(policy) =
+        identity.security_policy.get("main_readonly_command_policy")
+    {
         let policy: RuntimeProbeCommandPolicy = serde_json::from_value(policy.clone())?;
         validate_main_readonly_policy(&policy, &identity.security_policy["checkout_scope"])?;
         if identity.role == RoleKind::Implementer
@@ -1303,6 +1310,19 @@ pub fn require_native_sandbox(
         {
             bail!("Claude Main native settings lost exact write-denial roots")
         }
+        if !policy.read_denials.iter().all(|root| denied.contains(root)) {
+            bail!("Claude Main settings lost a protected read-denial root")
+        }
+        Some(policy.commands)
+    } else if identity.role == RoleKind::Implementer
+        && uses_isolated_trip_policy(identity.profile_version())
+        && identity.security_policy.get("checkout_scope").is_some()
+    {
+        Some(Vec::new())
+    } else {
+        None
+    };
+    if let Some(commands) = main_commands {
         let allowed: Vec<String> =
             serde_json::from_value(identity.security_policy["allowed_operations"].clone())?;
         let scope = &identity.security_policy["checkout_scope"];
@@ -1336,13 +1356,25 @@ pub fn require_native_sandbox(
                 expected.push(format!("Bash({helper} role {operation}:*)"));
             }
         }
+        if identity.role == RoleKind::Implementer {
+            expected.push(format!("Edit(//{root}/**)"));
+            expected.push(format!("Bash({helper} role yield-lane:*)"));
+        }
         expected.extend(
-            policy
-                .commands
+            commands
                 .iter()
                 .map(|entry| format!("Bash({})", entry.command)),
         );
-        if allowed != expected {
+        if allowed != expected
+            || ["--allowedTools", "--disallowedTools"].iter().any(|flag| {
+                identity
+                    .effective_argv
+                    .iter()
+                    .filter(|arg| arg.as_str() == *flag)
+                    .count()
+                    != 1
+            })
+        {
             bail!("Claude Main policy contains missing or extra command authority")
         }
         let start = identity
@@ -1359,7 +1391,7 @@ pub fn require_native_sandbox(
         if start > end || identity.effective_argv[start..end] != allowed {
             bail!("Claude Main argv differs from its exact allowed operations")
         }
-        for command in &policy.commands {
+        for command in &commands {
             if allowed
                 .iter()
                 .filter(|arg| **arg == format!("Bash({})", command.command))
@@ -1368,9 +1400,6 @@ pub fn require_native_sandbox(
             {
                 bail!("Claude Main policy lost an exact observation command")
             }
-        }
-        if !policy.read_denials.iter().all(|root| denied.contains(root)) {
-            bail!("Claude Main settings lost a protected read-denial root")
         }
     }
     let hooks = value
@@ -1412,6 +1441,15 @@ pub fn require_native_sandbox(
         &identity.effort,
     )?;
     if uses_isolated_trip_policy(identity.profile_version()) {
+        let (workspace, hook) = if identity.security_policy.get("checkout_scope").is_some() {
+            main::validate_binding(identity, &value)?
+        } else {
+            (
+                "<attempt-worktree>",
+                "'<agentpane-hook>' --event 'PreToolUse' --writer-root '<attempt-worktree>'"
+                    .to_owned(),
+            )
+        };
         let roots: Vec<PathBuf> = serde_json::from_value(
             identity.security_policy["native_sandbox"]["filesystem_deny_read"].clone(),
         )?;
@@ -1434,13 +1472,11 @@ pub fn require_native_sandbox(
             .as_ref()
             .is_some_and(|binding| binding.exact_version != identity.executable_version)
             || identity.security_policy["native_sandbox"]["policy_revision"] != ISOLATED_ROLE_POLICY
-            || identity.security_policy.get("checkout_scope").is_some()
             || value["enabledPlugins"]["cc-plugin-easel@builtin"] != false
             || !denied_tools.contains("mcp__*")
             || value["permissions"]["blockReadsOutsideWorkingDirectories"] != true
             || value["permissions"]["additionalDirectories"] != serde_json::json!([])
-            || value["sandbox"]["filesystem"]["allowRead"]
-                != serde_json::json!(["<attempt-worktree>"])
+            || value["sandbox"]["filesystem"]["allowRead"] != serde_json::json!([workspace])
             || roots.is_empty()
             || !roots.iter().all(|root| denied.contains(root))
             || identity.security_policy["tools"] != tools
@@ -1449,11 +1485,11 @@ pub fn require_native_sandbox(
             || value["hooks"]["PreToolUse"]
                 != serde_json::json!([{"hooks":[{
                     "type":"command",
-                    "command":"'<agentpane-hook>' --event 'PreToolUse' --writer-root '<attempt-worktree>'",
+                    "command":hook,
                     "timeout":5
                 }]}])
         {
-            bail!("This Claude Code version needs the isolated worktree policy. Verify this profile again.")
+            bail!("Claude Code lost its required workspace protections. Verify this profile again.")
         }
     }
     let required_denials: &[&str] = if identity.role == RoleKind::Implementer {

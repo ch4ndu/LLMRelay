@@ -24,6 +24,11 @@ and [preserving reviews](OPERATIONS.md#review-a-saved-result).
 
 ## Native release walkthrough
 
+- Repeat the [original folder, parallel work and overnight checks](../PRD.md#hands-on-regression-checklist).
+  Leave one task waiting from before departure. Look for its status,
+  recorded reason and a route back to the task even if no status changed.
+  Confirm an eligible independent task can still use a free slot.
+
 - Open **Queue preview**, set run limits and hold new tests. Reopen the
   project and verify that running work and manual preparation keep their
   own rules. Review **While away** after a status change.

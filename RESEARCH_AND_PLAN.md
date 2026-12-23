@@ -1,6 +1,6 @@
 # AgentPane architecture and product history
 
-## Start with the current user guide
+## Start with the [product requirements](PRD.md) and current user guide
 
 AgentPane is a native SwiftUI and AppKit macOS app. A local Rust service owns
 the queue, provider sessions and SQLite state. The app connects over private
@@ -9,13 +9,13 @@ with a new instance in `~/Library/Application Support/AgentPane/Instances/Defaul
 
 Open a Git project, then choose **New task** on the board. Each task selects
 **Single agent** or **TRIP** and its own workspace. A saved team supplies
-reusable choices. AgentPane bundles TRIP Explorer 0.16.0 from source commit
-`3a5a250`. Registering a project opens the board without a setup wizard.
+reusable choices. AgentPane bundles a local TRIP Explorer 0.17.0 snapshot.
+Registering a project opens the board without a setup wizard.
 The app runs independently of any project or global TRIP skill.
 
-- **Original folder** is available to compatible TRIP teams. Tasks using
-  the same original folder wait their turn. Single agent uses a separate
-  workspace. Only a separate workspace offers opt-in parallel execution.
+- **Original folder** is available to compatible agents and teams.
+  An original task starts when the project is idle. Only a separate
+  workspace offers opt-in parallel execution.
 - A task opens to its full details throughout its lifetime. **Watch** shows
   live sessions. [Manager input](docs/TASKDECK_MANAGER.md) depends on the
   provider and session. Terminal input leaves explicit approvals in place.

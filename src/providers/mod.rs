@@ -955,6 +955,49 @@ struct SingleAgentReadScope {
     executable_read: Option<PathBuf>,
 }
 
+// The desktop offers only writers it can check locally. Older direct records
+// use a separate manual evidence flow and remain valid for their own attempts.
+pub(crate) fn supports_local_writer_check(
+    provider: Provider,
+    installed: &str,
+    profile: &str,
+) -> bool {
+    provider == Provider::Codex
+        && cfg!(all(target_os = "macos", target_arch = "aarch64"))
+        && installed == "codex-cli 0.179.0"
+        && profile == codex::CATALOG_BRIDGE_VERSION
+}
+
+// A reusable profile may admit a newer CLI for an isolated workspace. Direct
+// access also needs an explicit release match and a separate per-task check.
+pub(crate) fn supports_direct_checkout(
+    provider: Provider,
+    installed: &str,
+    profile: &str,
+    writer: bool,
+) -> bool {
+    match provider {
+        Provider::Codex => {
+            (writer && supports_local_writer_check(provider, installed, profile))
+                || (installed == profile && installed == codex::EXACT_CODEX_VERSION)
+        }
+        Provider::Claude if writer => {
+            installed == profile && installed == claude::EXACT_CLAUDE_VERSION
+        }
+        Provider::Claude => {
+            (installed == profile
+                && matches!(
+                    installed,
+                    claude::EXACT_CLAUDE_VERSION | claude::WRITER_VERSION_328
+                ))
+                || (cfg!(all(target_os = "macos", target_arch = "aarch64"))
+                    && installed == claude::WRITER_VERSION_356
+                    && profile == claude::WRITER_VERSION_351)
+        }
+        Provider::Agy => false,
+    }
+}
+
 fn single_agent_read_scope(request: &SingleAgentLaunchRequest<'_>) -> Result<SingleAgentReadScope> {
     if !request.purpose.is_writer() {
         bail!("Repository reader and reviewer execution has been retired.")
@@ -971,6 +1014,7 @@ fn single_agent_read_scope(request: &SingleAgentLaunchRequest<'_>) -> Result<Sin
         if executable.starts_with(&root) {
             bail!("Install AgentPane outside the writable Main checkout before verifying or launching it")
         }
+        require_main_protection_partition(scope)?;
         let denied_roots: Vec<PathBuf> = serde_json::from_value(scope["protected_roots"].clone())?;
         let executable_read = if denied_roots
             .iter()
@@ -986,8 +1030,8 @@ fn single_agent_read_scope(request: &SingleAgentLaunchRequest<'_>) -> Result<Sin
         };
         return Ok(SingleAgentReadScope {
             worktree: root,
+            write_denials: denied_roots.clone(),
             denied_roots,
-            write_denials: Vec::new(),
             executable_read,
         });
     }
@@ -1258,16 +1302,25 @@ pub(crate) fn bind_checkout_launch(
     readonly_policy: Option<&RuntimeProbeCommandPolicy>,
 ) -> Result<()> {
     let config = &mut launch.config;
-    if config.provider == Provider::Claude
-        && claude::uses_isolated_trip_policy(config.profile_version())
-    {
-        bail!("This Claude Code version requires a task with an isolated worktree.")
-    }
-    if config.provider == Provider::Codex && codex::is_structured_version(config.profile_version())
+    // The contract fixture exercises the original TRIP protocol without a
+    // provider executable. Never infer this from a real CLI version string.
+    let simulated = config.provider == Provider::Claude
+        && config.executable_version == "synthetic-claude-v1"
+        && config
+            .compatibility
+            .as_ref()
+            .is_some_and(|binding| binding.synthetic_origin);
+    if !simulated
+        && !supports_direct_checkout(
+            config.provider,
+            &config.executable_version,
+            config.profile_version(),
+            false,
+        )
     {
         bail!(
-            "Codex CLI {} requires a task with an isolated worktree.",
-            config.executable_version.trim_start_matches("codex-cli ")
+            "{} requires a separate workspace for this TRIP role.",
+            config.executable_version
         )
     }
     if config.cwd.canonicalize()?.to_str() != scope["root"].as_str() {
@@ -1282,6 +1335,11 @@ pub(crate) fn bind_checkout_launch(
         if config.provider == Provider::Claude {
             claude::bind_main_readonly_policy(launch, policy)?;
         }
+    }
+    if launch.config.provider == Provider::Claude
+        && claude::uses_isolated_trip_policy(launch.config.profile_version())
+    {
+        claude::bind_main_guard(launch, scope)?;
     }
     Ok(())
 }
@@ -1759,9 +1817,15 @@ fn assemble_single_agent_launch(
             || binding.mode != crate::provider_compatibility::PolicyMode::SingleAgentWriter
             || binding.native_policy_revision.as_deref() != Some("codex-single-agent-writer-v4")
             || binding.launch_revision.as_deref() != Some("llmrelay-codex-single-agent-launch-v4")
-            || request.checkout_scope.is_some()
+            || (request.checkout_scope.is_some()
+                && !supports_direct_checkout(
+                    request.provider,
+                    &identity.executable_version,
+                    binding.profile_version(),
+                    true,
+                ))
         {
-            bail!("The structured Codex writer requires its exact isolated policy.")
+            bail!("The structured Codex writer needs a supported version and policy for the selected folder.")
         }
         arguments.splice(
             0..0,
@@ -2587,6 +2651,75 @@ pub fn role_channel_instructions(role: RoleKind, executable: &Path, socket: &Pat
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn direct_checkout_preserves_role_and_release_boundaries() {
+        let legacy = claude::WRITER_VERSION_328;
+        assert!(supports_direct_checkout(
+            Provider::Claude,
+            legacy,
+            legacy,
+            false
+        ));
+        assert!(!supports_local_writer_check(
+            Provider::Claude,
+            legacy,
+            legacy
+        ));
+        assert!(!supports_direct_checkout(
+            Provider::Claude,
+            "synthetic-claude-v1",
+            "synthetic-claude-v1",
+            false
+        ));
+        let apple_silicon = cfg!(all(target_os = "macos", target_arch = "aarch64"));
+        let bridge = codex::CATALOG_BRIDGE_VERSION;
+        assert_eq!(
+            supports_local_writer_check(Provider::Codex, "codex-cli 0.179.0", bridge),
+            apple_silicon
+        );
+        assert!(!supports_local_writer_check(
+            Provider::Codex,
+            "codex-cli 0.179.1",
+            bridge
+        ));
+        assert!(!supports_direct_checkout(
+            Provider::Codex,
+            "codex-cli 0.179.0",
+            bridge,
+            false
+        ));
+        for (provider, version) in [
+            (Provider::Codex, codex::EXACT_CODEX_VERSION),
+            (Provider::Claude, claude::EXACT_CLAUDE_VERSION),
+        ] {
+            assert!(!supports_local_writer_check(provider, version, version));
+            assert!(supports_direct_checkout(provider, version, version, true));
+        }
+        let (version, profile) = (claude::WRITER_VERSION_356, claude::WRITER_VERSION_351);
+        assert_eq!(
+            supports_direct_checkout(Provider::Claude, version, profile, false),
+            apple_silicon
+        );
+        assert!(!supports_direct_checkout(
+            Provider::Claude,
+            version,
+            profile,
+            true
+        ));
+        assert!(!supports_direct_checkout(
+            Provider::Claude,
+            claude::WRITER_VERSION_354,
+            profile,
+            false
+        ));
+        assert!(!supports_direct_checkout(
+            Provider::Agy,
+            "1.6.2",
+            "1.6.2",
+            false
+        ));
+    }
 
     #[test]
     fn same_length_provider_and_helper_replacements_invalidate_identity() -> Result<()> {

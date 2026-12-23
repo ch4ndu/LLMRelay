@@ -1496,6 +1496,12 @@ impl Application {
                 &mut task,
             )?;
         }
+        let guarded_claude = ordinary_task && context.provider == crate::domain::Provider::Claude
+            && connection.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?1 AND role_generation_id=?2
+                  AND json_extract(launch_config_json,'$.security_policy.claude_main_guard')='claude-main-guard-v1')",
+                params![context.session_id,context.role_generation_id], |row| row.get::<_,bool>(0),
+            )?;
         drop(connection);
         let plan = if let Some((id, hash)) = plan_record {
             let path = self
@@ -1525,7 +1531,7 @@ impl Application {
             .and_then(|value| value.get("purpose"))
             .and_then(|value| value.as_str())
             == Some("setup_discovery");
-        let commands = match context.role {
+        let mut commands = match context.role {
             crate::domain::RoleKind::Manager => {
                 let mut commands = serde_json::json!({"context":context_command,"report":report,"reporting_contract":ROLE_RESULT_REPORT_CONTRACT,
                     "propose_transition":propose_transition,"acknowledge_guidance":acknowledge_guidance,
@@ -1550,6 +1556,11 @@ impl Application {
                 serde_json::json!({"context":context_command,"report":report,"reporting_contract":ROLE_RESULT_REPORT_CONTRACT})
             }
         };
+        if guarded_claude {
+            commands["original_folder"] = serde_json::json!(
+                "For a directory listing use exactly /bin/ls -1 -- '<absolute directory path>' with single quotes. Read or search one named regular file at a time. No recursive search, arbitrary shell, directory creation, rename or deletion. Only the authorized Implementer may edit or write files in existing directories. Use AgentPane project checks for builds and tests."
+            );
+        }
         let guidance = guidance
             .into_iter()
             .map(|value| serde_json::from_str::<serde_json::Value>(&value))

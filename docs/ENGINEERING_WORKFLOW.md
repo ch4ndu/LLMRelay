@@ -14,6 +14,20 @@ The application’s embedded workflow has its own [contract](WORKFLOWS.md).
 
 ## Default Engineering Gate
 
+Before changing behavior, identify affected [product requirements](../PRD.md)
+and the user journeys that must keep working. Include those checks in the
+plan and review. If a proposed change removes an existing choice, makes it
+unreachable or changes its default, surface that tradeoff for an explicit
+product decision. Keep an unmet requirement visible as a gap.
+
+For a provider or workflow change, compare the old and new supported
+combinations of agent, role, version and folder. Trace creation, editing,
+queueing, actual launch, interruption and recovery for the affected paths.
+Exercise a supported case and a refusal. A passing separate-workspace run
+cannot establish original-folder support. Record which checks used a real
+provider, which used a fixture and which still need a person. Keep the PRD,
+operator instructions and focused regressions aligned with approved changes.
+
 Before calling any coding task complete, verify the delivered work against the user's actual request.
 
 - Re-read the latest user request and the constraints added during the task.

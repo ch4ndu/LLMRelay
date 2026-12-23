@@ -264,7 +264,7 @@ fn evaluate_ready_task(
             DecisionOwner::Service,
             serde_json::json!({"task_id":id}),
             Some(format!(
-                "Waiting for “{title}” to finish in the original folder."
+                "Waiting for “{title}”, which is ahead in the original folder queue."
             )),
             prerequisites,
             SchedulerMutation::None,
@@ -330,12 +330,20 @@ fn evaluate_ready_task(
         let controls = run_controls::load(connection, &task.project_id)?;
         let automatic = !task.single_step && (!task.queue_paused || task.has_task_access);
         if let Some((reason, owner)) = run_controls::hold(&controls, automatic) {
+            let mut evidence = serde_json::to_value(controls)?;
+            if reason == "scheduler.project_capacity_full" {
+                evidence["claims"] = active_claims
+                    .iter()
+                    .filter(|claim| claim["repository_identity"] == task.repository_identity)
+                    .cloned()
+                    .collect();
+            }
             return Ok(blocked_scheduler_evaluation(
                 &task,
                 reason,
                 DecisionEvidenceState::Pending,
                 owner,
-                serde_json::to_value(controls)?,
+                evidence,
                 None,
                 prerequisites,
                 SchedulerMutation::None,

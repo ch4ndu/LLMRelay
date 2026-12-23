@@ -118,8 +118,9 @@ identifiers remain a storage compatibility detail.
    expected result per line. Single agent needs at least one before queueing.
    For TRIP, expected results are optional.
 2. Under **Who will do it?**, open **Task settings** to review the agent or team,
-   workspace and parallel work. Single agent uses a **Separate workspace**.
-   A compatible TRIP team can use **Original folder** for direct edits.
+   workspace and parallel work. Choose **Separate workspace** or, for a
+   [compatible agent or team](PROVIDER_COMPATIBILITY.md#where-agents-can-work),
+   **Original folder**. Incompatible agents require an explicit change.
    To change the verified team, return to **Project settings → Setup**.
 3. Choose **Save project draft…** for a draft in **To do**, or **Add to queue…**
    to review access and confirm queueing. A draft never starts by itself.
@@ -135,8 +136,9 @@ includes future queued tasks. Switching back to Manual leaves running
 work, approved checks, individual starts and [full access](#choose-when-to-give-permission)
 in place.
 
-Original folder tasks need automatic starts. Review the additional role
-checks and Manager handoff. After a restart, open the same task to review
+Original folder tasks need automatic starts. Review the Single agent local
+folder check or the TRIP role checks and Manager handoff.
+After a restart, open the same task to review
 the remaining checks. Older direct-access runs may require
 [manual review of native evidence](OPERATIONS.md#main-checkout-verification-recovery).
 
@@ -157,6 +159,14 @@ eligible task can start when the folder is free. Choose **Open earlier task**
 to see what is holding the queue. Concurrent work requires separate
 workspaces and available capacity. Select **Allow this task to run alongside
 another task** for the additional task.
+An original-folder start waits until the project is idle, even when only
+a separate workspace remains busy. Further parallel work can extend the wait.
+
+For CLI task creation with an explicit family, use `--workspace-mode main_checkout`
+or `--workspace-mode isolated_worktree` (the creation default). Add
+`--allow-parallel` only for a separate workspace. When replacing a workflow,
+specify the location again and repeat the parallel choice if wanted.
+Selecting a location alone does not approve access or start the task.
 
 ### Service rules for parallel work and review
 
@@ -360,8 +370,13 @@ changes → Apply run limits**. These controls stay in effect across restarts.
 Open **While away** to compare current task states with the last departure
 from the app on this Mac. **Track from now** sets a starting point.
 **Mark as read** advances it. Opening a task leaves unread changes intact.
-The summary compares two points in time. See **Activity** for events
-between them.
+The summary compares two points in time. **Still open · Unchanged status**
+keeps unfinished tasks visible even when their status did not change.
+See **Activity** for events between those points. A provider may be waiting
+inside its terminal without a notification. Open **Watch** to check.
+Before leaving, confirm the Mac can stay awake and check the actual work
+folder for startup requests. A task waiting for input can retain its place
+and use a slot. Other eligible tasks can proceed within the remaining limits.
 
 ## Review requirement evidence
 

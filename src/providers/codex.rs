@@ -12,6 +12,7 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 pub(crate) mod structured_writer;
+pub(crate) use structured_writer::direct::{validate_direct_writer, verify_direct_writer};
 // Compiled bridge support. The TRIP and writer packs independently authorize
 // each exact release. An isolated qualification build adds no account checks.
 pub(crate) const ORIGINAL_BRIDGE_VERSION: &str = "codex-cli 0.177.4";
@@ -653,6 +654,11 @@ pub(crate) fn single_agent_native(
         crate::provider_compatibility::PolicyMode::SingleAgentWriter,
     )?;
     if let Some(release) = StructuredRelease::parse(binding.profile_version()) {
+        if request.checkout_scope.is_some()
+            && !super::supports_direct_checkout(Provider::Codex, &version, release.version(), true)
+        {
+            bail!("Check a supported version of Codex before using the original folder.")
+        }
         let mut native = structured_writer::prepare(request, scope, executable, release)?;
         native.executable_version = version;
         return Ok(native);

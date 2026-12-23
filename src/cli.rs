@@ -637,7 +637,7 @@ enum WorkflowCliCommand {
         #[command(flatten)]
         selection: WorkflowSelectionArgs,
     },
-    /// Change the workflow selection for a task.
+    /// Replace a draft's workflow. Specify --workspace-mode and repeat any parallel opt-in.
     SetTaskWorkflow {
         #[arg(long)]
         task: String,
@@ -700,6 +700,12 @@ enum WorkflowCliCommand {
 struct WorkflowSelectionArgs {
     #[arg(long)]
     family: Option<String>,
+    /// Choose isolated_worktree (the default for new tasks) or main_checkout.
+    #[arg(long, requires = "family")]
+    workspace_mode: Option<crate::domain::WorkspaceMode>,
+    /// Let this task run alongside another task in a separate workspace.
+    #[arg(long, requires = "family")]
+    allow_parallel: bool,
     #[arg(long, requires = "family")]
     preset: Option<String>,
     #[arg(long, requires = "family")]
@@ -713,14 +719,25 @@ struct WorkflowSelectionArgs {
 }
 
 impl WorkflowSelectionArgs {
-    fn selection(self) -> Result<Option<crate::domain::TaskWorkflowSelectionInput>> {
+    fn selection(
+        self,
+        creating: bool,
+    ) -> Result<Option<crate::domain::TaskWorkflowSelectionInput>> {
         let Some(family) = self.family else {
             return Ok(None);
         };
+        let workspace_mode = match self.workspace_mode {
+            Some(mode) => mode,
+            None if creating => crate::domain::WorkspaceMode::IsolatedWorktree,
+            None => bail!("Choose --workspace-mode main_checkout or isolated_worktree when changing a task's workflow."),
+        };
+        if self.allow_parallel && !workspace_mode.is_isolated_worktree() {
+            bail!("Use --allow-parallel only with a separate workspace (isolated_worktree).")
+        }
         Ok(Some(crate::domain::TaskWorkflowSelectionInput {
             family: family.parse().map_err(|error: String| anyhow!(error))?,
             trip_team: None,
-            allow_parallel: false,
+            allow_parallel: self.allow_parallel,
             preset: self
                 .preset
                 .map(|value| value.parse())
@@ -728,7 +745,7 @@ impl WorkflowSelectionArgs {
                 .map_err(|error: String| anyhow!(error))?
                 .unwrap_or_default(),
             reviewer_profile_revision_id: self.reviewer_profile_revision,
-            workspace_mode: Default::default(),
+            workspace_mode,
             execution_config_revision_id: self.configuration,
             profile_revision_id: self.profile_revision,
             check_ids: self.checks,
@@ -1154,6 +1171,8 @@ struct HookArgs {
     event: String,
     #[arg(long, hide = true)]
     writer_root: Option<PathBuf>,
+    #[arg(long, hide = true, requires = "writer_root")]
+    main_policy: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -2841,7 +2860,7 @@ async fn run_workflow(args: WorkflowArgs) -> Result<()> {
             description,
             acceptance_criteria: criteria,
             priority,
-            selection: selection.selection()?,
+            selection: selection.selection(true)?,
             conversation_source: None,
         },
         WorkflowCliCommand::SetTaskWorkflow {
@@ -2853,7 +2872,7 @@ async fn run_workflow(args: WorkflowArgs) -> Result<()> {
             task_id: task,
             expected_version,
             selection: selection
-                .selection()?
+                .selection(false)?
                 .ok_or_else(|| anyhow!("--family is required"))?,
         },
         WorkflowCliCommand::AuthorizeCheck {
@@ -3239,7 +3258,12 @@ async fn run_hook(args: HookArgs) -> Result<()> {
                 && args.event == "PreToolUse"
                 && payload["hook_event_name"] == "PreToolUse"
             {
-                let in_scope = crate::providers::claude::writer_tool_in_scope(&root, &payload);
+                let in_scope = match args.main_policy.as_deref() {
+                    Some(policy) => {
+                        crate::providers::claude::main_tool_in_scope(&root, &payload, policy)
+                    }
+                    None => crate::providers::claude::writer_tool_in_scope(&root, &payload),
+                };
                 let recorded = run_hook_bridge(Provider::Claude, payload, false).await;
                 allowed = in_scope && recorded.is_ok();
             }
@@ -3250,7 +3274,7 @@ async fn run_hook(args: HookArgs) -> Result<()> {
                 serde_json::json!({"hookSpecificOutput":{
                     "hookEventName":"PreToolUse",
                     "permissionDecision":"deny",
-                    "permissionDecisionReason":"AgentPane could not verify this tool call inside the assigned writer worktree."
+                    "permissionDecisionReason":"AgentPane could not verify this action for the current task, folder and role."
                 }})
             );
         }
@@ -3455,6 +3479,49 @@ mod attach_input_tests {
         Command, PersistentCmuxInputAuthority, RoleArgs, RoleCommand,
     };
     use clap::Parser;
+
+    #[test]
+    fn workflow_cli_preserves_explicit_folder_and_parallel_choices() {
+        let select = |flags: &[&str]| {
+            let cli = Cli::try_parse_from(
+                [
+                    "agentpane",
+                    "workflow",
+                    "set-task-workflow",
+                    "--task",
+                    "t",
+                    "--expected-version",
+                    "1",
+                    "--family",
+                    "trip",
+                ]
+                .into_iter()
+                .chain(flags.iter().copied()),
+            )
+            .unwrap();
+            let Command::Workflow(args) = cli.command else {
+                unreachable!()
+            };
+            let super::WorkflowCliCommand::SetTaskWorkflow { selection, .. } = args.command else {
+                unreachable!()
+            };
+            selection.selection(false)
+        };
+        let main = select(&["--workspace-mode", "main_checkout"])
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            main.workspace_mode,
+            crate::domain::WorkspaceMode::MainCheckout
+        );
+        assert!(!main.allow_parallel);
+        let separate = select(&["--workspace-mode", "isolated_worktree", "--allow-parallel"])
+            .unwrap()
+            .unwrap();
+        assert!(separate.workspace_mode.is_isolated_worktree() && separate.allow_parallel);
+        assert!(select(&[]).is_err());
+        assert!(select(&["--workspace-mode", "main_checkout", "--allow-parallel"]).is_err());
+    }
 
     #[test]
     fn public_commands_have_help_and_internal_commands_stay_hidden() {

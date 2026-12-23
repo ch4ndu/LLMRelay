@@ -3,6 +3,13 @@ import Foundation
 @MainActor
 func nextCheckoutPreparation(_ scope: PreparationScope, model: DesktopModel) async throws -> PreparationStep {
     let checkout = TaskCheckoutPreparation(scope: scope)
+    if let writer = scope.writer {
+        if let step = checkout.nextWriter(writer) { return step }
+        let inspection = try await inspectWriterProbe(writer.config, model: model, fullAccess: false, main: true)
+        try Task.checkCancellation()
+        guard let step = checkout.nextWriter(writer, inspection: inspection) else { throw DesktopError.stale }
+        return step
+    }
     // A queued or running check needs only the state snapshot. Avoid polling the CLIs while waiting.
     if let step = try checkout.next() { return step }
     let profiles = RunRole.tripOrder.compactMap { scope.roles[$0]?.config }
@@ -38,23 +45,75 @@ struct TaskCheckoutPreparation {
     }
 
     private var bound: Bool {
-        guard scope.main, scope.writer == nil, !task.id.isEmpty, !task["archived"].flag,
+        guard scope.main, !scope.fullAccess, !task.id.isEmpty, !task["archived"].flag,
               task["project_id"] == scope.project["id"], task["version"].number != nil,
-              workflow["family"] == "trip", workflow["checkout_authorized"].flag,
+              !workflow["allow_parallel"].flag, workflow["checkout_authorized"].flag,
               [task, workflow, checkout].allSatisfy({ $0["workspace_mode"] == "main_checkout" }),
               checkout["task_id"] == task["id"], checkout["project_id"] == task["project_id"],
               checkout["selection_revision"].number != nil, checkout["selection_revision"] == workflow["selection_revision"],
               checkout["repository_identity"] == scope.project["repository_identity"],
               checkout["checkout_root"] == scope.project["repository_path"], checkout["checkout_root"].text.hasPrefix("/"),
               checkout["checkout_root"] != "/", checkout.has("scope_hash", "selection_hash", "configuration_hash",
-                                                          "writer_policy_hash", "repository_identity"),
-              scope.roles.count == order.count, order.allSatisfy({ role in
-                  let setting = task.setting(role)
-                  return setting["revision"].number != nil && scope.roles[role]?.complete == true &&
-                      TicketRole(setting["config"]) == scope.roles[role]
-              }) else { return false }
+                                                          "writer_policy_hash", "repository_identity") else { return false }
         guard let queue = scope.replies["queue"]?["result"] else { return true }
         return queue["entity_id"] == task["id"] && queue["detail"]["checkout_authorization"] == checkout
+    }
+
+    // AgentPane checks the selected writer's local sandbox and owns the first turn.
+    // No TRIP role, paid verification session or resume belongs to this path.
+    func nextWriter(_ writer: TicketRole, inspection: WriterInspection? = nil) -> PreparationStep? {
+        let profile = workflow["selected_profile_revision"]
+        guard bound, scope.writer == writer, writer.complete, scope.roles.isEmpty,
+              workflow["family"] == "single_agent", workflow["preset"] == "single_agent",
+              workflow["reviewer_profile_revision_id"].isNull, !workflow["agent_check"].flag,
+              !scope.configurationID.isEmpty, workflow["execution_config_revision_id"].text == scope.configurationID,
+              !scope.profileID.isEmpty, workflow["profile_revision_id"].text == scope.profileID,
+              profile.id == scope.profileID, TicketRole(profile) == writer else {
+            return .blocked("The original folder or agent changed. Review this task’s workspace and agent.")
+        }
+        if scope.replies["checkout:start"] != nil { return .ready }
+        guard task["lifecycle"] == "ready", attempt.isNull, workflow["run"].isNull, checks.isEmpty else { return review }
+        if workflow["queued_checkout_actor"] == "single_agent" { return .ready }
+        guard workflow["queued_checkout_actor"].isNull else { return review }
+        guard let inspection else { return nil }
+        if let issue = inspection.issue { return .blocked(issue) }
+        guard !inspection.installationKey.isEmpty, !inspection.version.isEmpty,
+              let execution = WriterScope.validatedExecution(scope.state, projectID: scope.project.id),
+              let admission = execution["admissions"].items.first(where: {
+                  $0["state"] == "activated" && $0["profile_revision_id"].text == scope.profileID &&
+                      $0["execution_config_revision_id"].text == scope.configurationID
+              }),
+              let proof = writerEvidence(scope.state, admission: admission,
+                  task: scope.state.row("tasks", admission["probe_task_id"].text), writer: profile),
+              proof["status"] == "supported", proof["config_hash"].present, proof["version"].text == inspection.version,
+              proof["writer_installation_key"].text == inspection.installationKey else {
+            return .blocked("Agent access changed. Recheck Single agent in Project setup before starting.")
+        }
+        let detail = [
+            task["title"].text, "\(writer.summary) · \(inspection.version)",
+            "AgentPane will check file permissions locally in this folder without sending an AI request.",
+            "With Automatic starts on, the agent can begin work after the check passes. Work can use credits. Tool permissions still apply.",
+            originalFolderWarning
+        ].joined(separator: "\n\n")
+        let grant = PreparationGrant("checkout:\(checkout["scope_hash"].text):\(inspection.installationKey):\(admission.id)",
+            "Check original folder access", detail,
+            presentation: .init(heading: "Check access and let this agent start?", button: "Allow check and start"))
+        let request = task.taskCommand("verify_main_checkout",
+            ["publish_functional": true, "writer_admission_id": admission["id"]])
+        return .send(PreparationCommand("checkout:start", "Requesting the original folder check",
+            ["kind": "workflow", "command": request], operation: true, grant: grant) { response in
+                let result = response["result"], payload = result["detail"]
+                let approved = payload["writer_admission"]
+                guard approved["id"] == admission["id"], approved["version"] == proof["version"],
+                      approved["core_key"] == proof["config_hash"], payload["max_turns"] == 0 else { return false }
+                return result["entity_id"] == task["id"] && result["state"] == "main_verification_requested" &&
+                    result["version"] == task["version"] && result["operation_id"].present &&
+                    payload["task_id"] == task["id"] && payload["authorization"] == checkout &&
+                    payload["actor"] == "single_agent" && payload["local_writer_check"].flag &&
+                    payload["publish_functional"].flag && payload["probe_id"].present &&
+                    payload["actor_settings"]["profile_revision_id"] == profile["id"] &&
+                    TicketRole(payload["actor_settings"]) == writer
+            })
     }
 
     private func matches(_ payload: J, role: String) -> Bool {
@@ -81,7 +140,12 @@ struct TaskCheckoutPreparation {
 
     // A nil result requests a live, free version/sign-in check before the next paid action.
     func next(preview: J? = nil) throws -> PreparationStep? {
-        guard bound else { return .blocked("The original folder or team changed. Review the task’s folder access.") }
+        guard bound, scope.writer == nil, workflow["family"] == "trip", scope.roles.count == order.count,
+              order.allSatisfy({ role in
+                  let setting = task.setting(role)
+                  return setting["revision"].number != nil && scope.roles[role]?.complete == true &&
+                      TicketRole(setting["config"]) == scope.roles[role]
+              }) else { return .blocked("The original folder or team changed. Review the task’s folder access.") }
         if scope.replies["checkout:start"] != nil { return .ready }
         let controls = checks
         if task["lifecycle"] == "ready" {
@@ -187,7 +251,11 @@ struct TaskCheckoutPreparation {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
         let key = desktopDigest(String(decoding: try encoder.encode(binding), as: UTF8.self))
-        var lines = [task["title"].text, checkout["checkout_root"].text]
+        var lines = [task["title"].text, checkout["checkout_root"].text, originalFolderWarning]
+        if order.contains(where: { scope.roles[$0]?.provider == "claude" &&
+            versions[$0]?.text == "2.1.356 (Claude Code)" }) {
+            lines.append("Claude can search individual files. The Implementer can edit or add files in existing folders. Use a separate workspace for new folders, renames, deletions or general shell commands. Builds and tests use the project checks.")
+        }
         if !remaining.isEmpty {
             let turns = remaining.reduce(0) { $0 + ($1 == "final_verifier" ? 1 : 2) }
             let count = turns == 1 ? "one paid access check here" : "\(remaining.count) paid access checks here, up to \(turns) turns"

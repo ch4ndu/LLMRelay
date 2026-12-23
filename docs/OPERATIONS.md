@@ -1576,16 +1576,22 @@ handoff. In Manual mode, a queued original folder check waits until you select
 The app continues only from a matching sequence of completed checks. If an
 earlier request has an unknown outcome, check its status first.
 
-The service request `verify_main_checkout` accepts an optional
+For a supported Single agent, review the folder and writer, then choose
+**Allow check and start**. This local test does not contact a model.
+An interrupted or failed check cannot be reused as a pass. Inspect the
+task and its files before cancelling or starting a replacement.
+The service request `verify_main_checkout` for this route uses
+`publish_functional: true`, the reviewed `writer_admission_id` and no TRIP role.
+
+For teams, `verify_main_checkout` accepts an optional
 `publish_functional: true` for one explicitly selected TRIP role. This asks
 the service to record the result locally after validating the exact functional
 report. It does not authorize a different role or another attempt. Omit the
-flag for manual review in the service protocol. The Mac app requires
-**Separate workspace** for Single agent. An older direct-access run
+flag for manual review in the service protocol. An older direct-access run
 requires separately reviewed native evidence. A passing test in a
 separate workspace cannot supply that evidence.
 
-The service checks the approved folder and settings, exact native session
+For a team check the service checks the approved folder and settings, exact native session
 and invocation, recorded observation and test files. It requires one accepted
 passing report for the final turn and a confirmed process exit. It removes
 only its own unchanged test files. Missing, ambiguous or changed evidence,

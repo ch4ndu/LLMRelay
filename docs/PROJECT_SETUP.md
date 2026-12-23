@@ -373,21 +373,25 @@ Refreshing never repeats a model call.
 ## Choose a task checkout
 
 - **Separate workspace** starts from the registered commit. It excludes
-  local edits. Single agent requires this choice. You can run additional
+  local edits. You can run additional
   tasks in separate workspaces with explicit permission and available capacity.
   Accepting a result leaves the original folder unchanged. To bring the
   edits back, review [Apply to project, Save project copy… or Save patch…](TASKDECK_LEDGER_DELIVERY.md#applying-a-result).
-- **Original folder** lets a compatible TRIP team work directly in the
+- **Original folder** lets a compatible agent or TRIP team work directly in the
   project, including on uncommitted changes. Check the path, agents and
   scope before queueing. One task at a time can use this folder. Later
   tasks wait through review until the earlier task finishes. Cancelling
-  leaves edits on disk.
+  leaves edits on disk. Avoid editing the same files during a run. A separate
+  task already running in this project also delays the next original start.
 
 Direct access needs its own checks. A successful test in a separate workspace
-cannot grant that permission. For TRIP, AgentPane asks to check the selected
+cannot grant that permission. For a supported Single agent, review **Check
+original folder access**. The local folder test makes no AI request. The
+writer can start and use credits after the test passes in Automatic mode.
+For TRIP, AgentPane asks to check the selected
 roles in sequence and resume the Manager once when the task is eligible.
 After a restart, **Check team access** reviews the remaining work for
-eligible TRIP tasks. Choose **Separate workspace** for Single agent.
+eligible TRIP tasks. Check [where each agent can work](PROVIDER_COMPATIBILITY.md#where-agents-can-work).
 See [original folder recovery](OPERATIONS.md#main-checkout-verification-recovery).
 
 The service calls the original folder the *main checkout*.
@@ -458,7 +462,7 @@ checks version compatibility before requesting Main checkout verification.
 For Claude Code 2.1.354 or 2.1.356 on Apple Silicon, choose **Check locally**
 in **AI tools → Overview**.
 In the writer or team settings, enter `claude-opus-5-6` in **Exact model name**,
-choose **High** and use a separate workspace. Verify the writer or each
+choose **High**. Start with a separate workspace. Verify the writer or each
 selected role again for this project. Existing Opus 5.5 choices stay in place.
 See the qualification limits for [2.1.354](provider-qualification-20261011.md#claude-code-21354-on-apple-silicon) and [2.1.356](provider-qualification-20261011.md#claude-code-21356-on-apple-silicon).
 

@@ -668,7 +668,7 @@ pub fn begin_actor_request(
                 .to_owned(),
         )
     } else if !context.writer && !role_protocol_action {
-        Some("Read-only Claude roles can request one-time approval for reports or paged context. A verified isolated Claude Manager can also select checks during planning and submit conformance during checks.".to_owned())
+        Some("Read-only Claude roles can request one-time approval for reports or paged context. Verified original-folder roles can request a directory listing. A verified Manager can also select checks during planning and submit conformance during checks.".to_owned())
     } else if let Some(error) = context_error {
         Some(format!("Action denied. {error}"))
     } else if let Some(error) = review_error {
@@ -2039,7 +2039,7 @@ pub fn apply_human_decision(
                 &exact_input,
             )?
         {
-            bail!("permission request is not the exact read-only role report, paged context command, Manager check selection or conformance submission authorized for one-time review")
+            bail!("This is not the exact read-only role report, context request, directory listing, check selection or conformance submission authorized for one-time review.")
         }
         if decision == PermissionDecision::AlwaysApprove {
             bail!("this request has no safely reusable command family; role commands support Approve once only")
@@ -2944,6 +2944,24 @@ fn role_protocol_action(
     if validate_call_cwd(input, &workspace).is_err() {
         return Ok(false);
     }
+    if crate::providers::claude::is_main_listing(&launch, input) {
+        // Only the exact listing accepted by this session's PreToolUse guard
+        // is eligible for a one-time decision. No reusable shell authority.
+        return Ok(connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sessions s JOIN hook_events h ON h.session_id=s.id
+             LEFT JOIN resume_invocations ri ON ri.session_id=s.id AND ri.transcript_epoch=s.transcript_epoch
+             WHERE s.id=?1 AND s.status='running' AND h.role_generation_id=s.role_generation_id
+               AND h.rowid>CASE WHEN ri.id IS NULL THEN s.initial_hook_event_boundary_rowid ELSE ri.hook_event_boundary_rowid END
+               AND h.native_session_id=s.native_session_id AND h.event_name='PreToolUse'
+               AND json_extract(h.payload_json,'$.tool_name')='Bash'
+               AND json_extract(h.payload_json,'$.tool_input.command')=?2
+               AND NOT EXISTS(SELECT 1 FROM controls c WHERE c.attempt_id=(
+                 SELECT attempt_id FROM role_generations WHERE id=s.role_generation_id)
+                 AND c.kind='main_checkout_verify' AND c.state IN ('native_requested','native_running','native_stopping')))",
+            params![session_id, input["command"].as_str()],
+            |row| row.get(0),
+        )?);
+    }
     let Some(allowed) = launch.security_policy["allowed_operations"].as_array() else {
         return Ok(false);
     };
@@ -2992,7 +3010,14 @@ fn role_protocol_action(
     }
     if launch.role != RoleKind::Manager
         || !crate::providers::claude::uses_isolated_trip_policy(launch.profile_version())
-        || launch.security_policy.get("checkout_scope").is_some()
+        || (launch.security_policy.get("checkout_scope").is_some()
+            && (launch.security_policy["claude_main_guard"] != "claude-main-guard-v1"
+                || !crate::providers::supports_direct_checkout(
+                    provider,
+                    &launch.executable_version,
+                    launch.profile_version(),
+                    false,
+                )))
         || !input["command"].is_string()
         || ["dangerouslyDisableSandbox", "run_in_background"]
             .iter()
@@ -3203,7 +3228,7 @@ fn validate_call_cwd(input: &serde_json::Value, expected: &Path) -> Result<()> {
     Ok(())
 }
 
-fn simple_argv(script: &str) -> Result<Vec<String>> {
+pub(crate) fn simple_argv(script: &str) -> Result<Vec<String>> {
     if script.is_empty() || script.chars().any(invalid_shell_character) {
         bail!("control characters, Unicode whitespace, or empty shell input cannot become a reusable rule")
     }

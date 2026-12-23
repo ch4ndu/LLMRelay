@@ -30,7 +30,7 @@ def digest(path):
 
 
 PUBLIC_FILES = (
-    'LICENSE', 'README.md', 'THIRD_PARTY_NOTICES.md',
+    'LICENSE', 'README.md', 'PRD.md', 'THIRD_PARTY_NOTICES.md',
     'docs/BUILDING.md', 'docs/OPERATIONS.md', 'docs/PROJECT_SETUP.md',
     'docs/PROVIDER_COMPATIBILITY.md', 'docs/SECURITY.md', 'docs/WORKFLOWS.md',
     'docs/TASKDECK_MANAGER.md', 'docs/TASKDECK_LEDGER_DELIVERY.md',

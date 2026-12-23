@@ -1,5 +1,7 @@
 # AgentPane
 
+[Product requirements and hands-on checks](PRD.md) describe what you should be able to do and how to spot a regression.
+
 Open a Git project, describe a task and review the result. AgentPane is a native macOS app with a board, a persistent queue and live agent sessions. You can use one agent for a small fix and a saved team for a larger change in the same project.
 
 AgentPane uses Codex, Claude Code and Google Antigravity (AGY) through their command-line tools. Sign in with each tool you want to use. Model calls use your account’s allowance. The Mac app connects to a local service through private sockets. There’s no web dashboard or browser sign-in.
@@ -35,15 +37,15 @@ Each task uses a workflow you’ve checked for this project. When both are ready
 
 | Workflow | Who does the work | What you review |
 | --- | --- | --- |
-| **Single agent** | One agent makes the change in a separate workspace. | The result and any checks you selected. |
+| **Single agent** | One agent makes the change in the folder you approve. | The result and any checks you selected. |
 | **TRIP** | A Manager coordinates an Explorer, Plan Reviewer, Implementer, Code Reviewer and a fresh Final Verifier. | The plan, permission to change files, checks and final result. |
 
 New to TRIP? Open **How TRIP works** in setup or **Saved teams**. A preset saves each role’s provider, model and effort. Choose a preset in setup to check it for this project. New tasks show presets that match the verified team. AgentPane includes its own TRIP workflow and leaves standalone skills and CLI preferences alone.
 
 In **New task**, find **Who will do it?** and open **Task settings** to review the agents and choose **Where to work**.
 
-- **Separate workspace** starts from the project’s registered commit. Uncommitted edits stay in your original folder. Use this for Single agent, for teams that require it, or when you want to review before applying changes.
-- **Original folder** lets compatible TRIP teams change the actual project, including files with local edits. Save a backup or commit work you want to keep. Cancelling a task leaves its edits on disk.
+- **Separate workspace** starts from the project’s registered commit. Uncommitted edits stay in your original folder. Choose this to review before applying changes or when an agent requires it.
+- **Original folder** lets a [compatible agent or team](docs/PROVIDER_COMPATIBILITY.md#where-agents-can-work) change the actual project, including files with local edits. Save important work first. Avoid simultaneous edits. Cancelling a task leaves its edits on disk.
 
 ## Create a useful first task
 
@@ -80,7 +82,7 @@ Look for a queue number on cards in **To do**. On the project board, choose **Ma
 - **Manual** is the default. For one eligible task in a separate workspace, choose **Task settings → Prepare this task only…**, then **Decisions → Continue**. Other queued tasks keep waiting.
 - **Automatic** lets eligible tasks begin and use credits. Review the queue summary before switching. Original folder tasks need this setting. Drafts stay drafts.
 
-Two tasks using the original folder take turns. After you accept the first result, the next eligible task can start. To run another task alongside it, choose **Separate workspace** and enable **Allow this task to run alongside another task**. The service also checks available agent slots.
+An original-folder task waits until the project is idle. To run another task alongside it, choose **Separate workspace** and enable **Allow this task to run alongside another task**. The next original-folder task waits for both tasks to finish. Project and provider limits still apply.
 
 Before stepping away, open **Queue**. Review what can start, what’s waiting and any known provider limits. **Run limits** lets you cap starts and consecutive failures, reduce parallel work or hold new builds and tests. **While away** summarizes changes when you return. [How the limits work](docs/WORKFLOWS.md#manage-unattended-work).
 

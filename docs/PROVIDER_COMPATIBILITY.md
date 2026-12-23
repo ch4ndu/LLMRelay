@@ -12,6 +12,38 @@ build locally. [2.1.354](provider-qualification-20261011.md#claude-code-21354-on
 and [2.1.356](provider-qualification-20261011.md#claude-code-21356-on-apple-silicon) have separate evidence.
 Neither local check publishes a signed compatibility update.
 
+## Where agents can work
+
+**Separate workspace only** means AgentPane has no approved way to use
+that agent or role in your original folder with its current protections.
+It can still work in a copy. This describes AgentPane's support for the
+installed tool. It does not limit how you use the provider outside the app.
+
+The desktop can offer these original-folder checks on Apple silicon Macs.
+Each needs a matching local or signed compatibility record, the selected
+model and effort, and current project setup. A version match alone cannot
+start work. These are eligibility conditions, not evidence that a particular
+task or team has passed.
+
+| Agent and job | Original folder |
+| --- | --- |
+| Codex CLI 0.179.0, Single agent, 0.178.0 profile | Check the real folder locally before the task starts. Requires the project's own Git directory. A linked working copy or linked private directory can prevent verification. |
+| Claude Code 2.1.356, TRIP, 2.1.351 profile | Check each selected role in the approved folder. These checks use credits. The Manager must also be able to resume. |
+| Codex CLI 0.179.0 in TRIP, Claude Code 2.1.356 as Single agent, AGY 1.6.2 in either workflow | Choose a separate workspace. |
+
+The service also retains earlier exact-version checks, including Claude
+Code 2.1.328 for TRIP. A check for that version cannot qualify a later CLI.
+
+For a team, every role must support the chosen folder. With the guarded
+Claude roles, browse one directory or search an individual file at a time.
+Only the authorized Implementer can write files in existing directories.
+Choose a separate workspace for new directories, deletion, renaming or
+general shell access. Builds and tests use the project's saved checks.
+
+New provider releases need their own access checks. Keep the selected
+folder and choose another eligible agent, or explicitly select a separate
+workspace. Earlier manual checks stay attached to their original tasks.
+
 ## Check an installed CLI
 
 Sign in through the provider’s own CLI. In **AI tools → Overview**,

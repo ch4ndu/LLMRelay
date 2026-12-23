@@ -7502,6 +7502,33 @@ impl Application {
                 "Main verification turn count and reservation disagree. Review the current check."
             )
         }
+        if turns == 0
+            && !cancelled
+            && (payload.get("local_writer_check").is_some()
+                || (actor == "single_agent" && payload["publish_functional"] == true))
+        {
+            let checked = if expired {
+                Err(anyhow!(
+                    "The folder check expired. Review the task before checking again."
+                ))
+            } else {
+                self.check_direct_writer(control, attempt, &mut payload)
+            };
+            return match checked {
+                Ok(()) => Ok(Some(serde_json::json!({
+                    "action":"main_verification_published","control_id":control,
+                    "actor":"single_agent","local_writer_check":true,"turns_reserved":0
+                }))),
+                Err(error) if crate::coordinator::shared_infrastructure_failure(&error) => {
+                    Err(error)
+                }
+                Err(error) => self
+                    .settle_main_verification_launch_failure(
+                        control, attempt, &task, &payload, &error,
+                    )
+                    .map(Some),
+            };
+        }
         if turns == 0 && !expired && !cancelled {
             let started = (|| -> Result<serde_json::Value> {
                 if functional {
@@ -8178,6 +8205,105 @@ impl Application {
         .map(Some)
     }
 
+    fn check_direct_writer(
+        &self,
+        control: &str,
+        attempt: &str,
+        payload: &mut serde_json::Value,
+    ) -> Result<()> {
+        if !self.dispatch_enabled() || payload.get("local_check_started").is_some() {
+            bail!(
+                "The folder check was interrupted. Review the task before starting another check."
+            )
+        }
+        let context = self
+            .store
+            .single_agent_verification_context(attempt, false)?;
+        let scope = self
+            .checkout_scope(attempt)?
+            .context("Choose the original folder first")?;
+        let prepared = self.prepare_writer(&context, "Local folder check", Some(&scope))?;
+        self.store
+            .begin_direct_writer_check(control, payload, &context, &prepared)?;
+        // No SQLite lock, issued role credential or model session spans this check.
+        let evidence = providers::codex::verify_direct_writer(&prepared)?;
+        if !self.dispatch_enabled() || self.checkout_scope(attempt)?.as_ref() != Some(&scope) {
+            bail!("The service stopped or the folder changed during the check. Review the task again.")
+        }
+        self.store
+            .require_execution_unheld("Original folder checks")?;
+        providers::require_unchanged_artifact(
+            &self.store.compatibility_bundles,
+            prepared.identity.provider,
+            &prepared.identity.executable_version,
+            &prepared.identity.executable,
+            "writer",
+        )?;
+        self.store
+            .finish_direct_writer_check(control, payload, &context, &prepared, evidence)
+    }
+
+    fn prepare_writer(
+        &self,
+        context: &crate::store::SingleAgentLaunchContext,
+        prompt: &str,
+        checkout_scope: Option<&serde_json::Value>,
+    ) -> Result<providers::SingleAgentLaunch> {
+        let read_denials = match checkout_scope {
+            Some(scope) => serde_json::from_value(scope["protected_roots"].clone())?,
+            None => context.read_denials.clone(),
+        };
+        let executable = self.executable.canonicalize()?;
+        let selected = self.writer_installation(context)?;
+        let mut prepared = providers::prepare_single_agent_launch_at(
+            &providers::SingleAgentLaunchRequest {
+                purpose: context.purpose,
+                provider: context.provider,
+                model: &context.model,
+                effort: &context.effort,
+                cwd: &context.workspace,
+                read_denials: &read_denials,
+                service_root: &self.paths.root,
+                prompt,
+                role_socket: &self.paths.role_socket,
+                token: &context.token,
+                role_generation_id: &context.role_generation_id,
+                session_id: &context.session_id,
+                native_session_id: context
+                    .resume
+                    .as_ref()
+                    .map(|target| target.native_session_id.as_str()),
+                assets: &self.hooks,
+                executable_path: &executable,
+                bundles: &self.store.compatibility_bundles,
+                checkout_scope,
+            },
+            selected.as_ref(),
+        )
+        .map_err(|error| {
+            if context.core_capability_key.is_none()
+                && error.is::<providers::ProviderFilesChanged>()
+            {
+                error.context(crate::store::ProbeRefused)
+            } else {
+                error
+            }
+        })?;
+        if context.core_capability_key.is_none() && !self.store.compatibility_bundles.is_synthetic()
+        {
+            providers::require_unchanged_artifact(
+                &self.store.compatibility_bundles,
+                prepared.identity.provider,
+                &prepared.identity.executable_version,
+                &prepared.identity.executable,
+                "writer",
+            )
+            .context(crate::store::ProbeRefused)?;
+        }
+        prepared.record["prompt_hash"] = serde_json::json!(json_hash(&prompt)?);
+        Ok(prepared)
+    }
+
     fn launch_single_agent_turn(
         &self,
         attempt_id: &str,
@@ -8255,54 +8381,7 @@ impl Application {
         }
         };
         let checkout_scope = self.checkout_scope(attempt_id)?;
-        let executable = self.executable.canonicalize()?;
-        let selected = self.writer_installation(&context)?;
-        let mut prepared = providers::prepare_single_agent_launch_at(
-            &providers::SingleAgentLaunchRequest {
-                purpose: context.purpose,
-                provider: context.provider,
-                model: &context.model,
-                effort: &context.effort,
-                cwd: &context.workspace,
-                read_denials: &context.read_denials,
-                service_root: &self.paths.root,
-                prompt: &prompt,
-                role_socket: &self.paths.role_socket,
-                token: &context.token,
-                role_generation_id: &context.role_generation_id,
-                session_id: &context.session_id,
-                native_session_id: context
-                    .resume
-                    .as_ref()
-                    .map(|target| target.native_session_id.as_str()),
-                assets: &self.hooks,
-                executable_path: &executable,
-                bundles: &self.store.compatibility_bundles,
-                checkout_scope: checkout_scope.as_ref(),
-            },
-            selected.as_ref(),
-        )
-        .map_err(|error| {
-            if context.core_capability_key.is_none()
-                && error.is::<providers::ProviderFilesChanged>()
-            {
-                error.context(crate::store::ProbeRefused)
-            } else {
-                error
-            }
-        })?;
-        if context.core_capability_key.is_none() && !self.store.compatibility_bundles.is_synthetic()
-        {
-            providers::require_unchanged_artifact(
-                &self.store.compatibility_bundles,
-                prepared.identity.provider,
-                &prepared.identity.executable_version,
-                &prepared.identity.executable,
-                "writer",
-            )
-            .context(crate::store::ProbeRefused)?;
-        }
-        prepared.record["prompt_hash"] = serde_json::json!(json_hash(&prompt)?);
+        let prepared = self.prepare_writer(&context, &prompt, checkout_scope.as_ref())?;
         let origin = std::time::Instant::now();
         let mut clocks = self
             .schedule_clocks

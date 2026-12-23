@@ -1,5 +1,21 @@
 # AgentPane milestones
 
+## Protect core user journeys
+
+Use the [product requirements and regression checklist](../PRD.md) for
+provider changes, workspace selection and release walkthroughs. Keep
+folder choice independent of permission level. Verify that one waiting
+original-folder task cannot admit a second original writer.
+
+- Check Single agent and TRIP separately on each supported version. Record
+  local checks, live tasks and remaining limitations separately.
+- Before expanding unattended access, test sign-in, folder trust, a blocked
+  tool, a wait before the first model request and loss of contact after
+  submission. Keep unchanged unfinished work visible in **While away**.
+- Open work includes improving detection of provider-only waits, verifying
+  notification coverage and explaining a missing or changed approval
+  before an overnight run. Never treat a quiet terminal as authorization.
+
 ## Studio workspace
 
 The native workspace uses one layout for project setup, the task board,

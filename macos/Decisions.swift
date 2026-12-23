@@ -199,6 +199,13 @@ struct DecisionContext {
         single && [task["workflow"]["preset"], run["preset"]].contains { !$0.isNull && $0 != "single_agent" }
     }
     var main: Bool { task["workspace_mode"] == "main_checkout" || task["workflow"]["workspace_mode"] == "main_checkout" }
+    var writerAccessFailed: Bool {
+        main && single && matching("controls").contains {
+            $0["kind"] == "main_checkout_verify" && $0["state"] == "failed" &&
+                $0["payload"]["local_writer_check"].flag && $0["payload"]["actor"] == "single_agent" &&
+                $0["payload"]["task_id"] == task["id"]
+        }
+    }
     var workspace: String {
         if !main { return "Separate workspace" }
         let scope = task["workflow"]["checkout_scope"]
@@ -454,7 +461,8 @@ struct DecisionContext {
         guard !terminal, !policy.isNull, matches(policy["observed_revision"]),
               policy["control_policy"]["allowed_controls"].includes(name) else { return false }
         if (retired || failedProbe) && !["pause_now", "pause_after_role", "cancel"].contains(name) { return false }
-        if providerHeld && ["continue", "run_next", "retry"].contains(name) { return false }
+        if main && task["lifecycle"] == "ready" && name == "run_next" { return false }
+        if (providerHeld || writerAccessFailed) && ["continue", "run_next", "retry"].contains(name) { return false }
         return true
     }
 
@@ -1240,6 +1248,9 @@ private struct TaskControls: View {
             let pending = verification
             let specialPause = pending["state"] == "awaiting_native_evidence"
             let fresh = context.actions.contains { $0["kind"] == "continue_fresh_dispatch" || $0["kind"] == "fresh_accounted_retry" }
+            if context.writerAccessFailed {
+                Text("The local folder access check failed. Cancel this task, review the agent in Project setup and start a new task.")
+            }
             LazyVGrid(columns: [GridItem(.adaptive(minimum: 175), alignment: .leading)], alignment: .leading) {
                 if context.allows("continue") && pending.isNull && !fresh && !context.queuedWriterTest && !context.run["probe_admission_id"].filled {
                     Button("Continue automatically") { context.control("continue", "Continue automatically", "Resume automatic work on this task. Agents can use provider quota.") }

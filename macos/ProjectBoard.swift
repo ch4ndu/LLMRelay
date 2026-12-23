@@ -65,7 +65,11 @@ struct ProjectQueue {
         self.tickets = tickets
         waiting = tickets.filter { $0.task["lifecycle"] == "ready" }
         underway = tickets.filter { $0.column == .progress || $0.column == .review }
-        occupying = underway.first { $0.originalFolder && !$0.task["active_attempt"].id.isEmpty }
+        let active = underway.filter { !$0.task["active_attempt"].id.isEmpty }
+        // An original-folder task also waits for an earlier parallel workspace
+        // that is still running or under review after the first task finishes.
+        let originalWaiting = waiting.contains { $0.originalFolder }
+        occupying = active.first(where: { $0.originalFolder }) ?? (originalWaiting ? active.first : nil)
     }
 
     var summary: String {
@@ -254,7 +258,7 @@ struct ProjectBoard: View {
                             .fontWeight(.semibold)
                         Text(project["run_controls"]["enabled"].flag
                              ? QueueLimits.status(project["run_controls"])
-                             : "Tasks in the original folder run one at a time.")
+                             : "Original folder tasks wait for other tasks to finish.")
                             .font(.callout).foregroundColor(studio.muted)
                     }
                     Spacer()
@@ -328,11 +332,11 @@ struct ProjectBoard: View {
         return HStack(spacing: 14) {
             Image(systemName: "square.stack.3d.up").font(.title2).foregroundColor(.accentColor)
             VStack(alignment: .leading, spacing: 4) {
-                Text(verbatim: occupant.task["title"].text + " · Original folder").fontWeight(.semibold).lineLimit(1)
+                Text(verbatim: occupant.task["title"].text + " · " + occupant.location).fontWeight(.semibold).lineLimit(1)
                 if let next = queue.waiting.first(where: { $0.originalFolder }) {
                     let first = queue.earlierTask(for: next, decisions: model.state["decisions"].items) ?? next
-                    Text(verbatim: project["queue_paused"].flag ? "Manual starts · The next task waits for this folder." :
-                         "Waiting for this folder · " + first.task["title"].text)
+                    Text(verbatim: project["queue_paused"].flag ? "Original folder tasks need Automatic starts." :
+                         "Waiting for other tasks to finish · " + first.task["title"].text)
                         .lineLimit(2).foregroundColor(.secondary)
                 } else {
                     Text("Other tasks in this folder will wait until this one finishes.")

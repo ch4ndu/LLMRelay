@@ -26,6 +26,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 mod conversation;
+pub(crate) mod direct_writer;
 mod manager_notice;
 pub mod task_reports;
 
@@ -405,12 +406,10 @@ fn provider_validation_preview_in(
             let diagnostics=profile("diagnostics");
             let trip_requires_worktree = installation
                 .filter(|cli| trip_supported_versions.contains(&cli.executable_version))
-                .map(|cli| match cli.provider {
-                    Provider::Codex => codex::is_structured_version(&trip),
-                    Provider::Claude => {
-                        crate::providers::claude::uses_isolated_trip_policy(&trip)
-                    }
-                    Provider::Agy => true,
+                .map(|cli| {
+                    !crate::providers::supports_direct_checkout(
+                        cli.provider, &cli.executable_version, &trip, false,
+                    )
                 });
             ProviderInstallationDto {
                 locally_checked_scopes,
@@ -473,10 +472,10 @@ fn provider_validation_preview_in(
                 trip_supported_versions,
                 writer_supported_versions,
                 trip_requires_worktree,
-                writer_requires_worktree: installation.map(|cli| match cli.provider {
-                    Provider::Codex => codex::is_structured_version(&writer),
-                    Provider::Claude => crate::providers::claude::uses_isolated_writer_policy(&writer),
-                    Provider::Agy => true,
+                writer_requires_worktree: installation.map(|cli| {
+                    !crate::providers::supports_local_writer_check(
+                        cli.provider, &cli.executable_version, &writer,
+                    )
                 }),
                 trip_unavailable_reason: installation.and_then(|cli| {
                     if !cfg!(target_os = "macos")
@@ -1645,19 +1644,13 @@ fn require_main_verification_hold_binding(
     Ok(true)
 }
 
-fn require_checkout_reservation(
+fn checked_checkout_policy(
     connection: &Connection,
     task_id: &str,
     attempt_id: &str,
-    actor: &str,
     cwd: &Path,
     scope: Option<&serde_json::Value>,
-    key: &str,
-    prompt_hash: Option<&str>,
-    turn_owner: CheckoutTurn<'_>,
-    resumed: bool,
-) -> Result<bool> {
-    let session_id = turn_owner.session;
+) -> Result<Option<serde_json::Value>> {
     let workspace: Option<(String, String)> = connection
         .query_row(
             "SELECT policy_json,path FROM workspaces WHERE attempt_id=?1 AND state='ready'",
@@ -1672,7 +1665,7 @@ fn require_checkout_reservation(
         {
             bail!("Main execution requires its ready borrowed checkout before reservation")
         }
-        return Ok(false);
+        return Ok(None);
     };
     let policy: serde_json::Value = serde_json::from_str(&policy)?;
     crate::workflow::validate_workspace_checkout(connection, task_id, &policy)?;
@@ -1680,7 +1673,7 @@ fn require_checkout_reservation(
         if scope.is_some() {
             bail!("An isolated worktree cannot inherit Main checkout authority")
         }
-        return Ok(false);
+        return Ok(None);
     }
     let scope = scope.ok_or_else(|| anyhow!("Main launch omitted its protected checkout scope"))?;
     let inventory_hash = json_hash(&repository_inventory_in(connection)?)?;
@@ -1702,6 +1695,26 @@ fn require_checkout_reservation(
     if !owned {
         bail!("Main execution requires its retained physical claim and original baseline")
     }
+    Ok(Some(policy))
+}
+
+fn require_checkout_reservation(
+    connection: &Connection,
+    task_id: &str,
+    attempt_id: &str,
+    actor: &str,
+    cwd: &Path,
+    scope: Option<&serde_json::Value>,
+    key: &str,
+    prompt_hash: Option<&str>,
+    turn_owner: CheckoutTurn<'_>,
+    resumed: bool,
+) -> Result<bool> {
+    let session_id = turn_owner.session;
+    let Some(policy) = checked_checkout_policy(connection, task_id, attempt_id, cwd, scope)? else {
+        return Ok(false);
+    };
+    let scope = scope.context("Missing checkout authority")?;
     if resumed {
         let prior_epoch: String = connection.query_row(
             "SELECT transcript_epoch FROM sessions WHERE id=?1",
@@ -1739,7 +1752,8 @@ fn require_checkout_reservation(
             anyhow!("Main verification requires its exact prepared request binding")
         })?;
         let turn = payload["turns_reserved"].as_u64().unwrap_or(0);
-        if payload["authorization"] != policy["checkout_authorization"]
+        if payload.get("local_writer_check").is_some()
+            || payload["authorization"] != policy["checkout_authorization"]
             || payload["phase"].as_str() != Some(if resumed { "recall" } else { "first" })
             || payload["prompt_hash"].as_str() != Some(prompt_hash)
             || payload["deadline_at"]
@@ -4637,6 +4651,13 @@ impl Store {
         let Some((role, _task_id, expected_cwd)) = current_invocation else {
             bail!("hook credential or invocation identity is revoked, stale, or no longer running")
         };
+        if context.provider == Provider::Claude && event_name == "PreToolUse" {
+            crate::providers::claude::require_main_probe_authority(
+                &transaction,
+                context,
+                &envelope.payload,
+            )?;
+        }
         if role == "single_agent_reviewer" {
             bail!("Independent Single agent review has been retired.")
         }
@@ -5770,15 +5791,34 @@ impl Store {
     ) -> Result<()> {
         let mut guard = self.lock()?;
         let connection = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let attempt: Option<String> = connection.query_row(
-            "SELECT g.attempt_id FROM sessions s JOIN role_generations g ON g.id=s.role_generation_id WHERE s.id=?1",
-            [session_id], |row| row.get(0),
+        // The service's check record is independent of the session identity
+        // being revalidated. Losing its contract marker must fail closed.
+        let attempt: Option<(String,bool)> = connection.query_row(
+            "SELECT g.attempt_id,g.role='single_agent' AND (
+                EXISTS(SELECT 1 FROM controls c WHERE c.attempt_id=g.attempt_id
+                  AND c.kind='main_checkout_verify' AND json_extract(c.payload_json,'$.local_writer_check')=1)
+                OR EXISTS(SELECT 1 FROM capabilities cap WHERE cap.config_hash=s.capability_key
+                  AND cap.role='single_agent' AND cap.mode='main_checkout'
+                  AND json_type(cap.proof_json,'$.direct_writer_contract') IS NOT NULL)
+                OR CASE WHEN json_valid(s.capability_identity_json)
+                    THEN json_type(s.capability_identity_json,'$.security_policy.direct_writer_contract') IS NOT NULL
+                    ELSE 0 END)
+             FROM sessions s JOIN role_generations g ON g.id=s.role_generation_id WHERE s.id=?1",
+            [session_id], |row| Ok((row.get(0)?,row.get(1)?)),
         ).optional()?;
-        if let Some(attempt) = attempt {
+        if let Some((attempt, direct_writer)) = attempt {
             if !crate::workflow::task_access::can_advance_in(&connection, &attempt)? {
                 bail!("The task's access changed before launch. Refresh the task and review its permissions.")
             }
             crate::workflow::require_supported_attempt_execution(&connection, &attempt)?;
+            if direct_writer {
+                if dispatch_enabled
+                    .is_some_and(|enabled| !enabled.load(std::sync::atomic::Ordering::SeqCst))
+                {
+                    bail!("The service is stopping and cannot start this writer.")
+                }
+                direct_writer::require_spawn(&connection, session_id, &attempt)?;
+            }
         }
         // Cancellation committed before this transaction wins; after it, cleanup owns the spent invocation.
         let scheduled = crate::recipes::require_schedule_spawn_in(
@@ -15155,6 +15195,7 @@ pub(crate) fn eligible_single_agent_stop(
 fn single_agent_launch_blocker(
     connection: &Connection,
     attempt_id: &str,
+    local_preparation_only: bool,
 ) -> Result<Option<String>> {
     let row: Option<(String, String, String, Option<String>, String, String, bool)> = connection
         .query_row(
@@ -15204,7 +15245,12 @@ fn single_agent_launch_blocker(
                 .into(),
         ));
     }
-    if status != "running" || phase != "agent_execution" || lifecycle != "in_progress" {
+    let (expected_status, expected_attention) = if local_preparation_only {
+        ("held", "paused")
+    } else {
+        ("running", "none")
+    };
+    if status != expected_status || phase != "agent_execution" || lifecycle != "in_progress" {
         return Ok(Some(format!(
             "The run is {status} in {phase}, so its writer cannot launch"
         )));
@@ -15212,7 +15258,7 @@ fn single_agent_launch_blocker(
     if !workspace_ready {
         return Ok(Some("The run's workspace is not ready".into()));
     }
-    if attention != "none" {
+    if attention != expected_attention {
         return Ok(Some(format!("The task is held ({attention})")));
     }
     let checks = [
@@ -15878,6 +15924,16 @@ impl Store {
         let review_delivery_id: Option<String> = None;
         let slot = crate::workflow::single_agent_primary_slot(&connection, attempt_id)?;
         let preset = crate::workflow::run_preset(&connection, attempt_id)?;
+        let local_check = verification
+            && resume_mode.is_none()
+            && connection.query_row(
+                "SELECT EXISTS(SELECT 1 FROM controls WHERE attempt_id=?1
+                AND kind='main_checkout_verify' AND state='native_requested'
+                AND json_extract(payload_json,'$.actor')='single_agent'
+                AND json_type(payload_json,'$.local_writer_check')='true')",
+                [attempt_id],
+                |row| row.get::<_, bool>(0),
+            )?;
         let resume = match resume_mode {
             Some(mode) => Some(
                 crate::workflow::single_agent_resume_target_for_verification(
@@ -15889,7 +15945,11 @@ impl Store {
                 .map_err(|reason| anyhow!(reason))?,
             ),
             None => {
-                if let Some(reason) = single_agent_launch_blocker(&connection, attempt_id)? {
+                let prepared =
+                    local_check && direct_writer::preparing_only(&connection, attempt_id)?;
+                if let Some(reason) =
+                    single_agent_launch_blocker(&connection, attempt_id, prepared)?
+                {
                     bail!("{reason}")
                 }
                 None
@@ -15986,13 +16046,15 @@ impl Store {
             bail!("This release compiles a different Single agent policy than the run bound; request rework under current authority")
         }
         let resumed_session = resume.as_ref().map(|target| target.session_id.as_str());
-        if !session_capacity_available(
-            &connection,
-            &provider.to_string(),
-            false,
-            resumed_session,
-            None,
-        )? {
+        if !local_check
+            && !session_capacity_available(
+                &connection,
+                &provider.to_string(),
+                false,
+                resumed_session,
+                None,
+            )?
+        {
             return Err(RoleLaunchCapacityError.into());
         }
         drop(connection);
@@ -16350,6 +16412,15 @@ impl Store {
         launch: &crate::providers::SingleAgentLaunch,
     ) -> Result<()> {
         self.require_execution_unheld("Single agent launch reservations")?;
+        if context.verification
+            && launch
+                .identity
+                .security_policy
+                .get("direct_writer_contract")
+                .is_some()
+        {
+            bail!("This writer needs a local folder check. No model request was sent.")
+        }
         self.check_checkout_preparation(launch.identity.security_policy.get("checkout_scope"))?;
         let capability_key = context.capability_key_for(&launch.identity)?;
         let now = Utc::now().to_rfc3339();
@@ -16390,7 +16461,8 @@ impl Store {
         if context.review_delivery_id.is_some() || !context.purpose.is_writer() {
             bail!("Reader and reviewer execution has been retired.")
         }
-        if let Some(reason) = single_agent_launch_blocker(&transaction, &context.attempt_id)? {
+        if let Some(reason) = single_agent_launch_blocker(&transaction, &context.attempt_id, false)?
+        {
             bail!("{reason}")
         }
         let bound: bool = transaction.query_row(
@@ -22171,6 +22243,9 @@ fn require_capability_proof_contract_in(
     key: &str,
     proof: &serde_json::Value,
 ) -> Result<serde_json::Value> {
+    if proof.get("direct_writer_contract").is_some() {
+        return direct_writer::require_proof(connection, key, proof);
+    }
     let contract = QualificationContract::from_record(proof).map_err(anyhow::Error::msg)?;
     if (contract == QualificationContract::FunctionalV2 || proof.get("config_hash").is_some())
         && proof["config_hash"].as_str() != Some(key)
@@ -22194,6 +22269,12 @@ fn require_capability_proof_contract_in(
     let expected = if proof["mode"] == "main_checkout" && proof["actor"] == "single_agent" {
         let _: crate::providers::SingleAgentNativeIdentity =
             serde_json::from_value(identity.clone())?;
+        if identity["security_policy"]
+            .get("direct_writer_contract")
+            .is_some()
+        {
+            bail!("This writer requires the current local folder check")
+        }
         crate::providers::main_checkout_capability_key("single_agent", &proof["scope"], &identity)?
     } else {
         crate::providers::capability_identity_key(&serde_json::from_value(identity.clone())?)?

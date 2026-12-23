@@ -1133,6 +1133,12 @@ private extension DesktopRequest {
             }
         case "extend_review_budget": return task && advanced && state == "review_budget_extended"
         case "verify_main_checkout":
+            if command.fields["role"] == nil && command["publish_functional"].flag {
+                guard detail["local_writer_check"].flag, detail["probe_id"].present, detail["max_turns"] == 0,
+                      detail["writer_admission"].has("id", "core_key", "version", "contract"),
+                      detail["task_id"] == command["task_id"], detail["actor_settings"]["profile_revision_id"].present
+                else { return false }
+            }
             return task && state == "main_verification_requested" && version == command["expected_version"]
                 && detail["actor"] == (command.fields["role"] ?? "single_agent") && !detail["authorization"].isNull
                 && detail["publish_functional"].flag == command["publish_functional"].flag
@@ -2656,7 +2662,7 @@ final class DesktopModel: ObservableObject {
     let awayHistory = AwayHistory()
     @Published var preparation: TaskPreparation?
     @Published var queuedFolderChecks: [String: TaskPreparation] = [:]
-    var preparingCreation: (DesktopIdentity, String, String, Bool)?
+    var preparingCreation: (origin: DesktopIdentity, project: String, task: String, selection: J, fullAccess: Bool)?
     @Published var folderReview: TicketFolderReview?
     @Published var pendingTeamRole: (project: String, role: String, configuration: J)?
     @Published private(set) var state: J = .null {
@@ -4750,7 +4756,7 @@ final class DesktopModel: ObservableObject {
                             guard self.matchesWriter(review, in: self.state), let run = self.preparation else {
                                 throw DesktopError.stale
                             }
-                            let local = try await inspectWriterProbe(control.writer, model: self, fullAccess: run.fullAccess)
+                            let local = try await inspectWriterProbe(control.writer, model: self, fullAccess: run.fullAccess, main: run.main)
                             guard local.issue == nil, local.installationKey == control.inspection.installationKey,
                                   local.version == control.inspection.version else {
                                 guard self.matchesWriter(review, in: self.state) else { throw DesktopError.stale }
@@ -5182,6 +5188,12 @@ final class DesktopModel: ObservableObject {
             }
         case "workflow" where body["command"]["kind"] == "verify_main_checkout":
             let task = state.row("tasks", body["command"]["task_id"].text)
+            if result["detail"]["local_writer_check"].flag {
+                let profile = task["workflow"]["selected_profile_revision"]
+                let settings = result["detail"]["actor_settings"]
+                guard task["workflow"]["family"] == "single_agent", profile["id"] == settings["profile_revision_id"],
+                      settings.matches(profile, "provider", "model", "effort") else { return false }
+            }
             return result["detail"]["authorization"] == task["workflow"]["checkout_scope"]
         default: return true
         }

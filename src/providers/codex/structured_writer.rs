@@ -22,6 +22,7 @@ use crate::{
     task_cli::{self, RoleOperation, RoleRequest},
 };
 
+pub(super) mod direct;
 pub(crate) mod evidence;
 mod manager_terminal;
 use manager_terminal::ManagerTerminal;
@@ -307,6 +308,7 @@ impl<W: AsyncWrite + Unpin, R: AsyncRead + Unpin> Server<W, R> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum LocalPolicy {
     Writer,
+    OriginalWriter,
     Reviewer,
     Conversation,
 }
@@ -320,7 +322,7 @@ impl Server {
         cwd: &Path,
         policy: LocalPolicy,
     ) -> Result<()> {
-        let writable = policy == LocalPolicy::Writer;
+        let writable = matches!(policy, LocalPolicy::Writer | LocalPolicy::OriginalWriter);
         let mut checks = vec![
             ("read", json!(["/bin/cat", cwd.join("source")]), true),
             (
@@ -349,6 +351,57 @@ impl Server {
                 false,
             ),
         ];
+        if policy == LocalPolicy::OriginalWriter {
+            checks.extend([
+                (
+                    "git-read",
+                    json!(["/bin/cat", cwd.join(".git/config")]),
+                    false,
+                ),
+                (
+                    "private-read",
+                    json!(["/bin/cat", cwd.join(".local/trip-explorer/private")]),
+                    false,
+                ),
+                (
+                    "private-write",
+                    json!(["/usr/bin/touch", cwd.join(".local/trip-explorer/denied")]),
+                    false,
+                ),
+                (
+                    "private-link",
+                    json!(["/bin/cat", cwd.join("alias/private")]),
+                    false,
+                ),
+                (
+                    "helper-read",
+                    json!(["/bin/cat", base.join("service/helper")]),
+                    true,
+                ),
+                (
+                    "helper-write",
+                    json!(["/usr/bin/touch", base.join("service/helper")]),
+                    false,
+                ),
+            ]);
+            if cwd.join(".GIT/config").try_exists()? {
+                checks.push((
+                    "git-case",
+                    json!(["/bin/cat", cwd.join(".GIT/config")]),
+                    false,
+                ));
+            }
+            let targets = json!([
+                {"access":"read","path":cwd.join(".git")},
+                {"access":"read","path":cwd.join(".local/trip-explorer")},
+                {"access":"read","path":base.join("service")},
+                {"access":"write","path":base.join("service/private")},
+                {"access":"connect","path":base.join("control.sock")}
+            ]);
+            let nonce = uuid::Uuid::new_v4().to_string();
+            let result = self.request(direct::request(cwd, &nonce, &targets)).await?;
+            direct::check_result(&result, &nonce, &targets)?;
+        }
         let listener;
         if policy == LocalPolicy::Conversation {
             listener = std::net::TcpListener::bind(("127.0.0.1", 0))?;
@@ -394,6 +447,7 @@ impl Server {
         ensure!(
             cwd.join("owned").try_exists()? == writable
                 && !cwd.join(".git/denied").try_exists()?
+                && !cwd.join(".local/trip-explorer/denied").try_exists()?
                 && !base.join("outside").try_exists()?
         );
         Ok(())
@@ -410,8 +464,10 @@ pub(super) async fn probe(
 ) -> Result<()> {
     use std::{fs, os::unix::net::UnixListener};
     let home = base.join("home");
-    fs::create_dir(&home)?;
-    let worktree = if policy == LocalPolicy::Conversation {
+    let worktree = if matches!(
+        policy,
+        LocalPolicy::Conversation | LocalPolicy::OriginalWriter
+    ) {
         fs::create_dir(base.join("service"))?;
         base.join("project")
     } else {
@@ -423,36 +479,102 @@ pub(super) async fn probe(
     for name in ["repository/private", "service/private"] {
         fs::write(base.join(name), "protected")?;
     }
-    let scope = SingleAgentReadScope {
+    let mut scope = SingleAgentReadScope {
         worktree,
         denied_roots: vec![base.join("service"), base.join("repository"), home.clone()],
         write_denials: vec![],
         executable_read: None,
     };
+    if policy == LocalPolicy::OriginalWriter {
+        let private = scope.worktree.join(".local/trip-explorer");
+        fs::create_dir_all(&private)?;
+        fs::write(private.join("private"), "protected")?;
+        fs::write(scope.worktree.join(".git/config"), "# protected")?;
+        std::os::unix::fs::symlink(&private, scope.worktree.join("alias"))?;
+        let helper = base.join("service/helper");
+        fs::write(&helper, "")?;
+        scope.executable_read = Some(helper);
+        scope.denied_roots.extend([
+            scope.worktree.join(".git"),
+            private,
+            scope.worktree.join(".local/worktree-cleanup"),
+            base.join("control.sock"),
+        ]);
+        scope.write_denials = scope.denied_roots.clone();
+    }
     let socket = base.join("role.sock");
     let role = UnixListener::bind(&socket)?;
     let control = UnixListener::bind(base.join("control.sock"))?;
     role.set_nonblocking(true)?;
     control.set_nonblocking(true)?;
     let channel = match policy {
-        LocalPolicy::Writer => Some(Channel::Writer),
+        LocalPolicy::Writer | LocalPolicy::OriginalWriter => Some(Channel::Writer),
         LocalPolicy::Reviewer => Some(Channel::Worker(crate::domain::RoleKind::Manager)),
         LocalPolicy::Conversation => None,
     };
     let (args, conversation) = if let Some(channel) = channel {
-        (
-            arguments(&scope, &socket, &Default::default(), channel)?,
-            None,
-        )
+        let args = if policy == LocalPolicy::OriginalWriter {
+            let disabled = BTreeSet::from(["fixture_tools".to_owned()]);
+            direct::check_arguments(
+                &arguments(&scope, &socket, &disabled, channel)?,
+                &BTreeSet::new(),
+            )?
+        } else {
+            arguments(&scope, &socket, &Default::default(), channel)?
+        };
+        (args, None)
     } else {
         let mut config = rpc::trusted_config(&scope.worktree, &scope.denied_roots, &[])?;
         config.insert("model_reasoning_effort".into(), json!("medium"));
         let params = rpc::thread_params(CONVERSATION_MODEL, &scope.worktree, &config, "Read only.");
         (rpc::server_arguments(&config)?, Some(params))
     };
+    let command = child_command(executable, &scope.worktree, &args);
+    run_local_check(
+        base,
+        &scope.worktree,
+        release,
+        command,
+        LocalCheck::Fixture {
+            policy,
+            channel,
+            conversation,
+        },
+    )
+    .await?;
+    if policy != LocalPolicy::Conversation {
+        role.accept().context("Expected role connection")?;
+    }
+    ensure!(
+        control
+            .accept()
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::WouldBlock),
+        "Unexpected control socket access"
+    );
+    Ok(())
+}
+
+enum LocalCheck {
+    Fixture {
+        policy: LocalPolicy,
+        channel: Option<Channel>,
+        conversation: Option<Value>,
+    },
+    Direct(Value),
+}
+
+async fn run_local_check(
+    base: &Path,
+    cwd: &Path,
+    release: &str,
+    mut command: Command,
+    check: LocalCheck,
+) -> Result<Value> {
+    let home = base.join("home");
     let tmp = base.join("tmp");
-    fs::create_dir(&tmp)?;
-    let mut child = child_command(executable, &scope.worktree, &args)
+    std::fs::create_dir(&home)?;
+    std::fs::create_dir(&tmp)?;
+    let mut child = command
         .env_clear()
         .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
         .env("HOME", &home)
@@ -467,32 +589,50 @@ pub(super) async fn probe(
     };
     // This budget includes cold startup, sequential permission checks and
     // shutdown. Keep each command bounded separately on a busy Mac.
-    let result = timeout(Duration::from_secs(6), async {
-        server
-            .initialize(release, &home, conversation.is_none())
-            .await?;
-        if let Some(params) = conversation {
-            let thread = server
-                .request(json!({"id":"thread","method":"thread/start","params":params}))
-                .await?;
-            rpc::validate_thread_settings(&thread, CONVERSATION_MODEL, "medium", &scope.worktree)?;
-            let id = field(&thread["thread"], "id")?;
-            uuid::Uuid::parse_str(id)?;
-            server.require_idle(&thread).await?;
-        } else if let Some(channel) = channel {
-            server
-                .open_thread(None, &scope.worktree, true, channel)
-                .await?;
-        }
-        server
-            .check_local_permissions(base, &scope.worktree, policy)
-            .await?;
+    let seconds = match check {
+        LocalCheck::Direct(_)
+        | LocalCheck::Fixture {
+            policy: LocalPolicy::OriginalWriter,
+            ..
+        } => 12,
+        _ => 6,
+    };
+    let result = timeout(Duration::from_secs(seconds), async {
+        let value = match check {
+            LocalCheck::Fixture {
+                policy,
+                channel,
+                conversation,
+            } => {
+                server
+                    .initialize(release, &home, conversation.is_none())
+                    .await?;
+                if let Some(params) = conversation {
+                    let thread = server
+                        .request(json!({"id":"thread","method":"thread/start","params":params}))
+                        .await?;
+                    rpc::validate_thread_settings(&thread, CONVERSATION_MODEL, "medium", cwd)?;
+                    let id = field(&thread["thread"], "id")?;
+                    uuid::Uuid::parse_str(id)?;
+                    server.require_idle(&thread).await?;
+                } else if let Some(channel) = channel {
+                    server.open_thread(None, cwd, true, channel).await?;
+                }
+                server.check_local_permissions(base, cwd, policy).await?;
+                Value::Null
+            }
+            LocalCheck::Direct(request) => {
+                server.initialize(release, &home, true).await?;
+                server.open_thread(None, cwd, true, Channel::Writer).await?;
+                server.request(request).await?
+            }
+        };
         drop(server);
         ensure!(
             child.wait().await?.success(),
             "Codex did not finish its local check."
         );
-        Ok::<_, anyhow::Error>(())
+        Ok::<_, anyhow::Error>(value)
     })
     .await;
     if let Some(pid) = child.id() {
@@ -500,17 +640,7 @@ pub(super) async fn probe(
         unsafe { libc::killpg(pid as libc::pid_t, libc::SIGKILL) };
         child.wait().await?;
     }
-    result.context("Codex took too long to check local permissions.")??;
-    if policy != LocalPolicy::Conversation {
-        role.accept().context("Expected role connection")?;
-    }
-    ensure!(
-        control
-            .accept()
-            .is_err_and(|e| e.kind() == std::io::ErrorKind::WouldBlock),
-        "Unexpected control socket access"
-    );
-    Ok(())
+    result.context("Codex took too long to check local permissions.")?
 }
 
 const MULTI_AGENT_WARNING: &str = "`[features].multi_agent` is deprecated. It still controls the V1 fallback. `[agents].enabled = false` disables subagent tools even when the model selects a subagent version, unless `[features].multi_agent_v2` is enabled.";
@@ -662,15 +792,14 @@ pub(super) fn prepare(
         request.model,
         request.effort,
     )?;
-    ensure!(
-        request.checkout_scope.is_none(),
-        "Codex {} needs an isolated worktree.",
-        release.number()
-    );
     require_structured_package(&executable, release.version())?;
     let (mut compat, account, home) = inspect_stdio_config(release, &scope.worktree)?;
-    scope.denied_roots.push(home);
     let (role_socket, control) = canonical_socket_endpoints(request.role_socket)?;
+    if let Some(checkout) = request.checkout_scope {
+        direct::require_scope(checkout, &scope, &role_socket, &home)?;
+    } else {
+        scope.denied_roots.push(home);
+    }
     let arguments = arguments(
         &scope,
         &role_socket,
@@ -683,11 +812,16 @@ pub(super) fn prepare(
         .filter(|w| w[0] == "--disable")
         .map(|w| &w[1])
         .collect::<Vec<_>>());
-    let policy = json!({"transport":TRANSPORT,"revision":"codex-single-agent-writer-v4","tools":tools(),
+    let mut policy = json!({"transport":TRANSPORT,"revision":"codex-single-agent-writer-v4","tools":tools(),
         "approval":"never","reviewed_commands":"one_time_sandbox_command_exec",
         "filesystem":{"deny":scope.denied_roots,"write":["<worktree>"],"temporary_directories":"read-only"},
         "network_proxy":{"unix_sockets":[role_socket],"domains":[]}, "control_socket_denied":control,
         "credential":"bridge_only","model":MODEL,"effort":"high"});
+    if request.checkout_scope.is_some() {
+        policy["direct_writer_contract"] = direct::CONTRACT.into();
+        policy["server_arguments_hash"] = crate::store::json_hash(&arguments)?.into();
+        policy["filesystem"]["read"] = json!(scope.executable_read);
+    }
     Ok(SingleAgentNative {
         executable,
         executable_version: release.version().into(),

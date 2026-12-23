@@ -7,6 +7,7 @@ Read the current implementation and only the guides relevant to the task.
 
 | Area | Guide |
 | --- | --- |
+| Product promises, user journeys and regression checks | [Product requirements](PRD.md) |
 | Scope, completion verification, Git identity/authority, completion-driven waits | [Engineering workflow](docs/ENGINEERING_WORKFLOW.md) |
 | Rust implementation/tests, general code quality, Swift client rules, deslop | [Coding standards](docs/CODING_STANDARDS.md) |
 | Product architecture and design decisions | [Research and plan](RESEARCH_AND_PLAN.md) |
@@ -21,6 +22,8 @@ Read the current implementation and only the guides relevant to the task.
 
 All engineering tasks follow [Engineering workflow](docs/ENGINEERING_WORKFLOW.md)
 and the applicable [Coding standards](docs/CODING_STANDARDS.md).
+Check affected [product requirements](PRD.md) before changing behavior and
+verify the corresponding user journeys before reporting completion.
 Completion requires verifying the actual requested behavior, separately from build success.
 
 Keep test coverage moderate. Run failures and related cases during repairs.

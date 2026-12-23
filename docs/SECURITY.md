@@ -538,9 +538,13 @@ old evidence does not qualify a selected task checkout.
 
 ## Trusted task checkouts
 
-**Original folder** (Main checkout) requires a compatible TRIP team.
-The Mac app requires **Separate workspace** (Isolated worktree) for Single
-agent tasks. Earlier direct-access records retain their original constraints.
+**Original folder** (Main checkout) requires a [compatible writer or team](PROVIDER_COMPATIBILITY.md#where-agents-can-work).
+The app binds a Single agent check to the approved writer and its current
+project admission. Its local test creates an exclusive temporary file, removes
+its name and verifies read and write access through the open file. It checks
+that the operating system denies access to the protected targets present
+in this folder. An interrupted or inconclusive test grants no access.
+Earlier direct-access records retain their original constraints.
 Main authorization binds the
 canonical checkout, physical repository identity, mode and effective writer
 policy to that task. Existing records default to Isolated worktree. Placement,

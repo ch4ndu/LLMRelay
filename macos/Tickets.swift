@@ -156,12 +156,10 @@ private struct TicketWorkflow: Equatable {
         }
     }
 
-    func selection(creating: Bool) -> J {
-        var value: J = ["family": single ? "single_agent" : "trip"]
+    var selection: J {
+        var value: J = ["family": single ? "single_agent" : "trip",
+                        "workspace_mode": main ? "main_checkout" : "isolated_worktree"]
         if allowParallel && !main { value["allow_parallel"] = true }
-        if !creating || !single || main {
-            value["workspace_mode"] = main ? "main_checkout" : "isolated_worktree"
-        }
         if single {
             value["execution_config_revision_id"] = .string(configuration)
             value["profile_revision_id"] = .string(profile)
@@ -185,9 +183,8 @@ private struct TicketWorkflow: Equatable {
         return TicketRole(row["current_revision"])
     }
 
-    var workspaceIssue: String? { single && main ? singleAgentWorkspaceIssue : nil }
-
     func issue(_ execution: J) -> String? {
+        if main && allowParallel { return "Choose Separate workspace to run alongside another task." }
         guard single else { return execution.tripReady ? nil : "Finish project setup to use a TRIP team." }
         guard hasReadyWriter(execution), !configurationRow(execution).isNull, !profile.isEmpty,
               writer(execution)?.complete == true, writerChoice == nil else {
@@ -395,8 +392,9 @@ struct TicketQueueState {
         case "scheduler.dependency_incomplete": return ("Waiting for another task", .dependencies)
         case "scheduler.checkout_authorization_stale": return ("Review folder access in Workflow", .workflow)
         case "scheduler.task_access_stale": return ("Full access no longer matches. Revoke it and review the task settings.", nil)
-        case "scheduler.main_checkout_pending": return ("Verify original folder access", nil)
-        case "scheduler.queue_paused": return ("Waiting for you to start", nil)
+        case "scheduler.main_checkout_pending":
+            return (task["workflow"]["queued_checkout_actor"].present ? "Folder check queued" : "Verify original folder access", nil)
+        case "scheduler.queue_paused": return (task.mainCheckout ? "Waiting for Automatic starts" : "Waiting for you to start", nil)
         case "scheduler.run_paused": return ("Automatic starts paused", nil)
         case "scheduler.start_limit": return ("Automatic start limit reached", nil)
         case "scheduler.failure_limit": return ("Too many tasks failed in a row", nil)
@@ -405,7 +403,7 @@ struct TicketQueueState {
         case "scheduler.original_queue_wait":
             let message = decision["primary_blocker"]["message"].text
             return (message.isEmpty ? "Waiting for the earlier task in this folder." : message, nil)
-        case "scheduler.repository_claim_active": return ("Waiting for another run to release this folder", nil)
+        case "scheduler.repository_claim_active": return ("Waiting for another task in this repository to finish", nil)
         case "scheduler.global_capacity_full", "scheduler.manager_capacity_full": return ("Waiting for a free agent", nil)
         case "scheduler.ready_for_admission", "scheduler.awaiting_admission":
             return (task["attention"] == "run_next_requested" ? "Preparing this task" : "Checking whether this task can start", nil)
@@ -827,12 +825,11 @@ private struct TicketDraft: Equatable {
             guard scope.task.editable, scope.task.workspaceCurrent, !scope.execution.isNull else {
                 return "This workflow cannot be changed now. Refresh and check its workspace."
             }
-            if let issue = workflow.workspaceIssue { return issue }
             if let issue = workflow.issue(scope.execution) { return issue }
             if let issue = teamIssue { return issue }
             let initial = TicketWorkflow(task: task, execution: scope.execution)
             if task["lifecycle"] != "ready" && !task.retired && teamInput.isNull &&
-                initial.selection(creating: false) == workflow.selection(creating: false) {
+                initial.selection == workflow.selection {
                 return "No changes to save."
             }
         case .addDependency:
@@ -916,7 +913,7 @@ private struct TicketDraft: Equatable {
                 command["role_overrides"] = choices
                 return TicketRequest(command, queue || preparing ? "Add to queue" : edit.saveLabel, detail)
             }
-            command["selection"] = workflow.selection(creating: true)
+            command["selection"] = workflow.selection
             if !teamInput.isNull { command["selection"]["trip_team"] = teamInput }
             if !source.isNull {
                 let messages = source["messages"].items
@@ -934,7 +931,7 @@ private struct TicketDraft: Equatable {
             let effect = task["lifecycle"] == "ready" ? "\nThis returns the task to Drafts." : ""
             return TicketRequest(command, edit.saveLabel, text + "\n\nKeep the current workflow and role choices." + effect)
         case .workflow:
-            var command = task.taskCommand("set_task_workflow", ["selection": workflow.selection(creating: false)])
+            var command = task.taskCommand("set_task_workflow", ["selection": workflow.selection])
             if !teamInput.isNull { command["selection"]["trip_team"] = teamInput }
             let effect = task["lifecycle"] == "ready" ? "\nThis returns the queued task to Drafts." : ""
             return TicketRequest(command, edit.saveLabel, workflow.summary(execution) + (teamInput.isNull ? "" : teamSummary) + effect, route: .workflow)
@@ -1860,7 +1857,7 @@ private struct TicketEditor: View {
             Text("You can save a draft. Finish or stop the current checks before queueing it.")
                 .fixedSize(horizontal: false, vertical: true)
         }
-        if !blank && !locked, let reason = issue, reason != draft.workflow.workspaceIssue {
+        if !blank && !locked, let reason = issue {
             HStack {
                 Text(verbatim: reason).foregroundColor(studio.colors.bad).fixedSize(horizontal: false, vertical: true)
                 if !referenceError.isEmpty { Button("Check again") { reload += 1 } }
@@ -2105,30 +2102,11 @@ private struct TicketEditor: View {
             }
             Text(draft.workflow.single ? "One agent makes the change." : "The team plans, edits and reviews the work.")
                 .foregroundColor(studio.muted)
-            Label(draft.workflow.main ? "Original folder" : "Separate workspace",
-                  systemImage: draft.workflow.main ? "folder" : "arrow.triangle.branch")
-            if !draft.workflow.main && draft.workflow.allowParallel {
-                Text("Can run alongside another task").foregroundColor(studio.muted)
-            }
             StudioDisclosure("Task settings", isExpanded: $editingOptions) {
                 VStack(alignment: .leading, spacing: studio.gap) { workflowOptions }
             }
         }
-        if currentWorkflowReady && !editingOptions {
-            if let issue = compatibilityIssue {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text(verbatim: issue).foregroundColor(studio.colors.bad).fixedSize(horizontal: false, vertical: true)
-                    Button("Check again") { retryInspection += 1 }
-                    Button("Project setup") { model.openProjectSetup() }
-                }
-            } else if inspected != inspectionKey {
-                Text("Checking tools on this Mac… No credits used.").foregroundColor(.secondary)
-            } else if draft.workflow.main {
-                Text("Agents can edit uncommitted changes. Stopping leaves edits in place.").foregroundColor(studio.colors.warning)
-            } else {
-                Text("Your original folder stays unchanged.").foregroundColor(.secondary)
-            }
-        }
+        workspaceOptions
     }
 
     private var workflowSwitch: some View {
@@ -2137,11 +2115,8 @@ private struct TicketEditor: View {
                   (single ? scope.execution.singleAgentReady : scope.execution.tripReady) else { return }
             draft.workflow.single = single
             fullAccess = false
-            if single {
-                draft.workflow.main = false
-                if !draft.workflow.hasReadyWriter(scope.execution), let pair = scope.execution.readyWriters.first {
-                    draft.workflow.selectWriter(pair, in: scope.execution)
-                }
+            if single, !draft.workflow.hasReadyWriter(scope.execution), let pair = scope.execution.readyWriters.first {
+                draft.workflow.selectWriter(pair, in: scope.execution)
             }
         })) {
             Text("Single agent").tag(true)
@@ -2154,6 +2129,7 @@ private struct TicketEditor: View {
             workflowSwitch
         }
         workflowOptions
+        workspaceOptions
     }
 
     @ViewBuilder private var workflowOptions: some View {
@@ -2162,7 +2138,6 @@ private struct TicketEditor: View {
                 Button("Use the verified agent") {
                     fullAccess = false
                     draft.workflow.single = true
-                    draft.workflow.main = false
                     draft.workflow.selectWriter(pair, in: scope.execution)
                 }
             }
@@ -2181,37 +2156,33 @@ private struct TicketEditor: View {
             TaskTeamPicker(model: model, defaults: draft.teamDefaults,
                            roles: $draft.roles, reference: $draft.teamPreset)
         }
-        if currentWorkflowReady { workspaceOptions }
     }
 
     @ViewBuilder private var workspaceOptions: some View {
+        let unavailable = originalFolderIssue
         VStack(alignment: .leading, spacing: 5) {
             Text("Where to work").font(.headline)
-            if draft.workflow.single && !draft.workflow.main {
-                Text("Single agent uses a separate copy.").foregroundColor(.secondary)
-            } else if let reason = originalFolderIssue, !draft.workflow.main {
-                HStack {
-                    Text("Separate workspace required")
-                    DesktopHelp("Why a separate workspace?", reason)
+            Picker("Where to work", selection: Binding(get: { draft.workflow.main }, set: { main in
+                guard !main || originalFolderIssue == nil else { return }
+                draft.workflow.main = main
+                if main {
+                    draft.workflow.allowParallel = false
+                    fullAccess = false
                 }
-            } else {
-                Picker("Where to work", selection: Binding(get: { draft.workflow.main }, set: { main in
-                    draft.workflow.main = main
-                    if main { draft.workflow.allowParallel = false }
-                })) {
-                    Text("Original folder").tag(true).disabled(inspected != inspectionKey || originalFolderIssue != nil)
-                    Text("Separate workspace").tag(false)
-                }.labelsHidden()
+            })) {
+                Text("Original folder").tag(true).disabled(unavailable != nil)
+                Text("Separate workspace").tag(false)
+            }.labelsHidden().pickerStyle(.segmented)
+            if let unavailable, compatibilityIssue == nil {
+                Label(unavailable, systemImage: "info.circle").fixedSize(horizontal: false, vertical: true)
+                    .font(.callout).foregroundColor(.secondary)
             }
             if !draft.workflow.main {
                 Toggle("Allow this task to run alongside another task", isOn: $draft.workflow.allowParallel)
             }
         }
         workspaceSummary
-        if let issue = draft.workflow.workspaceIssue {
-            Label(issue, systemImage: "exclamationmark.triangle").fixedSize(horizontal: false, vertical: true)
-            Button("Use separate workspace") { draft.workflow.main = false }
-        } else if !plannedProfiles.isEmpty {
+        if !plannedProfiles.isEmpty {
             if let issue = compatibilityIssue {
                 VStack(alignment: .leading, spacing: 6) {
                     Label(issue, systemImage: "exclamationmark.triangle.fill")
@@ -2220,11 +2191,6 @@ private struct TicketEditor: View {
                         .help("Check the installed tools again. This does not download compatibility updates.")
                     Button("Project setup") { model.openProjectSetup() }
                 }
-                if draft.workflow.main && providerIssue(main: false) == nil {
-                    Button("Use separate workspace") { draft.workflow.main = false }
-                }
-            } else if inspected != inspectionKey {
-                Text("Checking installed tools… No model calls.").font(.caption).foregroundColor(.secondary)
             }
         }
     }
@@ -2235,19 +2201,23 @@ private struct TicketEditor: View {
             $0.id != draft.task.id && $0["project_id"].text == project.id && !$0.finished &&
                 (!$0["active_attempt"].isNull || $0["lifecycle"] == "ready")
         }
-        let automatic = fullAccess && fullAccessIssue == nil
-            ? "Approving access lets this task start automatically."
-            : (project["queue_paused"].flag ? "Manual starts." : "Automatic starts.")
+        let automatic: String
+        if draft.workflow.main && project["queue_paused"].flag {
+            automatic = "Switch to Automatic on the board to start original folder tasks."
+        } else if fullAccess && fullAccessIssue == nil {
+            automatic = "Approving access lets this task start automatically."
+        } else {
+            automatic = project["queue_paused"].flag ? "Manual starts." : "Automatic starts."
+        }
         return VStack(alignment: .leading, spacing: 5) {
             Label(project["repository_path"].text, systemImage: "folder").lineLimit(2).truncationMode(.middle)
                 .textSelection(.enabled)
-            if draft.workflow.workspaceIssue != nil {
-                Text("Your description and agent stay the same when you switch workspaces.")
-            } else if draft.workflow.main {
-                Text("The agent can edit these files, including changes you haven’t committed. Stopping leaves edits in place.")
+            if draft.workflow.main {
+                Text(originalFolderWarning)
+                Text("This task waits for other tasks to finish. To run another task alongside it, choose Separate workspace and allow parallel work on that task.")
                 if !folderSummary.isEmpty { Text(verbatim: folderSummary).font(.caption) }
             } else {
-                Text("Starts from commit \(project["base_revision"].text.prefix(10)). Local edits stay in the original folder.")
+                Text("AgentPane creates a workspace from commit \(project["base_revision"].text.prefix(10)). Local edits stay in the original folder.")
             }
             if draft.workflow.allowParallel {
                 Label("May run in parallel when capacity is available. " + automatic, systemImage: "square.stack")
@@ -2279,7 +2249,7 @@ private struct TicketEditor: View {
     }
 
     private var compatibilityIssue: String? {
-        draft.workflow.workspaceIssue ?? providerIssue(main: draft.workflow.main) ?? changedTool
+        providerIssue(main: draft.workflow.main) ?? changedTool
     }
 
     // A saved setup can outlive the executable it checked. Keep the text
@@ -2318,9 +2288,11 @@ private struct TicketEditor: View {
     }
 
     private var originalFolderIssue: String? {
-        guard !draft.workflow.single, inspected == inspectionKey, !inspectionFailed,
-              providerIssue(main: false) == nil else { return nil }
-        return providerIssue(main: true)
+        guard currentWorkflowReady, plannedProfiles.count == (draft.workflow.single ? 1 : ticketRoles.count) else {
+            return "Choose a verified agent or a complete TRIP team to check original folder access."
+        }
+        guard inspected == inspectionKey else { return "Checking installed tools on this Mac… No credits used." }
+        return providerIssue(main: true) ?? changedTool
     }
 
     private func providerIssue(main: Bool) -> String? {
@@ -2417,7 +2389,7 @@ private struct TicketEditor: View {
     }
 
     private func submit(_ value: TicketDraft, in current: TicketScope, queue: Bool) {
-        guard current.current, value.issue(current) == nil, !queue || value.workflow.workspaceIssue == nil,
+        guard current.current, value.issue(current) == nil,
               (value.edit != .create && value.edit != .workflow) || value.workflow.issue(current.execution) == nil else {
             model.showError("The task settings changed. Review this draft before continuing.")
             return
@@ -2429,7 +2401,7 @@ private struct TicketEditor: View {
                                     queue: queue && !preparing, preparing: preparing && !reviewAccess)
         current.submit(request, form: value.form, saveForAccessReview: reviewAccess) { result in
             if preparing || (queue && result["state"] == "profile_pending") {
-                model.prepareCreatedTask(result["entity_id"].text, fullAccess: reviewAccess)
+                model.prepareCreatedTask(result["entity_id"].text, selection: value.workflow.selection, fullAccess: reviewAccess)
             }
             finish(result)
         }
@@ -2887,6 +2859,7 @@ private struct TicketCheckout: View {
         task.workspaceCurrent && checkout["task_id"].text == task.id && checkout["project_id"].text == scope.project.id &&
             checkout["workspace_mode"] == "main_checkout" && checkout["selection_revision"] == workflow["selection_revision"] &&
             checkout["repository_identity"] == scope.project["repository_identity"] &&
+            checkout["checkout_root"] == scope.project["repository_path"] &&
             checkout["checkout_root"].text.hasPrefix("/") && checkout["checkout_root"] != "/" &&
             ["scope_hash", "selection_hash", "configuration_hash", "writer_policy_hash", "repository_identity"].allSatisfy {
                 !checkout[$0].text.isEmpty
@@ -2894,7 +2867,7 @@ private struct TicketCheckout: View {
     }
 
     private var canPrepare: Bool {
-        scope.queueState.canPrepare && (!task.mainCheckout || scopeValid) && scope.model.pending == nil
+        !task.mainCheckout && scope.queueState.canPrepare && scope.model.pending == nil
     }
 
     private let prepareLabel = "Prepare this task only"
@@ -2966,10 +2939,6 @@ private struct TicketCheckout: View {
         }
         if let run = scope.model.preparation, run.taskID == task.id && task["lifecycle"] == "backlog" {
             Text("This task stays saved while AgentPane checks access.")
-        } else if task.single && task.mainCheckout {
-            Text(singleAgentWorkspaceIssue)
-            Button("Change workspace…") { edit(.workflow) }
-                .desktopAction(.primary).disabled(!task.editable || scope.execution.isNull)
         } else if state.needsPreparation {
             preparationChoices
         } else if task["lifecycle"] == "backlog" {
@@ -3004,8 +2973,7 @@ private struct TicketCheckout: View {
             return
         }
         let command = task.taskCommand("control", ["action": "run_next"])
-        let folder = task.mainCheckout ? "Use the authorized folder \(checkout["checkout_root"].text)." : "Create a separate workspace."
-        let detail = "\(folder) Prepare only this task, then pause. The queue stays in Manual. Choose Continue in Decisions to run the agent and use provider quota."
+        let detail = "Create a separate workspace. Prepare only this task, then pause. The queue stays in Manual. Choose Continue in Decisions to run the agent and use provider quota."
         scope.submit(TicketRequest(command, prepareLabel, detail))
     }
 
@@ -3015,11 +2983,13 @@ private struct TicketCheckout: View {
             if task.mainCheckout {
                 if scopeValid {
                     Text(verbatim: checkout["checkout_root"].text).textSelection(.enabled)
-                    Text("The agent can edit files here, including uncommitted changes. Cancelling leaves edits in place. Accepting doesn’t commit or merge them.")
-                    if !task.single && task["lifecycle"] == "backlog" {
-                        Text("AgentPane will ask before testing the team in this folder. Checks can use provider quota.")
+                    Text(originalFolderWarning)
+                    if task["lifecycle"] == "backlog" {
+                        Text(task.single
+                             ? "You’ll review a local folder access check before the agent starts work."
+                             : "AgentPane will ask before testing the team in this folder. Checks can use provider quota.")
                     }
-                    if task.editable && !task.single {
+                    if task.editable {
                         Button("Review separate workspace option") { edit(.workflow) }.disabled(scope.execution.isNull)
                     }
                 } else { Text("Can’t verify the original folder. Check the project path and this task’s agent, then refresh.") }
@@ -3029,18 +2999,17 @@ private struct TicketCheckout: View {
                     }
                 }
                 if workflow["checkout_authorized"].flag && scopeValid {
-                    Text("This task can use the approved folder with the current file permissions.").font(.callout)
-                } else if task["lifecycle"] == "ready" && !task.single {
+                    Text("You approved this folder for this task. AgentPane checks access before work starts.").font(.callout)
+                } else if task["lifecycle"] == "ready" {
                     Text("In Workflow, save the workspace choice to return this task to Drafts for authorization.")
                 }
-                if !task.single && !task.retired && task["lifecycle"].oneOf("ready", "in_progress") {
-                    if scope.model.queuedFolderChecks[task.id] != nil {
-                        Text("Access checks are queued. They’ll continue when it’s this task’s turn.")
-                    } else if scope.model.preparation?.taskID != task.id && workflow["checkout_authorized"].flag {
-                        if task["lifecycle"] == "ready" || task["active_attempt"]["phase"] == "planning" {
-                            Button("Check team access…") { scope.model.beginFolderPreparation() }
-                                .disabled(scope.model.preparation != nil || scope.model.pending != nil || scope.model.busy)
-                        }
+                if !task.retired && scopeValid && workflow["checkout_authorized"].flag && task["lifecycle"].oneOf("ready", "in_progress") {
+                    if scope.model.queuedFolderChecks[task.id] != nil || workflow["queued_checkout_actor"].present {
+                        Text("Access checks are queued. They’ll run when starts are Automatic and it’s this task’s turn.")
+                    } else if scope.model.preparation?.taskID != task.id &&
+                                (task["lifecycle"] == "ready" || (!task.single && task["active_attempt"]["phase"] == "planning")) {
+                        Button(task.single ? "Check agent access…" : "Check team access…") { scope.model.beginFolderPreparation() }
+                            .disabled(scope.model.preparation != nil || scope.model.pending != nil || scope.model.busy || scope.model.readOnly)
                     }
                 }
             }

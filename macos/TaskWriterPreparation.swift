@@ -1,14 +1,12 @@
 import Foundation
 
-// Even legacy direct writers need independently reviewed OS evidence. Only TRIP
-// can publish its own original-folder checks from the Mac app.
-let singleAgentWorkspaceIssue = "Choose Separate workspace for Single agent. AgentPane can’t verify this agent’s access to the original folder on its own."
-
 typealias WriterInspection = (version: String, installationKey: String, issue: String?)
 
 @MainActor
 func nextWriterPreparation(_ scope: PreparationScope, model: DesktopModel) async throws -> PreparationStep {
-    try await writerPreparation(scope) { try await inspectWriterProbe($0, model: model, fullAccess: scope.fullAccess) }
+    try await writerPreparation(scope) {
+        try await inspectWriterProbe($0, model: model, fullAccess: scope.fullAccess, main: scope.main)
+    }
 }
 
 private let writerChanged = "The agent or settings changed. Reopen Project setup to review your choices."
@@ -33,7 +31,7 @@ private extension PreparationScope {
             !task["archived"].flag && task["active_attempt"].isNull &&
             selection["family"] == "single_agent" && selection["preset"] == "single_agent" &&
             selection["reviewer_profile_revision_id"].isNull && selection["run"].isNull &&
-            selection["workspace_mode"] == "isolated_worktree" &&
+            selection["workspace_mode"].text == (main ? "main_checkout" : "isolated_worktree") &&
             task["workspace_mode"] == selection["workspace_mode"] &&
             selection["execution_config_revision_id"].text == configuration &&
             selection["profile_revision_id"].text == profile
@@ -43,9 +41,7 @@ private extension PreparationScope {
 @MainActor
 func writerPreparation(_ scope: PreparationScope,
                        inspect: @MainActor (J) async throws -> WriterInspection) async throws -> PreparationStep {
-    guard !scope.main, scope.task["workflow"]["workspace_mode"] != "main_checkout" else {
-        return .blocked(singleAgentWorkspaceIssue)
-    }
+    guard !scope.main || (!scope.projectSetup && !scope.fullAccess) else { return .blocked(writerChanged) }
     guard let execution = WriterScope.validatedExecution(scope.state, projectID: scope.project.id) else {
         return .blocked("Refresh the project to load its agent settings.")
     }

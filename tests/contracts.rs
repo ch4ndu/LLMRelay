@@ -38314,14 +38314,14 @@ fn task_access_rechecks_the_grant_before_answering_a_writer_request() -> anyhow:
     }));
     let channel = single_agent_channel(&fixture, &context);
     let actor = PermissionActor::single_agent(&fixture.store, &channel)?;
-    let begin = |nonce: &str| -> anyhow::Result<String> {
+    let begin = |nonce: &str, command: &str| -> anyhow::Result<String> {
         let envelope = HookEnvelope {
             provider: context.provider,
             payload: serde_json::json!({
                 "transport":"codex_app_server_v4", "hook_event_name":"PermissionRequest",
                 "session_id":native, "cwd":context.workspace, "turn_id":"turn", "tool_use_id":nonce,
                 "hook_invocation_nonce":nonce, "tool_name":"exec_command",
-                "tool_input":{"command":"/usr/bin/true","cwd":context.workspace}
+                "tool_input":{"command":command,"cwd":context.workspace}
             }),
         };
         fixture.store.save_single_agent_hook_event(
@@ -38346,19 +38346,24 @@ fn task_access_rechecks_the_grant_before_answering_a_writer_request() -> anyhow:
             .unwrap()
             .map(|response| response_behavior(&response).to_owned())
     };
-    let first = begin("first")?;
+    // Both spellings are ordinary in-sandbox commands under the same grant.
+    // This exercises permission delivery only. No build command is executed.
+    let first = begin("first", "cargo build --locked --bin agentpane")?;
     assert_eq!(consume(&first, "first").as_deref(), Some("allow"));
     assert_eq!(mark_response_delivered(&fixture.store, "first")?, 1);
     assert_eq!(consume(&first, "first").as_deref(), Some("deny"));
 
-    let pending = begin("second")?;
+    let stable = begin("stable", "cargo +stable build --locked --bin agentpane")?;
+    assert_eq!(consume(&stable, "stable").as_deref(), Some("allow"));
+    assert_eq!(mark_response_delivered(&fixture.store, "stable")?, 1);
+    let pending = begin("second", "cargo +stable build --locked --bin agentpane")?;
     fixture.assert_scalar(
         &format!(
-            "SELECT COUNT(*) FROM audit_events WHERE entity_id IN ('{first}','{pending}')
+            "SELECT COUNT(*) FROM audit_events WHERE entity_id IN ('{first}','{stable}','{pending}')
              AND event_code='permission.task_access.approved'
              AND json_extract(detail_json,'$.grant_id')='grant-writer'"
         ),
-        2_i64,
+        3_i64,
     );
     app.execute_human_command(&HumanCommand::RevokeTaskAccess {
         operation_id: "revoke-writer".into(),
@@ -42520,8 +42525,14 @@ fn taskdeck_editing_a_ready_trip_task_requires_review_even_with_verified_roles()
         .is_none());
 }
 
+#[test]
+fn original_queue_waits_for_an_opted_in_separate_task_and_preserves_local_files() {
+    exercise_original_queue_handoff(OriginalHandoff::Parallel);
+}
+
 enum OriginalHandoff {
     Accepted,
+    Parallel,
     Changed,
     Cancelled,
 }
@@ -42529,6 +42540,12 @@ enum OriginalHandoff {
 fn exercise_original_queue_handoff(handoff: OriginalHandoff) {
     let (fixture, repository) = single_agent_fixture("original-queue");
     let setup = admitted_single_agent_project(&fixture, &repository);
+    if matches!(handoff, OriginalHandoff::Parallel) {
+        std::fs::write(repository.join("staged.txt"), b"index").unwrap();
+        run(&repository, &["add", "staged.txt"]);
+        std::fs::write(repository.join("staged.txt"), b"working").unwrap();
+        std::fs::write(repository.join("notes.txt"), b"private draft").unwrap();
+    }
     let paths = instance_paths(&fixture);
     std::fs::write(&paths.database, b"synthetic instance database").unwrap();
     let _control_listener = std::os::unix::net::UnixListener::bind(&paths.control_socket).unwrap();
@@ -42625,6 +42642,45 @@ fn exercise_original_queue_handoff(handoff: OriginalHandoff) {
     let plan = claim().unwrap();
     assert_eq!(plan.task_id, first.entity_id);
     assert!(claim().is_none());
+    let parallel = matches!(handoff, OriginalHandoff::Parallel).then(|| {
+        assert_eq!(plan.workspace_path, repository);
+        let (task, version) = single_agent_task(&fixture, &setup);
+        let selected = workflow_command(
+            &fixture,
+            serde_json::json!({
+                "kind":"set_task_workflow","operation_id":"explicit-parallel","task_id":task,
+                "expected_version":version,"selection":{"family":"single_agent",
+                "workspace_mode":"isolated_worktree","allow_parallel":true,
+                "execution_config_revision_id":setup.config_id,
+                "profile_revision_id":setup.profile_revision_id,"check_ids":[]}
+            }),
+        )
+        .unwrap();
+        make_ready(&fixture, &task, selected.version.unwrap()).unwrap();
+        let additional = claim().expect("parallel work can start during the original check");
+        assert_eq!(additional.task_id, task);
+        assert_ne!(additional.workspace_path, repository);
+        for name in ["staged.txt", "notes.txt"] {
+            assert!(!additional.workspace_path.join(name).exists());
+        }
+        std::fs::write(additional.workspace_path.join("separate.txt"), b"copy").unwrap();
+        assert!(!repository.join("separate.txt").exists());
+        assert!(claim().is_none());
+        let state = workflow::state(&fixture.store).unwrap();
+        let decision = state
+            .decisions
+            .iter()
+            .find(|row| row.subject.task_id.as_ref() == Some(&next.entity_id))
+            .unwrap();
+        assert_eq!(decision.reason_code, "scheduler.global_capacity_full");
+        let owners = decision.primary_blocker.as_ref().unwrap().evidence["claims"]
+            .as_array()
+            .unwrap();
+        for id in [&first.entity_id, &additional.task_id] {
+            assert!(owners.iter().any(|owner| owner["task_id"] == id.as_str()));
+        }
+        additional
+    });
     fixture.assert_scalar(
         "SELECT COUNT(*) FROM controls WHERE kind='main_checkout_verify'
          AND json_type(payload_json,'$.deadline_at')='text'",
@@ -42672,7 +42728,41 @@ fn exercise_original_queue_handoff(handoff: OriginalHandoff) {
             ))
             .unwrap();
     }
-    if !matches!(handoff, OriginalHandoff::Accepted) {
+    if let Some(additional) = parallel {
+        assert!(
+            claim().is_none(),
+            "the next original must wait for the separate task too"
+        );
+        let state = workflow::state(&fixture.store).unwrap();
+        let decision = state
+            .decisions
+            .iter()
+            .find(|row| row.subject.task_id.as_ref() == Some(&next.entity_id))
+            .unwrap();
+        assert_eq!(decision.reason_code, "scheduler.repository_claim_active");
+        assert_eq!(
+            decision.primary_blocker.as_ref().unwrap().evidence["task_id"],
+            additional.task_id
+        );
+        fixture
+            .connection()
+            .execute_batch(&format!(
+            "UPDATE claims SET state='cancelled',updated_at='{finished}' WHERE attempt_id='{0}';
+             UPDATE attempts SET status='cancelled' WHERE id='{0}';
+             UPDATE tasks SET lifecycle='cancelled' WHERE id='{1}';",
+            additional.attempt_id, additional.task_id,
+        ))
+            .unwrap();
+        assert_eq!(output(&repository, &["show", ":staged.txt"]), "index");
+        assert_eq!(
+            std::fs::read(repository.join("staged.txt")).unwrap(),
+            b"working"
+        );
+        assert_eq!(
+            std::fs::read(repository.join("notes.txt")).unwrap(),
+            b"private draft"
+        );
+    } else if !matches!(handoff, OriginalHandoff::Accepted) {
         std::fs::write(repository.join("fixture.txt"), b"unreviewed change").unwrap();
         let error = scheduler(&fixture, paths.artifacts.clone())
             .claim_next()
@@ -42748,12 +42838,16 @@ fn taskdeck_parallel_work_requires_explicit_selection_and_distinct_checked_out_p
     };
     assert_eq!(limit(1).detail["run_controls"]["active_tasks"], 1);
     assert!(claim().is_none());
-    assert!(workflow::state(&fixture.store)
-        .unwrap()
+    let state = workflow::state(&fixture.store).unwrap();
+    let decision = state
         .decisions
         .iter()
-        .any(|d| d.subject.task_id.as_ref() == Some(&parallel)
-            && d.reason_code == "scheduler.project_capacity_full"));
+        .find(|row| row.subject.task_id.as_ref() == Some(&parallel))
+        .unwrap();
+    assert_eq!(decision.reason_code, "scheduler.project_capacity_full");
+    let owners = &decision.primary_blocker.as_ref().unwrap().evidence["claims"];
+    assert_eq!(owners.as_array().unwrap().len(), 1);
+    assert_eq!(owners[0]["task_id"], first);
     assert_eq!(limit(2).detail["run_controls"]["starts"], 0);
     let additional = claim().unwrap();
     assert_eq!(additional.task_id, parallel);

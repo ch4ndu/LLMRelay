@@ -211,6 +211,9 @@ private struct TaskPage: View {
                 if context.beforeStart && !context.terminal {
                     Label("Task queue", systemImage: "list.number").font(.headline)
                     queueState
+                } else if context.writerAccessFailed && !context.terminal {
+                    Label("The agent couldn’t verify access to the original folder. Open Decisions to cancel this task, then review Project setup before creating a new one.", systemImage: "exclamationmark.triangle")
+                    Button("Open Decisions") { open(.decisions) }.desktopAction(.navigation)
                 } else if context.main && !context.single && context.phase == "planning" && !context.terminal &&
                     (task["workflow"]["completed_checkout_checks"].items.isEmpty == false ||
                         context.matching("controls").contains(where: { $0["kind"] == "main_checkout_verify" })) {
@@ -290,7 +293,7 @@ private struct TaskPage: View {
             if let place = queue.position(ticket.id) {
                 Text("Queue position \(place) of \(queue.waiting.count)").fontWeight(.semibold)
                 if ticket.originalFolder, let occupant = queue.occupying {
-                    Text(verbatim: "Using the original folder · " + occupant.task["title"].text)
+                    Text(verbatim: "Waiting for “\(occupant.task["title"].text)” · " + occupant.location)
                 }
                 if let earlier = queue.earlierTask(for: ticket, decisions: context.decisions) {
                     let snapshot = revision

@@ -64,10 +64,13 @@ struct QueuePreview {
                 reason = "Manual starts · Waiting for “\(dependency["title"].text)” to finish."
             } else if readiness == .manual {
                 reason = task["workspace_mode"] == "main_checkout"
-                    ? "To use the original folder, switch to Automatic. AgentPane checks the task before it starts."
+                    ? originalFolderStartNotice
                     : "Choose Prepare this task only in Task settings or switch the queue to Automatic."
             } else if readiness == .unknown {
                 reason = "Refresh the board to check this task."
+            } else if blocker["code"] == decision["reason_code"],
+                      let wait = Self.workspaceWait(task: task, blocker: blocker, byID: byID) {
+                reason = wait
             } else if decision["reason_code"] == "scheduler.dependency_incomplete",
                       blocker["code"] == decision["reason_code"],
                       let dependency = byID[blocker["evidence"]["task_id"].text] {
@@ -76,6 +79,37 @@ struct QueuePreview {
                 reason = queue.progress.message
             }
             return Entry(task: task, readiness: readiness, reason: reason, agentCheck: check, position: check ? nil : position)
+        }
+    }
+
+    private static func workspaceWait(task: J, blocker: J, byID: [String: J]) -> String? {
+        let evidence = blocker["evidence"]
+        let code = blocker["code"].text
+        switch code {
+        case "scheduler.repository_claim_active":
+            guard let owner = byID[evidence["task_id"].text] else { return nil }
+            let title = owner["title"].text
+            if task["workspace_mode"] == "isolated_worktree" && task["workflow"]["allow_parallel"].flag {
+                return "Waiting for “\(title)” before starting in parallel."
+            }
+            return owner["workspace_mode"] == "main_checkout"
+                ? "Waiting for “\(title)” to release the original folder."
+                : "Waiting for “\(title)” in a separate workspace to finish."
+        case "scheduler.global_capacity_full", "scheduler.project_capacity_full":
+            // A slot can open while another task still owns the original folder.
+            let owners = evidence["claims"].items.compactMap { byID[$0["task_id"].text] }
+            guard !owners.isEmpty else { return nil }
+            let limit = code == "scheduler.project_capacity_full"
+                ? "This project has reached its task limit." : "All task slots are in use."
+            if task["workspace_mode"] == "main_checkout",
+               let owner = owners.first(where: { $0["workspace_mode"] == "main_checkout" }) {
+                let review = owner["lifecycle"] == "awaiting_review" ? " It is ready for review." : ""
+                return "\(limit) “\(owner["title"].text)” still holds the original folder.\(review)"
+            }
+            let names = owners.map { "“\($0["title"].text)”" }.joined(separator: " and ")
+            return "\(limit) \(names) \(owners.count == 1 ? "is" : "are") active in this project."
+        default:
+            return nil
         }
     }
 
@@ -192,7 +226,7 @@ private struct QueueSheet: View {
                             let manual = project["queue_paused"].flag
                             Text(manual ? "Manual · You choose when to start" : "Automatic · Ready tasks can start on their own")
                                 .font(.headline)
-                            Text("Tasks in the original folder run one at a time. The order can change as checks pass and slots open up.")
+                            Text("Original folder tasks need Automatic starts and wait for other tasks to finish. The order can change as checks pass and slots open up.")
                             Text(QueueLimits.status(preview.limits)).fontWeight(.semibold)
                             if limits?.enabled == true {
                                 Text(QueueLimits.counts(preview.limits)).monospacedDigit()
@@ -201,6 +235,7 @@ private struct QueueSheet: View {
                             }
                             Text("Approved agent checks and tasks with Full access can use credits even in Manual mode. Preparing a task alone won’t start it.")
                                 .font(.callout).foregroundColor(studio.muted)
+                            Text(providerPromptNotice).font(.callout).foregroundColor(studio.muted)
                         }.studioCard()
                         if !preview.warnings.isEmpty { usage(preview) }
                         if preview.rows.isEmpty { Text("No tasks are queued. Drafts stay on the board.").font(.headline) }

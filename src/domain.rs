@@ -910,7 +910,10 @@ pub enum WorkflowCommand {
         expected_version: i64,
         #[serde(default)]
         role: Option<RoleKind>,
-        /// Record the result of this one TRIP check from its authenticated report.
+        /// Bind a local Single agent check to the exact admission the user saw.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        writer_admission_id: Option<String>,
+        /// Record a TRIP report or run the local Single agent check.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         publish_functional: bool,
     },

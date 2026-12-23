@@ -8,6 +8,65 @@ async fn local_policy() -> Result<()> {
 }
 
 #[tokio::test]
+#[ignore = "requires Codex 0.179.0 and macOS sandbox, no model turn"]
+async fn original_writer_policy() -> Result<()> {
+    let (executable, version) = providers::executable_and_version(Provider::Codex)?;
+    ensure!(version == "codex-cli 0.179.0", "Expected Codex 0.179.0");
+    check_local_policy(&executable, "0.179.0", LocalPolicy::OriginalWriter).await
+}
+
+#[test]
+fn original_writer_probe_keeps_system_servers_disabled_and_policy_unchanged() {
+    let args = [
+        "app-server",
+        "--stdio",
+        "--strict-config",
+        "--config",
+        "permissions.agentpane_role={}",
+        "--config",
+        "mcp_servers={system_tool={enabled=false},user_tool={enabled=false}}",
+    ]
+    .map(String::from);
+    let local = direct::check_arguments(&args, &BTreeSet::from(["system_tool".into()])).unwrap();
+    assert_eq!(local[..6], args[..6]);
+    let parsed = local[6].parse::<toml::Value>().unwrap();
+    let servers = parsed["mcp_servers"].as_table().unwrap();
+    assert_eq!(servers.len(), 1);
+    assert_eq!(servers["system_tool"]["enabled"].as_bool(), Some(false));
+    assert!(direct::check_arguments(&args[..6], &BTreeSet::new()).is_err());
+}
+
+#[test]
+fn original_writer_needs_a_current_write_and_every_os_denial() {
+    let targets = json!([{"access":"read"},{"access":"connect"}]);
+    let reply = |nonce: &str, denials: Value| {
+        json!({"exitCode":0, "stderr":"", "stdout": json!({
+            "read_write_nonce":nonce, "denials":denials
+        }).to_string()})
+    };
+    let valid = reply("current", json!([1, 13]));
+    direct::check_result(&valid, "current", &targets).unwrap();
+    let mut warning = valid.clone();
+    warning["stderr"] = "python3: error: couldn't create cache file '/var/folders/aa/bb/T/xcrun_db-q9yB' (errno=Operation not permitted)\n".into();
+    direct::check_result(&warning, "current", &targets).unwrap();
+    warning["stderr"] = "Operation not permitted".into();
+    assert!(direct::check_result(&warning, "current", &targets).is_err());
+    let mut failure = valid.clone();
+    failure["exitCode"] = 1.into();
+    assert!(direct::check_result(&failure, "current", &targets).is_err());
+    assert!(direct::check_result(&valid, "prior", &targets).is_err());
+    for invalid in [
+        json!([]),
+        json!([1]),
+        json!([1, 2]),
+        json!([0, 13]),
+        json!([1, 13, 1]),
+    ] {
+        assert!(direct::check_result(&reply("current", invalid), "current", &targets).is_err());
+    }
+}
+
+#[tokio::test]
 #[ignore = "read-only check on the reviewed Codex release, no model turn or TRIP admission"]
 async fn local_read_only_policy() -> Result<()> {
     check_installed_policy(true).await
@@ -111,17 +170,21 @@ async fn candidate_local_compatibility() -> Result<()> {
 }
 
 async fn check_policy(executable: &Path, release: &str, read_only: bool) -> Result<()> {
+    let policy = if read_only {
+        LocalPolicy::Reviewer
+    } else {
+        LocalPolicy::Writer
+    };
+    check_local_policy(executable, release, policy).await
+}
+
+async fn check_local_policy(executable: &Path, release: &str, policy: LocalPolicy) -> Result<()> {
     fs::create_dir_all(".local")?;
     let base = Path::new(".local").canonicalize()?.join(format!(
         "cw-{}",
         &uuid::Uuid::new_v4().simple().to_string()[..10]
     ));
     fs::create_dir(&base)?;
-    let policy = if read_only {
-        LocalPolicy::Reviewer
-    } else {
-        LocalPolicy::Writer
-    };
     let outcome = probe(&base, executable, release, policy).await;
     fs::remove_dir_all(&base)?;
     outcome
