@@ -169,6 +169,24 @@ December 19. Confirm the installed versions again before starting.
   the exact versions and independently review the evidence before enabling
   the role. Follow the [qualification plan](NEXT_MILESTONE_PLAN.md#next-after-the-redesign).
 
+## Claude Single agent writer permissions
+
+In the [Claude Code 2.1.356 checks](provider-qualification-20261011.md#claude-code-21356-on-apple-silicon),
+all 16 writer requests had a [native resolution](SECURITY.md#observed-native-resolution-and-notification-identity).
+None needed user input afterward. The two approvals delivered through
+AgentPane were for the TRIP Implementer.
+
+- [ ] **Report permission outcomes.** Show total requests, native resolutions,
+  decisions delivered through AgentPane, requests still awaiting input,
+  uncertain deliveries and persistent grants. Count a pending request as
+  awaiting input only if it has no native resolution.
+- [ ] **Verify writer approvals and denials through AgentPane.** In a
+  disposable workspace, choose **Allow once…** for a write to one test
+  file and **Deny…** for a write to another. Confirm that AgentPane
+  delivered both decisions. Check that the first file has the expected
+  contents, the second file is absent and no permission rule persists.
+  Reuse an existing qualification turn when possible.
+
 ## macOS service startup
 
 The [startup check](BUILDING.md#requirements-and-verification) runs during
