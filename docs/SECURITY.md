@@ -294,6 +294,26 @@ when it is located beneath a temporary directory. This prevents a temporary
 host location from making sibling repositories or service data writable.
 Earlier implementer proofs without this restriction require fresh verification.
 
+## Separate chat
+
+Only the authenticated desktop can manage stored chats. The service
+refuses new launches and keyboard input because it cannot confirm the
+current conversation and account in the interactive terminal. A chat
+has a separate process record, output journal and limit. Its contents
+cannot authorize a task action.
+
+The tested Claude CLI and its children run with restrictions on access
+to AgentPane data and control sockets. Do not assume private access to
+the chosen folder. The protection warning covers possible access to
+task files and shared Git data. Original folder work and chat cannot
+share overlapping folders. Close the chat before Apply or Undo. An
+unverified exit keeps the reservation.
+
+Saved output may include echoed text. A pause or quota gap cannot be
+recovered from the app. Copies and backups can outlast deletion of a
+recording. Chat text stays out of task context and project memory.
+See [Chats and recordings](OPERATIONS.md#chats-and-recordings).
+
 ## Claude terminal permissions
 
 The original six-role profile uses Claude Code `2.1.289 (Claude
@@ -346,8 +366,7 @@ Local checks grant no signed compatibility update or project admission.
 Each TRIP role requires separate coverage. Matching a profile makes it
 eligible for verification. The service still requires evidence for the exact
 executable, model, effort, role and policy. Use **Project settings → Setup** to check the
-team. Review remaining access on a draft under **Task settings → Prepare
-and queue…**. Claude's `default` permission mode is
+team. Review remaining access on a draft under **Task settings → Queue task…**. Claude's `default` permission mode is
 displayed as Manual for managed role sessions. You decide whether to grant
 permission for an Implementer’s requests. For a read-only Claude role, you can choose
 **Allow once** only for one direct `role report`, `role context --index`, or
@@ -486,7 +505,8 @@ The disabled feature list participates in the capability identity. Codex 0.170.0
 
 ## Database restore confidentiality and authority
 
-AgentPane checks its SQLite application ID (`APNE`) and schema version 2. A matching version alone cannot identify an AgentPane
+AgentPane checks its SQLite application ID (`APNE`) and schema version 4. A matching
+version alone cannot identify an AgentPane
 database. Startup and restore reject incompatible databases. [Start fresh](OPERATIONS.md#start-fresh-and-retained-data)
 requires a verified shutdown. Keep preserves the previous database, drafts
 and backups. Delete requires a second confirmation for the exact verified
@@ -619,13 +639,26 @@ more work.
 
 ## Local transport compatibility gate
 
-Protocol generation 3 and feature declarations supplement authentication.
+Protocol generation 4 and feature declarations supplement authentication.
 AgentPane uses private local sockets. An incompatible request is refused before
 the service dispatches the operation.
 The control socket admits the OS peer and checks managed-process ancestry before
 reading Hello. A compatible declaration cannot elevate a role process to human
 authority or replace exact attachment bindings and input leases. The separate
 role-agent socket keeps its existing contract.
+
+## Saved ideas and starting a task
+
+Unsent drafts stay in the Mac app's local journal. Saving writes only the
+selected ideas to the service. A batch is atomic. Each conversion consumes
+one reviewed idea version and creates a draft. After a lost reply, check
+the saved result before proceeding. Recovery never repeats the next step
+of an interrupted Start.
+
+**Start** requests one task in a separate workspace. It grants no tool
+permission. The scheduler rechecks the task, dependencies, workspace,
+available places and project settings before claiming it. The request
+and claim cannot both win a race with a successful withdrawal.
 
 ## Recipe and schedule authority
 

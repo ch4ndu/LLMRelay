@@ -22,7 +22,7 @@ use tokio::sync::watch;
 
 // Bounds apply to JSON payload bytes; the newline is framing.
 pub(crate) const MAX_CONTROL_REQUEST_BYTES: usize = 1024 * 1024;
-const MAX_CONTROL_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+pub(crate) const MAX_CONTROL_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 // Healthy attachment polling occurs every 50 ms. This deadline leaves ample
 // scheduling room while ensuring a silent authenticated peer cannot retain a
 // live route or input lease indefinitely.
@@ -1046,6 +1046,14 @@ async fn run_connection_operation<T: Send + 'static>(
     Ok(outcome)
 }
 
+pub(crate) struct DesktopPeer<'a>(&'a PeerProcessIdentity);
+
+impl DesktopPeer<'_> {
+    pub(crate) fn identity(&self) -> &PeerProcessIdentity {
+        self.0
+    }
+}
+
 async fn desktop_frame(
     app: &Application,
     connection: &mut ConnectionState,
@@ -1059,7 +1067,12 @@ async fn desktop_frame(
             connection.native_peer(app)?;
             check_desktop_identity(app, &instance_key, &request.incarnation)?;
             let incarnation = request.incarnation.clone();
-            let response = crate::server::desktop::dispatch(app, &features, request);
+            let response = crate::server::desktop::authenticated(
+                app,
+                &features,
+                request,
+                DesktopPeer(&connection.peer_identity),
+            );
             Ok((instance_key, incarnation, response))
         })
         .await??;
@@ -2640,24 +2653,52 @@ mod tests {
             setup["waiting"],
             "This team needs a check before the task can start."
         );
-        assert_eq!(setup["next"], "Prepare and queue");
+        assert_eq!(setup["next"], "Queue task");
 
-        app.store.lock()?.execute(
-            "INSERT INTO trip_project_state(project_id,readiness,reason,detected_installation,
-                workflow_id,package_version,upstream_source_hash,overlay_hash,updated_at)
-             VALUES('project','ready','fixture','compatible',?1,?2,?3,?4,'2026-01-02')",
-            params![
-                trip::WORKFLOW_ID,
-                trip::PACKAGE_VERSION,
-                trip::source_hash(),
-                trip::overlay_hash()
-            ],
-        )?;
+        {
+            let mut db = app.store.lock()?;
+            let tx = db.transaction()?;
+            let config = serde_json::json!({
+                "verification": {"focused": ["Check fixture"], "broad": [], "cleanup": []}
+            });
+            tx.execute(
+                "INSERT INTO trip_project_state(project_id,readiness,reason,detected_installation,
+                    active_config_revision_id,workflow_id,package_version,upstream_source_hash,overlay_hash,updated_at)
+                 VALUES('project','ready','fixture','compatible','config',?1,?2,?3,?4,'2026-01-02')",
+                params![
+                    trip::WORKFLOW_ID,
+                    trip::PACKAGE_VERSION,
+                    trip::source_hash(),
+                    trip::overlay_hash()
+                ],
+            )?;
+            tx.execute(
+                "INSERT INTO trip_config_revisions(id,project_id,revision,state,config_json,adapters_json,
+                    preflight_json,verification_json,source_hash,overlay_hash,configuration_hash,created_at,activated_at)
+                 SELECT active_config_revision_id,project_id,1,'activated',?1,'{}','[]',json_extract(?1,'$.verification'),
+                    upstream_source_hash,overlay_hash,?2,updated_at,updated_at
+                 FROM trip_project_state WHERE project_id='project'",
+                params![config.to_string(), crate::store::json_hash(&config)?],
+            )?;
+            tx.execute_batch(
+                "UPDATE projects SET settings_json=json_set(settings_json,'$.trip_config_revision_id','config')
+                 WHERE id='project';
+                 INSERT INTO trip_verification_checks(id,project_id,config_revision_id,check_key,category,
+                    command_kind,executable,arguments_json,cwd,timeout_seconds,acceptance_rows_json,
+                    relevant_inputs_json,invalidation_json,original_text)
+                 VALUES('check','project','config','focused_1','focused','structured_argv',
+                    '/usr/bin/true','[]','.',30,'[]','[]','{}','Check fixture');",
+            )?;
+            crate::workflow::project_setup::pin_default_trip(&tx, "draft", "2026-01-02")?;
+            tx.commit()?;
+        }
         let missing_roles = draft()?;
-        assert!(missing_roles["waiting"]
-            .as_str()
-            .unwrap()
-            .contains("0 of six team members are set. Open the task, choose a team preset and select Prepare and queue."));
+        assert!(
+            missing_roles["waiting"].as_str().is_some_and(|message| message.contains(
+                "0 of six team members are set. Open the task, choose a team preset and select Queue task."
+            )),
+            "{missing_roles}"
+        );
         assert!(missing_roles["next"].is_null());
 
         app.store.lock()?.execute_batch(
@@ -2668,7 +2709,7 @@ mod tests {
                 '2026-01-02' FROM roles;",
         )?;
         let eligible = draft()?;
-        assert!(eligible["waiting"].is_null());
+        assert!(eligible["waiting"].is_null(), "{eligible}");
         assert_eq!(eligible["next"], "Queue task");
         std::fs::remove_dir(&app.paths.socket_dir)?;
         std::fs::remove_dir_all(root)?;
@@ -2857,6 +2898,152 @@ mod tests {
             let after = client.request(&state).await?.result;
             assert_eq!(after["body"]["projects"][0]["version"], 2);
             assert_eq!(after["body"]["projects"][0]["queue_paused"], true);
+            let chat_operation = uuid::Uuid::new_v4().to_string();
+            let chat = |path: &str, body: serde_json::Value| ControlRequest::Desktop {
+                instance_key: key.clone(),
+                request: DesktopRequest {
+                    incarnation: boot.into(),
+                    method: "POST".into(),
+                    path: path.into(),
+                    body,
+                },
+            };
+            let set_limits = |id: &str, limit: i64| {
+                chat(
+                    "/api/chat/command",
+                    serde_json::json!({
+                        "kind":"limits","operation_id":id,"expected_version":1,
+                        "open_limit":limit,"per_chat_bytes":1048576,"total_bytes":2097152,"trim_key":null
+                    }),
+                )
+            };
+            for _ in 0..2 {
+                let response = client
+                    .request(&set_limits(&chat_operation, 2))
+                    .await?
+                    .result;
+                assert_eq!(response["status"], 200);
+                let receipt = &response["body"]["result"];
+                assert_eq!(receipt["operation_id"], chat_operation);
+                assert_eq!(receipt["entity_kind"], "chat_settings");
+                assert_eq!(receipt["version"], 2);
+                assert_eq!(receipt["state"], "saved");
+            }
+            let stale = uuid::Uuid::new_v4().to_string();
+            let open = uuid::Uuid::new_v4().to_string();
+            let denied = chat(
+                "/api/chat/command",
+                serde_json::json!({
+                    "kind":"open","operation_id":open,"expected_version":2,"title":"Personal",
+                    "project_id":null,"project_review":null,"keyboard_requested":false,
+                    "path":"/private-example","allow_limited":false
+                }),
+            );
+            for (request, id, unknown) in [
+                (set_limits(&chat_operation, 3), &chat_operation, true),
+                (set_limits(&stale, 3), &stale, false),
+                (denied, &open, false),
+            ] {
+                let response = client.request(&request).await?.result;
+                assert_eq!(response["status"], 409);
+                let body = &response["body"];
+                assert_eq!(body["operation_id"], id.as_str());
+                assert_eq!(body["outcome_unknown"], unknown);
+                assert!(body.get("terminal_refusal").is_none());
+                assert!(!body["error"].as_str().unwrap().contains("/private-example"));
+            }
+            let relink = chat(
+                "/api/chat/command",
+                serde_json::json!({
+                    "kind":"open","operation_id":uuid::Uuid::new_v4(),"expected_version":2,
+                    "title":"Reviewed project","project_id":"project","path":null,
+                    "project_review":{"version":2,"repository_path":"/tmp/project",
+                       "repository_identity":"control-g14-project","display_name":"project"},
+                    "allow_limited":true,"keyboard_requested":false
+                }),
+            );
+            app.store.lock()?.execute("UPDATE projects SET repository_path='/tmp/relinked',version=version+1 WHERE id='project'", [])?;
+            let refused = client.request(&relink).await?.result;
+            assert_eq!(refused["status"], 409);
+            assert_eq!(refused["body"]["outcome_unknown"], false);
+            assert!(refused["body"]["error"]
+                .as_str()
+                .unwrap()
+                .contains("folder changed"));
+            let snapshot = client.request(&state).await?.result;
+            assert_eq!(snapshot["body"]["chat"]["open_limit"], 2);
+            assert_eq!(snapshot["body"]["chat"]["version"], 2);
+            assert_eq!(snapshot["body"]["chat"]["rows"], serde_json::json!([]));
+            app.store.lock()?.execute_batch(
+                "INSERT INTO chats(id,epoch,title,folder,folder_key,boot,state,reason,used_bytes,dropped_bytes,gaps,frame_count)
+                 VALUES('recording','epoch','Personal','/synthetic','key','boot','closed','Done',4,3,1,2);
+                 INSERT INTO chat_output(chat_id,offset,bytes) VALUES('recording',0,x'6162'),('recording',5,x'6364');"
+            )?;
+            let read = |cursor: i64| {
+                chat(
+                    "/api/chat/read",
+                    serde_json::json!({
+                        "chat_id":"recording","epoch":"epoch","mode":"recording","cursor":cursor
+                    }),
+                )
+            };
+            for (cursor, next, data, gap, more) in
+                [(0, 2, "YWI=", false, true), (2, 7, "Y2Q=", true, false)]
+            {
+                let response = client.request(&read(cursor)).await?.result;
+                assert_eq!(response["status"], 200);
+                assert_eq!(
+                    response["body"],
+                    serde_json::json!({
+                        "chat_id":"recording","epoch":"epoch","cursor":cursor,"next":next,
+                        "data":data,"gap":gap,"more":more
+                    })
+                );
+            }
+            assert_eq!(client.request(&read(0)).await?.result["status"], 200);
+            let before = client.request(&state).await?.result;
+            app.store.lock()?.execute(
+                "UPDATE chats SET gaps=gaps+1,attachment_revision=attachment_revision+1 WHERE id='recording'", []
+            )?;
+            assert_eq!(client.request(&read(2)).await?.result["status"], 409);
+            let refreshed = client.request(&state).await?.result;
+            assert_ne!(before["body"]["revision"], refreshed["body"]["revision"]);
+            let row = &refreshed["body"]["chat"]["rows"][0];
+            assert_eq!(row["attachment_revision"], 1);
+            assert_eq!(row["gaps"], 2);
+            assert_eq!(row["keyboard_available"], false);
+            assert!(row["keyboard_reason"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty()));
+            app.store
+                .lock()?
+                .execute("UPDATE chats SET paused=1 WHERE id='recording'", [])?;
+            let paused = client.request(&state).await?.result;
+            assert_eq!(client.request(&read(0)).await?.result["status"], 200);
+            app.store.lock()?.execute(
+                "UPDATE chats SET dropped_bytes=dropped_bytes+4,gaps=gaps+1 WHERE id='recording'",
+                [],
+            )?;
+            let page = client.request(&read(2)).await?.result;
+            assert_eq!(page["body"]["data"], "Y2Q=");
+            assert_eq!(page["body"]["more"], true);
+            app.store.lock()?.execute(
+                "UPDATE chats SET dropped_bytes=dropped_bytes+3 WHERE id='recording'",
+                [],
+            )?;
+            let tail = client.request(&read(7)).await?.result;
+            assert_eq!(tail["body"]["gap"], true);
+            assert_eq!(tail["body"]["next"], 14);
+            assert_eq!(tail["body"]["more"], false);
+            let telemetry = client.request(&state).await?.result;
+            assert_eq!(paused["body"]["revision"], telemetry["body"]["revision"]);
+            assert_eq!(telemetry["body"]["chat"]["rows"][0]["dropped_bytes"], 10);
+            assert_eq!(client.request(&read(0)).await?.result["status"], 200);
+            app.store.lock()?.execute(
+                "UPDATE chat_output SET bytes=x'7879' WHERE chat_id='recording' AND offset=0",
+                [],
+            )?;
+            assert_eq!(client.request(&read(2)).await?.result["status"], 409);
             Ok::<_, anyhow::Error>(())
         };
         tokio::try_join!(accepted, client)?;
@@ -3061,38 +3248,42 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("Protocol negotiation refused (missing_required_feature)"));
-        let old_generation = async {
-            let (reader, mut writer) = accept_control_stream(&listener).await?.into_split();
-            let mut reader = BufReader::new(reader);
-            let frame = read_control_message(&mut reader, protocol::MAX_DECLARATION_BYTES, "hello")
-                .await?
-                .context("missing client handshake")?;
-            let hello: Hello = serde_json::from_slice(&frame)?;
-            assert_eq!(hello.declaration.generation, 3);
-            let mut descriptor = protocol::Descriptor::new("older".into(), ClientKind::HumanCli);
-            descriptor.generation = 1;
-            write_protocol_response(
-                &mut writer,
-                &serde_json::json!({"ok":true,"descriptor":descriptor}),
-            )
-            .await?;
-            assert!(
-                read_control_message(&mut reader, MAX_CONTROL_REQUEST_BYTES, "request")
-                    .await?
-                    .is_none()
+        for generation in [1, 2, 3] {
+            let old_generation = async {
+                let (reader, mut writer) = accept_control_stream(&listener).await?.into_split();
+                let mut reader = BufReader::new(reader);
+                let frame =
+                    read_control_message(&mut reader, protocol::MAX_DECLARATION_BYTES, "hello")
+                        .await?
+                        .context("missing client handshake")?;
+                let hello: Hello = serde_json::from_slice(&frame)?;
+                assert_eq!(hello.declaration.generation, 4);
+                let mut descriptor =
+                    protocol::Descriptor::new("older".into(), ClientKind::HumanCli);
+                descriptor.generation = generation;
+                write_protocol_response(
+                    &mut writer,
+                    &serde_json::json!({"ok":true,"descriptor":descriptor}),
+                )
+                .await?;
+                assert!(
+                    read_control_message(&mut reader, MAX_CONTROL_REQUEST_BYTES, "request")
+                        .await?
+                        .is_none()
+                );
+                Ok::<_, anyhow::Error>(())
+            };
+            let (sent, refused) = tokio::join!(
+                tokio::time::timeout(std::time::Duration::from_secs(5), old_generation),
+                ControlConnection::connect(socket)
             );
-            Ok::<_, anyhow::Error>(())
-        };
-        let (sent, refused) = tokio::join!(
-            tokio::time::timeout(std::time::Duration::from_secs(5), old_generation),
-            ControlConnection::connect(socket)
-        );
-        sent??;
-        assert!(refused
-            .err()
-            .context("accepted generation one")?
-            .to_string()
-            .contains("incompatible protocol"));
+            sent??;
+            assert!(refused
+                .err()
+                .context("accepted an older generation")?
+                .to_string()
+                .contains("incompatible protocol"));
+        }
         let older_peer = async {
             let (reader, mut writer) = accept_control_stream(&listener).await?.into_split();
             let mut reader = BufReader::new(reader);
@@ -4058,12 +4249,13 @@ mod tests {
             (br#"{"kind":"status"}"#.as_slice(), "missing"),
             (br#"{"kind":"hello","generation":1,"client_kind":"human_cli","required_features":[]}"#.as_slice(), "incompatible_generation"),
             (br#"{"kind":"hello","generation":2,"client_kind":"human_cli","required_features":[]}"#.as_slice(), "incompatible_generation"),
-            (br#"{"kind":"hello","generation":4,"client_kind":"human_cli","required_features":[]}"#.as_slice(), "incompatible_generation"),
-            (br#"{"kind":"hello","generation":3,"client_kind":"human_cli","required_features":["native_desktop_v1","conversation_v1"]}"#.as_slice(), "missing_required_feature"),
+            (br#"{"kind":"hello","generation":3,"client_kind":"human_cli","required_features":[]}"#.as_slice(), "incompatible_generation"),
+            (br#"{"kind":"hello","generation":5,"client_kind":"human_cli","required_features":[]}"#.as_slice(), "incompatible_generation"),
+            (br#"{"kind":"hello","generation":4,"client_kind":"human_cli","required_features":["native_desktop_v1","conversation_v1"]}"#.as_slice(), "missing_required_feature"),
             (br#"{"kind":"hello","generation":0,"client_kind":"human_cli","required_features":[]}"#.as_slice(), "incompatible_generation"),
-            (br#"{"kind":"hello","generation":3,"client_kind":"browser","required_features":[]}"#.as_slice(), "wrong_client_kind"),
-            (br#"{"kind":"hello","generation":3,"client_kind":"human_cli","required_features":["native_provider_supported"]}"#.as_slice(), "missing_required_feature"),
-            (br#"{"kind":"hello","generation":3,"client_kind":"human_cli","required_features":[],"extra":true}"#.as_slice(), "malformed"),
+            (br#"{"kind":"hello","generation":4,"client_kind":"browser","required_features":[]}"#.as_slice(), "wrong_client_kind"),
+            (br#"{"kind":"hello","generation":4,"client_kind":"human_cli","required_features":["native_provider_supported"]}"#.as_slice(), "missing_required_feature"),
+            (br#"{"kind":"hello","generation":4,"client_kind":"human_cli","required_features":[],"extra":true}"#.as_slice(), "malformed"),
         ] {
             let (server, client) = UnixStream::pair().unwrap();
             let (server_reader, mut server_writer) = server.into_split();
@@ -4114,7 +4306,7 @@ mod tests {
         });
         let (client_reader, mut client_writer) = client.into_split();
         let mut client_reader = BufReader::new(client_reader);
-        let hello = b"{\"kind\":\"hello\",\"generation\":3,\"client_kind\":\"human_cli\",\"required_features\":[\"control_requests_v1\"]}\n";
+        let hello = b"{\"kind\":\"hello\",\"generation\":4,\"client_kind\":\"human_cli\",\"required_features\":[\"control_requests_v1\"]}\n";
         client_writer.write_all(hello).await.unwrap();
         let mut response = Vec::new();
         client_reader
@@ -4257,7 +4449,7 @@ mod tests {
         });
         let (client_reader, mut client_writer) = client.into_split();
         let mut client_reader = BufReader::new(client_reader);
-        client_writer.write_all(b"{\"kind\":\"hello\",\"generation\":3,\"client_kind\":\"attachment\",\"required_features\":[\"attachment_v1\"]}\n").await.unwrap();
+        client_writer.write_all(b"{\"kind\":\"hello\",\"generation\":4,\"client_kind\":\"attachment\",\"required_features\":[\"attachment_v1\"]}\n").await.unwrap();
         let mut descriptor = Vec::new();
         client_reader
             .read_until(b'\n', &mut descriptor)

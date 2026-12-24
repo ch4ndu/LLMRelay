@@ -40,7 +40,7 @@ extension WorkspaceTicket {
     var column: BoardColumn {
         switch task["lifecycle"].text {
         case "backlog", "ready": return .todo
-        case "done", "cancelled": return .done
+        case "done", "cancelled", "ended": return .done
         case "awaiting_review":
             let phase = task["active_attempt"]["phase"]
             let run = task["workflow"]["run"]
@@ -114,44 +114,15 @@ struct ProjectBoard: View {
     }
 
     var body: some View {
-        let all = model.workspaceTickets
-        let queue = ProjectQueue(all)
-        VStack(alignment: .leading, spacing: studio.gap) {
-            if model.ticketFilters.queueOnly {
-                upNext(queue)
+        Group {
+            if model.ticketFilters.taskList == .upNext {
+                UpNext(model: model).id(model.taskListScope)
             } else {
-                board(queue, all: all)
+                let all = model.workspaceTickets
+                board(ProjectQueue(all), all: all)
+                    .padding(studio.inset).background(studio.colors.canvas)
             }
-        }
-        .padding(studio.inset)
-        .background(studio.colors.canvas)
-        .reviewTicketFolder(model, project: project)
-    }
-
-    private func upNext(_ queue: ProjectQueue) -> some View {
-        let revision = revision
-        let preview = QueuePreview(model: model, project: project)
-        return ScrollView {
-            VStack(alignment: .leading, spacing: studio.gap) {
-                HStack {
-                    Text("Up next").font(studio.title).accessibilityAddTraits(.isHeader)
-                    Spacer()
-                    Button("Open board") { model.filterWorkspace(project.id) }.desktopAction(.navigation)
-                    QueuePreviewButton(model: model, project: project)
-                        .id([model.state["incarnation"].text, project.id])
-                }
-                Text("Choose Queue to inspect provider usage and change Run limits.")
-                Text(verbatim: preview.summary).foregroundColor(studio.muted)
-                ForEach(queue.waiting) { ticket in
-                    Divider()
-                    Button(ticket.task["title"].text) { model.openBoardTicket(ticket, revision: revision) }
-                        .desktopAction(.navigation)
-                    if let row = preview.rows.first(where: { $0.id == ticket.id }) {
-                        Text(verbatim: row.reason)
-                    }
-                }
-            }.frame(maxWidth: .infinity, alignment: .leading)
-        }
+        }.reviewTicketFolder(model, project: project)
     }
 
     private func board(_ queue: ProjectQueue, all: [WorkspaceTicket]) -> some View {
@@ -208,7 +179,7 @@ struct ProjectBoard: View {
             } else if all.isEmpty && canAddTask {
                 VStack(alignment: .leading, spacing: studio.gap) {
                     Label("Create your first task", systemImage: "square.and.pencil").font(.title2.bold())
-                    Text("Choose New task to describe the change. You can save a draft before you queue it.")
+                    Text("Choose Quick add to describe the change. You can save a draft before you queue it.")
                         .foregroundColor(studio.muted)
                 }.studioCard()
                 Spacer()
@@ -279,10 +250,7 @@ struct ProjectBoard: View {
                 Spacer(minLength: 4)
                 if drafts > 0 {
                     Button("Drafts on this Mac (\(drafts))") {
-                        model.openOverview(.tickets, revision: revision, project: project.id)
-                        if model.page == .tickets && model.projectID == project.id {
-                            model.requestedDraftList = project.id
-                        }
+                        model.openLocalDrafts(project, revision: revision)
                     }.desktopAction(.navigation).help("Open drafts on this Mac")
                 }
                 if !model.workspaceTickets.isEmpty { search }
@@ -305,17 +273,7 @@ struct ProjectBoard: View {
                     WhileAwayButton(model: model)
                     QueuePreviewButton(model: model, project: project)
                         .id([model.state["incarnation"].text, project.id])
-                    Picker("Start queued tasks", selection: Binding(
-                        get: { !project["queue_paused"].flag },
-                        set: { automatic in
-                            if automatic == project["queue_paused"].flag {
-                                model.toggleAutomaticStart(project: project, revision: revision)
-                            }
-                        })) {
-                            Text("Manual").tag(false)
-                            Text("Automatic").tag(true)
-                        }.labelsHidden().pickerStyle(.segmented).frame(width: 194)
-                        .disabled(project.id != model.projectID || model.pending != nil || model.busy || model.readOnly)
+                    QueueStartMode(model: model, owner: project, revision: revision)
                     DesktopHelp("Start queued tasks", "Automatic starts can use credits. This setting applies to current and future tasks in this project. Drafts stay drafts. Manual mode doesn’t stop running work, individual starts, approved checks or tasks with Full access.")
                 }
                 .studioCard()
@@ -434,11 +392,178 @@ struct ProjectBoard: View {
     }
 
     private func progress(_ ticket: WorkspaceTicket) -> String {
+        if model.state.endBlocksWork(ticket.task) || !model.state.startRequest(for: ticket.id).isNull { return ticket.status }
         guard ticket.task["lifecycle"] == "ready" || (ticket.lane == .draft && model.teamAccess(ticket.project).folderChanged) else {
             return ticket.status
         }
         return TicketQueueState(task: ticket.task, project: ticket.project, decisions: model.state["decisions"].items,
                                 access: model.teamAccess(ticket.project)).progress.message
+    }
+}
+
+@MainActor
+private struct QueueStartMode: View {
+    @ObservedObject var model: DesktopModel
+    let owner: J
+    let revision: String
+
+    var body: some View {
+        Picker("Start queued tasks", selection: Binding(
+            get: { !owner["queue_paused"].flag },
+            set: { automatic in
+                if automatic == owner["queue_paused"].flag {
+                    model.toggleAutomaticStart(project: owner, revision: revision)
+                }
+            })) {
+                Text("Manual").tag(false)
+                Text("Automatic").tag(true)
+            }.labelsHidden().pickerStyle(.segmented).frame(width: 194)
+            .disabled(owner.id != model.projectID || owner["archived"].flag || model.pending != nil ||
+                      model.busy || model.readOnly || model.confirmation != nil || !model.storageAvailable)
+    }
+}
+
+@MainActor
+private struct UpNext: View {
+    private struct Selection: Hashable {
+        let project: String
+        var task: String?
+    }
+
+    @ObservedObject var model: DesktopModel
+    @Environment(\.studio) private var studio
+    @State private var selected: Selection?
+
+    var body: some View {
+        let scope = model.workspaceProjectID
+        let projects = model.state["projects"].items.filter { scope.isEmpty || $0.id == scope }
+        let active = selected ?? Selection(project: scope)
+        let owner = projects.first { $0.id == active.project }
+        let preview = owner.map { QueuePreview(model: model, project: $0) }
+        let row = preview?.rows.first { $0.id == active.task }
+        let revision = model.state["revision"].text
+        TaskListSplit {
+            HStack {
+                Text("Up next").font(studio.title).accessibilityAddTraits(.isHeader)
+                Spacer()
+                Button("Open board") { model.filterWorkspace(scope) }.desktopAction(.navigation)
+            }
+            ForEach(projects, id: \.id) { project in
+                let queue = project.id == active.project ? preview : nil
+                let entries = (queue ?? QueuePreview(model: model, project: project)).rows
+                let key = Selection(project: project.id)
+                let mode = project["archived"].flag ? "Archived" : project["queue_paused"].flag ? "Manual" : "Automatic"
+                TaskListRow(title: project["display_name"].text, subtitle: "\(mode) · \(entries.count) queued",
+                            selected: active == key) { selected = key }
+                    .padding(.top, studio.gap).accessibilityHint("Review this project’s queue and limits")
+                ForEach(entries) { entry in
+                    let item = Selection(project: project.id, task: entry.id)
+                    let position = entry.position.map { "#\($0)  " } ?? ""
+                    let status = entry.exception ?? entry.readiness.rawValue
+                    TaskListRow(title: position + entry.task["title"].text, subtitle: status + " · " + entry.reason,
+                                selected: active == item) { selected = item }
+                        .padding(.leading, studio.gap).accessibilityHint("Review this item in \(project["display_name"].text)")
+                }
+            }
+        } detail: {
+            ScrollView {
+                VStack(alignment: .leading, spacing: studio.gap) {
+                    if let owner, let preview {
+                        if let row {
+                            task(row, owner: owner, revision: revision)
+                        } else {
+                            queue(preview, owner: owner, revision: revision)
+                        }
+                    } else if projects.isEmpty {
+                        Text("No projects to show").font(studio.title)
+                        Button("Add project…") { model.addProject() }.desktopAction(.primary).disabled(model.pending != nil)
+                    } else {
+                        Text("Choose a queue or task").font(studio.title)
+                        Text("Choose a project to review starts and limits, or a task to see its place and what’s holding it.")
+                            .foregroundColor(studio.muted)
+                    }
+                }.padding(studio.inset).frame(maxWidth: .infinity, alignment: .leading)
+            }.id(active)
+        }
+        .disabled(!model.terminalOwner.isEmpty)
+        .onChange(of: row?.id) { if $0 == nil { selected = owner.map { Selection(project: $0.id) } } }
+        .onChange(of: owner?.id) { if $0 == nil { selected = nil } }
+    }
+
+    @ViewBuilder private func queue(_ preview: QueuePreview, owner: J, revision: String) -> some View {
+        let origin = model.binding
+        Text(verbatim: owner["display_name"].text).font(studio.title).accessibilityAddTraits(.isHeader)
+        Text(owner["queue_paused"].flag ? "Manual queue" : "Automatic queue").font(.headline)
+        if owner["archived"].flag {
+            Text("Archived project")
+        } else if owner.id == model.workspaceProjectID {
+            Text("Automatic starts affect the whole project and can use credits. Manual keeps existing approvals.")
+            QueueStartMode(model: model, owner: owner, revision: revision)
+            QueuePreviewButton(model: model, project: owner, label: "Queue and run limits")
+        } else {
+            Button("Manage starts and run limits") {
+                guard origin == model.binding, model.state.row("projects", owner.id) == owner,
+                      model.workspaceProjectID.isEmpty, model.ticketFilters.taskList == .upNext else {
+                    model.showError(DesktopError.stale.localizedDescription)
+                    return
+                }
+                model.filterWorkspace(owner.id, section: .upNext)
+            }.desktopAction(.primary)
+        }
+        if preview.rows.isEmpty { Text("No queued tasks.").foregroundColor(studio.muted) }
+        Text(verbatim: preview.summary).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+    }
+
+    @ViewBuilder private func task(_ row: QueuePreview.Entry, owner: J, revision: String) -> some View {
+        let origin = model.binding
+        let mode = owner["queue_paused"].flag ? "Manual" : "Automatic"
+        Text(verbatim: owner["display_name"].text + " · " + mode + " queue").foregroundColor(studio.muted)
+        Text(verbatim: row.task["title"].text).font(studio.title).accessibilityAddTraits(.isHeader)
+        Text(verbatim: row.exception ?? row.readiness.rawValue).font(.headline)
+        Text(verbatim: row.reason).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+        if row.agentCheck {
+            Button("View agent check") {
+                model.openOverview(.decisions, revision: revision, project: owner.id, task: row.id)
+            }.desktopAction(.primary)
+        } else if let ticket = model.workspaceIndex.byProject[owner.id]?.first(where: { $0.id == row.id }) {
+            Text(verbatim: ticket.teamLabel + " · " + ticket.location)
+            if ticket.originalFolder {
+                Text(originalFolderWarning).foregroundColor(studio.colors.warning)
+            } else if row.task["task_access"]["state"] == "active" {
+                Text("Full access can start this task even in Manual mode.")
+            } else if row.task["task_access"]["state"] == "blocked" {
+                Text("Full access is blocked. Open the task to review the grant.")
+            } else if row.prepareOnly {
+                Text("Preparation stops before the agent runs. Choose Continue in Decisions to start.")
+            } else if row.readiness == .manual {
+                Text("Start requests only this task and can use credits. Prepare only creates the workspace and pauses.")
+            }
+            Button("Open task") { model.openBoardTicket(ticket, revision: revision) }.desktopAction(.primary)
+            if let position = row.position, let order = row.task["manual_order"].number,
+               let priority = row.task["priority"].number {
+                Divider()
+                Text("Queue position \(position)").font(.headline)
+                Text(verbatim: "\(priorityLabel(priority)) priority · Order \(order)")
+                Text("Higher priority comes first. Within a priority, smaller order numbers come first. The oldest task wins a tie.")
+                    .foregroundColor(studio.muted)
+                if row.task.canEditQueueOrder && !owner["archived"].flag && !model.state.endBlocksWork(row.task) {
+                    Button("Move earlier or later…") {
+                        guard origin == model.binding, model.ticketFilters.taskList == .upNext,
+                              selected == Selection(project: owner.id, task: row.id),
+                              model.state.row("projects", owner.id) == owner, model.state.row("tasks", row.id) == row.task else {
+                            model.showError(DesktopError.stale.localizedDescription)
+                            return
+                        }
+                        model.openOverview(.tickets, revision: revision, project: owner.id, task: row.id)
+                        if model.page == .tickets && model.task == row.task {
+                            model.taskSettingsDestination = (row.id, row.task["version"], .order)
+                        }
+                    }.desktopAction(.secondary).accessibilityHint("Review the order of \(row.task["title"].text) in task settings")
+                }
+            }
+        } else {
+            Text("This task is unavailable. Refresh to check the queue.").foregroundColor(studio.muted)
+        }
     }
 }
 

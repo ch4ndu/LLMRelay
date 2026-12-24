@@ -20,6 +20,94 @@ private extension J {
     func permits(_ key: String, _ value: J) -> Bool { fields[key] == nil || self[key] == value }
 }
 
+struct StopRecovery: Equatable {
+    let action, record, command, end: J
+}
+
+extension J {
+    fileprivate func matchesDecisionState(_ reviewed: J) -> Bool {
+        if self == reviewed { return true }
+        guard matches(reviewed, "revision", "incarnation"), !self["chat"].isNull, !reviewed["chat"].isNull else { return false }
+        func withoutCounters(_ state: J) -> J {
+            var copy = state
+            copy["chat"]["used_bytes"] = .null
+            copy["chat"]["rows"] = .array(state["chat"]["rows"].items.map { row in
+                var item = row
+                for key in ["used_bytes", "dropped_bytes", "gaps"] { item[key] = .null }
+                return item
+            })
+            return copy
+        }
+        return withoutCounters(self) == withoutCounters(reviewed)
+    }
+
+    func stopRecoveries(for task: J, target: J = .null) -> [StopRecovery] {
+        let latest = task["active_attempt"]["id"]
+        guard latest.present, task.has("id", "project_id"), task["archived"] == false,
+              !task["lifecycle"].oneOf("done", "cancelled", "ended"),
+              task["version"].number != nil, task == row("tasks", task.id) else { return [] }
+        let end = taskEnd(for: task)
+        let held = end?.phase == .held
+        if endBlocksWork(task) {
+            guard held, end?.row["attempt_id"] == latest else { return [] }
+        }
+        // A replan can select a child while its parent's Manager is still stopping.
+        // Only the service's deadline action joins that session to the held task.
+        return self["continuation_actions"].items.compactMap { action -> StopRecovery? in
+            let binding = action["binding"]
+            guard action["kind"].oneOf("retry_graceful_stop", "force_stop_exact_process"),
+                  action["operation"] == action["kind"], action["enabled"].flag, action["owner"] == "human",
+                  binding.has("recovery_id", "session_id", "role_generation_id", "transcript_epoch"),
+                  binding.permits("expected_task_version", task["version"]), binding.permits("task_version", task["version"]),
+                  binding.permits("project_id", task["project_id"]), binding.permits("task_id", task["id"]) else { return nil }
+            let session = row("active_sessions", binding["session_id"].text)
+            let attempt = session["attempt_id"], process = binding["process_identity"]
+            guard session["task_id"] == task["id"], session["setup_operation_id"].isNull, attempt.present,
+                  held || attempt == latest, binding.permits("attempt_id", attempt),
+                  session["status"].oneOf("interrupt_requested", "recovery_required"),
+                  session.matches(binding, "role_generation_id", "transcript_epoch", "process_identity"),
+                  (process["pid"].number ?? 0) > 0,
+                  process.fields["process_group_id"] == nil || (process["process_group_id"].number ?? 0) > 0,
+                  process.has("native_start_marker", "observed_started_at") else { return nil }
+            let records = self["recovery"].items.filter { $0["id"] == binding["recovery_id"] }
+            guard records.count == 1, let record = records.first,
+                  record["state"] == "attention_required", record["detail"]["kind"] == "graceful_stop_deadline",
+                  record["session_id"] == session["id"], record["attempt_id"] == attempt,
+                  record["task_id"].isNull || record["task_id"] == task["id"],
+                  record.fields["actionable"] == nil || record["actionable"].yes,
+                  action.permits("since", record["updated_at"]) else { return nil }
+            let detail = record["detail"]
+            let interrupts = [session, binding, detail].compactMap { $0.fields["interrupt_requested_at"] }
+            guard detail.permits("session_id", session["id"]), detail.permits("attempt_id", attempt),
+                  detail.permits("role_generation_id", session["role_generation_id"]),
+                  detail.permits("transcript_epoch", session["transcript_epoch"]),
+                  detail.permits("process_identity", process),
+                  interrupts.allSatisfy({ $0.present && $0 == interrupts.first }) else { return nil }
+            if target["kind"] == "recovery_record" {
+                guard target["project_id"] == task["project_id"], target["task_id"] == task["id"],
+                      target["attempt_id"] == attempt, target["recovery_id"] == record["id"],
+                      target["session_id"].isNull || target["session_id"] == session["id"],
+                      target["role_generation_id"].isNull || target["role_generation_id"] == session["role_generation_id"],
+                      target["transcript_epoch"].isNull || target["transcript_epoch"] == session["transcript_epoch"] else { return nil }
+            }
+            let command: J = ["kind": action["kind"], "task_id": task["id"], "expected_version": task["version"],
+                              "session_id": session["id"], "role_generation_id": session["role_generation_id"],
+                              "transcript_epoch": session["transcript_epoch"], "process_identity": process]
+            return StopRecovery(action: action, record: record, command: command, end: held ? (end?.row ?? .null) : .null)
+        }
+    }
+
+    func stopRecovery(matching command: J, target: J = .null) -> StopRecovery? {
+        var fields = command.fields
+        fields["operation_id"] = nil
+        let task = row("tasks", command["task_id"].text)
+        let matches = stopRecoveries(for: task, target: target).filter { $0.command == .object(fields) }
+        return matches.count == 1 ? matches.first : nil
+    }
+
+    func matchesStopProcess(_ command: J) -> Bool { stopRecovery(matching: command) != nil }
+}
+
 private extension String {
     var trimmed: String { trimmingCharacters(in: .whitespacesAndNewlines) }
 }
@@ -155,7 +243,7 @@ struct DecisionContext {
     }
     var setupHint: String {
         if !teamAccess.folderChanged, !single, !main, project.hasLocalTeamChecks {
-            return "The project has local checks on file. Choose Prepare and queue in Task settings to check this task’s roles."
+            return "The project has local checks on file. Choose Queue task in Task settings to check this task’s roles."
         }
         return teamAccess.blocked ? teamAccess.hint : teamSetupHint
     }
@@ -184,8 +272,11 @@ struct DecisionContext {
     var failedProbe: Bool {
         run["probe_admission_id"].filled && run["stage_reason"].text.hasPrefix("The probe did not prove the profile:")
     }
-    var terminal: Bool { task["archived"].flag || ["done", "cancelled"].contains(task["lifecycle"].text) }
-    var live: Bool { !terminal && !attempt.id.isEmpty && !["done", "cancelled", "failed"].contains(attempt["status"].text) }
+    var terminal: Bool { task["archived"].flag || task["lifecycle"].oneOf("done", "cancelled", "ended") }
+    var live: Bool {
+        !terminal && !attempt.id.isEmpty && !["done", "cancelled", "failed"].contains(attempt["status"].text) &&
+            !state.endBlocksWork(task)
+    }
     var reviewingResult: Bool {
         guard live, task["lifecycle"] == "awaiting_review" else { return false }
         if single {
@@ -226,7 +317,7 @@ struct DecisionContext {
     var current: Bool {
         model.page == page && model.sessionID == sessionID && model.targetAttentionID == attentionID &&
             model.queueFocus == queueFocus && identity != nil && model.identity == identity && model.target == target &&
-            model.taskID == task.id && model.projectID == project.id && model.state == state
+            model.taskID == task.id && model.projectID == project.id && model.state.matchesDecisionState(state)
     }
 
     func matching(_ list: String) -> [J] {
@@ -305,7 +396,7 @@ struct DecisionContext {
         } else {
             // The overview's session route accepts only running sessions. Keep recorded sessions inspectable.
             model.openOverview(.sessions, revision: state["revision"].text, project: project.id, task: task.id)
-            guard model.page == .sessions, model.identity == identity, model.state == state,
+            guard model.page == .sessions, model.identity == identity, model.state.matchesDecisionState(state),
                   model.taskID == task.id, model.projectID == project.id else { return }
             model.sessionID = id
         }
@@ -340,6 +431,52 @@ struct DecisionContext {
 
     var controls: [J] { matching("controls") }
     var recoveries: [J] { matching("recovery").filter { $0["state"] == "attention_required" } }
+    var heldStops: [StopRecovery] {
+        guard state.taskEnd(for: task)?.phase == .held else { return [] }
+        return state.stopRecoveries(for: task, target: target)
+    }
+
+    func reviewStop(_ stop: StopRecovery) {
+        guard page == .decisions || page == .diagnostics, current, targetMatches, !terminal,
+              task["project_id"] == project["id"], stop.command["task_id"] == task["id"],
+              model.terminalOwner.isEmpty, !stop.end.isNull,
+              state.stopRecovery(matching: stop.command, target: target) == stop else {
+            model.showError(DesktopError.stale.localizedDescription)
+            return
+        }
+        var command = stop.command
+        command["operation_id"] = .string(UUID().uuidString)
+        let force = command["kind"] == "force_stop_exact_process"
+        let effect = force ? "Force stopping this process can interrupt writes and lose unsaved work." : "Ask this process to stop again."
+        let detail = """
+        \(project["display_name"].text) · \(task["title"].text)
+        \(effect) The task stays on hold until exit is verified.
+
+        Task \(task.id) · version \(version.digits)
+        Affected attempt \(stop.record["attempt_id"].text)
+        Recovery record \(stop.record.id)
+        Session \(command["session_id"].text) · generation \(command["role_generation_id"].text)
+        Epoch \(command["transcript_epoch"].text)
+        \(evidenceLines(command["process_identity"]))
+        """
+        model.submit("/api/command", body: command, confirm: force ? "Force stop this process" : "Ask it to stop again", detail: detail)
+    }
+
+    func stopControls(_ stops: [StopRecovery]) -> some View {
+        ForEach(Array(stops.enumerated()), id: \.offset) { item in
+            let stop = item.element
+            let force = stop.command["kind"] == "force_stop_exact_process"
+            let session = state.row("active_sessions", stop.command["session_id"].text)
+            Divider()
+            prose(stop.action["reason"].text)
+            facts("\(session["role"].words) · run \(stop.record["attempt_id"].text)\nSession \(session.id) · PID \(stop.command["process_identity"]["pid"].digits)")
+            Button(force ? "Force stop this process…" : "Ask it to stop again…", role: force ? .destructive : nil) {
+                reviewStop(stop)
+            }.desktopAction(force ? .destructive : .secondary)
+                .disabled(!model.terminalOwner.isEmpty || model.pending != nil || model.busy || model.confirmation != nil)
+        }
+    }
+
     var decisions: [J] {
         state["decisions"].items.filter {
             let subject = $0["subject"]
@@ -450,6 +587,7 @@ struct DecisionContext {
         if target["kind"] == "task" {
             return page == .decisions && attentionID != nil && state.resolves(target)
         }
+        if target["kind"] == "recovery_record" { return state.resolves(target) }
         guard !attempt.id.isEmpty, target["attempt_id"] == attempt["id"] else { return false }
         switch target["kind"].text {
         case "session":
@@ -458,8 +596,6 @@ struct DecisionContext {
         case "attempt":
             return target["phase"] == attempt["phase"] && target["plan_hash"] == attempt["plan_hash"] &&
                 target["candidate_hash"] == attempt["candidate_hash"]
-        case "recovery_record":
-            return target["recovery_id"].filled && recoveries.contains { $0["id"] == target["recovery_id"] }
         default: return false
         }
     }
@@ -478,7 +614,8 @@ struct DecisionContext {
         guard !terminal, !policy.isNull, matches(policy["observed_revision"]),
               policy["control_policy"]["allowed_controls"].includes(name) else { return false }
         if (retired || failedProbe) && !["pause_now", "pause_after_role", "cancel"].contains(name) { return false }
-        if main && task["lifecycle"] == "ready" && name == "run_next" { return false }
+        if name == "run_next" && task["lifecycle"] == "ready" &&
+            (main || !state.startRequest(for: task.id).isNull) { return false }
         if (providerHeld || writerAccessFailed) && ["continue", "run_next", "retry"].contains(name) { return false }
         return true
     }
@@ -580,7 +717,7 @@ struct DecisionContext {
              (request["kind"] == "revoke_task_access" && request["grant_id"] == access["grant_id"]))
         let permitted = page == .decisions || (page == .sessions && request["kind"] == "guidance") ||
             (page == .inbox && queueFocus == nil &&
-                (accessControl || ["human_review", "accept_result", "request_rework"].contains(request["kind"].text)))
+                (accessControl || request["kind"].oneOf("human_review", "accept_result", "request_rework", "add_task_comment")))
         guard permitted, current, targetMatches, !task.id.isEmpty, !project.id.isEmpty, project["id"] == task["project_id"],
               version.number != nil, matches(request), request.permits("expected_version", version),
               !terminal || request["kind"] == "add_task_comment" else {
@@ -781,7 +918,11 @@ struct DecisionsView: View {
                 Spacer()
                 let status = task["lifecycle"] == "backlog" ? "Draft" : task["lifecycle"].words.capitalized
                 VStack(alignment: .trailing) {
-                    StudioBadge(task["active_attempt"]["progression"].acceptanceLabel ?? status)
+                    if let end = model.state.taskEnd(for: task), end.hasIntent {
+                        StudioBadge(end.phase.label)
+                    } else {
+                        StudioBadge(task["active_attempt"]["progression"].acceptanceLabel ?? status)
+                    }
                     Text(verbatim: task.id).font(.caption.monospaced()).foregroundColor(studio.muted)
                 }
                 Image(systemName: "chevron.right").foregroundColor(studio.muted)
@@ -798,7 +939,8 @@ struct DecisionsView: View {
             DecisionPanel("Recovery required", "arrow.counterclockwise") {
                 prose(context.task["title"].text).font(.title3)
                 prose(item["reason"].text)
-                facts("Run \(context.attempt.id)\nRecovery record \(target["recovery_id"].text)")
+                facts("Run \(target["attempt_id"].text)\nRecovery record \(target["recovery_id"].text)")
+                TaskControls(context: context).endRecovery
                 Text("In Diagnostics, match this record and run before deciding how to recover.")
                 Button("Open Diagnostics") {
                     guard context.current, context.targetMatches else {
@@ -864,6 +1006,9 @@ private struct TaskDecisions: View {
         context.showsResultDecision || context.planDecision || ReviewReplacement(task: task, in: context.state) != nil
     }
     private var sections: [String] {
+        if context.state.endBlocksWork(task) {
+            return attempt.isNull ? ["Controls", "Task notes"] : ["Controls", "Saved files", "Reports", "Task notes"]
+        }
         if context.beforeStart { return ["Controls", "Task notes"] }
         let end = ["Saved files", "Reports", "Task notes"]
         if context.acceptedResult { return ["Accepted changes", "Controls", "Decision", "Checks"] + end }
@@ -903,7 +1048,26 @@ private struct TaskDecisions: View {
                             facts("Request " + id)
                         }
                         status.studioCard()
-                        if context.beforeStart {
+                        EndTaskControls(model: context.model, task: context.task, project: context.project)
+                        if context.state.endBlocksWork(context.task) {
+                            VStack(alignment: .leading) {
+                                context.openTask
+                                TaskControls(context: context).endRecovery
+                            }.id("Controls")
+                            if !context.attempt.isNull {
+                                if !attempt["progression"].isNull {
+                                    ProgressionSummary(view: attempt["progression"], historyOnly: true)
+                                }
+                                let runs = context.matching("checks")
+                                if !runs.isEmpty {
+                                    StudioDisclosure("Recorded checks for this run") {
+                                        rows(runs) { CheckEvidence(run: $0, candidate: attempt["candidate_hash"]) }
+                                    }
+                                }
+                                CandidateFiles(context: context).id("Saved files")
+                                reportList.id("Reports")
+                            }
+                        } else if context.beforeStart {
                             controls.id("Controls")
                             StudioDisclosure("What happens next") {
                                 Text("Once work starts, you can review reports, checks and saved files here.")
@@ -975,7 +1139,9 @@ private struct TaskDecisions: View {
         let progress = task["progress"]
         let family = context.single ? "Single agent" : "TRIP"
         let status: String
-        if context.terminal {
+        if let end = context.state.taskEnd(for: task), end.hasIntent {
+            status = end.phase.label
+        } else if context.terminal {
             status = attempt["progression"].acceptanceLabel ?? (task["archived"].flag ? "Archived" : task["lifecycle"].words.capitalized)
         } else if task["lifecycle"] == "backlog" { status = "Draft" }
         else if context.queuedWriterTest { status = "Agent check" }
@@ -993,7 +1159,9 @@ private struct TaskDecisions: View {
                 Spacer()
                 StudioBadge(family)
             }
-            if context.terminal {
+            if task["lifecycle"] == "ending" {
+                Text("Review the End request before taking further action.")
+            } else if context.terminal {
                 Text("This task is read-only. You can still save a note.")
             } else if context.needsTeamSetup {
                 Text(verbatim: context.setupHint + " Your draft is saved.")
@@ -1332,7 +1500,7 @@ private struct TaskControls: View {
                 }
                 if context.allows("run_next") && pending.isNull && !context.queuedWriterTest && !context.run["probe_admission_id"].filled {
                     let prepare = task["lifecycle"] == "ready"
-                    let title = prepare ? "Prepare workspace" : "Run one step"
+                    let title = prepare ? "Prepare only" : "Run one step"
                     Button(title) {
                         context.control("run_next", title, prepare ? "Prepare the workspace and pause before agent work." :
                             "Run one step and pause again. This can use provider quota.")
@@ -1390,8 +1558,24 @@ private struct TaskControls: View {
         }
     }
 
-    @ViewBuilder private var continuations: some View {
-        rows(context.actions) { action in
+    @ViewBuilder var endRecovery: some View {
+        if context.state.taskEnd(for: task)?.phase == .held {
+            let stops = context.heldStops
+            let showRecords = context.target["kind"] != "recovery_record" && !context.recoveries.isEmpty
+            if !stops.isEmpty || showRecords {
+                DecisionPanel("Finish stopping this task", "stop.circle") {
+                    Text("A stop request does not prove exit. After recovery, retry End to verify the task and its workspace.")
+                    context.stopControls(stops)
+                    if showRecords { recovery }
+                }
+            }
+        }
+    }
+
+    private var continuations: some View { continuationRows(context.actions) }
+
+    private func continuationRows(_ actions: [J]) -> some View {
+        rows(actions) { action in
             let binding = action["binding"]
             Divider()
             prose("\(action["kind"].words.capitalized) · \(action["owner"].decisionOwner)").font(.headline)
@@ -1486,12 +1670,15 @@ private struct TaskControls: View {
                 context.recoveries.contains(where: { $0["id"] == binding["recovery_id"] && $0["session_id"] == session["id"] }) {
                 let force = action["kind"] == "force_stop_exact_process"
                 let title = force ? "Force stop this process" : "Ask it to stop again"
+                let request: J = ["kind": action["kind"], "task_id": task["id"], "expected_version": context.version,
+                    "session_id": session["id"], "role_generation_id": session["role_generation_id"],
+                    "transcript_epoch": session["transcript_epoch"], "process_identity": binding["process_identity"]]
                 Button(title, role: force ? .destructive : nil) {
-                    context.submit(title, ["kind": action["kind"], "task_id": task["id"], "expected_version": context.version,
-                        "session_id": session["id"], "role_generation_id": session["role_generation_id"],
-                        "transcript_epoch": session["transcript_epoch"], "process_identity": binding["process_identity"]],
-                        (force ? "Force stopping can interrupt writes.\n" : "") + detail + "\n" + evidenceLines(binding["process_identity"]))
+                    context.submit(title, request, (force ? "Force stopping can interrupt writes.\n" : "") +
+                        detail + "\nEpoch \(session["transcript_epoch"].text)\n" + evidenceLines(binding["process_identity"]))
                 }.desktopAction(force ? .destructive : .secondary)
+                    .disabled(!context.state.matchesStopProcess(request) || !context.model.terminalOwner.isEmpty ||
+                              context.model.pending != nil || context.model.busy || context.model.confirmation != nil)
             }
         case ("recover_workspace_reservation", "recover_workspace_reservation"):
             if binding["workspace_id"].filled && context.recoveries.contains(where: {
@@ -1585,7 +1772,10 @@ struct InboxReviewBar: View {
                         Spacer()
                         context.reviewProject
                     } else if context.attempt.id.isEmpty {
-                        if context.task["lifecycle"] == "ready" {
+                        let active = context.state.startRequest(for: context.task.id)
+                        if !active.isNull {
+                            Text(verbatim: "Start requested · " + active["reason"].text)
+                        } else if context.task["lifecycle"] == "ready" {
                             Text(context.project["queue_paused"].flag && context.task["task_access"]["state"] != "active"
                                  ? "Queued. This project uses manual starts."
                                  : "Queued. Eligible tasks can start automatically.")
@@ -3347,7 +3537,7 @@ private struct InstructionReview: View {
 }
 
 @MainActor
-private struct TaskComments: View {
+struct TaskComments: View {
     @Environment(\.studio) private var studio
     let context: DecisionContext
     @State private var draft = ""
@@ -3358,8 +3548,8 @@ private struct TaskComments: View {
     @State private var loading = false
 
     var body: some View {
-        DecisionPanel("Task notes", "note.text") {
-            Text("Task notes stay in history. They won’t start work or send instructions.").foregroundColor(studio.muted)
+        DecisionPanel("Private task notes", "note.text") {
+            Text("These notes stay in task history. Agents won’t receive them as instructions.").foregroundColor(studio.muted)
             entry("Note for the task history", $draft, limit: 16384)
             Button("Save task note…") { add() }.desktopAction(.secondary)
                 .disabled(draft.trimmed.isEmpty || draft.utf8.count > 16384 || loading)
@@ -3519,13 +3709,14 @@ extension J {
 struct ProgressionSummary: View {
     let view: J
     var replacement: ReviewReplacement? = nil
+    var historyOnly = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             if let outcome = view.acceptanceLabel {
                 StudioBadge(outcome, view.exceptionAccepted ? .pending : .success)
             }
-            if view["live"].yes {
+            if !historyOnly && view["live"].yes {
                 prose(view["phase"].words.capitalized + " · " + view["status"].words + " · " + view["attention"].words)
                 if view["blocker"].filled { Label(view["blocker"].text, systemImage: "pause.circle") }
                 if !view["current_policy"].flag {
@@ -3551,7 +3742,7 @@ struct ProgressionSummary: View {
                 prose("Waived in this run · " + view.currentWaivers.map { $0["decision"]["gate"].words }.joined(separator: ", "))
             }
             prose(view.reviewCapacity).font(.callout)
-            if view["live"].yes && view["delivery_remaining"] == 0 {
+            if !historyOnly && view["live"].yes && view["delivery_remaining"] == 0 {
                 Label(view.reviewLimitNotice, systemImage: "pause.circle")
             }
             Text("The task limit counts delivered and uncertain reviews across all runs, including reviewer resumes, rechecks and final reviews. Writer calls and dollar costs are separate. Project limits still apply.")
@@ -3560,7 +3751,7 @@ struct ProgressionSummary: View {
             StudioDisclosure("Review history and human decisions") {
                 history
             }
-            if view["live"].yes && view["actions"].items.contains(where: { $0.waivesExploration }) {
+            if !historyOnly && view["live"].yes && view["actions"].items.contains(where: { $0.waivesExploration }) {
                 if let scope = view.explorerWaiverScope {
                     prose("Waive only this exploration\n" + scope)
                 } else {
@@ -3593,7 +3784,7 @@ struct ProgressionSummary: View {
             }
             if !candidate.isNull {
                 facts("Saved candidate · " + candidate["manifest_hash"].text)
-            } else if view["live"].yes {
+            } else if !historyOnly && view["live"].yes {
                 Text("No complete candidate is available. A fresh plan will not copy prior files.")
             }
             if !view["plan"].isNull { facts("Plan · " + view["plan"]["hash"].text) }
@@ -3629,7 +3820,7 @@ struct ProgressionSummary: View {
         }
     }
 
-    @ViewBuilder private var history: some View {
+    @ViewBuilder var history: some View {
         rows(Array(view["review_history"].items.reversed())) { request in
             let kind = request["cycle"].isNull ? request["kind"].words.capitalized : "Recheck " + request["cycle"].digits
             let result = request["verdict"].filled ? request["verdict"].words : "no verdict"

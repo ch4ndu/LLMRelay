@@ -647,7 +647,7 @@ fn initialize_schema_rolls_back_an_interrupted_creation_then_retries() -> Result
     require_current_schema(&db)?;
     assert_eq!(
         db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?,
-        2
+        CURRENT_SCHEMA_VERSION
     );
     assert_eq!(
         db.query_row("SELECT count(*) FROM claims", [], |r| r.get::<_, i64>(0))?,
@@ -718,13 +718,25 @@ fn restorepoint_refuses_an_incompatible_manifest_before_replacing_live_data() {
     let manifest_path = point.join("manifest.json");
     let mut manifest: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&manifest_path).unwrap()).unwrap();
-    manifest["sqlite_schema_version"] = (CURRENT_SCHEMA_VERSION + 1).into();
-    std::fs::write(manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
-    assert!(database::verify(point).is_err());
     let before = std::fs::read(&paths.database).unwrap();
-    assert!(database::restore(&paths, point).is_err());
-    assert_eq!(std::fs::read(&paths.database).unwrap(), before);
-    assert!(!paths.state.join("database-restore-journal.json").exists());
+    for version in [3, CURRENT_SCHEMA_VERSION + 1] {
+        manifest["sqlite_schema_version"] = version.into();
+        let bytes = serde_json::to_vec(&manifest).unwrap();
+        assert_eq!(
+            database::backup_matches_source(
+                &bytes,
+                manifest["source_instance"].as_str().unwrap(),
+                manifest["database_bytes"].as_u64().unwrap(),
+            )
+            .unwrap(),
+            version == 3
+        );
+        std::fs::write(&manifest_path, bytes).unwrap();
+        assert!(database::verify(point).is_err());
+        assert!(database::restore(&paths, point).is_err());
+        assert_eq!(std::fs::read(&paths.database).unwrap(), before);
+        assert!(!paths.state.join("database-restore-journal.json").exists());
+    }
     std::fs::remove_dir_all(restorepoint_root(&paths)).unwrap();
     std::fs::remove_dir_all(paths.root).unwrap();
 }

@@ -78,7 +78,8 @@ private struct TaskPage: View {
                         .padding(inset).frame(maxWidth: .infinity, alignment: .leading)
                     }.id(tab)
                 }
-                if tab != .overview || !context.beforeStart || context.terminal || context.queuedWriterTest {
+                if !context.state.endBlocksWork(task) &&
+                    (tab != .overview || !context.beforeStart || context.terminal || context.queuedWriterTest) {
                     Divider()
                     InboxReviewBar(context: context)
                         .padding(.horizontal, inset).padding(.vertical, studio.gap)
@@ -161,6 +162,19 @@ private struct TaskPage: View {
     }
 
     @ViewBuilder private func overview(wide: Bool) -> some View {
+        EndTaskControls(model: model, task: task, project: ticket.project)
+        if task["dependencies"].items.contains(where: {
+            model.state.endBlocksWork(model.state.row("tasks", $0["task_id"].text))
+        }) {
+            Label("A task this depends on is stopping or has ended.", systemImage: "link")
+            Button("Review dependencies") {
+                guard context.current else { model.showError(DesktopError.stale.localizedDescription); return }
+                open(.tickets)
+                if model.page == .tickets && model.task == task {
+                    model.taskSettingsDestination = (task.id, task["version"], .dependencies)
+                }
+            }.desktopAction(.navigation)
+        }
         if wide && !context.beforeStart {
             HStack(alignment: .top, spacing: studio.gap) {
                 mainColumn
@@ -207,19 +221,23 @@ private struct TaskPage: View {
                         Text(verbatim: ticket.status)
                     }
                 }
-                taskAccess
-                if context.beforeStart && !context.terminal {
-                    Label("Task queue", systemImage: "list.number").font(.headline)
-                    queueState
-                } else if context.writerAccessFailed && !context.terminal {
-                    Label("The agent couldn’t verify access to the original folder. Open Decisions to cancel this task, then review Project setup before creating a new one.", systemImage: "exclamationmark.triangle")
-                    Button("Open Decisions") { open(.decisions) }.desktopAction(.navigation)
-                } else if context.main && !context.single && context.phase == "planning" && !context.terminal &&
-                    (task["workflow"]["completed_checkout_checks"].items.isEmpty == false ||
-                        context.matching("controls").contains(where: { $0["kind"] == "main_checkout_verify" })) {
-                    TaskQueueControls(model: model)
+                if context.state.endBlocksWork(task) {
+                    Button("View task history") { open(.history) }.desktopAction(.navigation)
+                } else {
+                    taskAccess
+                    if context.beforeStart && !context.terminal {
+                        Label("Task queue", systemImage: "list.number").font(.headline)
+                        queueState
+                    } else if context.writerAccessFailed && !context.terminal {
+                        Label("The agent couldn’t verify access to the original folder. Open Decisions to cancel this task, then review Project setup before creating a new one.", systemImage: "exclamationmark.triangle")
+                        Button("Open Decisions") { open(.decisions) }.desktopAction(.navigation)
+                    } else if context.main && !context.single && context.phase == "planning" && !context.terminal &&
+                        (task["workflow"]["completed_checkout_checks"].items.isEmpty == false ||
+                            context.matching("controls").contains(where: { $0["kind"] == "main_checkout_verify" })) {
+                        TaskQueueControls(model: model)
+                    }
+                    nextActions
                 }
-                nextActions
                 if task["lifecycle"] == "done" {
                     Button("What this task taught the team") {
                         model.openLessons(projectID: ticket.project.id, taskID: ticket.id)
@@ -238,6 +256,9 @@ private struct TaskPage: View {
             Label("Your request", systemImage: "text.alignleft").font(.headline)
             Text(verbatim: task["description"].text.isEmpty ? task["title"].text : task["description"].text)
             let criteria = task.additionalTaskCriteria
+            if context.single && task["acceptance_criteria"] == [] {
+                Text(verbatim: "Finish line · " + task.finishLine).textSelection(.enabled)
+            }
             if !criteria.isEmpty {
                 Divider()
                 Text("What counts as done").font(.headline)
@@ -354,6 +375,12 @@ private struct TaskPage: View {
             Text("Activity").font(.headline)
             Spacer()
             Button("Full task history") { open(.history) }.desktopAction(.navigation)
+        }
+        let progression = attempt["progression"]
+        if !progression["decisions"].items.isEmpty || !progression["review_history"].items.isEmpty {
+            StudioDisclosure("Past decisions and reviews") {
+                ProgressionSummary(view: progression).history
+            }
         }
         if !readError.isEmpty { reportError }
         if reports["truncated"].flag {

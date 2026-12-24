@@ -373,6 +373,15 @@ async fn handle(
     first_frame_result.map_err(|_| anyhow::anyhow!("role first-frame deadline expired"))??;
     drop(first_frame_permit);
     let request = RoleRequest::decode_frame(line.as_bytes())?;
+    // Check before looking up a credential, including AGY's connection-bound exchange.
+    let gate = app.supervisor.clone();
+    let source = peer.clone();
+    let permit = Arc::clone(&app.blocking_operations).acquire_owned().await?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        gate.check_chat_role_source(&source)
+    })
+    .await??;
     let waiting = matches!(request.operation, RoleOperation::WaitForManagerNotice);
     let approval = matches!(request.operation, RoleOperation::PermissionRequest { .. });
     let operation_kind = match &request.operation {
@@ -2249,7 +2258,11 @@ mod tests {
                 request: &bare,
             })?,
             serde_json::to_vec(&RoleFrame {
-                generation: 4,
+                generation: 3,
+                request: &bare,
+            })?,
+            serde_json::to_vec(&RoleFrame {
+                generation: 5,
                 request: &bare,
             })?,
         ] {
@@ -2285,7 +2298,7 @@ mod tests {
         let _parked = UnixStream::connect(&socket).await.unwrap();
         let mut next = UnixStream::connect(&socket).await.unwrap();
         next.write_all(
-            b"{\"generation\":3,\"request\":{\"credential\":\"unknown\",\"kind\":\"context\"}}\n",
+            b"{\"generation\":4,\"request\":{\"credential\":\"unknown\",\"kind\":\"context\"}}\n",
         )
         .await
         .unwrap();
@@ -2328,7 +2341,7 @@ mod tests {
         drop(disconnected);
         let mut next = UnixStream::connect(&socket).await.unwrap();
         next.write_all(
-            b"{\"generation\":3,\"request\":{\"credential\":\"unknown\",\"kind\":\"context\"}}\n",
+            b"{\"generation\":4,\"request\":{\"credential\":\"unknown\",\"kind\":\"context\"}}\n",
         )
         .await
         .unwrap();

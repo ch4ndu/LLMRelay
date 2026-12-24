@@ -1,5 +1,76 @@
 import SwiftUI
 
+extension DesktopModel {
+    var taskListScope: [String] {
+        [generation.uuidString, identity?.instanceKey ?? "", identity?.incarnation ?? "", workspaceProjectID]
+    }
+}
+
+struct TaskListSplit<Rows: View, Detail: View>: View {
+    @Environment(\.studio) private var studio
+    var editing = false
+    @ViewBuilder let rows: () -> Rows
+    @ViewBuilder let detail: () -> Detail
+
+    var body: some View {
+        GeometryReader { bounds in
+            let wide = bounds.size.width >= 780
+            let width = wide ? max(318, bounds.size.width * 0.38) : bounds.size.width
+            let height = wide ? bounds.size.height : (editing ? 0 : min(210, bounds.size.height * 0.36))
+            // Keep the same editor mounted when the list moves above it.
+            ZStack(alignment: .topLeading) {
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: studio.compact ? 4 : 8) {
+                        rows()
+                    }.padding(studio.inset)
+                }
+                .frame(width: width, height: height)
+                .clipped().accessibilityHidden(height == 0)
+                .background(studio.colors.canvas)
+                .overlay(alignment: wide ? .trailing : .bottom) {
+                    if wide { studio.border.frame(width: 1) } else { Divider() }
+                }
+                detail()
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                    .padding(.leading, wide ? width : 0)
+                    .padding(.top, wide ? 0 : height)
+            }
+        }
+        .foregroundColor(studio.colors.text).background(studio.colors.paper)
+    }
+}
+
+struct TaskListRow: View {
+    @Environment(\.studio) private var studio
+    let title: String
+    let subtitle: String
+    let selected: Bool
+    let select: () -> Void
+
+    var body: some View {
+        Button(action: select) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(verbatim: title).font(.headline).lineLimit(2)
+                    Text(verbatim: subtitle).foregroundColor(studio.muted).lineLimit(2)
+                }
+                Spacer(minLength: 0)
+                if selected {
+                    Image(systemName: "checkmark").foregroundColor(studio.colors.accent).accessibilityHidden(true)
+                }
+            }
+            .multilineTextAlignment(.leading).padding(.horizontal, 14).padding(.vertical, studio.compact ? 6 : 11)
+            .background(selected ? studio.colors.paper : Color.clear)
+            .overlay(alignment: .leading) { if selected { studio.colors.selection.frame(width: 5) } }
+            .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain).accessibilityLabel(Text(verbatim: title + ", " + subtitle))
+        .accessibilityAddTraits(selected ? .isSelected : [])
+        .help(Text(verbatim: title + "\n" + subtitle))
+    }
+}
+
 @MainActor
 struct AllProjects: View {
     @ObservedObject var model: DesktopModel
@@ -14,7 +85,10 @@ struct AllProjects: View {
         let revision = model.state["revision"].text
         let drafts = model.ticketDraftCounts
         let draftCount = drafts.values.reduce(0, +)
-        if model.ticketFilters.needsAttention {
+        if model.ticketFilters.taskList == .ideas {
+            let scoped = projects.filter { model.workspaceProjectID.isEmpty || $0.id == model.workspaceProjectID }
+            IdeaList(model: model, projects: scoped, drafts: drafts).id(model.taskListScope)
+        } else if model.ticketFilters.needsAttention {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: studio.gap) {
                     attention(revision)
@@ -67,18 +141,7 @@ struct AllProjects: View {
                     attention(revision)
                     taskGroup(.running, title: "In progress", revision: revision)
                     taskGroup(.draft, title: "Drafts", extra: draftCount, revision: revision)
-                    ForEach(projects, id: \.id) { project in
-                        if let count = drafts[project.id], count > 0 {
-                            Button {
-                                model.openOverview(.tickets, revision: revision, project: project.id)
-                                if model.page == .tickets && model.projectID == project.id {
-                                    model.requestedDraftList = project.id
-                                }
-                            } label: {
-                                Label("\(project["display_name"].text) · On this Mac (\(count))", systemImage: "square.and.pencil")
-                            }.desktopAction(.navigation)
-                        }
-                    }
+                    LocalDraftLinks(model: model, projects: projects, revision: revision, drafts: drafts)
                 }
             }.padding(studio.inset + 6)
         }.background(studio.colors.canvas)
@@ -186,6 +249,24 @@ struct AllProjects: View {
                     Image(systemName: "chevron.right").foregroundColor(.secondary)
                 }.taskPanel().contentShape(Rectangle())
             }.buttonStyle(.plain).help(ticket.id)
+        }
+    }
+}
+
+@MainActor
+struct LocalDraftLinks: View {
+    @ObservedObject var model: DesktopModel
+    let projects: [J]
+    let revision: String
+    let drafts: [String: Int]
+
+    var body: some View {
+        ForEach(projects, id: \.id) { project in
+            if let count = drafts[project.id], count > 0 {
+                Button { model.openLocalDrafts(project, revision: revision) } label: {
+                    Label("\(project["display_name"].text) · Drafts on this Mac (\(count))", systemImage: "square.and.pencil")
+                }.desktopAction(.navigation)
+            }
         }
     }
 }

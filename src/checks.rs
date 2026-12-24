@@ -203,8 +203,11 @@ impl SelectedCheckBinding {
     }
 }
 
-/// Only checks that relied on the grant stop with it.
+/// End fences all checks. Grant withdrawal stops only checks that relied on it.
 fn task_check_stopped(connection: &rusqlite::Connection, attempt: &str, run: &str) -> Result<bool> {
+    if crate::workflow::end::blocks_attempt(connection, attempt)? {
+        return Ok(true);
+    }
     let grant: Option<String> = connection.query_row(
         "SELECT json_extract(evidence_json,'$.task_access_grant_id') FROM check_runs
          WHERE id=?1 AND attempt_id=?2 AND json_type(evidence_json,'$.task_access_grant_id') IS NOT NULL",
@@ -1684,6 +1687,8 @@ impl CheckService {
             let mut evidence = serde_json::json!({
                 "suite":suite,"timed_out":timed_out,"schedule_stop_reason":stopped_reason,"process_group_id":pgid,
                 "tracked_processes":known.len(),"descendants_remained_after_kill":descendants_remain,
+                "observed_stop":{"check_id":id,"pid":root,"native_start_marker":start,
+                    "reaped":status.is_some(),"members_quiet":!descendants_remain},
                 "capture_incomplete":capture_incomplete,"capture_write_error":capture_write_error,
                 "candidate_unchanged":candidate_unchanged,
                 "candidate_validation_error":candidate_validation.err().map(|error| format!("{error:#}")),
@@ -2122,6 +2127,9 @@ impl CheckService {
             params![id, selected.map(|binding| &binding.check_id)],
             |row| row.get(0),
         )?;
+        if crate::workflow::end::blocks_attempt(&tx, &attempt)? {
+            bail!("End prevents launching a check for this task")
+        }
         if checks_held(&tx, &attempt)? {
             return Err(ChecksHeld.into());
         }
@@ -3206,7 +3214,12 @@ fn record_check_recovery(
         "UPDATE attempts SET status='needs_recovery',updated_at=?1 WHERE id=?2",
         params![now, attempt],
     )?;
-    tx.execute("UPDATE tasks SET attention='needs_recovery',version=version+1,updated_at=?1 WHERE id=(SELECT task_id FROM attempts WHERE id=?2)",params![now,attempt])?;
+    tx.execute(
+        "UPDATE tasks SET attention='needs_recovery',version=version+1,updated_at=?1
+        WHERE id=(SELECT task_id FROM attempts WHERE id=?2)
+          AND NOT EXISTS(SELECT 1 FROM task_end_attempts WHERE attempt_id=?2)",
+        params![now, attempt],
+    )?;
     tx.execute(
         "UPDATE claims SET state='unknown',updated_at=?1 WHERE attempt_id=?2",
         params![now, attempt],

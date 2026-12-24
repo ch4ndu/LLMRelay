@@ -182,6 +182,7 @@ struct FolderReport: Sendable {
     var returnBlock: String? {
         if let block = receipt.actions.return.block { return block }
         if let block = receipt.source_inventory.switchBlock { return block }
+        if let block = receipt.destination_inventory.chatStopBlock { return block }
         switch receipt.destination_inventory.database.state {
         case .compatible, .empty: return receipt.destination_inventory.held_reason
         case .incompatible: return "This data requires a compatible version of AgentPane."
@@ -215,6 +216,7 @@ struct FolderReport: Sendable {
             return "Cancel this review and review these items again to verify both folders."
         }
         let inventory = deletionTarget
+        if let block = inventory.chatStopBlock { return block }
         guard inventory.service_state == .offline, inventory.database.summary?.unresolved != true else {
             return "Some work may still be running. Verify that it stopped before deleting these items."
         }
@@ -231,12 +233,14 @@ struct FolderReport: Sendable {
         }
         if !recovery.published {
             if let block = receipt.source_inventory.switchBlock { return block }
+            if let block = receipt.destination_inventory.chatStopBlock { return block }
             guard receipt.destination_inventory.database.canOpen else {
                 return "Use a compatible version to open the destination folder."
             }
         }
         if recovery.cleanup_pending {
             if deletionPending { return "Keep this folder to check the unconfirmed request." }
+            if let block = deletionTarget.chatStopBlock { return block }
             if deletionTarget.database.retained, let block = deletionTarget.deletionBlock { return block }
             guard recovery.published, let deletion = receipt.deletion, deletion.completeListing,
                   deletion.remaining.bytes != nil, deletion.complete == deletion.remaining.items.isEmpty,
@@ -448,17 +452,17 @@ struct FolderInventory: Decodable, Sendable {
         @ReceiptField var summary: Summary?
 
         var canOpen: Bool {
-            (state == .compatible && schema == 3) || (state == .empty && schema == nil)
+            (state == .compatible && schema == 4) || (state == .empty && schema == nil)
         }
 
         var retained: Bool {
-            state == .incompatible && (schema == 1 || schema == 2)
+            state == .incompatible && (schema == 1 || schema == 2 || schema == 3)
         }
     }
 
     struct Summary: Decodable, Sendable {
         let revision, projects, tasks, queued_tasks, draft_tasks, active_tasks, active_checks: UInt64
-        let active_sessions, active_chats, chats, unapplied_results, workspaces: UInt64
+        let active_sessions, active_chats, chats, saved_ideas, unapplied_results, workspaces: UInt64
         let unresolved: Bool
         let items: FolderListing
     }
@@ -495,14 +499,21 @@ struct FolderInventory: Decodable, Sendable {
         if let summary = database.summary {
             guard database.state == .compatible || database.state == .empty, summary.active_tasks <= summary.tasks,
                   summary.draft_tasks <= summary.tasks, summary.queued_tasks <= summary.tasks,
-                  summary.active_chats == 0, summary.chats == 0 else { return false }
+                  summary.active_chats <= summary.chats,
+                  database.state != .empty || (summary.chats == 0 && summary.saved_ideas == 0) else { return false }
         }
         return true
+    }
+
+    var chatStopBlock: String? {
+        guard let summary = database.summary, summary.active_chats > 0 else { return nil }
+        return "Some chats may still be running. Verify that they stopped before switching or deleting this folder."
     }
 
     var switchBlock: String? {
         if let held_reason { return held_reason }
         if service_state == .unknown { return "Check the service status before switching folders." }
+        if service_state == .offline, let block = chatStopBlock { return block }
         if database.canOpen { return nil }
         // The helper independently checks shutdown ownership. An old database is never opened here.
         guard database.retained, service_state == .offline, !desired_running,
@@ -513,6 +524,7 @@ struct FolderInventory: Decodable, Sendable {
     }
 
     var deletionBlock: String? {
+        if service_state == .offline, let block = chatStopBlock { return block }
         guard held_reason == nil, identity != nil, bytes != nil, service_state != .unknown, form_count != nil,
               backups.complete, backup_directories.complete else {
             return "AgentPane can’t verify every folder, draft and backup. Keep this data."

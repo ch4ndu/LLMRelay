@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-pub const GENERATION: u32 = 3;
+pub const GENERATION: u32 = 4;
 pub const HTTP_HEADER: &str = "x-agentpane-protocol";
 pub const MAX_DECLARATION_BYTES: usize = 512;
 pub const GUIDANCE: &str =
@@ -187,9 +187,9 @@ mod tests {
 
     #[test]
     fn exact_generation_and_closed_features() {
-        let matching = br#"{"generation":3,"client_kind":"browser","required_features":["http_operational_v1"]}"#;
+        let matching = br#"{"generation":4,"client_kind":"browser","required_features":["http_operational_v1"]}"#;
         assert!(parse_declaration(matching, ClientKind::Browser).is_ok());
-        for generation in [0, 1, 2, 4] {
+        for generation in [0, 1, 2, 3, 5] {
             let mut value: serde_json::Value = serde_json::from_slice(matching).unwrap();
             value["generation"] = generation.into();
             let error =
@@ -201,7 +201,7 @@ mod tests {
         let wrong_kind = parse_declaration(matching, ClientKind::HumanCli).unwrap_err();
         assert_eq!(wrong_kind.reason, "wrong_client_kind");
         let retired =
-            br#"{"generation":3,"client_kind":"browser","required_features":["conversation_v1"]}"#;
+            br#"{"generation":4,"client_kind":"browser","required_features":["conversation_v1"]}"#;
         assert_eq!(
             parse_declaration(retired, ClientKind::Browser)
                 .unwrap_err()

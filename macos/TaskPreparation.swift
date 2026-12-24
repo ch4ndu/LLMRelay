@@ -1,7 +1,7 @@
 import Foundation
 import SwiftUI
 
-let tripReviewTerms = "New TRIP tasks include up to five automatic plan reviews, five code reviews and one fresh final review. Approval stops each review sequence. One final repair includes a retained recheck and a fresh final follow-up. These calls can use credits. Later runs share unused allowances. Review limits and exceptions in Decisions."
+let tripReviewTerms = "New TRIP tasks include up to five automatic plan reviews, five code reviews and one fresh final review. One final repair includes a retained recheck and a fresh final follow-up. These calls can use credits. Later runs share unused allowances. Review limits and exceptions in Decisions."
 let originalFolderWarning = "Changes affect your files immediately, including uncommitted work. Git-ignored files may be visible and aren’t tracked in the change report. Avoid editing this folder elsewhere during the task. Stopping leaves edits in place."
 let originalFolderStartNotice = "Switch to Automatic on the board to start original folder tasks."
 let providerPromptNotice = "Full access covers AgentPane’s approvals for this task. Your provider may still ask you to sign in, trust a folder or approve a tool. Check Watch for prompts when a session starts or goes quiet, even if you receive no notification."
@@ -164,13 +164,14 @@ extension PreparationScope {
     }
 
     var taskAccessStep: PreparationStep {
+        if let issue = task.savedRunIssue(in: state, project: project) { return .blocked(issue) }
         let access = task["task_access"]
         guard access["state"] == "available", access["scope_hash"].present, access["folder"].text.hasPrefix("/"),
               case .array(let agents) = access["agents"], agents.count == (writer == nil ? RunRole.tripOrder.count : 1),
               agents.allSatisfy(\.present),
               case .array(let checks) = access["checks"], checks.allSatisfy(\.present) else {
             let reason = access["reason"].present ? access["reason"].text : "Couldn’t verify full access for this task."
-            return .blocked(reason + " The task stays in Drafts. Choose Prepare and queue for the usual prompts.")
+            return .blocked(reason + " The task stays in Drafts. Choose Queue task for the usual prompts.")
         }
         let queue = TicketQueueState(task: task, project: project, decisions: state["decisions"].items)
         guard queue.canQueue else { return .blocked(queue.progress.message) }
@@ -203,11 +204,12 @@ extension PreparationScope {
     }
 
     var queueStep: PreparationStep {
+        if let issue = task.savedRunIssue(in: state, project: project) { return .blocked(issue) }
         let queue = TicketQueueState(task: task, project: project, decisions: state["decisions"].items)
         guard queue.canQueue else { return .blocked(queue.progress.message) }
         var command = task.taskCommand("make_ready")
         var effects = project["queue_paused"].flag
-            ? "Manual mode. Start the task from To do."
+            ? "Manual mode. Open the task in Up next and choose Start when you’re ready."
             : "Automatic mode. Work can start immediately and use credits."
         if main {
             let checkout = task["workflow"]["checkout_scope"]
@@ -497,7 +499,8 @@ final class TaskPreparation: ObservableObject {
             return taskID.isEmpty && !main && !fullAccess
         }
         let task = model.state.row("tasks", taskID)
-        guard !taskID.isEmpty, task.id == taskID, task["project_id"].text == projectID, !task["archived"].flag else {
+        guard !taskID.isEmpty, task.id == taskID, task["project_id"].text == projectID, !task["archived"].flag,
+              !model.state.endBlocksWork(task) else {
             return false
         }
         if let replacement {
@@ -892,7 +895,7 @@ final class TaskPreparation: ObservableObject {
             let access = scope.task["task_access"]
             guard access["state"].oneOf("available", "needs_preparation") else {
                 let reason = access["reason"].present ? access["reason"].text : "Full access isn’t available."
-                return .blocked(reason + " Choose Prepare and queue for the usual prompts.")
+                return .blocked(reason + " Choose Queue task for the usual prompts.")
             }
         }
         let firstInspection = !reviewedFolder
@@ -1016,7 +1019,7 @@ extension DesktopModel {
 
     func beginFolderPreparation() {
         guard canStartPreparation, queuedFolderChecks[taskID] == nil, let identity, page == .inbox || page == .tickets,
-              !taskID.isEmpty, task.id == taskID, task["lifecycle"].oneOf("ready", "in_progress"),
+              !taskID.isEmpty, task.id == taskID, !state.endBlocksWork(task), task["lifecycle"].oneOf("ready", "in_progress"),
               task["workspace_mode"] == "main_checkout", task["workflow"]["family"].oneOf("single_agent", "trip"),
               task["workflow"]["checkout_authorized"].flag, !task["workflow"]["checkout_scope"].isNull else {
             showError("Review this task’s original folder access first.")
@@ -1031,6 +1034,10 @@ extension DesktopModel {
               task["lifecycle"] == "backlog", task["active_attempt"].isNull, !task["archived"].flag,
               task["workspace_mode"].oneOf("main_checkout", "isolated_worktree") else {
             showError("Open a saved task and finish any pending request before preparing it.")
+            return
+        }
+        if let issue = taskQueueEditIssue ?? task.savedTaskIssue(in: state, project: project) {
+            showError(issue)
             return
         }
         startSavedPreparation(identity: identity, fullAccess: fullAccess)

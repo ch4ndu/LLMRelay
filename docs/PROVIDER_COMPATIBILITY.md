@@ -12,6 +12,20 @@ build locally. [2.1.354](provider-qualification-20261011.md#claude-code-21354-on
 and [2.1.356](provider-qualification-20261011.md#claude-code-21356-on-apple-silicon) have separate evidence.
 Neither local check publishes a signed compatibility update.
 
+## Separate chat on macOS
+
+Claude Code 2.1.357 with Opus 5.6 High passed the
+[disposable restrictions check](FOCUS_QUEUE_EXECUTION.md#findings-from-the-disposable-checks)
+on a child process. The interactive terminal could not verify the
+current conversation and account. The service therefore refuses new
+chats and keyboard input. Task roles have separate requirements.
+
+Codex 0.180.0 and Antigravity 1.6.3 could redraw a terminal. The checks
+didn't establish the same restrictions for child processes. Those
+providers stay unavailable for Chat. **Ask separately** also stays
+unavailable until read-only access can be enforced for a CLI and its
+tools. See [Chat limits and controls](OPERATIONS.md#chats-and-recordings).
+
 ## What a local check proves
 
 The service checks the installed files and the rules for your chosen

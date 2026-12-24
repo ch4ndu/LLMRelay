@@ -170,14 +170,34 @@ pub(crate) struct RestartSessionFacts {
     candidate_result: Option<RestartCandidateResult>,
     candidate_metadata_error: Option<String>,
     unresolved_recovery: bool,
+    processes: SessionProcessFacts,
+    process_group_quiescent: bool,
+    trip_readiness_error: Option<String>,
+}
+
+type RecordedProcesses = Vec<(u32, String, i32)>;
+
+#[derive(Clone, Debug)]
+struct SessionProcessFacts {
     process_identity_json: Option<String>,
     recovery_process_group_id: Option<i32>,
     recovery_anchor_json: Option<String>,
     launch_boot_identity: Option<String>,
-    process_group_quiescent: bool,
-    recorded_processes: Vec<(u32, String, i32)>,
+    recorded_processes: RecordedProcesses,
     admission_proof: Option<serde_json::Value>,
-    trip_readiness_error: Option<String>,
+}
+
+impl SessionProcessFacts {
+    fn from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            process_identity_json: row.get("process_identity_json")?,
+            recovery_process_group_id: row.get("recovery_process_group_id")?,
+            recovery_anchor_json: row.get("recovery_anchor_json")?,
+            launch_boot_identity: row.get("launch_boot_identity")?,
+            recorded_processes: Vec::new(),
+            admission_proof: None,
+        })
+    }
 }
 
 impl RestartSessionFacts {
@@ -439,6 +459,7 @@ pub(crate) fn restart_session_facts(
          JOIN projects p ON p.id=t.project_id
          LEFT JOIN restart_candidates restart ON restart.session_id=s.id
          WHERE (?1 IS NULL OR s.id=?1)
+           AND NOT EXISTS(SELECT 1 FROM task_end_attempts e WHERE e.attempt_id=a.id)
            -- Single agent writers own their resume rule; reviewers are fresh-only.
            AND rg.role NOT IN ('single_agent','single_agent_reviewer')
            AND NOT EXISTS(SELECT 1 FROM execution_bindings eb
@@ -505,13 +526,8 @@ pub(crate) fn restart_session_facts(
                 candidate_result,
                 candidate_metadata_error,
                 unresolved_recovery: row.get(36)?,
-                process_identity_json: row.get(37)?,
-                recovery_process_group_id: row.get(38)?,
-                recovery_anchor_json: row.get(39)?,
-                launch_boot_identity: row.get(40)?,
+                processes: SessionProcessFacts::from_row(row)?,
                 process_group_quiescent: row.get(41)?,
-                recorded_processes: Vec::new(),
-                admission_proof: None,
                 trip_readiness_error: None,
             })
         })?
@@ -543,11 +559,10 @@ pub(crate) fn restart_session_facts(
     Ok(rows)
 }
 
-fn attach_recorded_processes(
+fn recorded_session_processes(
     connection: &Connection,
-    facts: &mut [RestartSessionFacts],
     session_id: Option<&str>,
-) -> Result<()> {
+) -> Result<HashMap<String, RecordedProcesses>> {
     let mut statement = connection.prepare(
         "SELECT session_id,pid,native_start_marker,process_group_id
          FROM session_processes WHERE (?1 IS NULL OR session_id=?1)
@@ -563,17 +578,14 @@ fn attach_recorded_processes(
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    let mut by_session: HashMap<String, Vec<(u32, String, i32)>> = HashMap::new();
+    let mut by_session = HashMap::<_, Vec<_>>::new();
     for (session_id, pid, start, group) in rows {
         by_session
             .entry(session_id)
             .or_default()
             .push((pid, start, group));
     }
-    for item in facts {
-        item.recorded_processes = by_session.remove(&item.session_id).unwrap_or_default();
-    }
-    Ok(())
+    Ok(by_session)
 }
 
 pub fn capture_desired_running_before_drain(store: &Store) -> Result<Vec<String>> {
@@ -586,6 +598,8 @@ pub fn capture_desired_running_before_drain(store: &Store) -> Result<Vec<String>
     )?;
     let mut statement = transaction
         .prepare("SELECT id FROM sessions WHERE status='running' AND role_generation_id IS NOT NULL
+            AND NOT EXISTS(SELECT 1 FROM role_generations g JOIN task_end_attempts e ON e.attempt_id=g.attempt_id
+                           WHERE g.id=sessions.role_generation_id)
             AND (NOT EXISTS(SELECT 1 FROM execution_bindings eb WHERE eb.role_generation_id=sessions.role_generation_id)
               -- A Single agent writer still working resumes after the restart;
               -- one that already reported its result does not.
@@ -857,6 +871,7 @@ pub fn reconcile_restart_candidates(store: &Store) -> Result<Vec<serde_json::Val
 }
 
 pub fn reconcile_prior_boot(store: &Store) -> Result<Vec<serde_json::Value>> {
+    crate::workflow::end::hold_interrupted(&*store.lock()?, &Utc::now().to_rfc3339())?;
     let mut results = store.release_unconsumed_launch_permits(
         None,
         "service restarted before launch permit was consumed",
@@ -1591,6 +1606,7 @@ pub(crate) fn verify_installed_root_quiescent_before(
     };
     let (sessions, checks, attempts) = {
         let connection = store.lock()?;
+        crate::chat::require_closed(&connection)?;
         let ids = |sql: &str| -> Result<Vec<String>> {
             let mut statement = connection.prepare(sql)?;
             let rows = statement
@@ -1713,10 +1729,10 @@ fn capture_process_snapshot() -> ProcessSnapshot {
 }
 
 fn observe_processes(
-    facts: &RestartSessionFacts,
+    session: &str,
+    facts: &SessionProcessFacts,
     snapshot: &ProcessSnapshot,
 ) -> SessionProcessObservation {
-    let session = &facts.session_id;
     let stale_prior = facts
         .admission_proof
         .as_ref()
@@ -1855,20 +1871,27 @@ pub(crate) fn observe_session_processes(
     store: &Store,
     session: &str,
 ) -> Result<SessionProcessObservation> {
-    let mut facts = {
-        let connection = store.lock()?;
-        let mut facts =
-            restart_session_facts(&connection, &store.compatibility_bundles, Some(session))?;
-        attach_recorded_processes(&connection, &mut facts, Some(session))?;
-        if let Some(item) = facts.first_mut() {
-            item.admission_proof = admission_proof_snapshot(&connection, session)?;
-        }
+    let facts = {
+        let mut connection = store.lock()?;
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Deferred)?;
+        // End bars restart, but its exact invocation still needs process observation.
+        let mut facts = tx.query_row(
+            "SELECT process_identity_json,recovery_process_group_id,recovery_anchor_json,launch_boot_identity
+             FROM sessions WHERE id=?1",
+            [session], SessionProcessFacts::from_row,
+        ).optional()?.with_context(|| format!("session {session} does not exist"))?;
+        facts.recorded_processes = recorded_session_processes(&tx, Some(session))?
+            .remove(session)
+            .unwrap_or_default();
+        facts.admission_proof = admission_proof_snapshot(&tx, session)?;
+        tx.commit()?;
         facts
     };
-    let facts = facts
-        .pop()
-        .ok_or_else(|| anyhow::anyhow!("session {session} does not exist"))?;
-    Ok(observe_processes(&facts, &capture_process_snapshot()))
+    Ok(observe_processes(
+        session,
+        &facts,
+        &capture_process_snapshot(),
+    ))
 }
 
 pub(crate) fn restart_preview(
@@ -1886,9 +1909,12 @@ pub(crate) fn restart_preview(
             |row| row.get::<_, bool>(0),
         )?;
         let mut facts = restart_session_facts(&transaction, &store.compatibility_bundles, None)?;
-        attach_recorded_processes(&transaction, &mut facts, None)?;
+        let mut recorded = recorded_session_processes(&transaction, None)?;
         for item in &mut facts {
-            item.admission_proof = admission_proof_snapshot(&transaction, &item.session_id)?;
+            item.processes.recorded_processes =
+                recorded.remove(&item.session_id).unwrap_or_default();
+            item.processes.admission_proof =
+                admission_proof_snapshot(&transaction, &item.session_id)?;
             item.trip_readiness_error =
                 crate::trip::require_attempt_ready(&transaction, &item.attempt_id, None)
                     .err()
@@ -1902,7 +1928,8 @@ pub(crate) fn restart_preview(
     let sessions = facts
         .drain(..)
         .map(|facts| {
-            let observation = observe_processes(&facts, &process_snapshot);
+            let observation =
+                observe_processes(&facts.session_id, &facts.processes, &process_snapshot);
             preview_session(facts, observation, restore_hold, dispatch_enabled, draining)
         })
         .collect();
@@ -3028,6 +3055,14 @@ pub(crate) fn verify_capture_settlement(
             serde_json::json!({"source":"operating_system_boot_changed"}),
         ));
     }
+    require_capture_eof(check_id, launch_boot, capture_evidence).map(Some)
+}
+
+pub(crate) fn require_capture_eof(
+    check_id: &str,
+    launch_boot: Option<&str>,
+    capture_evidence: &serde_json::Value,
+) -> Result<serde_json::Value> {
     let settlement = &capture_evidence["capture_settlement"];
     if settlement["source"] == "retained_output_eof"
         && settlement["check_id"].as_str() == Some(check_id)
@@ -3040,7 +3075,7 @@ pub(crate) fn verify_capture_settlement(
             .as_str()
             .is_some_and(|value| chrono::DateTime::parse_from_rfc3339(value).is_ok())
     {
-        return Ok(Some(settlement.clone()));
+        return Ok(settlement.clone());
     }
     bail!("Check output may still be open. Keep the service running while its output closes, then retry recovery. If the service restarted before it recorded closure, recovery requires a verified computer restart; absent recorded processes alone cannot settle an unknown output writer.")
 }

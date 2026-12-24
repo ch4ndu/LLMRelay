@@ -1,11 +1,11 @@
 //! Persisted project checks for user task intake. Queueing and launch still
 //! validate the current executable, account, task scope and permissions.
-use super::{admission_scope_hash, writer_profile_revision};
+use super::{admission_scope_hash, json_hash, writer_profile_revision};
 use crate::domain::{
     ReadyWriter, TaskWorkflowSelectionInput, TeamPresetReference, TripTeamInput, WorkflowFamily,
 };
 use anyhow::{bail, Result};
-use rusqlite::Connection;
+use rusqlite::{params, Connection, OptionalExtension, Transaction};
 
 pub(super) fn ready_writers(
     db: &Connection,
@@ -85,6 +85,57 @@ pub(crate) fn require_selection(
             roles.as_ref().unwrap_or(&serde_json::Value::Null),
             bundles,
         )?;
+    }
+    Ok(())
+}
+
+pub(super) fn trip_selection_hash(
+    mode: crate::domain::WorkspaceMode,
+    parallel: bool,
+) -> Result<String> {
+    let mut selected = serde_json::json!({"family": WorkflowFamily::Trip});
+    if !mode.is_isolated_worktree() {
+        selected["workspace_mode"] = serde_json::to_value(mode)?;
+    }
+    if parallel {
+        selected["allow_parallel"] = true.into();
+    }
+    json_hash(&selected)
+}
+
+// Capture the checked TRIP default at creation. A missing selection on an
+// imported or edited task must never silently resolve to today's default.
+pub(crate) fn pin_default_trip(tx: &Transaction<'_>, task: &str, now: &str) -> Result<()> {
+    let hash = trip_selection_hash(crate::domain::WorkspaceMode::IsolatedWorktree, false)?;
+    tx.execute(
+        "INSERT INTO task_workflow_selections(task_id,family,selection_revision,selection_hash,
+             admission_state,created_at,updated_at) VALUES(?1,'trip',1,?2,'draft',?3,?3)",
+        params![task, hash, now],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn require_trip_choice(db: &Connection, project: &str, task: &str) -> Result<()> {
+    let selection: Option<String> = db
+        .query_row(
+            "SELECT selection_hash FROM task_workflow_selections WHERE task_id=?1
+          AND family='trip' AND preset='single_agent' AND reviewer_profile_revision_id IS NULL",
+            [task],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let expected = trip_selection_hash(
+        super::task_workspace_mode(db, task)?,
+        super::task_allows_parallel(db, task)?,
+    )?;
+    if selection.as_ref() != Some(&expected) {
+        bail!("Choose an agent or TRIP team and review the work location before queuing this task.")
+    }
+    if !crate::trip::active_team_checks(db, project)? {
+        bail!("Review the active team and its checks in Project setup before queuing this task.")
+    }
+    if let Some(reason) = super::task_execution_retirement_problem(db, task)? {
+        bail!("{reason}")
     }
     Ok(())
 }

@@ -1,10 +1,11 @@
 use crate::domain::{
     DecisionActionBinding, DecisionControlPolicy, DecisionDisposition, DecisionEvidenceState,
     DecisionExplanation, DecisionNextAction, DecisionObservedRevision, DecisionOwner,
-    DecisionOwnership, DecisionPrerequisite, DecisionSubject, OperationResult, DECISION_SCHEMA_V1,
+    DecisionOwnership, DecisionPrerequisite, DecisionSubject, OperationResult, StartRequestDto,
+    DECISION_SCHEMA_V1,
 };
 use crate::store::Store;
-use crate::workflow::task_access;
+use crate::workflow::{start, task_access};
 use anyhow::{anyhow, bail, Context, Result};
 use chrono::Utc;
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
@@ -51,6 +52,7 @@ struct ReadyTask {
     base_revision: String,
     single_step: bool,
     has_task_access: bool,
+    start: Option<start::Request>,
     task_version: i64,
     project_version: i64,
     queue_paused: bool,
@@ -81,29 +83,45 @@ pub(crate) struct SchedulerClaimOutcome {
 pub(crate) fn read_only_decisions(
     connection: &Connection,
     bundles: &crate::provider_compatibility::BundleSet,
-) -> Result<Vec<DecisionExplanation>> {
+) -> Result<(Vec<DecisionExplanation>, Vec<StartRequestDto>)> {
     let (global_active, active_claims) = scheduler_capacity(connection)?;
-    load_ready_tasks(connection)?
-        .into_iter()
-        .map(|task| {
-            let task_id = task.task_id.clone();
-            let decision = evaluate_ready_task(
-                connection,
-                bundles,
-                None,
-                global_active,
-                &active_claims,
-                task,
-            )?
-            .decision;
-            if decision.reason_code == "scheduler.awaiting_admission" {
-                if let Some(recorded) = recorded_admission_hold(connection, &task_id)? {
-                    return Ok(recorded);
+    let mut decisions = Vec::new();
+    let mut starts = Vec::new();
+    for task in load_ready_tasks(connection)? {
+        let SchedulerEvaluation {
+            task, mut decision, ..
+        } = evaluate_ready_task(
+            connection,
+            bundles,
+            None,
+            global_active,
+            &active_claims,
+            task,
+        )?;
+        if decision.reason_code == "scheduler.awaiting_admission" {
+            if let Some(recorded) = recorded_admission_hold(connection, &task.task_id)? {
+                if task.start.is_none() || recorded.disposition == DecisionDisposition::Held {
+                    decision = recorded;
                 }
             }
-            Ok(decision)
-        })
-        .collect()
+        }
+        if let Some(request) = task.start {
+            let reason = decision
+                .primary_blocker
+                .as_ref()
+                .and_then(|blocker| blocker.message.as_deref())
+                .filter(|message| !message.trim().is_empty())
+                .unwrap_or("Start requested. Waiting for AgentPane to check the task and reserve a workspace.");
+            starts.push(StartRequestDto {
+                task_id: task.task_id,
+                start_id: request.id,
+                version: task.task_version,
+                reason: reason.to_owned(),
+            });
+        }
+        decisions.push(decision);
+    }
+    Ok((decisions, starts))
 }
 
 /// The scheduler's last recorded hold for a Ready task that it has marked for
@@ -178,12 +196,14 @@ fn load_ready_tasks(connection: &Connection) -> Result<Vec<ReadyTask>> {
                 t.attention='run_next_requested',t.version,p.version,p.queue_paused,
                 EXISTS(SELECT 1 FROM task_access_grants
                     WHERE task_id=t.id AND state IN ('queued','active')),
-                controls.started_at IS NOT NULL
+                controls.started_at IS NOT NULL,request.start_id,request.version,request.scope_hash,request.branch
          FROM tasks t JOIN projects p ON p.id=t.project_id
+         LEFT JOIN task_start_requests request ON request.task_id=t.id
          LEFT JOIN scheduler_projects sp ON sp.project_id=p.id
          LEFT JOIN project_run_controls controls ON controls.project_id=p.id
          WHERE t.lifecycle='ready' AND t.archived_at IS NULL
-         ORDER BY COALESCE(sp.last_claimed_at,''),t.priority DESC,t.manual_order,t.created_at,t.rowid",
+         ORDER BY request.start_id IS NULL,request.rowid,
+                  COALESCE(sp.last_claimed_at,''),t.priority DESC,t.manual_order,t.created_at,t.rowid",
     )?;
     let tasks = statement
         .query_map([], |row| {
@@ -199,6 +219,15 @@ fn load_ready_tasks(connection: &Connection) -> Result<Vec<ReadyTask>> {
                 queue_paused: row.get(8)?,
                 has_task_access: row.get(9)?,
                 controls_enabled: row.get(10)?,
+                start: match row.get(11)? {
+                    Some(id) => Some(start::Request {
+                        id,
+                        version: row.get(12)?,
+                        scope_hash: row.get(13)?,
+                        branch: row.get(14)?,
+                    }),
+                    None => None,
+                },
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -220,7 +249,7 @@ fn original_queue_predecessor(
         "SELECT t.id,t.title FROM tasks t
          JOIN task_workflow_selections s ON s.task_id=t.id
          WHERE t.project_id=?1 AND s.workspace_mode='main_checkout' AND t.archived_at IS NULL
-           AND (t.lifecycle='ready' OR (t.lifecycle='backlog' AND t.attention='needs_input'
+           AND (t.lifecycle IN ('ready','ending') OR (t.lifecycle='backlog' AND t.attention='needs_input'
                 AND EXISTS (SELECT 1 FROM operation_receipts r WHERE r.actor_key='human_control'
                     AND r.operation_kind='human_command' AND json_extract(r.result_json,'$.entity_id')=t.id
                     AND json_type(r.result_json,'$.detail.checkout_authorization')='object')))
@@ -245,6 +274,39 @@ fn evaluate_ready_task(
         compatibility_bundles: runtime.compatibility_bundles.clone(),
     });
     let mut prerequisites = Vec::new();
+    if let Some(request) = &task.start {
+        if start::restore_held(connection)? {
+            return Ok(blocked_scheduler_evaluation(
+                &task,
+                "scheduler.restore_hold",
+                DecisionEvidenceState::Pending,
+                DecisionOwner::Human,
+                serde_json::json!({"task_id":task.task_id}),
+                Some(
+                    "Review the restored workspace and release the recovery hold before starting."
+                        .into(),
+                ),
+                prerequisites,
+                SchedulerMutation::None,
+                None,
+                Vec::new(),
+            ));
+        }
+        if !request.current(connection, &task.task_id, task.task_version)? {
+            return Ok(blocked_scheduler_evaluation(
+                &task,
+                "scheduler.start_stale",
+                DecisionEvidenceState::Stale,
+                DecisionOwner::Human,
+                serde_json::json!({"task_id":task.task_id}),
+                Some("The task, agents, checks or folder changed. Review the task before starting again.".into()),
+                prerequisites,
+                SchedulerMutation::BacklogNeedsInput,
+                None,
+                Vec::new(),
+            ));
+        }
+    }
     if task.has_task_access
         && (task.single_step
             || task_access::queue_authorized_in(connection, &task.task_id)? != Some(true))
@@ -256,6 +318,27 @@ fn evaluate_ready_task(
             DecisionOwner::Human,
             serde_json::json!({"task_id":task.task_id}),
             Some("Full access no longer matches this task. Revoke access and review the task settings before starting.".into()),
+            prerequisites,
+            SchedulerMutation::None,
+            None,
+            Vec::new(),
+        ));
+    }
+    if crate::workflow::task_workspace_mode(connection, &task.task_id)?
+        == crate::domain::WorkspaceMode::MainCheckout
+        && connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM chat_project_leases WHERE project_id=?1)",
+            [&task.project_id],
+            |r| r.get::<_, bool>(0),
+        )?
+    {
+        return Ok(blocked_scheduler_evaluation(
+            &task,
+            "scheduler.chat_folder",
+            DecisionEvidenceState::Pending,
+            DecisionOwner::Human,
+            serde_json::json!({"project_id":task.project_id}),
+            Some("Close the chat using this Original folder before starting work.".into()),
             prerequisites,
             SchedulerMutation::None,
             None,
@@ -334,7 +417,9 @@ fn evaluate_ready_task(
     }
     if task.controls_enabled {
         let controls = run_controls::load(connection, &task.project_id)?;
-        let automatic = !task.single_step && (!task.queue_paused || task.has_task_access);
+        let automatic = task.start.is_none()
+            && !task.single_step
+            && (!task.queue_paused || task.has_task_access);
         if let Some((reason, owner)) = run_controls::hold(&controls, automatic) {
             let mut evidence = serde_json::to_value(controls)?;
             if reason == "scheduler.project_capacity_full" {
@@ -379,7 +464,7 @@ fn evaluate_ready_task(
         serde_json::json!({"active":global_active,"limit":2}),
         None,
     ));
-    if task.queue_paused && !task.single_step && !task.has_task_access {
+    if task.queue_paused && !task.single_step && !task.has_task_access && task.start.is_none() {
         return Ok(blocked_scheduler_evaluation(
             &task,
             "scheduler.queue_paused",
@@ -411,6 +496,7 @@ fn evaluate_ready_task(
         serde_json::json!({
             "queue_paused":task.queue_paused,
             "run_next_requested":task.single_step,
+            "start_requested":task.start.is_some(),
             "task_access":task.has_task_access,
         }),
         None,
@@ -494,7 +580,7 @@ fn evaluate_ready_task(
     ));
     let incomplete_dependency: Option<(String, String, String, i64)> = connection
         .query_row(
-            "SELECT parent.id,parent.lifecycle,parent.project_id,parent.version
+            "SELECT parent.id,CASE WHEN EXISTS(SELECT 1 FROM task_ends WHERE task_id=parent.id AND phase='ended') THEN 'ended' ELSE parent.lifecycle END,parent.project_id,parent.version
              FROM task_dependencies dependency
              JOIN tasks parent ON parent.id=dependency.depends_on_task_id
              WHERE dependency.task_id=?1 AND parent.lifecycle!='done'
@@ -508,7 +594,11 @@ fn evaluate_ready_task(
     {
         let mut evaluation = blocked_scheduler_evaluation(
             &task,
-            "scheduler.dependency_incomplete",
+            if lifecycle == "ended" {
+                "scheduler.dependency_ended"
+            } else {
+                "scheduler.dependency_incomplete"
+            },
             DecisionEvidenceState::Pending,
             DecisionOwner::External,
             serde_json::json!({
@@ -534,6 +624,43 @@ fn evaluate_ready_task(
         serde_json::json!({"task_id":task.task_id.clone()}),
         None,
     ));
+    if let (Some(_), Some(request)) = (runtime, &task.start) {
+        let problem = match start::reviewed_branch(connection, &task.project_id) {
+            Ok(branch) if branch == request.branch => None,
+            Ok(_) => {
+                Some("The project branch changed. Review the task before starting again.".into())
+            }
+            Err(error) => Some(format!("Could not confirm the project folder. {error:#}")),
+        };
+        if let Some(problem) = problem {
+            return Ok(blocked_scheduler_evaluation(
+                &task,
+                "scheduler.start_baseline_stale",
+                DecisionEvidenceState::Stale,
+                DecisionOwner::Human,
+                serde_json::json!({"project_id":task.project_id,"base_revision":task.base_revision}),
+                Some(problem),
+                prerequisites,
+                SchedulerMutation::BacklogNeedsInput,
+                None,
+                Vec::new(),
+            ));
+        }
+    }
+    if let Err(error) = crate::workflow::validate_ready_scope(connection, &task.task_id) {
+        return Ok(blocked_scheduler_evaluation(
+            &task,
+            "scheduler.task_scope_incomplete",
+            DecisionEvidenceState::Missing,
+            DecisionOwner::Human,
+            serde_json::json!({"task_id":task.task_id}),
+            Some(error.to_string()),
+            prerequisites,
+            SchedulerMutation::BacklogNeedsInput,
+            None,
+            Vec::new(),
+        ));
+    }
     if crate::workflow::task_family(connection, &task.task_id)?
         == crate::domain::WorkflowFamily::SingleAgent
     {
@@ -545,7 +672,15 @@ fn evaluate_ready_task(
             prerequisites,
         );
     }
-    if let Err(error) = crate::trip::require_project_ready(connection, &task.project_id) {
+    if let Err(error) =
+        crate::trip::require_project_ready(connection, &task.project_id).and_then(|()| {
+            crate::workflow::project_setup::require_trip_choice(
+                connection,
+                &task.project_id,
+                &task.task_id,
+            )
+        })
+    {
         return Ok(blocked_scheduler_evaluation(
             &task,
             "scheduler.project_readiness_stale",
@@ -995,6 +1130,19 @@ fn blocked_scheduler_evaluation(
         None,
     ));
     let binding = scheduler_binding(task);
+    let mutation = if task.start.is_some()
+        && matches!(
+            state,
+            DecisionEvidenceState::Stale | DecisionEvidenceState::Missing
+        )
+        && matches!(
+            mutation,
+            SchedulerMutation::NeedsInput | SchedulerMutation::Blocked
+        ) {
+        SchedulerMutation::BacklogNeedsInput
+    } else {
+        mutation
+    };
     SchedulerEvaluation {
         decision: scheduler_decision(
             task,
@@ -1061,7 +1209,8 @@ fn scheduler_decision(
     next_action: Option<DecisionNextAction>,
     mut control_policy: DecisionControlPolicy,
 ) -> DecisionExplanation {
-    if !task.has_task_access
+    if task.start.is_none()
+        && !task.has_task_access
         && crate::workflow::ordinary_control_allowed(
             "ready", "none", None, None, None, false, "run_next",
         )
@@ -1173,6 +1322,7 @@ impl Scheduler {
 
     pub(crate) fn claim_next_with_decision(&self) -> Result<SchedulerClaimOutcome> {
         self.store.require_execution_unheld("scheduler claims")?;
+        crate::chat::check_folders(&self.store)?;
         let now = Utc::now().to_rfc3339();
         let mut connection = self.store.lock()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -1216,8 +1366,9 @@ impl Scheduler {
                 }
                 SchedulerMutation::BacklogNeedsInput => {
                     transaction.execute(
-                        "UPDATE tasks SET lifecycle='backlog',attention='needs_input',ready_at=NULL,updated_at=?1 WHERE id=?2",
-                        params![now, task_id],
+                        "UPDATE tasks SET lifecycle='backlog',attention='needs_input',ready_at=NULL,
+                             updated_at=?1,version=version+?3 WHERE id=?2",
+                        params![now, task_id, evaluation.task.start.is_some()],
                     )?;
                 }
                 SchedulerMutation::QueuedCapacity => {
@@ -1261,6 +1412,7 @@ impl Scheduler {
             base_revision,
             single_step,
             has_task_access,
+            start,
             controls_enabled,
             ..
         } = candidate;
@@ -1373,7 +1525,15 @@ impl Scheduler {
         transaction.execute("INSERT INTO claims(id,task_id,attempt_id,repository_identity,state,created_at,updated_at,separate_workspace)
             VALUES(?1,?2,?3,?4,'reserved',?5,?5,?6)",
             params![claim_id,task_id,attempt_id,repository_identity,now,separate.then_some(&workspace_id)])?;
-        if controls_enabled && !single_step {
+        if let Some(request) = &start {
+            let consumed = transaction.execute(
+                "DELETE FROM task_start_requests WHERE task_id=?1 AND start_id=?2 AND version=?3",
+                params![task_id, request.id, task_version],
+            )?;
+            if consumed != 1 {
+                bail!("Start changed before the workspace was reserved. Refresh the task.")
+            }
+        } else if controls_enabled && !single_step {
             transaction.execute(
                 "INSERT INTO automatic_task_starts(attempt_id,project_id) VALUES(?1,?2)",
                 params![attempt_id, project_id],
@@ -1389,6 +1549,9 @@ impl Scheduler {
         }
         transaction.execute("INSERT INTO scheduler_projects(project_id,last_claimed_at) VALUES(?1,?2) ON CONFLICT(project_id) DO UPDATE SET last_claimed_at=excluded.last_claimed_at", params![project_id,now])?;
         transaction.execute("UPDATE tasks SET lifecycle='in_progress',attention='none',version=version+1,updated_at=?1 WHERE id=?2", params![now,task_id])?;
+        let dispatch_id = start
+            .map(|request| request.id)
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
         crate::workflow::record_workspace_dispatch_intent(
             &transaction,
             &attempt_id,
@@ -1397,7 +1560,7 @@ impl Scheduler {
             } else {
                 crate::workflow::WorkspaceDispatchIntent::Automatic
             },
-            &uuid::Uuid::new_v4().to_string(),
+            &dispatch_id,
             &now,
         )?;
         transaction.commit()?;
@@ -1466,6 +1629,9 @@ impl Scheduler {
         let _preparation = self.store.root_preparation_guard()?;
         let policy: serde_json::Value = {
             let connection = self.store.lock()?;
+            if crate::workflow::end::blocks_attempt(&connection, &plan.attempt_id)? {
+                return Ok(None);
+            }
             let json: String = connection.query_row(
                 "SELECT w.policy_json FROM workspaces w JOIN claims c ON c.attempt_id=w.attempt_id
                  JOIN attempts a ON a.id=w.attempt_id
@@ -1692,7 +1858,7 @@ impl Scheduler {
         if workspace_changed != 1 || claim_changed != 1 || attempt_changed != 1 {
             bail!("workspace claim tuple changed before atomic publication")
         }
-        if held {
+        if held && !crate::workflow::end::blocks_attempt(&transaction, &plan.attempt_id)? {
             let task_changed = transaction.execute(
                 "UPDATE tasks SET attention='paused',version=version+1,updated_at=?1 WHERE id=?2 AND lifecycle NOT IN ('done','cancelled')",
                 params![now, plan.task_id],
@@ -1824,17 +1990,25 @@ impl Scheduler {
             "UPDATE attempts SET status='failed',updated_at=?1 WHERE id=?2",
             params![now, plan.attempt_id],
         )?;
-        // A failed reservation consumed this grant's one attempt. Requeueing
-        // it could let automatic start pick up another workspace after revoke.
-        let granted: bool = transaction.query_row(
-            "SELECT EXISTS(SELECT 1 FROM task_access_grants WHERE attempt_id=?1)",
-            params![plan.attempt_id],
+        // Both Full access and Start are spent even if workspace preparation fails.
+        let one_shot: bool = transaction.query_row(
+            "SELECT EXISTS(SELECT 1 FROM task_access_grants WHERE attempt_id=?1)
+             OR EXISTS(SELECT 1 FROM audit_events e JOIN operation_receipts r ON r.operation_id=e.operation_id
+                WHERE e.entity_kind='attempt' AND e.entity_id=?1 AND e.event_code='workspace.dispatch_intent'
+                  AND r.actor_key='human_control' AND r.operation_kind='human_command'
+                  AND json_extract(r.result_json,'$.entity_id')=?2
+                  AND json_extract(r.result_json,'$.state')='start_requested')",
+            params![plan.attempt_id, plan.task_id],
             |row| row.get(0),
         )?;
         transaction.execute(
             "UPDATE tasks SET lifecycle=?3,attention='blocked',version=version+1,updated_at=?1,
                 ready_at=CASE WHEN ?3='ready' THEN ready_at END WHERE id=?2",
-            params![now, plan.task_id, if granted { "backlog" } else { "ready" }],
+            params![
+                now,
+                plan.task_id,
+                if one_shot { "backlog" } else { "ready" }
+            ],
         )?;
         transaction.commit()?;
         bail!("{reason}")
@@ -1869,7 +2043,8 @@ impl Scheduler {
                AND (w.state IN ('reserved','unknown','recovery_required')
                     OR (w.state='ready' AND a.status='workspace_reserved'))
                AND a.status NOT IN ('cancelled','done','failed')
-               AND t.lifecycle NOT IN ('done','cancelled')
+               AND t.lifecycle NOT IN ('done','cancelled','ending')
+               AND NOT EXISTS(SELECT 1 FROM task_end_attempts WHERE attempt_id=a.id)
                AND NOT EXISTS(SELECT 1 FROM rework_intents ri WHERE ri.new_attempt_id=w.attempt_id
                  AND ri.state NOT IN ('completed','cancelled'))",
         )?;
@@ -2495,6 +2670,7 @@ fn workspace_recovery_tuple_in(
              WHERE t.id=?1 AND t.version=?2 AND a.id=?3 AND a.status='needs_recovery'
                AND t.lifecycle NOT IN ('done','cancelled') AND t.archived_at IS NULL
                AND w.id=?4 AND w.state IN ('unknown','recovery_required') AND c.state='unknown'
+               AND NOT EXISTS(SELECT 1 FROM task_end_attempts e WHERE e.attempt_id=a.id)
                AND c.task_id=t.id AND c.repository_identity=w.repository_identity
                AND EXISTS(SELECT 1 FROM recovery_records r WHERE r.attempt_id=a.id
                    AND r.state='attention_required'
@@ -2848,7 +3024,8 @@ pub(crate) fn record_workspace_reservation_recovery_in(
         params![now, attempt_id],
     )?;
     transaction.execute(
-        "UPDATE tasks SET attention='needs_recovery',version=version+CASE WHEN attention='needs_recovery' THEN 0 ELSE 1 END,updated_at=?1 WHERE id=?2",
+        "UPDATE tasks SET attention='needs_recovery',version=version+CASE WHEN attention='needs_recovery' THEN 0 ELSE 1 END,updated_at=?1 WHERE id=?2
+           AND NOT EXISTS(SELECT 1 FROM task_ends WHERE task_id=?2)",
         params![now, task_id],
     )?;
     let detail = serde_json::json!({

@@ -1,0 +1,423 @@
+use super::{
+    protocol::{Command, ProjectReview},
+    Refused,
+};
+use crate::{
+    domain::{ExecutableFingerprint, Provider},
+    operations::Application,
+    providers,
+    store::Store,
+};
+use anyhow::{ensure, Context, Result};
+use rusqlite::{params, Connection};
+use std::fs;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+use std::path::{Path, PathBuf};
+
+pub(super) const VERSION: &str = "2.1.357 (Claude Code)";
+const DIGEST: &str = "4c40d6fb7cbac09dd86f1eeacf57c87f658b4a59d55a9c0c99fd9a43c5303a30";
+pub(super) const MODEL: &str = "claude-opus-5-6";
+pub(super) const EFFORT: &str = "high";
+pub(super) const WARNING: &str = "Claude can reach task files outside this folder. Codex and AGY are unavailable. Ask separately requires verified read-only access.";
+
+pub(super) fn eligible(store: &Store) -> Result<ExecutableFingerprint> {
+    ensure!(
+        cfg!(all(target_os = "macos", target_arch = "aarch64"))
+            && Path::new("/usr/bin/sandbox-exec").is_file(),
+        "Chat needs the verified Apple silicon macOS sandbox."
+    );
+    let catalog = store
+        .compatibility_bundles
+        .catalog()
+        .context("Chat needs the current signed withdrawal list.")?;
+    let path = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+        .filter(|dir| dir.is_absolute())
+        .map(|dir| dir.join("claude"))
+        .find(|path| path.is_file())
+        .context("Install the verified Claude Code 2.1.357 to open Chat.")?;
+    let image = providers::executable_fingerprint(&path)
+        .context("Cannot verify the local Claude executable.")?;
+    ensure!(
+        image.sha256.as_deref() == Some(DIGEST)
+            && fs::metadata(&image.canonical_path)?.mode() & 0o111 != 0,
+        "Only the verified Claude Code 2.1.357 build is available for Chat."
+    );
+    catalog
+        .require_first_use_mapping(
+            Provider::Claude,
+            VERSION,
+            VERSION,
+            "chat",
+            DIGEST,
+            &image.helper_sha256,
+        )
+        .context("The current signed policy does not allow this Claude build for Chat.")?;
+    Ok(image)
+}
+
+pub(super) fn overlap(left: &Path, right: &Path) -> bool {
+    left.starts_with(right) || right.starts_with(left)
+}
+
+fn folder_key(path: &Path) -> Result<String> {
+    let meta = fs::symlink_metadata(path)?;
+    ensure!(
+        path.is_absolute() && meta.is_dir() && path.canonicalize()?.as_os_str() == path.as_os_str(),
+        "Select the physical folder directly, without links or aliases."
+    );
+    Ok(format!("{}:{}", meta.dev(), meta.ino()))
+}
+
+pub(crate) fn check_folders(store: &Store) -> Result<()> {
+    let folders = {
+        let db = store.lock()?;
+        let mut query = db.prepare("SELECT folder,folder_key FROM chats WHERE state!='closed'")?;
+        let rows = query.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    for (path, key) in folders {
+        ensure!(
+            folder_key(Path::new(&path)).is_ok_and(|actual| actual == key),
+            "A chat folder moved or changed identity. Close that chat before continuing."
+        );
+    }
+    Ok(())
+}
+
+fn safe_path(path: &Path) -> Result<&str> {
+    let s = path
+        .to_str()
+        .context("Choose a folder with a valid UTF-8 path.")?;
+    ensure!(
+        path.is_absolute() && s.len() <= 4096 && !s.chars().any(char::is_control),
+        "Choose a shorter absolute folder path without control characters."
+    );
+    Ok(s)
+}
+
+fn repository(path: &Path) -> Result<Option<crate::workspace::RepositoryInfo>> {
+    for parent in path.ancestors() {
+        let git = parent.join(".git");
+        match fs::symlink_metadata(&git) {
+            Ok(meta) => {
+                ensure!(
+                    meta.is_dir(),
+                    "Linked worktrees and aliased Git controls cannot be used for Chat."
+                );
+                let repo = crate::workspace::inspect_for_registration(parent)?;
+                ensure!(
+                    repo.common_directory == git,
+                    "Shared Git controls cannot be used for Chat."
+                );
+                return Ok(Some(repo));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(None)
+}
+
+fn private_folder(home: &Path, id: &str) -> Result<PathBuf> {
+    let base = home.join("AgentPane Chats");
+    let mut builder = fs::DirBuilder::new();
+    builder.mode(0o700);
+    if !base.try_exists()? {
+        builder.create(&base)?;
+    }
+    let meta = fs::symlink_metadata(&base)?;
+    ensure!(
+        meta.is_dir() && meta.uid() == unsafe { libc::geteuid() } && meta.mode() & 0o077 == 0,
+        "The general chat folder must be private and owned by you."
+    );
+    let path = base.join(id);
+    builder.create(&path)?;
+    Ok(path)
+}
+
+pub(super) struct Launch {
+    pub project: Option<(String, ProjectReview)>,
+    pub session_id: uuid::Uuid,
+    pub image: ExecutableFingerprint,
+    pub home: PathBuf,
+    pub folder: PathBuf,
+    pub key: String,
+    pub repository: Option<String>,
+    pub policy: String,
+    pub boot: String,
+}
+
+fn policy(
+    app: &Application,
+    home: &Path,
+    folder: &Path,
+    repo: Option<&crate::workspace::RepositoryInfo>,
+) -> Result<String> {
+    let mut guarded = vec![
+        app.paths.root.clone(),
+        app.paths.socket_dir.clone(),
+        crate::database::default_backup_root(&app.paths)?,
+        std::env::current_exe()?.canonicalize()?,
+        PathBuf::from("/Applications/AgentPane.app"),
+    ];
+    let (owner, _, _) = crate::service::owner_identity()?;
+    for base in [owner.as_path(), home] {
+        for name in [
+            "Library/Application Support/AgentPane",
+            "Library/Caches/AgentPane",
+            "Library/Logs/AgentPane",
+            "Library/LaunchAgents",
+            "Applications/AgentPane.app",
+            "Library/Keychains",
+            ".ssh",
+            ".aws",
+            ".codex",
+            ".claude/skills/trip-explorer-workflow",
+        ] {
+            guarded.push(base.join(name));
+        }
+    }
+    let mut roots = std::collections::BTreeSet::new();
+    crate::service::ownership::backup_directories(
+        &owner,
+        &app.paths,
+        &mut roots,
+        std::time::Instant::now() + std::time::Duration::from_secs(2),
+    )?;
+    guarded.extend(roots);
+    let mut profile = String::from(
+        r##"(version 1)
+(allow default)
+(deny network-outbound (remote unix-socket (regex #"/(control|role)[.]sock$")))
+(deny file-read* file-write* (regex #"^/(private/)?tmp/agentpane-[0-9a-f]+/")
+    (regex #"/(AgentPane[.]app|[.]agentpane|[.]trip|trip-explorer-workflow|Application Support/AgentPane|hooks/v1)(/|$)")
+    (regex #"/(state/agentpane[.]sqlite3|run/instance[.](json|lock)|agentpane[.]jsonl|database[.]sqlite3|transcripts/|artifacts/)"))
+(deny file-write* (regex #"/([.]git|AGENTS[.]md|CLAUDE[.]md)(/|$)"))
+"##,
+    );
+    for path in guarded {
+        if path.try_exists()? {
+            ensure!(
+                path.canonicalize()? == path,
+                "A protected folder has an alias. Check storage before opening Chat."
+            );
+        }
+        ensure!(
+            !overlap(folder, &path),
+            "Chat cannot use an AgentPane data, control or support folder."
+        );
+        let path = serde_json::to_string(safe_path(&path)?)?;
+        profile.push_str(&format!("(deny file-read* file-write* (subpath {path}))\n"));
+    }
+    if let Some(repo) = repo {
+        let path = serde_json::to_string(safe_path(&repo.common_directory)?)?;
+        profile.push_str(&format!("(deny file-write* (subpath {path}))\n"));
+    }
+    ensure!(
+        profile.len() <= 64 * 1024,
+        "Too many protected folders to start a safe chat."
+    );
+    Ok(profile)
+}
+
+pub(super) fn validate_title(title: &str) -> Result<()> {
+    ensure!(
+        !title.trim().is_empty()
+            && title.len() <= 512
+            && title.chars().count() <= 200
+            && !title.chars().any(char::is_control),
+        Refused(
+            "Enter a title without control characters, up to 200 characters and 512 UTF-8 bytes."
+        )
+    );
+    Ok(())
+}
+
+impl ProjectReview {
+    pub(super) fn require_current(&self, db: &Connection, id: &str) -> Result<()> {
+        let matches = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM projects WHERE id=?1 AND version=?2
+             AND repository_path=?3 AND repository_identity=?4 AND display_name=?5
+             AND internal_purpose IS NULL)",
+            params![
+                id,
+                self.version,
+                self.repository_path,
+                self.repository_identity,
+                self.display_name
+            ],
+            |r| r.get::<_, bool>(0),
+        )?;
+        ensure!(
+            matches,
+            Refused("The project or its folder changed. Review it again before opening Chat.")
+        );
+        Ok(())
+    }
+}
+
+pub(super) fn prepare(app: &Application, cmd: &Command, id: &str) -> Result<Launch> {
+    let Command::Open {
+        project_id,
+        project_review,
+        path,
+        allow_limited: true,
+        ..
+    } = cmd
+    else {
+        anyhow::bail!("Expected Open")
+    };
+    let image = eligible(&app.store)?;
+    let home = PathBuf::from(std::env::var_os("HOME").context("Missing CLI home")?);
+    folder_key(&home)?;
+    ensure!(
+        fs::metadata(&home)?.uid() == unsafe { libc::geteuid() }
+            && !home.starts_with(&app.paths.root),
+        "Chat needs a separate, locally owned home folder."
+    );
+    let (folder, project) = match (project_id, path) {
+        (Some(id), None) => {
+            let review = project_review.as_ref().context("Missing project review.")?;
+            review.require_current(&*app.store.lock()?, id)?;
+            (
+                PathBuf::from(&review.repository_path),
+                Some(review.repository_identity.clone()),
+            )
+        }
+        (None, Some(path)) => (PathBuf::from(path), None),
+        (None, None) => {
+            let base = home.join("AgentPane Chats");
+            ensure!(
+                !overlap(&base, &app.paths.root)
+                    && (!base.try_exists()? || fs::symlink_metadata(&base)?.is_dir())
+                    && repository(&base)?.is_none(),
+                "The general chat folder must be separate from projects and app storage."
+            );
+            (private_folder(&home, id)?, None)
+        }
+        _ => anyhow::bail!("Choose one project or one folder."),
+    };
+    safe_path(&folder)?;
+    let key = folder_key(&folder)?;
+    for ancestor in folder.ancestors() {
+        ensure!(
+            !ancestor.join("state/agentpane.sqlite3").try_exists()?
+                && !ancestor.join("run/instance.json").try_exists()?,
+            "Choose a folder outside AgentPane data and control directories."
+        );
+    }
+    ensure!(
+        !folder.components().any(|c| matches!(
+            c.as_os_str().to_str(),
+            Some(
+                ".git"
+                    | ".trip"
+                    | ".agentpane"
+                    | "AgentPane.app"
+                    | "trip-explorer-workflow"
+                    | "transcripts"
+                    | "artifacts"
+            )
+        )),
+        "Choose a folder outside task controls."
+    );
+    let repo = repository(&folder)?;
+    let identity = repo.as_ref().map(|r| r.identity.clone());
+    if let Some(project) = project {
+        ensure!(
+            identity.as_ref() == Some(&project) && repo.as_ref().is_some_and(|r| r.root == folder),
+            "The project folder changed. Check its registration."
+        );
+    }
+    let policy = policy(app, &home, &folder, repo.as_ref())?;
+    Ok(Launch {
+        project: project_id.clone().zip(project_review.clone()),
+        session_id: uuid::Uuid::new_v4(),
+        image,
+        home,
+        folder,
+        key,
+        repository: identity,
+        policy,
+        boot: crate::supervisor::system_boot_identity()?,
+    })
+}
+
+impl Launch {
+    pub(super) fn check_input(&self, app: &Application) -> Result<()> {
+        ensure!(
+            app.dispatch_enabled()
+                && !app.is_draining()
+                && folder_key(&self.folder)? == self.key
+                && eligible(&app.store)? == self.image,
+            "The chat folder, executable or service changed. Close this chat."
+        );
+        Ok(())
+    }
+    pub(super) fn revalidate(&self, app: &Application) -> Result<()> {
+        self.check_input(app)?;
+        let repo = repository(&self.folder)?;
+        ensure!(
+            repo.as_ref().map(|r| &r.identity) == self.repository.as_ref()
+                && (self.project.is_none() || repo.as_ref().is_some_and(|r| r.root == self.folder))
+                && policy(app, &self.home, &self.folder, repo.as_ref())? == self.policy,
+            "The chat protections changed. Close this chat."
+        );
+        Ok(())
+    }
+
+    pub(super) fn check_lease(&self, db: &Connection, id: &str) -> Result<()> {
+        if let Some((project, review)) = &self.project {
+            review.require_current(db, project)?;
+        }
+        let reserved = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM chats WHERE id=?1 AND state='opening' AND folder=?2
+             AND folder_key=?3 AND repository_identity IS ?4 AND project_id IS ?5 AND boot=?6)",
+            params![
+                id,
+                safe_path(&self.folder)?,
+                self.key,
+                self.repository,
+                self.project.as_ref().map(|(id, _)| id),
+                self.boot
+            ],
+            |r| r.get::<_, bool>(0),
+        )?;
+        ensure!(
+            reserved,
+            Refused("The chat folder reservation changed. Review it again.")
+        );
+        check_lease(db, id)
+    }
+}
+
+pub(super) fn check_lease(db: &Connection, id: &str) -> Result<()> {
+    let conflict:bool=db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM chats c JOIN chats other ON other.id!=c.id AND other.state!='closed'
+               WHERE c.id=?1 AND (c.folder_key=other.folder_key OR c.repository_identity=other.repository_identity
+                OR instr(c.folder||'/',other.folder||'/')=1 OR instr(other.folder||'/',c.folder||'/')=1))
+             OR EXISTS(SELECT 1 FROM chat_project_leases l JOIN operation_receipts r ON
+                (r.actor_key=l.repository_identity OR json_extract(r.result_json,'$.target.project_id')=l.project_id)
+               WHERE l.chat_id=?1 AND r.operation_kind='taskdeck_delivery_pending')
+             OR EXISTS(SELECT 1 FROM chat_project_leases l JOIN projects p ON p.id=l.project_id
+               WHERE l.chat_id=?1 AND p.internal_purpose IS NOT NULL)
+             OR EXISTS(SELECT 1 FROM chat_blocked_attempts b WHERE b.chat_id=?1 AND (
+                EXISTS(SELECT 1 FROM claims c WHERE c.attempt_id=b.attempt_id
+                    AND c.state IN ('reserved','launching','running','unknown','stopping'))
+                OR EXISTS(SELECT 1 FROM launch_permits WHERE attempt_id=b.attempt_id AND state='issued')
+                OR EXISTS(SELECT 1 FROM check_runs WHERE attempt_id=b.attempt_id
+                    AND status IN ('launch_reserved','running','recovery_required','launch_ambiguous'))
+                OR EXISTS(SELECT 1 FROM role_generations g JOIN sessions s ON s.role_generation_id=g.id
+                    WHERE g.attempt_id=b.attempt_id AND (s.status NOT IN ('exited','launch_failed')
+                    OR (s.status='exited' AND coalesce(json_extract(s.exit_json,'$.process_group_quiescent'),0)!=1)
+                    OR EXISTS(SELECT 1 FROM resume_invocations i WHERE i.session_id=s.id
+                        AND i.state NOT IN ('exited','proven_nondelivery'))))))
+             OR EXISTS(SELECT 1 FROM workspaces w JOIN chats c ON c.id=?1 WHERE
+               (instr(c.folder||'/',w.path||'/')=1 OR instr(w.path||'/',c.folder||'/')=1)
+               AND (NOT EXISTS(SELECT 1 FROM projects p WHERE p.repository_path=w.path)
+                 OR EXISTS(SELECT 1 FROM claims a WHERE a.attempt_id=w.attempt_id
+                   AND a.state IN ('reserved','launching','running','unknown','stopping'))))",
+             [id],|r|r.get(0))?;
+    ensure!(!conflict, Refused("This folder overlaps another chat, task workspace, Original folder run or pending Apply or Undo."));
+    Ok(())
+}

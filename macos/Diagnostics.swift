@@ -529,7 +529,7 @@ private struct RestoreHold: View {
                     let target = notice["target"]
                     if target["kind"] == "project_setup" ||
                         (target["kind"] == "recovery_record" && target["recovery_id"] == evidence["id"]
-                            && target["task_id"] == task["id"] && target["attempt_id"] == task["active_attempt"]["id"]) {
+                            && target["task_id"] == task["id"] && model.state.resolves(target)) {
                         Button(target["kind"] == "project_setup" ? "Review project settings" : "Review recovery record") {
                             model.openAttention(target, id: notice.id)
                         }.desktopAction(.navigation)
@@ -1575,23 +1575,26 @@ private struct RecoveryPanel: View {
     @ObservedObject var model: DesktopModel
     let target: J
     private var task: J { model.task }
-    private var records: [J] {
+    private func records(for stops: [StopRecovery]) -> [J] {
         let attempt = task["active_attempt"]
-        return model.state["recovery"].items.filter {
-            $0["state"] == "attention_required" && !attempt.id.isEmpty && $0["attempt_id"] == attempt["id"]
-                && (target.isNull || target["recovery_id"] == $0["id"])
+        return model.state["recovery"].items.filter { record in
+            record["state"] == "attention_required" && !attempt.id.isEmpty &&
+                (record["attempt_id"] == attempt["id"] || stops.contains { $0.record == record }) &&
+                (target.isNull || target["recovery_id"] == record["id"])
         }
     }
 
-    private var targetMatches: Bool {
+    private func targetMatches(_ records: [J]) -> Bool {
         target == model.target && target["kind"] == "recovery_record"
             && target["project_id"].text == model.projectID && task["project_id"] == target["project_id"]
-            && target["task_id"].text == task.id && target["attempt_id"] == task["active_attempt"]["id"]
-            && target["recovery_id"].recorded && records.count == 1
-            && model.state["attention"].items.contains { $0["target"] == target }
+            && target["task_id"].text == task.id && records.count == 1
+            && model.state.offers(target, attentionID: model.targetAttentionID) && model.state.resolves(target)
     }
 
     var body: some View {
+        let context = DecisionContext(model, page: .diagnostics)
+        let stops = context.heldStops
+        let records = self.records(for: stops)
         VStack(alignment: .leading, spacing: studio.gap) {
             HStack {
                 Label(target.isNull ? "Recovery steps" : "Selected recovery record", systemImage: "lifepreserver").font(.title2.bold())
@@ -1600,7 +1603,7 @@ private struct RecoveryPanel: View {
                 Spacer()
                 Button("Refresh recovery") { model.refresh() }.desktopAction(.secondary).disabled(model.refreshing)
             }
-            if !target.isNull && !targetMatches {
+            if !target.isNull && !targetMatches(records) {
                 Text("The recovery item changed or was resolved. Open a current item in All projects.")
                 Button("All projects") { model.filterWorkspace("") }.desktopAction(.navigation)
             } else {
@@ -1626,11 +1629,21 @@ private struct RecoveryPanel: View {
                         StudioBadge("No open recovery records for this run")
                     }
                     ForEach(records, id: \.id) { record in
-                        RecoveryRecord(model: model, task: task, record: record, target: target)
-                            .id([record.id, record["updated_at"].text, task["version"].metric, record["attempt_id"].text])
+                        if record["detail"]["kind"] == "graceful_stop_deadline" && model.state.endBlocksWork(task) {
+                            let matches = stops.filter { $0.record == record }
+                            DiagnosticCard(title: "Agent did not stop in time", symbol: "exclamationmark.triangle") {
+                                Text(verbatim: "Recovery record \(record.id) · run \(record["attempt_id"].text)")
+                                Text("Exit must be verified before End can finish. Forcing a stop may lose unsaved work.")
+                                if matches.isEmpty { Text("No matching process action. Refresh recovery.") }
+                                context.stopControls(matches)
+                            }
+                        } else {
+                            RecoveryRecord(model: model, task: task, record: record, target: target)
+                                .id([record.id, record["updated_at"].text, task["version"].metric, record["attempt_id"].text])
+                        }
                     }
                     let progression = task["active_attempt"]["progression"]
-                    if !progression.isNull {
+                    if !progression.isNull && (target.isNull || target["attempt_id"] == task["active_attempt"]["id"]) {
                         DiagnosticCard(title: "TRIP decisions", symbol: "list.bullet") {
                             ProgressionSummary(view: progression)
                             Text("Open Decisions to inspect saved files, change limits or choose an available action.")

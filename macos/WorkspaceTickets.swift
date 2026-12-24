@@ -59,6 +59,8 @@ struct WorkspaceIndex {
         }, by: { $0["subject"]["task_id"].text })
         let items = state["attention"].items
         let actions = Dictionary(grouping: items.filter { !$0.isAutomaticWait }, by: { $0["target"]["task_id"].text })
+        let starts = Dictionary(grouping: state["start_requests"].items, by: { $0["task_id"].text })
+        let ends = Dictionary(grouping: state["task_end"].items, by: { $0["task_id"].text })
         // Keep the provider’s disposable test out of the user's queue. Its
         // permission requests remain visible in notices and session controls.
         let probes = state.agentCheckTaskIDs
@@ -74,7 +76,9 @@ struct WorkspaceIndex {
             }
             return WorkspaceTicket(task: task, project: projects[task["project_id"].text] ?? .null,
                                    sessions: related, action: actions[task.id]?.first ?? .null,
-                                   draftDecision: draftDecisions[task.id]?.first ?? .null, access: access[task["project_id"].text])
+                                   draftDecision: draftDecisions[task.id]?.first ?? .null, access: access[task["project_id"].text],
+                                   start: starts[task.id]?.first ?? .null,
+                                   end: ends[task.id]?.first.flatMap { TaskEnd($0, task: task) })
         }
         byProject = Dictionary(grouping: tickets, by: { $0.project.id })
         runningProjects = Set(tickets.filter { $0.liveCount > 0 }.map { $0.project.id })
@@ -150,11 +154,20 @@ struct WorkspaceTicket: Identifiable {
         }
     }
 
-    init(task: J, project: J, sessions: [J], action: J, draftDecision: J = .null, access: TeamAccess? = nil) {
+    init(task: J, project: J, sessions: [J], action: J, draftDecision: J = .null, access: TeamAccess? = nil,
+         start: J = .null, end: TaskEnd? = nil) {
         self.task = task
         self.project = project
         self.sessions = sessions
-        (lane, status) = Self.classify(task, project, action, sessions, draftDecision, access)
+        let classification = Self.classify(task, project, action, sessions, draftDecision, access)
+        if let end, end.hasIntent {
+            lane = end.phase == .stopping ? .running : end.phase == .ended ? .done : .attention
+            status = end.phase.label
+        } else {
+            lane = classification.0
+            status = lane == .queued && start["version"] == task["version"] && start["reason"].present
+                ? "Start requested · " + start["reason"].text : classification.1
+        }
         let progress = task["progress"]
         let times = [progress["last_meaningful_at"], progress["waiting_since"],
                      task["active_attempt"]["human_acceptance_at"]] + sessions.map { $0["updated_at"] }

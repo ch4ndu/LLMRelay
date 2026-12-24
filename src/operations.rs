@@ -73,6 +73,7 @@ pub struct Application {
     pub paths: InstancePaths,
     pub store: Store,
     pub supervisor: Supervisor,
+    pub(crate) chats: Arc<crate::chat::Runtime>,
     pub hooks: HookAssets,
     pub diagnostics: DiagnosticSink,
     pub scheduler: Scheduler,
@@ -86,8 +87,8 @@ pub struct Application {
     drain_progress: Arc<Mutex<DrainProgress>>,
     paired_cmux: Arc<Mutex<Option<crate::supervisor::PairedCmuxProof>>>,
     coordinator_lock: Arc<Mutex<()>>,
-    intake_lock: Arc<Mutex<()>>,
-    rework_lock: Arc<Mutex<()>>,
+    pub(crate) intake_lock: Arc<Mutex<()>>,
+    pub(crate) rework_lock: Arc<Mutex<()>>,
     permission_boot_id: Arc<String>,
     permission_notify: Arc<tokio::sync::Notify>,
     pub(crate) blocking_operations: Arc<tokio::sync::Semaphore>,
@@ -278,6 +279,7 @@ impl Application {
             paths,
             store,
             supervisor,
+            chats: Arc::default(),
             hooks,
             diagnostics,
             scheduler,
@@ -733,6 +735,7 @@ impl Application {
                 .map_err(|_| anyhow!("drain is waiting for the current intake operation"))?;
             self.draining.store(true, Ordering::SeqCst);
         }
+        crate::chat::drain(self)?;
         let mut progress = self
             .drain_progress
             .lock()
@@ -823,8 +826,9 @@ impl Application {
             }
         };
         let active_checks = self.checks.active_status()?;
+        let active_chats = crate::chat::active(&*self.store.lock()?)?;
         Ok(
-            serde_json::json!({"draining":true,"new_dispatch":false,"desired_running_captured":desired_running,"active":active,"active_checks":active_checks,"interrupt_requested":interrupted,"already_interrupt_requested":already_interrupt_requested,"check_interrupt_requested":interrupted_checks,"unknown":unknown,"process_inventory":process_inventory}),
+            serde_json::json!({"draining":true,"new_dispatch":false,"desired_running_captured":desired_running,"active":active,"active_checks":active_checks,"active_chats":active_chats,"interrupt_requested":interrupted,"already_interrupt_requested":already_interrupt_requested,"check_interrupt_requested":interrupted_checks,"unknown":unknown,"process_inventory":process_inventory}),
         )
     }
 
@@ -840,9 +844,14 @@ impl Application {
             ),
         };
         let checks = self.checks.active_status()?;
-        let quiescent = observed && active.is_empty() && checks.is_empty();
+        let chats = crate::chat::active(&*self.store.lock()?)?;
+        let quiescent = observed
+            && active.is_empty()
+            && checks.is_empty()
+            && chats == 0
+            && crate::chat::workers_quiet(self)?;
         Ok(
-            serde_json::json!({"draining":self.draining.load(Ordering::SeqCst),"new_dispatch":self.dispatch_enabled(),"active":active,"active_checks":checks,"process_inventory":inventory,"quiescent":quiescent}),
+            serde_json::json!({"draining":self.draining.load(Ordering::SeqCst),"new_dispatch":self.dispatch_enabled(),"active":active,"active_checks":checks,"active_chats":chats,"process_inventory":inventory,"quiescent":quiescent}),
         )
     }
 
@@ -862,6 +871,9 @@ impl Application {
         self.reconcile_schedule_execution_limits()?;
         self.store
             .require_execution_unheld("coordinator execution")?;
+        if let Some(action) = crate::workflow::end::advance_one(self)? {
+            return Ok(action);
+        }
         let ticked = if let Some(action) = self.settle_one_provider_check()? {
             Ok(action)
         } else {
@@ -5235,6 +5247,14 @@ impl Application {
     fn execute_human_command_inner(&self, command: &HumanCommand) -> Result<OperationResult> {
         if matches!(
             command,
+            HumanCommand::EndTask { .. }
+                | HumanCommand::RetryEndTask { .. }
+                | HumanCommand::RedirectDependency { .. }
+        ) {
+            return crate::workflow::execute(&self.store, command);
+        }
+        if matches!(
+            command,
             HumanCommand::Trip {
                 action: TripHumanAction::CancelSetupPreparation { .. },
                 ..
@@ -5511,6 +5531,26 @@ impl Application {
             self.paths.role_socket.clone(),
             self.executable.clone(),
         );
+        let _intake = if matches!(command, HumanCommand::StartTask { .. }) {
+            let guard = self
+                .intake_lock
+                .lock()
+                .map_err(|_| anyhow!("intake mutex is poisoned"))?;
+            if !self.dispatch_enabled() || self.is_draining() {
+                if let Some(receipt) = self.store.operation_receipt(
+                    command.operation_id(),
+                    "human_control",
+                    "human_command",
+                    &crate::store::json_hash(command)?,
+                )? {
+                    return Ok(serde_json::from_value(receipt)?);
+                }
+                bail!("Start is on hold. Check service status and refresh the task.")
+            }
+            Some(guard)
+        } else {
+            None
+        };
         let result = crate::workflow::execute_in(
             &self.store,
             command,
@@ -5610,6 +5650,7 @@ impl Application {
             return Ok(serde_json::from_value(receipt)?);
         }
         let now = Utc::now().to_rfc3339();
+        let end_owned;
         {
             let mut connection = self.store.lock()?;
             let transaction =
@@ -5634,6 +5675,18 @@ impl Application {
             let stored_identity: serde_json::Value = serde_json::from_str(&current)?;
             if stored_identity != *process_identity {
                 bail!("exact graceful-stop process identity changed")
+            }
+            end_owned = transaction.query_row(
+                "SELECT EXISTS(SELECT 1 FROM role_generations g JOIN task_end_attempts e ON e.attempt_id=g.attempt_id
+                 WHERE g.id=?1)", [generation_id], |r| r.get::<_,bool>(0))?;
+            if end_owned {
+                crate::supervisor::Supervisor::end_stop_target(
+                    &transaction,
+                    session_id,
+                    generation_id,
+                    transcript_epoch,
+                    process_identity,
+                )?;
             }
             let pending = OperationResult {
                 operation_id: operation_id.to_owned(),
@@ -5664,7 +5717,18 @@ impl Application {
             )?;
             transaction.commit()?;
         }
-        let result = match deliver(&self.supervisor, session_id) {
+        let delivery = if end_owned {
+            self.supervisor.recover_end_stop(
+                session_id,
+                generation_id,
+                transcript_epoch,
+                process_identity,
+                matches!(command, HumanCommand::ForceStopExactProcess { .. }),
+            )
+        } else {
+            deliver(&self.supervisor, session_id)
+        };
+        let result = match delivery {
             Ok(()) => OperationResult {
                 operation_id: operation_id.to_owned(),
                 entity_kind: "session".to_owned(),
@@ -7381,7 +7445,9 @@ impl Application {
               AND json_extract(r.detail_json,'$.kind')='coordinator_failure'
               AND json_extract(r.detail_json,'$.operation')='main_verification'
               AND json_extract(r.detail_json,'$.causal_identity.control_id')=c.id
-            WHERE c.kind='main_checkout_verify' AND (r.id IS NULL
+            WHERE c.kind='main_checkout_verify'
+              AND NOT EXISTS(SELECT 1 FROM task_end_attempts e WHERE e.attempt_id=c.attempt_id)
+              AND (r.id IS NULL
               OR CASE WHEN c.state IN ('native_requested','native_running','native_stopping','awaiting_native_evidence')
                 AND json_valid(c.payload_json)
                 THEN (c.state!='native_requested' OR (

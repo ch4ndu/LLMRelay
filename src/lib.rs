@@ -1,5 +1,6 @@
 pub mod auth;
 mod catalog;
+mod chat;
 pub mod checks;
 pub mod cli;
 pub mod cmux;

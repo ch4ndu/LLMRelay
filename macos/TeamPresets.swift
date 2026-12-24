@@ -299,6 +299,108 @@ struct TripExplanation: View {
     }
 }
 
+struct TeamReview: View {
+    let roles: [String: TicketRole]
+    let preset: J
+
+    var body: some View {
+        Text(preset.isNull ? "TRIP team" : "\(preset["name"].text) · Revision \(preset["revision"].number ?? 0)")
+            .font(.headline)
+        PresetRows(roles: roles)
+    }
+}
+
+struct RunWithAgents: View {
+    let execution: J
+    let select: (J) -> Void
+
+    var body: some View {
+        ForEach(execution.readyWriters.indices, id: \.self) { index in
+            let pair = execution.readyWriters[index]
+            let profile = execution.writers.first { $0["current_revision"].id == pair["profile_revision_id"].text }
+            let config = execution.row("configurations", pair["execution_config_revision_id"].text)
+            if let profile, !config.isNull {
+                let role = TicketRole(profile["current_revision"])
+                let label = profile["display_name"].text + " · " + role.summary +
+                    " · Settings \(config["revision"].number ?? 0)"
+                Button(label) {
+                    var writer = TicketWorkflow(task: .null, execution: execution)
+                    writer.single = true
+                    writer.selectWriter(pair, in: execution)
+                    select(writer.selection)
+                }.disabled(!role.complete || !execution.singleAgentReady)
+            }
+        }
+    }
+}
+
+@MainActor
+struct RunWithMenu: View {
+    @ObservedObject var model: DesktopModel
+    let project: J
+    let current: J
+    let allowLater: Bool
+    let select: (J) -> Void
+    private var library = PresetLibrary()
+
+    init(model: DesktopModel, project: J, current: J, allowLater: Bool = false, select: @escaping (J) -> Void) {
+        self.model = model
+        self.project = project
+        self.current = current
+        self.allowLater = allowLater
+        self.select = select
+    }
+
+    var body: some View {
+        let execution = model.state.workflowForProject(project.id)
+        let origin = model.binding
+        Menu("Run with…") {
+            if allowLater { Button("Choose later") { choose(.null, origin) } }
+            RunWithAgents(execution: execution) { choose($0, origin) }
+            Divider()
+            if let roles = TeamPreset.choices(project["settings"]["roles"]) {
+                Button("TRIP · Current team") { team(roles, .null, origin) }
+            }
+            if let presets = library.presets {
+                ForEach(presets) { preset in
+                    Button("TRIP · \(preset.name) · Revision \(preset.revision)") {
+                        guard library.presets?.contains(preset) == true else {
+                            model.showError("That team changed. Review the latest revision.")
+                            return
+                        }
+                        team(preset.roles, preset.reference, origin)
+                    }
+                }
+            } else {
+                Text("Saved teams unavailable")
+            }
+        }
+        .disabled(model.busy || model.readOnly || model.pending != nil || project.isNull || project["archived"].flag)
+        .accessibilityLabel("Run with an agent or team")
+    }
+
+    private func team(_ roles: [String: TicketRole], _ reference: J, _ origin: DesktopBinding) {
+        var snapshot: J = ["roles": .object(roles.mapValues(\.config))]
+        if !reference.isNull { snapshot["preset"] = reference }
+        choose(["family": "trip", "workspace_mode": "isolated_worktree", "trip_team": snapshot], origin)
+    }
+
+    private func choose(_ selection: J, _ origin: DesktopBinding) {
+        guard model.binding == origin, model.state.row("projects", project.id) == project,
+              !model.busy, model.pending == nil, model.confirmation == nil, !model.readOnly,
+              model.terminalOwner.isEmpty else { model.showError(DesktopError.stale.localizedDescription); return }
+        guard !selection.isNull, !current.isNull else { select(selection); return }
+        var next = selection
+        next["workspace_mode"] = current["workspace_mode"]
+        if current["allow_parallel"].flag { next["allow_parallel"] = true }
+        if next["family"] == "single_agent", current["family"] == "single_agent",
+           next["execution_config_revision_id"] == current["execution_config_revision_id"] {
+            next["check_ids"] = current["check_ids"]
+        }
+        select(next)
+    }
+}
+
 private struct PresetRows: View {
     @Environment(\.studio) private var studio
     let roles: [String: TicketRole]

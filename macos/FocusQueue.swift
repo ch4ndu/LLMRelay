@@ -95,7 +95,7 @@ extension WorkspaceTicket {
         let attempt = task["active_attempt"]
         if task["lifecycle"] == "done" { return "Finished" }
         if !attempt.id.isEmpty { return "Attempted" }
-        if task.fields["active_attempt"] == J.null && task["lifecycle"].oneOf("backlog", "ready", "cancelled") {
+        if task.fields["active_attempt"] == J.null && task["lifecycle"].oneOf("backlog", "ready", "cancelled", "ended") {
             return "Never started"
         }
         return "Run status unavailable"
@@ -489,6 +489,11 @@ private struct QueueDetail: View {
                     Spacer()
                     Button("Session details") { open(.sessions) }.disabled(!model.terminalOwner.isEmpty)
                     Button("Task controls") { open(.decisions) }.disabled(!model.terminalOwner.isEmpty)
+                    if model.queueWatchTaskID == ticket.id, let end = model.state.taskEnd(for: ticket.task),
+                       end.review(in: model.state, task: ticket.task, project: ticket.project) != nil {
+                        EndTaskControls(model: model, task: ticket.task, project: ticket.project).reviewButton(end)
+                            .help(model.endEditBlock ?? "Review ending this task")
+                    }
                 }
             }
         }
@@ -544,7 +549,9 @@ private struct QueueDetail: View {
             }.desktopAction(.primary)
         case .task:
             Text(verbatim: ticket.status).font(.title3.bold())
-            if ticket.task["lifecycle"] == "ready" {
+            if let end = model.state.taskEnd(for: ticket.task), end.hasIntent {
+                if end.row["reason"].present { Text(verbatim: end.row["reason"].text).textSelection(.enabled) }
+            } else if ticket.task["lifecycle"] == "ready" {
                 waiting(ticket)
             } else if ticket.task["progress"]["waiting_reason"].present {
                 Text(verbatim: ticket.task["progress"]["waiting_reason"].text).textSelection(.enabled)

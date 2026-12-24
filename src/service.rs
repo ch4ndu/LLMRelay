@@ -1076,7 +1076,10 @@ pub(crate) async fn quit(paths: &InstancePaths) -> Result<()> {
     let initial = status(paths).await?;
     if initial.observed == "offline_or_unavailable" {
         control::check_desktop_offline(&paths.control_socket).await?;
-        if !initial.desired_running && !paths.lock_file.try_exists()? {
+        if !initial.desired_running
+            && !paths.lock_file.try_exists()?
+            && !paths.database.try_exists()?
+        {
             return Ok(());
         }
     }
@@ -1111,6 +1114,11 @@ pub(crate) async fn quit(paths: &InstancePaths) -> Result<()> {
                 if matches!(layout.loaded_job(&manifest)?, Some(LaunchJob::Active(_))) {
                     return Ok(false);
                 }
+            }
+            if owned.database.try_exists()? {
+                shutdown::preflight(&owned)?;
+                let store = Store::open_current_readonly(&owned.database)?;
+                crate::chat::require_closed(&*store.lock()?)?;
             }
             Ok(true)
         })

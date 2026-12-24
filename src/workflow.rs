@@ -20,9 +20,12 @@ use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
+pub(crate) mod end;
 mod history_reads;
+mod ideas;
 pub(crate) mod progression;
 pub(crate) mod project_setup;
+pub(crate) mod start;
 pub(crate) mod task_access;
 
 pub(crate) use history_reads::{
@@ -585,6 +588,9 @@ pub(crate) fn workspace_automatic_dispatch_allowed(
     connection: &Connection,
     attempt_id: &str,
 ) -> Result<bool> {
+    if end::blocks_attempt(connection, attempt_id)? {
+        return Ok(false);
+    }
     let intent: Option<Option<String>> = connection
         .query_row(
             "SELECT json_extract(detail_json,'$.intent') FROM audit_events
@@ -614,8 +620,10 @@ pub(crate) fn ordinary_control_policy(
         return Ok(Vec::new());
     };
     if archived
+        || lifecycle == "ending"
         || (lifecycle == "ready"
-            && task_access::queue_authorized_in(connection, task_id)?.is_some())
+            && (task_access::queue_authorized_in(connection, task_id)?.is_some()
+                || start::pending(connection, task_id)?))
     {
         return Ok(Vec::new());
     }
@@ -2276,6 +2284,16 @@ pub(crate) fn execute_in(
     if operation_id.trim().is_empty() {
         bail!("operation_id is required")
     }
+    if let HumanCommand::StartTask { task_id, .. }
+    | HumanCommand::WithdrawStart { task_id, .. }
+    | HumanCommand::EndTask { task_id, .. }
+    | HumanCommand::RetryEndTask { task_id, .. }
+    | HumanCommand::RedirectDependency { task_id, .. } = command
+    {
+        if operation_id.len() > 128 || task_id.trim().is_empty() || task_id.len() > 256 {
+            bail!("Choose a task and provide valid task and operation IDs.")
+        }
+    }
     if matches!(
         command,
         HumanCommand::SetTaskKnowledge { .. }
@@ -2293,6 +2311,14 @@ pub(crate) fn execute_in(
         &request_hash,
     )? {
         return Ok(serde_json::from_value(recorded)?);
+    }
+    if matches!(
+        command,
+        HumanCommand::AddProject { .. }
+            | HumanCommand::RegisterProject { .. }
+            | HumanCommand::RelinkProject { .. }
+    ) {
+        crate::chat::check_folders(store)?;
     }
     if matches!(command, HumanCommand::PrepareNextRunKnowledge { request }
         if matches!(request.action, crate::domain::KnowledgePreparationAction::SaveAndContinueRework))
@@ -2552,6 +2578,11 @@ pub(crate) fn execute_in(
             if ready
                 && task_family(&transaction, task_id)? == crate::domain::WorkflowFamily::SingleAgent
             {
+                require_current_single_admission(
+                    &transaction,
+                    task_id,
+                    request.expected_consumer_version,
+                )?;
                 admit_single_agent_ready(
                     &transaction,
                     &store.compatibility_bundles,
@@ -2775,6 +2806,10 @@ pub(crate) fn execute_in(
                 *ready,
                 &now,
             )?;
+            project_setup::pin_default_trip(&transaction, &id, &now)?;
+            if *ready {
+                project_setup::require_trip_choice(&transaction, project_id, &id)?;
+            }
             // A task that could not start from the project's registered commit
             // is kept as a draft whose Ready decision explains why.
             let baseline_problem = *ready
@@ -2841,6 +2876,7 @@ pub(crate) fn execute_in(
                 |row| row.get::<_, bool>(0),
             )? =>
         {
+            require_task_editable(&transaction, task_id, *expected_version)?;
             change_queue_intent(
                 &transaction,
                 operation_id,
@@ -2862,12 +2898,7 @@ pub(crate) fn execute_in(
             ..
         } => {
             validate_task(title, acceptance_criteria)?;
-            require_task_state(
-                &transaction,
-                task_id,
-                *expected_version,
-                &["backlog", "ready"],
-            )?;
+            require_task_editable(&transaction, task_id, *expected_version)?;
             let was_ready: bool = transaction.query_row(
                 "SELECT lifecycle='ready' FROM tasks WHERE id=?1",
                 params![task_id],
@@ -2893,6 +2924,11 @@ pub(crate) fn execute_in(
                 params![title.trim(), description, serde_json::to_string(acceptance_criteria)?, priority, manual_order,
                     overrides, now, task_id, expected_version],
             )?;
+            let single =
+                task_family(&transaction, task_id)? == crate::domain::WorkflowFamily::SingleAgent;
+            if single && acceptance_criteria.is_empty() {
+                fill_single_finish_line(&transaction, task_id)?;
+            }
             if let Some(map) = role_overrides.as_object().filter(|map| !map.is_empty()) {
                 for (role, value) in map {
                     role.parse::<crate::domain::RoleKind>()
@@ -2910,8 +2946,6 @@ pub(crate) fn execute_in(
             let state = if !was_ready {
                 "updated"
             } else {
-                let single = task_family(&transaction, task_id)?
-                    == crate::domain::WorkflowFamily::SingleAgent;
                 let profile_pending = if single {
                     transaction.execute(
                         "UPDATE task_workflow_selections SET admission_state='invalidated',
@@ -3008,7 +3042,20 @@ pub(crate) fn execute_in(
             grant_id,
             &now,
         )?,
-        HumanCommand::MakeReady {
+        HumanCommand::EndTask { .. } | HumanCommand::RetryEndTask { .. } => {
+            end::request(&transaction, command, &now)?
+        }
+        HumanCommand::WithdrawStart {
+            task_id,
+            expected_version,
+            ..
+        } => start::withdraw(&transaction, operation_id, task_id, *expected_version, &now)?,
+        HumanCommand::StartTask {
+            task_id,
+            expected_version,
+            ..
+        }
+        | HumanCommand::MakeReady {
             task_id,
             expected_version,
             ..
@@ -3025,26 +3072,33 @@ pub(crate) fn execute_in(
                 } => checkout_authorization.as_ref(),
                 _ => None,
             };
-            require_task_state(&transaction, task_id, *expected_version, &["backlog"])?;
-            let unarchived: bool = transaction.query_row(
-                "SELECT archived_at IS NULL FROM tasks WHERE id=?1",
-                params![task_id],
-                |row| row.get(0),
+            let starting = matches!(command, HumanCommand::StartTask { .. });
+            let allowed: &[&str] = if starting {
+                &["backlog", "ready"]
+            } else {
+                &["backlog"]
+            };
+            require_task_state(&transaction, task_id, *expected_version, allowed)?;
+            let (unarchived, was_ready, project_id): (bool, bool, String) = transaction.query_row(
+                "SELECT archived_at IS NULL,lifecycle='ready',project_id FROM tasks WHERE id=?1",
+                [task_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )?;
+            if starting {
+                start::require_available(&transaction, task_id)?;
+            }
             if !unarchived {
                 bail!("archived drafts must be restored before Queue task")
             }
-            let project_id: String = transaction.query_row(
-                "SELECT project_id FROM tasks WHERE id=?1",
-                params![task_id],
-                |row| row.get(0),
-            )?;
             let checkout_scope = match task_workspace_mode(&transaction, task_id)? {
                 crate::domain::WorkspaceMode::IsolatedWorktree => {
                     if checkout_authorization.is_some() {
                         bail!("The task now uses Isolated worktree. Refresh its workspace choice before Queue task.")
                     }
                     None
+                }
+                crate::domain::WorkspaceMode::MainCheckout if starting => {
+                    bail!("Original folder requires Automatic mode. Review the folder and use Queue task.")
                 }
                 crate::domain::WorkspaceMode::MainCheckout => {
                     let current = task_checkout_scope(&transaction, task_id)?;
@@ -3057,14 +3111,18 @@ pub(crate) fn execute_in(
                     Some(current)
                 }
             };
-            if task_family(&transaction, task_id)? == crate::domain::WorkflowFamily::SingleAgent {
-                crate::recipes::require_binding_current(&transaction, task_id)?;
-                let (title, criteria): (String, String) = transaction.query_row(
-                    "SELECT title,acceptance_criteria_json FROM tasks WHERE id=?1",
-                    params![task_id],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                )?;
-                validate_task(&title, &serde_json::from_str::<Vec<String>>(&criteria)?)?;
+            let single =
+                task_family(&transaction, task_id)? == crate::domain::WorkflowFamily::SingleAgent;
+            let branch = if single || starting {
+                start::reviewed_branch(&transaction, &project_id)?
+            } else {
+                None
+            };
+            if single {
+                validate_ready_scope(&transaction, task_id)?;
+                if was_ready {
+                    require_current_single_admission(&transaction, task_id, *expected_version)?;
+                }
                 if let Some(problem) = single_agent_selection_problem(
                     &transaction,
                     &store.compatibility_bundles,
@@ -3088,19 +3146,18 @@ pub(crate) fn execute_in(
                     bail!("{problem}")
                 }
                 crate::recipes::require_binding_current(&transaction, task_id)?;
-                let (title, criteria, configured): (String, String, i64) = transaction.query_row(
-                    "SELECT title,acceptance_criteria_json,
-                       (SELECT COUNT(DISTINCT role) FROM role_settings WHERE task_id=tasks.id
-                        AND role IN ('manager','explorer','plan_reviewer','implementer','code_reviewer','final_verifier'))
-                     FROM tasks WHERE id=?1",
-                    params![task_id],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                validate_ready_scope(&transaction, task_id)?;
+                let configured: bool = transaction.query_row(
+                    "SELECT COUNT(DISTINCT role)=6 AND MIN(role IN
+                       ('manager','explorer','plan_reviewer','implementer','code_reviewer','final_verifier'))
+                     FROM role_settings WHERE task_id=?1",
+                    [task_id],
+                    |row| row.get(0),
                 )?;
-                let criteria: Vec<String> = serde_json::from_str(&criteria)?;
-                validate_task(&title, &criteria)?;
-                if configured != 6 {
+                if !configured {
                     bail!("Ready tasks require current provider, model, and effort settings for all six app roles")
                 }
+                project_setup::require_trip_choice(&transaction, &project_id, task_id)?;
                 let runtime =
                     runtime.context("Ready admission requires the service capability runtime")?;
                 if matches!(command, HumanCommand::AuthorizeTaskAccess { .. }) {
@@ -3110,9 +3167,11 @@ pub(crate) fn execute_in(
                 }
             }
             let changed = transaction.execute(
-                "UPDATE tasks SET lifecycle='ready',ready_at=?1,attention='none',version=version+1,updated_at=?1
-                 WHERE id=?2 AND version=?3 AND lifecycle='backlog' AND archived_at IS NULL",
-                params![now, task_id, expected_version],
+                "UPDATE tasks SET lifecycle='ready',ready_at=CASE WHEN lifecycle='ready' THEN ready_at ELSE ?1 END,
+                     attention='none',version=version+1,updated_at=?1
+                 WHERE id=?2 AND version=?3 AND (lifecycle='backlog' OR (?4 AND lifecycle='ready'))
+                   AND archived_at IS NULL",
+                params![now, task_id, expected_version, starting],
             )?;
             if changed != 1 {
                 bail!("task version or lifecycle changed while becoming Ready")
@@ -3129,7 +3188,17 @@ pub(crate) fn execute_in(
                 Some(expected_version + 1),
                 "ready",
             );
-            if let HumanCommand::AuthorizeTaskAccess { scope_hash, .. } = command {
+            if starting {
+                start::record(
+                    &transaction,
+                    task_id,
+                    expected_version + 1,
+                    operation_id,
+                    branch.as_deref(),
+                )?;
+                ready.state = "start_requested".into();
+                ready.detail = serde_json::json!({"start_id":operation_id});
+            } else if let HumanCommand::AuthorizeTaskAccess { scope_hash, .. } = command {
                 task_access::authorize_in(
                     &transaction,
                     store,
@@ -3304,14 +3373,37 @@ pub(crate) fn execute_in(
             depends_on_task_id,
             expected_version,
             ..
+        }
+        | HumanCommand::RedirectDependency {
+            task_id,
+            to_task_id: depends_on_task_id,
+            expected_version,
+            ..
         } => {
-            require_dependency_editable(&transaction, task_id, *expected_version)?;
+            require_task_editable(&transaction, task_id, *expected_version)?;
+            if let HumanCommand::RedirectDependency {
+                from_task_id,
+                to_task_id,
+                ..
+            } = command
+            {
+                if [from_task_id, to_task_id]
+                    .iter()
+                    .any(|id| id.trim().is_empty() || id.len() > 256)
+                {
+                    bail!("Choose both the old and replacement dependency.")
+                }
+            }
             let same_project: bool = transaction.query_row(
-                "SELECT a.project_id=b.project_id FROM tasks a JOIN tasks b ON b.id=?2 WHERE a.id=?1",
+                "SELECT a.project_id=b.project_id AND b.archived_at IS NULL AND b.lifecycle!='cancelled'
+                    AND NOT EXISTS(SELECT 1 FROM task_ends WHERE task_id=b.id)
+                 FROM tasks a JOIN tasks b ON b.id=?2 WHERE a.id=?1",
                 params![task_id, depends_on_task_id], |row| row.get(0),
             )?;
             if !same_project {
-                bail!("v1 dependencies must belong to the same project")
+                bail!(
+                    "Choose a task in this project that has not been ended, cancelled or archived."
+                )
             }
             let cycle: bool = transaction.query_row(
                 "WITH RECURSIVE downstream(id) AS (SELECT task_id FROM task_dependencies WHERE depends_on_task_id=?1
@@ -3323,14 +3415,34 @@ pub(crate) fn execute_in(
                 bail!("dependency would create a cycle")
             }
             transaction.execute("INSERT INTO task_dependencies(task_id,depends_on_task_id,created_at) VALUES(?1,?2,?3)", params![task_id, depends_on_task_id, now])?;
-            bump_task(&transaction, task_id, *expected_version, &now)?;
-            result(
+            let mut change = result(
                 operation_id,
                 "task",
                 task_id.clone(),
                 Some(expected_version + 1),
                 "dependency_added",
-            )
+            );
+            if let HumanCommand::RedirectDependency {
+                from_task_id,
+                to_task_id,
+                ..
+            } = command
+            {
+                if from_task_id == to_task_id
+                    || transaction.execute(
+                        "DELETE FROM task_dependencies WHERE task_id=?1 AND depends_on_task_id=?2",
+                        params![task_id, from_task_id],
+                    )? != 1
+                {
+                    bail!("The dependency changed. Refresh the task and choose a different replacement.")
+                }
+                end::invalidate_queue(&transaction, task_id, &now)?;
+                change.state = "dependency_redirected".into();
+                change.detail =
+                    serde_json::json!({"from_task_id":from_task_id,"to_task_id":to_task_id});
+            }
+            bump_task(&transaction, task_id, *expected_version, &now)?;
+            change
         }
         HumanCommand::RemoveDependency {
             task_id,
@@ -3338,13 +3450,20 @@ pub(crate) fn execute_in(
             expected_version,
             ..
         } => {
-            require_dependency_editable(&transaction, task_id, *expected_version)?;
+            require_task_editable(&transaction, task_id, *expected_version)?;
             if transaction.execute(
                 "DELETE FROM task_dependencies WHERE task_id=?1 AND depends_on_task_id=?2",
                 params![task_id, depends_on_task_id],
             )? != 1
             {
                 bail!("This dependency is no longer present. Refresh the task before making another change.")
+            }
+            if transaction.query_row(
+                "SELECT EXISTS(SELECT 1 FROM task_ends WHERE task_id=?1)",
+                [depends_on_task_id],
+                |row| row.get::<_, bool>(0),
+            )? {
+                end::invalidate_queue(&transaction, task_id, &now)?;
             }
             bump_task(&transaction, task_id, *expected_version, &now)?;
             result(
@@ -3435,10 +3554,17 @@ pub(crate) fn execute_in(
                         crate::trip::require_task_profiles_activated(&transaction, task_id, runtime)
                     })
                     .is_err();
-            if profile_pending {
+            if lifecycle == "ready" {
                 transaction.execute(
-                    "UPDATE tasks SET lifecycle='backlog',attention='needs_input',ready_at=NULL WHERE id=?1",
-                    params![task_id],
+                    "UPDATE tasks SET lifecycle='backlog',attention=?2,ready_at=NULL WHERE id=?1",
+                    params![
+                        task_id,
+                        if profile_pending {
+                            "needs_input"
+                        } else {
+                            "none"
+                        }
+                    ],
                 )?;
             }
             result(
@@ -3448,6 +3574,8 @@ pub(crate) fn execute_in(
                 Some(expected_version + 1),
                 if profile_pending {
                     "settings_pending_project_activation"
+                } else if lifecycle == "ready" {
+                    "admission_invalidated"
                 } else {
                     "settings_pending_next_invocation"
                 },
@@ -4858,6 +4986,10 @@ pub(crate) fn execute_in(
             if !belongs {
                 bail!("attempt is not awaiting recovery")
             }
+            let ending = end::blocks_attempt(&transaction, attempt_id)?;
+            if ending && decision != "confirm_quiescent" {
+                bail!("End owns this attempt. Resolve restore recovery, then retry End.")
+            }
             let rework = rework_recovery(&transaction, attempt_id)?;
             if rework.as_ref().is_some_and(|(_, pending)| *pending) && decision != "cancel" {
                 bail!("a requested rework cancellation must be completed with the cancel recovery decision")
@@ -4880,6 +5012,9 @@ pub(crate) fn execute_in(
                     let verified = recovery_evidence
                         .as_ref()
                         .ok_or_else(|| anyhow!("recorded process verification is required"))?;
+                    if ending {
+                        end::confirm_restored_subject(&transaction, task_id, attempt_id, recovery_id, &now)?;
+                    }
                     if let Some(session) = session_id.as_deref() {
                         let (record,resume_authority):(String,Option<String>)=transaction.query_row(
                             "SELECT recovery.id,
@@ -4911,7 +5046,10 @@ pub(crate) fn execute_in(
                                 .and_then(|value|serde_json::from_str::<serde_json::Value>(&value).ok())
                         });
                         transaction.execute("UPDATE recovery_records SET state='resolved_quiescent',detail_json=json_patch(detail_json,?1),resolved_at=?2,updated_at=?2 WHERE id=?3",params![recovery_patch.to_string(),now,record])?;
-                        transaction.execute("UPDATE sessions SET status='exited',readiness_state='unknown',exit_json=?1,updated_at=?2 WHERE id=?3 AND status IN ('recovery_required','exited')",params![serde_json::json!({"process_group_quiescent":true,"source":"recorded_process_inventory_reconciled","verification":verified,"human_annotation":evidence}).to_string(),now,session])?;
+                        transaction.execute("UPDATE sessions SET status='exited',readiness_state='unknown',
+                            exit_json=CASE WHEN ?4 THEN exit_json ELSE ?1 END,updated_at=?2
+                            WHERE id=?3 AND status IN ('recovery_required','exited')",
+                            params![serde_json::json!({"process_group_quiescent":true,"source":"recorded_process_inventory_reconciled","verification":verified,"human_annotation":evidence}).to_string(),now,session,ending])?;
                         park_resolved_admission(
                             &transaction,
                             session,
@@ -4938,13 +5076,21 @@ pub(crate) fn execute_in(
                         transaction.execute("UPDATE recovery_records SET state='resolved_quiescent',detail_json=json_patch(detail_json,?1),resolved_at=?2,updated_at=?2 WHERE id=?3",params![serde_json::json!({"human_annotation":evidence,"verification":verified,"reconciled_id":&subject}).to_string(),now,record])?;
                         match kind.as_str() {
                             "database_restore_claim" => {
-                                transaction.execute("UPDATE claims SET state='cancelled',updated_at=?1 WHERE id=?2 AND state IN ('reserved','launching','running','unknown','stopping')",params![now,subject])?;
+                                if !ending {
+                                    transaction.execute("UPDATE claims SET state='cancelled',updated_at=?1 WHERE id=?2 AND state IN ('reserved','launching','running','unknown','stopping')",params![now,subject])?;
+                                }
                             }
                             "database_restore_freeze" => {
                                 transaction.execute("UPDATE freeze_intents SET state='abandoned',error='database restore recovery verified quiescence',updated_at=?1 WHERE id=?2 AND state='recovery_required'",params![now,subject])?;
                             }
                             _ => {
-                                transaction.execute("UPDATE check_runs SET status='reconciled_interrupted',finished_at=?1,evidence_json=?2 WHERE id=?3 AND status='recovery_required'",params![now,serde_json::json!({"verification":verified,"human_annotation":evidence}).to_string(),subject])?;
+                                transaction.execute("UPDATE check_runs SET status='reconciled_interrupted',
+                                    finished_at=?1,evidence_json=CASE WHEN ?4 THEN evidence_json ELSE ?2 END
+                                    WHERE id=?3 AND status='recovery_required'
+                                      AND (NOT ?4 OR NOT EXISTS(SELECT 1 FROM recovery_records pending
+                                        WHERE pending.state='attention_required' AND pending.attempt_id=check_runs.attempt_id
+                                          AND json_extract(pending.detail_json,'$.check_id')=check_runs.id))",
+                                    params![now,serde_json::json!({"verification":verified,"human_annotation":evidence}).to_string(),subject,ending])?;
                             }
                         }
                     }
@@ -4953,7 +5099,7 @@ pub(crate) fn execute_in(
                         [],
                         |row| row.get(0),
                     )?;
-                    if restore_hold_active {
+                    if restore_hold_active && !ending {
                         transaction.execute("UPDATE claims SET state='cancelled',updated_at=?1 WHERE attempt_id=?2 AND state IN ('reserved','launching','running','unknown','stopping')",params![now,attempt_id])?;
                     }
                     // A coordinator failure holds through its own record, not the attempt status.
@@ -6130,10 +6276,7 @@ fn desktop_task_progress<'a>(
                 )
         })
     {
-        return (
-            Some(crate::trip::TEAM_CHECK_REQUIRED),
-            Some("Prepare and queue"),
-        );
+        return (Some(crate::trip::TEAM_CHECK_REQUIRED), Some("Queue task"));
     }
     let waiting = decision
         .primary_blocker
@@ -6321,6 +6464,10 @@ fn redact_historical_report(
 }
 
 pub fn state(store: &Store) -> Result<AppStateDto> {
+    state_with_chat(store, None)
+}
+
+pub(crate) fn state_with_chat(store: &Store, chat: Option<Result<()>>) -> Result<AppStateDto> {
     let connection = store.lock()?;
     // Read before any projected row: without a read transaction, an external
     // writer can only make the rows newer than this cursor, never older.
@@ -6966,6 +7113,7 @@ pub fn state(store: &Store) -> Result<AppStateDto> {
                     JOIN claims c ON c.attempt_id=a.id
                      WHERE a.id=r.attempt_id AND a.status='needs_recovery'
                        AND t.lifecycle NOT IN ('done','cancelled')
+                       AND NOT EXISTS(SELECT 1 FROM task_end_attempts e WHERE e.attempt_id=a.id)
                        AND a.id=(SELECT latest.id FROM attempts latest
                                  WHERE latest.task_id=t.id
                                  ORDER BY latest.created_at DESC LIMIT 1)
@@ -6982,7 +7130,10 @@ pub fn state(store: &Store) -> Result<AppStateDto> {
                        AND s.interrupt_requested_at IS NOT NULL
                        AND rg.id=json_extract(r.detail_json,'$.role_generation_id')
                        AND s.transcript_epoch=json_extract(r.detail_json,'$.transcript_epoch')
-                       AND a.id=r.attempt_id AND a.status='needs_recovery'
+                       AND a.id=r.attempt_id AND CASE
+                         WHEN EXISTS(SELECT 1 FROM task_end_attempts e WHERE e.attempt_id=a.id)
+                         THEN json_extract(r.detail_json,'$.interrupt_requested_at')=s.interrupt_requested_at
+                         ELSE a.status='needs_recovery' END
                        AND t.lifecycle NOT IN ('done','cancelled')
                 )
                 ELSE 1
@@ -7058,10 +7209,9 @@ pub fn state(store: &Store) -> Result<AppStateDto> {
         crate::trip::state_rows(&connection)?;
     let mut decisions =
         crate::coordinator::read_only_decisions(&connection, &store.compatibility_bundles)?;
-    decisions.extend(crate::scheduler::read_only_decisions(
-        &connection,
-        &store.compatibility_bundles,
-    )?);
+    let (queue_decisions, start_requests) =
+        crate::scheduler::read_only_decisions(&connection, &store.compatibility_bundles)?;
+    decisions.extend(queue_decisions);
     let mut start_baselines: std::collections::HashMap<String, Option<String>> =
         std::collections::HashMap::new();
     for task in &tasks {
@@ -7401,9 +7551,14 @@ pub fn state(store: &Store) -> Result<AppStateDto> {
             .map(|project| project.id.clone())
             .collect::<Vec<_>>(),
     )?;
+    let task_end = tasks
+        .iter()
+        .map(|task| end::projection(&connection, &task.id))
+        .collect::<Result<Vec<_>>>()?;
     let attention = AttentionSources {
         projects: &projects,
         tasks: &tasks,
+        task_end: &task_end,
         sessions: &active_sessions,
         recovery: &recovery,
         permission_requests: &permission_requests,
@@ -7431,11 +7586,15 @@ pub fn state(store: &Store) -> Result<AppStateDto> {
     let (profile_sets, task_recipes, recipe_schedules) = crate::recipes::projection(&connection)?;
     let provider_validation = crate::store::provider_validation_state_in(&connection)?;
     Ok(AppStateDto {
+        chat: crate::chat::projection(&connection, chat)?,
         schema: 8,
         generated_at: Utc::now().to_rfc3339(),
         revision: revision.to_string(),
         projects,
+        task_end,
         tasks,
+        ideas: ideas::active(&connection)?,
+        start_requests,
         profile_sets,
         task_recipes,
         recipe_schedules,
@@ -7480,7 +7639,9 @@ fn backlog_readiness_decision(
     let project = if single_agent {
         Ok(())
     } else {
-        crate::trip::require_project_ready(connection, &task.project_id)
+        crate::trip::require_project_ready(connection, &task.project_id).and_then(|()| {
+            project_setup::require_trip_choice(connection, &task.project_id, &task.id)
+        })
     };
     let scope = validate_task(&task.title, &task.acceptance_criteria).and_then(|()| {
         if single_agent && task.acceptance_criteria.is_empty() {
@@ -7509,7 +7670,8 @@ fn backlog_readiness_decision(
             message,
         };
     let prerequisites = if single_agent {
-        let problem = single_agent_selection_problem(connection, bundles, &task.id, false)
+        let problem = start::reviewed_branch(connection, &task.project_id)
+            .and_then(|_| single_agent_selection_problem(connection, bundles, &task.id, false))
             .unwrap_or_else(|error| Some(format!("{error:#}")));
         vec![
             prerequisite(
@@ -7536,7 +7698,7 @@ fn backlog_readiness_decision(
         prerequisite("task.project_ready", if project.is_ok() { DecisionEvidenceState::Satisfied } else { DecisionEvidenceState::Missing }, project.as_ref().err().map(|error| format!("{error:#}"))),
         prerequisite("task.start_baseline_current", if start_baseline.is_none() { DecisionEvidenceState::Satisfied } else { DecisionEvidenceState::Stale }, start_baseline.map(str::to_owned)),
         prerequisite("task.valid_scope", if scope.is_ok() { DecisionEvidenceState::Satisfied } else { DecisionEvidenceState::Missing }, scope.as_ref().err().map(|error| format!("{error:#}"))),
-        prerequisite("task.six_role_settings", if configured == 6 { DecisionEvidenceState::Satisfied } else { DecisionEvidenceState::Missing }, (configured != 6).then(|| format!("{configured} of six team members are set. Open the task, choose a team preset and select Prepare and queue."))),
+        prerequisite("task.six_role_settings", if configured == 6 { DecisionEvidenceState::Satisfied } else { DecisionEvidenceState::Missing }, (configured != 6).then(|| format!("{configured} of six team members are set. Open the task, choose a team preset and select Queue task."))),
         prerequisite("task.profile_activation_and_runtime", DecisionEvidenceState::Unknown, Some("Exact project-default or task-override activation and current runtime capability are checked by Queue task".into())),
         ]
     };
@@ -9527,7 +9689,7 @@ fn continuation_actions(
                     actions.push(continuation(
                         ContinuationActionKind::PrepareCorrectedRuntime,
                         true,
-                        format!("{problem} {recovery} Review {} session, then choose Prepare and queue on the draft to try again.", role.map_or("the agent’s".to_owned(), |role| format!("the {}’s", role.label()))),
+                        format!("{problem} {recovery} Review {} session, then choose Queue task on the draft to try again.", role.map_or("the agent’s".to_owned(), |role| format!("the {}’s", role.label()))),
                         "human",
                         None,
                         admission.get("updated_at").and_then(serde_json::Value::as_str).map(str::to_owned),
@@ -9722,6 +9884,19 @@ fn continuation_actions(
                             | "rework_materialization"
                     )
                 );
+            let restoring_end = matches!(
+                kind,
+                Some(
+                    "database_restore_session"
+                        | "database_restore_check"
+                        | "database_restore_claim"
+                        | "database_restore_freeze"
+                )
+            ) && json_text(record, "attempt_id").is_some_and(|id| {
+                tasks
+                    .iter()
+                    .any(|task| task.lifecycle == "ending" && active_attempt_id(task) == Some(id))
+            });
             actions.push(continuation(
                 if exact_process_or_check {
                     ContinuationActionKind::RecoverOwnership
@@ -9729,7 +9904,9 @@ fn continuation_actions(
                     ContinuationActionKind::RefreshAndReconcile
                 },
                 true,
-                if exact_process_or_check {
+                if restoring_end && exact_process_or_check {
+                    "Choose Check recovery and continue to verify this record. Work stays stopped. Release the restore hold offline before retrying End."
+                } else if exact_process_or_check {
                     "AgentPane must confirm that the agent's processes have stopped before automatic work can continue. Describe what you saw, then choose Check recovery and continue."
                 } else {
                     "This earlier request can no longer be recovered here. Refresh the task and use its current controls to submit a corrected request."
@@ -10320,9 +10497,9 @@ fn continuation_actions(
                         },
                         current_binding,
                         if current_binding {
-                            "The first check finished. AgentPane will resume the same session for its report. If preparation stopped, choose Prepare and queue on the draft."
+                            "The first check finished. AgentPane will resume the same session for its report. If preparation stopped, choose Queue task on the draft."
                         } else {
-                            "The selected agent settings or project configuration no longer match this verification. Return to the draft and choose Prepare and queue to check access again."
+                            "The selected agent settings or project configuration no longer match this verification. Return to the draft and choose Queue task to check access again."
                         },
                         "human", None,
                         session.get("updated_at").and_then(serde_json::Value::as_str).map(str::to_owned),
@@ -10775,6 +10952,7 @@ fn task_progress(
 struct AttentionSources<'a> {
     projects: &'a [ProjectDto],
     tasks: &'a [TaskDto],
+    task_end: &'a [crate::domain::TaskEndDto],
     sessions: &'a [serde_json::Value],
     recovery: &'a [serde_json::Value],
     permission_requests: &'a [PermissionRequestDto],
@@ -10951,6 +11129,49 @@ impl AttentionSources<'_> {
         })
     }
 
+    // A staged replan can leave a live session on an earlier attempt. Only
+    // the exact stop action for that session can route its held End notice.
+    fn held_end_stop_task(&self, record: &serde_json::Value) -> Option<&TaskDto> {
+        let session_id = json_text(record, "session_id")?;
+        let attempt_id = json_text(record, "attempt_id")?;
+        let session = self
+            .sessions
+            .iter()
+            .find(|session| session["id"] == session_id && session["attempt_id"] == attempt_id)?;
+        let task = self.task(json_text(session, "task_id")?)?;
+        let current = active_attempt_id(task)?;
+        if task.lifecycle != "ending"
+            || !self.task_end.iter().any(|end| {
+                end.task_id == task.id
+                    && end.version == task.version
+                    && end.phase == crate::domain::EndPhase::Held
+                    && end.attempt_id.as_deref() == Some(current)
+            })
+        {
+            return None;
+        }
+        self.continuation_actions
+            .iter()
+            .any(|action| {
+                let binding = &action.binding;
+                action.enabled
+                    && matches!(
+                        action.kind,
+                        ContinuationActionKind::RetryGracefulStop
+                            | ContinuationActionKind::ForceStopExactProcess
+                    )
+                    && binding["recovery_id"] == record["id"]
+                    && binding["task_id"] == task.id
+                    && binding["attempt_id"] == attempt_id
+                    && binding["session_id"] == session_id
+                    && binding["role_generation_id"] == session["role_generation_id"]
+                    && binding["transcript_epoch"] == session["transcript_epoch"]
+                    && binding["process_identity"] == session["process_identity"]
+                    && binding["interrupt_requested_at"] == session["interrupt_requested_at"]
+            })
+            .then_some(task)
+    }
+
     fn recovery_items(&self) -> impl Iterator<Item = AttentionItem> + '_ {
         self.recovery
             .iter()
@@ -10966,7 +11187,17 @@ impl AttentionSources<'_> {
                 let role = json_text(record, "session_id")
                     .and_then(|session_id| self.session_role(session_id));
                 let problem = recovery_title(kind, role);
-                let (title, task_title, target) = match self.setup_owning_recovery(recovery_id) {
+                let setup = self.setup_owning_recovery(recovery_id);
+                let active = attempt_id.and_then(|id| self.task_with_active_attempt(id));
+                let held_stop = if setup.is_none()
+                    && active.is_none()
+                    && kind == "graceful_stop_deadline"
+                {
+                    self.held_end_stop_task(record)
+                } else {
+                    None
+                };
+                let (title, task_title, target) = match setup {
                     Some(setup) => {
                         let project_id = json_text(setup, "project_id").unwrap_or_default();
                         let project = self
@@ -10979,9 +11210,7 @@ impl AttentionSources<'_> {
                                 .and_then(|id| self.setup_target(id)),
                         )
                     }
-                    None => match attempt_id
-                        .and_then(|id| Some((id, self.task_with_active_attempt(id)?)))
-                    {
+                    None => match attempt_id.zip(active.or(held_stop)) {
                         Some((attempt_id, task)) => (
                             problem,
                             Some(task.title.clone()),
@@ -11003,12 +11232,10 @@ impl AttentionSources<'_> {
                         ),
                     },
                 };
-                // A record of a replaced attempt has no page that can resolve
-                // it, so its notice says so and carries the record read-only
-                // instead of repeating the current attempt's instructions.
-                let earlier_attempt = self.setup_owning_recovery(recovery_id).is_none()
-                    && attempt_id.is_some_and(|id| self.task_with_active_attempt(id).is_none());
-                let reason = if earlier_attempt {
+                let read_only = setup.is_none() && attempt_id.is_some() && target.is_none();
+                let reason = if held_stop.is_some() {
+                    "Open Decisions to review stop options for this earlier attempt. Once the agent has stopped, retry End.".to_owned()
+                } else if read_only {
                     "This unresolved record belongs to an earlier attempt of the task, so no current page can resolve it. AgentPane keeps it as a safety record; its details are below.".to_owned()
                 } else {
                     self.continuation_actions
@@ -11024,7 +11251,7 @@ impl AttentionSources<'_> {
                             |action| action.reason.clone(),
                         )
                 };
-                let details = earlier_attempt.then(|| {
+                let details = read_only.then(|| {
                     format!(
                         "Recovery record {recovery_id} · attempt {} · {kind} · updated {}",
                         attempt_id.unwrap_or("unknown"),
@@ -12186,6 +12413,9 @@ pub(crate) fn plain_scheduler_reason(reason_code: &str) -> Option<String> {
         "scheduler.repository_claim_active" => {
             "Another task is using this repository. This task starts automatically when that task finishes."
         }
+        "scheduler.dependency_ended" => {
+            "A task this depends on has ended. Replace or remove that dependency before queuing again."
+        }
         "scheduler.dependency_incomplete" => {
             "This task is waiting for a task it depends on to be completed."
         }
@@ -12703,13 +12933,13 @@ fn single_agent_review_projection(
 }
 
 fn validate_preset_profiles(
-    _connection: &Connection,
+    connection: &Connection,
     _project_id: &str,
     preset: crate::domain::SingleAgentPreset,
     primary: &BoundProfileRevision,
     reviewer: Option<&str>,
-    _config_id: &str,
-    _checks: &[String],
+    config_id: &str,
+    checks: &[String],
     _mode: crate::domain::WorkspaceMode,
     _require_admission: bool,
     _reviewer_probe: bool,
@@ -12723,7 +12953,7 @@ fn validate_preset_profiles(
             "Independent Single agent review has been retired. Choose a writer without a reviewer."
         )
     }
-    Ok(())
+    validate_selection_checks(connection, config_id, checks)
 }
 
 // A recheck of an active writer must leave the approval and its live revision intact.
@@ -13035,10 +13265,10 @@ fn validated_writer_identity(
         bail!("{reason}")
     }
     if native.policy_binding_hash != binding.effective_hash {
-        bail!("The writer contract changed since the last check. Return to the draft and choose Prepare and queue.")
+        bail!("The writer contract changed since the last check. Return to the draft and choose Queue task.")
     }
     if native.executable.sha256.is_none() {
-        bail!("The earlier check did not verify the installed CLI. Return to the draft and choose Prepare and queue.")
+        bail!("The earlier check did not verify the installed CLI. Return to the draft and choose Queue task.")
     }
     Ok(native)
 }
@@ -13054,7 +13284,7 @@ fn require_installed_writer(
         && crate::providers::locate_provider_executable(native.provider)?
             != native.executable.canonical_path
     {
-        bail!("The installed CLI changed. Return to the draft and choose Prepare and queue to check it again.")
+        bail!("The installed CLI changed. Return to the draft and choose Queue task to check it again.")
     }
     crate::providers::require_unchanged_artifact(
         bundles,
@@ -13320,16 +13550,6 @@ pub(crate) fn single_agent_recipe_pins(
     if !admitted {
         bail!("Verify and activate the primary profile before saving or using this recipe")
     }
-    let mut unique = HashSet::new();
-    if selection.check_ids.len() > MAX_EXECUTION_CHECKS {
-        bail!("Too many recipe checks")
-    }
-    for id in &selection.check_ids {
-        let known: bool = connection.query_row("SELECT EXISTS(SELECT 1 FROM execution_verification_checks WHERE id=?1 AND execution_config_revision_id=?2)", params![id,config], |row| row.get(0))?;
-        if !known || !unique.insert(id) {
-            bail!("Recipe checks must be distinct checks of the selected configuration")
-        }
-    }
     let reviewer = selection
         .reviewer_profile_revision_id
         .as_ref()
@@ -13560,6 +13780,9 @@ fn change_queue_intent(
     manual_order: Option<i64>,
     now: &str,
 ) -> Result<OperationResult> {
+    if start::pending(transaction, task_id)? {
+        bail!("Withdraw Start before changing the queue order or choosing Prepare only.")
+    }
     let queued_verification = pending_checkout_verification(transaction, task_id)?
         .filter(|(_, detail)| detail["queued_task_version"].is_i64());
     let state = if let Some(order) = manual_order {
@@ -14151,9 +14374,7 @@ fn writer_profile_revision(
         || policy.content_hash() != policy_hash
         || policy.adapter_hash() != adapter_hash
     {
-        bail!(
-            "Agent permissions changed. Choose an agent on the task and select Prepare and queue."
-        )
+        bail!("Agent permissions changed. Choose an agent on the task and select Queue task.")
     }
     Ok(BoundProfileRevision {
         purpose,
@@ -14412,7 +14633,7 @@ fn admit_single_agent_ready(
         bail!("The saved writer check is no longer current. Check this agent again.")
     }
     if scope != admitted_scope {
-        bail!("The project changed. Choose Prepare and queue on the draft to check access again.")
+        bail!("The project changed. Choose Queue task on the draft to check access again.")
     }
     transaction.execute(
         "UPDATE task_workflow_selections SET admission_state='admitted',admitted_task_version=?1,
@@ -14443,6 +14664,9 @@ pub(crate) fn require_supported_attempt_execution(
     connection: &Connection,
     attempt_id: &str,
 ) -> Result<()> {
+    if end::blocks_attempt(connection, attempt_id)? {
+        bail!("End prevents continuing this attempt. Refresh the task.")
+    }
     let task: String = connection.query_row(
         "SELECT task_id FROM attempts WHERE id=?1",
         [attempt_id],
@@ -14510,15 +14734,6 @@ fn single_agent_selection_problem(
     };
     if !require_ready {
         crate::recipes::require_binding_current(connection, task_id)?;
-        let (path, identity, base): (String, String, String) = connection.query_row(
-            "SELECT repository_path,repository_identity,base_revision FROM projects WHERE id=?1",
-            params![project_id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )?;
-        let repository = crate::workspace::inspect(std::path::Path::new(&path))?;
-        if repository.identity != identity || repository.head != base {
-            return Ok(Some("The project’s starting commit changed. Choose Validate and relink in Project settings before queuing the task.".into()));
-        }
     }
     let preset = task_preset(connection, task_id)?;
     let definition = crate::workflow_resources::single_agent_definition(preset)?;
@@ -14555,6 +14770,9 @@ fn single_agent_selection_problem(
         true,
         single_agent_probe_admission(connection, task_id)?.is_some(),
     ) {
+        if error.is::<rusqlite::Error>() {
+            return Err(error);
+        }
         return Ok(Some(error.to_string()));
     }
     let hash = selection_hash(
@@ -14599,7 +14817,7 @@ fn single_agent_selection_problem(
             if require_ready {
                 "The agent’s access changed. Review the task and save the workflow to return it to Drafts."
             } else {
-                "This agent needs an access check. Choose Prepare and queue on the task."
+                "This agent needs an access check. Open the task and choose Queue task."
             }.into(),
         ));
     }
@@ -16633,6 +16851,14 @@ pub(crate) fn execute_workflow_command_with_app(
     if operation_id.trim().is_empty() || operation_id.len() > 128 {
         bail!("operation_id is required")
     }
+    if matches!(
+        command,
+        WorkflowCommand::SaveIdeas { .. }
+            | WorkflowCommand::DeleteIdea { .. }
+            | WorkflowCommand::ConvertIdea { .. }
+    ) {
+        ideas::validate_request(command)?;
+    }
     let request_hash = json_hash(command)?;
     if let Some(result) = store.operation_receipt(
         operation_id,
@@ -17296,13 +17522,13 @@ pub(crate) fn execute_workflow_command_with_app(
             selection,
             ..
         } => {
-            let (project, family): (String, String) = transaction.query_row(
-                "SELECT t.project_id,COALESCE(s.family,'trip') FROM tasks t
+            let (project, family): (String, Option<String>) = transaction.query_row(
+                "SELECT t.project_id,s.family FROM tasks t
                  LEFT JOIN task_workflow_selections s ON s.task_id=t.id WHERE t.id=?1",
                 [task_id],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )?;
-            if selection.family.as_str() != family {
+            if family.as_deref() != Some(selection.family.as_str()) {
                 project_setup::require_selection(
                     &transaction,
                     &project,
@@ -17411,6 +17637,26 @@ pub(crate) fn execute_workflow_command_with_app(
                 serde_json::json!({"parent_attempt_id": attempt_id, "child_attempt_id": child});
             staged
         }
+        WorkflowCommand::SaveIdeas { ideas, .. } => {
+            ideas::save(&transaction, operation_id, ideas, &now)?
+        }
+        WorkflowCommand::DeleteIdea {
+            idea_id,
+            expected_version,
+            ..
+        } => ideas::delete(&transaction, operation_id, idea_id, *expected_version, &now)?,
+        WorkflowCommand::ConvertIdea {
+            idea_id,
+            expected_version,
+            ..
+        } => ideas::convert(
+            &transaction,
+            &store.compatibility_bundles,
+            operation_id,
+            idea_id,
+            *expected_version,
+            &now,
+        )?,
         WorkflowCommand::CreateTask {
             project_id,
             title,
@@ -17419,67 +17665,20 @@ pub(crate) fn execute_workflow_command_with_app(
             priority,
             selection,
             ..
-        } => {
-            let (settings, default_family): (String, String) = transaction
-                .query_row(
-                    "SELECT p.settings_json,COALESCE(d.family,'trip') FROM projects p
-                     LEFT JOIN project_workflow_defaults d ON d.project_id=p.id
-                     WHERE p.id=?1 AND p.internal_purpose IS NULL",
-                    params![project_id],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                )
-                .optional()?
-                .ok_or_else(|| anyhow!("unknown project {project_id}"))?;
-            let family = match selection {
-                Some(selection) => selection.family,
-                None => default_family
-                    .parse()
-                    .map_err(|error: String| anyhow!(error))?,
-            };
-            let selection = match (selection, family) {
-                (Some(selection), _) => Some(selection),
-                (None, crate::domain::WorkflowFamily::Trip) => None,
-                (None, crate::domain::WorkflowFamily::SingleAgent) => bail!(
-                    "This project creates Single agent tasks by default; choose the execution configuration and agent profile for the new task"
-                ),
-            };
-            let defaults: serde_json::Value = serde_json::from_str(&settings)?;
-            project_setup::require_selection(
-                &transaction,
-                project_id,
-                selection,
-                &store.compatibility_bundles,
-            )?;
-            // An explicit team owns every role. Install it with the workspace
-            // selection below, without creating throwaway default revisions.
-            let role_defaults = (family == crate::domain::WorkflowFamily::Trip
-                && selection
-                    .and_then(|choice| choice.trip_team.as_ref())
-                    .is_none())
-            .then_some(&defaults);
-            let id = insert_task_rows(
-                &transaction,
+        } => create_task_draft(
+            &transaction,
+            &store.compatibility_bundles,
+            operation_id,
+            TaskDraft {
                 project_id,
                 title,
                 description,
-                acceptance_criteria,
-                *priority,
-                &serde_json::Value::Null,
-                role_defaults,
-                false,
-                &now,
-            )?;
-            let version = match selection {
-                Some(selection) => {
-                    set_task_workflow(&transaction, &id, 1, selection, &now)?;
-                    2
-                }
-                None => 1,
-            };
-            let mut created = result(operation_id, "task", id, Some(version), "created");
-            created.detail = serde_json::json!({"family": family});
-            created
-        }
+                acceptance_criteria: acceptance_criteria.as_deref(),
+                priority: *priority,
+                selection: selection.as_ref(),
+            },
+            &now,
+        )?,
         WorkflowCommand::ResumeRun { .. } => {
             bail!("Resuming a writer launches its process, so only the running service can do it")
         }
@@ -17533,6 +17732,102 @@ pub(crate) fn execute_workflow_command_with_app(
     )?;
     transaction.commit()?;
     Ok(result)
+}
+
+struct TaskDraft<'a> {
+    project_id: &'a str,
+    title: &'a str,
+    description: &'a str,
+    acceptance_criteria: Option<&'a [String]>,
+    priority: i64,
+    selection: Option<&'a crate::domain::TaskWorkflowSelectionInput>,
+}
+
+fn create_task_draft(
+    tx: &Transaction<'_>,
+    bundles: &crate::provider_compatibility::BundleSet,
+    operation_id: &str,
+    draft: TaskDraft<'_>,
+    now: &str,
+) -> Result<OperationResult> {
+    use crate::domain::WorkflowFamily;
+
+    let (settings, default_family): (String, String) = tx
+        .query_row(
+            "SELECT p.settings_json,COALESCE(d.family,'trip') FROM projects p
+             LEFT JOIN project_workflow_defaults d ON d.project_id=p.id
+             WHERE p.id=?1 AND p.internal_purpose IS NULL",
+            [draft.project_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?
+        .ok_or_else(|| anyhow!("unknown project {}", draft.project_id))?;
+    let family = match draft.selection {
+        Some(selection) => selection.family,
+        None => default_family
+            .parse()
+            .map_err(|error: String| anyhow!(error))?,
+    };
+    if draft.selection.is_none() && family == WorkflowFamily::SingleAgent {
+        bail!("This project creates Single agent tasks by default; choose the execution configuration and agent profile for the new task")
+    }
+    let criteria = match draft.acceptance_criteria {
+        Some(criteria) => criteria,
+        None if family == WorkflowFamily::SingleAgent => &[],
+        None => bail!("Supply the acceptance criteria for this TRIP task."),
+    };
+    project_setup::require_selection(tx, draft.project_id, draft.selection, bundles)?;
+    // An explicit team owns every role. Avoid installing default revisions first.
+    let defaults: serde_json::Value = serde_json::from_str(&settings)?;
+    let role_defaults = (family == WorkflowFamily::Trip
+        && draft
+            .selection
+            .and_then(|choice| choice.trip_team.as_ref())
+            .is_none())
+    .then_some(&defaults);
+    let id = insert_task_rows(
+        tx,
+        draft.project_id,
+        draft.title,
+        draft.description,
+        criteria,
+        draft.priority,
+        &serde_json::Value::Null,
+        role_defaults,
+        false,
+        now,
+    )?;
+    let version = if let Some(selection) = draft.selection {
+        set_task_workflow(tx, &id, 1, selection, now)?;
+        2
+    } else {
+        project_setup::pin_default_trip(tx, &id, now)?;
+        1
+    };
+    let mut created = result(operation_id, "task", id, Some(version), "created");
+    created.detail = serde_json::json!({"family": family});
+    Ok(created)
+}
+
+fn validate_selection_checks(db: &Connection, config: &str, checks: &[String]) -> Result<()> {
+    if checks.len() > MAX_EXECUTION_CHECKS {
+        bail!("At most {MAX_EXECUTION_CHECKS} checks can be selected")
+    }
+    let mut unique = HashSet::new();
+    for check_id in checks {
+        let known: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM execution_verification_checks
+             WHERE id=?1 AND execution_config_revision_id=?2)",
+            params![check_id, config],
+            |row| row.get(0),
+        )?;
+        if !known || !unique.insert(check_id.as_str()) {
+            bail!(
+                "check {check_id} is not a distinct check of the selected execution configuration"
+            )
+        }
+    }
+    Ok(())
 }
 
 fn apply_trip_team(
@@ -17594,22 +17889,14 @@ pub(crate) fn set_task_workflow(
     selection: &crate::domain::TaskWorkflowSelectionInput,
     now: &str,
 ) -> Result<&'static str> {
-    require_task_state(
-        transaction,
-        task_id,
-        expected_version,
-        &["backlog", "ready"],
-    )?;
-    let (project_id, was_ready, attempted, previous_revision): (String, bool, bool, i64) = transaction.query_row(
-        "SELECT t.project_id,t.lifecycle='ready',EXISTS(SELECT 1 FROM attempts WHERE task_id=t.id),
+    require_task_editable(transaction, task_id, expected_version)?;
+    let (project_id, was_ready, previous_revision): (String, bool, i64) = transaction.query_row(
+        "SELECT t.project_id,t.lifecycle='ready',
                 COALESCE((SELECT selection_revision FROM task_workflow_selections WHERE task_id=t.id),0)
          FROM tasks t WHERE t.id=?1",
         params![task_id],
-        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     )?;
-    if attempted {
-        bail!("The workflow cannot change after work has started; create a new task to use a different workflow")
-    }
     if selection.allow_parallel && !selection.workspace_mode.is_isolated_worktree() {
         bail!("Parallel tasks require a separate workspace")
     }
@@ -17627,14 +17914,10 @@ pub(crate) fn set_task_workflow(
             if let Some(team) = &selection.trip_team {
                 apply_trip_team(transaction, task_id, team, now)?;
             }
-            let mut selected = serde_json::json!({"family": crate::domain::WorkflowFamily::Trip});
-            if selection.workspace_mode == crate::domain::WorkspaceMode::MainCheckout {
-                selected["workspace_mode"] = serde_json::to_value(selection.workspace_mode)?;
-            }
-            if selection.allow_parallel {
-                selected["allow_parallel"] = true.into();
-            }
-            let hash = json_hash(&selected)?;
+            let hash = project_setup::trip_selection_hash(
+                selection.workspace_mode,
+                selection.allow_parallel,
+            )?;
             transaction.execute(
                 "INSERT INTO task_workflow_selections(task_id,family,definition_id,execution_config_revision_id,
                    profile_revision_id,check_ids_json,selection_revision,selection_hash,admission_state,created_at,updated_at,workspace_mode,allow_parallel)
@@ -17681,21 +17964,7 @@ pub(crate) fn set_task_workflow(
                         .map(|profile| (id.clone(), profile.profile_hash))
                 })
                 .transpose()?;
-            if selection.check_ids.len() > MAX_EXECUTION_CHECKS {
-                bail!("At most {MAX_EXECUTION_CHECKS} checks can be selected")
-            }
-            let mut unique = HashSet::new();
-            for check_id in &selection.check_ids {
-                let known: bool = transaction.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM execution_verification_checks
-                     WHERE id=?1 AND execution_config_revision_id=?2)",
-                    params![check_id, config_id],
-                    |row| row.get(0),
-                )?;
-                if !known || !unique.insert(check_id.as_str()) {
-                    bail!("check {check_id} is not a distinct check of the selected execution configuration")
-                }
-            }
+            fill_single_finish_line(transaction, task_id)?;
             let hash = selection_hash(
                 &definition,
                 (config_id, &config_hash),
@@ -19009,6 +19278,71 @@ fn stage_single_agent_rework(
     Ok(Some(child))
 }
 
+pub(crate) fn validate_ready_scope(db: &Connection, task: &str) -> Result<()> {
+    let (title, criteria): (String, String) = db.query_row(
+        "SELECT t.title,t.acceptance_criteria_json FROM tasks t JOIN projects p ON p.id=t.project_id
+         WHERE t.id=?1 AND p.internal_purpose IS NULL AND t.archived_at IS NULL",
+        [task],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    ).context("Choose an unarchived task in a project.")?;
+    let criteria: Vec<String> = serde_json::from_str(&criteria)?;
+    validate_task(&title, &criteria)?;
+    if criteria.is_empty() && task_family(db, task)? == crate::domain::WorkflowFamily::SingleAgent {
+        bail!("A Single agent task needs at least one acceptance criterion so its result can account for it")
+    }
+    Ok(())
+}
+
+fn require_current_single_admission(db: &Connection, task: &str, version: i64) -> Result<()> {
+    let current: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM task_workflow_selections WHERE task_id=?1 AND family='single_agent'
+         AND admission_state='admitted' AND admitted_task_version=?2)",
+        params![task, version],
+        |row| row.get(0),
+    )?;
+    if !current {
+        bail!("The task changed after Queue task. Review the workflow before starting again.")
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_draft_content(description: &str, criteria: &[String]) -> Result<()> {
+    let request_is_criterion = matches!(criteria, [only] if only.as_str() == description);
+    if description.len() > 16_384
+        || criteria.len() > 32
+        || criteria
+            .iter()
+            .any(|item| item.trim().is_empty() || (!request_is_criterion && item.len() > 2_000))
+    {
+        bail!("Shorten the request or its acceptance criteria and remove blank items.")
+    }
+    Ok(())
+}
+
+pub(crate) fn single_finish_line<'a>(title: &'a str, description: &'a str) -> &'a str {
+    if description.trim().is_empty() {
+        title.trim()
+    } else {
+        description
+    }
+}
+
+// Apply the default on an explicit selection or edit, never during admission.
+fn fill_single_finish_line(tx: &Transaction<'_>, task: &str) -> Result<()> {
+    let request: Option<(String, String)> = tx.query_row(
+        "SELECT title,description FROM tasks WHERE id=?1 AND json_array_length(acceptance_criteria_json)=0",
+        [task],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    ).optional()?;
+    if let Some((title, description)) = request {
+        tx.execute(
+            "UPDATE tasks SET acceptance_criteria_json=json_array(?2) WHERE id=?1",
+            params![task, single_finish_line(&title, &description)],
+        )?;
+    }
+    Ok(())
+}
+
 fn validate_task(title: &str, criteria: &[String]) -> Result<()> {
     if title.trim().is_empty() {
         bail!("task title is required")
@@ -19569,18 +19903,14 @@ fn draft_deletion_blocker(connection: &Connection, task_id: &str) -> Result<Opti
     })
 }
 
-fn require_dependency_editable(
-    transaction: &Transaction<'_>,
-    task_id: &str,
-    version: i64,
-) -> Result<()> {
+fn require_task_editable(transaction: &Transaction<'_>, task_id: &str, version: i64) -> Result<()> {
     require_task_state(transaction, task_id, version, &["backlog", "ready"])?;
     let editable: bool = transaction.query_row(
         "SELECT archived_at IS NULL AND NOT EXISTS(SELECT 1 FROM attempts WHERE task_id=?1) FROM tasks WHERE id=?1",
         params![task_id], |row| row.get(0),
     )?;
     if !editable {
-        bail!("Dependencies can only change before a task starts. Restore an archived draft before editing it.")
+        bail!("Only unstarted tasks can be edited. Restore an archived draft before editing it.")
     }
     Ok(())
 }

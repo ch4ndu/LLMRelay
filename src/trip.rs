@@ -595,14 +595,8 @@ pub fn require_project_ready(connection: &Connection, project_id: &str) -> Resul
     Ok(())
 }
 
-/// A saved team alone is insufficient. Each role needs project-level proof
-/// for this activation. Avoid spawning CLI processes while projecting state.
-pub(crate) fn project_team_ready(
-    db: &Connection,
-    project: &str,
-    bundles: &crate::provider_compatibility::BundleSet,
-) -> Result<bool> {
-    let has_checks: bool = db.query_row(
+pub(crate) fn active_team_checks(db: &Connection, project: &str) -> rusqlite::Result<bool> {
+    db.query_row(
         "SELECT EXISTS(SELECT 1 FROM trip_project_state s
           JOIN projects p ON p.id=s.project_id AND p.internal_purpose IS NULL
           JOIN trip_config_revisions r ON r.id=s.active_config_revision_id AND r.project_id=p.id
@@ -611,8 +605,36 @@ pub(crate) fn project_team_ready(
             AND json_extract(p.settings_json,'$.trip_config_revision_id')=r.id)",
         [project],
         |row| row.get(0),
-    )?;
-    if !has_checks {
+    )
+}
+
+/// A saved team alone is insufficient. Each role needs project-level proof
+/// for this activation. Avoid spawning CLI processes while projecting state.
+pub(crate) fn project_team_ready(
+    db: &Connection,
+    project: &str,
+    bundles: &crate::provider_compatibility::BundleSet,
+) -> Result<bool> {
+    project_team_evidence(db, project, bundles, true)
+}
+
+pub(crate) fn scheduled_team_current(
+    db: &Connection,
+    project: &str,
+    bundles: &crate::provider_compatibility::BundleSet,
+) -> Result<bool> {
+    // Draft intake requires the exact recorded activation, even when the
+    // installed provider catalog cannot currently authorize a launch.
+    project_team_evidence(db, project, bundles, false)
+}
+
+fn project_team_evidence(
+    db: &Connection,
+    project: &str,
+    bundles: &crate::provider_compatibility::BundleSet,
+    require_catalog: bool,
+) -> Result<bool> {
+    if !active_team_checks(db, project)? {
         return Ok(false);
     }
     if let Err(error) = require_project_ready(db, project) {
@@ -653,7 +675,7 @@ pub(crate) fn project_team_ready(
     let mut rows = roles.query(params![project, setup, fixture, identity])?;
     while let Some(row) = rows.next()? {
         let role: String = row.get(0)?;
-        if bundles.catalog().is_some() {
+        if require_catalog && bundles.catalog().is_some() {
             let id: String = row.get(1)?;
             let key: String = row.get(2)?;
             let Ok(source) = crate::store::require_capability_record_contract_in(db, &id, &key)
@@ -6622,7 +6644,7 @@ pub(crate) fn require_current_runtime_admission_scope(
     {
         RuntimeScopeValidation::Current(_) => Ok(()),
         RuntimeScopeValidation::Drift(reason) => Err(anyhow!(reason)).context(
-            "This check no longer matches the current app or agent settings. Choose Prepare and queue on the draft to check access again.",
+            "This check no longer matches the current app or agent settings. Choose Queue task on the draft to check access again.",
         ),
     }
 }

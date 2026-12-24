@@ -263,6 +263,7 @@ pub(super) fn release_one_settled_hold(
              FROM recovery_records r JOIN attempts a ON a.id=r.attempt_id
              WHERE r.state='attention_required' AND r.session_id IS NULL
                AND json_extract(r.detail_json,'$.kind')='coordinator_failure'
+               AND NOT EXISTS(SELECT 1 FROM task_end_attempts e WHERE e.attempt_id=r.attempt_id)
              ORDER BY r.created_at,r.rowid",
             held_subject_outcome = held_subject_outcome_sql(),
         ))?;
@@ -321,15 +322,14 @@ pub(super) fn release_one_settled_hold(
     Ok(None)
 }
 
-/// SQL that is true while the attempt in `attempt_column` has no unresolved
-/// coordinator failure. Every automatic selector applies it; human controls
-/// deliberately do not.
+/// Automatic selectors must skip unresolved coordinator failures and tasks owned by End.
 pub(crate) fn coordinator_hold_absent(attempt_column: &str) -> String {
     format!(
-        "NOT EXISTS(SELECT 1 FROM recovery_records coordinator_hold
+        "(NOT EXISTS(SELECT 1 FROM task_end_attempts ending WHERE ending.attempt_id={attempt_column})
+          AND NOT EXISTS(SELECT 1 FROM recovery_records coordinator_hold
            WHERE coordinator_hold.attempt_id={attempt_column}
              AND coordinator_hold.state='attention_required'
-             AND json_extract(coordinator_hold.detail_json,'$.kind')='coordinator_failure')"
+             AND json_extract(coordinator_hold.detail_json,'$.kind')='coordinator_failure'))"
     )
 }
 

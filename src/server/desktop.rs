@@ -20,6 +20,64 @@ use serde_json::{json, Value};
 mod inspection;
 pub(crate) use inspection::working_changes;
 
+pub(crate) fn authenticated(
+    app: &Application,
+    features: &[String],
+    request: DesktopRequest,
+    peer: crate::control::DesktopPeer<'_>,
+) -> Response {
+    if request.path == "/api/state" && request.method == "GET" && request.body.is_null() {
+        return read_result(
+            crate::workflow::state_with_chat(&app.store, Some(crate::chat::available(app))).map(
+                |state| StateSnapshot {
+                    incarnation: app.service_boot_id().to_owned(),
+                    state,
+                },
+            ),
+            StatusCode::INTERNAL_SERVER_ERROR,
+        );
+    }
+    if request.path.starts_with("/api/chat/") {
+        if request.method != "POST" || !request.body.is_object() {
+            return invalid_request();
+        }
+        let operation_id = if request.path == "/api/chat/command" {
+            let Some(id) = request.body["operation_id"]
+                .as_str()
+                .filter(|id| !id.is_empty() && id.len() <= 128)
+            else {
+                return invalid_request();
+            };
+            Some(id.to_owned())
+        } else {
+            None
+        };
+        return match crate::chat::request(app, peer, &request.path, request.body) {
+            Ok(value) => Json(value).into_response(),
+            Err(cause) => {
+                if let Some(id) = operation_id {
+                    let refusal = cause.downcast_ref::<crate::chat::Refused>();
+                    return super::checked_operation_error_response(
+                        StatusCode::CONFLICT,
+                        &id,
+                        refusal.is_none(),
+                        false,
+                        refusal.map_or("Chat could not confirm the outcome. Refresh and check the result before continuing.", |r| r.0),
+                    );
+                }
+                if cause.is::<rusqlite::Error>() || cause.is::<std::io::Error>() {
+                    return error(
+                        StatusCode::CONFLICT,
+                        "Chat is unavailable. Refresh and check the session.",
+                    );
+                }
+                error(StatusCode::CONFLICT, &cause.to_string())
+            }
+        };
+    }
+    dispatch(app, features, request)
+}
+
 // Native admission already holds the blocking permit. Never re-enter an HTTP handler here.
 pub(crate) fn dispatch(
     app: &Application,
@@ -269,6 +327,7 @@ fn post_json(
         )).into_response()),
         "/api/delivery/command" => {
             use crate::snapshot::comparison::delivery;
+            crate::chat::check_folders(&app.store).map_err(|cause|error(StatusCode::CONFLICT,&cause.to_string()))?;
             let result = delivery::execute(&app.store, &app.paths.artifacts, typed(body)?);
             let status = match &result {
                 Err(error) if error.is::<delivery::PreflightRefused>() => StatusCode::UNPROCESSABLE_ENTITY,

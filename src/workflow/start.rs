@@ -1,0 +1,184 @@
+use super::{result, task_access, task_execution_retirement_problem, task_workspace_mode};
+use crate::domain::{OperationResult, WorkspaceMode};
+use anyhow::{bail, Context, Result};
+use rusqlite::{params, Connection, OptionalExtension, Transaction};
+
+pub(super) fn pending(db: &Connection, task: &str) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM task_start_requests WHERE task_id=?1)",
+        [task],
+        |row| row.get(0),
+    )?)
+}
+
+pub(crate) fn restore_held(db: &Connection) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM recovery_records WHERE id='database-restore-hold'
+            AND state='attention_required')",
+        [],
+        |row| row.get(0),
+    )?)
+}
+
+pub(crate) fn invalidate_restored(tx: &Transaction<'_>, now: &str) -> Result<()> {
+    tx.execute("UPDATE task_workflow_selections SET admission_state='draft',admitted_task_version=NULL,
+        updated_at=?1 WHERE family='single_agent' AND task_id IN (SELECT task_id FROM task_start_requests)",[now])?;
+    tx.execute(
+        "UPDATE tasks SET lifecycle='backlog',attention='needs_input',ready_at=NULL,
+        version=version+1,updated_at=?1 WHERE id IN (SELECT task_id FROM task_start_requests)",
+        [now],
+    )?;
+    Ok(())
+}
+
+pub(super) fn require_available(db: &Connection, task: &str) -> Result<()> {
+    if restore_held(db)? {
+        bail!("Start is disabled by the database restore hold.")
+    }
+    if pending(db, task)? {
+        bail!(
+            "Start is already pending for this task. Withdraw it before requesting another start."
+        )
+    }
+    if task_access::queue_authorized_in(db, task)?.is_some() {
+        bail!("This task already has a Full access authorization. Revoke it before using Start.")
+    }
+    if let Some(reason) = task_execution_retirement_problem(db, task)? {
+        bail!("{reason}")
+    }
+    let (attention, attempted, probe): (String, bool, bool) = db.query_row(
+        "SELECT attention,EXISTS(SELECT 1 FROM attempts WHERE task_id=t.id),
+            EXISTS(SELECT 1 FROM profile_admissions WHERE probe_task_id=t.id)
+         FROM tasks t WHERE id=?1",
+        [task],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )?;
+    if probe {
+        bail!("Use Project setup to run this agent check.")
+    }
+    if attempted || attention == "run_next_requested" {
+        bail!("This task already has a preparation or attempt. Open the task to review it.")
+    }
+    if !matches!(
+        attention.as_str(),
+        "none" | "queued_capacity" | "needs_input" | "blocked"
+    ) {
+        bail!("This task is on hold. Review it before using Start.")
+    }
+    Ok(())
+}
+
+pub(crate) fn reviewed_branch(db: &Connection, project_id: &str) -> Result<Option<String>> {
+    let (path, identity, base): (String, String, String) = db.query_row(
+        "SELECT repository_path,repository_identity,base_revision FROM projects WHERE id=?1",
+        [project_id],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )?;
+    let root = std::path::Path::new(&path);
+    let repository = crate::workspace::inspect_for_registration(root)?;
+    if repository.root != root || repository.identity != identity || repository.head != base {
+        bail!("The project folder or starting commit changed. Choose Validate and relink in Project settings before queuing the task.")
+    }
+    Ok(repository.branch)
+}
+
+pub(super) fn record(
+    tx: &Transaction<'_>,
+    task: &str,
+    version: i64,
+    operation_id: &str,
+    branch: Option<&str>,
+) -> Result<()> {
+    let scope = task_access::start_scope_hash(tx, task, version)?;
+    tx.execute(
+        "INSERT INTO task_start_requests(task_id,start_id,version,scope_hash,branch) VALUES(?1,?2,?3,?4,?5)",
+        params![task, operation_id, version, scope, branch],
+    )?;
+    Ok(())
+}
+
+pub(super) fn withdraw(
+    tx: &Transaction<'_>,
+    operation_id: &str,
+    task: &str,
+    version: i64,
+    now: &str,
+) -> Result<OperationResult> {
+    let start_id: String = tx
+        .query_row(
+            "DELETE FROM task_start_requests WHERE task_id=?1 AND version=?2 RETURNING start_id",
+            params![task, version],
+            |row| row.get(0),
+        )
+        .optional()?
+        .context("Start is no longer pending at this version. Refresh the task.")?;
+    let changed = tx.execute(
+        "UPDATE tasks SET lifecycle='backlog',attention='none',ready_at=NULL,updated_at=?3,version=version+1
+         WHERE id=?1 AND version=?2 AND lifecycle='ready' AND archived_at IS NULL",
+        params![task, version, now],
+    )?;
+    if changed != 1 {
+        bail!("The task changed before Start could be withdrawn. Refresh the task.")
+    }
+    tx.execute(
+        "UPDATE task_workflow_selections SET admission_state='draft',admitted_task_version=NULL,
+             updated_at=?2 WHERE task_id=?1 AND family='single_agent'",
+        params![task, now],
+    )?;
+    // A stale preview needs a new decision but must never prevent withdrawal.
+    let preview_required =
+        crate::knowledge::advance_task_knowledge_version_in(tx, task, version).is_err();
+    let mut withdrawn = result(
+        operation_id,
+        "task",
+        task.to_owned(),
+        Some(version + 1),
+        "start_withdrawn",
+    );
+    withdrawn.detail = serde_json::json!({"start_id":start_id});
+    if preview_required {
+        withdrawn.detail["knowledge_preview_required"] = true.into();
+    }
+    Ok(withdrawn)
+}
+
+#[derive(Clone)]
+pub(crate) struct Request {
+    pub id: String,
+    pub version: i64,
+    pub scope_hash: String,
+    pub branch: Option<String>,
+}
+
+impl Request {
+    pub(crate) fn current(&self, db: &Connection, task: &str, version: i64) -> Result<bool> {
+        if self.version != version
+            || task_workspace_mode(db, task)? != WorkspaceMode::IsolatedWorktree
+        {
+            return Ok(false);
+        }
+        let unstarted: bool = db.query_row(
+            "SELECT attention IN ('none','queued_capacity','needs_input','blocked')
+             AND NOT EXISTS(SELECT 1 FROM attempts WHERE task_id=t.id)
+             AND NOT EXISTS(SELECT 1 FROM task_access_grants WHERE task_id=t.id AND state IN ('queued','active'))
+             FROM tasks t WHERE id=?1",
+            [task],
+            |row| row.get(0),
+        )?;
+        if !unstarted {
+            return Ok(false);
+        }
+        match task_access::start_scope_hash(db, task, version) {
+            Ok(hash) => Ok(hash == self.scope_hash),
+            Err(error)
+                if matches!(
+                    error.downcast_ref::<rusqlite::Error>(),
+                    Some(rusqlite::Error::QueryReturnedNoRows)
+                ) =>
+            {
+                Ok(false)
+            }
+            Err(error) => Err(error),
+        }
+    }
+}

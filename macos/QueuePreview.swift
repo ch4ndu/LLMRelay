@@ -1,6 +1,7 @@
 import SwiftUI
 
 enum QueueReadiness: String, CaseIterable {
+    case requested = "Start requested"
     case eligible = "Ready for start checks"
     case manual = "Waiting for you to start"
     case waiting = "On hold"
@@ -17,6 +18,7 @@ struct QueuePreview {
         var id: String { task.id }
         var prepareOnly: Bool { task["attention"] == "run_next_requested" }
         var exception: String? {
+            if readiness == .requested { return "Start requested" }
             if prepareOnly { return agentCheck ? "Agent check · Prepare only" : "Prepare only" }
             if agentCheck { return "Agent check" }
             if task["task_access"]["state"] == "active" { return "Full access" }
@@ -42,6 +44,7 @@ struct QueuePreview {
         let tasks = state["tasks"].items.filter { $0["project_id"].text == project.id }
         let byID = Dictionary(tasks.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         let decisions = Dictionary(grouping: state["decisions"].items, by: { $0["subject"]["task_id"].text })
+        let starts = Dictionary(grouping: state["start_requests"].items, by: { $0["task_id"].text })
         let checks = state.agentCheckTaskIDs
         var position = 0
         rows = tasks.compactMap { task in
@@ -53,7 +56,10 @@ struct QueuePreview {
             let blocker = decision["primary_blocker"]
             var readiness = restoreHeld ? QueueReadiness.waiting : queue.queueReadiness
             let reason: String
-            if restoreHeld {
+            if let active = starts[task.id]?.first, active["version"] == task["version"], active["reason"].present {
+                readiness = .requested
+                reason = active["reason"].text
+            } else if restoreHeld {
                 reason = "A restore is paused. Open Diagnostics to review recovery."
             } else if readiness == .manual && check {
                 reason = "This agent check can run with approval. Review it in Project setup."
@@ -65,7 +71,7 @@ struct QueuePreview {
             } else if readiness == .manual {
                 reason = task["workspace_mode"] == "main_checkout"
                     ? originalFolderStartNotice
-                    : "Choose Prepare this task only in Task settings or switch the queue to Automatic."
+                    : "Open the task to choose Start or Prepare only."
             } else if readiness == .unknown {
                 reason = "Refresh the board to check this task."
             } else if blocker["code"] == decision["reason_code"],
@@ -116,6 +122,7 @@ struct QueuePreview {
     var counts: String {
         let groups = Dictionary(grouping: rows, by: \.readiness)
         var text = "\(rows.count) queued · \(groups[.eligible]?.count ?? 0) ready for start checks"
+        if let requested = groups[.requested] { text += " · \(requested.count) with Start requested" }
         if let manual = groups[.manual] { text += " · \(manual.count) waiting for you" }
         if let waiting = groups[.waiting] { text += " · \(waiting.count) on hold" }
         if let unknown = groups[.unknown] { text += " · \(unknown.count) unknown" }
@@ -139,12 +146,13 @@ struct QueuePreview {
 struct QueuePreviewButton: View {
     @ObservedObject var model: DesktopModel
     let project: J
+    var label = "Queue"
     @State private var showing = false
     @State private var afterDismiss: (() -> Void)?
 
     var body: some View {
         Button { showing = true } label: {
-            Label("Queue", systemImage: "list.number")
+            Label(label, systemImage: "list.number")
         }.desktopAction(.secondary)
             .help("Review all queued tasks, provider usage and run limits")
             .sheet(isPresented: $showing, onDismiss: {
@@ -233,7 +241,7 @@ private struct QueueSheet: View {
                             } else if limits == nil {
                                 Text("Refresh or check for a service update to manage run limits.").foregroundColor(studio.colors.warning)
                             }
-                            Text("Approved agent checks and tasks with Full access can use credits even in Manual mode. Preparing a task alone won’t start it.")
+                            Text("Start requests, approved agent checks and tasks with Full access can use credits even in Manual mode. Start uses a slot without counting toward automatic starts. Prepare only pauses before agent work.")
                                 .font(.callout).foregroundColor(studio.muted)
                             Text(providerPromptNotice).font(.callout).foregroundColor(studio.muted)
                         }.studioCard()

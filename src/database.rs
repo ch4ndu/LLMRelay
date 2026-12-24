@@ -346,6 +346,7 @@ pub fn backup(paths: &InstancePaths, configured: Option<&Path>) -> Result<serde_
     let connection = source.lock()?;
     let transaction = connection.unchecked_transaction()?;
     require_current_schema(&transaction)?;
+    crate::chat::require_closed(&transaction)?;
     let backup_budget = source_backup_budget(paths, &transaction)?;
     require_capacity(&destination, backup_budget).context("backup destination capacity")?;
     create_private_directory(&destination)?;
@@ -419,6 +420,7 @@ fn copy_backup_locked(
     source: &Connection,
     control: Option<&OnlineBackupControl>,
 ) -> Result<CopiedBackup> {
+    crate::chat::require_closed(source)?;
     let operation_id = uuid::Uuid::new_v4().to_string();
     let staging = destination.join(format!(".{operation_id}.staging"));
     let published = destination.join(format!(
@@ -591,6 +593,7 @@ pub fn verify(backup: &Path) -> Result<serde_json::Value> {
     let connection = open_sqlite_for_verification(&database)?;
     connection.pragma_update(None, "query_only", "ON")?;
     require_current_schema(&connection)?;
+    crate::chat::require_closed(&connection)?;
     let (integrity, foreign_keys) = sqlite_checks(&connection)?;
     if integrity != "ok" || foreign_keys != 0 {
         bail!(
@@ -638,6 +641,7 @@ pub fn restore(paths: &InstancePaths, backup: &Path) -> Result<serde_json::Value
     validate_restore_source(paths, &backup_database)?;
     let backup_database = fs::canonicalize(&backup_database)?;
     require_capacity(&paths.state, manifest.database_bytes.saturating_mul(2))?;
+    let inventory = displaced_inventory(paths)?;
 
     let operation_id = uuid::Uuid::new_v4().to_string();
     let staged_database = paths.state.join(format!(".restore-{operation_id}.sqlite3"));
@@ -647,7 +651,6 @@ pub fn restore(paths: &InstancePaths, backup: &Path) -> Result<serde_json::Value
     }
     verify_sqlite_file(&staged_database)?;
     let staged_binding = capture_file_binding(&staged_database)?;
-    let inventory = displaced_inventory(paths)?;
     let live_family_before = capture_live_family_bindings(paths)?;
     let quarantine = paths.state.join("database-quarantine").join(&operation_id);
     create_private_directory(&quarantine)?;
@@ -800,9 +803,6 @@ pub fn release_hold(paths: &InstancePaths) -> Result<serde_json::Value> {
         "process_claim_check_recovery_prerequisites":0,
         "external_references":"available",
     }));
-    journal.phase = RestorePhase::Releasing;
-    journal.updated_at = Utc::now().to_rfc3339();
-    persist_journal(paths, &journal)?;
     finish_release(paths, &mut journal)?;
     Ok(serde_json::json!({
         "operation_id":journal.operation_id,
@@ -930,7 +930,19 @@ pub(crate) fn restore_prerequisites(
         "SELECT 'session',s.id,s.status,a.task_id FROM sessions s
            LEFT JOIN role_generations rg ON rg.id=s.role_generation_id LEFT JOIN attempts a ON a.id=rg.attempt_id
            WHERE s.status IN ('launch_reserved','launching','running','interrupt_requested','recovery_required')
-         UNION ALL SELECT 'claim',id,state,task_id FROM claims WHERE state IN ('reserved','launching','running','unknown','stopping')
+         UNION ALL SELECT 'claim',c.id,c.state,c.task_id FROM claims c
+           WHERE c.state IN ('reserved','launching','running','unknown','stopping')
+             AND NOT (c.state='unknown' AND EXISTS(
+               SELECT 1 FROM task_end_attempts ea JOIN attempts a ON a.id=ea.attempt_id
+               JOIN task_ends e ON e.task_id=ea.task_id
+               JOIN recovery_records r ON r.attempt_id=a.id
+               JOIN recovery_records h ON h.id='database-restore-hold'
+               WHERE ea.attempt_id=c.attempt_id AND a.task_id=c.task_id AND a.status='held'
+                 AND ea.phase='held' AND r.state='resolved_quiescent'
+                 AND json_extract(r.detail_json,'$.held_end_id')=e.end_id
+                 AND json_extract(r.detail_json,'$.operation_id')=json_extract(h.detail_json,'$.operation_id')
+                 AND (json_extract(r.detail_json,'$.claim_id')=c.id
+                   OR json_extract(r.detail_json,'$.kind') IN ('database_restore_session','database_restore_check'))))
          UNION ALL SELECT 'check',c.id,c.status,a.task_id FROM check_runs c JOIN attempts a ON a.id=c.attempt_id
            WHERE c.status IN ('launch_reserved','running','recovery_required','launch_ambiguous')
          UNION ALL SELECT 'freeze',f.id,f.state,a.task_id FROM freeze_intents f JOIN attempts a ON a.id=f.attempt_id WHERE f.state='recovery_required'
@@ -969,7 +981,11 @@ pub(crate) fn restore_prerequisites(
             code: "restore.affected_task".into(), state: DecisionEvidenceState::Satisfied,
             owner: DecisionOwner::Service,
             evidence: serde_json::json!({"task_id":task_id,"lifecycle":lifecycle,"attention":attention}),
-            message: Some(format!("task {task_id} remains paused for explicit normal recovery after hold release")),
+            message: Some(if lifecycle == "ending" {
+                format!("Task {task_id} stays stopped. Verify ownership offline and retry End after hold release.")
+            } else {
+                format!("task {task_id} remains paused for explicit normal recovery after hold release")
+            }),
         });
     }
     let mut paths = connection
@@ -1019,9 +1035,27 @@ fn finish_release(paths: &InstancePaths, journal: &mut RestoreJournal) -> Result
     }
     validate_restore_file_bindings(paths, journal)?;
     let store = Store::open_current_writable(&paths.database)?;
+    // A retained claim is still exclusive. Prove the interrupted End quiet before
+    // recording release authority, including when resuming an interrupted release.
+    let ends = crate::workflow::end::restore_inventory(&*store.lock()?)?;
+    ends.verify()?;
+    if journal.phase == RestorePhase::Completed {
+        journal.phase = RestorePhase::Releasing;
+        journal.updated_at = Utc::now().to_rfc3339();
+        persist_journal(paths, journal)?;
+    }
     let mut connection = store.lock()?;
     let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if crate::workflow::end::restore_inventory(&tx)? != ends
+        || restore_prerequisites(&tx, false)?
+            .iter()
+            .any(|item| item.state == DecisionEvidenceState::Missing)
+    {
+        bail!("Restored ownership changed during verification. Recheck database recovery.")
+    }
     let now = Utc::now().to_rfc3339();
+    crate::workflow::end::hold_interrupted(&tx, &now)?;
+    crate::workflow::start::invalidate_restored(&tx, &now)?;
     tx.execute("UPDATE projects SET queue_paused=1,updated_at=?1", [&now])?;
     tx.execute("UPDATE tasks SET attention='paused',updated_at=?1 WHERE lifecycle NOT IN ('done','cancelled')", [&now])?;
     tx.execute(
@@ -1295,6 +1329,13 @@ fn establish_restore_hold(paths: &InstancePaths, journal: &RestoreJournal) -> Re
          FROM claims c
          WHERE c.state IN ('reserved','launching','running','unknown','stopping')
            AND NOT EXISTS(
+             SELECT 1 FROM recovery_records r JOIN task_end_attempts ea ON ea.attempt_id=r.attempt_id
+             JOIN task_ends e ON e.task_id=ea.task_id
+             WHERE r.attempt_id=c.attempt_id AND r.state='resolved_quiescent' AND ea.phase='held'
+               AND json_extract(r.detail_json,'$.operation_id')=?1
+               AND json_extract(r.detail_json,'$.held_end_id')=e.end_id
+               AND json_extract(r.detail_json,'$.kind') IN ('database_restore_session','database_restore_check'))
+           AND NOT EXISTS(
              SELECT 1 FROM sessions s JOIN role_generations rg ON rg.id=s.role_generation_id
              WHERE rg.attempt_id=c.attempt_id
                AND (s.status IN ('launch_reserved','launching','running','interrupt_requested','recovery_required')
@@ -1350,8 +1391,13 @@ fn establish_restore_hold(paths: &InstancePaths, journal: &RestoreJournal) -> Re
         "UPDATE input_leases SET revoked_at=COALESCE(revoked_at,?1),updated_at=?1",
         [&now],
     )?;
+    // Preserve positive nondelivery for unspent reservations. Conflicting consumption stays fenced.
+    tx.execute("UPDATE launch_permits SET state='released_nondelivery'
+        WHERE state IN ('issued','reserved') AND consumed_at IS NULL AND consumed_generation_id IS NULL", [])?;
     tx.execute("UPDATE launch_permits SET state='released',consumed_at=COALESCE(consumed_at,?1) WHERE state IN ('issued','reserved')", [&now])?;
     tx.execute("UPDATE instance_settings SET auto_resume_eligible=0,version=version+1,updated_at=?1 WHERE singleton=1 AND auto_resume_eligible!=0", [&now])?;
+    crate::workflow::end::hold_interrupted(&tx, &now)?;
+    crate::workflow::start::invalidate_restored(&tx, &now)?;
     tx.execute("UPDATE projects SET queue_paused=1,updated_at=?1", [&now])?;
     tx.execute("UPDATE tasks SET attention=CASE WHEN attention='none' THEN 'pause_requested' ELSE attention END,updated_at=?1 WHERE lifecycle NOT IN ('done','cancelled')", [&now])?;
     let restart_candidates = {
@@ -1436,7 +1482,7 @@ fn establish_restore_hold(paths: &InstancePaths, journal: &RestoreJournal) -> Re
     // bytes. Preserve every spent reservation and repair receipt.
     tx.execute("UPDATE single_agent_review_deliveries SET state='abandoned',reason='Database restore invalidated the delivery and its external materialization; allowance remains spent',updated_at=?1 WHERE state!='abandoned' AND result_binding_id IN (SELECT id FROM workflow_result_bindings WHERE state!='accepted') AND id NOT IN (SELECT value FROM json_each(?2))",rusqlite::params![now,serde_json::to_string(&scheduled_repair_deliveries)?])?;
     tx.execute("UPDATE workflow_result_bindings SET state='review_blocked',state_reason='Database restore requires review recovery; no new review allowance was granted',updated_at=?1 WHERE state IN ('awaiting_review','review_running','review_changes_requested') OR (state='awaiting_human' AND id IN (SELECT result_binding_id FROM single_agent_review_deliveries WHERE state='abandoned'))",[&now])?;
-    tx.execute("UPDATE attempts SET phase='review_blocked',status='needs_input',updated_at=?1 WHERE id IN (SELECT attempt_id FROM workflow_result_bindings WHERE state='review_blocked') AND status!='done' AND NOT EXISTS(SELECT 1 FROM recovery_records r WHERE r.attempt_id=attempts.id AND r.state='attention_required')",[&now])?;
+    tx.execute("UPDATE attempts SET phase='review_blocked',status='needs_input',updated_at=?1 WHERE id IN (SELECT attempt_id FROM workflow_result_bindings WHERE state='review_blocked') AND status!='done' AND id NOT IN (SELECT attempt_id FROM task_end_attempts) AND NOT EXISTS(SELECT 1 FROM recovery_records r WHERE r.attempt_id=attempts.id AND r.state='attention_required')",[&now])?;
     tx.commit()?;
     Ok(())
 }
@@ -1503,6 +1549,7 @@ fn displaced_inventory(paths: &InstancePaths) -> Result<DisplacedInventory> {
 }
 
 fn capture_inventory(connection: &Connection) -> Result<serde_json::Value> {
+    crate::chat::require_closed(connection)?;
     let sessions = collect_json_rows(
         connection,
         "SELECT json_object('kind','session','id',s.id,'status',s.status,
@@ -1803,7 +1850,7 @@ pub(crate) fn backup_matches_source(bytes: &[u8], source: &str, size: u64) -> Re
     Ok(manifest.schema == MANIFEST_SCHEMA
         && matches!(
             manifest.sqlite_schema_version,
-            1 | 2 | CURRENT_SCHEMA_VERSION
+            1..=3 | CURRENT_SCHEMA_VERSION
         )
         && manifest.source_instance.as_deref() == Some(source)
         && manifest.database_file == "database.sqlite3"

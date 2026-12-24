@@ -32,17 +32,24 @@ struct WatchBinding: Equatable {
     }
 }
 
-// One serial connection per watched run. A failed exchange closes the socket;
-// a keypress with an uncertain outcome must never be retried.
-private final class WatchSocket: @unchecked Sendable {
+// Watch keeps its connection for one run. Chat uses one connection per request
+// from this process. Neither transport retries an uncertain keypress.
+final class TerminalSocket: @unchecked Sendable {
     private let queue = DispatchQueue(label: "app.taskdeck.terminal", qos: .userInitiated)
     private var fd: Int32 = -1
     private let lock = NSLock()
     private var closed = false
+    private let cancellation: Progress?
+    private let deadline: DispatchTime
+
+    fileprivate init(cancellation: Progress? = nil, deadline: DispatchTime = .distantFuture) {
+        self.cancellation = cancellation
+        self.deadline = deadline
+    }
 
     deinit { if fd >= 0 { Darwin.close(fd) } }
 
-    func close() {
+    fileprivate func close() {
         // Cancel queued input immediately, even while the socket waits for a reply.
         markClosed()
         queue.async { self.disconnect() }
@@ -54,10 +61,16 @@ private final class WatchSocket: @unchecked Sendable {
         return closed
     }
 
-    private func markClosed() {
+    private func markClosed(interrupt: Bool = false) {
         lock.lock()
+        if interrupt, !closed, fd >= 0 { _ = Darwin.shutdown(fd, SHUT_RDWR) }
         closed = true
         lock.unlock()
+    }
+
+    private func checkActive() throws {
+        if cancellation?.isCancelled == true { throw CancellationError() }
+        guard !isClosed, DispatchTime.now() < deadline else { throw DesktopError.unavailable }
     }
 
     private func disconnect() {
@@ -65,7 +78,7 @@ private final class WatchSocket: @unchecked Sendable {
         if fd >= 0 { Darwin.close(fd); fd = -1 }
     }
 
-    func submit(_ commands: [J], complete: @escaping @MainActor @Sendable (Result<J, Error>) -> Void) {
+    fileprivate func submit(_ commands: [J], complete: @escaping @MainActor @Sendable (Result<J, Error>) -> Void) {
         queue.async {
             do {
                 var result = J.null
@@ -86,27 +99,66 @@ private final class WatchSocket: @unchecked Sendable {
         }
     }
 
-    func connect(_ identity: DesktopIdentity, complete: @escaping @MainActor @Sendable (Bool) -> Void) {
+    fileprivate func connect(_ identity: DesktopIdentity, complete: @escaping @MainActor @Sendable (Bool) -> Void) {
         queue.async {
             do {
                 guard !self.isClosed, self.fd == -1 else { throw DesktopError.unavailable }
                 try self.openSocket(identity.instanceKey)
-                let generation: J = 3
-                let hello = try self.exchange(["kind": "hello", "generation": generation, "client_kind": "attachment",
-                                               "required_features": ["control_requests_v1", "attachment_v1"]])
-                let info = hello["descriptor"]
-                guard hello["ok"].flag, info["generation"] == generation, !info["instance_id"].text.isEmpty,
-                      !info["server_version"].text.isEmpty,
-                      info["supported_features"].items.contains("control_requests_v1"),
-                      info["supported_features"].items.contains("attachment_v1"),
-                      hello["instance_key"].text == identity.instanceKey,
-                      hello["incarnation"].text == identity.incarnation else { throw DesktopError.changed }
+                try self.negotiate(identity, kind: "attachment", features: ["control_requests_v1", "attachment_v1"])
                 DispatchQueue.main.async { complete(true) }
             } catch {
                 self.disconnect()
                 DispatchQueue.main.async { complete(false) }
             }
         }
+    }
+
+    // Keep this declaration paired with protocol::DESKTOP_FEATURES.
+    private static let desktopFeatures: [J] = [
+        "control_requests_v1", "native_companion_v1", "native_desktop_v1", "desktop_target_v1",
+        "history_view_v1", "provider_validation_v1", "multi_workflow_v1", "single_agent_presets_v1",
+        "task_interactions_v1", "history_insights_v1", "workflow_comparisons_v1",
+        "schedule_execution_authorization_v1", "schedule_occurrence_stop_intent_v1", "project_knowledge_v1"
+    ]
+
+    static func chatDesktop(_ request: J, root: String, identity: DesktopIdentity,
+                            cancellation: Progress, deadline: DispatchTime) throws -> Data {
+        guard root.hasPrefix("/"), root.utf8.count <= 4096, desktopDigest(root) == identity.instanceKey,
+              !identity.incarnation.isEmpty, request["incarnation"].text == identity.incarnation else {
+            throw DesktopError.changed
+        }
+        guard request.fields.count == 4, request["method"] == "POST",
+              (request["path"] == "/api/chat/read" && request["body"].validChatRead) ||
+              (request["path"] == "/api/chat/terminal" && request["body"].validChatTerminal)
+        else { throw DesktopError.invalid }
+        let socket = TerminalSocket(cancellation: cancellation, deadline: deadline)
+        defer {
+            cancellation.cancellationHandler = nil
+            socket.disconnect()
+        }
+        try socket.checkActive()
+        try socket.openSocket(identity.instanceKey)
+        cancellation.cancellationHandler = { [weak socket] in socket?.markClosed(interrupt: true) }
+        try socket.negotiate(identity, kind: "human_cli", features: desktopFeatures)
+        try socket.checkActive()
+        let reply = try socket.exchange(["kind": "desktop", "instance_key": .string(identity.instanceKey), "request": request])
+        try socket.checkActive()
+        guard reply["ok"].flag, reply["error"].isNull, reply["protocol_error"].isNull,
+              !reply["result"].fields.isEmpty else { throw DesktopError.uncertain }
+        return try JSONEncoder().encode(reply["result"])
+    }
+
+    private func negotiate(_ identity: DesktopIdentity, kind: J, features: [J]) throws {
+        let generation: J = 4
+        let hello = try exchange(["kind": "hello", "generation": generation, "client_kind": kind,
+                                  "required_features": .array(features)])
+        let info = hello["descriptor"]
+        let supported = info["supported_features"].items
+        guard hello["ok"].flag, hello["error"].isNull, hello["protocol_error"].isNull,
+              info["generation"] == generation, info["instance_id"].present, info["server_version"].present,
+              features.allSatisfy({ supported.contains($0) }),
+              hello["instance_key"].text == identity.instanceKey,
+              hello["incarnation"].text == identity.incarnation else { throw DesktopError.changed }
     }
 
     private func openSocket(_ key: String) throws {
@@ -151,7 +203,7 @@ private final class WatchSocket: @unchecked Sendable {
             guard let base = bytes.baseAddress else { throw DesktopError.invalid }
             var start = 0
             while start < bytes.count {
-                guard !isClosed else { throw DesktopError.unavailable }
+                try checkActive()
                 let sent = Darwin.send(fd, base.advanced(by: start), bytes.count - start, 0)
                 if sent < 0 && errno == EINTR { continue }
                 guard sent > 0 else { throw DesktopError.unavailable }
@@ -160,8 +212,10 @@ private final class WatchSocket: @unchecked Sendable {
         }
         var response = Data()
         var bytes = [UInt8](repeating: 0, count: 16384)
-        while response.count < 2 * 1024 * 1024 {
-            let n = Darwin.recv(fd, &bytes, bytes.count, 0)
+        let limit = 2 * 1024 * 1024
+        while response.count < limit {
+            try checkActive()
+            let n = Darwin.recv(fd, &bytes, min(bytes.count, limit - response.count), 0)
             if n < 0 && errno == EINTR { continue }
             guard n > 0 else { throw DesktopError.unavailable }
             response.append(contentsOf: bytes.prefix(n))
@@ -208,14 +262,14 @@ final class WatchTerminal: ObservableObject {
     @Published private(set) var mode = Mode.opening
     @Published private(set) var notice = ""
     private(set) var revision = 0
-    fileprivate weak var display: TerminalScroll?
-    fileprivate var viewport: (origin: NSPoint, following: Bool, discardedRows: Int)?
-    fileprivate var focusRequested = false
+    weak var display: NSScrollView?
+    var viewport: (origin: NSPoint, following: Bool, discardedRows: Int)?
+    var focusRequested = false
     let run: WatchBinding
     private weak var model: DesktopModel?
     private let route: DesktopBinding
     private let keyboardProblem: @MainActor (WatchBinding, DesktopModel) async -> String?
-    private var wire: WatchSocket?
+    private var wire: TerminalSocket?
     private var output = WatchOutput()
     private var size = (columns: 120, rows: 32)
     private var nextRenewal = 0.0
@@ -256,7 +310,7 @@ final class WatchTerminal: ObservableObject {
 
     func start() {
         guard wire == nil, currentRun else { return }
-        let client = WatchSocket()
+        let client = TerminalSocket()
         wire = client
         notice = ""
         mode = .opening
@@ -430,8 +484,29 @@ final class WatchTerminal: ObservableObject {
 }
 
 @MainActor
-struct WatchTerminalView: NSViewRepresentable {
-    @ObservedObject var terminal: WatchTerminal
+protocol TerminalDisplay: AnyObject {
+    var display: NSScrollView? { get set }
+    var viewport: (origin: NSPoint, following: Bool, discardedRows: Int)? { get set }
+    var focusRequested: Bool { get set }
+    var revision: Int { get }
+    var screen: TerminalScreen { get }
+    var currentRun: Bool { get }
+    var typingEnabled: Bool { get }
+    func resize(_ dimensions: (columns: Int, rows: Int), force: Bool)
+    func type(_ input: String)
+    func paste(_ input: String)
+    func handBack()
+    func lostFocus()
+}
+
+extension WatchTerminal: TerminalDisplay {
+    var typingEnabled: Bool { mode == .typing && ownsKeyboard }
+    func lostFocus() {}
+}
+
+@MainActor
+struct WatchTerminalView<Source: ObservableObject & TerminalDisplay>: NSViewRepresentable {
+    @ObservedObject var terminal: Source
 
     func makeNSView(context: Context) -> NSScrollView {
         let scroll = TerminalScroll()
@@ -472,6 +547,7 @@ struct WatchTerminalView: NSViewRepresentable {
         guard let text = nsView.documentView as? TerminalText else { return }
         if let terminal = text.terminal, terminal.display === nsView {
             text.saveViewport()
+            terminal.lostFocus()
             terminal.display = nil
         }
         text.terminal = nil
@@ -513,12 +589,15 @@ private final class TerminalScroll: NSScrollView {
         guard size != last, size.width > 20, size.height > 20 else { return }
         last = size
         deferred?.cancel()
+        if let chat = (documentView as? TerminalText)?.terminal as? ChatTerminal, chat.display === self {
+            chat.willResize()
+        }
         let work = DispatchWorkItem { [weak self] in
             guard let self, let text = self.documentView as? TerminalText, text.terminal?.display === self else { return }
             let font = TerminalText.fontRegular
             let height = text.layoutManager?.defaultLineHeight(for: font) ?? 16
             let width = ("M" as NSString).size(withAttributes: [.font: font]).width
-            text.terminal?.resize((Int((size.width - 20) / width), Int((size.height - 16) / height)))
+            text.terminal?.resize((Int((size.width - 20) / width), Int((size.height - 16) / height)), force: false)
         }
         deferred = work
         DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(90), execute: work)
@@ -532,7 +611,7 @@ private final class TerminalText: NSTextView {
         0x373d47, 0xe66b6b, 0x8bddaf, 0xe9c876, 0x7baeed, 0xc397e6, 0x77d4d1, 0xced2da,
         0x888f9b, 0xff9292, 0x9eefb7, 0xffd580, 0x9acfff, 0xdbb8ff, 0x95f2ed, 0xffffff
     ]
-    weak var terminal: WatchTerminal? {
+    weak var terminal: (any TerminalDisplay)? {
         didSet {
             guard oldValue !== terminal else { return }
             revision = -1
@@ -564,8 +643,8 @@ private final class TerminalText: NSTextView {
         terminal?.viewport = (viewport.origin, following, discardedRows)
     }
 
-    func update(_ source: WatchTerminal) {
-        let owner = source.mode == .typing && source.ownsKeyboard
+    func update(_ source: any TerminalDisplay) {
+        let owner = source.typingEnabled
         guard revision != source.revision || typing != owner else { return }
         saveViewport()
         let focus = owner && source.focusRequested
@@ -591,6 +670,7 @@ private final class TerminalText: NSTextView {
             ]))
         }
         textStorage?.setAttributedString(rendered)
+        if source is ChatTerminal { needsDisplay = true }
         if removed == 0, selection.length > 0, NSMaxRange(selection) <= rendered.length { setSelectedRange(selection) }
         if let container = textContainer { layoutManager?.ensureLayout(for: container) }
         if follow, let viewport = enclosingScrollView?.contentView.bounds {
@@ -599,7 +679,19 @@ private final class TerminalText: NSTextView {
         scroll(position)
         if focus {
             source.focusRequested = false
-            if window?.isKeyWindow == true { window?.makeFirstResponder(self) }
+            if window?.isKeyWindow != true || window?.makeFirstResponder(self) != true { source.lostFocus() }
+        }
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        super.draw(dirtyRect)
+        guard let chat = terminal as? ChatTerminal, !chat.recording, !chat.ready,
+              chat.display === enclosingScrollView, !visibleRect.isEmpty else { return }
+        let painted = revision
+        DispatchQueue.main.async { [weak self, weak chat] in
+            guard let self, let chat, self.terminal === chat, self.revision == painted,
+                  self.enclosingScrollView === chat.display else { return }
+            chat.didRender(painted)
         }
     }
 
@@ -611,11 +703,12 @@ private final class TerminalText: NSTextView {
     override func resignFirstResponder() -> Bool {
         guard super.resignFirstResponder() else { return false }
         clickedForScrolling = false
+        terminal?.lostFocus()
         return true
     }
 
     private var focused: Bool {
-        typing && terminal?.mode == .typing && terminal?.ownsKeyboard == true
+        typing && terminal?.typingEnabled == true
             && terminal?.display === enclosingScrollView && window?.isKeyWindow == true
             && window?.firstResponder === self && !visibleRect.isEmpty
     }
@@ -646,6 +739,7 @@ private final class TerminalText: NSTextView {
             super.keyDown(with: event)
             return
         }
+        if terminal is ChatTerminal && event.isARepeat { return }
         let arrow = terminal.screen.applicationCursor ? "\u{1b}O" : "\u{1b}["
         let input: String
         switch event.keyCode {

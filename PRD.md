@@ -34,10 +34,14 @@ inspect the result before deciding whether to try again.
 
 ## 2. Describe the job and choose who does it
 
-I can save an unfinished draft on this Mac, add a task to the project
-without starting it, or review it for the queue. I can reopen it, edit the
-request, set priorities and specify what success looks like. Saving a draft
-never starts work.
+I can open **Quick add** with ⌘N from any project or from **All projects**.
+One line is enough to save an idea. I can also paste a list and review the
+items before saving. In **Tasks → Ideas** I can finish the request, choose
+a project and use **Run with…** to pick an agent or a team. For a single
+agent, I can use the request itself as the finish line.
+
+Saving can’t start work. If I lose the reply, I can check which ideas were
+saved or turned into tasks without creating a second copy.
 
 - **Single agent** lets me ask one agent to make a change. I can select
   checks and review the result without a team planning process.
@@ -84,10 +88,15 @@ changed unexpectedly, ask me to inspect it before continuing.
 
 ## 4. Set limits and step away
 
-I can choose **Manual** or **Automatic** for each project. I can see which
-tasks could start, the order, the limits on starts and simultaneous work,
-and what would stop the queue. I can hold new builds and tests, pause new
-starts, or stop a specific task. The app distinguishes these actions.
+I can choose **Manual** or **Automatic** for each project. **Queue task**
+uses that setting. **Start** asks to run the selected task even if five
+others are ahead of it in a manual queue. It leaves those five alone.
+I can see what is holding my request up and withdraw it before the task
+starts. **Prepare only** still pauses the selected task for me.
+
+I can see the order, the limits on starts and simultaneous work, and what
+would stop the queue. I can hold new builds and tests, pause new starts,
+or stop a specific task.
 
 I can review a single request or, where available, give **Full access for
 this task** within stated limits. I can revoke it. My decision does not
@@ -129,7 +138,16 @@ session. Finish typing or ⌘. gives the keyboard back. Closing the viewer
 leaves the job running. After a session change, input for the old session
 must never reach the new one.
 The app tells me whether guidance is queued, delivered or acknowledged.
-Separate chat is unavailable in this version. Progress, handoff and task guidance stay available.
+Before accepting a result, I can choose **End task…**. I see the affected
+tasks and what happens to my files. I can keep the workspace or start
+over with a new draft. AgentPane checks that processes have stopped,
+keeps the history and leaves the result unapplied. Changes already made
+in the original folder stay there.
+
+**Chat** gives me a separate terminal for a supported CLI. I can see which
+folder it uses, how it is protected and how much output is saved. I can
+pause recording, save a copy or close a chat. A chat leaves all task
+places free and its transcript stays out of task context.
 
 TRIP helps me decide. It should never trap me at a review limit. New tasks
 allow up to five plan reviews and five ordinary code reviews automatically,
@@ -184,7 +202,8 @@ folder, expected result and what you observed. Mark untried cases openly.
 | Check | What to try | What must happen |
 | --- | --- | --- |
 | 1. Setup | Open a project with one signed-in agent and one unavailable agent. Repeat local checks. | See the reason for each unavailable feature. No paid work starts. The usable agent still works. |
-| 2. Drafts | Save a local draft and a project draft. Reopen them and switch between Single agent and TRIP. | Text and location survive. No task starts. A change needing fresh approval says so. |
+| 2. Drafts | Save an idea without a project. Paste three lines, uncheck one and save. Choose a project, try Single agent with no finish line, then switch to TRIP. | The saved list contains only the selected items. Unsent edits stay on this Mac. I can review the finish line. Nothing starts. |
+| 2. Start | Queue five eligible tasks in Manual. Select the sixth. Choose Start, withdraw while waiting and try again. | I see the choices and cost warning first. Only the selected task starts once. The project stays in Manual. |
 | 3. Original | Leave a staged change, an unsaved-to-Git edit and a new file. Ask for a change to a different file. Repeat for each supported workflow. | The requested edit appears in the chosen folder. Existing work survives. No hidden copy or automatic commit. |
 | 3. Parallel | Run A, B and C from the example above. First leave parallel off, then enable it for C. Restart during the wait. | C needs explicit permission and capacity. Its copy excludes local edits. B waits in order, names the blocker and starts only when eligible. |
 | 3. Unsupported | Change one role or install a version lacking original-folder support. | Preserve the selection, identify the problem and require my choice. No agent starts in another folder. |
@@ -193,4 +212,6 @@ folder, expected result and what you observed. Mark untried cases openly.
 | 4. Reuse | With Full access, request two ordinary builds with different tool options, then ask for more access. | Covered commands do not ask twice. Extra access needs a separate decision. Other tasks inherit nothing. |
 | 5. Reviews | Reach the plan or code review allowance. Extend one review, then waive a recommendation and inspect the result. | I can finish. The record distinguishes my decision from independent approval. |
 | 5–6. Control | Take and return the keyboard. Disconnect during a request, reopen the app and cancel. | No duplicate submission, guessed permission or second writer. Existing edits remain available. |
+| 5. End | End a task that has a dependent. Choose Start over and reopen the app. | I see both tasks before confirming. I can find the history, the blocked dependent and one new draft. Nothing applies. |
+| 5. Chat | Open a separate chat. Pause and resume recording. Try a lower limit and cancel it. Disconnect with input pending. | Gaps are visible. Cancel leaves the recording intact. Input never repeats and the open chat consumes no task places. |
 | 7. Delivery | Accept a separate result, change the original project and try to apply. Reopen history after cleanup. | Accepting leaves the project alone. Applying stops on conflict. Reports and decisions remain readable. |

@@ -390,6 +390,12 @@ fn run_scheduled_backup(
         serde_json::json!({"destination":destination}),
     );
     crate::database::validate_online_backup_destination(&app.paths, &lock, destination)?;
+    let _admission = app
+        .chats
+        .admission
+        .try_lock()
+        .map_err(|_| anyhow::anyhow!("Chat is changing. Backup deferred."))?;
+    crate::chat::require_closed(&*app.store.lock()?)?;
     if app.is_draining() || crate::database::hold_active(&app.store)? {
         bail!("scheduled backup suppressed before copying because service is draining or a restore hold is active")
     }
@@ -508,6 +514,7 @@ pub(crate) async fn serve_locked(
         None
     };
     let restore_held = crate::database::hold_active(&app.store)?;
+    crate::chat::recover(&app.store)?;
     let retired_cmux_presentations = app
         .store
         .retire_prior_cmux_presentation_boots(app.service_boot_id())?
@@ -2214,6 +2221,29 @@ pub(crate) mod web_operation_tests {
         app.store.lock().unwrap().execute_batch(
             "DELETE FROM recovery_records WHERE id='database-restore-hold'; DELETE FROM sessions;"
         ).unwrap();
+        app.store
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO chats(id,epoch,title,folder,folder_key,boot,state,reason)
+             VALUES('chat','epoch','Private','/synthetic','key','boot','held','Waiting')",
+                [],
+            )
+            .unwrap();
+        assert!(
+            run_scheduled_backup(&app, lock.clone(), &destination, &control)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("Close and verify all chats")
+        );
+        assert!(!destination.exists());
+        assert_eq!(app.drain_status().unwrap()["quiescent"], false);
+        app.store
+            .lock()
+            .unwrap()
+            .execute("UPDATE chats SET state='closed'", [])
+            .unwrap();
         app.begin_drain().unwrap();
         assert!(app.is_draining());
         backup.tick(&app, &lock, Instant::now()).await;
@@ -2229,7 +2259,7 @@ pub(crate) mod web_operation_tests {
     async fn serve_refuses_other_schema_before_creating_runtime_files() -> Result<()> {
         use std::os::unix::fs::DirBuilderExt;
 
-        for version in [1, 2, 4] {
+        for version in [1, 2, 3, 5] {
             let root =
                 std::env::temp_dir().join(format!("agentpane-schema-{}", uuid::Uuid::new_v4()));
             let paths = InstancePaths::resolve(Some(root))?;
@@ -2537,7 +2567,7 @@ pub(crate) mod web_operation_tests {
         };
         let mut headers = HeaderMap::new();
         headers.insert(protocol::HTTP_HEADER, HeaderValue::from_static(
-            r#"{"generation":3,"client_kind":"browser","required_features":["http_operational_v1"]}"#));
+            r#"{"generation":4,"client_kind":"browser","required_features":["http_operational_v1"]}"#));
         headers.insert(
             header::HOST,
             HeaderValue::from_static("server-boundary.test"),
@@ -3712,7 +3742,7 @@ updated: 2026-01-01T00:00:00Z
         let (root, app, _, _) = server_test_application();
         let (state, mut headers, _shutdown) = browser_state(app);
         headers.insert(HeaderName::from_static(protocol::HTTP_HEADER), HeaderValue::from_static(
-            r#"{"generation":3,"client_kind":"browser","required_features":["http_operational_v1","project_knowledge_v1"]}"#));
+            r#"{"generation":4,"client_kind":"browser","required_features":["http_operational_v1","project_knowledge_v1"]}"#));
         let actor = KnowledgeUserActor {
             user_id: "human_control".into(),
         };
@@ -3906,7 +3936,7 @@ updated: 2026-01-01T00:00:00Z
         );
         let mut headers = headers;
         headers.insert(HeaderName::from_static(protocol::HTTP_HEADER), HeaderValue::from_static(
-            r#"{"generation":3,"client_kind":"browser","required_features":["http_operational_v1","project_knowledge_v1"]}"#));
+            r#"{"generation":4,"client_kind":"browser","required_features":["http_operational_v1","project_knowledge_v1"]}"#));
         let response = api_knowledge_preview(
             State(state.clone()),
             make_request(headers.clone(), " ".repeat(32 * 1024 + 1)),
@@ -4081,7 +4111,7 @@ updated: 2026-01-01T00:00:00Z
         .entity_id;
         let (state, mut headers, _shutdown) = browser_state(app);
         headers.insert(HeaderName::from_static(protocol::HTTP_HEADER), HeaderValue::from_static(
-            r#"{"generation":3,"client_kind":"browser","required_features":["http_operational_v1","project_knowledge_v1"]}"#));
+            r#"{"generation":4,"client_kind":"browser","required_features":["http_operational_v1","project_knowledge_v1"]}"#));
         let store = &state.app.store;
         let operation_id = "revalidate-oversized";
         let draft = serde_json::json!({"kind":"mutate","request":{
@@ -4378,7 +4408,7 @@ updated: 2026-01-01T00:00:00Z
 
         let (state, mut headers, _shutdown) = browser_state(app);
         headers.insert(HeaderName::from_static(protocol::HTTP_HEADER), HeaderValue::from_static(
-            r#"{"generation":3,"client_kind":"browser","required_features":["http_operational_v1","project_knowledge_v1"]}"#));
+            r#"{"generation":4,"client_kind":"browser","required_features":["http_operational_v1","project_knowledge_v1"]}"#));
         let persisted = || {
             state
                 .app
@@ -4516,7 +4546,7 @@ updated: 2026-01-01T00:00:00Z
         let before = snapshot();
         let (state, mut headers, _) = browser_state(app.clone());
         headers.insert(protocol::HTTP_HEADER, HeaderValue::from_static(
-            r#"{"generation":3,"client_kind":"browser","required_features":["http_operational_v1","task_interactions_v1"]}"#,
+            r#"{"generation":4,"client_kind":"browser","required_features":["http_operational_v1","task_interactions_v1"]}"#,
         ));
         let mut sample = crate::domain::PermissionCoverageSample {
             request_id: "preview-request".into(),
@@ -5093,7 +5123,7 @@ updated: 2026-01-01T00:00:00Z
         let (root, app, _, _) = server_test_application();
         let (state, mut headers, _) = browser_state(app);
         headers.insert(protocol::HTTP_HEADER, HeaderValue::from_static(
-            r#"{"generation":3,"client_kind":"browser","required_features":["http_operational_v1"]}"#,
+            r#"{"generation":4,"client_kind":"browser","required_features":["http_operational_v1"]}"#,
         ));
         let command = HumanCommand::RequestRecipeScheduleOccurrenceStop {
             operation_id: "typed-stop".into(),
@@ -5136,7 +5166,7 @@ updated: 2026-01-01T00:00:00Z
             StatusCode::ACCEPTED
         );
         headers.insert(protocol::HTTP_HEADER, HeaderValue::from_str(&serde_json::json!({
-            "generation":3,"client_kind":"browser",
+            "generation":4,"client_kind":"browser",
             "required_features":["http_operational_v1",protocol::SCHEDULE_OCCURRENCE_STOP_INTENT_FEATURE]
         }).to_string()).unwrap());
         assert_eq!(
@@ -5534,7 +5564,7 @@ updated: 2026-01-01T00:00:00Z
             protocol::HTTP_HEADER,
             HeaderValue::from_str(
                 &serde_json::json!({
-                    "generation": 3,
+                    "generation": 4,
                     "client_kind": "browser",
                     "required_features": ["http_operational_v1", protocol::HISTORY_VIEW_FEATURE],
                 })
@@ -5613,7 +5643,7 @@ updated: 2026-01-01T00:00:00Z
             protocol::HTTP_HEADER,
             HeaderValue::from_str(
                 &serde_json::json!({
-                    "generation": 3,
+                    "generation": 4,
                     "client_kind": "browser",
                     "required_features": ["http_operational_v1", protocol::PROVIDER_VALIDATION_FEATURE],
                 })

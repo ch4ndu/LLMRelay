@@ -846,9 +846,45 @@ pub struct SingleAgentRecipeInput {
     pub name: String,
     pub title: String,
     pub description: String,
+    #[serde(default)]
     pub acceptance_criteria: Vec<String>,
     pub priority: i64,
     pub selection: TaskWorkflowSelectionInput,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IdeaInput {
+    pub id: String,
+    pub expected_version: i64,
+    pub title: String,
+    pub description: String,
+    pub acceptance_criteria: Vec<String>,
+    pub priority: i64,
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub project_id: Option<String>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub selection: Option<TaskWorkflowSelectionInput>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IdeaDto {
+    pub id: String,
+    pub version: i64,
+    pub title: String,
+    pub description: String,
+    pub acceptance_criteria: Vec<String>,
+    pub priority: i64,
+    pub project_id: Option<String>,
+    pub selection: Option<TaskWorkflowSelectionInput>,
+}
+
+// Preserve omission for workflow-specific validation and reject explicit null.
+fn supplied_criteria<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Vec<String>>, D::Error> {
+    Vec::<String>::deserialize(deserializer).map(Some)
 }
 
 /// Human operations of the multi-workflow feature. Older TRIP commands keep
@@ -856,6 +892,20 @@ pub struct SingleAgentRecipeInput {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum WorkflowCommand {
+    SaveIdeas {
+        operation_id: String,
+        ideas: Vec<IdeaInput>,
+    },
+    DeleteIdea {
+        operation_id: String,
+        idea_id: String,
+        expected_version: i64,
+    },
+    ConvertIdea {
+        operation_id: String,
+        idea_id: String,
+        expected_version: i64,
+    },
     SaveExecutionConfiguration {
         operation_id: String,
         project_id: String,
@@ -957,7 +1007,12 @@ pub enum WorkflowCommand {
         project_id: String,
         title: String,
         description: String,
-        acceptance_criteria: Vec<String>,
+        #[serde(
+            default,
+            deserialize_with = "supplied_criteria",
+            skip_serializing_if = "Option::is_none"
+        )]
+        acceptance_criteria: Option<Vec<String>>,
         priority: i64,
         #[serde(default)]
         selection: Option<TaskWorkflowSelectionInput>,
@@ -1018,7 +1073,10 @@ impl WorkflowCommand {
 
     pub fn operation_id(&self) -> &str {
         match self {
-            Self::SaveExecutionConfiguration { operation_id, .. }
+            Self::SaveIdeas { operation_id, .. }
+            | Self::DeleteIdea { operation_id, .. }
+            | Self::ConvertIdea { operation_id, .. }
+            | Self::SaveExecutionConfiguration { operation_id, .. }
             | Self::SaveAgentProfile { operation_id, .. }
             | Self::PrepareProfileAdmission { operation_id, .. }
             | Self::ProbeProfileAdmission { operation_id, .. }
@@ -4214,7 +4272,57 @@ pub struct RecipeScheduleOccurrence {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct StartRequestDto {
+    pub task_id: String,
+    pub start_id: String,
+    pub version: i64,
+    pub reason: String,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EndChoice {
+    Keep,
+    StartOver,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EndPhase {
+    Available,
+    Stopping,
+    Held,
+    Ended,
+    Unavailable,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct EndDependent {
+    pub task_id: String,
+    pub title: String,
+    pub version: i64,
+    pub started: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TaskEndDto {
+    pub task_id: String,
+    pub version: i64,
+    pub phase: EndPhase,
+    pub reason: String,
+    pub review_key: String,
+    pub attempt_id: Option<String>,
+    pub dependents: Vec<EndDependent>,
+    pub workspace_count: i64,
+    pub original: bool,
+    pub choice: Option<EndChoice>,
+    pub end_id: Option<String>,
+    pub draft_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AppStateDto {
+    pub chat: serde_json::Value,
     pub schema: u8,
     pub generated_at: String,
     /// Committed state revision read under the same store guard as every
@@ -4222,6 +4330,9 @@ pub struct AppStateDto {
     pub revision: String,
     pub projects: Vec<ProjectDto>,
     pub tasks: Vec<TaskDto>,
+    pub ideas: Vec<IdeaDto>,
+    pub start_requests: Vec<StartRequestDto>,
+    pub task_end: Vec<TaskEndDto>,
     pub profile_sets: Vec<serde_json::Value>,
     pub task_recipes: Vec<serde_json::Value>,
     pub recipe_schedules: Vec<serde_json::Value>,
@@ -4688,6 +4799,37 @@ pub enum HumanCommand {
         expected_version: i64,
         grant_id: String,
     },
+    EndTask {
+        operation_id: String,
+        task_id: String,
+        expected_version: i64,
+        review_key: String,
+        choice: EndChoice,
+    },
+    RetryEndTask {
+        operation_id: String,
+        task_id: String,
+        expected_version: i64,
+        review_key: String,
+        end_id: String,
+    },
+    RedirectDependency {
+        operation_id: String,
+        task_id: String,
+        expected_version: i64,
+        from_task_id: String,
+        to_task_id: String,
+    },
+    StartTask {
+        operation_id: String,
+        task_id: String,
+        expected_version: i64,
+    },
+    WithdrawStart {
+        operation_id: String,
+        task_id: String,
+        expected_version: i64,
+    },
     MakeReady {
         operation_id: String,
         task_id: String,
@@ -5007,6 +5149,11 @@ impl HumanCommand {
             | Self::DeleteDraftTask { operation_id, .. }
             | Self::AuthorizeTaskAccess { operation_id, .. }
             | Self::RevokeTaskAccess { operation_id, .. }
+            | Self::EndTask { operation_id, .. }
+            | Self::RetryEndTask { operation_id, .. }
+            | Self::RedirectDependency { operation_id, .. }
+            | Self::StartTask { operation_id, .. }
+            | Self::WithdrawStart { operation_id, .. }
             | Self::MakeReady { operation_id, .. }
             | Self::SetQueuePaused { operation_id, .. }
             | Self::SetRunControls { operation_id, .. }

@@ -710,7 +710,7 @@ impl Session<'_> {
                     && op.required_close_version.is_none(),
                 "The completed workspace change has outstanding effects."
             );
-            if matches!(op.version, 1 | 2) {
+            if matches!(op.version, 1..=3) {
                 return Ok(None);
             }
         }

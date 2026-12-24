@@ -114,6 +114,62 @@ fn read_database(paths: &InstancePaths, deadline: Instant, inventory: bool) -> R
             summary: Some(Summary::default()),
         });
     };
+    // Output can exceed the private WAL image budget. Only a fully checkpointed
+    // database can be inspected directly without creating or reading sidecars.
+    if file.length > IMAGE_LIMIT as u64 {
+        ensure!(
+            file.length <= 12 * 1024 * 1024 * 1024
+                && before.1.as_ref().is_none_or(|w| w.length == 0),
+            "Close the service and finish checkpointing the large database before review."
+        );
+        let (schema, application) = startup_schema(paths)?;
+        crate::store::require_schema_version(schema.into(), application.into())?;
+        let mut input = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(main)?;
+        ensure!(
+            Identity::from(&input.metadata()?) == file.identity,
+            "Database identity changed."
+        );
+        let mut digest = Sha256::new();
+        digest.update(file.length.to_be_bytes());
+        let mut block = vec![0; 1024 * 1024];
+        let mut remaining = file.length;
+        while remaining > 0 {
+            ensure!(Instant::now() < deadline, "Workspace review timed out.");
+            let n = block.len().min(remaining as usize);
+            input.read_exact(&mut block[..n])?;
+            digest.update(&block[..n]);
+            remaining -= n as u64;
+        }
+        let summary = if inventory {
+            let path = main
+                .to_str()
+                .context("Invalid database path.")?
+                .replace('%', "%25")
+                .replace('?', "%3f")
+                .replace('#', "%23");
+            let db = Connection::open_with_flags(
+                format!("file:{path}?immutable=1"),
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                    | rusqlite::OpenFlags::SQLITE_OPEN_URI
+                    | rusqlite::OpenFlags::from_bits_retain(ffi::SQLITE_OPEN_NOFOLLOW),
+            )?;
+            Some(bounded_summary(db, paths, deadline)?)
+        } else {
+            None
+        };
+        ensure!(before == family()?, "The database changed during review.");
+        return Ok(Database {
+            state: "compatible",
+            schema: Some(schema),
+            identity: Some(file.identity),
+            committed_wal_bytes: Some(0),
+            seal: Some(hex::encode(digest.finalize())),
+            summary,
+        });
+    }
     let mut image = read_owned_optional(main, IMAGE_LIMIT as u64, false)?
         .context("The database moved during review.")?;
     let log =
@@ -343,6 +399,10 @@ fn read_summary(image: &mut [u8], paths: &InstancePaths, deadline: Instant) -> R
         result == ffi::SQLITE_OK,
         "Cannot inspect this database image."
     );
+    bounded_summary(db, paths, deadline)
+}
+
+fn bounded_summary(db: Connection, paths: &InstancePaths, deadline: Instant) -> Result<Summary> {
     // The bound also covers a long sort or join before SQLite yields a row.
     unsafe extern "C" fn expired(context: *mut libc::c_void) -> libc::c_int {
         // SAFETY: the caller supplies a live Instant for this connection.

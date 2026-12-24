@@ -184,6 +184,7 @@ extension DesktopPage {
         case .presets: return "person.2"
         case .ledger: return "square.stack.3d.up"
         case .board: return "rectangle.split.3x1"
+        case .chat: return "bubble.left.and.bubble.right"
         case .overview: return "rectangle.3.offgrid"
         case .tickets: return "checklist"
         case .decisions: return "checkmark.circle"
@@ -289,7 +290,11 @@ private struct StudioWorkspace: View {
         .onChange(of: appearance) { _ in applyAppearance() }
         .onChange(of: appIcon) { $0.apply() }
         .sheet(item: Binding(get: { model.confirmation }, set: { if $0 == nil { model.cancelConfirmation() } })) { review in
-            confirmation(review).desktopDialog()
+            if review.endsTask {
+                EndConfirmation(model: model, review: review).desktopDialog()
+            } else {
+                confirmation(review).desktopDialog()
+            }
         }
         .sheet(isPresented: $recoverySheet, onDismiss: finishDismissal) {
             VStack {
@@ -319,6 +324,7 @@ private struct StudioWorkspace: View {
                 workspaceNotices
                 connectionNotices
                 requestNotices
+                if !offline && !model.state["chat"].isNull { chatNotices }
                 if let run = model.preparation, !(run.projectSetup && model.page == .projects && model.projectID == run.projectID) {
                     TaskPreparationBanner(model: model, run: run)
                     Divider()
@@ -331,6 +337,33 @@ private struct StudioWorkspace: View {
         }
         .frame(height: min(noticeHeight, 178))
         .onPreferenceChange(NoticeHeight.self) { noticeHeight = $0 }
+    }
+
+    @ViewBuilder private var chatNotices: some View {
+        let chat = model.state["chat"]
+        let active = chat["rows"].items.filter { $0["state"] != "closed" }
+        let limited = active.contains { $0["limited"].flag && ChatTarget($0) != model.chatTarget }
+        let shared = nearChatLimit(chat["used_bytes"], chat["total_bytes"])
+        let individual = active.contains { nearChatLimit($0["used_bytes"], chat["per_chat_bytes"]) }
+        if limited || shared || individual || chat["full"].flag {
+            HStack {
+                VStack(alignment: .leading) {
+                    if limited { Text("An open or unverified chat may change task files and shared Git data.") }
+                    if chat["full"].flag {
+                        Text("Recording stopped across all chats. Live output can continue.")
+                    } else if shared {
+                        Text("Recordings use at least 80% of shared storage. Recording stops at the limit.")
+                    }
+                    if individual { Text("A chat recording is at least 80% full. New output replaces the oldest at the limit.") }
+                }
+                Spacer()
+                if model.page != .overview || model.settingsSection != .chats {
+                    Button("Manage recordings") { model.openSettings(.chats) }
+                        .disabled(model.busy || !model.terminalOwner.isEmpty || model.confirmation != nil ||
+                                  workspace.busy || workspace.folderReview != nil || workspace.pendingDeletionReview != nil)
+                }
+            }.padding(10).background(studio.colors.warningFill)
+        }
     }
 
     @ViewBuilder private var connectionNotices: some View {
@@ -440,7 +473,7 @@ private struct StudioWorkspace: View {
         let overlay = offline && (offlinePage != nil || !keepPage)
         return ZStack {
             VStack(spacing: 0) {
-                if !model.state.isNull && model.queueFocus == nil && ![.overview, .providers, .presets].contains(model.page) {
+                if !model.state.isNull && model.queueFocus == nil && ![.overview, .providers, .presets, .chat].contains(model.page) {
                     selection
                     Divider()
                 }
@@ -705,11 +738,12 @@ private struct StudioWorkspace: View {
         return VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 12) {
                 TaskSections(model: model)
+                    .disabled(workspace.busy || workspace.folderReview != nil || workspace.pendingDeletionReview != nil)
                 Divider().frame(height: 18)
                 if model.page == .board {
                     if project.isNull { Text(model.ticketFilters.needsAttention ? "Needs you" : "All projects").fontWeight(.semibold) }
                     else {
-                        Button("All projects") { model.filterWorkspace("") }.desktopAction(.navigation)
+                        Button("All projects") { model.filterWorkspace("", section: model.ticketFilters.taskList) }.desktopAction(.navigation)
                         Image(systemName: "chevron.right").font(.caption).foregroundColor(.secondary)
                         Text(verbatim: project["display_name"].text).fontWeight(.semibold)
                     }
@@ -760,7 +794,7 @@ private struct StudioWorkspace: View {
                 } else if model.page == .board && !project.isNull && !model.canCreateHere && !project["archived"].flag {
                     Button("Finish setup") { model.openProjectSetup() }.desktopAction(.secondary)
                 }
-            }.frame(minHeight: 32)
+            }.frame(minHeight: 32).disabled(model.editingIdeaID != nil)
             if chooseProject { scopePickers }
         }.lineLimit(1).truncationMode(.middle)
             .padding(.horizontal, 20).padding(.vertical, 10)
@@ -793,7 +827,9 @@ private struct StudioWorkspace: View {
                     }
                 }.frame(maxWidth: 360)
             }
-        }.disabled(model.ticketHasEdits)
+        }.disabled(model.ticketHasEdits || model.busy || model.readOnly || model.confirmation != nil ||
+                   !model.terminalOwner.isEmpty || ChangesWindow.editing != nil || workspace.busy ||
+                   workspace.folderReview != nil || workspace.pendingDeletionReview != nil)
     }
 
     private var content: some View {
@@ -822,9 +858,11 @@ private struct StudioWorkspace: View {
                 }
             }
         case .board:
-            if model.workspaceProjectID.isEmpty { AllProjects(model: model) }
+            if model.ticketFilters.taskList == .ideas ||
+                (model.workspaceProjectID.isEmpty && model.ticketFilters.taskList == .board) { AllProjects(model: model) }
             else { ProjectBoard(model: model) }
         case .ledger: ProjectLedgerView(model: model)
+        case .chat: ChatView(model: model, workspace: workspace)
         case .overview, .presets, .providers:
             let section: FocusSettingsSection = model.page == .presets ? .teams : model.page == .providers ? .tools : model.settingsSection
             FocusSettings(model: model, workspace: workspace, send: send, section: section, offline: false,
@@ -886,6 +924,13 @@ private struct StudioWorkspace: View {
                     CopyRecoveryDetails(model: workspace, pending: record)
                 } else {
                     Button("Check request status") { model.checkRequestStatus() }
+                    if record.recovery == .inspect, record.identity == model.identity, !record.taskID.isEmpty, !record.projectID.isEmpty,
+                       model.state.row("tasks", record.taskID)["project_id"].text == record.projectID {
+                        Button("Inspect task") {
+                            model.openOverview(.inbox, revision: model.state["revision"].text,
+                                               project: record.projectID, task: record.taskID)
+                        }
+                    }
                     if record.request?.kind == "replace_reviewer", record.identity == model.identity,
                        model.page != .decisions || model.taskID != record.taskID || model.projectID != record.projectID {
                         Button("Open Decisions") {
@@ -967,8 +1012,8 @@ private struct StudioWorkspace: View {
             }.frame(maxHeight: review.presentation == nil ? 300 : 248)
             Divider()
             HStack {
-                if review.authorizesReviewerReplacement {
-                    Button("Wait") { model.cancelConfirmation() }.keyboardShortcut(.defaultAction)
+                if review.authorizesReviewerReplacement || review.chatDestructive || review.forceStop {
+                    Button(review.authorizesReviewerReplacement ? "Wait" : "Cancel") { model.cancelConfirmation() }.keyboardShortcut(.defaultAction)
                         .onExitCommand { model.cancelConfirmation() }.desktopAction(.secondary)
                 } else {
                     Button("Cancel") { model.cancelConfirmation() }.keyboardShortcut(.cancelAction).desktopAction(.secondary)

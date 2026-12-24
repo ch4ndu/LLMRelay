@@ -109,23 +109,20 @@ identifiers remain a storage compatibility detail.
 
 ## Create and run tasks
 
-1. Choose **New task** (⌘N). Choose a project that has finished setup in the project menu.
-   From a project board, the task starts in that project. Describe the change.
-   Use **Title and priority** to edit the suggested title and priority. Add one
-   expected result per line. Single agent needs at least one before queueing.
-   For TRIP, expected results are optional.
-2. Under **Who will do it?**, open **Task settings** to review the agent or team,
-   workspace and parallel work. Choose **Separate workspace** or, for a
-   [compatible agent or team](PROVIDER_COMPATIBILITY.md#where-agents-can-work),
-   **Original folder**. Incompatible agents require an explicit change.
-   To change the verified team, return to **Project settings → Setup**.
-3. Choose **Save project draft…** for a draft in **To do**, or **Add to queue…**
-   to review access and confirm queueing. A draft never starts by itself.
-   Open a draft’s **Task settings → Prepare and queue…** when ready.
-4. Check **Manual** or **Automatic** on the board. **Manual** is the default.
-   For one eligible queued task in a separate workspace, choose **Task
-   settings → Prepare this task only…**, then **Decisions → Continue**.
-   The rest of the queue stays in Manual.
+1. Choose **+** (⌘N) to add a task. Write the request. You can also paste a
+   list and review the individual items. **Save for later** adds them to
+   **Tasks → Ideas** without starting anything.
+2. Open an idea and choose a project. Use **Run with…** to choose an agent
+   or team. For a single agent, check the suggested finish line if you
+   haven't specified one. It uses the request itself.
+3. Review the location, agent access and checks. Choose **Separate
+   workspace** or, for a [compatible agent or team](PROVIDER_COMPATIBILITY.md#where-agents-can-work),
+   **Original folder**. Complete any outstanding setup first.
+4. **Queue task** follows **Manual** or **Automatic** in **Tasks → Up next**.
+   **Start** asks to run just the selected eligible task in a separate
+   workspace. Check its waiting reason while the request is pending.
+   You can withdraw it before it starts. **Prepare only** pauses before
+   execution. A start request leaves the project setting unchanged.
 
 **Automatic** lets eligible tasks in the project start and use credits.
 Review the queued count and the number ready for final checks. The choice
@@ -144,11 +141,10 @@ pickup. A folder or commit change can stop both. Review the registered folder
 in **Project settings** before trying again. Separate workspaces exclude
 uncommitted changes. Original-folder edits are already on disk.
 
-**Saved on this Mac** means private recovery is available. Closing an
-untouched editor leaves no draft. To resume local edits, choose **On this
-Mac** on the board. If the app cannot verify the local copy, copy your
-text before leaving. If a save timed out, check the request status before
-trying again.
+**Saved on this Mac** means private recovery is available. Find unfinished
+ideas in **Tasks → Ideas** and earlier forms on the board. If the app
+cannot verify the local copy, copy your text before leaving. Check the
+request status after a timeout before trying again.
 
 Tasks using the original folder wait in queue order, even while the first
 task is awaiting your decision. In **Automatic** mode, the next
@@ -257,7 +253,7 @@ One verified writer handles the whole task in a **Separate workspace**.
 Choose **Task settings** on a new task to review the writer and any optional tests.
 Use [Single agent setup](PROJECT_SETUP.md#single-agent-setup) to check a new
 writer or settings. A draft or queued task can change workflows until its
-first start. After a change, choose **Prepare and queue…** on the draft to
+first start. After a change, choose **Queue task…** on the draft to
 check it again. Once work starts, create a new task to switch workflows.
 Templates and schedules keep their own revisions.
 
@@ -359,7 +355,7 @@ for project preparation issues.
 On the project board, open **Queue** to see the whole queue,
 including agent checks. A ready task still needs a final check of access,
 files and capacity. Missing provider usage means the limit is unknown.
-**Prepare this task only** stops before launch. Choose **Continue** in
+**Prepare only** stops before launch. Choose **Continue** in
 Decisions when you want the agent to start.
 
 Choose **Run limits → Use run limits for this project**, then **Review
@@ -490,10 +486,16 @@ Each role generation has two reminder reservations for its entire lifetime, incl
 For an unstarted task, **Task settings → Workflow** shows the saved
 selection. Use **Current team** in the workflow editor to choose the
 project’s team. **Save workflow choice** returns changed queued work to
-Drafts. Review the new settings before choosing **Prepare and queue**.
+Drafts. Review the new settings before choosing **Queue task…**.
 If the save result is unclear, refresh and inspect the task before retrying.
 
-Open **Decisions** for available controls such as **Continue**, **Pause now** and **Cancel task**. These are versioned requests. A draining control remains visible until owned process state is reconciled. **Run next** arms one coordinator action and then pauses again.
+Open **Decisions** to continue, pause or cancel where available. **Run next**
+requests one coordinator action and then pauses again.
+
+To stop without accepting a result, see
+[End a task before acceptance](OPERATIONS.md#end-a-task-before-acceptance).
+An ended task keeps its history. Its dependents stay blocked until you
+decide how to proceed.
 
 For the admitted Claude Code 2.1.289 contract and the isolated Claude Code
 2.1.347 and 2.1.351 Managers, automatic guidance uses a
@@ -829,7 +831,7 @@ for unsupported signals and reconnect behavior.
 
 ## Project memory
 
-Select a project and open **Memory → History**, or choose **Context** on a
+Select a project and open **Memory → Ledger**, or choose **Context** on a
 task. Search earlier reports, checks, decisions and approved notes. Choose
 **Open task** to inspect the source, **Add correction** to preserve an
 amendment or **Reference in new task** to cite an entry. Confirm older findings
@@ -863,7 +865,7 @@ A preexisting note in the guide category without a linked lesson remains
 an ordinary note. Removing all lesson links or changing the category
 removes a new version from guide search once approved.
 
-Use **Memory → Manage project notes** to open Automation. Choose **Project notes** to create a project note.
+Choose **Memory → Notes** to create a project note.
 Save a draft and choose **Approve this version** to make it
 available for selection. A direct note records your assertion. A source
 reference points to the original record or committed file. If that source
@@ -873,7 +875,7 @@ Editing creates an immutable draft revision while the current approval remains e
 
 For a project draft, open **Automation → Task notes**, select the
 approved revisions and preview the attachment. Choose **Save task notes…**.
-Return to the task to **Prepare and queue**. **Decisions → Task notes**
+Return to the task and choose **Queue task…**. **Decisions → Task notes**
 stores comments separately from these attachments.
 
 A failed attachment leaves the draft available for correction. Attempt admission freezes the selected block atomically with the attempt. Rework inherits exact selectors; changed or unavailable evidence can hold continuation. For rework, Automation offers **Save notes for next run** and **Save notes and start a new run…** with current parent/result/version checks. Automatic review settlement remains recorded while a knowledge hold prevents child creation or allowance consumption. Material knowledge changes invalidate TRIP plan-approval carry; freshness-only acknowledgement can preserve otherwise eligible carry.

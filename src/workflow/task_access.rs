@@ -17,6 +17,15 @@ struct Scope {
 
 impl Scope {
     fn load(db: &Connection, task: &str, ready_version: i64) -> Result<Self> {
+        Self::reviewed(db, task, ready_version, false)
+    }
+
+    fn reviewed(
+        db: &Connection,
+        task: &str,
+        ready_version: i64,
+        manual_start: bool,
+    ) -> Result<Self> {
         // Exclude mutable progress and queue metadata. Changes to the request,
         // checked team, verification commands or source checkout invalidate access.
         let identity: String = db.query_row(
@@ -30,9 +39,10 @@ impl Scope {
              LEFT JOIN trip_project_state ps ON ps.project_id=p.id
              WHERE t.id=?1 AND p.internal_purpose IS NULL AND t.archived_at IS NULL
                AND NOT EXISTS(SELECT 1 FROM profile_admissions WHERE probe_task_id=t.id)
-               AND NOT EXISTS(SELECT 1 FROM recipe_schedule_fires WHERE task_id=t.id)",
-            [task], |row| row.get(0),
-        ).context("Choose an ordinary project task for full access.")?;
+               AND NOT EXISTS(SELECT 1 FROM recipe_schedule_fires WHERE task_id=t.id
+                    AND (?2=0 OR authorization_id IS NOT NULL))",
+            params![task, manual_start], |row| row.get(0),
+        ).context("Choose an ordinary project task. Use Project setup for agent checks.")?;
         let single = task_family(db, task)? == WorkflowFamily::SingleAgent;
         let agents = json_rows(
             db,
@@ -141,6 +151,20 @@ impl Scope {
                 .profile_version(provider, version, "writer")
                 .is_some_and(|v| crate::permissions::supports_task_access(provider, &v, true))
     }
+}
+
+pub(crate) fn start_scope_hash(db: &Connection, task: &str, version: i64) -> Result<String> {
+    let scope = Scope::reviewed(db, task, version, true)?;
+    let reviewed: String = db.query_row(
+        "SELECT json_array(t.knowledge_selection_json,
+             (SELECT json_group_array(json_array(depends_on_task_id,integration_commit,
+                 integration_manifest_hash) ORDER BY depends_on_task_id)
+              FROM task_dependencies WHERE task_id=t.id))
+         FROM tasks t WHERE t.id=?1",
+        [task],
+        |row| row.get(0),
+    )?;
+    json_hash(&("start_task", scope.hash, reviewed))
 }
 
 pub(super) fn projection(
@@ -350,6 +374,9 @@ pub(crate) fn restart_allowed_in(
     attempt: &str,
     automatic: bool,
 ) -> Result<Option<bool>> {
+    if super::end::blocks_attempt(db, attempt)? {
+        return Ok(Some(false));
+    }
     let state: Option<String> = db
         .query_row(
             "SELECT state FROM task_access_grants WHERE attempt_id=?1",
@@ -380,6 +407,9 @@ pub(crate) fn add_task_guidance(db: &Connection, attempt: &str, task: &mut Value
 // An explicit pause leaves the grant visible and revocable. A revoked
 // attempt may later continue with ordinary prompts after handback.
 fn blocked_in(db: &Connection, attempt: &str, publishing: bool) -> Result<bool> {
+    if super::end::blocks_attempt(db, attempt)? {
+        return Ok(true);
+    }
     let row: Option<(String, bool)> = db.query_row(
         "SELECT g.state,t.attention IN ('paused','pause_requested','restart_parked','resume_failed')
             OR EXISTS(SELECT 1 FROM controls WHERE attempt_id=?1 AND kind IN ('pause_now','cancel')

@@ -32,6 +32,10 @@ private enum LedgerFilter: String, CaseIterable {
     }
 }
 
+private enum MemorySection: String, CaseIterable {
+    case notes = "Notes", lessons = "Lessons", ledger = "Ledger"
+}
+
 @MainActor
 struct ProjectLedgerView: View {
     @Environment(\.studio) private var studio
@@ -39,17 +43,16 @@ struct ProjectLedgerView: View {
     var taskID: String? = nil
 
     var body: some View {
+        let key = [model.identity?.instanceKey ?? "", model.identity?.incarnation ?? "", model.projectID]
         if model.projectID.isEmpty || model.project.isNull {
-            Label("Choose a project to see its memory.", systemImage: "folder")
-                .font(.headline).studioCard().padding(studio.inset)
+            VStack(alignment: .leading, spacing: studio.gap) {
+                Text("Memory").font(studio.title).accessibilityAddTraits(.isHeader)
+                Label("Choose a project to see its notes, lessons and ledger.", systemImage: "folder")
+            }.padding(studio.inset).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         } else if let taskID {
-            LedgerContents(model: model, taskID: taskID).id([model.projectID, taskID])
+            LedgerContents(model: model, taskID: taskID).id(key + [taskID])
         } else {
-            ScrollView {
-                LedgerContents(model: model, taskID: nil)
-                    .id(model.projectID)
-                    .padding(studio.inset).frame(maxWidth: 1080)
-            }
+            LedgerContents(model: model, taskID: nil).id(key)
         }
     }
 }
@@ -65,8 +68,8 @@ private struct LedgerContents: View {
     @State private var date = Date()
     @State private var allTasks = false
     @State private var focusedID: String?
+    @State private var selectedID: String?
     @State private var page: J = .null
-    @State private var entries: [J] = []
     @State private var older: [Int64] = []
     @State private var reload = 0
     @State private var loading = false
@@ -74,12 +77,18 @@ private struct LedgerContents: View {
     @State private var correcting: J = .null
     @State private var requestedCorrection: String?
     @State private var note = ""
-    @State private var lessons = false
+    @State private var section = MemorySection.ledger
+    private var lessons: Bool { section == .lessons }
     @State private var destination: LessonDestination?
     @State private var showReceipts = false
-    @State private var historyGeneration: UUID?
+    @State private var loadedKey: J = .null
 
     private var project: String { model.projectID }
+    private var entries: [J] { loadedKey == readKey ? page["entries"].items : [] }
+    private var selected: J? {
+        guard let selectedID else { return entries.first }
+        return entries.first { $0.id == selectedID }
+    }
     private var selection: J {
         var request: J = ["project_id": .string(project), "task_id": .null]
         if let taskID, !allTasks { request["task_id"] = .string(taskID) }
@@ -97,79 +106,117 @@ private struct LedgerContents: View {
     }
 
     private var readKey: J {
-        [selection, .int(Int64(reload)), .int(older.last ?? 0), model.state["revision"],
-         .string(model.lessonGeneration.uuidString), .bool(lessons)]
+        [selection, .int(Int64(reload)), older.last.map(J.int) ?? .null, model.state["revision"],
+         .string(model.lessonGeneration.uuidString), .string(section.rawValue)]
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: studio.gap) {
             if taskID == nil {
                 HStack {
-                    Text("Project memory").font(studio.title)
+                    Text("Memory").font(studio.title).accessibilityAddTraits(.isHeader)
+                    Picker("Project memory", selection: model.guardedSelection($section)) {
+                        ForEach(MemorySection.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                    }.pickerStyle(.segmented).labelsHidden().accessibilityLabel("Project memory")
+                        .frame(maxWidth: 340)
+                        .disabled(!correcting.isNull || model.busy || model.confirmation != nil || model.pending != nil)
                     Spacer()
-                    Button("Manage project notes") { open(.automation) }
-                        .desktopAction(.primary)
-                        .help("Create notes and choose which versions to share with an agent.")
+                    Button("Project settings") {
+                        open(.projects)
+                        if model.page == .projects { model.projectSetupPanel = "Repository" }
+                    }.desktopAction(.secondary)
                     Button("Open board") { open(.board) }.desktopAction(.secondary)
+                }.padding(.horizontal, studio.inset).padding(.top, studio.gap)
+                if section == .notes {
+                    MemoryNotes(model: model)
+                } else if lessons {
+                    LessonBrowser(model: model, destination: destination) { source, correct in
+                        guard model.canDiscardEdits() else { return }
+                        older.removeAll()
+                        focusedID = source.lessonEntry
+                        requestedCorrection = correct ? source.lessonEntry : nil
+                        section = .ledger
+                    }.id(destination?.id ?? model.lessonGeneration)
+                } else {
+                    projectLedger
                 }
-                Text("Agents can reuse verified lessons across tasks in \(model.project["display_name"].text). You decide which notes to attach.")
-                    .foregroundColor(studio.muted)
-                Picker("Project memory", selection: $lessons) {
-                    Text("History").tag(false)
-                    Text("Lessons").tag(true)
-                }.pickerStyle(.segmented).labelsHidden().frame(maxWidth: 300)
-                    .disabled(!correcting.isNull)
-                Text(lessons ? "Choose a task, then use Check sharing on a lesson to see whether it was sent." :
-                    "These are earlier findings. Recheck them before use. Only approved instructions direct new work.")
-                    .font(.callout).foregroundColor(studio.muted)
-            } else { taskContext }
-            if !correcting.isNull { correctionEditor.studioCard() }
-            if lessons {
-                LessonBrowser(model: model, destination: destination) { source, correct in
-                    older.removeAll()
-                    focusedID = source.lessonEntry
-                    requestedCorrection = correct ? source.lessonEntry : nil
-                    lessons = false
-                }
-                .id(destination?.id ?? model.lessonGeneration)
-            } else { history }
+            } else {
+                taskContext
+                if !correcting.isNull { correctionEditor.studioCard() }
+                VStack(alignment: .leading, spacing: studio.gap) { filters }.studioCard()
+                ledgerResults
+                paging
+            }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .protectEdits(model, name: "finding correction", when: !note.isEmpty)
-        .onChange(of: selection) { _ in older.removeAll(); entries = []; page = .null }
+        .onChange(of: selection) { _ in older.removeAll(); selectedID = nil; page = .null }
+        .onChange(of: older) { _ in selectedID = nil }
         .onChange(of: model.lessonGeneration) { _ in
             destination = nil
             requestedCorrection = nil
+            selectedID = nil
+            focusedID = nil
             older.removeAll()
-            entries = []
             page = .null
         }
-        .onChange(of: lessons) { showingLessons in
-            if showingLessons { requestedCorrection = nil }
-            else { destination = nil }
+        .onChange(of: section) { next in
+            if next != .ledger { loadedKey = .null; requestedCorrection = nil }
+            if next != .lessons { destination = nil }
         }
         .task(id: model.lessonDestination?.id) {
             if taskID == nil, let target = model.takeLessonDestination(projectID: project) {
                 destination = target
-                lessons = true
+                section = .lessons
             }
         }
         .task(id: readKey) {
-            if !lessons && model.lessonDestination == nil { await refresh() }
+            if section == .ledger && model.lessonDestination == nil { await refresh() }
         }
     }
 
-    @ViewBuilder private var history: some View {
-        VStack(alignment: .leading, spacing: studio.gap) {
-            filters
-        }.studioCard()
+    private var projectLedger: some View {
+        let current = selected
+        return LibrarySplit(minimumListWidth: 318) {
+            VStack(alignment: .leading, spacing: studio.gap) {
+                filters
+                LazyVStack(alignment: .leading, spacing: studio.compact ? 4 : 8) {
+                    ForEach(entries, id: \.id) { item in
+                        let title = item["withheld"].flag ? "Source unavailable or withheld" : entryText(item)
+                        let kind = item["kind"] == "knowledge" ? "Approved note" : item["kind"].text.capitalized
+                        LibraryRow(title: title, subtitle: "\(kind) · #\(item["sequence"].number ?? 0) · \(item["created_at"].localTime)",
+                                   selected: item.id == current?.id) {
+                            guard entries.contains(item) else { return }
+                            selectedID = item.id
+                        }
+                    }
+                }
+                paging
+            }.disabled(!correcting.isNull)
+        } detail: {
+            ScrollView {
+                VStack(alignment: .leading, spacing: studio.gap) {
+                    if !correcting.isNull {
+                        correctionEditor
+                    } else {
+                        Text("Ledger").font(studio.title).accessibilityAddTraits(.isHeader)
+                        Text("Recheck earlier findings before use. Only approved instructions direct new work.")
+                            .font(.callout).foregroundColor(studio.muted)
+                        ledgerResults
+                    }
+                }.frame(maxWidth: .infinity, alignment: .leading).padding(1)
+            }.id(correcting.isNull ? ["entry", current?.id ?? ""] : ["correction", correcting.id])
+        }
+    }
+
+    @ViewBuilder private var ledgerResults: some View {
         if let failure {
             HStack {
                 Label(failure, systemImage: "exclamationmark.triangle").foregroundColor(studio.colors.bad)
                 Button("Try again") { reload += 1 }.desktopAction(.secondary)
             }
-        } else if historyGeneration != model.lessonGeneration || entries.isEmpty {
-            if loading { ProgressView().controlSize(.small) }
+        } else if entries.isEmpty {
+            if loading || loadedKey != readKey { ProgressView("Loading entries…").controlSize(.small) }
             else if !page.isNull {
                 VStack(alignment: .leading, spacing: studio.gap) {
                     if focusedID != nil {
@@ -179,20 +226,26 @@ private struct LedgerContents: View {
                     } else if filtering {
                         Label("No entries match these filters.", systemImage: "magnifyingglass")
                     } else {
-                        Label("No history yet", systemImage: "clock").font(.headline)
+                        Label("No ledger entries yet", systemImage: "clock").font(.headline)
                         Text("Findings, decisions and checks appear here as tasks run.").foregroundColor(studio.muted)
                     }
                 }.studioCard()
             }
+        } else if taskID == nil {
+            if let selected { card(selected) }
+            else { Text("Choose an entry to review its source.") }
         } else {
             LazyVStack(alignment: .leading, spacing: 12) {
                 ForEach(entries, id: \.id) { item in card(item) }
             }
         }
-        HStack {
-            if !older.isEmpty { Button("Newer entries") { older.removeLast() } }
-            if let next = page["next"].number { Button("Older entries") { older.append(next) } }
-        }.desktopAction(.secondary).disabled(loading)
+    }
+
+    @ViewBuilder private var paging: some View {
+        if !older.isEmpty { Button("Newer entries") { older = Array(older.dropLast()) }.desktopAction(.secondary).disabled(loading) }
+        if loadedKey == readKey, let next = page["next"].number {
+            Button("Older entries") { older.append(next) }.desktopAction(.secondary).disabled(loading)
+        }
     }
 
     private func open(_ destination: DesktopPage, task: String = "") {
@@ -216,11 +269,10 @@ private struct LedgerContents: View {
             try Task.checkCancellation()
             guard requested == readKey else { return }
             page = response
-            historyGeneration = model.lessonGeneration
-            entries = response["entries"].items
+            loadedKey = requested
             if let target = requestedCorrection, target == focusedID {
                 requestedCorrection = nil
-                if let entry = entries.first, entry.id == target, entry["kind"] == "assessment",
+                if let entry = response["entries"].items.first, entry.id == target, entry["kind"] == "assessment",
                    !entry["withheld"].flag, !entry["archived"].flag, entry["superseded_by"].isNull,
                    correcting.isNull {
                     correcting = entry
@@ -229,12 +281,20 @@ private struct LedgerContents: View {
         } catch is CancellationError {
         } catch {
             guard !Task.isCancelled, requested == readKey else { return }
-            failure = "Couldn’t load project history. Check that the service is running."
+            failure = "Couldn’t load ledger entries. Check that the service is running."
         }
     }
 
     @ViewBuilder private var taskContext: some View {
         let context = DecisionContext(model, page: .inbox)
+        TaskComments(context: context)
+        Button("Review shared notes and attachments") {
+            guard context.current else { model.showError(DesktopError.stale.localizedDescription); return }
+            open(.automation, task: context.task.id)
+            if model.page == .automation && model.taskID == context.task.id {
+                model.requestedAutomationSection = .task
+            }
+        }.desktopAction(.secondary)
         HStack {
             Text("Task instructions").font(.headline)
             Spacer()
@@ -285,12 +345,17 @@ private struct LedgerContents: View {
         if focusedID != nil {
             Button("Back to results") { focusedID = nil; requestedCorrection = nil }.desktopAction(.navigation)
         } else {
-            Label("Search history", systemImage: "magnifyingglass").font(.headline)
-            TextField("Task, agent, file or decision", text: $query).textFieldStyle(.roundedBorder)
             HStack {
-                Picker("Entry type", selection: $filter) {
-                    ForEach(LedgerFilter.allCases, id: \.self) { scope in Text(scope.label).tag(scope) }
-                }.frame(maxWidth: 220)
+                Label("Search ledger", systemImage: "magnifyingglass").font(.headline)
+                Spacer()
+                Button { reload += 1 } label: { Image(systemName: "arrow.clockwise") }
+                    .desktopAction(.secondary).desktopIcon("Refresh ledger")
+            }
+            TextField("Task, agent, file or decision", text: $query).textFieldStyle(.roundedBorder).desktopFind()
+            Picker("Entry type", selection: $filter) {
+                ForEach(LedgerFilter.allCases, id: \.self) { scope in Text(scope.label).tag(scope) }
+            }
+            HStack {
                 Button { filterDate.toggle() } label: { Label("Date", systemImage: "calendar") }
                     .desktopAction(.secondary).help("Filter by date")
                 if filtering {
@@ -300,15 +365,10 @@ private struct LedgerContents: View {
                         filterDate = false
                     }.desktopAction(.navigation)
                 }
-                Spacer()
-                Button { reload += 1 } label: { Image(systemName: "arrow.clockwise") }
-                    .desktopAction(.secondary).desktopIcon("Refresh history")
             }
             if filterDate {
-                HStack {
-                    DatePicker("Entries on", selection: $date, displayedComponents: .date).fixedSize()
-                    Button("Any date") { filterDate = false }
-                }
+                DatePicker("Entries on", selection: $date, displayedComponents: .date).fixedSize()
+                Button("Any date") { filterDate = false }
             }
         }
     }
@@ -338,6 +398,10 @@ private struct LedgerContents: View {
         return parts.joined(separator: " · ")
     }
 
+    private func entryText(_ item: J) -> String {
+        item["kind"] == "decision" ? desktopWords(item["text"].text).capitalized : item["text"].text
+    }
+
     private func card(_ item: J) -> some View {
         VStack(alignment: .leading, spacing: 11) {
             HStack {
@@ -350,7 +414,7 @@ private struct LedgerContents: View {
             if item["withheld"].flag {
                 Text("Source unavailable or withheld for privacy.").foregroundColor(studio.muted)
             } else {
-                Text(verbatim: item["kind"] == "decision" ? desktopWords(item["text"].text).capitalized : item["text"].text)
+                Text(verbatim: entryText(item))
                     .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
                 if !evidence(item).isEmpty {
                     Label(evidence(item), systemImage: "point.3.connected.trianglepath.dotted")
@@ -454,6 +518,7 @@ private struct LessonBrowser: View {
     @State private var query = ""
     @State private var path: String?
     @State private var selected: [J] = []
+    @State private var highlightedID: String?
     @State private var receiver = ""
     @State private var cursors: [J] = []
     @State private var reload = 0
@@ -472,6 +537,10 @@ private struct LessonBrowser: View {
 
     private var project: String { model.projectID }
     private var rows: [J] { page["items"].items }
+    private var highlighted: J? {
+        guard let highlightedID else { return rows.first }
+        return rows.first { $0.lessonEntry == highlightedID }
+    }
     private var revision: J { page["controls"]["revision"] }
     private var tickets: [WorkspaceTicket] { model.workspaceIndex.byProject[project] ?? [] }
 
@@ -509,31 +578,74 @@ private struct LessonBrowser: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        Group {
             if receivingTask == nil {
-                VStack(alignment: .leading, spacing: studio.gap) {
+                LibrarySplit(minimumListWidth: 318) {
                     controls
-                }.studioCard()
-            }
-            if request["query"].text.utf8.count > 256 {
-                Text("Shorten the search to 256 bytes.").foregroundColor(studio.colors.warning)
-            } else if loadedKey != readKey {
-                ProgressView("Loading lessons…").controlSize(.small)
-            } else if let failure {
-                Text(failure).foregroundColor(studio.colors.warning)
-                Button("Reload first page") { restart() }.desktopAction(.secondary)
+                    if loadedKey == readKey, failure == nil {
+                        if scope == .list || scope == .recurring { lessonList }
+                        paging
+                    }
+                } detail: {
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: studio.gap) {
+                            Text(scope == .recurring ? "Repeated lessons" : "Lessons")
+                                .font(studio.title).accessibilityAddTraits(.isHeader)
+                            if scope == .list || scope == .recurring {
+                                Text("Agents can reuse verified lessons. Choose a task and check sharing to see what was sent.")
+                                    .font(.callout).foregroundColor(studio.muted)
+                            }
+                            response
+                        }.frame(maxWidth: .infinity, alignment: .leading).padding(1)
+                    }.id(highlighted?.lessonEntry)
+                }
             } else {
-                results
-                HStack {
-                    if !cursors.isEmpty { Button("Previous page") { cursors.removeLast() } }
-                    if !page["next"].isNull { Button("Next page") { cursors.append(page["next"]) } }
-                    Spacer()
-                    Button("Refresh lessons") { restart() }
-                }.desktopAction(.secondary)
+                VStack(alignment: .leading, spacing: 12) {
+                    response
+                    if loadedKey == readKey, failure == nil { paging }
+                }
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+        .onChange(of: request) { _ in highlightedID = nil }
+        .onChange(of: cursors) { _ in highlightedID = nil }
         .task(id: readKey) { await load() }
+    }
+
+    @ViewBuilder private var response: some View {
+        if request["query"].text.utf8.count > 256 {
+            Text("Shorten the search to 256 bytes.").foregroundColor(studio.colors.warning)
+        } else if loadedKey != readKey {
+            ProgressView("Loading lessons…").controlSize(.small)
+        } else if let failure {
+            Text(failure).foregroundColor(studio.colors.warning)
+            Button("Reload first page") { restart() }.desktopAction(.secondary)
+        } else {
+            results
+        }
+    }
+
+    private var lessonList: some View {
+        let current = highlighted?.lessonEntry
+        return LazyVStack(alignment: .leading, spacing: studio.compact ? 4 : 8) {
+            ForEach(rows, id: \.lessonEntry) { row in
+                let source = scope == .recurring ? (row["sources"].items.first ?? .null) : row
+                let chosen = scope == .list && selected.contains(source.lessonIdentity) ? "Selected for comparison · " : ""
+                LibraryRow(title: source["observation"].text, subtitle: chosen + source["path"].text,
+                           selected: row.lessonEntry == current) {
+                    guard loadedKey == readKey, rows.contains(row) else { return }
+                    highlightedID = row.lessonEntry
+                }
+            }
+        }
+    }
+
+    @ViewBuilder private var paging: some View {
+        HStack {
+            if !cursors.isEmpty { Button("Previous page") { cursors = Array(cursors.dropLast()) } }
+            if !page["next"].isNull { Button("Next page") { cursors.append(page["next"]) } }
+        }.desktopAction(.navigation)
+        Button("Refresh lessons") { restart() }.desktopAction(.secondary)
     }
 
     private func restart() {
@@ -582,12 +694,15 @@ private struct LessonBrowser: View {
                 sourceTask = nil
                 query = ""
                 browse(.list)
-            }
+            }.accessibilityAddTraits(scope == .list && path == nil && sourceTask == nil && query.isEmpty ? .isSelected : [])
             Button("Repeated lessons") {
                 sourceTask = nil
                 browse(.recurring)
-            }
-            Button("Compare (\(selected.count))") { browse(.compare) }.disabled(selected.isEmpty)
+            }.accessibilityAddTraits(scope == .recurring ? .isSelected : [])
+        }.desktopAction(.secondary)
+        HStack {
+            Button("Compare (\(selected.count))") { browse(.compare) }
+                .disabled(selected.isEmpty).accessibilityAddTraits(scope == .compare ? .isSelected : [])
             if !selected.isEmpty {
                 Button("Clear selection") {
                     selected.removeAll()
@@ -595,26 +710,22 @@ private struct LessonBrowser: View {
                 }
             }
         }
-        .desktopAction(.secondary)
+        .desktopAction(.navigation)
         if scope == .list || scope == .recurring {
             Label("Search lessons", systemImage: "magnifyingglass").font(.headline)
-            TextField("Search observations, file paths or source task IDs", text: $query)
-                .textFieldStyle(.roundedBorder)
+            TextField("Observation, file or task ID", text: $query)
+                .textFieldStyle(.roundedBorder).desktopFind()
+                .accessibilityLabel("Search observations, file paths or source task IDs")
                 .onChange(of: query) { _ in cursors.removeAll() }
                 .onSubmit { restart() }
             if let sourceTask { Text("Source task · \(taskName(sourceTask))").font(.callout) }
             if path != nil {
                 Text("Same file only · choose All lessons to search other files.").font(.callout)
             }
-            if scope == .recurring {
-                Text("We group identical lessons for the same file across tasks from up to 20 recent entries. Lessons awaiting delivery or file verification don’t count. Choose Compare same file to check different wording.")
-                    .font(.caption).foregroundColor(studio.muted)
-            }
-            Text("Select up to 16 verified sources across files and pages. Choose Compare to review them or stop using them together.")
-                .font(.caption).foregroundColor(studio.muted)
         } else {
             Button("Back to lessons") { browse(.list) }.desktopAction(.navigation)
         }
+        Text("Check sharing with").font(.headline)
         Picker("Check sharing with", selection: Binding(get: { receiver }, set: { task in
             receiver = task
             if case .explain(let identity, _) = scope {
@@ -625,9 +736,9 @@ private struct LessonBrowser: View {
             ForEach(tickets) { ticket in
                 Text(verbatim: ticket.task["title"].text + " · " + String(ticket.id.prefix(8))).tag(ticket.id)
             }
-        }.lineLimit(1)
+        }.labelsHidden().accessibilityLabel("Check sharing with").lineLimit(1)
         if tickets.isEmpty {
-            Text("There are no tasks to check yet. Choose Open board to get started.").foregroundColor(studio.muted)
+            Text("No tasks to check yet.").foregroundColor(studio.muted)
         }
     }
 
@@ -642,21 +753,21 @@ private struct LessonBrowser: View {
             Label(emptyMessage, systemImage: "book.closed").studioCard()
         } else if receivingTask != nil {
             ForEach(rows, id: \.id) { receipt in receiptCard(receipt) }
-        } else if scope == .recurring {
-            ForEach(rows, id: \.lessonEntry) { group in
-                DisclosureGroup {
-                    ForEach(group["sources"].items, id: \.lessonEntry) { item in sourceCard(item) }
-                } label: {
-                    VStack(alignment: .leading, spacing: 5) {
-                        if let first = group["sources"].items.first {
-                            Text(verbatim: first["observation"].text).font(.headline)
-                            Text(verbatim: first["path"].text)
-                        }
-                        Text("\(group["tasks"].number ?? 0) tasks · \(group["support"].number ?? 0) with no known or possible prior sharing on record")
-                            .font(.caption).foregroundColor(studio.muted)
-                    }
+        } else if scope == .list || scope == .recurring {
+            Text("Select up to 16 verified sources across files and pages. Choose Compare to review them or stop using them together.")
+                .font(.caption).foregroundColor(studio.muted)
+            if let highlighted {
+                if scope == .recurring {
+                    Text("We group identical lessons for the same file across tasks from up to 20 recent entries. Lessons awaiting delivery or file verification don’t count. Choose Compare same file to check different wording.")
+                        .font(.caption).foregroundColor(studio.muted)
+                    Text("\(highlighted["tasks"].number ?? 0) tasks · \(highlighted["support"].number ?? 0) with no known or possible prior sharing on record")
+                        .font(.headline)
+                    ForEach(highlighted["sources"].items, id: \.lessonEntry) { item in sourceCard(item) }
+                } else {
+                    sourceCard(highlighted)
                 }
-                Divider()
+            } else {
+                Text("Choose a lesson to review its source.")
             }
         } else {
             if scope == .compare {
@@ -681,7 +792,7 @@ private struct LessonBrowser: View {
         if receivingTask != nil { return "No lesson responses recorded for this task." }
         if scope == .recurring { return "No repeated lessons in this window. Try All lessons for older sources." }
         if !query.isEmpty || path != nil || sourceTask != nil { return "No lessons match. Choose All lessons to clear filters." }
-        return "No lessons here yet. Review History for findings from earlier work."
+        return "No lessons yet. Open Memory → Ledger for earlier findings."
     }
 
     @ViewBuilder private var explanation: some View {
@@ -792,6 +903,7 @@ private struct LessonBrowser: View {
                             if selected.isEmpty && scope == .compare { browse(.list) }
                         } else { selected.append(item.lessonIdentity) }
                     }.desktopAction(.secondary).disabled(!chosen && selected.count >= 16)
+                        .accessibilityAddTraits(chosen ? .isSelected : [])
                     Button("Draft project note") {
                         model.openLessonDraft(projectID: project, sources: [item], guide: false)
                     }.desktopAction(.primary)
@@ -809,7 +921,7 @@ private struct LessonBrowser: View {
                 }
                 Button("Check sharing") { browse(.explain(item.lessonIdentity, receiver)) }
                     .disabled(!tickets.contains { $0.id == receiver })
-                    .help("Choose a task above to see if a reply included this lesson.")
+                    .help("Choose a task in Check sharing with to see if a reply included this lesson.")
             }.desktopAction(.navigation)
         }.taskPanel()
     }

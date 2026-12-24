@@ -166,6 +166,7 @@ struct HistorySelection {
 struct HistoryView: View {
     @Environment(\.studio) private var studio
     @ObservedObject var model: DesktopModel
+    @State private var selectedPastTask: String?
 
     private var recording: Recording? {
         get { model.history.recording }
@@ -181,54 +182,95 @@ struct HistoryView: View {
         model.state["tasks"].items.filter { model.historyIncludes($0, scope: scope) }
     }
 
+    private var scopeKey: [String] {
+        [model.identity?.instanceKey ?? "", model.state["incarnation"].text,
+         model.generation.uuidString, model.projectID, model.project["repository_identity"].text, model.taskID]
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: studio.gap) {
-            HStack {
-                Text("History").font(studio.title).accessibilityAddTraits(.isHeader)
-                Spacer()
-                Label("Local time", systemImage: "clock").foregroundColor(studio.muted)
-            }
             Picker("History view", selection: model.guardedSelection(Binding(get: { tab }, set: { model.historySection = $0 }))) {
                 ForEach(HistorySection.allCases, id: \.self) { section in
-                    Text(section == .output ? "Recordings" : section == .comparisons ? "Usage" : section.rawValue).tag(section)
+                    Text(section == .tasks ? "Done" : section == .output ? "Recordings" : section == .comparisons ? "Usage" : section.rawValue).tag(section)
                 }
             }.pickerStyle(.segmented).labelsHidden().controlSize(.large)
-            ScrollView {
-                VStack(alignment: .leading, spacing: studio.gap) {
-                    if model.state.isNull || model.readOnly {
-                        StudioBadge("History unavailable", .pending)
-                        Text("Check the background service, then refresh the workspace.")
-                    } else if (!model.projectID.isEmpty && model.project.isNull)
-                                || (!model.taskID.isEmpty && (model.projectID.isEmpty || !model.historyIncludes(model.task))) {
-                        StudioBadge("Selection unavailable", .pending)
-                        Text("Refresh and choose the project and task again.")
-                    } else if model.state["projects"].items.isEmpty {
-                        Label("No projects yet", systemImage: "folder").font(.title3.bold())
-                        Text("Choose Add project to start keeping task history.")
-                    } else {
-                        if tab == .search || tab == .comparisons {
-                            if !model.taskID.isEmpty {
-                                Picker("Scope", selection: model.guardedSelection($model.history.entireProject)) {
-                                    Text("This task").tag(false)
-                                    Text("Entire project").tag(true)
-                                }.pickerStyle(.segmented).frame(maxWidth: 320)
-                            }
-                            historyText(scope.isEmpty ? model.historyProjectScope : model.task["title"].text).font(.headline)
-                        }
-                        content
-                    }
-                }.studioCard().padding(1)
+                .accessibilityLabel("History view").padding(.horizontal, studio.inset).padding(.top, studio.gap)
+            if model.state.isNull || model.readOnly {
+                StudioBadge("History unavailable", .pending)
+                Text("Check the background service, then refresh the workspace.")
+            } else if (!model.projectID.isEmpty && model.project.isNull)
+                        || (!model.taskID.isEmpty && (model.projectID.isEmpty || !model.historyIncludes(model.task))) {
+                StudioBadge("Selection unavailable", .pending)
+                Text("Refresh and choose the project and task again.")
+            } else if model.state["projects"].items.isEmpty {
+                Label("No projects yet", systemImage: "folder").font(.title3.bold())
+                Text("Choose Add project to start keeping task history.")
+            } else {
+                history.id(scopeKey + [tab.rawValue])
             }
-            .id([tab.rawValue, model.identity?.instanceKey ?? "", model.state["incarnation"].text,
-                 model.projectID, model.project["repository_identity"].text, model.taskID])
         }
-        .padding(studio.inset)
+        .onChange(of: scopeKey) { _ in selectedPastTask = nil }
         .foregroundColor(studio.colors.text)
     }
 
-    @ViewBuilder private var content: some View {
+    private var history: some View {
+        let rows = tab == .tasks ? pastTasks : scopedTasks
+        let focus = tab == .tasks ? (selectedPastTask ?? rows.first?.id) : scope
+        let selected = rows.first { $0.id == focus }
+        return LibrarySplit(minimumListWidth: tab == .comparisons ? 230 : 290,
+                            minimumDetailWidth: tab == .comparisons ? 720 : 620) {
+            Text(tab == .tasks ? "Done" : "History").font(studio.title).accessibilityAddTraits(.isHeader)
+            Label("Local time", systemImage: "clock").foregroundColor(studio.muted)
+            if !model.state["chat"].isNull {
+                Button("Chat recordings") { model.openSettings(.chats) }
+                    .disabled(!model.terminalOwner.isEmpty || model.busy || model.confirmation != nil)
+            }
+            if tab == .output {
+                sessionList
+            } else {
+                if tab == .tasks {
+                    Toggle("Show archived results", isOn: $model.history.showArchived)
+                    HistoryNote("Completed, ended and cancelled tasks. Archived drafts always appear.")
+                } else if tab == .search || tab == .comparisons {
+                    if !model.taskID.isEmpty {
+                        Picker("Scope", selection: model.guardedSelection($model.history.entireProject)) {
+                            Text("This task").tag(false)
+                            Text("Entire project").tag(true)
+                        }.pickerStyle(.segmented).labelsHidden().accessibilityLabel("Scope")
+                    }
+                    historyText(scope.isEmpty ? model.historyProjectScope : model.task["title"].text).font(.headline)
+                }
+                taskList(rows, selected: selected)
+            }
+        } detail: {
+            ScrollView {
+                VStack(alignment: .leading, spacing: studio.gap) {
+                    content(selected)
+                }.frame(maxWidth: .infinity, alignment: .leading).padding(1)
+            }.id(tab == .tasks ? selected?.id : nil)
+        }
+    }
+
+    @ViewBuilder private func content(_ selected: J?) -> some View {
         switch tab {
-        case .tasks: tasks
+        case .tasks:
+            if let selected {
+                taskHeader(selected)
+                if !selected["active_attempt"].id.isEmpty {
+                    StudioDisclosure("Results and reports") { reports(for: selected) }
+                }
+                if selected["description"].present {
+                    Text("Task request").font(.headline)
+                    historyText(selected["description"].text)
+                }
+                HistoryNote("Open Task settings on the task to archive or restore it.")
+            } else if !model.taskID.isEmpty {
+                Text("This task isn’t listed here. Open Activity or choose All tasks.")
+            } else if pastTasks.isEmpty {
+                Text("No matching tasks. Check Activity for recent work.")
+            } else {
+                Text("Choose a task to review its result.")
+            }
         case .activity, .reports:
             if model.task.isNull {
                 if tab == .activity { recentActivity }
@@ -239,8 +281,7 @@ struct HistoryView: View {
                     TaskTimeline(model: model, task: model.task, inspect: inspect)
                         .id(model.state["revision"].text)
                 } else {
-                    TaskReports(model: model, task: model.task)
-                        .id([model.task["active_attempt"].id, model.task["active_attempt"]["content_revision"].text])
+                    reports(for: model.task)
                 }
             }
         case .output:
@@ -270,80 +311,87 @@ struct HistoryView: View {
                     }
                 }
             } else {
-                sessionList
+                Text("Recorded output").font(studio.title).accessibilityAddTraits(.isHeader)
+                HistoryNote("Choose a recording to read, search or save its output.")
             }
         case .search: SavedSearch(model: model, text: $model.history.searchText, ticket: scope)
         case .comparisons: HistoryComparisons(model: model, ticket: scope, inspect: inspect)
         }
     }
 
+    private func reports(for task: J) -> some View {
+        let attempt = task["active_attempt"]
+        return TaskReports(model: model, task: task)
+            .id([task.id, attempt.id, attempt["content_revision"].text])
+    }
+
+    private func outcomeLabel(_ task: J) -> String {
+        if let end = model.state.taskEnd(for: task), end.hasIntent { return end.phase.label }
+        return task["active_attempt"]["progression"].acceptanceLabel ?? historyLabel(task["lifecycle"].text)
+    }
+
     private func taskHeader(_ task: J) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            historyText(task["title"].text).font(.title2.bold())
-            HistoryNote(projectName(task) + "  ·  " + historyLabel(task["lifecycle"].text) + (task["archived"].flag ? "  ·  Archived" : ""))
+        let origin = model.binding
+        return VStack(alignment: .leading, spacing: 8) {
+            historyText(task["title"].text).font(studio.title).accessibilityAddTraits(.isHeader)
+            HistoryNote(projectName(task) + "  ·  " + outcomeLabel(task) + (task["archived"].flag ? "  ·  Archived" : ""))
+            if model.state.taskEnd(for: task)?.phase == .ended {
+                EndTaskControls(model: model, task: task, project: model.state.row("projects", task["project_id"].text))
+            }
+            if tab == .tasks {
+                HStack {
+                    Button("Activity") { open(task, .activity, origin: origin) }
+                        .accessibilityLabel("Activity for " + task["title"].text)
+                    Button("Reports") { open(task, .reports, origin: origin) }
+                        .accessibilityLabel("Reports for " + task["title"].text)
+                    Button("Recorded output") { open(task, .output, origin: origin) }
+                        .accessibilityLabel("Recorded output for " + task["title"].text)
+                    CurrentTaskLink(model: model, taskID: task.id, projectID: task["project_id"].text)
+                }.desktopAction(.navigation)
+            }
             if !task["active_attempt"]["progression"].isNull {
-                ProgressionSummary(view: task["active_attempt"]["progression"])
+                ProgressionSummary(view: task["active_attempt"]["progression"], historyOnly: tab == .tasks || model.state.endBlocksWork(task))
             }
             StudioDisclosure("Task details") { historyFields(task, ["id", "project_id"]) }
-            HStack {
-                CurrentTaskLink(model: model, taskID: task.id, projectID: task["project_id"].text)
-                Button("Decisions and checks") {
-                    guard model.task == task else {
-                        model.showError(DesktopError.stale.localizedDescription)
-                        return
-                    }
-                    model.navigate(.decisions)
-                }.desktopAction(.navigation)
-                Button("Recorded output") { model.historySection = .output }.desktopAction(.navigation)
+            if tab != .tasks {
+                HStack {
+                    CurrentTaskLink(model: model, taskID: task.id, projectID: task["project_id"].text)
+                    Button("Decisions and checks") {
+                        guard model.binding == origin, model.task == task else {
+                            model.showError(DesktopError.stale.localizedDescription)
+                            return
+                        }
+                        model.navigate(.decisions)
+                    }.desktopAction(.navigation)
+                    Button("Recorded output") { model.historySection = .output }.desktopAction(.navigation)
+                }
             }
             UsageReading(usage: task["observed_usage"], label: "All runs for this task")
         }
     }
 
-    private var tasks: some View {
-        let rows = scopedTasks.filter { row in
-            (["done", "cancelled"].contains(row["lifecycle"].text) && (model.history.showArchived || !row["archived"].flag))
+    private var pastTasks: [J] {
+        scopedTasks.filter { row in
+            (row["lifecycle"].oneOf("done", "cancelled", "ended") && (model.history.showArchived || !row["archived"].flag))
                 || (row["lifecycle"] == "backlog" && row["archived"].flag)
         }
-        return VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                Label("Past tasks", systemImage: "tray.full").font(.title3.bold())
-                Spacer()
-                Toggle("Show archived results", isOn: $model.history.showArchived)
-            }
-            HistoryNote("Completed and cancelled tasks appear here. Archived drafts always appear. Use Task settings to archive or restore a task.")
-            if rows.isEmpty {
-                if !model.taskID.isEmpty {
-                    Text("This task isn’t listed here. Open Activity or choose All tasks.")
-                } else {
-                    Text("No matching tasks. Check Activity for recent work.")
-                }
-            }
-            LazyVStack(alignment: .leading, spacing: 10) {
-                ForEach(rows, id: \.id) { row in
-                    Divider()
-                    HStack(alignment: .top, spacing: studio.gap) {
-                        Image(systemName: row["archived"].flag ? "archivebox" : "doc.text")
-                            .foregroundColor(studio.colors.accent)
-                            .frame(width: studio.row, height: studio.row)
-                            .background(studio.colors.soft, in: RoundedRectangle(cornerRadius: 9))
-                        VStack(alignment: .leading, spacing: 4) {
-                            historyText(row["title"].text).font(.headline)
-                            HistoryNote(projectName(row) + (row["archived"].flag ? "  ·  Archived" : ""))
-                        }
-                        let outcome = row["active_attempt"]["progression"]
-                        StudioBadge(outcome.acceptanceLabel ?? historyLabel(row["lifecycle"].text),
-                                    outcome.exceptionAccepted ? .pending : row["lifecycle"] == "done" ? .success : .neutral)
+    }
+
+    private func taskList(_ rows: [J], selected: J?) -> some View {
+        let origin = model.binding
+        let section = tab
+        return LazyVStack(alignment: .leading, spacing: studio.compact ? 4 : 8) {
+            if rows.isEmpty { HistoryNote("No tasks in this view.") }
+            ForEach(rows, id: \.id) { row in
+                let status = outcomeLabel(row) + (row["archived"].flag ? " · Archived" : "")
+                LibraryRow(title: row["title"].text, subtitle: projectName(row) + " · " + status,
+                           selected: row.id == selected?.id) {
+                    guard origin == model.binding, section == tab else { return }
+                    if section == .tasks {
+                        if pastTasks.contains(row) { selectedPastTask = row.id }
+                    } else if scope != row.id, open(row, section, origin: origin) {
+                        model.history.entireProject = false
                     }
-                    HStack {
-                        Button("Activity") { open(row, .activity) }
-                            .accessibilityLabel("Activity for " + row["title"].text)
-                        Button("Reports") { open(row, .reports) }
-                            .accessibilityLabel("Reports for " + row["title"].text)
-                        Button("Recorded output") { open(row, .output) }
-                            .accessibilityLabel("Recorded output for " + row["title"].text)
-                        CurrentTaskLink(model: model, taskID: row.id, projectID: row["project_id"].text)
-                    }.desktopAction(.navigation)
                 }
             }
         }
@@ -355,6 +403,7 @@ struct HistoryView: View {
     }
 
     private var recentActivity: some View {
+        let origin = model.binding
         let visible = Dictionary(uniqueKeysWithValues: scopedTasks.map { ($0.id, $0) })
         let events = model.state["history"].items.filter {
             $0["entity_kind"] == "task" && visible[$0["entity_id"].text] != nil
@@ -366,7 +415,7 @@ struct HistoryView: View {
             ForEach(events, id: \.id) { event in
                 if let task = visible[event["entity_id"].text] {
                     Divider()
-                    Button(task["title"].text) { open(task, .activity) }.desktopAction(.navigation)
+                    Button(task["title"].text) { open(task, .activity, origin: origin) }.desktopAction(.navigation)
                     EventSummary(event: event)
                 }
             }
@@ -384,24 +433,27 @@ struct HistoryView: View {
             HistoryNote("To find older recordings, choose a task and open Activity or Usage.")
             if sessions.isEmpty { Text("No recent sessions for this selection.") }
             ForEach(sessions, id: \.id) { row in
-                Divider()
-                historyText(visible[row["task_id"].text]?["title"].text ?? row["task_id"].text).font(.headline)
-                historyText(historyLabel(row["role"].text) + "  ·  " + row.historySummary(["provider", "status", "generation", "updated_at"]))
-                StudioDisclosure("Session details") { historyFields(row, ["id", "attempt_id", "transcript_epoch"]) }
-                Button("Read recorded output") {
+                let title = visible[row["task_id"].text]?["title"].text ?? row["task_id"].text
+                let status = historyLabel(row["role"].text) + " · " + row.historySummary(["provider", "status", "generation", "updated_at"])
+                LibraryRow(title: title, subtitle: status,
+                           selected: recording?.matches(row) == true && model.sessionID == row.id) {
                     readRecording(Recording(task: row["task_id"].text, attempt: row["attempt_id"].text,
                                             session: row.id, generation: row["role_generation_id"].text,
                                             epoch: row["transcript_epoch"].text))
-                }.desktopAction(.navigation)
-                    .accessibilityLabel("Read " + historyLabel(row["role"].text) + " output for session " + row.id)
+                }
+                .accessibilityLabel("Read \(historyLabel(row["role"].text)) output for session \(row.id), \(title), \(status)")
+                StudioDisclosure("Session details") {
+                    historyText(status)
+                    HistoryNote(row.historySummary(["id", "attempt_id", "transcript_epoch"]))
+                }
             }
         }
     }
 
     @discardableResult
-    private func open(_ task: J, _ destination: HistorySection) -> Bool {
+    private func open(_ task: J, _ destination: HistorySection, origin: DesktopBinding) -> Bool {
         guard model.page == .history, !model.readOnly, !model.busy, model.confirmation == nil,
-              scopedTasks.contains(task) else {
+              model.binding == origin, (tab == .tasks ? pastTasks : scopedTasks).contains(task) else {
             model.showError(DesktopError.stale.localizedDescription)
             return false
         }
@@ -413,21 +465,18 @@ struct HistoryView: View {
     }
 
     private var inspect: (Recording) -> Void {
-        let revision = model.state["revision"]
+        let origin = model.binding
         let identity = model.identity
-        let project = model.projectID
-        let ticket = model.taskID
         return { selection in
             let session = model.state["active_sessions"].items.first { $0.id == selection.session }
-            guard model.page == .history, identity == model.identity, revision == model.state["revision"],
-                  project == model.projectID, ticket == model.taskID,
+            guard model.page == .history, identity == model.identity, origin == model.binding,
                   let task = scopedTasks.first(where: { $0.id == selection.task }),
                   !selection.attempt.isEmpty, !selection.session.isEmpty,
                   session.map(selection.matches) ?? true else {
                 model.showError(DesktopError.stale.localizedDescription)
                 return
             }
-            guard open(task, .output) else { return }
+            guard open(task, .output, origin: origin) else { return }
             model.sessionID = selection.session
             recording = selection
         }
@@ -441,13 +490,14 @@ private struct CurrentTaskLink: View {
     let projectID: String
 
     var body: some View {
-        let revision = model.state["revision"].text
+        let origin = model.binding
         if let task = model.state["tasks"].items.first(where: {
             model.historyIncludes($0) && $0.id == taskID && (projectID.isEmpty || $0["project_id"].text == projectID)
         }) {
             Button("Open task") {
-                guard model.historyIncludes(task) else { return }
-                model.openOverview(.inbox, revision: revision, project: task["project_id"].text, task: taskID)
+                guard model.binding == origin, model.historyIncludes(task),
+                      model.state.row("tasks", taskID) == task else { return }
+                model.openOverview(.inbox, revision: origin.revision, project: task["project_id"].text, task: taskID)
             }.desktopAction(.navigation).accessibilityLabel("Open task, " + task["title"].text)
         } else {
             HistoryNote("The current task is unavailable in this selection. Its saved history is still shown.")

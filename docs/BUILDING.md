@@ -208,9 +208,11 @@ or establish a real upstream outage.
 
 ## Fresh database and restore checks
 
-This pre-beta build creates schema 3 from `migrations/001_initial.sql`.
-Use disposable instances for startup and recovery checks. Cover a fresh
-database, reopening current data and refusing incompatible files. Verify refusal in both directions with a retained schema 2 build. No data migration runs.
+This pre-beta build creates schema 4 from `migrations/001_initial.sql`.
+Exercise startup, recovery and reopen on disposable folders. Keep a schema 3
+build and its stopped folder. Check that each version refuses the other
+folder before changing its files. Preserve unsent drafts and verify that
+switching back never resends pending requests. There is no migration.
 
 Run `cargo test --locked --lib database::tests::` for backup and storage
 checks and `cargo test --locked --lib store::interruption_tests::restorepoint_new_current_`

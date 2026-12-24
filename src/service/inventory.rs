@@ -112,6 +112,7 @@ pub(super) struct Summary {
     tasks: u64,
     queued_tasks: u64,
     draft_tasks: u64,
+    saved_ideas: u64,
     active_tasks: u64,
     active_checks: u64,
     active_sessions: u64,
@@ -128,6 +129,7 @@ impl Summary {
         self.unresolved
             || self.active_tasks > 0
             || self.active_sessions > 0
+            || self.active_chats > 0
             || self.active_checks > 0
     }
 }
@@ -146,6 +148,9 @@ pub(super) fn read_summary(
                 .and_then(|boot| shutdown::verify_check_births(db, &boot))
                 .is_err(),
         projects: count("SELECT count(*) FROM projects WHERE internal_purpose IS NULL")?,
+        saved_ideas: count("SELECT count(*) FROM ideas WHERE snapshot_json IS NOT NULL AND converted_task_id IS NULL")?,
+        chats: count("SELECT count(*) FROM chats")?,
+        active_chats: count("SELECT count(*) FROM chats WHERE state!='closed'")?,
         active_sessions: count("SELECT count(*) FROM sessions WHERE status NOT IN ('exited','launch_failed')")?,
         unresolved: db.query_row(
             "SELECT EXISTS(SELECT 1 FROM claims WHERE state IN ('reserved','launching','running','unknown','stopping'))

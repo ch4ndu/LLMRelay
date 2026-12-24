@@ -86,16 +86,23 @@ private final class CommandRunner: Sendable {
     }
 
     func previewStop(_ identity: InstanceIdentity,
-                     completion: @escaping @MainActor @Sendable (Result<StopImpact, Error>) -> Void) {
+                     completion: @escaping @MainActor @Sendable (Result<(StopImpact, Int?), Error>) -> Void) {
         schedule(duringShutdown: true, operation: {
             let key = identity.instance_key, root = identity.data_dir
             let data = try self.invoke(root: root, expectedInstanceKey: key, arguments: ["status"])
             let status = try JSONDecoder().decode(ServiceStatus.self, from: data)
             guard status.instance_key == key, status.data_dir == root else { throw WorkspaceProblem.changed }
-            if !status.online { return status.desired_running ? .unknown : .idle }
+            if !status.online { return (status.desired_running ? .unknown : .idle, nil) }
             guard let boot = status.incarnation else { throw WorkspaceProblem.changed }
             let snapshot = try self.invoke(root: root, expectedInstanceKey: key, arguments: ["workspace"])
-            return try WorkspaceSnapshot.decode(snapshot, instanceKey: key, incarnation: boot).stopImpact
+            let impact = try WorkspaceSnapshot.decode(snapshot, instanceKey: key, incarnation: boot).stopImpact
+            // Closing the window releases the desktop snapshot while the service can still own chats.
+            let client = self.desktopClient(root: root, identity: DesktopIdentity(instanceKey: key, incarnation: boot))
+            let request = DesktopRequest(path: "/api/state", body: nil)
+            let payload = try request.encoded(for: client.identity)
+            guard let response = try? self.invoke(root: root, expectedInstanceKey: key, arguments: ["desktop"], input: payload),
+                  let state = try? client.decode(response, for: request) else { return (impact, nil) }
+            return (impact, state.fields["chat"]?.chatActiveCount)
         }, completion: completion)
     }
 
@@ -115,14 +122,30 @@ private final class CommandRunner: Sendable {
         }
     }
 
-    func desktop(root: String, key: String, input: Data, timeout: TimeInterval) async throws -> Data {
+    func desktopClient(root: String, identity: DesktopIdentity) -> NativeClient {
+        NativeClient(identity: identity) { input, timeout in
+            try await self.desktop(root: root, identity: identity, input: input, timeout: timeout)
+        }
+    }
+
+    private func desktop(root: String, identity: DesktopIdentity, input: Data, timeout: TimeInterval) async throws -> Data {
         let cancellation = Progress(totalUnitCount: 1)
+        let deadline = DispatchTime.now() + timeout
         return try await withTaskCancellationHandler(operation: {
             try await withCheckedThrowingContinuation { continuation in
                 desktopQueue.addOperation {
                     do {
-                        let data = try self.invoke(root: root, expectedInstanceKey: key, arguments: ["desktop"],
+                        guard !cancellation.isCancelled else { throw CancellationError() }
+                        let request = try JSONDecoder().decode(J.self, from: input)
+                        let data: Data
+                        // Chat cursors and attachment bindings belong to the app's process identity.
+                        if request["path"].oneOf("/api/chat/read", "/api/chat/terminal") {
+                            data = try TerminalSocket.chatDesktop(request, root: root, identity: identity,
+                                                                  cancellation: cancellation, deadline: deadline)
+                        } else {
+                            data = try self.invoke(root: root, expectedInstanceKey: identity.instanceKey, arguments: ["desktop"],
                                                    input: input, cancellation: cancellation, desktopTimeout: timeout)
+                        }
                         continuation.resume(returning: data)
                     } catch let error as DesktopError {
                         continuation.resume(throwing: error)
@@ -329,9 +352,14 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         updateMenuIcon()
         center.delegate = self
+        for name in [NSWorkspace.screensDidSleepNotification, NSWorkspace.willSleepNotification,
+                     NSWorkspace.sessionDidResignActiveNotification] {
+            NSWorkspace.shared.notificationCenter.addObserver(
+                self, selector: #selector(displayWillSleep(_:)), name: name, object: nil
+            )
+        }
         NSWorkspace.shared.notificationCenter.addObserver(
-            self, selector: #selector(displayWillSleep(_:)),
-            name: NSWorkspace.screensDidSleepNotification, object: nil
+            self, selector: #selector(wokeFromSleep(_:)), name: NSWorkspace.didWakeNotification, object: nil
         )
         installMainMenu()
         do {
@@ -464,13 +492,25 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
     func windowWillClose(_ notification: Notification) { suspendWorkspace() }
     func windowDidMiniaturize(_ notification: Notification) { suspendWorkspace() }
     func windowDidDeminiaturize(_ notification: Notification) { refresh() }
-    @objc private func displayWillSleep(_ notification: Notification) { desktop.noteLeavingWorkspace() }
-    func applicationDidResignActive(_ notification: Notification) { desktop.noteLeavingWorkspace() }
+    func windowDidResignKey(_ notification: Notification) { desktop.chatKeyboard?.handBack() }
+    @objc private func displayWillSleep(_ notification: Notification) {
+        desktop.chatKeyboard?.handBack()
+        desktop.noteLeavingWorkspace()
+    }
+    @objc private func wokeFromSleep(_ notification: Notification) {
+        desktop.chatKeyboard?.handBack()
+        if workspaceVisible && !shuttingDown { refresh() }
+    }
+    func applicationDidResignActive(_ notification: Notification) {
+        desktop.chatKeyboard?.handBack()
+        desktop.noteLeavingWorkspace()
+    }
     func applicationDidBecomeActive(_ notification: Notification) { checkNotificationAccess() }
     func applicationDidHide(_ notification: Notification) { suspendWorkspace() }
     func applicationDidUnhide(_ notification: Notification) { if workspaceVisible { refresh() } }
 
     private func suspendWorkspace() {
+        desktop.chatKeyboard?.handBack()
         desktop.noteLeavingWorkspace()
         guard desktop.terminalOwner.isEmpty, ChangesWindow.editing == nil,
               workspace.folderReview == nil, workspace.pendingDeletionReview == nil else { return }
@@ -1002,9 +1042,7 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
                 self.waitingActivation = nil
                 return
             }
-            let client = NativeClient(identity: DesktopIdentity(instanceKey: identity.instance_key, incarnation: boot)) { input, timeout in
-                try await runner.desktop(root: identity.data_dir, key: identity.instance_key, input: input, timeout: timeout)
-            }
+            let client = runner.desktopClient(root: identity.data_dir, identity: DesktopIdentity(instanceKey: identity.instance_key, incarnation: boot))
             self.desktop.connect(client, revision: snapshot.revision, force: self.forceWorkspace || snapshot.state == "unavailable")
             if let activation = self.waitingActivation {
                 self.waitingActivation = nil
@@ -1069,6 +1107,10 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
             menu.addItem(entry)
         }
         row("Show workspace", #selector(showWorkspace))
+        if desktop.state["chat"].showsChat {
+            row("Chat · \(desktop.state["chat"].chatActiveCount) open or closing", #selector(showChats),
+                enabled: desktop.terminalOwner.isEmpty && desktop.confirmation == nil && !desktop.busy)
+        }
         menu.addItem(.separator())
         row(identity?.data_dir ?? selectedRoot, nil, enabled: false)
         row(workspace.serviceLabel, nil, enabled: false)
@@ -1174,6 +1216,11 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
         guard let identity else { return }
         NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: identity.diagnostics)])
     }
+    @objc private func showChats() {
+        presentWorkspace()
+        if desktop.page != .chat { desktop.showChats(project: "") }
+    }
+
     @objc private func quit() {
         NSApplication.shared.terminate(nil)
     }
@@ -1193,7 +1240,7 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
         guard let runner, let identity else {
             let alert = NSAlert()
             alert.messageText = "AgentPane couldn’t identify the selected service"
-            alert.informativeText = "Quitting the app may leave a service running." +
+            alert.informativeText = "Quitting the app may leave the service and open chat CLIs running." +
                 (desktop.hasDraft ? " You’ll lose unsaved changes." : "")
             alert.addButton(withTitle: "Keep open")
             alert.addButton(withTitle: "Quit app only")
@@ -1204,14 +1251,16 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
     }
 
     private func requestShutdown(_ runner: CommandRunner, _ identity: InstanceIdentity, terminating sender: NSApplication?) {
+        desktop.chatKeyboard?.handBack()
         timer?.invalidate()
         workspace.shutdown = .checking
         rebuildMenu()
         runner.previewStop(identity) { [weak self] result in
             guard let self else { sender?.reply(toApplicationShouldTerminate: false); return }
+            let (impact, chats) = (try? result.get()) ?? (.unknown, nil)
             guard self.identity?.instance_key == identity.instance_key,
                   !self.desktop.busy, self.desktop.confirmation == nil,
-                  self.confirmShutdown((try? result.get()) ?? .unknown, quitting: sender != nil) else {
+                  self.confirmShutdown(impact, chats: chats, quitting: sender != nil) else {
                 self.resumeAfterShutdown()
                 sender?.reply(toApplicationShouldTerminate: false)
                 return
@@ -1220,8 +1269,15 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
         }
     }
 
-    private func confirmShutdown(_ impact: StopImpact, quitting: Bool) -> Bool {
+    private func confirmShutdown(_ impact: StopImpact, chats: Int?, quitting: Bool) -> Bool {
         var details: [String] = []
+        if let chats {
+            if chats > 0 {
+                details.append("Open or unverified chats · \(chats). Stopping ends their CLIs. Unsent input can be lost. Saved recordings stay on this Mac. No chat will restart automatically.")
+            }
+        } else {
+            details.append("AgentPane couldn’t verify the open chat count. Stopping can end live chats and lose unsent input.")
+        }
         var affected = ""
         let verifying = !quitting && workspace.needsStopVerification
         if verifying {
@@ -1305,7 +1361,7 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
                 alert.messageText = "Couldn’t confirm that the service stopped"
                 alert.informativeText = error.localizedDescription + (sender == nil
                     ? "\n\nCheck the service status before trying again."
-                    : "\n\nIf you quit the app now, the service may keep running.")
+                    : "\n\nIf you quit the app now, the service and chat CLIs may keep running.")
                 alert.addButton(withTitle: "Keep open")
                 if sender != nil { alert.addButton(withTitle: "Quit app only") }
                 if alert.runModal() == .alertSecondButtonReturn {

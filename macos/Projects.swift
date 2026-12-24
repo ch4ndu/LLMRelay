@@ -390,6 +390,65 @@ private struct ProjectFolder {
     }
 }
 
+struct LibrarySplit<ListContent: View, Detail: View>: View {
+    @Environment(\.studio) private var studio
+    var minimumListWidth: CGFloat = 290
+    var minimumDetailWidth: CGFloat = 600
+    @ViewBuilder let list: () -> ListContent
+    @ViewBuilder let detail: () -> Detail
+
+    var body: some View {
+        GeometryReader { geometry in
+            let width = geometry.size.width
+            let listWidth = max(minimumListWidth, min(width * 0.38, width - minimumDetailWidth - 1))
+            HStack(spacing: 0) {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: studio.gap, content: list)
+                        .frame(maxWidth: .infinity, alignment: .leading).padding(studio.inset)
+                }
+                .frame(width: listWidth).background(studio.colors.canvas)
+                Divider()
+                // Keep the same editor mounted when the sidebar opens or the window shrinks.
+                ScrollView(.horizontal) {
+                    VStack(alignment: .leading, spacing: studio.gap, content: detail)
+                        .padding(studio.inset)
+                        .frame(width: max(minimumDetailWidth, width - listWidth - 1),
+                               height: geometry.size.height, alignment: .topLeading)
+                }
+            }
+        }.foregroundColor(studio.colors.text).background(studio.colors.paper)
+    }
+}
+
+struct LibraryRow: View {
+    @Environment(\.studio) private var studio
+    let title: String
+    var subtitle = ""
+    let selected: Bool
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(verbatim: title).font(.headline).lineLimit(2)
+                if !subtitle.isEmpty {
+                    Text(verbatim: subtitle).foregroundColor(studio.muted).lineLimit(3)
+                }
+            }
+            .multilineTextAlignment(.leading).frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 14).padding(.vertical, studio.compact ? 6 : 11)
+            .background(selected ? studio.colors.paper : Color.clear)
+            .overlay(alignment: .leading) { if selected { studio.colors.selection.frame(width: 5) } }
+            .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(Text(verbatim: subtitle.isEmpty ? title : title + ", " + subtitle))
+        .accessibilityAddTraits(selected ? .isSelected : [])
+        .help(subtitle.isEmpty ? title : title + "\n" + subtitle)
+    }
+}
+
 @MainActor
 struct ProjectsView: View {
     @Environment(\.studio) private var studio
@@ -435,14 +494,31 @@ struct ProjectsView: View {
                     Button("Cancel") { cancel(request) }.disabled(model.busy)
                 }
             } else if context.project.isNull {
-                ScrollView { VStack(alignment: .leading, spacing: studio.gap) { projectList(context) } }
+                LibrarySplit {
+                    Text("Projects").font(.headline).accessibilityAddTraits(.isHeader)
+                    projectList(context)
+                } detail: {
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: studio.gap) {
+                            Text("Project settings").font(studio.title).accessibilityAddTraits(.isHeader)
+                            Text(context.state["projects"].items.isEmpty
+                                 ? "Add a project to set up its workflow."
+                                 : "Choose a project to review its repository, tests and workspaces.")
+                                .foregroundColor(studio.muted)
+                            Button("Add project…") { model.addProject() }.desktopAction(.primary)
+                                .disabled(model.pending != nil || model.busy || model.readOnly || model.confirmation != nil)
+                        }.frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                }
             } else {
                 ProjectDetails(model: model, context: context)
-                    .id([model.state["incarnation"].text, context.project.id, model.target["kind"].text, model.taskID])
+                    .id([model.identity?.instanceKey ?? "", model.state["incarnation"].text,
+                         context.project.id, model.target["kind"].text, model.taskID])
             }
         }
         .textFieldStyle(.roundedBorder)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading).padding(studio.inset)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .padding(model.state.isNull || request != nil ? studio.inset : 0)
         .reviewTicketFolder(model, project: context.project)
         .onAppear { present(model.addProjectRequest) }
         .onChange(of: model.addProjectRequest) { present($0) }
@@ -648,28 +724,18 @@ struct ProjectsView: View {
                 $0["repository_path"].text.localizedCaseInsensitiveContains(search)
         }
         if projects.isEmpty {
-            Text("No projects yet. Choose Add project in the sidebar to begin.")
+            Text("No projects yet.").foregroundColor(studio.muted)
         } else {
             TextField("Find a project by name or folder", text: $search).desktopFind()
             if rows.isEmpty { Text("No matching projects.") }
             ForEach(rows, id: \.id) { row in
-                Button {
+                let mode = row["queue_paused"].flag ? "Manual queue" : "Automatic queue"
+                let status = row["archived"].flag ? "Archived · " + mode : mode
+                LibraryRow(title: row["display_name"].text, subtitle: status + "\n" + row["repository_path"].text,
+                           selected: false) {
                     guard context.verifySelection() else { return }
                     model.openOverview(.projects, revision: context.state["revision"].text, project: row.id)
-                } label: {
-                    HStack(spacing: studio.gap) {
-                        Image(systemName: "folder").foregroundColor(studio.colors.accent)
-                            .frame(width: studio.row, height: studio.row)
-                            .background(studio.colors.soft, in: RoundedRectangle(cornerRadius: 10))
-                        VStack(alignment: .leading, spacing: 5) {
-                            Text(verbatim: row["display_name"].text).font(.headline)
-                            Text(verbatim: row["repository_path"].text).foregroundColor(studio.muted)
-                        }
-                        Spacer()
-                        StudioBadge(row["queue_paused"].flag ? "Manual queue" : "Automatic queue")
-                        Image(systemName: "chevron.right").foregroundColor(studio.muted)
-                    }.studioCard().contentShape(Rectangle())
-                }.buttonStyle(.plain)
+                }
             }
         }
     }
@@ -695,25 +761,25 @@ private struct ProjectDetails: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(spacing: 12) {
-                Text(verbatim: project["display_name"].text).font(studio.title).lineLimit(2)
-                    .help(project["display_name"].text)
-                Spacer()
-                Button("Refresh") { model.refresh() }.desktopAction(.secondary).disabled(model.busy || model.showingRefresh)
-                if model.task["project_id"] == project["id"] {
-                    Button("Return to task") {
-                        model.openOverview(.inbox, revision: context.state["revision"].text, project: project.id, task: model.taskID)
-                    }.desktopAction(.navigation)
-                }
-            }
+        LibrarySplit(minimumListWidth: 190, minimumDetailWidth: 745) {
+            Text(verbatim: project["display_name"].text).font(.headline).accessibilityAddTraits(.isHeader)
+                .fixedSize(horizontal: false, vertical: true)
             if activeSetup == nil {
-                Picker("Project section", selection: model.guardedSelection($panel)) {
+                let selection = model.guardedSelection($panel)
+                VStack(spacing: 4) {
                     ForEach(["Setup", "Repository", "Tests", "Workspaces", "History"], id: \.self) { label in
-                        Text(label).tag(label)
+                        LibraryRow(title: label, selected: panel == label) { selection.wrappedValue = label }
                     }
-                }.labelsHidden().pickerStyle(.segmented)
+                }.accessibilityElement(children: .contain).accessibilityLabel("Project section")
             }
+            Button("Refresh") { model.refresh() }.desktopAction(.secondary).disabled(model.busy || model.showingRefresh)
+            if model.task["project_id"] == project["id"] {
+                Button("Return to task") {
+                    model.openOverview(.inbox, revision: context.state["revision"].text, project: project.id, task: model.taskID)
+                }.desktopAction(.navigation)
+            }
+        } detail: {
+            Text(panel).font(studio.title).accessibilityAddTraits(.isHeader)
             if let run = activeSetup {
                 ProjectSetupProgress(model: model, run: run, setup: context.setup)
             } else if panel == "Setup" {
@@ -732,6 +798,17 @@ private struct ProjectDetails: View {
                         case "History": ProjectVerificationHistory(model: model)
                         case "Repository":
                             RepositorySettings(context: context)
+                            Button("Saved permission rules") {
+                                let id = context.project.id
+                                model.openOverview(.sessions, revision: context.state["revision"].text, project: id)
+                                if model.page == .sessions && model.projectID == id && model.sessionID.isEmpty {
+                                    model.sessionTab = 2
+                                }
+                            }.desktopAction(.secondary)
+                                .help("Open Needs you for this project, then expand Saved rules to review or revoke permissions.")
+                            Button("Notes, lessons and ledger") {
+                                model.openOverview(.ledger, revision: context.state["revision"].text, project: context.project.id)
+                            }.desktopAction(.secondary)
                             Button("Diagnostics") { model.navigate(.diagnostics) }.desktopAction(.secondary)
                         default: EmptyView()
                         }
@@ -1054,7 +1131,9 @@ private struct ProjectWorktrees: View {
                 let mode = task["workflow"]["workspace_mode"].isNull ? task["workspace_mode"] : task["workflow"]["workspace_mode"]
                 VStack(alignment: .leading, spacing: studio.gap) {
                     Text(verbatim: task["title"].text).font(.headline)
-                    Text("\(task.id) · \(mode == "main_checkout" ? "Original folder" : "Separate workspace") · \(task["lifecycle"].text.words)")
+                    let end = context.state.taskEnd(for: task)
+                    let status = end.flatMap { $0.hasIntent ? $0.phase.label : nil } ?? task["lifecycle"].text.words
+                    Text("\(task.id) · \(mode == "main_checkout" ? "Original folder" : "Separate workspace") · \(status)")
                     if !attempt.id.isEmpty {
                         Text("Attempt \(attempt.id) · \(attempt["status"].text.words)\nBase \(attempt["base_revision"].text)").textSelection(.enabled)
                         reservations(task, attempt)

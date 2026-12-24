@@ -205,6 +205,7 @@ fn runtime_failure_attention_tracks_exact_published_replacements() {
         AttentionSources {
             projects: &projects,
             tasks: &tasks,
+            task_end: &[],
             sessions: &[],
             recovery: &[],
             permission_requests: &[],
@@ -235,7 +236,7 @@ fn runtime_failure_attention_tracks_exact_published_replacements() {
     assert!(reviewer
         .reason
         .contains("Review the Code reviewer’s session"));
-    assert!(reviewer.reason.contains("Prepare and queue"));
+    assert!(reviewer.reason.contains("Queue task"));
     assert!(!reviewer.reason.contains("GROUP-IDENTITY-DUMP"));
     assert!(reviewer
         .details

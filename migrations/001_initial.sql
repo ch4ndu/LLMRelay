@@ -1,4 +1,4 @@
--- AgentPane database schema 3. The service creates it in a single transaction.
+-- AgentPane database schema 4. The service creates it in a single transaction.
 
 -- Projects, tasks and workspaces
 
@@ -164,6 +164,57 @@ CREATE TABLE import_records (
     result_json TEXT NOT NULL,
     imported_at TEXT NOT NULL,
     preview_json TEXT NOT NULL DEFAULT '{}'
+);
+
+-- Consuming an idea clears its text and keeps the ID spent across retries.
+CREATE TABLE ideas (
+    id TEXT PRIMARY KEY COLLATE NOCASE NOT NULL,
+    version INTEGER NOT NULL CHECK(version > 0),
+    snapshot_json TEXT CHECK(snapshot_json IS NULL OR
+        (json_valid(snapshot_json) AND json_extract(snapshot_json,'$.id') IS id
+          AND json_extract(snapshot_json,'$.version') IS version)),
+    converted_task_id TEXT,
+    updated_at TEXT NOT NULL,
+    CHECK(snapshot_json IS NULL OR converted_task_id IS NULL)
+);
+
+CREATE TABLE task_ends (
+    task_id TEXT PRIMARY KEY NOT NULL REFERENCES tasks(id),
+    end_id TEXT NOT NULL UNIQUE,
+    version INTEGER NOT NULL,
+    choice TEXT NOT NULL CHECK(choice IN ('keep','start_over')),
+    phase TEXT NOT NULL CHECK(phase IN ('stopping','held','ended')),
+    reason TEXT NOT NULL,
+    scope_hash TEXT NOT NULL,
+    review_key TEXT NOT NULL,
+    draft_id TEXT,
+    stop_started_at TEXT,
+    updated_at TEXT NOT NULL,
+    CHECK(draft_id IS NULL OR (choice='start_over' AND phase='ended'))
+);
+
+-- A task-scoped preparation can own a separate fixture attempt.
+CREATE VIEW task_end_attempts AS
+SELECT e.task_id,e.phase,a.id AS attempt_id
+FROM task_ends e JOIN attempts a ON a.task_id=e.task_id
+UNION
+SELECT e.task_id,e.phase,p.attempt_id FROM task_ends e
+JOIN trip_runtime_admissions r ON r.task_id=e.task_id
+JOIN trip_runtime_probes p ON p.admission_id=r.id
+JOIN attempts a ON a.id=p.attempt_id
+JOIN trip_setup_operations s ON s.id=a.setup_operation_id AND s.project_id=r.project_id
+    AND s.validation_task_id=a.task_id AND s.fixture_project_id=p.fixture_project_id
+JOIN projects f ON f.id=s.fixture_project_id AND f.internal_purpose='trip_setup_fixture'
+JOIN tasks t ON t.id=e.task_id AND t.project_id=r.project_id
+WHERE EXISTS(SELECT 1 FROM trip_setup_permits x WHERE x.attempt_id=a.id
+    AND x.purpose='runtime_probe' AND x.nonce=p.nonce AND x.role=p.role);
+
+CREATE TABLE task_start_requests (
+    task_id TEXT PRIMARY KEY NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    start_id TEXT NOT NULL UNIQUE,
+    version INTEGER NOT NULL,
+    branch TEXT,
+    scope_hash TEXT NOT NULL
 );
 
 CREATE TABLE scheduler_projects (
@@ -1211,7 +1262,8 @@ CREATE TABLE launch_permits (
     consumed_at TEXT,
     validation_dispatch INTEGER NOT NULL DEFAULT 0,
     lane_id TEXT NOT NULL DEFAULT 'default',
-    setup_permit_id TEXT
+    setup_permit_id TEXT,
+    consumed_generation_id TEXT UNIQUE REFERENCES role_generations(id)
 );
 CREATE INDEX launch_permits_active ON launch_permits(attempt_id, role, state);
 
@@ -2441,6 +2493,144 @@ VALUES (1, 1, 0, strftime('%Y-%m-%dT%H:%M:%fZ','now'));
 
 INSERT INTO state_revision(singleton, revision) VALUES (1, 0);
 
+CREATE TABLE chat_settings (
+    singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+    version INTEGER NOT NULL,
+    open_limit INTEGER NOT NULL CHECK(open_limit BETWEEN 1 AND 8),
+    per_chat_bytes INTEGER NOT NULL CHECK(per_chat_bytes BETWEEN 1048576 AND 1073741824),
+    total_bytes INTEGER NOT NULL CHECK(total_bytes BETWEEN per_chat_bytes AND 8589934592)
+);
+INSERT INTO chat_settings VALUES(1,1,3,67108864,536870912);
+
+CREATE TABLE chats (
+    id TEXT PRIMARY KEY NOT NULL,
+    epoch TEXT NOT NULL UNIQUE,
+    title TEXT NOT NULL,
+    project_id TEXT REFERENCES projects(id),
+    folder TEXT NOT NULL,
+    folder_key TEXT NOT NULL,
+    repository_identity TEXT,
+    boot TEXT NOT NULL,
+    state TEXT NOT NULL CHECK(state IN ('opening','open','closing','held','closed')),
+    reason TEXT NOT NULL,
+    version INTEGER NOT NULL DEFAULT 1,
+    paused INTEGER NOT NULL DEFAULT 0,
+    used_bytes INTEGER NOT NULL DEFAULT 0,
+    frame_count INTEGER NOT NULL DEFAULT 0 CHECK(frame_count>=0),
+    dropped_bytes INTEGER NOT NULL DEFAULT 0,
+    gaps INTEGER NOT NULL DEFAULT 0,
+    recording_revision INTEGER NOT NULL DEFAULT 0,
+    keyboard_requested INTEGER NOT NULL DEFAULT 0 CHECK(keyboard_requested IN (0,1)),
+    attachment_revision INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE chat_members (
+    chat_id TEXT NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
+    pid INTEGER NOT NULL,
+    marker TEXT NOT NULL,
+    pgid INTEGER NOT NULL,
+    leader INTEGER NOT NULL,
+    PRIMARY KEY(chat_id,pid,marker)
+);
+CREATE TABLE chat_output (
+    chat_id TEXT NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
+    offset INTEGER NOT NULL,
+    bytes BLOB NOT NULL CHECK(length(bytes) BETWEEN 1 AND 65536),
+    PRIMARY KEY(chat_id,offset)
+);
+-- Only retained bytes and offsets advance the recording cursor. Omitted suffixes do not.
+CREATE TRIGGER chat_output_insert AFTER INSERT ON chat_output
+BEGIN UPDATE chats SET recording_revision=recording_revision+1 WHERE id=NEW.chat_id; END;
+CREATE TRIGGER chat_output_update AFTER UPDATE ON chat_output
+WHEN NEW.bytes IS NOT OLD.bytes OR NEW.offset IS NOT OLD.offset OR NEW.chat_id IS NOT OLD.chat_id
+BEGIN UPDATE chats SET recording_revision=recording_revision+1 WHERE id IN (OLD.chat_id,NEW.chat_id); END;
+CREATE TRIGGER chat_output_delete AFTER DELETE ON chat_output
+BEGIN UPDATE chats SET recording_revision=recording_revision+1 WHERE id=OLD.chat_id; END;
+CREATE TRIGGER state_revision_chats_insert AFTER INSERT ON chats
+BEGIN UPDATE state_revision SET revision=revision+1; END;
+CREATE TRIGGER state_revision_chats_delete AFTER DELETE ON chats
+BEGIN UPDATE state_revision SET revision=revision+1; END;
+CREATE TRIGGER state_revision_chats_update AFTER UPDATE ON chats
+WHEN OLD.id IS NOT NEW.id OR OLD.epoch IS NOT NEW.epoch OR OLD.title IS NOT NEW.title
+  OR OLD.project_id IS NOT NEW.project_id OR OLD.folder IS NOT NEW.folder OR OLD.folder_key IS NOT NEW.folder_key
+  OR OLD.repository_identity IS NOT NEW.repository_identity OR OLD.boot IS NOT NEW.boot
+  OR OLD.state IS NOT NEW.state OR OLD.reason IS NOT NEW.reason OR OLD.version IS NOT NEW.version
+  OR OLD.paused IS NOT NEW.paused OR OLD.keyboard_requested IS NOT NEW.keyboard_requested
+  OR OLD.attachment_revision IS NOT NEW.attachment_revision
+BEGIN UPDATE state_revision SET revision=revision+1; END;
+CREATE TRIGGER state_revision_chat_settings_insert AFTER INSERT ON chat_settings
+BEGIN UPDATE state_revision SET revision=revision+1; END;
+CREATE TRIGGER state_revision_chat_settings_delete AFTER DELETE ON chat_settings
+BEGIN UPDATE state_revision SET revision=revision+1; END;
+CREATE TRIGGER state_revision_chat_settings_update AFTER UPDATE ON chat_settings
+WHEN OLD.singleton IS NOT NEW.singleton OR OLD.version IS NOT NEW.version OR OLD.open_limit IS NOT NEW.open_limit
+  OR OLD.per_chat_bytes IS NOT NEW.per_chat_bytes OR OLD.total_bytes IS NOT NEW.total_bytes
+BEGIN UPDATE state_revision SET revision=revision+1; END;
+
+-- Both directions of the lease use the same canonical project and Git identities.
+CREATE VIEW chat_project_leases AS
+SELECT p.id AS project_id,p.repository_identity,c.id AS chat_id FROM projects p JOIN chats c
+ ON c.state!='closed' AND (c.repository_identity=p.repository_identity
+   OR instr(c.folder||'/',p.repository_path||'/')=1 OR instr(p.repository_path||'/',c.folder||'/')=1);
+CREATE TRIGGER chat_delivery BEFORE INSERT ON operation_receipts
+WHEN NEW.operation_kind='taskdeck_delivery_pending'
+ AND EXISTS(SELECT 1 FROM chat_project_leases WHERE repository_identity=NEW.actor_key
+    OR project_id=json_extract(NEW.result_json,'$.target.project_id'))
+BEGIN SELECT RAISE(ABORT,'Close the chat in this folder before applying or undoing changes.'); END;
+CREATE TRIGGER chat_delivery_update BEFORE UPDATE OF actor_key,operation_kind,result_json ON operation_receipts
+WHEN NEW.operation_kind='taskdeck_delivery_pending'
+ AND EXISTS(SELECT 1 FROM chat_project_leases WHERE repository_identity=NEW.actor_key
+    OR project_id=json_extract(NEW.result_json,'$.target.project_id'))
+BEGIN SELECT RAISE(ABORT,'Close the chat in this folder before applying or undoing changes.'); END;
+CREATE TRIGGER chat_project_insert BEFORE INSERT ON projects
+WHEN EXISTS(SELECT 1 FROM chats c WHERE c.state!='closed' AND
+ (c.repository_identity=NEW.repository_identity OR instr(c.folder||'/',NEW.repository_path||'/')=1
+  OR instr(NEW.repository_path||'/',c.folder||'/')=1))
+BEGIN SELECT RAISE(ABORT,'Close the chat in this folder before adding the project.'); END;
+CREATE TRIGGER chat_project_relink BEFORE UPDATE OF repository_identity,repository_path ON projects
+WHEN (OLD.repository_identity!=NEW.repository_identity OR OLD.repository_path!=NEW.repository_path)
+ AND (EXISTS(SELECT 1 FROM chat_project_leases WHERE project_id=OLD.id)
+ OR EXISTS(SELECT 1 FROM chats c WHERE c.state!='closed' AND
+ (c.repository_identity=NEW.repository_identity OR instr(c.folder||'/',NEW.repository_path||'/')=1
+  OR instr(NEW.repository_path||'/',c.folder||'/')=1)))
+BEGIN SELECT RAISE(ABORT,'Close the chat before relinking this folder.'); END;
+CREATE TRIGGER chat_workspace_insert BEFORE INSERT ON workspaces
+WHEN EXISTS(SELECT 1 FROM chats c WHERE c.state!='closed' AND
+ (instr(c.folder||'/',NEW.path||'/')=1 OR instr(NEW.path||'/',c.folder||'/')=1))
+BEGIN SELECT RAISE(ABORT,'Close the chat in this workspace first.'); END;
+CREATE TRIGGER chat_workspace_move BEFORE UPDATE OF path ON workspaces
+WHEN OLD.path!=NEW.path AND EXISTS(SELECT 1 FROM chats c WHERE c.state!='closed' AND
+ (instr(c.folder||'/',NEW.path||'/')=1 OR instr(NEW.path||'/',c.folder||'/')=1))
+BEGIN SELECT RAISE(ABORT,'Close the chat in this workspace first.'); END;
+CREATE VIEW chat_blocked_attempts AS
+SELECT a.id AS attempt_id,l.chat_id FROM attempts a JOIN tasks t ON t.id=a.task_id
+ JOIN chat_project_leases l ON l.project_id=t.project_id
+ JOIN projects p ON p.id=t.project_id
+ LEFT JOIN workspaces w ON w.attempt_id=a.id
+ WHERE w.id IS NULL OR w.path=p.repository_path OR CASE WHEN json_valid(w.policy_json)
+    THEN coalesce(json_extract(w.policy_json,'$.workspace_mode'),'')!='isolated_worktree' ELSE 1 END;
+CREATE TRIGGER chat_claim BEFORE INSERT ON claims
+WHEN NEW.state IN ('reserved','launching','running','stopping','unknown')
+ AND EXISTS(SELECT 1 FROM chat_blocked_attempts WHERE attempt_id=NEW.attempt_id)
+BEGIN SELECT RAISE(ABORT,'Close the chat before starting work in the Original folder.'); END;
+CREATE TRIGGER chat_readmit BEFORE UPDATE OF state,attempt_id ON claims
+WHEN NEW.state IN ('reserved','launching','running','unknown','stopping') AND (OLD.state!=NEW.state OR OLD.attempt_id!=NEW.attempt_id)
+ AND EXISTS(SELECT 1 FROM chat_blocked_attempts WHERE attempt_id=NEW.attempt_id)
+BEGIN SELECT RAISE(ABORT,'Close the chat before continuing work in the Original folder.'); END;
+CREATE TRIGGER chat_launch BEFORE INSERT ON launch_permits
+WHEN EXISTS(SELECT 1 FROM chat_blocked_attempts WHERE attempt_id=NEW.attempt_id)
+BEGIN SELECT RAISE(ABORT,'Close the chat before launching in the Original folder.'); END;
+CREATE TRIGGER chat_session BEFORE INSERT ON sessions
+WHEN EXISTS(SELECT 1 FROM role_generations g JOIN chat_blocked_attempts b ON b.attempt_id=g.attempt_id
+            WHERE g.id=NEW.role_generation_id)
+BEGIN SELECT RAISE(ABORT,'Close the chat before launching in the Original folder.'); END;
+CREATE TRIGGER chat_resume BEFORE INSERT ON resume_invocations
+WHEN EXISTS(SELECT 1 FROM sessions s JOIN role_generations g ON g.id=s.role_generation_id
+            JOIN chat_blocked_attempts b ON b.attempt_id=g.attempt_id WHERE s.id=NEW.session_id)
+BEGIN SELECT RAISE(ABORT,'Close the chat before resuming in the Original folder.'); END;
+CREATE TRIGGER chat_check BEFORE INSERT ON check_runs
+WHEN EXISTS(SELECT 1 FROM chat_blocked_attempts WHERE attempt_id=NEW.attempt_id)
+BEGIN SELECT RAISE(ABORT,'Close the chat before checking the Original folder.'); END;
+
 
 -- Each visible row change advances the service revision inside the same transaction.
 -- Update predicates omit liveness fields to avoid refreshing the UI on every heartbeat.
@@ -2493,6 +2683,164 @@ WHEN NEW.archived_at IS NOT NULL AND EXISTS (
     SELECT 1 FROM operation_receipts WHERE operation_kind='taskdeck_delivery_pending'
     AND json_extract(result_json,'$.target.task_id')=OLD.id)
 BEGIN SELECT RAISE(ABORT,'finish applying or undoing this result before archiving'); END;
+
+CREATE TRIGGER state_revision_ideas_insert AFTER INSERT ON ideas
+BEGIN UPDATE state_revision SET revision = revision + 1; END;
+
+CREATE TRIGGER state_revision_ideas_update AFTER UPDATE ON ideas
+WHEN OLD.id IS NOT NEW.id OR OLD.version IS NOT NEW.version
+  OR OLD.snapshot_json IS NOT NEW.snapshot_json OR OLD.converted_task_id IS NOT NEW.converted_task_id
+  OR OLD.updated_at IS NOT NEW.updated_at
+BEGIN UPDATE state_revision SET revision = revision + 1; END;
+
+CREATE TRIGGER state_revision_ideas_delete AFTER DELETE ON ideas
+BEGIN UPDATE state_revision SET revision = revision + 1; END;
+
+CREATE TRIGGER state_revision_task_ends_insert AFTER INSERT ON task_ends
+BEGIN UPDATE state_revision SET revision = revision + 1; END;
+CREATE TRIGGER state_revision_task_ends_update AFTER UPDATE ON task_ends
+WHEN OLD.task_id IS NOT NEW.task_id OR OLD.end_id IS NOT NEW.end_id OR OLD.version IS NOT NEW.version
+  OR OLD.choice IS NOT NEW.choice OR OLD.phase IS NOT NEW.phase OR OLD.reason IS NOT NEW.reason
+  OR OLD.scope_hash IS NOT NEW.scope_hash OR OLD.review_key IS NOT NEW.review_key
+  OR OLD.draft_id IS NOT NEW.draft_id OR OLD.stop_started_at IS NOT NEW.stop_started_at
+  OR OLD.updated_at IS NOT NEW.updated_at
+BEGIN UPDATE state_revision SET revision = revision + 1; END;
+CREATE TRIGGER state_revision_task_ends_delete AFTER DELETE ON task_ends
+BEGIN UPDATE state_revision SET revision = revision + 1; END;
+
+-- These fences also cover stale commands admitted before End acquired the writer.
+CREATE TRIGGER end_task_transition BEFORE UPDATE OF lifecycle,version,archived_at ON tasks
+WHEN EXISTS(SELECT 1 FROM task_ends e WHERE e.task_id=OLD.id AND
+    (NEW.version!=e.version OR NEW.archived_at IS NOT OLD.archived_at
+     OR NEW.lifecycle!=CASE WHEN e.phase='ended' THEN 'cancelled' ELSE 'ending' END))
+BEGIN SELECT RAISE(ABORT,'End owns this task. Refresh the task.'); END;
+CREATE TRIGGER end_new_attempt BEFORE INSERT ON attempts
+WHEN EXISTS(SELECT 1 FROM task_ends WHERE task_id=NEW.task_id)
+BEGIN SELECT RAISE(ABORT,'End prevents a new attempt'); END;
+CREATE TRIGGER end_resume_attempt BEFORE UPDATE OF status,phase,accepted_snapshot_id,human_acceptance_at ON attempts
+WHEN EXISTS(SELECT 1 FROM task_end_attempts e WHERE e.attempt_id=OLD.id AND
+    (NEW.human_acceptance_at IS NOT OLD.human_acceptance_at OR NEW.accepted_snapshot_id IS NOT OLD.accepted_snapshot_id
+     OR NEW.phase IS NOT OLD.phase OR (NEW.status!=OLD.status AND
+        NOT (e.phase='ended' AND NEW.status='cancelled') AND NEW.status NOT IN ('needs_recovery','held','needs_input','restart_parked'))))
+BEGIN SELECT RAISE(ABORT,'End prevents continuing or accepting this attempt'); END;
+CREATE TRIGGER end_new_claim BEFORE INSERT ON claims
+WHEN EXISTS(SELECT 1 FROM task_end_attempts WHERE attempt_id=NEW.attempt_id)
+BEGIN SELECT RAISE(ABORT,'End prevents a new claim'); END;
+CREATE TRIGGER end_claim_binding BEFORE UPDATE OF attempt_id,task_id,repository_identity,separate_workspace ON claims
+WHEN EXISTS(SELECT 1 FROM task_end_attempts WHERE attempt_id IN (OLD.attempt_id,NEW.attempt_id))
+ AND (NEW.attempt_id!=OLD.attempt_id OR NEW.task_id!=OLD.task_id OR NEW.repository_identity!=OLD.repository_identity
+      OR NEW.separate_workspace IS NOT OLD.separate_workspace)
+BEGIN SELECT RAISE(ABORT,'End owns this workspace claim'); END;
+CREATE TRIGGER end_retain_claim BEFORE UPDATE OF state ON claims
+WHEN NEW.state!=OLD.state AND EXISTS(SELECT 1 FROM task_end_attempts e WHERE e.attempt_id=OLD.attempt_id
+    AND NOT (e.phase='ended' AND NEW.state='cancelled')
+    AND NOT (e.phase!='ended' AND OLD.state='reserved' AND NEW.state='running'
+        AND EXISTS(SELECT 1 FROM workspaces WHERE attempt_id=OLD.attempt_id AND state='ready'))
+    AND (e.phase='ended' OR NEW.state NOT IN ('unknown','stopping')))
+BEGIN SELECT RAISE(ABORT,'End requires verified ownership before releasing a claim'); END;
+CREATE TRIGGER end_new_permit BEFORE INSERT ON launch_permits
+WHEN EXISTS(SELECT 1 FROM task_end_attempts WHERE attempt_id=NEW.attempt_id)
+BEGIN SELECT RAISE(ABORT,'End prevents dispatch'); END;
+CREATE TRIGGER end_new_generation BEFORE INSERT ON role_generations
+WHEN EXISTS(SELECT 1 FROM task_end_attempts WHERE attempt_id=NEW.attempt_id)
+BEGIN SELECT RAISE(ABORT,'End prevents a new role generation'); END;
+CREATE TRIGGER end_new_session BEFORE INSERT ON sessions
+WHEN EXISTS(SELECT 1 FROM role_generations g JOIN task_end_attempts e ON e.attempt_id=g.attempt_id
+            WHERE g.id=NEW.role_generation_id)
+BEGIN SELECT RAISE(ABORT,'End prevents a new session'); END;
+CREATE TRIGGER end_resume_session BEFORE UPDATE OF transcript_epoch,launch_state,desired_running ON sessions
+WHEN (NEW.desired_running>OLD.desired_running
+    OR (NEW.launch_state IN ('reserved','spawning') AND OLD.launch_state!=NEW.launch_state))
+ AND EXISTS(SELECT 1 FROM role_generations g JOIN task_end_attempts e ON e.attempt_id=g.attempt_id
+            WHERE g.id=NEW.role_generation_id)
+BEGIN SELECT RAISE(ABORT,'End prevents resuming this session'); END;
+CREATE TRIGGER end_new_resume BEFORE INSERT ON resume_invocations
+WHEN EXISTS(SELECT 1 FROM sessions s JOIN role_generations g ON g.id=s.role_generation_id
+            JOIN task_end_attempts e ON e.attempt_id=g.attempt_id WHERE s.id=NEW.session_id)
+BEGIN SELECT RAISE(ABORT,'End prevents a new invocation'); END;
+CREATE TRIGGER end_new_lease BEFORE INSERT ON input_leases
+WHEN EXISTS(SELECT 1 FROM role_generations g JOIN task_end_attempts e ON e.attempt_id=g.attempt_id
+            WHERE g.id=NEW.role_generation_id)
+BEGIN SELECT RAISE(ABORT,'End prevents taking input control'); END;
+CREATE TRIGGER end_new_attachment BEFORE INSERT ON cmux_task_workspaces
+WHEN EXISTS(SELECT 1 FROM task_ends WHERE task_id=NEW.task_id)
+BEGIN SELECT RAISE(ABORT,'End prevents opening another terminal'); END;
+CREATE TRIGGER end_new_guidance BEFORE INSERT ON guidance_messages
+WHEN EXISTS(SELECT 1 FROM task_end_attempts WHERE attempt_id=NEW.attempt_id)
+BEGIN SELECT RAISE(ABORT,'End prevents sending guidance'); END;
+CREATE TRIGGER end_new_permission BEFORE INSERT ON permission_requests
+WHEN EXISTS(SELECT 1 FROM task_end_attempts WHERE attempt_id=NEW.attempt_id)
+BEGIN SELECT RAISE(ABORT,'End prevents requesting access'); END;
+CREATE TRIGGER end_new_check BEFORE INSERT ON check_runs
+WHEN EXISTS(SELECT 1 FROM task_end_attempts WHERE attempt_id=NEW.attempt_id)
+BEGIN SELECT RAISE(ABORT,'End prevents a new check'); END;
+CREATE TRIGGER end_new_capture BEFORE INSERT ON freeze_intents
+WHEN EXISTS(SELECT 1 FROM task_end_attempts WHERE attempt_id=NEW.attempt_id)
+BEGIN SELECT RAISE(ABORT,'End prevents a new workspace capture'); END;
+CREATE TRIGGER end_new_review BEFORE INSERT ON review_requests
+WHEN EXISTS(SELECT 1 FROM task_end_attempts WHERE attempt_id=NEW.attempt_id)
+BEGIN SELECT RAISE(ABORT,'End prevents a new review'); END;
+CREATE TRIGGER end_review_dispatch BEFORE UPDATE OF delivery_state ON review_requests
+WHEN NEW.delivery_state IN ('reserved','launching') AND NEW.delivery_state!=OLD.delivery_state
+    AND EXISTS(SELECT 1 FROM task_end_attempts WHERE attempt_id=NEW.attempt_id)
+BEGIN SELECT RAISE(ABORT,'End prevents review dispatch'); END;
+CREATE TRIGGER end_review_workspace BEFORE UPDATE OF state ON single_agent_review_deliveries
+WHEN NEW.state IN ('materializing','launched') AND NEW.state!=OLD.state
+    AND EXISTS(SELECT 1 FROM task_end_attempts WHERE attempt_id=NEW.attempt_id)
+BEGIN SELECT RAISE(ABORT,'End prevents review preparation'); END;
+CREATE TRIGGER end_attach_surface BEFORE INSERT ON cmux_session_surfaces
+WHEN EXISTS(SELECT 1 FROM role_generations g JOIN task_end_attempts e ON e.attempt_id=g.attempt_id
+            WHERE g.id=NEW.role_generation_id)
+BEGIN SELECT RAISE(ABORT,'End prevents opening a live terminal'); END;
+CREATE TRIGGER end_attach_route BEFORE INSERT ON cmux_attachment_routes
+WHEN EXISTS(SELECT 1 FROM role_generations g JOIN task_end_attempts e ON e.attempt_id=g.attempt_id
+            WHERE g.id=NEW.role_generation_id)
+BEGIN SELECT RAISE(ABORT,'End prevents live attachments'); END;
+CREATE TRIGGER end_new_control BEFORE INSERT ON controls
+WHEN EXISTS(SELECT 1 FROM task_end_attempts WHERE attempt_id=NEW.attempt_id)
+BEGIN SELECT RAISE(ABORT,'End prevents another task control'); END;
+CREATE TRIGGER end_new_switch BEFORE INSERT ON switch_intents
+WHEN EXISTS(SELECT 1 FROM task_end_attempts WHERE attempt_id=NEW.attempt_id)
+BEGIN SELECT RAISE(ABORT,'End prevents switching agents'); END;
+CREATE TRIGGER end_new_probe BEFORE INSERT ON trip_runtime_admissions
+WHEN EXISTS(SELECT 1 FROM task_ends WHERE task_id=NEW.task_id)
+BEGIN SELECT RAISE(ABORT,'End prevents a new task preparation'); END;
+CREATE TRIGGER end_authorize_probe BEFORE UPDATE OF attempt_id,state ON trip_runtime_probes
+WHEN NEW.state IN ('authorized','running','awaiting_resume','evidence_recorded','published') AND EXISTS(
+    SELECT 1 FROM trip_runtime_admissions r JOIN task_ends e ON e.task_id=r.task_id WHERE r.id=NEW.admission_id)
+BEGIN SELECT RAISE(ABORT,'End prevents starting or publishing task preparation'); END;
+CREATE TRIGGER end_new_result BEFORE INSERT ON role_results
+WHEN EXISTS(SELECT 1 FROM role_generations g JOIN task_end_attempts e ON e.attempt_id=g.attempt_id
+            WHERE g.id=NEW.role_generation_id)
+BEGIN SELECT RAISE(ABORT,'End prevents submitting a result'); END;
+CREATE TRIGGER end_writer_acceptance BEFORE UPDATE OF state ON workflow_result_bindings
+WHEN NEW.state='accepted' AND OLD.state!='accepted'
+    AND EXISTS(SELECT 1 FROM task_end_attempts WHERE attempt_id=NEW.attempt_id)
+BEGIN SELECT RAISE(ABORT,'End prevents acceptance'); END;
+CREATE TRIGGER end_new_writer_result BEFORE INSERT ON workflow_result_bindings
+WHEN EXISTS(SELECT 1 FROM task_end_attempts WHERE attempt_id=NEW.attempt_id)
+BEGIN SELECT RAISE(ABORT,'End prevents submitting a writer result'); END;
+
+CREATE TRIGGER state_revision_task_start_requests_insert AFTER INSERT ON task_start_requests
+BEGIN UPDATE state_revision SET revision = revision + 1; END;
+
+CREATE TRIGGER state_revision_task_start_requests_delete AFTER DELETE ON task_start_requests
+BEGIN UPDATE state_revision SET revision = revision + 1; END;
+
+CREATE TRIGGER state_revision_task_start_requests_update AFTER UPDATE ON task_start_requests
+WHEN OLD.task_id IS NOT NEW.task_id OR OLD.start_id IS NOT NEW.start_id
+  OR OLD.version IS NOT NEW.version OR OLD.branch IS NOT NEW.branch OR OLD.scope_hash IS NOT NEW.scope_hash
+BEGIN UPDATE state_revision SET revision = revision + 1; END;
+
+-- A task edit cannot turn an outstanding one-task Start into automatic queue authority.
+CREATE TRIGGER task_start_invalidated AFTER UPDATE OF version, lifecycle, archived_at ON tasks
+WHEN EXISTS (SELECT 1 FROM task_start_requests WHERE task_id=NEW.id
+    AND (version<>NEW.version OR NEW.lifecycle<>'ready' OR NEW.archived_at IS NOT NULL))
+BEGIN
+    DELETE FROM task_start_requests WHERE task_id=NEW.id;
+    UPDATE tasks SET lifecycle='backlog',ready_at=NULL,attention='needs_input'
+    WHERE id=NEW.id AND lifecycle='ready';
+END;
 
 CREATE TRIGGER task_access_end AFTER UPDATE OF lifecycle, archived_at ON tasks
 WHEN NEW.lifecycle IN ('backlog','cancelled','awaiting_review','done') OR NEW.archived_at IS NOT NULL
@@ -3626,6 +3974,7 @@ WHEN OLD.id IS NOT NEW.id OR OLD.attempt_id IS NOT NEW.attempt_id OR OLD.role IS
   OR OLD.switch_intent_id IS NOT NEW.switch_intent_id OR OLD.state IS NOT NEW.state
   OR OLD.created_at IS NOT NEW.created_at OR OLD.consumed_at IS NOT NEW.consumed_at
   OR OLD.validation_dispatch IS NOT NEW.validation_dispatch OR OLD.lane_id IS NOT NEW.lane_id
+  OR OLD.consumed_generation_id IS NOT NEW.consumed_generation_id
   OR OLD.setup_permit_id IS NOT NEW.setup_permit_id
 BEGIN UPDATE state_revision SET revision = revision + 1; END;
 

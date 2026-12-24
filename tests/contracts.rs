@@ -407,6 +407,9 @@ fn m4a_readonly_and_restore_leave_incompatible_database_untouched() {
     assert!(!paths.database.exists());
 
     drop(Store::open(&paths.database).unwrap());
+    let current = database::inspect(&paths).unwrap()["schema_version"]
+        .as_u64()
+        .unwrap();
     let live = Connection::open(&paths.database).unwrap();
     live.pragma_update(None, "journal_mode", "WAL").unwrap();
     live.pragma_update(None, "wal_autocheckpoint", 0).unwrap();
@@ -422,8 +425,8 @@ fn m4a_readonly_and_restore_leave_incompatible_database_untouched() {
     .unwrap();
     let main_bytes = std::fs::read(&paths.database).unwrap();
     assert_eq!(
-        u32::from_be_bytes(main_bytes[60..64].try_into().unwrap()),
-        3
+        u64::from(u32::from_be_bytes(main_bytes[60..64].try_into().unwrap())),
+        current
     );
     assert!(
         std::fs::metadata(format!("{}-wal", paths.database.display()))
@@ -1129,15 +1132,49 @@ fn m4a_restore_revokes_old_authority_and_persists_execution_hold() {
 
 #[test]
 fn m4a_restore_claim_and_freeze_recovery_reaches_paused_release() {
+    restore_claim_and_freeze(false);
+}
+
+#[test]
+fn m4a_restore_interrupted_end_retains_claim_until_explicit_retry() {
+    restore_claim_and_freeze(true);
+}
+
+fn restore_claim_and_freeze(ending: bool) {
+    use agentpane::domain::{EndChoice, EndPhase};
+
     let source = Fixture::new("m4a-claim-freeze-source");
     seed_attempt(&source, "implementation");
     source.execute_batch(
         "UPDATE projects SET repository_path='/tmp';
+         INSERT INTO tasks(id,project_id,title,lifecycle,created_at,updated_at)
+         VALUES('selected','p','Pending Start','ready','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z');
+         INSERT INTO task_start_requests(task_id,start_id,version,scope_hash)
+         VALUES('selected','start-before-backup',1,'reviewed');
          INSERT INTO claims(id,task_id,attempt_id,repository_identity,state,created_at,updated_at)
          VALUES('restore-claim','t','a','restore-identity','reserved','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z');
          INSERT INTO freeze_intents(id,attempt_id,kind,state,created_at,updated_at)
          VALUES('restore-freeze','a','code_review','capturing','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')",
     );
+    if ending {
+        source.execute_batch(
+            "INSERT INTO launch_permits(id,attempt_id,role,settings_revision,state,created_at)
+            VALUES('reserved-before-restore','a','implementer',1,'reserved','now')",
+        );
+        let end = task_end_record(&source, "t");
+        workflow::execute(
+            &source.store,
+            &HumanCommand::EndTask {
+                operation_id: "end-at-restore".into(),
+                task_id: "t".into(),
+                expected_version: end.version,
+                review_key: end.review_key,
+                choice: EndChoice::Keep,
+            },
+        )
+        .unwrap();
+        assert_eq!(task_end_record(&source, "t").phase, EndPhase::Stopping);
+    }
     let mut source_paths = m4a_paths("claim-freeze-source");
     source_paths.database = source.database.clone();
     source_paths.state = source.root.clone();
@@ -1168,6 +1205,17 @@ fn m4a_restore_claim_and_freeze_recovery_reaches_paused_release() {
             && item.state == agentpane::domain::DecisionEvidenceState::Unknown));
 
     for ordinal in 0..2 {
+        if ending {
+            let end = workflow::state(&restored)
+                .unwrap()
+                .task_end
+                .into_iter()
+                .find(|record| record.task_id == "t")
+                .unwrap();
+            assert_eq!(end.phase, EndPhase::Unavailable);
+            assert!(end.review_key.is_empty());
+            assert!(database::release_hold(&target).is_err());
+        }
         let version = Connection::open(&target.database)
             .unwrap()
             .query_row("SELECT version FROM tasks WHERE id='t'", [], |row| {
@@ -1200,7 +1248,7 @@ fn m4a_restore_claim_and_freeze_recovery_reaches_paused_release() {
                 |row| { row.get::<_, String>(0) }
             )
             .unwrap(),
-        "cancelled"
+        if ending { "unknown" } else { "cancelled" }
     );
     assert_eq!(
         connection
@@ -1230,10 +1278,65 @@ fn m4a_restore_claim_and_freeze_recovery_reaches_paused_release() {
     );
     drop(connection);
     database::release_hold(&target).unwrap();
+    let released = workflow::state(&restored).unwrap();
+    assert!(released.start_requests.is_empty());
+    let selected = released
+        .tasks
+        .iter()
+        .find(|task| task.id == "selected")
+        .unwrap();
+    assert_eq!(selected.lifecycle, "backlog");
+    assert_eq!(selected.version, 2);
+    assert_eq!(selected.attention, "paused");
+    if ending {
+        let fixture = Fixture {
+            root: target.root.clone(),
+            database: target.database.clone(),
+            store: restored,
+            synthetic_bundles: None,
+        };
+        let held = task_end_record(&fixture, "t");
+        assert_eq!(held.phase, EndPhase::Held);
+        assert_eq!(held.end_id.as_deref(), Some("end-at-restore"));
+        assert_eq!(held.version, 4);
+        assert!(!held.review_key.is_empty());
+        fixture.assert_scalar::<String>(
+            "SELECT lifecycle || ':' || attention FROM tasks WHERE id='t'",
+            "ending:paused".into(),
+        );
+        let fixture = fixture.with_synthetic_claude();
+        let app = single_agent_application(&fixture);
+        assert_ne!(app.coordinator_tick().unwrap()["action"], "task.ended");
+        fixture.assert_scalar::<String>(
+            "SELECT state FROM claims WHERE id='restore-claim'",
+            "unknown".into(),
+        );
+        assert!(fixture
+            .connection()
+            .execute(
+                "UPDATE claims SET state='cancelled' WHERE id='restore-claim'",
+                []
+            )
+            .is_err());
+        app.execute_human_command(&HumanCommand::RetryEndTask {
+            operation_id: "retry-restored-end".into(),
+            task_id: "t".into(),
+            expected_version: held.version,
+            review_key: held.review_key,
+            end_id: held.end_id.unwrap(),
+        })
+        .unwrap();
+        assert_eq!(app.coordinator_tick().unwrap()["action"], "task.ended");
+        assert_eq!(task_end_record(&fixture, "t").phase, EndPhase::Ended);
+        fixture.assert_scalar::<String>(
+            "SELECT state FROM claims WHERE id='restore-claim'",
+            "cancelled".into(),
+        );
+        fixture.assert_scalar::<i64>("SELECT COUNT(*) FROM sessions", 0);
+    }
 }
 
-#[test]
-fn m4a_restore_session_check_and_claim_recovery_never_resurrects_work() {
+fn m4a_process_recovery_source() -> (Fixture, String, String) {
     let source = Fixture::new("m4a-process-recovery-source");
     seed_attempt(&source, "checks");
     seed_session(
@@ -1273,6 +1376,102 @@ fn m4a_restore_session_check_and_claim_recovery_never_resurrects_work() {
            '2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')",
         [],
     );
+    (source, anchor, prior_boot)
+}
+
+#[test]
+fn m4a_restore_interrupted_end_rechecks_session_and_check_before_release() -> anyhow::Result<()> {
+    use agentpane::domain::{EndChoice, EndPhase};
+
+    let (source, _, prior_boot) = m4a_process_recovery_source();
+    // An interruption recorded before backup and the new restore record both need confirmation.
+    source.execute_batch(
+        "UPDATE check_runs SET status='recovery_required' WHERE id='restore-check';
+         INSERT INTO recovery_records(id,attempt_id,state,detail_json,created_at,updated_at)
+         VALUES('prior-check','a','attention_required',
+            json_object('check_id','restore-check','observation','recorded_processes_absent','replacement_allowed',0),
+            '2020-01-01T00:00:00Z','2020-01-01T00:00:00Z')",
+    );
+    let repo = workspace::inspect(&source.repository("restored-end"))?;
+    source.execute("UPDATE claims SET repository_identity=?1", [&repo.identity]);
+    source.execute(
+        "UPDATE projects SET repository_path=?1,repository_identity=?2",
+        params![repo.root.to_string_lossy(), repo.identity],
+    );
+    source.execute(
+        "INSERT INTO workspaces(id,attempt_id,repository_identity,path,base_revision,worktree_head,
+           policy_json,state,created_at,updated_at)
+         VALUES('workspace','a',?1,?2,'base','base','{}','ready','now','now')",
+        params![repo.identity, repo.root.to_string_lossy()],
+    );
+    let end = task_end_record(&source, "t");
+    workflow::execute(
+        &source.store,
+        &HumanCommand::EndTask {
+            operation_id: "end-before-reboot".into(),
+            task_id: "t".into(),
+            expected_version: end.version,
+            review_key: end.review_key,
+            choice: EndChoice::Keep,
+        },
+    )?;
+    let mut paths = m4a_paths("end-process-source");
+    paths.database = source.database.clone();
+    paths.state = source.root.clone();
+    let target = m4a_paths("end-process-target");
+    database::restore(&target, &m4a_backup_path(&database::backup(&paths, None)?))?;
+    let restored = Fixture {
+        root: target.root.clone(),
+        database: target.database.clone(),
+        store: Store::open(&target.database)?,
+        synthetic_bundles: None,
+    };
+    for session_id in [Some("restore-session".to_owned()), None, None] {
+        let recovery_id = restored.scalar::<String>(
+            "SELECT id FROM recovery_records WHERE attempt_id='a' AND state='attention_required'
+             ORDER BY session_id IS NULL,created_at DESC LIMIT 1",
+        );
+        workflow::execute(
+            &restored.store,
+            &HumanCommand::ResolveRecovery {
+                operation_id: format!("confirm-{recovery_id}"),
+                task_id: "t".into(),
+                attempt_id: "a".into(),
+                recovery_id,
+                session_id,
+                expected_version: task_end_record(&restored, "t").version,
+                decision: "confirm_quiescent".into(),
+                evidence: "Check the recorded boot for this invocation".into(),
+            },
+        )?;
+        restored.assert_scalar::<String>(
+            "SELECT state FROM claims WHERE attempt_id='a'",
+            "unknown".into(),
+        );
+    }
+    // An annotation and even a prior reconciliation cannot replace missing generation evidence.
+    restored.execute(
+        "UPDATE check_runs SET launch_boot_identity=NULL WHERE id='restore-check'",
+        [],
+    );
+    let error = database::release_hold(&target).unwrap_err();
+    assert!(error.to_string().contains("restore-check"), "{error:#}");
+    restored.execute(
+        "UPDATE check_runs SET launch_boot_identity=?1 WHERE id='restore-check'",
+        [prior_boot],
+    );
+    database::release_hold(&target)?;
+    assert_eq!(task_end_record(&restored, "t").phase, EndPhase::Held);
+    restored.assert_scalar::<String>(
+        "SELECT state FROM claims WHERE attempt_id='a'",
+        "unknown".into(),
+    );
+    Ok(())
+}
+
+#[test]
+fn m4a_restore_session_check_and_claim_recovery_never_resurrects_work() {
+    let (source, anchor, prior_boot) = m4a_process_recovery_source();
     source.execute_batch(
         "INSERT INTO provider_validation_batches(id,operation_id,request_hash,preview_hash,selection_json,
              max_fresh_calls,native_calls_authorized,state,created_at,updated_at)
@@ -3625,9 +3824,7 @@ fn runtime_first_dispatch_rejects_changed_hook_identity_before_launch() {
     assert!(error
         .to_string()
         .contains("no longer matches the current app or agent settings"));
-    assert!(error
-        .to_string()
-        .contains("Choose Prepare and queue on the draft"));
+    assert!(error.to_string().contains("Choose Queue task on the draft"));
     let detail = format!("{error:#}");
     assert!(
         detail.contains("runtime admission scope is stale"),
@@ -16334,6 +16531,105 @@ fn session_recovery_workspace_reservation_reconciles_or_cancels_the_complete_tup
         );
         };
 
+    let held_reservation = |fixture: &Fixture, task: &str, attempt: &str| {
+        fixture.connection().query_row(
+            "SELECT c.id,w.id,r.id FROM attempts a
+             JOIN claims c ON c.attempt_id=a.id AND c.task_id=a.task_id
+             JOIN workspaces w ON w.attempt_id=a.id
+             JOIN recovery_records r ON r.attempt_id=a.id
+             WHERE a.task_id=?1 AND a.id=?2 AND a.status='needs_recovery'
+               AND c.state='unknown' AND w.state='recovery_required'
+               AND r.state='attention_required' AND json_extract(r.detail_json,'$.kind')='workspace_reservation'
+               AND json_extract(r.detail_json,'$.task_id')=a.task_id AND json_extract(r.detail_json,'$.attempt_id')=a.id
+               AND json_extract(r.detail_json,'$.claim_id')=c.id AND json_extract(r.detail_json,'$.workspace_id')=w.id",
+            [task, attempt],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?)),
+        ).unwrap()
+    };
+    let project_drafts = |fixture: &Fixture, task: &str| {
+        let db = fixture.connection();
+        let mut drafts = db
+            .prepare(
+                "SELECT id FROM tasks WHERE lifecycle='backlog'
+               AND project_id=(SELECT project_id FROM tasks WHERE id=?1)",
+            )
+            .unwrap();
+        drafts
+            .query_map([task], |row| row.get::<_, String>(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+    };
+    let retry_interrupted_end =
+        |fixture: &Fixture,
+         app: &Application,
+         task: &str,
+         attempt: &str,
+         reservation: &(String, String, String)| {
+            let reviewed = task_end_record(fixture, task);
+            app.execute_human_command(&HumanCommand::EndTask {
+                operation_id: "end-reservation".into(),
+                task_id: task.into(),
+                expected_version: reviewed.version,
+                review_key: reviewed.review_key,
+                choice: agentpane::domain::EndChoice::StartOver,
+            })
+            .unwrap();
+            recovery::reconcile_prior_boot(&fixture.store).unwrap();
+            let held = task_end_record(fixture, task);
+            assert_eq!(held.phase, agentpane::domain::EndPhase::Held);
+            assert!(held.draft_id.is_none());
+            assert_eq!(&held_reservation(fixture, task, attempt), reservation);
+            assert!(project_drafts(fixture, task).is_empty());
+            let retry = HumanCommand::RetryEndTask {
+                operation_id: "retry-reservation".into(),
+                task_id: task.into(),
+                expected_version: held.version,
+                review_key: held.review_key,
+                end_id: held.end_id.unwrap(),
+            };
+            app.execute_human_command(&retry).unwrap();
+            retry
+        };
+
+    // This fixture has already created a detached worktree. A policy error cannot prove nondelivery.
+    let end_fixture = Fixture::new("workspace-end-recovery");
+    let (task, attempt, workspace, path) = reserve_workspace(&end_fixture, "end");
+    end_fixture.execute(
+        "UPDATE workspaces SET state='reserved',policy_json='{\"workspace_mode\":\"bad-mode\"}' WHERE id=?1",
+        [&workspace],
+    );
+    end_fixture.execute(
+        "UPDATE attempts SET status='workspace_reserved' WHERE id=?1",
+        [&attempt],
+    );
+    end_fixture.execute(
+        "UPDATE claims SET state='reserved' WHERE task_id=?1 AND attempt_id=?2",
+        [&task, &attempt],
+    );
+    let paths = instance_paths(&end_fixture);
+    let app = Application::new(
+        paths.clone(),
+        end_fixture.store.clone(),
+        std::env::current_exe().unwrap(),
+    )
+    .unwrap();
+    app.scheduler.reconcile_unknown().unwrap();
+    let reservation = held_reservation(&end_fixture, &task, &attempt);
+    assert_eq!(reservation.1, workspace);
+    let retry = retry_interrupted_end(&end_fixture, &app, &task, &attempt, &reservation);
+    assert_eq!(app.coordinator_tick().unwrap()["action"], "task.end_held");
+    app.execute_human_command(&retry).unwrap();
+    assert_eq!(
+        task_end_record(&end_fixture, &task).phase,
+        agentpane::domain::EndPhase::Held
+    );
+    assert_eq!(held_reservation(&end_fixture, &task, &attempt), reservation);
+    assert!(project_drafts(&end_fixture, &task).is_empty());
+    assert!(path.exists());
+    drop(app);
+    let _ = std::fs::remove_dir_all(paths.socket_dir);
+
     let gitlink = Fixture::new("workspace-retry-existing-gitlink");
     let (gitlink_task, gitlink_attempt, gitlink_workspace, gitlink_path) =
         reserve_workspace(&gitlink, "gitlink");
@@ -16581,45 +16877,115 @@ fn session_recovery_workspace_reservation_reconciles_or_cancels_the_complete_tup
     );
     // Admission reads only committed objects, so a corrupt index passes it and
     // fails the `git status` that post-reservation inspection runs.
-    std::fs::write(
-        inspection_error_repository.join(".git/index"),
-        "corrupt index",
-    )
-    .unwrap();
-    let error = scheduler(&inspection_error, inspection_error.root.join("artifacts"))
+    let index = inspection_error_repository.join(".git/index");
+    let original_index = std::fs::read(&index).unwrap();
+    std::fs::write(&index, "corrupt index").unwrap();
+    let app = single_agent_application(&inspection_error);
+    let error = scheduler(&inspection_error, app.paths.artifacts.clone())
         .claim_next()
         .unwrap_err()
         .to_string();
     assert!(error.contains("registered repository inspection failed after reservation"));
     let inspection_error_attempt = inspection_error.scalar::<String>(&format!(
-        "SELECT id FROM attempts WHERE task_id='{inspection_error_task}'"
+        "SELECT min(id) FROM attempts WHERE task_id='{inspection_error_task}' HAVING count(*)=1"
     ));
-    inspection_error.assert_scalar::<String>(
-        &format!("SELECT state FROM workspaces WHERE attempt_id='{inspection_error_attempt}'"),
-        "recovery_required".into(),
+    let reservation = held_reservation(
+        &inspection_error,
+        &inspection_error_task,
+        &inspection_error_attempt,
     );
-    inspection_error.assert_scalar::<String>(
-        &format!("SELECT state FROM claims WHERE attempt_id='{inspection_error_attempt}'"),
-        "unknown".into(),
-    );
-    inspection_error.assert_scalar::<String>(
-        &format!("SELECT status FROM attempts WHERE id='{inspection_error_attempt}'"),
-        "needs_recovery".into(),
-    );
+    let (claim_id, workspace_id, recovery_id) = &reservation;
+    let support_attempts = || {
+        inspection_error.scalar::<String>(&format!(
+        "SELECT json_group_array(json_array(a.id,a.task_id,a.status,a.updated_at) ORDER BY a.id)
+         FROM attempts a JOIN tasks t ON t.id=a.task_id
+         JOIN trip_setup_operations setup ON setup.fixture_project_id=t.project_id
+         WHERE setup.project_id='{inspection_error_project}' AND a.context_id='synthetic-source'"
+    ))
+    };
+    let support_before = support_attempts();
+    assert_ne!(support_before, "[]");
     inspection_error.assert_scalar::<String>(
         &format!("SELECT attention FROM tasks WHERE id='{inspection_error_task}'"),
         "needs_recovery".into(),
     );
     inspection_error.assert_scalar::<String>(
         &format!(
-            "SELECT json_extract(detail_json,'$.observed_filesystem.stage') FROM recovery_records WHERE attempt_id='{inspection_error_attempt}'"
+            "SELECT json_extract(detail_json,'$.observed_filesystem.stage') FROM recovery_records WHERE id='{recovery_id}'"
         ),
         "repository_inspection".into(),
     );
     let inspection_failure = inspection_error.scalar::<String>(&format!(
-        "SELECT json_extract(detail_json,'$.observed_filesystem.inspection_error') FROM recovery_records WHERE attempt_id='{inspection_error_attempt}'"
+        "SELECT json_extract(detail_json,'$.observed_filesystem.inspection_error') FROM recovery_records WHERE id='{recovery_id}'"
     ));
     assert!(!inspection_failure.is_empty());
+    std::fs::write(index, original_index).unwrap();
+    let destination = app
+        .paths
+        .artifacts
+        .join("worktrees")
+        .join(&inspection_error_attempt);
+    assert!(!destination.try_exists().unwrap());
+    let retry = retry_interrupted_end(
+        &inspection_error,
+        &app,
+        &inspection_error_task,
+        &inspection_error_attempt,
+        &reservation,
+    );
+    let settled = app.coordinator_tick().unwrap();
+    let ended = task_end_record(&inspection_error, &inspection_error_task);
+    assert_eq!(settled["action"], "task.ended", "{}", ended.reason);
+    assert_eq!(settled["task_id"], inspection_error_task);
+    assert_eq!(ended.phase, agentpane::domain::EndPhase::Ended);
+    assert_eq!(ended.end_id.as_deref(), Some("end-reservation"));
+    let draft_id = ended.draft_id.as_ref().unwrap();
+    assert_eq!(settled["draft_id"], draft_id.as_str());
+    app.execute_human_command(&retry).unwrap();
+    assert_eq!(
+        task_end_record(&inspection_error, &inspection_error_task).draft_id,
+        ended.draft_id,
+    );
+    assert_eq!(
+        project_drafts(&inspection_error, &inspection_error_task),
+        [draft_id.clone()]
+    );
+    inspection_error.assert_scalar::<String>(
+        &format!("SELECT lifecycle FROM tasks WHERE id='{inspection_error_task}'"),
+        "cancelled".into(),
+    );
+    inspection_error.assert_scalar::<String>(
+        &format!(
+            "SELECT state FROM claims WHERE id='{claim_id}' AND task_id='{inspection_error_task}'
+                  AND attempt_id='{inspection_error_attempt}'"
+        ),
+        "cancelled".into(),
+    );
+    inspection_error.assert_scalar::<String>(
+        &format!("SELECT status FROM attempts WHERE id='{inspection_error_attempt}' AND task_id='{inspection_error_task}'"),
+        "cancelled".into(),
+    );
+    inspection_error.assert_scalar::<String>(
+        &format!("SELECT state FROM workspaces WHERE id='{workspace_id}' AND attempt_id='{inspection_error_attempt}'"),
+        "abandoned".into(),
+    );
+    inspection_error.assert_scalar(
+        &format!("SELECT count(*) FROM recovery_records WHERE id='{recovery_id}'
+                  AND attempt_id='{inspection_error_attempt}' AND state GLOB 'resolved_*' AND resolved_at IS NOT NULL"),
+        1_i64,
+    );
+    inspection_error.assert_scalar(
+        &format!(
+            "SELECT count(*) FROM recovery_records WHERE attempt_id='{inspection_error_attempt}'
+                  AND state='attention_required'"
+        ),
+        0_i64,
+    );
+    assert_eq!(support_attempts(), support_before);
+    assert!(!destination.try_exists().unwrap());
+    let socket_dir = app.paths.socket_dir.clone();
+    drop(app);
+    let _ = std::fs::remove_dir_all(socket_dir);
 
     let mixed = Fixture::new("workspace-ready-mixed-tuple");
     let (mixed_task, mixed_attempt, mixed_workspace, _) = reserve_workspace(&mixed, "mixed");
@@ -22754,6 +23120,14 @@ fn archived_backlog_draft_restores_without_becoming_ready() {
         workflow::execute(&fixture.store, &archive).unwrap().version,
         Some(2)
     );
+    let edit = serde_json::json!({
+        "kind":"set_task_workflow","operation_id":"archived-draft-edit","task_id":draft,
+        "expected_version":2,"selection":{"family":"trip","allow_parallel":true}
+    });
+    assert!(workflow_command(&fixture, edit)
+        .unwrap_err()
+        .to_string()
+        .contains("Restore"));
     let archived_ready = workflow::execute(
         &fixture.store,
         &HumanCommand::MakeReady {
@@ -23040,6 +23414,18 @@ fn scheduled_intake_bounds_missed_fires_and_deduplicates() {
     fixture.assert_scalar("SELECT COUNT(*) FROM recipe_schedule_fires WHERE authorization_id IS NULL AND allowance_reserved=0 AND invocations_spent=0 AND length(id)>0", 1_i64);
     fixture.assert_scalar(
         "SELECT COUNT(*) FROM tasks WHERE lifecycle!='backlog'",
+        0_i64,
+    );
+    fixture.assert_scalar(
+        "SELECT count(*) FROM recipe_schedule_fires f
+         JOIN task_recipe_bindings b ON b.task_id=f.task_id AND b.recipe_revision_id=f.recipe_revision_id
+         JOIN task_workflow_selections s ON s.task_id=f.task_id
+         JOIN role_settings r ON r.task_id=f.task_id
+         WHERE s.family='trip' AND s.admission_state='draft' AND s.workspace_mode='isolated_worktree'",
+        6_i64,
+    );
+    fixture.assert_scalar(
+        "SELECT count(*) FROM attempts a JOIN recipe_schedule_fires f ON f.task_id=a.task_id",
         0_i64,
     );
     assert_eq!(
@@ -26015,7 +26401,10 @@ fn seed_supported_restart_identity(
 }
 
 fn current_test_process_identity() -> ProcessIdentity {
-    let pid = std::process::id();
+    test_process_identity(std::process::id())
+}
+
+fn test_process_identity(pid: u32) -> ProcessIdentity {
     let process_group_id = unsafe { libc::getpgid(pid as libc::pid_t) };
     let native_start_marker = String::from_utf8(
         Command::new("/bin/ps")
@@ -26404,9 +26793,28 @@ fn m5_restart_preview_classification_and_admission_share_current_authority_facts
     ).unwrap();
     fixture.execute(
         "INSERT INTO capabilities(id,provider,executable_version,role,mode,config_hash,status,evidence_reference,gaps_json,checked_at,proof_json)
-         VALUES('parked-identity-drift','codex','fixture','code_reviewer','interactive_pty','different-key','supported','fixture','[]','2099-01-01T00:00:00Z','{\"fixture\":true}')",
+         VALUES('unrelated-newer-proof','codex','fixture','code_reviewer','interactive_pty','different-key','supported','fixture','[]','2099-01-01T00:00:00Z','{\"fixture\":true}')",
         [],
     );
+    let unrelated_preview = app.restart_preview().unwrap();
+    let unchanged = unrelated_preview
+        .sessions
+        .iter()
+        .find(|item| item.decision.subject.session_id.as_deref() == Some("parked-session"))
+        .unwrap();
+    assert_eq!(unchanged, find("parked-session"));
+    assert_eq!(restart_preview_rows(&fixture), before_preview);
+
+    let removed = fixture
+        .connection()
+        .execute(
+            "DELETE FROM capabilities WHERE id='parked-capability' AND status='supported'
+           AND config_hash=(SELECT capability_key FROM sessions WHERE id='parked-session')
+           AND proof_json=?1",
+            params![functional_proof],
+        )
+        .unwrap();
+    assert_eq!(removed, 1);
     let drifted_preview = app.restart_preview().unwrap();
     let drifted = drifted_preview
         .sessions
@@ -26421,6 +26829,7 @@ fn m5_restart_preview_classification_and_admission_share_current_authority_facts
         drifted.decision.reason_code,
         "restart.current_capability_missing"
     );
+    assert_eq!(restart_preview_rows(&fixture), before_preview);
     let shared_reason = drifted
         .decision
         .primary_blocker
@@ -42806,6 +43215,13 @@ fn trusted_checkout_authorization_is_explicit_persistent_and_main_dispatch_stays
             .into_owned()
     );
     let before_sessions = fixture.scalar::<i64>("SELECT COUNT(*) FROM sessions");
+    let start = HumanCommand::StartTask {
+        operation_id: "no-original-start".into(),
+        task_id: task_id.clone(),
+        expected_version: selected.version.unwrap(),
+    };
+    let refused = workflow::execute(&fixture.store, &start).unwrap_err();
+    assert!(refused.to_string().contains("Original folder"), "{refused}");
     let error = make_ready(&fixture, &task_id, selected.version.unwrap()).unwrap_err();
     assert!(
         error.to_string().contains("Authorize write access"),
@@ -42948,6 +43364,11 @@ fn taskdeck_original_queue_holds_on_drift_after_acceptance() {
 }
 
 #[test]
+fn task_end_original_keeps_edits_and_blocks_unreviewed_handoff() {
+    exercise_original_queue_handoff(OriginalHandoff::Ended);
+}
+
+#[test]
 fn taskdeck_cancelled_original_cannot_pass_unreviewed_changes_to_next_task() {
     exercise_original_queue_handoff(OriginalHandoff::Cancelled);
 }
@@ -42993,6 +43414,7 @@ enum OriginalHandoff {
     Parallel,
     Changed,
     Cancelled,
+    Ended,
 }
 
 fn exercise_original_queue_handoff(handoff: OriginalHandoff) {
@@ -43097,6 +43519,31 @@ fn exercise_original_queue_handoff(handoff: OriginalHandoff) {
         prepared.detail["queued_checkout_operation_id"],
         approval.operation_id
     );
+    if matches!(handoff, OriginalHandoff::Accepted) {
+        use std::os::unix::fs::MetadataExt;
+        let folder = repository.canonicalize().unwrap();
+        let meta = folder.metadata().unwrap();
+        fixture.execute(
+            "INSERT INTO chats(id,epoch,title,folder,folder_key,boot,state,reason)
+             VALUES('overlap','epoch','Private',?1,?2,'boot','held','Waiting for child exit')",
+            params![
+                folder.to_string_lossy(),
+                format!("{}:{}", meta.dev(), meta.ino())
+            ],
+        );
+        assert!(
+            claim().is_none(),
+            "a held chat must keep the Original folder reserved"
+        );
+        fixture.assert_scalar(
+            &format!(
+                "SELECT count(*) FROM claims WHERE task_id='{}'",
+                first.entity_id
+            ),
+            0_i64,
+        );
+        fixture.execute("UPDATE chats SET state='closed' WHERE id='overlap'", []);
+    }
     let plan = claim().unwrap();
     assert_eq!(plan.task_id, first.entity_id);
     assert!(claim().is_none());
@@ -43145,7 +43592,26 @@ fn exercise_original_queue_handoff(handoff: OriginalHandoff) {
         1_i64,
     );
     let finished = chrono::Utc::now().to_rfc3339();
-    if matches!(handoff, OriginalHandoff::Cancelled) {
+    if matches!(handoff, OriginalHandoff::Ended) {
+        let app = single_agent_application(&fixture);
+        std::fs::write(repository.join("fixture.txt"), b"operator edit").unwrap();
+        let review = task_end_record(&fixture, &first.entity_id);
+        assert!(review.original && review.reason.contains("Original folder"));
+        assert_eq!(review.workspace_count, 1);
+        app.execute_human_command(&HumanCommand::EndTask {
+            operation_id: "end-original".into(),
+            task_id: first.entity_id.clone(),
+            expected_version: review.version,
+            review_key: review.review_key,
+            choice: agentpane::domain::EndChoice::Keep,
+        })
+        .unwrap();
+        assert_eq!(app.coordinator_tick().unwrap()["action"], "task.ended");
+        assert_eq!(
+            std::fs::read(repository.join("fixture.txt")).unwrap(),
+            b"operator edit"
+        );
+    } else if matches!(handoff, OriginalHandoff::Cancelled) {
         fixture
             .connection()
             .execute_batch(&format!(
@@ -43185,6 +43651,11 @@ fn exercise_original_queue_handoff(handoff: OriginalHandoff) {
                 plan.attempt_id, first.entity_id,
             ))
             .unwrap();
+    }
+    if matches!(handoff, OriginalHandoff::Accepted) {
+        let accepted = task_end_record(&fixture, &first.entity_id);
+        assert_eq!(accepted.phase, agentpane::domain::EndPhase::Unavailable);
+        assert!(accepted.review_key.is_empty());
     }
     if let Some(additional) = parallel {
         assert!(
@@ -47446,7 +47917,7 @@ fn trusted_checkout_authorization_refuses_alias_retarget_policy_and_mode_drift()
     assert!(!current.checkout_authorized && current.checkout_scope.is_none());
     let reason = current.checkout_authorization_reason.unwrap();
     assert!(
-        reason.contains("Agent permissions changed") && reason.contains("Prepare and queue"),
+        reason.contains("Agent permissions changed") && reason.contains("Queue task"),
         "{reason}"
     );
     let error = workflow::execute(&fixture.store, &changed_root).unwrap_err();
@@ -48405,7 +48876,7 @@ fn single_agent_selection_admission_and_profiles_are_exact() {
         .unwrap_err()
         .to_string();
     assert!(
-        error.contains("needs an access check") && error.contains("Prepare and queue"),
+        error.contains("needs an access check") && error.contains("Queue task"),
         "{error}"
     );
     let pending = workflow_command(&fixture, serde_json::json!({
@@ -48660,6 +49131,18 @@ fn single_agent_presets_recipe_definitions_and_draft_schedule_are_idempotent() {
         schedule["execution_authorization_reason"],
         "Automatic recipe execution has been retired. Schedules create drafts only."
     );
+    let implicit: HumanCommand = serde_json::from_value(serde_json::json!({
+        "kind":"upsert_single_agent_recipe","operation_id":"recipe-use-request",
+        "project_id":setup.project_id,"recipe_id":null,"expected_version":null,
+        "recipe":{"name":"Summary","title":"Summarize","description":"List changes",
+            "priority":0,"selection":{"family":"single_agent","profile_revision_id":setup.profile_revision_id,
+                "execution_config_revision_id":setup.config_id}}
+    })).unwrap();
+    workflow::execute(&fixture.store, &implicit).unwrap();
+    fixture.assert_scalar(
+        "SELECT acceptance_criteria_json FROM task_recipe_revisions WHERE title='Summarize'",
+        r#"["List changes"]"#.to_owned(),
+    );
 }
 
 fn schedule_reader_recipe(
@@ -48899,9 +49382,49 @@ fn schedule_comparison_lineage_retains_claimed_grant_after_renewal_without_inven
     );
     fixture.execute("UPDATE task_recipes SET name='Current renamed recipe'", []);
     let tomorrow = chrono::Utc::now() + chrono::Duration::days(1);
-    agentpane::recipes::scheduled_intake_tick(&fixture.store, tomorrow, chrono::Utc::now())
-        .unwrap();
+    assert_eq!(
+        agentpane::recipes::scheduled_intake_tick(&fixture.store, tomorrow, chrono::Utc::now())
+            .unwrap(),
+        0
+    );
     fixture.assert_scalar::<i64>("SELECT count(*) FROM recipe_schedule_fires WHERE outcome='held' AND task_id IS NULL AND attempt_id IS NULL", 0);
+    let paused = workflow::execute(
+        &fixture.store,
+        &HumanCommand::PauseRecipeSchedule {
+            operation_id: "pause-historical".into(),
+            project_id: project.clone(),
+            schedule_id: schedule.clone(),
+            expected_version: 2,
+        },
+    )
+    .unwrap();
+    for command in [
+        HumanCommand::ResumeRecipeSchedule {
+            operation_id: "resume-historical".into(),
+            project_id: project.clone(),
+            schedule_id: schedule.clone(),
+            expected_version: paused.version.unwrap(),
+        },
+        HumanCommand::UpsertRecipeSchedule {
+            operation_id: "edit-historical".into(),
+            project_id: project.clone(),
+            schedule_id: Some(schedule.clone()),
+            expected_version: paused.version,
+            name: "Edited".into(),
+            recipe_revision_id: revision.clone(),
+            cadence: "weekly".into(),
+            anchor_utc: "2030-01-01T00:00:00Z".into(),
+        },
+    ] {
+        assert!(workflow::execute(&fixture.store, &command)
+            .unwrap_err()
+            .to_string()
+            .contains("retired"));
+    }
+    fixture.assert_scalar(
+        "SELECT active_authorization_id FROM recipe_schedules WHERE paused=1",
+        grant.clone(),
+    );
     let (after, after_rows) = read();
     assert_eq!(before.total_selected_units, after.total_selected_units);
     let run = after_rows
@@ -52223,14 +52746,22 @@ fn single_agent_new_task_resolves_the_default_only_at_creation() {
     assert!(blocked.to_string().contains("Project setup"));
     seed_synthetic_installed_project(&fixture, &setup.project_id, &repository, Provider::Codex);
     seed_project_checks(&fixture, &setup.project_id);
+    let omitted = serde_json::json!({
+        "kind":"create_task","operation_id":"missing-trip-criteria","project_id":setup.project_id,
+        "title":"Draft","description":"Keep the request","priority":0
+    });
+    assert!(workflow_command(&fixture, omitted)
+        .unwrap_err()
+        .to_string()
+        .contains("acceptance criteria"));
     let trip = create("create-trip-default", serde_json::Value::Null).unwrap();
     assert_eq!(trip.detail["family"], "trip");
     fixture.assert_scalar(
         &format!(
-            "SELECT COUNT(*) FROM task_workflow_selections WHERE task_id='{}'",
+            "SELECT family||':'||workspace_mode FROM task_workflow_selections WHERE task_id='{}'",
             trip.entity_id
         ),
-        0_i64,
+        "trip:isolated_worktree".to_owned(),
     );
     workflow_command(&fixture, serde_json::json!({
         "kind":"set_project_workflow_default","operation_id":"default-single","project_id":setup.project_id,
@@ -52260,13 +52791,44 @@ fn single_agent_new_task_resolves_the_default_only_at_creation() {
         ),
         "single_agent:draft".to_owned(),
     );
+    let fallback = workflow_command(
+        &fixture,
+        serde_json::json!({
+            "kind":"create_task","operation_id":"use-title","project_id":setup.project_id,
+            "title":"Inspect the build","description":" ","priority":0,
+            "selection":{"family":"single_agent","execution_config_revision_id":setup.config_id,
+                "profile_revision_id":setup.profile_revision_id}
+        }),
+    )
+    .unwrap();
+    let criteria = format!(
+        "SELECT acceptance_criteria_json FROM tasks WHERE id='{}'",
+        fallback.entity_id
+    );
+    fixture.assert_scalar(&criteria, r#"["Inspect the build"]"#.to_owned());
+    workflow::execute(
+        &fixture.store,
+        &HumanCommand::UpdateTask {
+            operation_id: "use-edited-request".into(),
+            task_id: fallback.entity_id,
+            expected_version: fallback.version.unwrap(),
+            title: "Inspect the build".into(),
+            description: "List warnings".into(),
+            acceptance_criteria: vec![],
+            priority: 0,
+            manual_order: 0,
+            role_overrides: serde_json::Value::Null,
+        },
+    )
+    .unwrap();
+    fixture.assert_scalar(&criteria, r#"["List warnings"]"#.to_owned());
     // The earlier draft keeps the family it was created with.
     fixture.assert_scalar(
         &format!(
-            "SELECT COUNT(*) FROM task_workflow_selections WHERE task_id='{}'",
+            "SELECT family||':'||workspace_mode FROM task_workflow_selections WHERE task_id='{}'",
             trip.entity_id
         ),
-        0_i64,
+        "trip:isolated_worktree".to_owned(),
     );
 }
 
@@ -55795,7 +56357,12 @@ fn mb14_stale_exit_cannot_mutate_reserved_or_running_replacement_generation() {
 }
 
 /// Tables read directly or through helper decisions by `workflow::state`.
-const STATE_PROJECTED_TABLES: [&str; 109] = [
+const STATE_PROJECTED_TABLES: [&str; 114] = [
+    "chat_settings",
+    "chats",
+    "ideas",
+    "task_ends",
+    "task_start_requests",
     "project_run_controls",
     "automatic_task_starts",
     "task_access_grants",
@@ -55907,7 +56474,9 @@ const STATE_PROJECTED_TABLES: [&str; 109] = [
     "workspaces",
 ];
 
-const STATE_UNPROJECTED_TABLES: [&str; 21] = [
+const STATE_UNPROJECTED_TABLES: [&str; 23] = [
+    "chat_members",
+    "chat_output",
     "check_processes",
     "cmux_attachment_routes",
     "cmux_task_workspaces",
@@ -55962,6 +56531,13 @@ const KNOWLEDGE_CURSOR_TABLES: [(&str, &str, bool, bool); 7] = [
 
 fn state_untracked_columns(table: &str) -> &'static [&'static str] {
     match table {
+        "chats" => &[
+            "used_bytes",
+            "frame_count",
+            "dropped_bytes",
+            "gaps",
+            "recording_revision",
+        ],
         "input_leases" => &["expires_at", "updated_at"],
         "project_memory" => &["project_id"],
         "session_processes" => &["last_seen_at"],
@@ -69087,7 +69663,11 @@ fn missing_checks_replan_preserves_the_reviewed_candidate_and_requires_new_appro
 }
 
 #[test]
-fn terminal_replan_stages_a_fresh_planning_child_once_without_materializing() {
+fn terminal_replan_stages_a_fresh_planning_child_once_without_materializing() -> anyhow::Result<()>
+{
+    use agentpane::domain::{ContinuationActionKind, EndChoice, EndPhase};
+    use std::os::unix::process::{CommandExt, ExitStatusExt};
+
     let (fixture, paths, plan, task, candidate_hash) =
         terminal_replan_fixture("terminal-replan-staging");
     let app = Application::new(
@@ -69163,6 +69743,45 @@ fn terminal_replan_stages_a_fresh_planning_child_once_without_materializing() {
             "{case}"
         );
     }
+
+    // Keep the parent Manager alive in its own group through staging and a graceful retry.
+    let mut manager = Command::new("/bin/sh")
+        .args(["-c", "trap '' INT; exec /bin/cat"])
+        .process_group(0)
+        .stdin(std::process::Stdio::piped())
+        .spawn()?;
+    let process = test_process_identity(manager.id());
+    assert_eq!(process.process_group_id, manager.id() as i32);
+    let identity = serde_json::to_string(&process)?;
+    let anchor = ProcessGenerationAnchor {
+        pid: process.pid,
+        process_group_id: process.process_group_id,
+        native_start_marker: process.native_start_marker.clone(),
+        boot_identity: agentpane::supervisor::system_boot_identity()?,
+    };
+    fixture.execute(
+        "UPDATE role_generations SET status='running' WHERE id='g-manager'",
+        [],
+    );
+    fixture.execute(
+        "UPDATE sessions SET status='running',launch_state='started',exit_json=NULL,capture_state='capturing',
+             process_identity_json=?1,recovery_root_pid=?2,recovery_process_group_id=?3,
+             recovery_anchor_json=?4,launch_boot_identity=?5 WHERE id='s-manager'",
+        params![identity, process.pid, process.process_group_id, serde_json::to_string(&anchor)?, anchor.boot_identity],
+    );
+    fixture.store.record_session_process(
+        "s-manager",
+        "e",
+        &identity,
+        process.pid,
+        &process.native_start_marker,
+        process.process_group_id,
+        std::process::id(),
+    )?;
+    fixture.execute(
+        "UPDATE sessions SET launch_boot_identity=?1 WHERE id='s-reviewer'",
+        [m4a_prior_boot_identity()],
+    );
 
     let command = terminal_replan_command(
         &fixture,
@@ -69265,8 +69884,221 @@ fn terminal_replan_stages_a_fresh_planning_child_once_without_materializing() {
         "{error}"
     );
     fixture.assert_scalar::<String>(lineage, "1:1".into());
+
+    let review = task_end_record(&fixture, &task);
+    assert_eq!(review.attempt_id.as_deref(), Some(child.as_str()));
+    app.execute_human_command(&HumanCommand::EndTask {
+        operation_id: "end-staged-replan".into(),
+        task_id: task.clone(),
+        expected_version: review.version,
+        review_key: review.review_key,
+        choice: EndChoice::Keep,
+    })?;
+    fixture.store.mark_interrupt_requested("s-manager")?;
+    let requested = (chrono::Utc::now() - chrono::Duration::minutes(1)).to_rfc3339();
+    let set_request = "UPDATE sessions SET interrupt_requested_at=?1 WHERE id='s-manager'";
+    fixture.execute(set_request, [&requested]);
+    assert_eq!(app.coordinator_tick()?["action"], "task.end_held");
+
+    // Compare the same process under a different stop request with the recorded deadline.
+    fixture.execute(set_request, [chrono::Utc::now().to_rfc3339()]);
+    let changed = workflow::state(&fixture.store)?;
+    fixture.execute(set_request, [&requested]);
+    let state = workflow::state(&fixture.store)?;
+    let held = state
+        .task_end
+        .iter()
+        .find(|end| end.task_id == task)
+        .unwrap();
+    assert_eq!(held.phase, EndPhase::Held);
+    assert_eq!(held.attempt_id.as_deref(), Some(child.as_str()));
+    let current = state.tasks.iter().find(|row| row.id == task).unwrap();
+    assert_eq!(current.active_attempt.as_ref().unwrap()["id"], child);
+    assert_eq!(current.version, held.version);
+    let session = state
+        .active_sessions
+        .iter()
+        .find(|s| s["id"] == "s-manager")
+        .unwrap();
+    assert_eq!(session["attempt_id"], parent);
+    let record = state
+        .recovery
+        .iter()
+        .find(|r| r["session_id"] == "s-manager" && r["detail"]["kind"] == "graceful_stop_deadline")
+        .unwrap();
+    assert_eq!(record["attempt_id"], parent);
+    assert_eq!(record["detail"]["exact_process_live"], true);
+    let recovery_id = record["id"].as_str().unwrap();
+    let notice_id = format!("recovery_record:{recovery_id}");
+    let notice = state
+        .attention
+        .iter()
+        .find(|item| item.id == notice_id)
+        .unwrap();
+    assert_eq!(notice.category, AttentionCategory::Recovery);
+    assert_eq!(notice.title, "Manager did not stop in time");
+    assert_eq!(notice.task_title.as_ref(), Some(&current.title));
+    assert_eq!(notice.role, Some(RoleKind::Manager));
+    assert_eq!(notice.action.kind, AttentionActionKind::ResolveIssue);
+    assert_eq!(notice.action.label, "Resolve issue");
+    assert!(notice.reason.contains("Decisions to review stop options"));
+    assert!(notice.reason.contains("retry End"));
+    assert!(notice.details.is_none() && notice.held_tasks.is_empty());
+    assert_eq!(
+        notice.target,
+        Some(AttentionTarget::RecoveryRecord {
+            project_id: current.project_id.clone(),
+            task_id: task.clone(),
+            attempt_id: parent.clone(),
+            recovery_id: recovery_id.to_owned(),
+        })
+    );
+    let route = state
+        .task_actions
+        .iter()
+        .find(|route| route.task_id == task)
+        .unwrap();
+    assert_eq!(route.item_id, notice.id);
+    assert_eq!(route.action, notice.action);
+    assert_eq!(
+        current.progress.as_ref().unwrap().next_target,
+        notice.target
+    );
+    assert!(!state.attention.iter().any(|item| matches!(
+        item.id.as_str(),
+        "continuation:retry_graceful_stop:s-manager"
+            | "continuation:force_stop_exact_process:s-manager"
+    )));
+
+    let read_only = changed
+        .attention
+        .iter()
+        .find(|item| item.id == notice_id)
+        .unwrap();
+    assert!(read_only.target.is_none());
+    assert!(read_only
+        .details
+        .as_deref()
+        .unwrap()
+        .contains(parent.as_str()));
+    assert!(!changed
+        .task_actions
+        .iter()
+        .any(|route| route.item_ids.contains(&notice_id)));
+    assert!(!changed.continuation_actions.iter().any(|action| {
+        action.enabled
+            && action.binding["recovery_id"] == recovery_id
+            && matches!(
+                action.kind,
+                ContinuationActionKind::RetryGracefulStop
+                    | ContinuationActionKind::ForceStopExactProcess
+            )
+    }));
+
+    let stop = |kind: &str, op: &str| {
+        let action = state
+            .continuation_actions
+            .iter()
+            .find(|a| a.enabled && a.operation == kind && a.binding["recovery_id"] == record["id"])
+            .unwrap();
+        let binding = &action.binding;
+        assert_eq!(
+            *binding,
+            serde_json::json!({
+                "task_id":task,"attempt_id":parent,"session_id":"s-manager","role_generation_id":"g-manager",
+                "transcript_epoch":"e","process_identity":process,"interrupt_requested_at":requested,
+                "recovery_id":record["id"],
+            })
+        );
+        serde_json::json!({
+            "kind":kind,"operation_id":op,"task_id":binding["task_id"],"expected_version":held.version,
+            "session_id":binding["session_id"],"role_generation_id":binding["role_generation_id"],
+            "transcript_epoch":binding["transcript_epoch"],"process_identity":binding["process_identity"],
+        })
+    };
+    let mut stale = stop("force_stop_exact_process", "stale-manager");
+    stale["transcript_epoch"] = "replaced".into();
+    let refusal = app
+        .execute_human_command(&serde_json::from_value(stale)?)
+        .unwrap_err();
+    assert!(refusal.to_string().contains("binding is stale"));
+    assert!(manager.try_wait()?.is_none());
+    let retry = serde_json::from_value(stop("retry_graceful_stop", "retry-manager"))?;
+    assert_eq!(
+        app.execute_human_command(&retry)?.state,
+        "graceful_stop_retried"
+    );
+    assert!(recovery::verify_session_quiescent(&fixture.store, "s-manager").is_err());
+    let claim_state =
+        format!("SELECT state FROM claims WHERE task_id='{task}' AND attempt_id='{parent}'");
+    fixture.assert_scalar::<String>(&claim_state, "running".into());
+    let force = serde_json::from_value(stop("force_stop_exact_process", "stop-manager"))?;
+    let result = app.execute_human_command(&force)?;
+    assert_eq!(result.state, "force_stop_requested");
+    assert_eq!(result.entity_id, "s-manager");
+    assert_eq!(result.version, Some(held.version));
+    assert_eq!(manager.wait()?.signal(), Some(libc::SIGKILL));
+    fixture.assert_scalar::<String>(&claim_state, "running".into());
+    recovery::verify_session_quiescent(&fixture.store, "s-manager")?;
+    assert!(fixture.store.update_session_exit(
+        "s-manager",
+        "e",
+        &identity,
+        r#"{"process_group_quiescent":true}"#
+    )?);
+    assert!(fixture
+        .store
+        .mark_capture_complete("s-manager", "e", &identity, None)?);
+    assert_eq!(
+        app.execute_human_command(&force)?.state,
+        "force_stop_requested"
+    );
+    fixture.assert_scalar::<String>(&claim_state, "running".into());
+    let stopped = workflow::state(&fixture.store)?;
+    assert!(!stopped
+        .attention
+        .iter()
+        .any(|item| item.id == notice_id && item.target.is_some()));
+    assert!(!stopped.continuation_actions.iter().any(|action| {
+        action.enabled
+            && action.binding["session_id"] == "s-manager"
+            && matches!(
+                action.kind,
+                ContinuationActionKind::ExactResume
+                    | ContinuationActionKind::FreshAccountedRetry
+                    | ContinuationActionKind::RetryGracefulStop
+                    | ContinuationActionKind::ForceStopExactProcess
+            )
+    }));
+    let held = stopped
+        .task_end
+        .into_iter()
+        .find(|end| end.task_id == task)
+        .unwrap();
+    app.execute_human_command(&HumanCommand::RetryEndTask {
+        operation_id: "retry-end-staged-replan".into(),
+        task_id: task.clone(),
+        expected_version: held.version,
+        review_key: held.review_key,
+        end_id: held.end_id.unwrap(),
+    })?;
+    let settled = app.coordinator_tick()?;
+    let ended = task_end_record(&fixture, &task);
+    assert_eq!(settled["action"], "task.ended", "{}", ended.reason);
+    assert_eq!(ended.phase, EndPhase::Ended);
+    fixture.assert_scalar::<String>(&claim_state, "cancelled".into());
+    fixture.assert_scalar::<i64>(&format!(
+        "SELECT count(*) FROM rework_intents i JOIN attempts a ON a.id=i.new_attempt_id
+         WHERE i.parent_attempt_id='{parent}' AND a.id='{child}' AND i.state='cancelled' AND a.status='cancelled'
+           AND NOT EXISTS(SELECT 1 FROM role_generations WHERE attempt_id=a.id)
+           AND NOT EXISTS(SELECT 1 FROM workspaces WHERE attempt_id=a.id)
+           AND NOT EXISTS(SELECT 1 FROM resume_invocations WHERE session_id='s-manager')
+           AND NOT EXISTS(SELECT 1 FROM restart_candidates WHERE task_id='{task}')"
+    ), 1);
+    assert!(!destination.exists());
     drop(app);
     let _ = std::fs::remove_dir_all(paths.socket_dir);
+    Ok(())
 }
 
 #[test]
@@ -69697,6 +70529,36 @@ fn terminal_replan_refuses_unauthorized_guidance_before_claim_transfer() {
             HELD_REWORK_CHILD,
             format!("recovery_required:needs_recovery:{}:0:111", plan.attempt_id),
         );
+        if case == "unapproved" {
+            let review = task_end_record(&fixture, &task);
+            app.execute_human_command(&HumanCommand::EndTask {
+                operation_id: "end-failed-rework".into(),
+                task_id: task.clone(),
+                expected_version: review.version,
+                review_key: review.review_key,
+                choice: agentpane::domain::EndChoice::Keep,
+            })
+            .unwrap();
+            assert_eq!(app.coordinator_tick().unwrap()["action"], "task.end_held");
+            fixture.assert_scalar::<String>("SELECT state FROM claims", "running".into());
+            fixture.execute(
+                "UPDATE sessions SET launch_boot_identity=?1",
+                [m4a_prior_boot_identity()],
+            );
+            let held = task_end_record(&fixture, &task);
+            app.execute_human_command(&HumanCommand::RetryEndTask {
+                operation_id: "retry-failed-rework".into(),
+                task_id: task.clone(),
+                expected_version: held.version,
+                review_key: held.review_key,
+                end_id: held.end_id.unwrap(),
+            })
+            .unwrap();
+            assert_eq!(app.coordinator_tick().unwrap()["action"], "task.ended");
+            fixture.assert_scalar::<String>("SELECT state FROM claims", "cancelled".into());
+            fixture.assert_scalar::<String>("SELECT state FROM rework_intents", "cancelled".into());
+            assert!(plan.workspace_path.exists());
+        }
         drop(app);
         let _ = std::fs::remove_dir_all(paths.socket_dir);
     }
@@ -70203,9 +71065,8 @@ fn exercise_main_frozen_candidate(check_acceptance: bool) {
         "UPDATE tasks SET lifecycle='backlog' WHERE id=?1",
         params![task],
     );
-    fixture.execute("INSERT INTO task_workflow_selections(task_id,family,check_ids_json,selection_revision,
-        selection_hash,admission_state,workspace_mode,created_at,updated_at)
-        VALUES(?1,'trip','[]',1,'main-check-selection','draft','main_checkout','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')",
+    fixture.execute("UPDATE task_workflow_selections SET workspace_mode='main_checkout',selection_hash='main-check-selection'
+        WHERE task_id=?1 AND family='trip'",
         params![task]);
     let scope = workflow::state(&fixture.store)
         .unwrap()
@@ -70713,9 +71574,8 @@ fn main_checkout_trip_preparation_preserves_guidance_metadata_and_frozen_policy(
     );
     let version = fixture.scalar::<i64>(&format!("SELECT version FROM tasks WHERE id='{task}'"));
     // No native Main proof is supplied by this preparation fixture.
-    fixture.execute("INSERT INTO task_workflow_selections(task_id,family,check_ids_json,selection_revision,
-        selection_hash,admission_state,workspace_mode,created_at,updated_at)
-        VALUES(?1,'trip','[]',1,'main-selection','draft','main_checkout','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')",
+    fixture.execute("UPDATE task_workflow_selections SET workspace_mode='main_checkout',selection_hash='main-selection'
+        WHERE task_id=?1 AND family='trip'",
         params![task]);
     let scope = workflow::state(&fixture.store)
         .unwrap()
@@ -73024,6 +73884,19 @@ fn prepare_single_agent_does_not_refresh_a_stale_admission() {
         "UPDATE tasks SET version=version+1 WHERE id=?1",
         params![task],
     );
+    let refused = workflow::execute(
+        &fixture.store,
+        &HumanCommand::StartTask {
+            operation_id: "start-stale-admission".into(),
+            task_id: task.clone(),
+            expected_version: admitted_version + 1,
+        },
+    )
+    .unwrap_err();
+    assert!(
+        refused.to_string().contains("changed after Queue task"),
+        "{refused}"
+    );
     fixture.execute(
         "UPDATE projects SET queue_paused=1 WHERE id=?1",
         params![setup.project_id],
@@ -73675,7 +74548,7 @@ fn copying_project_defaults_restores_empty_draft_roles_without_admitting_work() 
     fixture.execute("DELETE FROM role_settings WHERE task_id=?1", params![draft]);
     let blocked = serde_json::to_string(&workflow::state(&fixture.store).unwrap()).unwrap();
     assert!(blocked.contains("0 of six team members are set"));
-    assert!(blocked.contains("choose a team preset and select Prepare and queue"));
+    assert!(blocked.contains("choose a team preset and select Queue task"));
     let defaults = workflow::state(&fixture.store)
         .unwrap()
         .projects
@@ -75746,8 +76619,19 @@ fn restore_keeps_dispatched_and_completed_switch_history() {
 }
 
 #[test]
-fn dispatched_switch_releases_its_coordinator_failure_hold() {
+fn dispatched_switch_releases_its_coordinator_failure_hold() -> anyhow::Result<()> {
+    use agentpane::domain::{EndChoice, EndPhase};
+
     let fixture = Fixture::new("dispatched-switch-hold");
+    let paths = instance_paths(&fixture);
+    let project = add_project(&fixture, fixture.repository("repo"), "ending-project");
+    let ending = create_task(&fixture, &project, "ending-task", 1);
+    let plan = claim(&fixture, paths.artifacts.clone());
+    let checkout = workspace::inspect(&plan.workspace_path)?;
+    assert_eq!(plan.task_id, ending);
+    assert_eq!(checkout.root, plan.workspace_path);
+    assert_eq!(checkout.identity, plan.repository_identity);
+
     seed_attempt(&fixture, "awaiting_plan_approval");
     seed_session(
         &fixture,
@@ -75770,12 +76654,53 @@ fn dispatched_switch_releases_its_coordinator_failure_hold() {
                 '{\"kind\":\"coordinator_failure\",\"operation\":\"role_switch\",\"causal_identity\":{\"switch_intent_id\":\"settled-switch\"}}',
                 '2026-01-01','2026-01-01');",
     );
-    let app = Application::new(
-        instance_paths(&fixture),
-        fixture.store.clone(),
-        std::env::current_exe().unwrap(),
-    )
-    .unwrap();
+    let app = Application::new(paths, fixture.store.clone(), std::env::current_exe()?)?;
+
+    // End cancels the oldest switch, but an open cmux workspace still holds its task.
+    seed_session(
+        &fixture,
+        &plan.attempt_id,
+        "explorer",
+        "ending-role",
+        "ending-session",
+        "exited",
+    );
+    fixture.execute(
+        "UPDATE sessions SET launch_boot_identity=?1 WHERE id='ending-session'",
+        [m4a_prior_boot_identity()],
+    );
+    fixture.execute_batch(
+        "UPDATE role_generations SET status='replaced' WHERE id='ending-role';
+         INSERT INTO switch_intents(id,attempt_id,role,old_generation_id,requested_settings_revision,handoff_json,state,created_at,updated_at)
+         SELECT 'ending-switch',attempt_id,role,id,2,'{}','ready_for_dispatch','2024-01-01','2024-01-01'
+         FROM role_generations WHERE id='ending-role';
+         INSERT INTO recovery_records(id,attempt_id,state,detail_json,created_at,updated_at)
+         SELECT 'ending-failure',attempt_id,'attention_required',
+                '{\"kind\":\"coordinator_failure\",\"operation\":\"role_switch\",\"causal_identity\":{\"switch_intent_id\":\"ending-switch\"}}',
+                created_at,updated_at FROM switch_intents WHERE id='ending-switch';",
+    );
+    fixture.execute(
+        "INSERT INTO cmux_task_workspaces(id,service_boot_id,task_id,generation,workspace_id,state,created_at,updated_at)
+         VALUES('terminal',?1,?2,1,'workspace','open','2024-01-01','2024-01-01')",
+        params![app.service_boot_id(), ending],
+    );
+    let review = task_end_record(&fixture, &ending);
+    app.execute_human_command(&HumanCommand::EndTask {
+        operation_id: "end-switch".into(),
+        task_id: ending.clone(),
+        expected_version: review.version,
+        review_key: review.review_key,
+        choice: EndChoice::Keep,
+    })?;
+    assert_eq!(app.coordinator_tick()?["action"], "task.end_held");
+    let held = task_end_record(&fixture, &ending);
+    assert_eq!(held.phase, EndPhase::Held);
+    assert!(held.reason.contains("cmux"), "{}", held.reason);
+    fixture.assert_scalar(
+        "SELECT state FROM switch_intents WHERE id='ending-switch'",
+        "cancelled".to_owned(),
+    );
+
     let released = agentpane::coordinator::tick(&app).unwrap();
     assert_eq!(
         released["action"], "coordinator_failure_released",
@@ -75796,6 +76721,22 @@ fn dispatched_switch_releases_its_coordinator_failure_hold() {
         "SELECT state FROM recovery_records WHERE id='historical-failure'",
         "attention_required".to_owned(),
     );
+    let end_failure = "SELECT state FROM recovery_records WHERE id='ending-failure'";
+    fixture.assert_scalar(end_failure, "attention_required".to_owned());
+    fixture.execute(
+        "UPDATE cmux_task_workspaces SET state='retired' WHERE id='terminal'",
+        [],
+    );
+    app.execute_human_command(&HumanCommand::RetryEndTask {
+        operation_id: "retry-end-switch".into(),
+        task_id: ending,
+        expected_version: held.version,
+        review_key: held.review_key,
+        end_id: held.end_id.unwrap(),
+    })?;
+    assert_eq!(app.coordinator_tick()?["action"], "task.ended");
+    fixture.assert_scalar(end_failure, "resolved_quiescent".to_owned());
+    Ok(())
 }
 
 #[test]
@@ -76731,6 +77672,896 @@ fn run_controls_count_unreported_writer_exits_and_failed_probe_settlement() -> a
 }
 
 #[test]
+fn ideas_aggregate_limit_preserves_readable_editable_state() -> anyhow::Result<()> {
+    let fixture = Fixture::new("ideas-size");
+    let save = |items: serde_json::Value| {
+        serde_json::json!({
+            "kind":"save_ideas","operation_id":uuid::Uuid::new_v4(),"ideas":items
+        })
+    };
+    for batch in 0..6 {
+        let items = (0..10).map(|_| serde_json::json!({
+            "id":uuid::Uuid::new_v4(),"expected_version":0,"title":"Large idea",
+            "description":"a".repeat(16_384),"priority":0,
+            "acceptance_criteria":vec!["b".repeat(2000);32],"project_id":null,"selection":null
+        })).collect::<Vec<_>>();
+        let result = workflow_command(&fixture, save(items.into()));
+        if batch == 5 {
+            assert!(result.unwrap_err().to_string().contains("4 MiB"));
+        } else {
+            result?;
+        }
+    }
+    let state = workflow::state(&fixture.store)?;
+    assert_eq!(state.ideas.len(), 50);
+    assert!(serde_json::to_vec(&state)?.len() < 16 * 1024 * 1024);
+    let id = &state.ideas[0].id;
+    workflow_command(
+        &fixture,
+        save(serde_json::json!([{
+            "id":id,"expected_version":1,"title":"Shortened","description":"","priority":0,
+            "acceptance_criteria":[],"project_id":null,"selection":null
+        }])),
+    )?;
+    assert!(workflow::state(&fixture.store)?
+        .ideas
+        .iter()
+        .any(|i| i.id == *id && i.version == 2));
+    Ok(())
+}
+
+#[test]
+fn ideas_batch_is_atomic_and_tombstones_survive_replay() -> anyhow::Result<()> {
+    use serde_json::json;
+    use uuid::Uuid;
+
+    let fixture = Fixture::new("ideas-batch");
+    let item = |title: &str| {
+        json!({
+            "id":Uuid::new_v4(),"expected_version":0,"title":title,"description":"",
+            "acceptance_criteria":[],"priority":0,"project_id":null,"selection":null
+        })
+    };
+    let save = |ideas: serde_json::Value| {
+        json!({
+            "kind":"save_ideas","operation_id":Uuid::new_v4(),"ideas":ideas
+        })
+    };
+    let mut first = item("First thought");
+    let mut second = item("Another thought");
+    let mut missing = first.clone();
+    missing.as_object_mut().unwrap().remove("selection");
+    assert!(serde_json::from_value::<agentpane::domain::IdeaInput>(missing).is_err());
+    let too_many = (0..101).map(|_| item("Next")).collect::<Vec<_>>();
+    assert!(workflow_command(&fixture, save(json!(too_many))).is_err());
+    assert!(workflow_command(&fixture, save(json!([first, first]))).is_err());
+    fixture.assert_scalar("SELECT count(*) FROM ideas", 0_i64);
+    let batch = save(json!([first, second]));
+    let saved = workflow_command(&fixture, batch.clone())?;
+    assert_eq!(saved.entity_kind, "ideas");
+    assert_eq!(saved.entity_id, saved.operation_id);
+    assert_eq!(saved.state, "saved");
+    assert_eq!(saved.version, Some(1));
+    assert_eq!(
+        saved.detail,
+        json!({"ideas":[
+            {"id":first["id"],"version":1},{"id":second["id"],"version":1}
+        ]})
+    );
+    let mut conflict = batch.clone();
+    conflict["ideas"][0]["title"] = "Changed".into();
+    assert!(workflow_command(&fixture, conflict).is_err());
+    first["expected_version"] = 1.into();
+    second["expected_version"] = 2.into();
+    assert!(workflow_command(&fixture, save(json!([first, second]))).is_err());
+    let state = workflow::state(&fixture.store)?;
+    assert_eq!(state.ideas.len(), 2);
+    assert!(state
+        .ideas
+        .iter()
+        .all(|idea| idea.version == 1 && idea.project_id.is_none() && idea.selection.is_none()));
+    assert!(state.tasks.is_empty());
+    fixture.assert_scalar(
+        "SELECT count(*) FROM audit_events WHERE detail_json LIKE '%First thought%'",
+        0_i64,
+    );
+    let updated = workflow_command(&fixture, save(json!([first])))?;
+    assert_eq!(updated.detail["ideas"][0]["version"], 2);
+    let delete = json!({"kind":"delete_idea","operation_id":Uuid::new_v4(),
+        "idea_id":first["id"],"expected_version":2});
+    let removed = workflow_command(&fixture, delete.clone())?;
+    assert_eq!(removed.entity_kind, "idea");
+    assert_eq!(removed.entity_id, first["id"].as_str().unwrap());
+    assert_eq!(removed.state, "deleted");
+    assert_eq!(removed.version, Some(3));
+    assert_eq!(workflow_command(&fixture, delete)?.version, removed.version);
+    assert!(workflow_command(&fixture, save(json!([batch["ideas"][0]]))).is_err());
+    let reopened = Store::open_current_readonly(&fixture.database)?;
+    let replay = workflow::execute_workflow_command(&reopened, &serde_json::from_value(batch)?)?;
+    assert_eq!(replay.detail, saved.detail);
+    let active = workflow::state(&reopened)?.ideas;
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0].title, "Another thought");
+    Ok(())
+}
+
+#[test]
+fn ideas_single_conversion_requires_exact_choices_and_an_explicit_start() -> anyhow::Result<()> {
+    use serde_json::json;
+    use uuid::Uuid;
+
+    let (fixture, repository) = task_access_fixture("ideas-writer");
+    let setup = admitted_single_agent_project_with(
+        &fixture,
+        &repository,
+        json!([{
+            "check_key":"review","command_kind":"exact_shell","shell_command":"test -f fixture.txt",
+            "cwd":".","timeout_seconds":30,"original_text":"Check the fixture"
+        }]),
+    );
+    let check: String = fixture.scalar("SELECT id FROM execution_verification_checks");
+    let app = single_agent_application(&fixture);
+    fixture.execute("UPDATE projects SET queue_paused=1", []);
+    let attempts: i64 = fixture.scalar("SELECT count(*) FROM attempts");
+    let id = Uuid::new_v4();
+    let save = |version: i64, selection: serde_json::Value| {
+        workflow_command(
+            &fixture,
+            json!({
+                "kind":"save_ideas","operation_id":Uuid::new_v4(),"ideas":[{
+                    "id":id,"expected_version":version,"project_id":setup.project_id,
+                    "title":"Review","description":"Review the change","priority":3,
+                    "acceptance_criteria":[],"selection":selection
+                }]
+            }),
+        )
+    };
+    let convert = |version: i64| {
+        json!({"kind":"convert_idea","operation_id":Uuid::new_v4(),
+        "idea_id":id,"expected_version":version})
+    };
+    use std::os::unix::fs::MetadataExt;
+    let folder = fixture.root.join("unrelated-chat");
+    std::fs::create_dir(&folder)?;
+    let folder = folder.canonicalize()?;
+    let meta = folder.metadata()?;
+    fixture.execute(
+        "INSERT INTO chats(id,epoch,title,folder,folder_key,boot,state,reason)
+        VALUES('unrelated','epoch','Personal',?1,?2,'boot','open','Recording')",
+        params![
+            folder.to_string_lossy(),
+            format!("{}:{}", meta.dev(), meta.ino())
+        ],
+    );
+    let before = committed_state_revision(&fixture.connection());
+    fixture.execute_batch(
+        "INSERT INTO chat_output(chat_id,offset,bytes) VALUES('unrelated',0,x'6162');
+        UPDATE chats SET used_bytes=2,frame_count=1 WHERE id='unrelated';",
+    );
+    assert_eq!(committed_state_revision(&fixture.connection()), before);
+    save(0, json!(null))?;
+    assert!(workflow_command(&fixture, convert(1)).is_err());
+    let mut selection =
+        json!({"family":"single_agent","execution_config_revision_id":setup.config_id});
+    save(1, selection.clone())?;
+    assert!(workflow_command(&fixture, convert(2)).is_err());
+    selection["profile_revision_id"] = "unknown".into();
+    assert!(save(2, selection.clone()).is_err());
+    selection["profile_revision_id"] = setup.profile_revision_id.clone().into();
+    selection["check_ids"] = json!([check]);
+    save(2, selection)?;
+    let state = workflow::state(&fixture.store)?;
+    assert_eq!(state.ideas[0].acceptance_criteria, ["Review the change"]);
+    assert!(workflow_command(&fixture, convert(2)).is_err());
+    let request = convert(3);
+    let task = workflow_command(&fixture, request.clone())?;
+    assert_eq!(task.entity_kind, "task");
+    assert_eq!(task.version, Some(2));
+    assert_eq!(task.state, "converted");
+    assert_eq!(task.detail, json!({"idea_id":id,"idea_version":3}));
+    assert_eq!(
+        workflow_command(&fixture, request)?.entity_id,
+        task.entity_id
+    );
+    assert!(workflow_command(&fixture, convert(3)).is_err());
+    let state = workflow::state(&fixture.store)?;
+    assert!(state.ideas.is_empty() && state.start_requests.is_empty());
+    fixture.assert_scalar(
+        "SELECT count(*) FROM tasks t JOIN ideas i ON i.converted_task_id=t.id
+         WHERE lifecycle='backlog' AND priority=3 AND json_extract(acceptance_criteria_json,'$[0]')='Review the change'",
+        1_i64,
+    );
+    assert!(app.scheduler.claim_next()?.is_none());
+    fixture.assert_scalar("SELECT count(*) FROM attempts", attempts);
+    fixture.execute(
+        "UPDATE execution_verification_checks SET id='missing' WHERE id=?1",
+        [&check],
+    );
+    assert!(make_ready(&fixture, &task.entity_id, task.version.unwrap())
+        .unwrap_err()
+        .to_string()
+        .contains("selected execution configuration"));
+    fixture.execute(
+        "UPDATE execution_verification_checks SET id=?1 WHERE id='missing'",
+        [&check],
+    );
+    fixture.execute(
+        "UPDATE chats SET paused=1,version=version+1 WHERE id='unrelated'",
+        [],
+    );
+    let paused = committed_state_revision(&fixture.connection());
+    fixture.execute(
+        "UPDATE chats SET dropped_bytes=dropped_bytes+4,gaps=1 WHERE id='unrelated'",
+        [],
+    );
+    assert_eq!(committed_state_revision(&fixture.connection()), paused);
+    app.execute_human_command(&HumanCommand::StartTask {
+        operation_id: Uuid::new_v4().to_string(),
+        task_id: task.entity_id.clone(),
+        expected_version: task.version.unwrap(),
+    })?;
+    assert_ne!(committed_state_revision(&fixture.connection()), paused);
+    assert_eq!(app.scheduler.claim_next()?.unwrap().task_id, task.entity_id);
+    assert!(app.scheduler.claim_next()?.is_none());
+    fixture.assert_scalar("SELECT count(*) FROM attempts", attempts + 1);
+    fixture.assert_scalar("SELECT count(*) FROM task_access_grants", 0_i64);
+    fixture.assert_scalar("SELECT count(*) FROM automatic_task_starts", 0_i64);
+    Ok(())
+}
+
+#[test]
+fn ideas_trip_conversion_rechecks_the_saved_team_without_defaulting() -> anyhow::Result<()> {
+    use serde_json::json;
+    use uuid::Uuid;
+
+    let fixture = Fixture::new("ideas-team");
+    let project = add_project(&fixture, fixture.repository("repo"), "ideas-team");
+    seed_project_checks(&fixture, &project);
+    let tasks: i64 = fixture.scalar("SELECT count(*) FROM tasks");
+    let attempts: i64 = fixture.scalar("SELECT count(*) FROM attempts");
+    let id = Uuid::new_v4();
+    let save = |version: i64, team: serde_json::Value| {
+        workflow_command(
+            &fixture,
+            json!({
+                "kind":"save_ideas","operation_id":Uuid::new_v4(),"ideas":[{
+                    "id":id,"expected_version":version,"project_id":project,
+                    "title":"Inspect","description":"","acceptance_criteria":["Verified"],"priority":0,
+                    "selection":{"family":"trip","trip_team":team}
+                }]
+            }),
+        )
+    };
+    let convert = |version: i64| {
+        workflow_command(
+            &fixture,
+            json!({
+                "kind":"convert_idea","operation_id":Uuid::new_v4(),"idea_id":id,"expected_version":version
+            }),
+        )
+    };
+    save(0, json!(null))?;
+    assert!(convert(1).is_err());
+    let team =
+        json!({"roles":roles(),"preset":{"id":Uuid::new_v4(),"name":"Review team","revision":2}});
+    let mut other = team.clone();
+    other["roles"]["manager"]["model"] = "another-model".into();
+    save(1, other)?;
+    assert!(convert(2).unwrap_err().to_string().contains("checked team"));
+    assert_eq!(workflow::state(&fixture.store)?.ideas[0].version, 2);
+    fixture.assert_scalar("SELECT count(*) FROM tasks", tasks);
+    save(2, team)?;
+    let task = convert(3)?;
+    fixture.assert_scalar(
+        &format!(
+            "SELECT json_extract(role_overrides_json,'$._preset.revision') FROM tasks
+                   WHERE id='{}' AND lifecycle='backlog'",
+            task.entity_id
+        ),
+        2_i64,
+    );
+    fixture.assert_scalar(
+        &format!(
+            "SELECT count(*) FROM role_settings WHERE task_id='{}'",
+            task.entity_id
+        ),
+        6_i64,
+    );
+    fixture.assert_scalar("SELECT count(*) FROM tasks", tasks + 1);
+    fixture.assert_scalar("SELECT count(*) FROM attempts", attempts);
+    fixture.assert_scalar("SELECT count(*) FROM task_access_grants", 0_i64);
+    Ok(())
+}
+
+fn task_end_record(fixture: &Fixture, task: &str) -> agentpane::domain::TaskEndDto {
+    workflow::state(&fixture.store)
+        .unwrap()
+        .task_end
+        .into_iter()
+        .find(|record| record.task_id == task)
+        .unwrap()
+}
+
+#[test]
+fn task_end_binds_dependents_and_redirects_only_to_an_unstarted_draft() -> anyhow::Result<()> {
+    use agentpane::domain::{EndChoice, EndPhase};
+    let (fixture, repository) = task_access_fixture("end-dependencies");
+    let setup = admitted_single_agent_project(&fixture, &repository);
+    let app = single_agent_application(&fixture);
+    fixture.execute("UPDATE projects SET queue_paused=1", []);
+    let (parent, _) = single_agent_task(&fixture, &setup);
+    let (child, version) = single_agent_task(&fixture, &setup);
+    let grant = app.execute_human_command(&task_access_command(&fixture, &parent, "end-grant"))?;
+    let end = |review_key| HumanCommand::EndTask {
+        operation_id: "end-parent".into(),
+        task_id: parent.clone(),
+        expected_version: grant.version.unwrap(),
+        review_key,
+        choice: EndChoice::StartOver,
+    };
+    let stale = task_end_record(&fixture, &parent);
+    let link = app.execute_human_command(&HumanCommand::AddDependency {
+        operation_id: "add-parent".into(),
+        task_id: child.clone(),
+        expected_version: version,
+        depends_on_task_id: parent.clone(),
+    })?;
+    assert!(app.execute_human_command(&end(stale.review_key)).is_err());
+    let start = app.execute_human_command(&HumanCommand::StartTask {
+        operation_id: "pending-child".into(),
+        task_id: child.clone(),
+        expected_version: link.version.unwrap(),
+    })?;
+    let review = task_end_record(&fixture, &parent);
+    assert_eq!(review.dependents.len(), 1);
+    assert_eq!(review.dependents[0].task_id, child);
+    assert!(!review.dependents[0].started);
+    let command = end(review.review_key);
+    let receipt = app.execute_human_command(&command)?;
+    assert_eq!(receipt.state, "end_requested");
+    assert_eq!(
+        receipt.detail,
+        serde_json::json!({"end_id":"end-parent","choice":"start_over"})
+    );
+    assert_eq!(receipt.version, Some(review.version + 1));
+    assert_eq!(task_end_record(&fixture, &parent).phase, EndPhase::Stopping);
+    assert!(app.scheduler.claim_next()?.is_none());
+    fixture.assert_scalar::<String>(
+        "SELECT state FROM task_access_grants WHERE id='end-grant'",
+        "revoked".into(),
+    );
+    recovery::reconcile_prior_boot(&fixture.store)?;
+    let held = task_end_record(&fixture, &parent);
+    assert_eq!(held.phase, EndPhase::Held);
+    assert!(held.draft_id.is_none());
+    assert_eq!(
+        app.execute_human_command(&command)?.version,
+        receipt.version
+    );
+    assert_eq!(task_end_record(&fixture, &parent).phase, EndPhase::Held);
+    let retry = HumanCommand::RetryEndTask {
+        operation_id: "retry-end".into(),
+        task_id: parent.clone(),
+        expected_version: held.version,
+        review_key: held.review_key,
+        end_id: held.end_id.unwrap(),
+    };
+    let retried = app.execute_human_command(&retry)?;
+    assert_eq!(retried.detail, receipt.detail);
+    assert_eq!(app.coordinator_tick()?["action"], "task.ended");
+    assert_eq!(app.execute_human_command(&retry)?.version, retried.version);
+    let ended = task_end_record(&fixture, &parent);
+    assert_eq!(ended.phase, EndPhase::Ended);
+    assert!(ended.review_key.is_empty());
+    let copy = ended.draft_id.unwrap();
+    assert_ne!(copy, parent);
+    let state = workflow::state(&fixture.store)?;
+    let draft = state.tasks.iter().find(|t| t.id == copy).unwrap();
+    assert_eq!(draft.lifecycle, "backlog");
+    assert_eq!(
+        draft
+            .workflow
+            .as_ref()
+            .unwrap()
+            .profile_revision_id
+            .as_deref(),
+        Some(setup.profile_revision_id.as_str())
+    );
+    assert!(draft.active_attempt.is_none());
+    assert_eq!(draft.task_access["state"], "available");
+    assert!(app.scheduler.claim_next()?.is_none());
+    assert!(workflow::task_activity(&fixture.store, &parent, None)?
+        .events
+        .iter()
+        .any(|event| event["event_code"] == "task.ended"));
+    let redirect = |from: &str, to: &str| HumanCommand::RedirectDependency {
+        operation_id: "redirect-child".into(),
+        task_id: child.clone(),
+        expected_version: start.version.unwrap(),
+        from_task_id: from.into(),
+        to_task_id: to.into(),
+    };
+    assert!(app
+        .execute_human_command(&redirect(&parent, &child))
+        .is_err());
+    assert!(app
+        .execute_human_command(&redirect("missing", &copy))
+        .is_err());
+    assert_eq!(task_end_record(&fixture, &parent).dependents.len(), 1);
+    let moved = app.execute_human_command(&redirect(&parent, &copy))?;
+    assert_eq!(moved.state, "dependency_redirected");
+    assert_eq!(
+        moved.detail,
+        serde_json::json!({"from_task_id":parent,"to_task_id":copy})
+    );
+    assert_eq!(moved.version, Some(start.version.unwrap() + 1));
+    let state = workflow::state(&fixture.store)?;
+    assert!(state.start_requests.is_empty());
+    let dependent = state.tasks.iter().find(|t| t.id == child).unwrap();
+    assert_eq!(dependent.lifecycle, "backlog");
+    assert_eq!(dependent.dependencies.len(), 1);
+    assert_eq!(dependent.dependencies[0]["task_id"], copy);
+    Ok(())
+}
+
+#[test]
+fn task_end_holds_missing_role_session_and_fences_late_dispatch() -> anyhow::Result<()> {
+    use agentpane::domain::{EndChoice, EndPhase};
+    let (fixture, repository) = task_access_fixture("end-role");
+    let setup = admitted_single_agent_project(&fixture, &repository);
+    let app = single_agent_application(&fixture);
+    let (task, version) = single_agent_task(&fixture, &setup);
+    app.execute_human_command(&HumanCommand::StartTask {
+        operation_id: "claim-role".into(),
+        task_id: task.clone(),
+        expected_version: version,
+    })?;
+    let plan = app.scheduler.claim_next()?.unwrap();
+    fixture.execute("INSERT INTO role_generations(id,attempt_id,role,provider,generation,config_revision,
+        status,authority_generation,created_at,updated_at) VALUES('missing-session',?1,'single_agent',
+        'codex',1,1,'running','generation','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')",
+        [&plan.attempt_id]);
+    let review = task_end_record(&fixture, &task);
+    assert!(app
+        .execute_human_command(&HumanCommand::RedirectDependency {
+            operation_id: "redirect-started".into(),
+            task_id: task.clone(),
+            expected_version: review.version,
+            from_task_id: "before".into(),
+            to_task_id: "after".into(),
+        })
+        .is_err());
+    app.execute_human_command(&HumanCommand::EndTask {
+        operation_id: "end-role".into(),
+        task_id: task.clone(),
+        expected_version: review.version,
+        review_key: review.review_key,
+        choice: EndChoice::StartOver,
+    })?;
+    assert_eq!(app.coordinator_tick()?["action"], "task.end_held");
+    let held = task_end_record(&fixture, &task);
+    assert_eq!(held.phase, EndPhase::Held);
+    assert!(held.draft_id.is_none());
+    assert!(held.reason.contains("role"));
+    assert!(fixture
+        .connection()
+        .execute(
+            "INSERT INTO launch_permits(id,attempt_id,role,settings_revision,state,created_at)
+         VALUES('late',?1,'single_agent',1,'issued','2026-01-01T00:00:00Z')",
+            [&plan.attempt_id]
+        )
+        .is_err());
+    fixture.assert_scalar::<String>(
+        &format!(
+            "SELECT state FROM claims WHERE attempt_id='{}'",
+            plan.attempt_id
+        ),
+        "running".into(),
+    );
+    Ok(())
+}
+
+#[test]
+fn task_end_verifies_same_boot_check_output_and_retains_the_claim_on_uncertainty(
+) -> anyhow::Result<()> {
+    use agentpane::domain::{EndChoice, EndPhase};
+    let (fixture, repository) = task_access_fixture("end-check");
+    let setup = admitted_single_agent_project(&fixture, &repository);
+    let app = single_agent_application(&fixture);
+    let (task, version) = single_agent_task(&fixture, &setup);
+    app.execute_human_command(&HumanCommand::StartTask {
+        operation_id: "before-end".into(),
+        task_id: task.clone(),
+        expected_version: version,
+    })?;
+    let plan = app.scheduler.claim_next()?.unwrap();
+    let boot = agentpane::supervisor::system_boot_identity()?;
+    let anchor = serde_json::json!({"pid":429496729,"process_group_id":429496729,
+        "native_start_marker":"observed","boot_identity":boot});
+    let evidence = serde_json::json!({"capture_incomplete":false,"descendants_remained_after_kill":false,
+        "tracked_processes":1,"process_group_id":429496729,
+        "observed_stop":{"pid":429496729,"check_id":"end-check","native_start_marker":"observed",
+            "members_quiet":true,"reaped":true},
+        "capture_settlement":{"source":"retained_output_eof","check_id":"end-check","stdout_eof":true,
+            "stderr_eof":false,"launch_boot_identity":boot,"observed_at":"2026-01-01T00:00:00Z"}});
+    fixture.execute("INSERT INTO check_runs(id,attempt_id,candidate_hash,executable,arguments_json,cwd,status,
+        launch_state,created_at,finished_at,evidence_json,recovery_root_pid,recovery_process_group_id,
+        recovery_anchor_json,launch_boot_identity) VALUES('end-check',?1,'candidate','check','[]','.',
+        'finished','finished','2026-01-01T00:00:00Z','2026-01-01T00:00:01Z',?2,429496729,429496729,?3,?4)",
+        params![plan.attempt_id,evidence.to_string(),anchor.to_string(),boot]);
+    fixture.execute("INSERT INTO check_processes(check_id,pid,native_start_marker,process_group_id,parent_pid,last_seen_at)
+        VALUES('end-check',429496729,'observed',429496729,1,'2026-01-01T00:00:00Z')",[]);
+    let review = task_end_record(&fixture, &task);
+    assert_eq!(review.attempt_id.as_deref(), Some(plan.attempt_id.as_str()));
+    app.execute_human_command(&HumanCommand::EndTask {
+        operation_id: "end-check-task".into(),
+        task_id: task.clone(),
+        expected_version: review.version,
+        review_key: review.review_key,
+        choice: EndChoice::Keep,
+    })?;
+    let db = fixture.connection();
+    assert!(db
+        .execute(
+            "UPDATE attempts SET human_acceptance_at='late' WHERE id=?1",
+            [&plan.attempt_id]
+        )
+        .is_err());
+    assert!(db
+        .execute(
+            "UPDATE claims SET state='complete' WHERE attempt_id=?1",
+            [&plan.attempt_id]
+        )
+        .is_err());
+    assert_eq!(app.coordinator_tick()?["action"], "task.end_held");
+    let held = task_end_record(&fixture, &task);
+    assert_eq!(held.phase, EndPhase::Held);
+    assert!(held.reason.contains("output"));
+    fixture.assert_scalar::<String>(
+        &format!(
+            "SELECT state FROM claims WHERE attempt_id='{}'",
+            plan.attempt_id
+        ),
+        "running".into(),
+    );
+    fixture.execute("UPDATE check_runs SET evidence_json=json_set(evidence_json,'$.capture_settlement.stderr_eof',json('true'))
+        WHERE id='end-check'",[]);
+    app.execute_human_command(&HumanCommand::RetryEndTask {
+        operation_id: "retry-check".into(),
+        task_id: task.clone(),
+        expected_version: held.version,
+        review_key: held.review_key,
+        end_id: held.end_id.unwrap(),
+    })?;
+    assert_eq!(app.coordinator_tick()?["action"], "task.ended");
+    assert_eq!(task_end_record(&fixture, &task).phase, EndPhase::Ended);
+    assert!(plan.workspace_path.exists());
+    fixture.assert_scalar::<String>(
+        &format!(
+            "SELECT state FROM claims WHERE attempt_id='{}'",
+            plan.attempt_id
+        ),
+        "cancelled".into(),
+    );
+    Ok(())
+}
+
+#[test]
+fn selected_start_claims_only_the_sixth_task_in_manual_and_automatic_queues() -> anyhow::Result<()>
+{
+    for paused in [true, false] {
+        let (fixture, repository) = task_access_fixture("selected-sixth");
+        let setup = admitted_single_agent_project(&fixture, &repository);
+        let app = single_agent_application(&fixture);
+        let attempts: i64 = fixture.scalar("SELECT count(*) FROM attempts");
+        fixture.execute("UPDATE projects SET queue_paused=?1", [paused]);
+        app.execute_human_command(&HumanCommand::SetRunControls {
+            operation_id: "one-slot".into(),
+            project_id: setup.project_id.clone(),
+            expected_version: fixture.scalar("SELECT version FROM projects"),
+            settings: agentpane::domain::RunControlSettings {
+                enabled: true,
+                paused,
+                start_limit: 1,
+                failure_limit: 2,
+                concurrency_limit: 1,
+                hold_checks: false,
+            },
+            reset: false,
+        })?;
+        for _ in 0..5 {
+            let (task, version) = single_agent_task(&fixture, &setup);
+            make_ready(&fixture, &task, version)?;
+        }
+        let (task, draft) = single_agent_task(&fixture, &setup);
+        let version = make_ready(&fixture, &task, draft)?;
+        fixture.assert_scalar(
+            "SELECT id FROM tasks WHERE lifecycle='ready' ORDER BY priority DESC,manual_order,created_at,rowid LIMIT 1 OFFSET 5",
+            task.clone(),
+        );
+        let start = HumanCommand::StartTask {
+            operation_id: "sixth".into(),
+            task_id: task.clone(),
+            expected_version: version,
+        };
+        let receipt = app.execute_human_command(&start)?;
+        assert_eq!(receipt.state, "start_requested");
+        assert_eq!(receipt.entity_kind, "task");
+        assert_eq!(receipt.entity_id, task);
+        assert_eq!(receipt.version, Some(version + 1));
+        assert_eq!(receipt.detail["start_id"], "sixth");
+        let pending = workflow::state(&Store::open(&fixture.database)?)?.start_requests;
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].task_id, task);
+        assert_eq!(pending[0].start_id, "sixth");
+        assert_eq!(pending[0].version, version + 1);
+        assert!(!pending[0].reason.trim().is_empty());
+        let competing = app.scheduler.clone();
+        let barrier = Barrier::new(2);
+        let (first, second) = std::thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                barrier.wait();
+                competing.claim_next()
+            });
+            barrier.wait();
+            let first = app.scheduler.claim_next();
+            (first, worker.join().unwrap())
+        });
+        let plans = [first?, second?];
+        let mut claimed = plans.iter().flatten();
+        let plan = claimed.next().expect("one slot is available");
+        assert!(claimed.next().is_none());
+        assert_eq!(plan.task_id, task);
+        assert_eq!(plan.state, "ready");
+        assert!(!plan.single_step);
+        assert_eq!(app.execute_human_command(&start)?.version, receipt.version);
+        assert!(app
+            .execute_human_command(&HumanCommand::WithdrawStart {
+                operation_id: "late-withdraw".into(),
+                task_id: task.clone(),
+                expected_version: version + 1,
+            })
+            .is_err());
+        if paused {
+            rewind_workspace_publication(&fixture, plan, false);
+            assert_eq!(
+                app.scheduler.reconcile_unknown()?,
+                vec![plan.attempt_id.clone()]
+            );
+            fixture.assert_scalar(
+                &format!("SELECT status FROM attempts WHERE id='{}'", plan.attempt_id),
+                "running".to_owned(),
+            );
+        }
+        assert!(workflow::state(&fixture.store)?.start_requests.is_empty());
+        assert!(app.scheduler.claim_next()?.is_none());
+        fixture.assert_scalar("SELECT count(*) FROM attempts", attempts + 1);
+        fixture.assert_scalar("SELECT count(*) FROM tasks WHERE lifecycle='ready'", 5_i64);
+        fixture.assert_scalar("SELECT count(*) FROM automatic_task_starts", 0_i64);
+        fixture.assert_scalar("SELECT count(*) FROM task_access_grants", 0_i64);
+        fixture.assert_scalar("SELECT queue_paused FROM projects", paused);
+        fixture.assert_scalar(
+            "SELECT json_extract(detail_json,'$.intent') FROM audit_events WHERE event_code='workspace.dispatch_intent' AND operation_id='sixth'",
+            "automatic".to_owned(),
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn selected_start_from_backlog_waits_for_dependency_and_can_be_withdrawn() -> anyhow::Result<()> {
+    let (fixture, repository) = task_access_fixture("selected-withdraw");
+    let setup = admitted_single_agent_project(&fixture, &repository);
+    let app = single_agent_application(&fixture);
+    fixture.execute("UPDATE projects SET queue_paused=1", []);
+    let attempts: i64 = fixture.scalar("SELECT count(*) FROM attempts");
+    let (parent, _) = single_agent_task(&fixture, &setup);
+    let (task, draft) = single_agent_task(&fixture, &setup);
+    let dependent = app.execute_human_command(&HumanCommand::AddDependency {
+        operation_id: "link".into(),
+        task_id: task.clone(),
+        depends_on_task_id: parent.clone(),
+        expected_version: draft,
+    })?;
+    let start = |id: &str, expected_version| HumanCommand::StartTask {
+        operation_id: id.into(),
+        task_id: task.clone(),
+        expected_version,
+    };
+    let version = dependent.version.unwrap();
+    assert!(app.execute_human_command(&start("stale", draft)).is_err());
+    let requested = app.execute_human_command(&start("start", version))?;
+    assert_eq!(requested.version, Some(version + 1));
+    assert!(app.scheduler.claim_next()?.is_none());
+    let pending = workflow::state(&fixture.store)?.start_requests;
+    assert_eq!(pending.len(), 1);
+    assert!(pending[0].reason.contains("depends on"));
+    for id in ["start", "replace"] {
+        assert!(app.execute_human_command(&start(id, version + 1)).is_err());
+    }
+    let withdraw = HumanCommand::WithdrawStart {
+        operation_id: "withdraw".into(),
+        task_id: task.clone(),
+        expected_version: version + 1,
+    };
+    let withdrawn = app.execute_human_command(&withdraw)?;
+    assert_eq!(withdrawn.state, "start_withdrawn");
+    assert_eq!(withdrawn.version, Some(version + 2));
+    assert_eq!(withdrawn.detail["start_id"], "start");
+    assert_eq!(
+        app.execute_human_command(&withdraw)?.version,
+        withdrawn.version
+    );
+    assert_eq!(
+        app.execute_human_command(&start("start", version))?.version,
+        requested.version
+    );
+    let state = workflow::state(&fixture.store)?;
+    assert!(state.start_requests.is_empty());
+    assert!(state
+        .tasks
+        .iter()
+        .any(|t| t.id == task && t.lifecycle == "backlog"));
+
+    let restarted = app.execute_human_command(&start("start-again", version + 2))?;
+    app.execute_human_command(&HumanCommand::RemoveDependency {
+        operation_id: "unlink".into(),
+        task_id: task.clone(),
+        depends_on_task_id: parent,
+        expected_version: restarted.version.unwrap(),
+    })?;
+    fixture.execute("UPDATE projects SET queue_paused=0", []);
+    assert!(workflow::state(&fixture.store)?.start_requests.is_empty());
+    assert!(app.scheduler.claim_next()?.is_none());
+    fixture.assert_scalar("SELECT count(*) FROM attempts", attempts);
+    Ok(())
+}
+
+#[test]
+fn selected_start_trip_keeps_its_place_and_requires_the_saved_choice() -> anyhow::Result<()> {
+    let fixture = Fixture::new("selected-trip");
+    let project = add_project(&fixture, fixture.repository("repo"), "selected-trip");
+    let first = create_task(&fixture, &project, "busy", 1);
+    let queue = scheduler(&fixture, fixture.root.join("artifacts"));
+    let busy = queue.claim_next()?.unwrap();
+    assert_eq!(busy.task_id, first);
+    let selected = create_task(&fixture, &project, "waiting", 1);
+    let runtime = capability_runtime(&fixture);
+    let start = HumanCommand::StartTask {
+        operation_id: "start-team".into(),
+        task_id: selected.clone(),
+        expected_version: 1,
+    };
+    workflow::execute_with_runtime(&fixture.store, &start, Some(&runtime))?;
+    assert!(queue.claim_next()?.is_none());
+    assert_eq!(
+        workflow::state(&fixture.store)?.start_requests[0].task_id,
+        selected
+    );
+    fixture.execute(
+        "UPDATE claims SET state='released' WHERE attempt_id=?1",
+        [&busy.attempt_id],
+    );
+    let plan = queue.claim_next()?.unwrap();
+    assert_eq!(plan.task_id, selected);
+    assert!(!plan.single_step);
+    let missing = create_task(&fixture, &project, "missing-choice", 1);
+    fixture.execute(
+        "DELETE FROM task_workflow_selections WHERE task_id=?1",
+        [&missing],
+    );
+    fixture.execute(
+        "UPDATE claims SET state='released' WHERE attempt_id=?1",
+        [&plan.attempt_id],
+    );
+    assert!(queue.claim_next()?.is_none());
+    fixture.execute(
+        "UPDATE tasks SET lifecycle='backlog',ready_at=NULL WHERE id=?1",
+        [&missing],
+    );
+    for command in [
+        HumanCommand::MakeReady {
+            operation_id: "queue-missing".into(),
+            task_id: missing.clone(),
+            expected_version: 1,
+            checkout_authorization: None,
+        },
+        HumanCommand::StartTask {
+            operation_id: "start-missing".into(),
+            task_id: missing.clone(),
+            expected_version: 1,
+        },
+    ] {
+        let error =
+            workflow::execute_with_runtime(&fixture.store, &command, Some(&runtime)).unwrap_err();
+        assert!(
+            error.to_string().contains("Choose an agent or TRIP team"),
+            "{error}"
+        );
+    }
+    fixture.assert_scalar(
+        &format!("SELECT count(*) FROM attempts WHERE task_id='{missing}'"),
+        0_i64,
+    );
+    // An import without roles can explicitly choose the checked team.
+    fixture.execute("DELETE FROM role_settings WHERE task_id=?1", [&missing]);
+    let chosen = workflow_command(
+        &fixture,
+        serde_json::json!({
+            "kind":"set_task_workflow","operation_id":"choose-team","task_id":missing,
+            "expected_version":1,"selection":{"family":"trip"}
+        }),
+    )?;
+    let queued = workflow::execute_with_runtime(
+        &fixture.store,
+        &HumanCommand::MakeReady {
+            operation_id: "queue-reviewed".into(),
+            task_id: missing,
+            expected_version: chosen.version.unwrap(),
+            checkout_authorization: None,
+        },
+        Some(&runtime),
+    )?;
+    assert_eq!(queued.state, "ready");
+    Ok(())
+}
+
+#[test]
+fn selected_start_rechecks_the_waiting_task_before_using_a_free_slot() -> anyhow::Result<()> {
+    let (fixture, repository) = task_access_fixture("selected-wait");
+    let setup = admitted_single_agent_project(&fixture, &repository);
+    let app = single_agent_application(&fixture);
+    let (first, version) = single_agent_task(&fixture, &setup);
+    make_ready(&fixture, &first, version)?;
+    let busy = app.scheduler.claim_next()?.unwrap();
+    let (task, draft) = single_agent_task(&fixture, &setup);
+    let start: HumanCommand = serde_json::from_value(serde_json::json!({
+        "kind":"start_task","operation_id":"waiting","task_id":task,"expected_version":draft
+    }))?;
+    let requested = app.execute_human_command(&start)?;
+    assert!(app.scheduler.claim_next()?.is_none());
+    let pending = workflow::state(&fixture.store)?.start_requests;
+    assert_eq!(pending[0].start_id, "waiting");
+    assert!(pending[0].reason.contains("repository"));
+    assert!(app
+        .execute_human_command(&HumanCommand::Control {
+            operation_id: "prepare-instead".into(),
+            task_id: task.clone(),
+            expected_version: requested.version.unwrap(),
+            action: "run_next".into(),
+            payload: serde_json::json!({}),
+        })
+        .is_err());
+    fixture.execute(
+        "UPDATE tasks SET description='Changed after Start' WHERE id=?1",
+        [&task],
+    );
+    fixture.execute(
+        "UPDATE claims SET state='released' WHERE attempt_id=?1",
+        [&busy.attempt_id],
+    );
+    assert!(app.scheduler.claim_next()?.is_none());
+    assert!(workflow::state(&fixture.store)?.start_requests.is_empty());
+    assert!(app.scheduler.claim_next()?.is_none());
+
+    let version = fixture.scalar(&format!("SELECT version FROM tasks WHERE id='{task}'"));
+    app.execute_human_command(&HumanCommand::StartTask {
+        operation_id: "reviewed-again".into(),
+        task_id: task.clone(),
+        expected_version: version,
+    })?;
+    // Moving to another branch can leave HEAD at the very same commit.
+    run(&repository, &["checkout", "-b", "after-start"]);
+    assert!(app.scheduler.claim_next()?.is_none());
+    assert!(workflow::state(&fixture.store)?.start_requests.is_empty());
+    fixture.assert_scalar(
+        &format!("SELECT count(*) FROM attempts WHERE task_id='{task}'"),
+        0_i64,
+    );
+    Ok(())
+}
+
+#[test]
 fn run_controls_stop_automatic_claims_and_preserve_manual_preparation() -> anyhow::Result<()> {
     let (fixture, repository) = task_access_fixture("run-controls");
     let setup = admitted_single_agent_project(&fixture, &repository);
@@ -76854,6 +78685,14 @@ fn task_access_starts_only_the_granted_task_with_automatic_start_off() -> anyhow
     let app = single_agent_application(&fixture);
     let grant = task_access_command(&fixture, &withdrawn, "withdrawn");
     let ready = app.execute_human_command(&grant)?;
+    let refused = app
+        .execute_human_command(&HumanCommand::StartTask {
+            operation_id: "already-granted".into(),
+            task_id: withdrawn.clone(),
+            expected_version: ready.version.unwrap(),
+        })
+        .unwrap_err();
+    assert!(refused.to_string().contains("Full access"), "{refused}");
     app.execute_human_command(&HumanCommand::RevokeTaskAccess {
         operation_id: "withdraw".into(),
         task_id: withdrawn,

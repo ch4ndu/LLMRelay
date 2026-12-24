@@ -81,7 +81,7 @@ impl Observation {
         self.version == CLOSE_VERSION
             && self.stopped.is_some()
             && self.seal.is_some()
-            && matches!(self.schema, Some(1 | 2 | 3))
+            && matches!(self.schema, Some(1..=4))
     }
 
     pub fn owner_exited(&self, live: &[(u32, i32, String)]) -> bool {
@@ -222,7 +222,7 @@ pub(super) fn verify(
                 && evidence.seal == db.seal
                 && matches!(
                     (db.state, db.schema),
-                    ("compatible", Some(3)) | ("incompatible", Some(1 | 2))
+                    ("compatible", Some(4)) | ("incompatible", Some(1..=3))
                 )
                 && evidence.schema == db.schema,
             "The saved shutdown no longer matches this database. Quit a compatible version first."
@@ -280,6 +280,7 @@ pub(super) fn check_children(
     system_boot: &str,
 ) -> Result<()> {
     let db = store.lock()?;
+    crate::chat::require_closed(&db)?;
     let uncertain: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM sessions WHERE status NOT IN ('exited','launch_failed')
             OR (status='exited' AND (coalesce(json_extract(exit_json,'$.process_group_quiescent'),0)!=1

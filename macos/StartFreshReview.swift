@@ -127,12 +127,14 @@ private extension FolderInventory {
         var lines: [String] = []
         if let work = database.summary {
             lines.append("\(work.active_tasks) active tasks · \(work.active_checks) active checks · \(work.active_sessions) sessions")
-            lines.append("\(work.unapplied_results) results still to apply · \(work.draft_tasks) draft tasks · \(work.queued_tasks) queued")
+            lines.append("Open or unverified chats \(work.active_chats) · All chats (including closed) \(work.chats)")
+            lines.append("Saved ideas \(work.saved_ideas) · Draft tasks \(work.draft_tasks) · Queued \(work.queued_tasks)")
+            lines.append("\(work.unapplied_results) results still to apply")
             if work.unresolved { lines.append("Some work still needs verification.") }
         } else {
-            lines.append("Tasks, checks, sessions and unapplied results are unknown.")
+            lines.append("Saved ideas, tasks, checks, sessions, chats and unapplied results are unknown.")
         }
-        let drafts = form_count.map { "\($0) unsent drafts" } ?? "Unsent drafts unknown"
+        let drafts = form_count.map { "\($0) unsent drafts on this Mac" } ?? "Unsent drafts on this Mac unknown"
         lines.append(drafts + (pending ? " · 1 unconfirmed request" : " · No unconfirmed request"))
         return lines.joined(separator: "\n")
     }
@@ -228,7 +230,7 @@ private struct FolderPreview: View {
         let reason: String?
         if passes { reason = receipt.actions.clear_passes.block }
         else if returning { reason = report.returnBlock }
-        else { reason = deleting ? report.reviewBlock : receipt.actions.keep.block }
+        else { reason = deleting ? report.reviewBlock : (receipt.actions.keep.block ?? receipt.source_inventory.switchBlock) }
         guard reason == nil && receipt.phase == .held else { return reason }
         return receipt.source_inventory.held_reason ?? receipt.destination_inventory.held_reason
             ?? receipt.warnings.first ?? "AgentPane couldn’t verify the folders. Check recovery before continuing."
@@ -283,6 +285,7 @@ private struct FolderPreview: View {
 
     @ViewBuilder private var switchDetails: some View {
         Text(verbatim: receipt.source_inventory.impact(pending: receipt.pending)).fontWeight(.medium)
+        Text("AgentPane must verify that open chat CLIs have stopped before switching. Unsent input can be lost. Chats won’t reopen automatically.")
         if receipt.source_inventory.database.state == .incompatible {
             Text("This version can’t open the old tasks or drafts. Starting fresh won’t migrate them. Use a compatible app to review the old folder.")
         }
@@ -291,13 +294,13 @@ private struct FolderPreview: View {
                 .foregroundColor(.orange)
         }
         if returning {
-            Text("Both folders keep their data, including drafts, requests and any old chat text.")
+            Text("Both folders keep their data, including saved ideas, drafts, requests, saved recordings and any old chat text.")
         } else {
             Picker("What happens to the old data?", selection: Binding(get: { deleting }, set: { choice in
                 if !choice || report.reviewBlock == nil { deleting = choice }
             })) {
-                choice("Keep old data", "Return with a compatible version. Old chat text may remain in this folder.").tag(false)
-                choice("Delete old data", "Review each item and confirm again before anything is deleted.")
+                choice("Keep old data", "Saved recordings and old chat text stay in this folder. Return with a compatible version.").tag(false)
+                choice("Delete old data", "This can remove saved ideas and recordings. Review each item and confirm again before deletion.")
                     .tag(true).disabled(report.reviewBlock != nil)
             }.pickerStyle(.radioGroup).labelsHidden()
             if let reason = report.reviewBlock {
@@ -432,7 +435,7 @@ private struct DeleteFolderReview: View {
                     Text(verbatim: report.command.create
                          ? receipt.source_inventory.impact(pending: receipt.pending)
                          : receipt.destination_inventory.impact(pending: receipt.destination_pending))
-                    Text("This can remove unapplied results, drafts, old chat text and task worktree registrations. Deleting a saved request cannot undo work already sent.")
+                    Text("This can remove saved ideas, draft tasks, unsent local drafts, unapplied results, chat recordings, old chat text and task worktree registrations. Deleting a saved request cannot undo work already sent.")
                     if let block = report.deleteBlock { Text(verbatim: block).foregroundColor(.orange) }
                     InventoryListing(title: "Selected for deletion", listing: deletion.targets, sizes: true)
                     Group {

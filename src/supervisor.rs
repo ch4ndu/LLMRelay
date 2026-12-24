@@ -373,15 +373,15 @@ struct RoleMcpHelper {
 }
 
 #[derive(Clone, Debug)]
-struct ProcessInfo {
-    pid: u32,
-    ppid: u32,
-    pgid: i32,
-    start: String,
+pub(crate) struct ProcessInfo {
+    pub(crate) pid: u32,
+    pub(crate) ppid: u32,
+    pub(crate) pgid: i32,
+    pub(crate) start: String,
     command: String,
 }
 
-fn peer_matches_managed_identity_or_descendant(
+pub(crate) fn peer_matches_managed_identity_or_descendant(
     peer: &PeerProcessIdentity,
     inventory: &[ProcessInfo],
     managed_members: &HashMap<u32, String>,
@@ -573,7 +573,7 @@ impl PairedCmuxProof {
 }
 
 #[cfg(target_os = "macos")]
-fn paired_generation_start(pid: u32) -> Result<String> {
+pub(crate) fn paired_generation_start(pid: u32) -> Result<String> {
     let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::uninit();
     let size = std::mem::size_of::<libc::proc_bsdinfo>();
     // The kernel writes the complete fixed SDK structure or the call fails.
@@ -603,7 +603,7 @@ fn paired_generation_start(pid: u32) -> Result<String> {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn paired_generation_start(_pid: u32) -> Result<String> {
+pub(crate) fn paired_generation_start(_pid: u32) -> Result<String> {
     bail!("cmux pairing requires the supported macOS kernel identity")
 }
 
@@ -2702,6 +2702,38 @@ impl Supervisor {
 
     pub fn interrupt_once(&self, session_id: &str) -> Result<InterruptOutcome> {
         let handle = self.handle(session_id)?;
+        self.interrupt_handle_once(&handle)
+    }
+
+    pub(crate) fn interrupt_for_end(
+        &self,
+        session_id: &str,
+        generation: &str,
+        epoch: &str,
+        process: &str,
+        anchor: &ProcessGenerationAnchor,
+    ) -> Result<()> {
+        let handle = self.handle(session_id)?;
+        if !handle.owner.is_role_generation(generation)
+            || handle.transcript_epoch != epoch
+            || serde_json::to_string(&handle.process)? != process
+            || handle.group_leader.pid != anchor.pid
+            || handle.group_leader.process_group_id != anchor.process_group_id
+            || handle.group_leader.boot_identity != anchor.boot_identity
+            || !same_process_start(
+                &handle.group_leader.native_start_marker,
+                &anchor.native_start_marker,
+            )
+        {
+            bail!("The attached process no longer matches the task invocation")
+        }
+        self.process_group_members(session_id)?;
+        self.interrupt_handle_once(&handle)?;
+        Ok(())
+    }
+
+    fn interrupt_handle_once(&self, handle: &SessionHandle) -> Result<InterruptOutcome> {
+        let session_id = &handle.session_id;
         let mut first_stop = handle
             .first_stop_requested_at
             .lock()
@@ -2709,7 +2741,7 @@ impl Supervisor {
         if first_stop.is_some() {
             return Ok(InterruptOutcome::AlreadyRequested);
         }
-        self.verify_process(&handle)?;
+        self.verify_process(handle)?;
         self.store.mark_interrupt_requested(session_id)?;
         if unsafe { libc::kill(-handle.process.process_group_id, libc::SIGINT) } != 0 {
             return Err(std::io::Error::last_os_error())
@@ -2951,6 +2983,74 @@ impl Supervisor {
         self.signal_recorded_exact_process(session_id, libc::SIGKILL)
     }
 
+    pub(crate) fn end_stop_target(
+        db: &rusqlite::Connection,
+        session: &str,
+        generation: &str,
+        epoch: &str,
+        expected: &serde_json::Value,
+    ) -> Result<(ProcessIdentity, ProcessGenerationAnchor)> {
+        let (raw, anchor): (String, String) = db.query_row(
+            "SELECT s.process_identity_json,s.recovery_anchor_json FROM sessions s
+             JOIN role_generations g ON g.id=s.role_generation_id
+             JOIN task_end_attempts e ON e.attempt_id=g.attempt_id
+             JOIN recovery_records r ON r.session_id=s.id AND r.attempt_id=e.attempt_id
+             WHERE s.id=?1 AND g.id=?2 AND s.transcript_epoch=?3 AND e.phase!='ended'
+               AND r.state='attention_required' AND r.process_identity_json=s.process_identity_json
+               AND json_extract(r.detail_json,'$.kind')='graceful_stop_deadline'
+               AND json_extract(r.detail_json,'$.role_generation_id')=g.id
+               AND json_extract(r.detail_json,'$.transcript_epoch')=s.transcript_epoch
+               AND json_extract(r.detail_json,'$.interrupt_requested_at')=s.interrupt_requested_at
+               AND json_extract(s.recovery_anchor_json,'$.boot_identity')=s.launch_boot_identity
+               AND json_extract(s.recovery_anchor_json,'$.pid')=s.recovery_root_pid
+               AND json_extract(s.recovery_anchor_json,'$.process_group_id')=s.recovery_process_group_id
+               AND s.status IN ('interrupt_requested','recovery_required') AND s.desired_running=0",
+            rusqlite::params![session,generation,epoch], |r| Ok((r.get(0)?,r.get(1)?)))
+            .context("The End stop decision no longer matches this invocation.")?;
+        let process: ProcessIdentity = serde_json::from_str(&raw)?;
+        let anchor: ProcessGenerationAnchor = serde_json::from_str(&anchor)?;
+        if serde_json::to_value(&process)? != *expected
+            || process.pid <= 1
+            || process.process_group_id <= 1
+            || process.process_group_id != anchor.process_group_id
+            || anchor.pid as i32 != anchor.process_group_id
+            || anchor.native_start_marker.trim().is_empty()
+        {
+            bail!("The End stop target changed. Refresh recovery.")
+        }
+        Ok((process, anchor))
+    }
+
+    pub(crate) fn recover_end_stop(
+        &self,
+        session: &str,
+        generation: &str,
+        epoch: &str,
+        expected: &serde_json::Value,
+        force: bool,
+    ) -> Result<()> {
+        let boot = system_boot_identity()?;
+        let handles = self
+            .sessions
+            .read()
+            .map_err(|_| anyhow!("session registry poisoned"))?;
+        let (process, anchor) =
+            Self::end_stop_target(&*self.store.lock()?, session, generation, epoch, expected)?;
+        if boot != anchor.boot_identity {
+            bail!("The End stop target belongs to a different boot.")
+        }
+        if let Some(handle) = handles.get(session) {
+            if !handle.owner.is_role_generation(generation)
+                || handle.transcript_epoch != epoch
+                || serde_json::to_value(&handle.process)? != *expected
+                || handle.group_leader != anchor
+            {
+                bail!("The current agent no longer matches the reviewed invocation.")
+            }
+        }
+        Self::signal_exact_process(&process, if force { libc::SIGKILL } else { libc::SIGINT })
+    }
+
     fn signal_recorded_exact_process(&self, session_id: &str, signal: libc::c_int) -> Result<()> {
         let record = self.store.session_json(session_id)?;
         let process: ProcessIdentity = serde_json::from_value(
@@ -2960,6 +3060,10 @@ impl Supervisor {
                 .ok_or_else(|| anyhow!("session has no durable managed process identity"))?,
         )
         .context("parse durable managed process identity")?;
+        Self::signal_exact_process(&process, signal)
+    }
+
+    fn signal_exact_process(process: &ProcessIdentity, signal: libc::c_int) -> Result<()> {
         let observed = native_start_marker(process.pid)?;
         if !same_process_start(&observed, &process.native_start_marker) {
             bail!(
@@ -3096,6 +3200,17 @@ impl Supervisor {
 
     pub fn peer_is_managed_or_descendant(&self, peer: &PeerProcessIdentity) -> Result<bool> {
         let inventory = process_inventory()?;
+        self.managed_peer_in(peer, &inventory)
+    }
+
+    fn managed_peer_in(
+        &self,
+        peer: &PeerProcessIdentity,
+        inventory: &[ProcessInfo],
+    ) -> Result<bool> {
+        if crate::chat::owns_peer(&self.store, peer, inventory)? {
+            return Ok(true);
+        }
         let mut managed_members = HashMap::new();
         for handle in self.handles()? {
             managed_members
@@ -3109,7 +3224,32 @@ impl Supervisor {
                 managed_members.entry(*pid).or_insert_with(|| start.clone());
             }
         }
-        peer_matches_managed_identity_or_descendant(peer, &inventory, &managed_members)
+        peer_matches_managed_identity_or_descendant(peer, inventory, &managed_members)
+    }
+
+    fn require_non_chat_role_peer(
+        &self,
+        peer: &PeerProcessIdentity,
+        inventory: &[ProcessInfo],
+    ) -> Result<()> {
+        if crate::chat::owns_peer(&self.store, peer, inventory)? {
+            bail!("Chat processes cannot use role controls.")
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_chat_role_source(&self, peer: &crate::task_cli::RolePeer) -> Result<()> {
+        if crate::chat::active(&*self.store.lock()?)? == 0 {
+            return Ok(());
+        }
+        peer.revalidate()?;
+        let source = PeerProcessIdentity {
+            pid: peer.pid(),
+            native_start_marker: native_start_marker(peer.pid())?,
+        };
+        let inventory = self.process_inventory()?;
+        peer.revalidate()?;
+        self.require_non_chat_role_peer(&source, &inventory)
     }
 
     pub(crate) fn notify_manager_notice(&self, session_id: &str) -> Result<()> {
@@ -3218,6 +3358,13 @@ impl Supervisor {
         let peer_start = native_start_marker(peer_pid)?;
         let inventory = process_inventory()?;
         role_peer.revalidate()?;
+        self.require_non_chat_role_peer(
+            &PeerProcessIdentity {
+                pid: peer_pid,
+                native_start_marker: peer_start.clone(),
+            },
+            &inventory,
+        )?;
         let by_pid = inventory
             .iter()
             .map(|process| (process.pid, process))
@@ -4094,7 +4241,7 @@ where
 }
 
 #[cfg(target_os = "macos")]
-fn process_executable_path(pid: u32) -> Result<std::path::PathBuf> {
+pub(crate) fn process_executable_path(pid: u32) -> Result<std::path::PathBuf> {
     use std::ffi::OsString;
     use std::os::unix::ffi::OsStringExt;
 
@@ -4114,13 +4261,13 @@ fn process_executable_path(pid: u32) -> Result<std::path::PathBuf> {
 }
 
 #[cfg(target_os = "linux")]
-fn process_executable_path(pid: u32) -> Result<std::path::PathBuf> {
+pub(crate) fn process_executable_path(pid: u32) -> Result<std::path::PathBuf> {
     std::fs::read_link(format!("/proc/{pid}/exe"))
         .with_context(|| format!("inspect executable path for PID {pid}"))
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-fn process_executable_path(pid: u32) -> Result<std::path::PathBuf> {
+pub(crate) fn process_executable_path(pid: u32) -> Result<std::path::PathBuf> {
     bail!("executable-path inspection is unsupported for PID {pid} on this platform")
 }
 
@@ -4143,7 +4290,7 @@ pub(crate) fn native_start_marker(pid: u32) -> Result<String> {
     Ok(marker)
 }
 
-fn process_inventory() -> Result<Vec<ProcessInfo>> {
+pub(crate) fn process_inventory() -> Result<Vec<ProcessInfo>> {
     read_process_inventory().map_err(|error| ProcessInventoryUnavailable(error).into())
 }
 
@@ -4290,7 +4437,7 @@ pub fn boot_identity_proves_reboot(recorded: &str, current: &str) -> bool {
             if recorded_platform == current_platform && recorded_id != current_id)
 }
 
-fn discover_processes(
+pub(crate) fn discover_processes(
     root_pid: Option<u32>,
     process_group_id: Option<i32>,
     inventory: &[ProcessInfo],
@@ -4882,6 +5029,39 @@ exit 23
         assert!(error.contains("control peer changed before ancestry validation"));
         drop(supervisor);
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn chat_peers_cannot_use_control_or_role_endpoints_after_reparenting() -> Result<()> {
+        let store = Store::open(std::path::Path::new(":memory:"))?;
+        store.lock()?.execute_batch(
+            "INSERT INTO chats(id,epoch,title,folder,folder_key,boot,state,reason)
+                VALUES('chat','epoch','Private','/project','folder','boot','held','Waiting');
+             INSERT INTO chat_members VALUES('chat',10,'leader',10,1),('chat',20,'child',10,0);",
+        )?;
+        let supervisor = Supervisor::new(store, "/unused".into());
+        let mut inventory = vec![
+            process(10, 1, "leader"),
+            process(20, 1, "child"),
+            process(21, 20, "descendant"),
+        ];
+        inventory[1].pgid = 20;
+        inventory[2].pgid = 20;
+        for process in &inventory {
+            let peer = PeerProcessIdentity::new(process.pid, process.start.clone()).unwrap();
+            assert!(supervisor.managed_peer_in(&peer, &inventory)?);
+            assert!(supervisor
+                .require_non_chat_role_peer(&peer, &inventory)
+                .is_err());
+        }
+        inventory.remove(0);
+        let child = PeerProcessIdentity::new(20, "child".into()).unwrap();
+        assert!(supervisor.managed_peer_in(&child, &inventory)?);
+        inventory[0].start = "replacement".into();
+        let replacement = PeerProcessIdentity::new(20, "replacement".into()).unwrap();
+        assert!(!supervisor.managed_peer_in(&replacement, &inventory)?);
+        supervisor.require_non_chat_role_peer(&replacement, &inventory)?;
+        Ok(())
     }
 
     #[test]
@@ -6416,6 +6596,15 @@ exit 23
 
     #[test]
     fn graceful_stop_deadline_stays_durable_across_an_explicit_safe_retry() {
+        exercise_stop_deadline(false);
+    }
+
+    #[test]
+    fn graceful_stop_deadline_preserves_end_and_retries_only_the_reviewed_invocation() {
+        exercise_stop_deadline(true);
+    }
+
+    fn exercise_stop_deadline(ending: bool) {
         let root = std::env::temp_dir().join(format!(
             "agentpane-graceful-stop-deadline-{}",
             uuid::Uuid::new_v4()
@@ -6517,6 +6706,33 @@ exit 23
                 "interrupt_requested"
             );
         }
+        if ending {
+            store
+                .record_session_process(
+                    "s",
+                    "epoch",
+                    &identity_json,
+                    pid,
+                    &identity.native_start_marker,
+                    process_group_id,
+                    std::process::id(),
+                )
+                .unwrap();
+            let connection = store.lock().unwrap();
+            connection.execute_batch(
+                "UPDATE tasks SET lifecycle='ending',attention='pause_requested' WHERE id='t';
+                 UPDATE sessions SET desired_running=0,launch_state='started' WHERE id='s';
+                 INSERT INTO task_ends(task_id,end_id,version,choice,phase,reason,scope_hash,review_key,updated_at)
+                 VALUES('t','end',1,'keep','held','Waiting','scope','review','now');"
+            ).unwrap();
+            assert!(crate::recovery::restart_session_facts(
+                &connection,
+                &store.compatibility_bundles,
+                Some("s"),
+            )
+            .unwrap()
+            .is_empty());
+        }
         let supervisor = Supervisor::new(store.clone(), root.join("transcripts"));
         supervisor.reconcile().unwrap();
         {
@@ -6543,6 +6759,54 @@ exit 23
                     .unwrap(),
                 ("recovery_required".into(), requested_at.clone(), 0, 0)
             );
+        }
+        if ending {
+            let projection = crate::workflow::state(&store).unwrap();
+            for action in ["retry_graceful_stop", "force_stop_exact_process"] {
+                assert!(projection.continuation_actions.iter().any(|a| a.enabled
+                    && a.operation == action
+                    && a.binding["session_id"] == "s"
+                    && a.binding["transcript_epoch"] == "epoch"));
+            }
+            let reviewed = serde_json::to_value(&identity).unwrap();
+            assert!(supervisor
+                .recover_end_stop("s", "g", "replaced", &reviewed, true)
+                .is_err());
+            let mut stale = reviewed.clone();
+            stale["native_start_marker"] = "other birth".into();
+            assert!(supervisor
+                .recover_end_stop("s", "g", "epoch", &stale, true)
+                .is_err());
+            assert!(child.try_wait().unwrap().is_none());
+            supervisor
+                .recover_end_stop("s", "g", "epoch", &reviewed, false)
+                .unwrap();
+            assert_eq!(store.lock().unwrap().query_row(
+                "SELECT t.lifecycle||':'||t.version||':'||c.state FROM tasks t JOIN claims c ON c.task_id=t.id WHERE t.id='t'",
+                [], |row|row.get::<_,String>(0)).unwrap(), "ending:1:running");
+            supervisor
+                .recover_end_stop("s", "g", "epoch", &reviewed, true)
+                .unwrap();
+            child.wait().unwrap();
+            supervisor.reconcile().unwrap();
+            assert_eq!(
+                store
+                    .lock()
+                    .unwrap()
+                    .query_row(
+                        "SELECT count(*) FROM claims c JOIN task_ends e ON e.task_id=c.task_id
+                 WHERE c.state='running' AND e.phase='held'
+                   AND NOT EXISTS(SELECT 1 FROM restart_candidates WHERE attempt_id=c.attempt_id)",
+                        [],
+                        |row| row.get::<_, i64>(0)
+                    )
+                    .unwrap(),
+                1
+            );
+            drop(supervisor);
+            drop(store);
+            std::fs::remove_dir_all(root).unwrap();
+            return;
         }
         supervisor.retry_graceful_stop_exact("s").unwrap();
         {

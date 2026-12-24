@@ -82,6 +82,9 @@ pub(crate) fn require_switch_dispatch_unpaused(
     connection: &Connection,
     attempt_id: &str,
 ) -> Result<()> {
+    if crate::workflow::end::blocks_attempt(connection, attempt_id)? {
+        return Err(SwitchDispatchPaused.into());
+    }
     let paused: bool = connection.query_row(
         &format!(
             "SELECT EXISTS(SELECT 1 FROM controls WHERE attempt_id=?1 AND {PENDING_PAUSE_OR_CANCEL_SQL})
@@ -6527,7 +6530,8 @@ impl Store {
         )?;
         transaction.execute(
             "UPDATE tasks SET version=version+CASE WHEN attention='needs_recovery' THEN 0 ELSE 1 END,
-                    attention='needs_recovery',updated_at=?1 WHERE id=?2",
+                    attention='needs_recovery',updated_at=?1 WHERE id=?2
+                    AND NOT EXISTS(SELECT 1 FROM task_ends WHERE task_id=?2)",
             params![now, task],
         )?;
         transaction.execute(
@@ -6871,7 +6875,8 @@ impl Store {
         )?;
         transaction.execute("UPDATE tasks SET version=version+CASE WHEN attention='needs_recovery' THEN 0 ELSE 1 END,
             attention=CASE WHEN ?3 THEN attention ELSE 'needs_recovery' END,updated_at=?1
-            WHERE id=(SELECT task_id FROM attempts WHERE id=?2)",params![now,attempt,held_main_verification])?;
+            WHERE id=(SELECT task_id FROM attempts WHERE id=?2)
+            AND NOT EXISTS(SELECT 1 FROM task_end_attempts WHERE attempt_id=?2)",params![now,attempt,held_main_verification])?;
         transaction.execute(
             "UPDATE claims SET state='unknown',updated_at=?1 WHERE attempt_id=?2",
             params![now, attempt],
@@ -6906,6 +6911,7 @@ impl Store {
                    JOIN tasks t ON t.id=a.task_id
                   WHERE r.session_id=?1 AND r.state='attention_required'
                     AND json_extract(r.detail_json,'$.kind')='graceful_stop_deadline'
+                    AND NOT EXISTS(SELECT 1 FROM task_end_attempts e WHERE e.attempt_id=r.attempt_id)
                     AND r.process_identity_json=?2 AND s.process_identity_json=?2
                     AND s.transcript_epoch=?3
                     AND json_extract(r.detail_json,'$.role_generation_id')=rg.id
@@ -9646,7 +9652,14 @@ impl Store {
                 params![context.role_generation_id,decision_id],
             )?;
         }
-        transaction.execute("UPDATE launch_permits SET state='consumed',consumed_at=?1 WHERE id=?2 AND state='issued'",params![now,context.permit_id])?;
+        if transaction.execute(
+            "UPDATE launch_permits SET state='consumed',consumed_at=?1,consumed_generation_id=?3
+             WHERE id=?2 AND state='issued' AND consumed_generation_id IS NULL",
+            params![now, context.permit_id, context.role_generation_id],
+        )? != 1
+        {
+            bail!("The launch permit changed before its role generation was reserved")
+        }
         transaction.commit()?;
         Ok(BrowserLaunchReservation::Reserved)
     }
@@ -9710,6 +9723,7 @@ impl Store {
                JOIN role_generations rg ON rg.id=s.role_generation_id
                WHERE s.id=?1 AND s.role_generation_id=?2 AND s.transcript_epoch=?3
                  AND s.process_identity_json=?4 AND s.status='running' AND rg.status='running'
+                 AND NOT EXISTS(SELECT 1 FROM task_end_attempts e WHERE e.attempt_id=rg.attempt_id)
              )",
             params![
                 &binding.session_id,
@@ -12570,6 +12584,7 @@ impl Store {
              JOIN attempts a ON a.id=rg.attempt_id
              WHERE s.status='interrupt_requested' AND s.interrupt_requested_at IS NOT NULL
                AND s.interrupt_requested_at <= ?1
+               AND NOT EXISTS(SELECT 1 FROM task_end_attempts e WHERE e.attempt_id=rg.attempt_id AND e.phase='ended')
              ORDER BY s.interrupt_requested_at,s.id",
         )?;
         let rows = statement
@@ -12616,8 +12631,11 @@ impl Store {
                      JOIN tasks current_task ON current_task.id=current_attempt.task_id
                     WHERE current_generation.id=?4
                       AND current_attempt.id=?8 AND current_task.id=?9
-                      AND current_attempt.status NOT IN ('cancelled','done','failed')
-                      AND current_task.lifecycle NOT IN ('cancelled','done')
+                      AND NOT EXISTS(SELECT 1 FROM task_end_attempts e WHERE e.attempt_id=current_attempt.id AND e.phase='ended')
+                      AND ((current_attempt.status NOT IN ('cancelled','done','failed')
+                            AND current_task.lifecycle NOT IN ('cancelled','done'))
+                        OR EXISTS(SELECT 1 FROM task_end_attempts e
+                           WHERE e.attempt_id=current_attempt.id AND e.phase IN ('stopping','held')))
                )",
             params![
                 reason,
@@ -12635,21 +12653,24 @@ impl Store {
             transaction.commit()?;
             return Ok(false);
         }
-        transaction.execute(
-            "UPDATE attempts SET status='needs_recovery',updated_at=?1 WHERE id=?2",
-            params![now, receipt.attempt_id],
-        )?;
-        transaction.execute(
+        let ending = crate::workflow::end::blocks_attempt(&transaction, &receipt.attempt_id)?;
+        // End retains its reviewed version and claim. Only the invocation needs a stop decision.
+        if !ending {
+            transaction.execute(
+                "UPDATE attempts SET status='needs_recovery',updated_at=?1 WHERE id=?2",
+                params![now, receipt.attempt_id],
+            )?;
+            transaction.execute(
             "UPDATE tasks SET version=version+CASE WHEN attention='needs_recovery' THEN 0 ELSE 1 END,
                     attention='needs_recovery',updated_at=?1 WHERE id=?2",
             params![now, receipt.task_id],
         )?;
-        transaction.execute(
-            "UPDATE claims SET state='unknown',updated_at=?1 WHERE attempt_id=?2
+            transaction.execute(
+                "UPDATE claims SET state='unknown',updated_at=?1 WHERE attempt_id=?2
                AND state IN ('reserved','launching','running','stopping')",
-            params![now, receipt.attempt_id],
-        )?;
-        transaction.execute(
+                params![now, receipt.attempt_id],
+            )?;
+            transaction.execute(
             "UPDATE controls SET state='recovery_required',
                     payload_json=json_set(payload_json,'$.failure',?1,'$.next_action',?2),updated_at=?3
              WHERE attempt_id=?4 AND state IN ('requested','draining','switching','waiting_safe_boundary')",
@@ -12660,11 +12681,12 @@ impl Store {
                 receipt.attempt_id
             ],
         )?;
-        transaction.execute(
-            "UPDATE switch_intents SET state='recovery_required',updated_at=?1
+            transaction.execute(
+                "UPDATE switch_intents SET state='recovery_required',updated_at=?1
              WHERE attempt_id=?2 AND state IN ('stopping_old','ready_for_dispatch')",
-            params![now, receipt.attempt_id],
-        )?;
+                params![now, receipt.attempt_id],
+            )?;
+        }
         crate::permissions::expire_session_in_transaction(
             &transaction,
             &receipt.session_id,
@@ -12693,7 +12715,7 @@ impl Store {
                     "exact_process_live":exact_process_live,
                     "automatic_signal":false,
                     "automatic_force_stop":false,
-                    "replacement_allowed_after_quiescence":true
+                    "replacement_allowed_after_quiescence":!ending
                 }).to_string(),
                 now,
                 receipt.interrupt_requested_at
@@ -17019,7 +17041,7 @@ fn existing_schedule_reservation_in(
     Ok(true)
 }
 
-pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 3;
+pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 4;
 pub(crate) const APPLICATION_ID: i64 = 0x4150_4e45; // APNE
 
 /// Reads the durable state cursor. It is committed state only when the

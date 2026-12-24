@@ -1,0 +1,194 @@
+use super::protection::{Launch, EFFORT, MODEL, VERSION};
+use crate::operations::Application;
+use anyhow::{ensure, Context, Result};
+use std::fs::File;
+use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::process::CommandExt;
+use std::process::{Child, Command};
+use std::time::Duration;
+
+pub(super) fn size(rows: u16, columns: u16) -> Result<libc::winsize> {
+    ensure!(
+        (2..=512).contains(&rows) && (2..=1024).contains(&columns),
+        "Invalid terminal dimensions."
+    );
+    Ok(libc::winsize {
+        ws_row: rows,
+        ws_col: columns,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    })
+}
+
+pub(super) fn resize(file: &File, rows: u16, columns: u16) -> Result<()> {
+    let size = size(rows, columns)?;
+    // The caller holds the live terminal lock for this descriptor.
+    ensure!(
+        unsafe { libc::ioctl(file.as_raw_fd(), libc::TIOCSWINSZ as _, &size) } == 0,
+        "Terminal resize failed."
+    );
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn descriptor_bound() -> Result<i32> {
+    let mut maximum = 0_i32;
+    let mut length = std::mem::size_of_val(&maximum);
+    // The per-process soft limit can have been lowered after a descriptor was opened.
+    let result = unsafe {
+        libc::sysctlbyname(
+            c"kern.maxfilesperproc".as_ptr(),
+            std::ptr::addr_of_mut!(maximum).cast(),
+            &mut length,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    ensure!(
+        result == 0
+            && length == std::mem::size_of_val(&maximum)
+            && (3..=1_048_576).contains(&maximum),
+        "Cannot establish the complete descriptor range."
+    );
+    Ok(maximum)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn descriptor_bound() -> Result<i32> {
+    anyhow::bail!("Protected Chat is available only on macOS.")
+}
+
+fn sandbox(plan: &Launch, pty: bool) -> Result<Command> {
+    let limit = descriptor_bound()?;
+    let mut command = Command::new("/usr/bin/sandbox-exec");
+    command
+        .arg("-p")
+        .arg(&plan.policy)
+        .arg(&plan.image.canonical_path)
+        .current_dir(&plan.folder)
+        .env_clear()
+        .env("HOME", &plan.home)
+        .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+        .env("TERM", "xterm-256color")
+        .env("LANG", "en_US.UTF-8")
+        .env("DISABLE_AUTOUPDATER", "1");
+    // Mark every descriptor beyond stdio, including descriptors opened without CLOEXEC
+    // by a library. Keep Rust's exec error pipe available until a successful exec.
+    unsafe {
+        command.pre_exec(move || {
+            if pty
+                && (libc::setsid() < 0
+                    || libc::ioctl(0, libc::TIOCSCTTY as _, 0) < 0
+                    || libc::tcsetpgrp(0, libc::getpgrp()) < 0)
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+            for fd in 3..limit {
+                if libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) < 0 {
+                    let error = std::io::Error::last_os_error();
+                    if error.raw_os_error() != Some(libc::EBADF) {
+                        return Err(error);
+                    }
+                }
+            }
+            Ok(())
+        });
+    }
+    Ok(command)
+}
+
+fn require_opening(app: &Application, id: &str, plan: &Launch) -> Result<()> {
+    super::require_interactive_chat()?;
+    let db = app.store.lock()?;
+    ensure!(
+        app.dispatch_enabled()
+            && !app.is_draining()
+            && !crate::workflow::start::restore_held(&db)?
+            && db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM chats WHERE id=?1 AND state='opening')",
+                [id],
+                |r| r.get::<_, bool>(0)
+            )?,
+        "The chat was closed before launch."
+    );
+    plan.check_lease(&db, id)
+}
+
+pub(super) fn spawn(app: &Application, plan: &Launch, id: &str) -> Result<(Child, File)> {
+    plan.revalidate(app)?;
+    require_opening(app, id, plan)?;
+    let (status, output) = crate::providers::bounded_inspection(
+        sandbox(plan, false)?.arg("--version"),
+        "inspect protected Claude",
+        Duration::from_secs(10),
+    )?;
+    ensure!(
+        status.success() && std::str::from_utf8(&output)?.trim() == VERSION,
+        "Installed Claude version changed."
+    );
+    let mut command = sandbox(plan, true)?;
+    command.arg("--session-id").arg(plan.session_id.to_string());
+    command.args([
+        "--model",
+        MODEL,
+        "--effort",
+        EFFORT,
+        "--strict-mcp-config",
+        "--mcp-config",
+        r#"{"mcpServers":{}}"#,
+        "--setting-sources",
+        "",
+        "--disable-slash-commands",
+    ]);
+    let mut primary = -1;
+    let mut secondary = -1;
+    let mut initial = size(34, 112)?;
+    // openpty returns two independently owned descriptors. Transfer both to File immediately.
+    let result = unsafe {
+        libc::openpty(
+            &mut primary,
+            &mut secondary,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut initial,
+        )
+    };
+    ensure!(result == 0, "Cannot reserve a terminal.");
+    let master = unsafe { File::from_raw_fd(primary) };
+    let slave = unsafe { File::from_raw_fd(secondary) };
+    for fd in [primary, secondary] {
+        ensure!(
+            fd > 2 && unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } == 0,
+            "Cannot isolate terminal descriptors."
+        );
+    }
+    // Don't record line-discipline echoes before the CLI takes over the terminal.
+    let mut attrs = std::mem::MaybeUninit::<libc::termios>::uninit();
+    ensure!(
+        unsafe { libc::tcgetattr(secondary, attrs.as_mut_ptr()) } == 0,
+        "Cannot read terminal settings."
+    );
+    let mut attrs = unsafe { attrs.assume_init() };
+    attrs.c_lflag &= !(libc::ECHO | libc::ECHONL);
+    ensure!(
+        unsafe { libc::tcsetattr(secondary, libc::TCSANOW, &attrs) } == 0,
+        "Cannot disable terminal echo."
+    );
+    let flags = unsafe { libc::fcntl(primary, libc::F_GETFL) };
+    ensure!(
+        flags >= 0 && unsafe { libc::fcntl(primary, libc::F_SETFL, flags | libc::O_NONBLOCK) } == 0,
+        "Cannot configure the terminal."
+    );
+    command
+        .stdin(slave.try_clone()?)
+        .stdout(slave.try_clone()?)
+        .stderr(slave);
+    plan.revalidate(app)?;
+    let _admission = app
+        .intake_lock
+        .lock()
+        .map_err(|_| anyhow::anyhow!("Chat admission unavailable"))?;
+    require_opening(app, id, plan)?;
+    let child = command.spawn().context("Protected Claude launch failed")?;
+    Ok((child, master))
+}

@@ -19,13 +19,13 @@ Separate copies begin at the registered commit. Local edits stay in the
 original folder. If the branch moves during confirmation, review it again.
 
 Choose **Finish setup** on the project board. Sign in through the provider’s
-usual CLI. Set up [one workflow](#choose-your-setup-path) to unlock **New task**
-for this project. You can leave the other workflow for later. No sample task
+usual CLI. You can save ideas before setup. Complete [one workflow](#choose-your-setup-path)
+to queue or start a task for this project. You can leave the other workflow for later. No sample task
 is needed. **AI tools** shows what the installed tools support on this Mac.
 **Project settings → History** shows what you’ve verified for this project.
 
-After setup, choose **Open board**, then **New task** (⌘N). Only ready workflows
-appear. If both are ready, use **Workflow** on each task. To change the
+Choose **+** (⌘N) to add a task or open **Tasks → Ideas** to finish one.
+Under **Run with…**, choose an agent or team available for the project. To change the
 starting choice for future tasks, use **Project settings → Repository →
 Default workflow for new tasks**. See [creating a task and starting the queue](WORKFLOWS.md#create-and-run-tasks)
 and [choosing a workspace](#choose-a-task-checkout).
@@ -184,7 +184,7 @@ Full interactive qualification for those two providers is still pending.
 ### Interruptions during preparation
 
 Return to **Project settings → Setup**. For a task-specific check, reopen
-the draft and choose **Prepare and queue…**. After a restart, review the
+the draft and choose **Queue task…**. After a restart, review the
 last request before trying again. AgentPane rechecks saved results and
 asks before further paid work. Only actions that apply to the recorded
 check appear.
@@ -733,7 +733,7 @@ Final Verifier always needs a new invocation.
    and verify CLI sign-in. If a feature stays unavailable, check for signed
    updates and inspect the provider again, or use a listed version.
 2. In **Project settings → Setup**, recheck the affected agent or team.
-   On a draft, choose **Prepare and queue…** to review any remaining costs. A previous
+   On a draft, choose **Queue task…** to review any remaining costs. A previous
    project result cannot grant new task-specific or original-folder access.
 3. For Single agent, preparing a replacement uses no credits. Approve a
    new test separately. Only the latest matching result can activate the

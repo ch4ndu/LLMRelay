@@ -2,6 +2,7 @@ import SwiftUI
 
 enum FocusSettingsSection: String, CaseIterable {
     case general = "General", appearance = "Appearance", notifications = "Notifications"
+    case chats = "Chat and recordings"
     case service = "Service and recovery", tools = "AI tools", teams = "Saved teams"
 
     var page: DesktopPage {
@@ -29,7 +30,7 @@ struct FocusSettings: View {
             HStack(spacing: 0) {
                 ScrollView {
                     VStack(spacing: 4) {
-                        ForEach(FocusSettingsSection.allCases, id: \.self) { item in
+                        ForEach(FocusSettingsSection.allCases.filter { $0 != .chats || (!offline && !model.state["chat"].isNull) }, id: \.self) { item in
                             Button { if item != section { choose(item) } } label: {
                                 Text(item.rawValue).font(.body.weight(section == item ? .semibold : .regular))
                                     .multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true)
@@ -68,6 +69,12 @@ struct FocusSettings: View {
 
     @ViewBuilder private var page: some View {
         switch section {
+        case .chats:
+            if !offline && !model.state["chat"].isNull {
+                ChatSettings(model: model)
+                    .disabled(workspace.busy || workspace.shutdown != nil || workspace.folderReview != nil ||
+                              workspace.pendingDeletionReview != nil)
+            } else { Text("Reconnect to review Chat settings.") }
         case .tools: ProvidersView(model: model)
         case .teams: TeamPresetsView(model: model)
         case .service:
@@ -97,10 +104,19 @@ struct FocusSettings: View {
             Text("Closing this window keeps work running. Quit stops AgentPane and its service.")
             Text(verbatim: workspace.serviceLabel).fontWeight(.semibold)
             Text(verbatim: workspace.path).textSelection(.enabled).foregroundColor(studio.muted)
+            if let status = workspace.status, status.installed && !status.pending_installation,
+               !workspace.installationHeld || status.login_enabled || status.login_pending != nil {
+                Text(status.login_pending != nil ? "A login change needs attention." :
+                     status.login_enabled ? "The service starts at login." : "The service starts manually.")
+                Button(status.loginActionTitle) { send(.login) }
+                    .disabled(workspace.busy || model.busy || model.pending != nil || model.hasOpenWork)
+            }
             Button("Service and recovery") { choose(.service) }.desktopAction(.secondary)
             Divider()
             Text("Projects").font(.headline)
             Button("Manage projects") { model.filterWorkspace("") }.disabled(offline)
+            Button("Add project…") { model.addProject() }
+                .disabled(offline || model.busy || model.addProjectRequest != nil || model.pending != nil)
             if !model.visibleProjectID.isEmpty {
                 Button("Project settings") { model.openProjectSetup() }.disabled(offline)
             }
@@ -110,15 +126,31 @@ struct FocusSettings: View {
 
     private var notifications: some View {
         VStack(alignment: .leading, spacing: studio.gap) {
-            Text(workspace.notificationsEnabled ? "Workspace alerts are on." : "Workspace alerts are off.")
+            Text("Workspace alerts").font(.headline)
+            Text("Get a macOS notification for new items that need attention in this workspace. Opening an alert checks the current request. It never approves work.")
+            Text("Alerts omit task text and project names. Agent report reminders are separate and can use provider credits.")
+                .foregroundColor(studio.muted)
             if workspace.notificationsDenied {
-                Text("Allow AgentPane alerts in macOS Notifications.").foregroundColor(studio.colors.warning)
+                Label("macOS is blocking alerts for AgentPane.", systemImage: "bell.slash")
+                    .foregroundColor(studio.colors.warning)
                 Button("Notification settings…") { send(.notificationSettings) }
+            } else {
+                Text(workspace.notificationsEnabled ? "Notifications enabled for this workspace." : "Notifications off for this workspace.")
             }
             if !workspace.notificationsDenied || workspace.notificationsEnabled {
                 Button(workspace.notificationsEnabled ? "Disable notifications" : "Enable notifications…") {
                     send(.notifications)
-                }.desktopAction(.secondary).disabled(workspace.path.isEmpty || workspace.busy)
+                }.desktopAction(.secondary).disabled(workspace.path.isEmpty || workspace.busy || model.busy)
+            }
+            if !workspace.notice.isEmpty { Text(verbatim: workspace.notice).textSelection(.enabled) }
+            Divider()
+            Button("Open Queue") { model.openQueue(project: "") }.disabled(offline)
+            if !model.visibleProjectID.isEmpty {
+                Button("Project report reminders") {
+                    let id = model.visibleProjectID
+                    model.openOverview(.projects, revision: model.state["revision"].text, project: id)
+                    if model.page == .projects && model.projectID == id { model.projectSetupPanel = "Repository" }
+                }.disabled(offline)
             }
         }
     }

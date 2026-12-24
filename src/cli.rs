@@ -2964,7 +2964,7 @@ async fn run_workflow(args: WorkflowArgs) -> Result<()> {
             project_id: project,
             title,
             description,
-            acceptance_criteria: criteria,
+            acceptance_criteria: Some(criteria),
             priority,
             selection: selection.selection(true)?,
         },

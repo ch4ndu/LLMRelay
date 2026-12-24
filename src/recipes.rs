@@ -209,16 +209,14 @@ pub(crate) fn apply_command(
             visible_project(tx, project_id)?;
             bounded(&recipe.name, "recipe name", 100)?;
             bounded(&recipe.title, "task title", 200)?;
-            if recipe.description.len() > 16_384
-                || recipe.acceptance_criteria.is_empty()
-                || recipe.acceptance_criteria.len() > 32
-                || recipe
-                    .acceptance_criteria
-                    .iter()
-                    .any(|item| item.trim().is_empty() || item.len() > 2_000)
-            {
-                bail!("Recipe needs bounded task content and acceptance criteria")
+            let mut criteria = recipe.acceptance_criteria.clone();
+            if criteria.is_empty() {
+                criteria.push(
+                    crate::workflow::single_finish_line(&recipe.title, &recipe.description)
+                        .to_owned(),
+                );
             }
+            crate::workflow::validate_draft_content(&recipe.description, &criteria)?;
             let selection = &recipe.selection;
             let (config_hash, primary_hash, reviewer_hash) =
                 crate::workflow::single_agent_recipe_pins(tx, project_id, selection)?;
@@ -240,7 +238,7 @@ pub(crate) fn apply_command(
             let revision_id = uuid::Uuid::new_v4().to_string();
             tx.execute("INSERT INTO task_recipe_revisions(id,recipe_id,revision,title,description,acceptance_criteria_json,priority,required_check_ids_json,configuration_hash,workflow_version,workflow_hash,created_at,family,preset,definition_id,execution_config_revision_id,primary_profile_revision_id,primary_profile_hash,reviewer_profile_revision_id,reviewer_profile_hash)
                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,'single_agent',?13,?14,?15,?16,?17,?18,?19)",
-                params![revision_id,id,revision,recipe.title.trim(),recipe.description,serde_json::to_string(&recipe.acceptance_criteria)?,recipe.priority,serde_json::to_string(&selection.check_ids)?,config_hash,crate::workflow_resources::single_agent_definition(selection.preset)?.version,definition.1,now,selection.preset.as_str(),definition.0,selection.execution_config_revision_id,selection.profile_revision_id,primary_hash,selection.reviewer_profile_revision_id,reviewer_hash])?;
+                params![revision_id,id,revision,recipe.title.trim(),recipe.description,serde_json::to_string(&criteria)?,recipe.priority,serde_json::to_string(&selection.check_ids)?,config_hash,crate::workflow_resources::single_agent_definition(selection.preset)?.version,definition.1,now,selection.preset.as_str(),definition.0,selection.execution_config_revision_id,selection.profile_revision_id,primary_hash,selection.reviewer_profile_revision_id,reviewer_hash])?;
             let mut result = outcome(operation, "recipe", id, version, "saved");
             result.detail = json!({"revision_id":revision_id,"revision":revision});
             Ok(result)
@@ -425,17 +423,10 @@ pub(crate) fn apply_command(
             anchor_utc,
             ..
         } => {
-            if let Some(id) = schedule_id {
-                let mode: String = tx.query_row(
-                    "SELECT mode FROM recipe_schedules WHERE id=?1 AND project_id=?2",
-                    params![id, project_id],
-                    |row| row.get(0),
-                )?;
-                if mode != "create_draft" {
-                    bail!("This automatic schedule is retired. Create a new draft schedule.")
-                }
-            }
             visible_project(tx, project_id)?;
+            if let Some(id) = schedule_id {
+                require_draft_schedule(tx, project_id, id)?;
+            }
             bounded(name, "schedule name", 100)?;
             let anchor = parse_utc(anchor_utc)?;
             period(cadence)?;
@@ -473,21 +464,6 @@ pub(crate) fn apply_command(
             if schedule_id.is_none() {
                 tx.execute("INSERT INTO recipe_schedules(id,project_id,name,recipe_revision_id,cadence,anchor_utc,next_fire_utc,paused,version,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?6,NULL,1,1,?7,?7)", params![id,project_id,name.trim(),recipe_revision_id,cadence,anchor_utc,now])?;
             } else {
-                let executing: bool = tx.query_row(
-                    "SELECT mode IN ('run_authorized_research','run_authorized_recipe') FROM recipe_schedules WHERE id=?1",
-                    [&id],
-                    |row| row.get(0),
-                )?;
-                if executing {
-                    hold_waiting_occurrences(
-                        tx,
-                        &id,
-                        "Schedule edited; authorize future runs again",
-                    )?;
-                    tx.execute("UPDATE recipe_schedules SET mode='create_draft',active_authorization_id=NULL,paused=1,next_fire_utc=NULL WHERE id=?1", [&id])?;
-                    tx.execute("UPDATE recipe_schedules SET name=?1,recipe_revision_id=?2,cadence=?3,anchor_utc=?4,version=version+1,updated_at=?5 WHERE id=?6", params![name.trim(),recipe_revision_id,cadence,anchor_utc,now,id])?;
-                    return Ok(outcome(operation, "recipe_schedule", id, version, "paused"));
-                }
                 tx.execute("UPDATE recipe_schedules SET name=?1,recipe_revision_id=?2,cadence=?3,anchor_utc=?4,next_fire_utc=?5,paused=?6,version=version+1,updated_at=?7 WHERE id=?8", params![name.trim(),recipe_revision_id,cadence,anchor_utc,next_fire,paused,now,id])?;
             }
             Ok(outcome(
@@ -523,7 +499,7 @@ pub(crate) fn apply_command(
             hold_waiting_occurrences(
                 tx,
                 schedule_id,
-                "Future runs paused; this occurrence requires fresh future authorization",
+                "This automatic schedule has been retired. Review the occurrence before taking further action.",
             )?;
             Ok(outcome(
                 operation,
@@ -540,12 +516,7 @@ pub(crate) fn apply_command(
             ..
         } => {
             visible_project(tx, project_id)?;
-            let execution_mode: bool = tx.query_row("SELECT mode IN ('run_authorized_research','run_authorized_recipe') FROM recipe_schedules WHERE id=?1 AND project_id=?2", params![schedule_id,project_id], |row| row.get(0))?;
-            if execution_mode {
-                bail!(
-                    "Automatic recipe execution has been retired. Create a draft schedule instead."
-                )
-            }
+            require_draft_schedule(tx, project_id, schedule_id)?;
             let (anchor, cadence, revision_id): (String,String,String) = tx.query_row("SELECT anchor_utc,cadence,recipe_revision_id FROM recipe_schedules WHERE id=?1 AND project_id=?2 AND version=?3 AND archived_at IS NULL AND paused=1", params![schedule_id,project_id,expected_version], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?))).optional()?.ok_or_else(||anyhow!("schedule version is stale or not paused"))?;
             require_recipe_revision(tx, project_id, &revision_id)?;
             if let Some(reason) = fire_ineligible(tx, bundles, project_id, &revision_id)? {
@@ -566,6 +537,22 @@ pub(crate) fn apply_command(
         }
         _ => bail!("command is not a recipe command"),
     }
+}
+
+fn require_draft_schedule(db: &Connection, project: &str, schedule: &str) -> Result<()> {
+    let draft: bool = db
+        .query_row(
+            "SELECT mode='create_draft' AND active_authorization_id IS NULL
+             FROM recipe_schedules WHERE id=?1 AND project_id=?2",
+            params![schedule, project],
+            |row| row.get(0),
+        )
+        .optional()?
+        .ok_or_else(|| anyhow!("The schedule is unavailable in this project."))?;
+    if !draft {
+        bail!("Automatic recipe execution has been retired. Create a draft schedule instead.")
+    }
+    Ok(())
 }
 
 fn hold_waiting_occurrences(connection: &Connection, schedule: &str, reason: &str) -> Result<()> {
@@ -1305,7 +1292,9 @@ fn materialize(
     let roles_value: Value = serde_json::from_str(&roles)?;
     validate_roles(&roles_value)?;
     let criteria: Vec<String> = serde_json::from_str(&criteria)?;
-    crate::workflow::project_setup::require_trip_roles(tx, project_id, &roles_value, bundles)?;
+    if schedule.is_none() {
+        crate::workflow::project_setup::require_trip_roles(tx, project_id, &roles_value, bundles)?;
+    }
     let task_id = crate::workflow::insert_task_rows(
         tx,
         project_id,
@@ -1318,6 +1307,7 @@ fn materialize(
         false,
         now,
     )?;
+    crate::workflow::project_setup::pin_default_trip(tx, &task_id, now)?;
     let (schedule_id, scheduled_for) = schedule
         .map(|(id, time)| (Some(id), Some(time)))
         .unwrap_or((None, None));
@@ -1368,22 +1358,6 @@ fn single_agent_selection(
     Ok(selection)
 }
 
-fn single_agent_draft_selection(
-    connection: &Connection,
-    bundles: &crate::provider_compatibility::BundleSet,
-    project_id: &str,
-    revision_id: &str,
-) -> Result<crate::domain::TaskWorkflowSelectionInput> {
-    let selection = single_agent_selection(connection, project_id, revision_id)?;
-    crate::workflow::project_setup::require_selection(
-        connection,
-        project_id,
-        Some(&selection),
-        bundles,
-    )?;
-    Ok(selection)
-}
-
 fn materialize_single_agent(
     tx: &Transaction<'_>,
     bundles: &crate::provider_compatibility::BundleSet,
@@ -1393,7 +1367,15 @@ fn materialize_single_agent(
     now: &str,
 ) -> Result<String> {
     visible_project(tx, project_id)?;
-    let selection = single_agent_draft_selection(tx, bundles, project_id, revision_id)?;
+    let selection = single_agent_selection(tx, project_id, revision_id)?;
+    if schedule.is_none() {
+        crate::workflow::project_setup::require_selection(
+            tx,
+            project_id,
+            Some(&selection),
+            bundles,
+        )?;
+    }
     let (title, description, criteria, priority): (String,String,String,i64) = tx.query_row("SELECT title,description,acceptance_criteria_json,priority FROM task_recipe_revisions WHERE id=?1",[revision_id],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?)))?;
     let task = crate::workflow::insert_task_rows(
         tx,
@@ -1497,7 +1479,7 @@ fn fire_ineligible(
         return expected_ineligibility(error, "project_unavailable");
     }
     if recipe_family(connection, revision_id)? == "single_agent" {
-        return match single_agent_draft_selection(connection, bundles, project_id, revision_id) {
+        return match single_agent_selection(connection, project_id, revision_id) {
             Ok(_) => Ok(None),
             Err(error) => expected_ineligibility(error, "single_agent_recipe_pins_unavailable"),
         };
@@ -1543,7 +1525,7 @@ fn fire_ineligible(
     if validate_roles(&roles).is_err() {
         return Ok(Some("profile_invalid"));
     }
-    if !crate::trip::project_team_ready(connection, project_id, bundles)? {
+    if !crate::trip::scheduled_team_current(connection, project_id, bundles)? {
         return Ok(Some("project_setup_required"));
     }
     if !crate::workflow::project_setup::matches_team(connection, project_id, &roles)? {
@@ -1645,12 +1627,13 @@ fn scheduled_intake_tick_inner(
         if held {
             break;
         }
-        let schedule: Option<(String,String,String,String,Option<String>)> = tx.query_row(
-            "SELECT s.project_id,s.recipe_revision_id,s.cadence,s.next_fire_utc,s.active_authorization_id FROM recipe_schedules s JOIN projects p ON p.id=s.project_id
+        let schedule: Option<(String, String, String, String)> = tx.query_row(
+            "SELECT s.project_id,s.recipe_revision_id,s.cadence,s.next_fire_utc FROM recipe_schedules s JOIN projects p ON p.id=s.project_id
              WHERE s.id=?1 AND p.internal_purpose IS NULL AND s.paused=0 AND s.archived_at IS NULL AND s.mode='create_draft' AND s.active_authorization_id IS NULL AND s.next_fire_utc<=?2",
-            params![schedule_id,now_text],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?)),
+            params![schedule_id, now_text],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         ).optional()?;
-        let Some((project_id, revision_id, cadence, next_text, grant)) = schedule else {
+        let Some((project_id, revision_id, cadence, next_text)) = schedule else {
             continue;
         };
         let first = parse_utc(&next_text)?;
@@ -1675,21 +1658,15 @@ fn scheduled_intake_tick_inner(
         };
         let fire_time = newest.to_rfc3339_opts(SecondsFormat::Secs, true);
         let missed_first = (missed_count > 0).then_some(next_text.as_str());
-        let reason = if eligible && grant.is_none() {
+        let reason = if eligible {
             fire_ineligible(&tx, &store.compatibility_bundles, &project_id, &revision_id)?
-        } else if eligible {
-            None
         } else {
             Some("before_service_start")
         };
         let provisional = tx.execute(
-            "INSERT INTO recipe_schedule_fires(schedule_id,scheduled_for_utc,recipe_revision_id,outcome,reason,missed_first_utc,missed_last_utc,missed_count,created_at,authorization_id)
-             VALUES(?1,?2,?3,CASE WHEN ?9 IS NOT NULL AND ?10 THEN
-               CASE WHEN EXISTS(SELECT 1 FROM recipe_schedule_fires WHERE schedule_id=?1
-                 AND outcome IN ('reserved','running','stop_requested','recovery_required'))
-                 THEN 'held' ELSE 'recovery_required' END ELSE 'missed' END,
-               ?4,?5,?6,?7,?8,?9) ON CONFLICT(schedule_id,scheduled_for_utc) DO NOTHING",
-            params![schedule_id,fire_time,revision_id,reason,missed_first,missed_last,missed_count,now_text,grant,eligible],
+            "INSERT INTO recipe_schedule_fires(schedule_id,scheduled_for_utc,recipe_revision_id,outcome,reason,missed_first_utc,missed_last_utc,missed_count,created_at)
+             VALUES(?1,?2,?3,'missed',?4,?5,?6,?7,?8) ON CONFLICT(schedule_id,scheduled_for_utc) DO NOTHING",
+            params![schedule_id,fire_time,revision_id,reason,missed_first,missed_last,missed_count,now_text],
         )?;
         if provisional == 1 {
             let (outcome, task_id) = if !eligible {

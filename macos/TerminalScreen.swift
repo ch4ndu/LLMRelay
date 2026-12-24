@@ -77,6 +77,12 @@ struct TerminalScreen {
     private(set) var hasGap = false
     private(set) var discardedRows = 0
 
+    var hasCompleteDisplay: Bool {
+        utf8.isEmpty && escape == .normal && grid.lines.contains { line in
+            line.contains { !$0.text.isEmpty && !$0.text.allSatisfy(\.isWhitespace) }
+        }
+    }
+
     mutating func resize(columns: Int, rows: Int) {
         let width = min(360, max(10, columns)), height = min(120, max(2, rows))
         if width == self.columns && height == self.rows { return }

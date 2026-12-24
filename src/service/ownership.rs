@@ -309,6 +309,7 @@ pub(super) fn forms_generation(file: &Value) -> Option<u32> {
         2 if file["version"] == 1 => Some(1),
         3 if file["journalGeneration"] == 2 && file["formsVersion"] == 2 => Some(2),
         3 if file["journalGeneration"] == 3 && file["formsVersion"] == 3 => Some(3),
+        3 if file["journalGeneration"] == 4 && file["formsVersion"] == 4 => Some(4),
         _ => None,
     }
 }
@@ -419,6 +420,11 @@ fn desktop_pending(file: &Value, key: &str, legacy: bool) -> bool {
         return false;
     }
     let operation = match (path, kind) {
+        ("/api/chat/command", _)
+            if !legacy && file["journalGeneration"] == 4 && crate::chat::valid_command(body) =>
+        {
+            body
+        }
         ("/api/operation", "workflow") => {
             let command = &body["command"];
             if !legacy && command.get("conversation_source").is_some() {
@@ -455,7 +461,39 @@ fn desktop_pending(file: &Value, key: &str, legacy: bool) -> bool {
         ) => body,
         _ => return false,
     };
-    if operation["kind"] == "replace_reviewer" && file["journalGeneration"] != 3 {
+    if matches!(
+        operation["kind"].as_str(),
+        Some("save_ideas" | "delete_idea" | "convert_idea")
+    ) && (path != "/api/operation"
+        || kind != "workflow"
+        || file["journalGeneration"] != 4
+        || uuid(&operation["operation_id"]).is_none()
+        || serde_json::from_value::<crate::domain::WorkflowCommand>(operation.clone()).is_err())
+    {
+        return false;
+    }
+    if (operation["kind"] == "replace_reviewer"
+        && !matches!(file["journalGeneration"].as_u64(), Some(3 | 4)))
+        || (matches!(
+            operation["kind"].as_str(),
+            Some(
+                "start_task"
+                    | "withdraw_start"
+                    | "end_task"
+                    | "retry_end_task"
+                    | "redirect_dependency"
+            )
+        ) && (path != "/api/command"
+            || file["journalGeneration"] != 4
+            || serde_json::from_value::<crate::domain::HumanCommand>(operation.clone()).is_err()
+            || operation["task_id"] != file["taskID"]
+            || !operation["task_id"]
+                .as_str()
+                .is_some_and(|id| !id.trim().is_empty() && id.len() <= 256)
+            || operation["expected_version"]
+                .as_i64()
+                .is_none_or(|version| version <= 0)))
+    {
         return false;
     }
     let payload = serde_json::json!({
@@ -509,7 +547,7 @@ pub(super) fn desktop_owned(name: &str, bytes: &[u8], key: &str, evidence: &Obse
     // Only a sealed v1 folder can own the retired draft and request encodings.
     let generation = match evidence.schema {
         Some(1) if file.get("journalGeneration").is_none() => 1,
-        Some(version @ (2 | 3)) if file["journalGeneration"] == version => version,
+        Some(version @ 2..=4) if file["journalGeneration"] == version => version,
         _ => return false,
     };
     match name {
@@ -697,7 +735,7 @@ pub(super) fn initialized_here(
         .is_ok_and(|r| r.initialized_folder == Some(folder) && r.database == Some(database))
 }
 
-pub(super) fn backup_directories(
+pub(crate) fn backup_directories(
     home: &Path,
     paths: &InstancePaths,
     roots: &mut BTreeSet<PathBuf>,
@@ -1060,7 +1098,7 @@ pub(super) fn load(
             && digest == Some(hash(&serde_json::to_vec(&value)?))
             && matches!(
                 (value.version, evidence.schema),
-                (1, Some(1)) | (2, Some(2)) | (3, Some(3))
+                (1, Some(1)) | (2, Some(2)) | (3, Some(3)) | (4, Some(4))
             )
             && value.evidence == expected
             && evidence.created

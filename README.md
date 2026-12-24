@@ -29,13 +29,13 @@ under **Privacy & Security**. Stop if macOS reports damage or malware.
 
 Open **Queue** to see work that needs a decision and to watch running tasks. Use the project menu to switch folders or choose **All projects**. Press ⌘F to find a task and ⌘R to refresh. Use **Back** (⌘[) to return.
 
-In **Tasks**, use the section menu for **Board**, **Up next and run limits**, **Drafts and archive**, **Project settings**, **Templates, schedules and notes**, **Decisions**, **Sessions and permissions**, **Done** and **History**. Select a project for the sections that need one. Open **Memory** to review saved knowledge.
+Open the **Tasks** menu to switch between Ideas, Up next, Board, Templates, Schedules, Done and History. Choose a project for sections that need one. Use **Memory** to check the source of a lesson before reusing it.
 
 Click the gear (⌘,) for **Settings**. **Appearance** has six themes, System, Light and Dark modes, two spacing options and a separate app icon. Open **AI tools** or **Saved teams** to manage your choices. **Service and recovery** shows the local service controls.
 
 ## Choose how you want to work
 
-Each task uses a workflow you’ve checked for this project. When both are ready, **New task** lets you switch between them. Under **Project settings → Repository**, the default workflow affects future tasks only.
+You can save an idea before you set up a project. When you're ready to run it, choose a project and use **Run with…** to select an available agent or team. Under **Project settings → Repository**, the default workflow affects future tasks only.
 
 | Workflow | Who does the work | What you review |
 | --- | --- | --- |
@@ -44,7 +44,7 @@ Each task uses a workflow you’ve checked for this project. When both are ready
 
 New to TRIP? Open **How TRIP works** in setup or **Saved teams**. A preset saves each role’s provider, model and effort. Choose a preset in setup to check it for this project. New tasks show presets that match the verified team. AgentPane includes its own TRIP workflow and leaves standalone skills and CLI preferences alone.
 
-In **New task**, find **Who will do it?** and open **Task settings** to review the agents and choose **Where to work**.
+Review the selection, access and **Where to work** before starting.
 
 - **Separate workspace** starts from the project’s registered commit. Uncommitted edits stay in your original folder. Choose this to review before applying changes or when an agent requires it.
 - **Original folder** lets a [compatible agent or team](docs/PROVIDER_COMPATIBILITY.md#where-agents-can-work) change the actual project, including files with local edits. Save important work first. Avoid simultaneous edits. Cancelling a task leaves its edits on disk.
@@ -55,11 +55,15 @@ In **New task**, find **Who will do it?** and open **Task settings** to review t
 >
 > When a search has no matches, show “No results found” and the search text. Confirm that matching results still appear normally.
 
-Describe the change in your own words. For Single agent, add at least one expected result before queueing. For TRIP, expected results are optional. Open **Title and priority** to edit the suggested title.
+Choose **+** or press **⌘N**. Describe the change. If you leave the finish line blank for a single agent, the request itself is the finish line.
 
-- **Saved on this Mac** means your edits are private to this Mac. Close the editor and return via **Drafts on this Mac** on the board. Closing an untouched editor leaves no draft.
-- **Save project draft…** adds a draft to **To do**. It won’t run. Open the card and choose **Task settings → Prepare and queue…** when ready.
-- **Add to queue…** starts the review of this task’s settings and access. Confirm queueing after any required checks. The project’s **Manual** or **Automatic** setting controls when ordinary work begins.
+- **Save for later** puts it in **Tasks → Ideas**. A project and agent can wait.
+- **Queue task** follows the project's Manual or Automatic setting.
+- **Start** requests just this task. Check the agent or team, access, project and location first. Running a task can use credits.
+
+Closing a changed form can leave unsent edits on this Mac. Reopen the local draft to finish it. Only saved ideas appear in the service's data.
+
+![Saved ideas and the selected idea in AgentPane](docs/images/ideas.png)
 
 ### When AgentPane asks to check access
 
@@ -75,13 +79,13 @@ Check the folder, agents and exact commands, then choose **Authorize and queue**
 
 Open the card to **Pause** or **Revoke access**. For a failed check, open **Decisions**. A provider may ask about the test folder and task folder separately. Access ends at **Review**. You still decide whether to accept the result and apply the changes. See [what the grant covers](docs/SECURITY.md#full-access-for-this-task).
 
-To find an unfinished request, choose **Drafts on this Mac** on the project board. If a restart left the draft read-only, **Copy text to new draft** keeps the original and lets you review the agent and permissions again.
+Open **Tasks → Ideas** to resume an unsent idea. For older project forms, use **Drafts on this Mac** on the board. If a form is read-only, **Copy text to new draft** keeps the original and lets you review the agent and permissions again.
 
 ### Start the queue
 
-Look for a queue number on cards in **To do**. On the project board, choose **Manual** or **Automatic** for this project’s current and future queue.
+Open **Tasks → Up next** to review the queue and choose **Manual** or **Automatic** for this project's current and future work.
 
-- **Manual** is the default. For one eligible task in a separate workspace, choose **Task settings → Prepare this task only…**, then **Decisions → Continue**. Other queued tasks keep waiting.
+- **Manual** is the default. **Start** runs the selected eligible task in a separate workspace. Other tasks keep waiting. **Prepare only** pauses for your next decision.
 - **Automatic** lets eligible tasks begin and use credits. Review the queue summary before switching. Original folder tasks need this setting. Drafts stay drafts.
 
 An original-folder task waits until the project is idle. To run another task alongside it, choose **Separate workspace** and enable **Allow this task to run alongside another task**. The next original-folder task waits for both tasks to finish. Project and provider limits still apply.
@@ -104,11 +108,18 @@ Open any board card, including a task in progress. **Overview** shows the reques
 
 ## Reuse what the team learned
 
-Search **Memory → History** for a file, agent or earlier task. Open the source, **Add correction** or **Reference in new task** within the same project. The ledger draws on reports, checks, decisions and approved notes. Private provider histories and terminal recordings stay out of it.
+Search **Memory → Ledger** for a file, agent or earlier task. Open the source, **Add correction** or **Reference in new task** within the same project. The ledger draws on reports, checks, decisions and approved notes. Private provider histories and terminal recordings stay out of it.
 
 Agents receive cited findings and may get up to three observations from accepted work when a related task has matching files. The Final Verifier starts fresh, so include every requirement in the task or approved plan. Check that earlier findings still match today’s files. See [shared project history](docs/TASKDECK_LEDGER_DELIVERY.md#shared-project-history) and [Project notes](docs/WORKFLOWS.md#project-knowledge-with-explicit-provenance).
 
 Open a task’s **Context → Lesson delivery for this task** to see which hints AgentPane sent. In **Memory → Lessons**, compare sources, correct a finding, stop using it or draft a guide from multiple tasks. Manage automatic memory in **Project settings → Repository**. [Learn how withdrawal and project guides work](docs/TASKDECK_LEDGER_DELIVERY.md#manage-project-memory).
+
+## Chat availability
+
+New chats are on hold. The terminal cannot verify which conversation
+and account would receive a message. If a data folder contains chats,
+the **Chat** tab stays visible. You can [close a chat or manage its
+recording](docs/OPERATIONS.md#chats-and-recordings).
 
 ## After updating a provider CLI
 
@@ -130,14 +141,14 @@ Earlier TRIP checks covered a different interaction path. [Full interactive Mana
 
 ## Pause, restart and recover
 
-- **Pause now** or **Cancel task** stops work on a task. Wait for confirmation. Switching to Manual leaves running tasks, approved checks and separately authorized starts in place.
+- Use **Pause now** to interrupt a task. To end it before accepting the result, choose **End task…**. Review the affected tasks and folders, then choose whether to keep the work or start over. Wait for confirmation before reusing the folder. Switching to Manual leaves running tasks, approved checks and separately authorized starts in place.
 - **Close window** (⌘W) leaves the service running. **Quit AgentPane** (⌘Q) stops the selected service and waits for it to exit. **Stop service** keeps the app open.
 - After restarting, open the task and choose **Resume after restart** when offered. If an action’s outcome is unclear, refresh and inspect the recorded result before trying again. See [restart and recovery](docs/OPERATIONS.md#restart-and-restore).
 - Choose **Settings → Start fresh…** or **Recovery steps → Start fresh…**. **Keep old data** is selected initially. Check the location and stop status before confirming.
 
 ### Data and command-line tools
 
-This pre-beta build creates a schema 3 database in an empty folder. Without a saved selection the default is `~/Library/Application Support/AgentPane/Instances/Default`. Existing schema 1 or 2 data requires a matching app. There is no automatic migration. Review [Start fresh and retained data](docs/OPERATIONS.md#start-fresh-and-retained-data) before switching.
+This pre-beta build creates a schema 4 database in an empty folder. Without a saved selection the default is `~/Library/Application Support/AgentPane/Instances/Default`. Use the matching app for any data saved under schemas 1–3. There is no automatic migration. Review [Start fresh and retained data](docs/OPERATIONS.md#start-fresh-and-retained-data) before switching.
 
 The ZIP includes `bin/agentpane`. The app also includes the same CLI at `AgentPane.app/Contents/Helpers/agentpane`. Add the directory containing the CLI to your PATH or use the full path.
 

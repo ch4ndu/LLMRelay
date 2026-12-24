@@ -78,7 +78,7 @@ supported.
 
 Open **Project settings → History** to see earlier checks. Use **Setup** to
 recheck the affected agent or team. On an existing draft, choose **Task
-settings → Prepare and queue…** to review remaining access. A new interactive Codex Manager needs the
+settings → Queue task…** to review remaining access. A new interactive Codex Manager needs the
 0.178.0 profile and a [rechecked team](TASKDECK_MANAGER.md).
 
 Repeating login or folder trust cannot add support for a new CLI version.
@@ -135,6 +135,43 @@ resume; the app should explain the next available action.
 
 The sections below retain detailed recovery rules for troubleshooting. For a
 first task, use the [README walkthrough](../README.md#create-a-useful-first-task).
+
+## Chats and recordings
+
+**New chats and typing are unavailable.** The terminal cannot verify
+which conversation and account would receive a message. Check
+**Settings → Chat and recordings** for availability. The **Chat** tab
+appears when the data folder contains a chat.
+
+1. Select a chat. If the service can identify the live terminal, you
+   can view and resize it. A chat uses no task slot.
+2. **Pause recording…** leaves the CLI running. **Resume recording…**
+   saves new output only. **Saved recording** shows what was kept.
+   A saved copy can include private text echoed to the terminal.
+3. **Close chat…** stops the CLI and keeps the recording. If closure
+   could not be verified, the folder stays reserved. Check the reason
+   and choose **Retry close…** when safe.
+
+Closing the window leaves the service running. On Quit, review the
+shutdown prompt. Quitting while disconnected can leave chats running.
+After sleep, a crash or logout, reconnect and check the chat's status.
+If the service lost track of a live process, its folder stays reserved
+until a later Mac restart confirms closure. A chat never restarts
+automatically. Unsent input can be lost. Check for active chats before switching data folders or restoring
+a backup. A backup can contain saved terminal output.
+
+### Manage saved output
+
+**Settings → Chat and recordings** starts with three open chats, 64 MiB
+per recording and 512 MiB shared. Each meter warns at 80%.
+
+- At the per-chat limit, new output replaces the oldest saved output.
+  Choose **Increase limit** or **Save a copy…** before it fills.
+- At the shared limit, chats continue and recording stops. Use
+  **Manage recordings** to free space or raise the limit.
+- Choose **Review limits…** to see which output a reduction would remove.
+  Cancel to keep the current settings. To delete a recording, close
+  the chat first. These changes leave the CLI's own history intact.
 
 ## Background service and menu bar
 
@@ -401,6 +438,23 @@ Attaching does not launch another agent or resume an ended conversation. It stay
 
 ## Saved drafts
 
+**Tasks → Ideas** separates unfinished edits on this Mac from ideas saved
+in the current workspace. Use **Resume** for an unfinished list. After
+pasting, uncheck any lines you want to leave on this Mac and check the
+number on the Save button. To use a saved idea again, choose **Duplicate**.
+Discarding an unsent edit leaves the saved version in place. Saved ideas
+share 4 MiB, including their settings. If a save exceeds that limit,
+the whole list stays unsaved. Keep your edits on this Mac and shorten,
+convert or delete saved ideas before trying again.
+
+Choose **Create draft** to make a task without requesting a start. If an
+interruption leaves the outcome unclear, check the saved request and the
+project drafts first. A converted idea can only create one task. A queued
+task can be waiting for approval, a dependency or a free place. Open
+**Tasks → Up next** to see why. Choose **Withdraw Start** before the
+task starts to send it back to Drafts. This works in Manual and Automatic
+mode and leaves the project's queue setting unchanged.
+
 The project board shows **Local drafts** when that project has saved forms.
 Choose **Resume** to continue a current draft. After a restart, a plain new-task
 draft can be read-only. Choose **Copy text to new draft** to reuse its title,
@@ -409,6 +463,26 @@ do not transfer. The original stays available. For an unresolved save, check
 the saved request before starting another task.
 
 Use **Finish later** to keep edits on this Mac. If AgentPane cannot confirm a save, keep the form open and copy the text before leaving.
+
+## End a task before acceptance
+
+Open the task and choose **End task…**. Check the folder and the list of
+tasks that depend on this one. **Keep workspace** keeps history and any
+existing workspace. **Start over** also creates one new draft with the
+same dependencies. Check the new draft's settings and access before
+starting it. Neither option applies changes or removes edits in the
+original folder.
+
+Until the service can verify that work has stopped, the task stays on
+hold. If an agent is still running, open **Finish stopping this task**.
+Choose **Ask it to stop again**. **Force stop this process** can interrupt
+writes. Review the process before confirming. Choose **Retry End** to
+check the task and its workspace again. AgentPane keeps a reservation
+when it cannot tell whether workspace creation started.
+
+When the task ends, open an unstarted dependent and choose **Review dependencies**.
+Use **Release dependency…** or **Redirect to…** to change a direct link. Indirect links remain. For a task that has already
+started, use **End task… → Start over** and edit the new draft.
 
 ## Continue with another agent
 
@@ -700,9 +774,9 @@ The export omits setup previews, runtime proof challenges, local paths, freeform
 
 ## Start fresh and retained data
 
-Open **Settings → Start fresh…** or **Recovery steps → Start fresh…** when the service is unavailable. Check the full paths before continuing. An app opened with `--data-dir` leaves the usual selection alone. Return to the same explicit path to check the recorded outcome.
+Open **Settings → Service and recovery → Start fresh…** or use **Recovery steps → Start fresh…** when the service is unavailable. Check the full paths before continuing. An app opened with `--data-dir` leaves the usual selection alone. Return to the same explicit path to check the recorded outcome.
 
-**Keep old data** is selected initially. Review running work, unapplied results, saved drafts, unconfirmed requests and known backups. An unknown count means AgentPane could not inspect it. If the preview changes, review the new one. A pending request stays with the old folder. Do not send it again just because a reply was lost.
+**Keep old data** is selected initially. Review running work, unapplied results, saved ideas, task drafts, unsent drafts on this Mac, open and closed chats, unconfirmed requests and known backups. An unknown count means AgentPane could not inspect it. If the preview changes, review the new one. A pending request stays with the old folder. Do not send it again just because a reply was lost.
 
 Confirming asks the service to stop. AgentPane waits for its exit and checks for remaining work. If it cannot verify shutdown, keep the old folder selected. Use a matching version to stop the service and check again. If some work already stopped, check its status before resuming. An incompatible version cannot open the old database. If your last shutdown record predates the process checks, start and quit a compatible build with those checks before trying again. Finish an interrupted switch with the version that began it.
 
@@ -988,7 +1062,7 @@ attempt workspaces and retained sessions remain bound to their recorded identity
 the new build does not silently rewrite those bindings.
 
 When AgentPane reports stale project readiness, open the draft’s **Task
-settings** and choose **Prepare and queue**. Review the current team and
+settings** and choose **Queue task…**. Review the current team and
 the proposed checks. An attempt pinned to the previous workflow or
 workspace policy still needs a fresh attempt through task recovery.
 Project reactivation alone does not make an old attempt or native session current.
@@ -1000,7 +1074,7 @@ reuse old qualification evidence to bypass these checks.
 
 ## Database restore points
 
-This pre-beta build creates schema 3 in an empty workspace. The service checks
+This pre-beta build creates schema 4 in an empty workspace. The service checks
 the instance lock and any interrupted restore before opening the database.
 Use a matching app to inspect earlier data. For an incompatible database,
 review [Start fresh and retained data](#start-fresh-and-retained-data).
@@ -1395,8 +1469,7 @@ a passing result only when the fixture, settings, attempts, commands,
 invocation and accepted report match. Closing a session cannot turn failure
 into success. A rejected report stays in the history of that invocation.
 
-For a failed check, correct the cause and return to **Prepare and queue**
-on the draft. A fresh check needs new approval. Refreshing or resubmitting
+For a failed check, correct the cause and choose **Queue task…** on the draft. A fresh check needs new approval. Refreshing or resubmitting
 a rejected report cannot authorize another paid call.
 
 ## Missing-report reminders
