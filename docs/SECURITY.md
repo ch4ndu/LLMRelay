@@ -230,6 +230,11 @@ Treat the QR and manual code as secrets. Restrict projects and grant only
 the actions needed. Revoke lost phones immediately. Disabling access or
 restarting the service invalidates the pairing.
 
+Treat saved ideas as local phone data. A confirmed revocation blocks the
+grant in the running phone process before cleanup. If secure storage cannot
+save the removal before that process exits, offline data may remain
+readable at the next launch. Mac revocation cannot guarantee remote erasure.
+
 Check the VPN addresses on both devices. A tunnel interface and address
 alone cannot authenticate a VPN provider. Both routes require the same
 certificate pin and device grant. The phone never switches automatically.

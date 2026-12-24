@@ -6,6 +6,10 @@ import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.serialization.encodeToString
 
@@ -122,6 +126,73 @@ class CompanionTest {
         assertNull(owner.binding)
         assertNull(owner.endpoint)
         assertNull(owner.snapshot)
+    }
+
+    @Test
+    @OptIn(ExperimentalCoroutinesApi::class)
+    fun failedRevocationCannotReopenAnOfflineGrantOrRemoveItsReplacement() {
+        val features = listOf("monitor", "draft", "history")
+        val grant = Grant(GrantId("failed-removal"), pair.grant.credential, features)
+        val original = Pairing(pair.endpoint, host, grant)
+        val saved = PhoneState(original, records = listOf(
+            PrivateRecord(RecordKind.IDEA, host.instance, project, grant.grant, "Saved"),
+            PrivateRecord(RecordKind.ALERTS, host.instance, project, grant.grant, "settings"),
+        ))
+        val encoded = requestJson.encodeToString(saved)
+        assertFalse("grantIdentity" in encoded)
+        var disk = requestJson.decodeFromString<PhoneState>(encoded)
+        var writable = false
+        val storage = object : SecureStorage {
+            override suspend fun load() = disk
+            override suspend fun save(state: PhoneState) {
+                check(writable)
+                disk = state
+            }
+        }
+        val platform = object : MobilePlatform() {}
+        platform.setForeground(true)
+        val owner = MobileState(platform)
+        owner.restore(saved)
+        val page = Page(features, listOf(Project(project, "Shared")), 0, 0, 0, emptyList())
+        owner.acceptRead(owner.beginRead(), Snapshot(Selection(), page, null, Feature.supported(features)))
+        owner.open(CompanionRoute(Destination.DELEGATION, project))
+        val editor = CompanionState(owner, checkNotNull(owner.binding))
+        assertEquals("Saved", editor.idea)
+        assertTrue(editor.canWrite)
+        val subscriptions = saved.subscriptions()
+        assertEquals(1, subscriptions.size)
+        val before = platform.window
+        // The fixture completes synchronously and never contacts a Mac.
+        CoroutineScope(Dispatchers.Unconfined).async {
+            assertTrue(storage.revoke(original))
+            assertFalse(owner.ready)
+            assertFalse(editor.canWrite)
+            assertEquals("", editor.idea)
+            assertNull(owner.snapshot)
+            assertTrue(disk.subscriptions().isEmpty())
+            assertFalse(disk.presentAlerts(subscriptions) { error("Revoked alert") })
+            val blocked = platform.window
+            assertTrue(before != blocked)
+            assertFailsWith<IllegalStateException> { storage.snapshot() }
+            assertFalse(owner.restore(storage.load()))
+            assertTrue(owner.canRetryStorage)
+            assertNull(owner.binding)
+            assertFailsWith<IllegalStateException> { storage.replace(saved, saved) }
+
+            writable = true
+            assertTrue(owner.restore(storage.snapshot()))
+            assertNull(disk.pairing)
+            assertTrue(disk.records.isEmpty())
+            assertNull(owner.endpoint)
+            assertTrue(owner.savedIdeas.isEmpty())
+            val replacement = Grant(grant.grant, Secret("c".repeat(64)), features)
+            disk = PhoneState(Pairing(pair.endpoint, host, replacement))
+            assertFalse(storage.revoke(original))
+            assertEquals(blocked, platform.window)
+            assertTrue(owner.restore(storage.snapshot()))
+            assertEquals(pair.endpoint, owner.endpoint)
+            assertEquals(replacement, owner.stored.pairing?.grant)
+        }.getCompleted()
     }
 
     @Test

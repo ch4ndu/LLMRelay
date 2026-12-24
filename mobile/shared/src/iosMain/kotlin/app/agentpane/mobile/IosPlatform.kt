@@ -139,16 +139,20 @@ internal fun Endpoint.usesNoProxy(): Boolean {
 }
 
 
+internal actual fun mobileSha256(bytes: ByteArray): String {
+    val digest = UByteArray(32)
+    bytes.usePinned { input ->
+        digest.usePinned { output ->
+            checkNotNull(CC_SHA256(input.addressOf(0), bytes.size.toUInt(), output.addressOf(0)))
+        }
+    }
+    return digest.asByteArray().toHexString()
+}
+
 private fun Endpoint.authenticates(trust: SecTrustRef): Boolean {
     val leaf = SecTrustGetCertificateAtIndex(trust, 0) ?: return false
     val der = SecCertificateCopyData(leaf)?.useOwned { it.bytes() } ?: return false
-    val digest = UByteArray(32)
-    der.usePinned { input ->
-        digest.usePinned { output ->
-            checkNotNull(CC_SHA256(input.addressOf(0), der.size.toUInt(), output.addressOf(0)))
-        }
-    }
-    if (digest.asByteArray().toHexString() != fingerprint || !matchesLeaf(der)) return false
+    if (mobileSha256(der) != fingerprint || !matchesLeaf(der)) return false
 
     // Trust only this leaf, even when another chain would pass system validation.
     return cfString(address).useOwned { host ->

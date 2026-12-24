@@ -307,7 +307,8 @@ internal class MobileState(private val platform: MobilePlatform) {
     var now by mutableStateOf(nowMillis())
         private set
 
-    val ready get() = platform.activation.value != null && restoredWindow == platform.window && phone != null
+    val ready get() = platform.activation.value != null && restoredWindow == platform.window &&
+        phone != null && phone?.pairing?.revoked != true
     val canRetryStorage get() = !busy && failedWindow == platform.window && platform.activation.value != null
     val endpoint get() = if (ready) phone?.pairing?.endpoint else null
     val pending get() = if (ready) enrollment?.pending?.comparison else null
@@ -328,7 +329,9 @@ internal class MobileState(private val platform: MobilePlatform) {
         platform.activation.combine(platform.revocations) { activation, revocation ->
             AccessWindow(activation, revocation)
         }.collectLatest { window ->
-            if (window.activation == null || window != platform.window) return@collectLatest
+            if (window != platform.window) return@collectLatest
+            discardRevokedPairing()
+            if (window.activation == null) return@collectLatest
             try {
                 coroutineScope {
                     session = this
@@ -359,26 +362,37 @@ internal class MobileState(private val platform: MobilePlatform) {
         revision++
     }
 
-    private fun reset(pair: Pairing?, message: String?) {
-        if (pair == null || !pair.sameGrant(phone?.pairing)) ideaBuffers.clear()
-        selected = Selection()
-        last = null
-        enrollment = null
-        screen = Screen.QUEUE
-        notice = message
-        route = null
-        parent = null
-        choosing = null
-        fromInbox = null
-        phone = (phone ?: PhoneState()).copy(pairing = pair)
-        invalidate()
+    // Compare against the previous owner before publishing any replacement, including a cancelled save.
+    private fun install(next: PhoneState) {
+        val old = phone?.pairing
+        val pair = next.pairing
+        if (!old.sameBinding(pair)) {
+            if (pair == null || !pair.sameGrant(old)) ideaBuffers.clear()
+            selected = Selection()
+            last = null
+            enrollment = null
+            screen = Screen.QUEUE
+            notice = null
+            route = null
+            parent = null
+            choosing = null
+            fromInbox = null
+            invalidate()
+        }
+        phone = next
+    }
+
+    private fun discardRevokedPairing() {
+        val pair = phone?.pairing ?: return
+        if (pair.revoked) applyRevocation(pair, Failure.REVOKED)
     }
 
     internal suspend fun save(next: PhoneState, previous: PhoneState = stored) {
         // A lifecycle cancellation must not split a secure write from the next foreground load.
         try {
             withContext(NonCancellable) {
-                phone = checkNotNull(platform.storage).replace(previous, next)
+                install(checkNotNull(platform.storage).replace(previous, next))
+                discardRevokedPairing()
             }
         } catch (cancelled: CancellationException) {
             throw cancelled
@@ -412,18 +426,18 @@ internal class MobileState(private val platform: MobilePlatform) {
 
     internal fun restore(stored: PhoneState, window: AccessWindow = platform.window): Boolean {
         if (window != platform.window) return false
-        val old = phone?.pairing
-        val pair = stored.pairing
-        if (!old.sameBinding(pair)) {
-            reset(pair, null)
-        } else if (phone?.stamp != stored.stamp) {
+        if (stored.pairing?.revoked == true) {
+            storageFailed(window)
+            return false
+        }
+        if (phone?.stamp != stored.stamp && phone?.pairing.sameBinding(stored.pairing)) {
             last = null
             for (project in ideaBuffers.keys - stored.offlineProjects().toSet()) ideaBuffers.remove(project)
             invalidate()
         } else if (restoredWindow != window) {
             invalidate()
         }
-        phone = stored
+        install(stored)
         if (last != null) readWindow = window
         failedWindow = null
         restoredWindow = window
@@ -432,6 +446,7 @@ internal class MobileState(private val platform: MobilePlatform) {
 
     internal fun storageFailed(window: AccessWindow) {
         if (window != platform.window) return
+        discardRevokedPairing()
         restoredWindow = null
         failedWindow = window
         readWindow = null
@@ -472,20 +487,12 @@ internal class MobileState(private val platform: MobilePlatform) {
         try {
             block(client, pair)
         } catch (failure: Rejected) {
-            val current = phone?.pairing ?: throw failure
-            if (!pair.sameGrant(current)) throw failure
-            applyRevocation(current, failure.failure) ?: throw failure
-            try {
-                val revoked = checkNotNull(platform.storage).revoke(pair, background = false)
-                if (revoked != null) {
-                    phone = revoked
-                    alerts?.clear()
-                } else load(checkNotNull(sessionWindow))
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (_: Exception) {
-                throw StorageFailure()
+            if (failure.failure != Failure.REVOKED) throw failure
+            phone?.pairing?.takeIf { pair.sameGrant(it) }?.let { applyRevocation(it, failure.failure) }
+            withContext(NonCancellable) {
+                if (checkNotNull(platform.storage).revoke(pair)) alerts?.clear()
             }
+            throw failure
         } finally {
             client.close()
         }
@@ -493,8 +500,8 @@ internal class MobileState(private val platform: MobilePlatform) {
 
     internal fun applyRevocation(pair: Pairing, failure: Failure): PhoneState? {
         if (failure != Failure.REVOKED || pair !== phone?.pairing) return null
-        phone = stored.disconnected()
-        reset(null, "The Mac revoked access. Pair again to reconnect.")
+        install(stored.disconnected())
+        notice = "The Mac revoked access. Pair again to reconnect."
         return checkNotNull(phone)
     }
 
@@ -632,23 +639,31 @@ internal class MobileState(private val platform: MobilePlatform) {
     fun switchRoute(expected: Endpoint, epoch: Long, route: ConnectionRoute) = runOnce {
         if (screen != Screen.MAC || epoch != revision || endpoint != expected) return@runOnce
         val next = stored.selectRoute(expected, route) ?: return@runOnce
-        reset(stored.pairing, null)
-        screen = Screen.MAC
         save(next)
+        screen = Screen.MAC
         update()
     }
 
     fun renewPairing() = runOnce {
         val baselines = stored.records.filter { it.kind == RecordKind.BASELINE }
-        save(stored.disconnected().copy(records = baselines))
-        reset(null, "Pair again with the same Mac to review missed activity. Check earlier requests on the Mac.")
-        alerts?.clear()
+        removePairing(
+            stored.disconnected().copy(records = baselines),
+            "Pair again with the same Mac to review missed activity. Check earlier requests on the Mac.",
+        )
     }
 
     fun forget() = runOnce {
-        save(stored.disconnected())
-        reset(null, "Forgot the Mac on this phone. Revoke this phone in Mobile access on the Mac.")
-        alerts?.clear()
+        removePairing(stored.disconnected(), "Forgot the Mac on this phone. Revoke this phone in Mobile access on the Mac.")
+    }
+
+    internal suspend fun removePairing(next: PhoneState, message: String) {
+        require(next.pairing == null)
+        withContext(NonCancellable) {
+            save(next)
+            notice = message
+            alerts?.clear()
+        }
+        currentCoroutineContext().ensureActive()
     }
 
     fun acknowledge(item: Unresolved) = runOnce {
@@ -716,7 +731,6 @@ internal class MobileState(private val platform: MobilePlatform) {
             val pair = Pairing(offer.endpoint, offer.host, reply.value())
             notice = "If pairing did not finish, revoke this phone on the Mac and pair again."
             save(stored.copy(pairing = pair))
-            reset(pair, null)
         } finally {
             client.close()
         }

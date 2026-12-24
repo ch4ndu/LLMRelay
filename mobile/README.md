@@ -130,6 +130,13 @@ Revoke the phone from Mac settings if it is lost. Disable access to stop
 listening or change the selected projects and permissions. Forgetting a
 Mac on the phone only clears local data. Revoke access on the Mac as well.
 
+Mac revocation stops further host access. It cannot remotely erase a phone
+that is offline. If protected storage fails while the phone records a
+revocation, unlock it and retry before closing the app. The running app
+blocks that grant and retries removal. If the process ends first, an older
+encrypted record can still expose saved ideas offline after restart. Keep
+the phone locked and confirm local removal when storage works again.
+
 ## Joint trial on Android and iPhone
 
 Use a test project on an awake Mac. Repeat the [pairing and recovery

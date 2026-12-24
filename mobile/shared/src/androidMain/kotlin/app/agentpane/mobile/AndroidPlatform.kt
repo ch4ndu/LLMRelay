@@ -42,6 +42,9 @@ class AndroidPlatform(activity: Activity, askForAlerts: () -> Unit) : MobilePlat
     internal override val transport: PinnedTransport = AndroidTransport(activity.applicationContext)
 }
 
+internal actual fun mobileSha256(bytes: ByteArray) =
+    MessageDigest.getInstance("SHA-256").digest(bytes).toHexString()
+
 internal fun androidBackground(context: Context) = BackgroundReader(
     PhoneStorage(context.applicationContext), AndroidTransport(context.applicationContext),
 )
@@ -127,7 +130,7 @@ private class LeafTrust(private val endpoint: Endpoint) : X509TrustManager {
         val addresses = leaf.subjectAlternativeNames.orEmpty().mapNotNull {
             if (it.firstOrNull() == 7) it.getOrNull(1) as? String else null
         }
-        val fingerprint = MessageDigest.getInstance("SHA-256").digest(leaf.encoded).toHexString()
+        val fingerprint = mobileSha256(leaf.encoded)
         return endpoint.accepts(
             peer, fingerprint, addresses, leaf.notBefore.time, leaf.notAfter.time, System.currentTimeMillis()
         )

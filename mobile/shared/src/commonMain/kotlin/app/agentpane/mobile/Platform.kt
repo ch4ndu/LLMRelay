@@ -6,7 +6,16 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.serialization.Serializable
 
 @Serializable
-internal class Pairing(val endpoint: Endpoint, val host: Identity, val grant: Grant)
+internal class Pairing(val endpoint: Endpoint, val host: Identity, val grant: Grant) {
+    @kotlinx.serialization.Transient
+    val grantIdentity = GrantIdentity(host, grant.grant, mobileSha256(grant.credential.value.encodeToByteArray()))
+}
+
+internal expect fun mobileSha256(bytes: ByteArray): String
+
+internal data class GrantIdentity(val host: Identity, val grant: GrantId, private val fingerprint: String) {
+    override fun toString() = "GrantIdentity([private])"
+}
 
 @Serializable
 internal data class Unresolved(val host: Identity, val grant: GrantId, val key: Operation)

@@ -7,6 +7,7 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -70,6 +71,7 @@ internal class CompanionClient(private val client: MobileClient) {
 // Native background work and recreated activities can own different storage
 // objects. Compare the persisted generation before replacing the entire record.
 private val phoneLock = Mutex()
+private val revokedGrants = MutableStateFlow(emptySet<GrantIdentity>())
 private val revocations = MutableStateFlow(0L)
 internal val backgroundRevocations = revocations.asStateFlow()
 
@@ -80,22 +82,53 @@ internal fun Pairing.sameGrant(other: Pairing?) =
 internal fun PhoneState.revokedBy(pair: Pairing): PhoneState? =
     if (pair.sameGrant(pairing)) disconnected().copy(stamp = Uuid.random().toString()) else null
 
-internal suspend fun SecureStorage.revoke(pair: Pairing, background: Boolean): PhoneState? =
-    withContext(NonCancellable) {
-        phoneLock.withLock {
-            val revoked = load().revokedBy(pair) ?: return@withLock null
-            save(revoked)
-            if (background) revocations.value++
-            revoked
+internal val Pairing.revoked get() = grantIdentity in revokedGrants.value
+
+// Fence the grant before waiting for storage. Retries must not restart foreground collection.
+private fun invalidateGrant(pair: Pairing) {
+    while (true) {
+        val previous = revokedGrants.value
+        if (pair.grantIdentity in previous) return
+        if (revokedGrants.compareAndSet(previous, previous + pair.grantIdentity)) {
+            revocations.update { it + 1 }
+            return
         }
     }
+}
 
-internal suspend fun SecureStorage.snapshot() = phoneLock.withLock { load() }
+// The result tells the caller whether the local alerts belong to this grant.
+// A storage failure leaves the grant blocked until cleanup can be retried.
+internal suspend fun SecureStorage.revoke(pair: Pairing): Boolean {
+    invalidateGrant(pair)
+    return withContext(NonCancellable) {
+        phoneLock.withLock {
+            var matched = false
+            try {
+                val removed = load().revokedBy(pair) ?: return@withLock false
+                matched = true
+                save(removed)
+            } catch (_: Exception) {
+                // Preserve the verified refusal. Every subsequent snapshot retries removal.
+            }
+            matched
+        }
+    }
+}
+
+internal suspend fun SecureStorage.snapshot() = phoneLock.withLock {
+    val stored = load()
+    val pair = stored.pairing ?: return@withLock stored
+    if (!pair.revoked) return@withLock stored
+    val removed = checkNotNull(stored.revokedBy(pair))
+    save(removed)
+    removed
+}
 
 internal suspend fun SecureStorage.replace(previous: PhoneState, next: PhoneState): PhoneState =
     withContext(NonCancellable) {
         phoneLock.withLock {
             val stored = load()
+            check(stored.pairing?.revoked != true && next.pairing?.revoked != true)
             check(stored.stamp == previous.stamp && stored.pairing.sameBinding(previous.pairing))
             val updated = next.copy(stamp = Uuid.random().toString())
             save(updated)
@@ -110,6 +143,7 @@ internal fun Pairing?.sameBinding(other: Pairing?): Boolean {
 
 internal fun PhoneState.subscriptions(): List<AlertSubscription> {
     val pair = pairing ?: return emptyList()
+    if (pair.revoked) return emptyList()
     if (Feature.MONITOR !in Feature.supported(pair.grant.features) ||
         CompanionFeature.HISTORY !in CompanionFeature.supported(pair.grant.features)) return emptyList()
     return records.filter {
@@ -149,7 +183,7 @@ internal class BackgroundReader(private val storage: SecureStorage, private val 
             return result
         } catch (failure: Rejected) {
             if (failure.failure == Failure.REVOKED) {
-                storage.revoke(pair, background = true)
+                storage.revoke(pair)
             }
             throw failure
         } finally {

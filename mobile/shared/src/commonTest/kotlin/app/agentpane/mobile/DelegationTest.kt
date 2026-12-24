@@ -6,6 +6,10 @@ import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.serialization.json.JsonPrimitive
 
 class DelegationTest {
@@ -74,6 +78,55 @@ class DelegationTest {
         connect()
         owner.open(CompanionRoute(Destination.DELEGATION, project))
         assertEquals("", editor().idea)
+    }
+
+    @Test
+    fun cancelledRemovalDropsThePreviousEditorBeforeAnotherGrantCanClaimTheProject() {
+        val project = ProjectId("shared")
+        val features = listOf("monitor", "draft")
+        val page = Page(features, listOf(Project(project, "Shared")), 0, 0, 0, emptyList())
+        val endpoint = Endpoint("10.1.2.3", 8443, "a".repeat(64))
+        fun pairing(id: String) = Pairing(endpoint, Identity("mac", "boot"),
+            Grant(GrantId(id), Secret("b".repeat(64)), features))
+        var disk = PhoneState(pairing("original")).withDraftProjects(page)
+        val commit = CompletableDeferred<Unit>()
+        val platform = object : MobilePlatform() {
+            override val storage = object : SecureStorage {
+                override suspend fun load() = disk
+                override suspend fun save(state: PhoneState) {
+                    commit.await()
+                    disk = state
+                }
+            }
+        }
+        platform.setForeground(true)
+        val owner = MobileState(platform)
+        owner.restore(disk)
+        owner.acceptRead(owner.beginRead(), Snapshot(Selection(), page, null, Feature.supported(features)))
+        val route = CompanionRoute(Destination.DELEGATION, project)
+        owner.open(route)
+        val editor = CompanionState(owner, checkNotNull(owner.binding))
+        editor.idea = "Private to original"
+        val scope = CoroutineScope(Dispatchers.Unconfined)
+        val removal = scope.launch { owner.removePairing(disk.disconnected(), "Forgot Mac") }
+        assertFalse(removal.isCompleted)
+        platform.setForeground(false)
+        removal.cancel()
+        commit.complete(Unit)
+        assertTrue(removal.isCompleted && removal.isCancelled)
+        assertNull(disk.pairing)
+        assertNull(owner.stored.pairing)
+        assertNull(owner.destination)
+
+        platform.setForeground(true)
+        owner.restore(disk)
+        assertNull(owner.snapshot)
+        val claim = scope.launch { owner.save(disk.copy(pairing = pairing("replacement"))) }
+        assertTrue(claim.isCompleted && !claim.isCancelled)
+        owner.acceptRead(owner.beginRead(), Snapshot(Selection(), page, null, Feature.supported(features)))
+        owner.open(route)
+        assertFalse(editor.current)
+        assertEquals("", CompanionState(owner, checkNotNull(owner.binding)).idea)
     }
 
     @Test
