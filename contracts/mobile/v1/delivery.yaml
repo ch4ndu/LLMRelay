@@ -39,8 +39,9 @@ scope: |
   open PR, complete green rollup (1–50 contexts) and no auto-merge.
   Re-read the exact task and remote projection before sending. Bind proof
   to grant, host boot, project, task, account, repository and delivery step.
-  Revalidate the grant, versions, source and pending receipt at the final
-  input byte. Persist the handoff before completing and closing stdin.
+  Persist the delivery plan before releasing any mutation bytes. Revalidate
+  grant, versions, source and pending receipt for each nonblocking write,
+  including a separate final byte and close. Wait outside the locks.
   GitHub checks expected head on commit and merge. A base change after
   the final read cannot be atomically excluded by the merge API.
 recovery: |
@@ -50,6 +51,9 @@ recovery: |
   The Mac lists up to 160 entries with unresolved first. At most 128 can
   be outstanding. Check outcome asks only about the saved operation.
   An absent remote result after possible handoff remains unresolved.
+  Even a partial write counts as possible disclosure. Only a matching
+  readback establishes application. Earlier receipts without a plan and
+  without the guardedInput marker cannot prove nondelivery after restart.
 desktopList: |
   {"kind":"deliveries"}
 desktopRead: |

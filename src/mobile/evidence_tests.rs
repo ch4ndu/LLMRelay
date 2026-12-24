@@ -7,6 +7,7 @@ use crate::mobile::{
 };
 use crate::server::web_operation_tests::server_test_application;
 use crate::snapshot::{SnapshotEntry, SnapshotManifest};
+use crate::transcript::PlainTerminalText;
 use sha2::{Digest, Sha256};
 use std::{fs, os::unix::fs::PermissionsExt};
 use uuid::Uuid;
@@ -21,12 +22,16 @@ fn output_omits_terminal_controls_private_lines_gaps_and_partial_edges() {
         data: "partial\n\u{1b}[32mBuilding\u{1b}[0m\n/Users/example/file\nunfinished".into(),
         gap: false,
     };
-    let (text, gap) = watch::project_frames(std::slice::from_ref(&frame), true);
+    let (text, gap) = watch::project_frames(
+        PlainTerminalText::default(),
+        std::slice::from_ref(&frame),
+        true,
+    );
     assert_eq!(text, "Building\n");
     assert!(gap);
     let missing = crate::domain::TranscriptFrame { gap: true, ..frame };
     assert_eq!(
-        watch::project_frames(&[missing], false),
+        watch::project_frames(PlainTerminalText::default(), &[missing], false),
         (String::new(), true)
     );
 }
@@ -38,7 +43,7 @@ fn watch_resumes_at_confirmed_newlines_and_hides_split_values() -> Result<()> {
     let session = &role.session_id;
     let epoch = &role.transcript_epoch;
     let sink = crate::transcript::TranscriptSink::create(directory, session, epoch)?;
-    let resume = |after| watch::output_page(directory, session, epoch, after);
+    let resume = |after| watch::output_page(directory, session, epoch, after, false);
     sink.append(b"Starting\n")?;
     let cursor = sink.sequence()?;
     sink.append(b"Building\n")?;
@@ -58,7 +63,70 @@ fn watch_resumes_at_confirmed_newlines_and_hides_split_values() -> Result<()> {
         resume(split)?,
         json!({"after":split+1,"text":"Finished\n","gap":true,"more":false})
     );
+    sink.append(b"Ready\n\x1b]0;caption\n")?;
+    let osc = sink.sequence()?;
+    sink.append(b"hidden-title\x07\nDone\n")?;
+    assert_eq!(resume(osc)?["text"], "Done\n");
     drop(sink);
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
+fn watch_keeps_terminal_state_across_pages_and_recent_window() -> Result<()> {
+    let (root, app, role, _) = server_test_application();
+    let directory = &app.paths.transcripts;
+    let session = &role.session_id;
+    let epoch = &role.transcript_epoch;
+    let sink = crate::transcript::TranscriptSink::create(directory, session, epoch)?;
+    sink.append(b"Visible\n\x1bP")?;
+    sink.append(b"caption\n")?;
+    let cursor = sink.sequence()?;
+    // This frame cannot fit beside the opening frames in a 16 KiB page.
+    sink.append(&vec![b'x'; 13_000])?;
+    for _ in 0..11 {
+        sink.append(b"hidden\n")?;
+    }
+    sink.append(b"hidden-end\x1b\\\nDone\n")?;
+    let page = |after| watch::output_page(directory, session, epoch, after, false);
+    let first = page(0)?;
+    assert_eq!(first["text"], "Visible\n");
+    assert_eq!(first["after"], cursor);
+    assert_eq!(first["more"], true);
+    let second = page(cursor)?;
+    assert_eq!(second["text"], "");
+    assert_eq!(second["after"], cursor + 1);
+    assert_eq!(second["more"], true);
+    assert_eq!(page(cursor + 1)?["text"], "Done\n");
+    let recent = watch::output_page(directory, session, epoch, 0, true)?;
+    assert_eq!(recent["after"], sink.sequence()?);
+    assert_eq!(recent["text"], "Done\n");
+    assert_eq!(recent["gap"], true);
+    drop(sink);
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
+fn watch_withholds_unknown_control_after_retention_gap_until_terminated() -> Result<()> {
+    let (root, app, role, _) = server_test_application();
+    let directory = &app.paths.transcripts;
+    let session = &role.session_id;
+    let epoch = &role.transcript_epoch;
+    let sink = crate::transcript::TranscriptSink::create(directory, session, epoch)?;
+    sink.append(b"\x1b]0;")?;
+    sink.append(b"hidden\nstill-hidden\n")?;
+    sink.append(b"title\x1b\\\nBack\n")?;
+    let path = sink.path()?;
+    drop(sink);
+    let bytes = fs::read(&path)?;
+    let retained = bytes.splitn(2, |b| *b == b'\n').nth(1).unwrap();
+    fs::write(path, retained)?;
+    for after in [0, 2] {
+        let page = watch::output_page(directory, session, epoch, after, false)?;
+        assert_eq!(page["text"], "Back\n");
+        assert_eq!(page["gap"], true);
+    }
     fs::remove_dir_all(root)?;
     Ok(())
 }

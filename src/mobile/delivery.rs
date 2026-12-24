@@ -13,7 +13,7 @@ use std::io::{ErrorKind, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::{fs::MetadataExt, process::CommandExt};
 use std::path::{Path, PathBuf};
-use std::process::{ChildStdin, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 #[path = "delivery_admin.rs"]
@@ -69,17 +69,94 @@ fn nonblocking(pipe: &impl AsRawFd) -> Result<()> {
     Ok(())
 }
 
-type CompleteInput<'a> = &'a mut dyn FnMut(ChildStdin) -> Result<()>;
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Release {
+    Unstarted,
+    Recorded,
+    Exposed,
+}
 
-// A truncated JSON object cannot authorize a mutation, even on early EOF.
-// Only the final byte and close require the grant and the store lock.
+impl Release {
+    fn failure(self) -> Outcome {
+        match self {
+            Self::Unstarted | Self::Recorded => Outcome::Refused,
+            Self::Exposed => Outcome::Uncertain,
+        }
+    }
+}
+
+struct Mutation<'a> {
+    job: &'a Job,
+    plan: &'a Plan,
+    release: &'a mut Release,
+}
+
+// One nonblocking write per admission. A partial request can disclose files
+// even if GitHub never receives valid JSON.
+fn write_input<W: Write>(
+    writer: &mut Option<W>,
+    remaining: &mut &[u8],
+    mutation: Option<&mut Mutation<'_>>,
+) -> Result<()> {
+    let bytes = *remaining;
+    let size = bytes.len();
+    let mut write = |limit: usize| -> Result<bool> {
+        if bytes.is_empty() {
+            writer.take();
+            return Ok(false);
+        }
+        let pipe = writer.as_mut().context(Failure::Blocked)?;
+        match pipe.write(&bytes[..limit]) {
+            Ok(0) => Err(Failure::Blocked.into()),
+            Ok(n) => {
+                *remaining = &bytes[n..];
+                if remaining.is_empty() {
+                    writer.take();
+                }
+                Ok(true)
+            }
+            Err(e) if e.kind() == ErrorKind::WouldBlock => Ok(false),
+            Err(e) => Err(e.into()),
+        }
+    };
+    let Some(mutation) = mutation else {
+        return write(size).map(drop);
+    };
+    let job = mutation.job;
+    let plan = mutation.plan;
+    let key = &job.intent.key;
+    job.handoff(|db| {
+        current(
+            db,
+            &key.project,
+            key.target.task().context(Failure::Invalid)?,
+            &plan.source,
+        )?;
+        if *mutation.release == Release::Unstarted {
+            admin::record_launch(db, job, plan)?;
+            *mutation.release = Release::Recorded;
+        } else {
+            admin::check_launch(db, job, plan)?;
+        }
+        ensure!(
+            !job.app.is_draining() && Instant::now() < job.deadline,
+            Failure::Blocked
+        );
+        // Keep the closing brace for a final validated write and close.
+        if write(size.saturating_sub(1).clamp(1, 8192))? {
+            *mutation.release = Release::Exposed;
+        }
+        Ok(())
+    })
+}
+
 fn bounded(
     mut cmd: Command,
     input: &[u8],
     limit: usize,
     deadline: Instant,
     check: &dyn Fn() -> Result<()>,
-    complete: Option<CompleteInput<'_>>,
+    mut mutation: Option<Mutation<'_>>,
 ) -> Result<Vec<u8>> {
     ensure!(
         input.len() <= 4 * 1024 * 1024 && Instant::now() < deadline,
@@ -90,15 +167,9 @@ fn bounded(
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .process_group(0);
-    let input = if complete.is_some() {
-        input.strip_suffix(b"}").context(Failure::Invalid)?
-    } else {
-        input
-    };
-    let mut complete = complete;
     let mut child = cmd.spawn()?;
+    let mut writer = child.stdin.take();
     let result = (|| -> Result<Vec<u8>> {
-        let mut writer = child.stdin.take();
         let mut reader = child.stdout.take().context(Failure::Blocked)?;
         nonblocking(writer.as_ref().context(Failure::Blocked)?)?;
         nonblocking(&reader)?;
@@ -108,25 +179,14 @@ fn bounded(
         loop {
             check()?;
             ensure!(Instant::now() < deadline, Failure::Blocked);
-            if remaining.is_empty() {
-                if let Some(pipe) = writer.take() {
-                    if let Some(finish) = complete.take() {
-                        finish(pipe)?;
-                    }
-                }
-            }
-            if let Some(w) = writer.as_mut() {
-                match w.write(remaining) {
-                    Ok(n) => remaining = &remaining[n..],
-                    Err(e) if e.kind() == ErrorKind::WouldBlock => {}
-                    Err(e) => return Err(e.into()),
-                }
+            if writer.is_some() {
+                write_input(&mut writer, &mut remaining, mutation.as_mut())?;
             }
             match reader.read(&mut buffer) {
                 Ok(0) => {
                     if let Some(status) = child.try_wait()? {
                         ensure!(
-                            status.success() && remaining.is_empty() && complete.is_none(),
+                            status.success() && remaining.is_empty() && writer.is_none(),
                             Failure::Blocked
                         );
                         return Ok(output);
@@ -144,6 +204,7 @@ fn bounded(
         }
     })();
     if result.is_err() {
+        // Keep incomplete stdin open until the child has been stopped.
         let _ = child.kill();
         let _ = child.wait();
     }
@@ -189,8 +250,15 @@ fn github(
     variables: Value,
     deadline: Instant,
     check: &dyn Fn() -> Result<()>,
-    complete: Option<CompleteInput<'_>>,
+    mutation: Option<Mutation<'_>>,
 ) -> Result<Value> {
+    ensure!(
+        match &mutation {
+            Some(_) => query.starts_with("mutation("),
+            None => query == INSPECT,
+        },
+        Failure::Invalid
+    );
     let input = serde_json::to_vec(&json!({"query":query,"variables":variables}))?;
     let home = std::env::var_os("HOME").context(Failure::Blocked)?;
     let mut cmd = Command::new(executable()?);
@@ -217,7 +285,7 @@ fn github(
             "--input",
             "-",
         ]);
-    let bytes = bounded(cmd, &input, 196608, deadline, check, complete)?;
+    let bytes = bounded(cmd, &input, 196608, deadline, check, mutation)?;
     let mut frame: Value = serde_json::from_slice(&bytes)?;
     ensure!(
         frame.get("errors").is_none() && frame["data"].is_object(),
@@ -626,7 +694,7 @@ pub(super) fn handle(call: &Call<'_>, request: Request) -> Result<Value> {
             let repo = local.origin()?;
             let branch = branch_name(task, &saved)?;
             let reservation = json!({"repo":repo,"branch":branch,"step":step,"source":source,
-                "proof":proof,"boot":call.app.service_boot_id()});
+                "proof":proof,"guardedInput":true,"boot":call.app.service_boot_id()});
             call.enqueue(
                 |tx| {
                     current(tx, call.project, task, &source)?;
@@ -647,28 +715,6 @@ fn current(db: &Connection, project: &str, task: &str, expected: &str) -> Result
     Ok(())
 }
 
-fn complete_mutation(job: &Job, plan: &Plan, mut pipe: impl Write, sent: &mut bool) -> Result<()> {
-    let key = &job.intent.key;
-    job.handoff(move |db| {
-        current(
-            db,
-            &key.project,
-            key.target.task().context(Failure::Invalid)?,
-            &plan.source,
-        )?;
-        admin::record_launch(db, job, plan)?;
-        ensure!(
-            !job.app.is_draining() && Instant::now() < job.deadline,
-            Failure::Blocked
-        );
-        // One nonblocking write. A full pipe leaves the request incomplete.
-        ensure!(pipe.write(b"}")? == 1, Failure::Blocked);
-        *sent = true;
-        drop(pipe);
-        Ok(())
-    })
-}
-
 fn run(job: &Job, saved: &Source, step: Step, proof: &str, repo: &str) -> Result<Outcome> {
     let key = &job.intent.key;
     let task = key.target.task().context(Failure::Invalid)?;
@@ -678,7 +724,7 @@ fn run(job: &Job, saved: &Source, step: Step, proof: &str, repo: &str) -> Result
         deadline: job.deadline,
         check: &check,
     };
-    let mut sent = false;
+    let mut release = Release::Unstarted;
     let mut perform = || -> Result<Outcome> {
         job.handoff(|db| current(db, &key.project, task, &json_hash(saved)?))?;
         ensure!(local.origin()? == repo, Failure::Replaced);
@@ -694,11 +740,16 @@ fn run(job: &Job, saved: &Source, step: Step, proof: &str, repo: &str) -> Result
             json!({"input":input}),
             job.deadline,
             &check,
-            Some(&mut |pipe| complete_mutation(job, plan, pipe, &mut sent)),
+            Some(Mutation {
+                job,
+                plan,
+                release: &mut release,
+            }),
         );
         // Even an error after handoff may have changed the repository.
-        if !sent {
+        if release != Release::Exposed {
             reply?;
+            return Err(Failure::Blocked.into());
         }
         job.check()?;
         let data = inspect(&plan.repo, &plan.branch, job.deadline, &check)?;
@@ -707,8 +758,7 @@ fn run(job: &Job, saved: &Source, step: Step, proof: &str, repo: &str) -> Result
     };
     match perform() {
         Ok(outcome) => Ok(outcome),
-        Err(_) if !sent => Ok(Outcome::Refused),
-        Err(_) => Ok(Outcome::Uncertain),
+        Err(_) => Ok(release.failure()),
     }
 }
 

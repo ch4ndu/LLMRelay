@@ -69,15 +69,29 @@ pub(super) fn record_launch(db: &Connection, job: &Job, plan: &Plan) -> Result<(
         !occupied(db, &plan.repo, &plan.repository, &intent.id)? && follows(db, plan)?,
         Failure::Conflict
     );
+    ensure!(db.is_autocommit(), Failure::Blocked);
     let changed=db.execute(
         "UPDATE operation_receipts SET result_json=json_set(result_json,'$.detail.mobile.marker.plan',json(?5))
          WHERE operation_id=?1 AND actor_key=?2 AND operation_kind=?3 AND request_hash=?4
            AND json_extract(result_json,'$.state')='mobile_pending'
+           AND json_extract(result_json,'$.detail.mobile.marker.guardedInput')=1
            AND json_extract(result_json,'$.detail.mobile.marker.plan') IS NULL
            AND json_extract(result_json,'$.detail.mobile.marker.repo')=?6
            AND json_extract(result_json,'$.detail.mobile.marker.proof')=?7",
         params![intent.id,intent.actor,KIND,intent.hash,serde_json::to_string(plan)?,plan.repo,plan.proof])?;
     ensure!(changed == 1, Failure::Conflict);
+    Ok(())
+}
+
+pub(super) fn check_launch(db: &Connection, job: &Job, plan: &Plan) -> Result<()> {
+    let saved = record(db, &job.intent.id)?;
+    ensure!(
+        saved.actor == job.intent.actor
+            && saved.hash == job.intent.hash
+            && saved.state == "mobile_pending"
+            && saved.marker["plan"] == json!(plan),
+        Failure::Conflict
+    );
     Ok(())
 }
 
@@ -149,12 +163,12 @@ pub(super) fn settle(app: &Application, operation: &str, plan: &Plan, r: &Value)
 fn reconcile(app: &Application, operation: &str) -> Result<()> {
     let saved = record(&*app.store.lock()?, operation)?;
     let Some(raw) = saved.marker.get("plan") else {
-        // The previous boot cannot complete stdin. Without a durable plan
-        // it could not have sent a complete mutation.
+        // Legacy workers could release a prefix before recording the plan.
         ensure!(
-            saved.marker["boot"]
-                .as_str()
-                .is_some_and(|b| b != app.service_boot_id()),
+            saved.marker["guardedInput"] == true
+                && saved.marker["boot"]
+                    .as_str()
+                    .is_some_and(|b| b != app.service_boot_id()),
             Failure::Busy
         );
         return finish(&*app.store.lock()?, operation, saved, None);

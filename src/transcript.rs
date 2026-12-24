@@ -265,14 +265,33 @@ enum PlainTextState {
 /// Incremental UTF-8 decoding and terminal-control stripping, mirrored by
 /// RecordedDecoder in the desktop history reader.
 #[derive(Default)]
-struct PlainTerminalText {
+pub(crate) struct PlainTerminalText {
     state: PlainTextState,
     utf8_pending: Vec<u8>,
     previous_cr: bool,
 }
 
 impl PlainTerminalText {
-    fn push_frame(&mut self, frame: &TranscriptFrame, out: &mut impl FnMut(char)) -> bool {
+    // Missing bytes may include the start of a terminal string. Only a
+    // string terminator safely ends every such control, including DCS.
+    pub(crate) fn after_gap() -> Self {
+        Self {
+            state: PlainTextState::String,
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn at_text_boundary(&self) -> bool {
+        matches!(self.state, PlainTextState::Text)
+            && self.utf8_pending.is_empty()
+            && !self.previous_cr
+    }
+
+    pub(crate) fn push_frame(
+        &mut self,
+        frame: &TranscriptFrame,
+        out: &mut impl FnMut(char),
+    ) -> bool {
         match frame.encoding.as_str() {
             "utf8" => self.push_text(&frame.data, out),
             "base64" => {
@@ -839,6 +858,19 @@ pub fn read_history_page(
     after_sequence: u64,
     limit_bytes: usize,
 ) -> Result<TranscriptPage> {
+    read_history_page_with_prefix(root, session_id, epoch, after_sequence, limit_bytes, |_| {})
+}
+
+// Streaming readers can restore decoder state from the very same retained
+// selection that supplies the page, even if retention advances concurrently.
+pub(crate) fn read_history_page_with_prefix(
+    root: &Path,
+    session_id: &str,
+    epoch: &str,
+    after_sequence: u64,
+    limit_bytes: usize,
+    prefix: impl FnOnce(&[(TranscriptFrame, usize)]),
+) -> Result<TranscriptPage> {
     const MAX_PAGE_FRAMES: usize = 512;
     let page_bytes = limit_bytes.clamp(1024, MAX_HISTORY_PAGE_BYTES);
     let selection = retained_epoch_selection(root, session_id, epoch)?;
@@ -877,6 +909,7 @@ pub fn read_history_page(
         ));
         resume.unwrap_or(selection.len())
     };
+    prefix(&selection[..start]);
     let mut bytes = 0;
     let mut next_sequence = after_sequence;
     let mut last_epoch_frame = None;

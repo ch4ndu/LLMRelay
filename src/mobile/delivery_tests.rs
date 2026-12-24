@@ -261,16 +261,12 @@ fn latest_run_and_identical_refreeze_block_preview_and_confirmation() -> Result<
     Ok(())
 }
 
-#[test]
-fn mutation_completion_rechecks_grant_and_source_before_final_byte() -> Result<()> {
-    let (root, app, ..) = server_test_application();
+fn pending_mutation(app: &Application, plan: &Plan) -> Result<Job> {
     let mut scope = scope();
     scope
         .config
         .features
         .extend([Feature::Publish, Feature::Review]);
-    let mut plan = plan(Step::Branch);
-    plan.source = json_hash(&accepted(&*app.store.lock()?)?)?;
     let intent = intent(
         &scope,
         Feature::Publish,
@@ -278,33 +274,189 @@ fn mutation_completion_rechecks_grant_and_source_before_final_byte() -> Result<(
             task: "task".into(),
         },
     )?;
-    let marker = json!({"repo":plan.repo,"proof":plan.proof,"branch":plan.branch});
+    let marker =
+        json!({"repo":plan.repo,"proof":plan.proof,"branch":plan.branch,"guardedInput":true});
+    let result = json!({"operation_id":intent.id,"entity_kind":"mobile_job","entity_id":intent.id,
+        "state":"mobile_pending","detail":{"mobile":{"key":intent.key,"actor":intent.actor,"marker":marker}}});
     app.store.lock()?.execute(
         "INSERT INTO operation_receipts(operation_id,actor_key,operation_kind,request_hash,result_json,created_at)
          VALUES(?1,?2,?3,?4,?5,'now')",
-        rusqlite::params![intent.id,intent.actor,receipts::KIND,intent.hash,
-            json!({"state":"mobile_pending","detail":{"mobile":{"marker":marker}}}).to_string()])?;
-    let job = Job {
+        rusqlite::params![intent.id,intent.actor,receipts::KIND,intent.hash,result.to_string()])?;
+    Ok(Job {
         app: app.clone(),
-        scope: scope.clone(),
+        scope,
         intent,
         deadline: Instant::now() + Duration::from_secs(30),
-    };
-    let mut input = br#"{"query":"fixture""#.to_vec();
-    let mut sent = false;
-    *scope.active.write().unwrap() = false;
-    assert!(complete_mutation(&job, &plan, &mut input, &mut sent).is_err());
-    *scope.active.write().unwrap() = true;
+    })
+}
+
+#[derive(Default)]
+struct RecordingPipe {
+    observed: Vec<u8>,
+    capacity: usize,
+}
+
+#[test]
+fn missing_plan_proves_nondelivery_only_for_guarded_input_after_restart() -> Result<()> {
+    let (root, app, ..) = server_test_application();
+    let job = pending_mutation(&app, &plan(Step::Branch))?;
+    let id = &job.intent.id;
+    app.store.lock()?.execute(
+        "UPDATE operation_receipts SET result_json=json_remove(
+           json_set(result_json,'$.detail.mobile.marker.boot','earlier'),
+           '$.detail.mobile.marker.guardedInput') WHERE operation_id=?1",
+        [id],
+    )?;
+    assert!(readback(&app, Some(id)).is_err());
+    assert_eq!(
+        job.intent.existing(&app, &job.scope)?.unwrap()["state"],
+        "UNCERTAIN"
+    );
+    app.store.lock()?.execute(
+        "UPDATE operation_receipts SET result_json=json_set(
+           result_json,'$.detail.mobile.marker.guardedInput',json('true')) WHERE operation_id=?1",
+        [id],
+    )?;
+    assert_eq!(readback(&app, Some(id))?[0]["state"], "refused");
+    std::fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+impl Write for RecordingPipe {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if self.capacity == 0 {
+            return Err(ErrorKind::WouldBlock.into());
+        }
+        let n = bytes.len().min(self.capacity);
+        self.observed.extend_from_slice(&bytes[..n]);
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn no_mutation_bytes_before_authorization_and_durable_plan() -> Result<()> {
+    let (root, app, ..) = server_test_application();
+    let mut plan = plan(Step::Branch);
+    plan.source = json_hash(&accepted(&*app.store.lock()?)?)?;
+    let job = pending_mutation(&app, &plan)?;
+    let mut release = Release::Unstarted;
+    let mut pipe = Some(RecordingPipe {
+        capacity: 32,
+        ..Default::default()
+    });
+    let mut remaining = br#"{"contents":"c2FtcGxl"}"#.as_slice();
+    let attempt =
+        |pipe: &mut Option<RecordingPipe>, remaining: &mut &[u8], release: &mut Release| {
+            write_input(
+                pipe,
+                remaining,
+                Some(&mut Mutation {
+                    job: &job,
+                    plan: &plan,
+                    release,
+                }),
+            )
+        };
+    *job.scope.active.write().unwrap() = false;
+    assert!(attempt(&mut pipe, &mut remaining, &mut release).is_err());
+    *job.scope.active.write().unwrap() = true;
     app.store
         .lock()?
         .execute("UPDATE attempts SET human_acceptance_at='replacement'", [])?;
-    assert!(complete_mutation(&job, &plan, &mut input, &mut sent).is_err());
-    assert!(!sent && serde_json::from_slice::<Value>(&input).is_err());
+    assert!(attempt(&mut pipe, &mut remaining, &mut release).is_err());
     app.store
         .lock()?
         .execute("UPDATE attempts SET human_acceptance_at='2026-01-03'", [])?;
-    complete_mutation(&job, &plan, &mut input, &mut sent)?;
-    assert!(sent && serde_json::from_slice::<Value>(&input).is_ok());
+    app.store.lock()?.execute_batch(
+        "CREATE TEMP TRIGGER prevent_launch BEFORE UPDATE ON operation_receipts
+         BEGIN SELECT RAISE(ABORT,'journal unavailable'); END;",
+    )?;
+    assert!(attempt(&mut pipe, &mut remaining, &mut release).is_err());
+    assert!(pipe.as_ref().unwrap().observed.is_empty());
+    assert!(matches!(release.failure(), Outcome::Refused));
+    app.store
+        .lock()?
+        .execute_batch("DROP TRIGGER prevent_launch")?;
+    pipe.as_mut().unwrap().capacity = 0;
+    attempt(&mut pipe, &mut remaining, &mut release)?;
+    admin::check_launch(&*app.store.lock()?, &job, &plan)?;
+    assert!(pipe.as_ref().unwrap().observed.is_empty());
+    assert!(matches!(release.failure(), Outcome::Refused));
+    std::fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
+fn partial_mutation_stops_on_revocation_or_source_change_and_remains_uncertain() -> Result<()> {
+    for revoke in [true, false] {
+        let (root, app, ..) = server_test_application();
+        let mut plan = plan(Step::Branch);
+        plan.source = json_hash(&accepted(&*app.store.lock()?)?)?;
+        let job = pending_mutation(&app, &plan)?;
+        let mut release = Release::Unstarted;
+        let bytes = br#"{"contents":"c2FtcGxl","expectedHeadOid":"example"}"#;
+        let mut remaining = bytes.as_slice();
+        let capacity = if revoke { 22 } else { bytes.len() - 1 };
+        let mut pipe = Some(RecordingPipe {
+            capacity,
+            ..Default::default()
+        });
+        let mut mutation = Mutation {
+            job: &job,
+            plan: &plan,
+            release: &mut release,
+        };
+        write_input(&mut pipe, &mut remaining, Some(&mut mutation))?;
+        admin::check_launch(&*app.store.lock()?, &job, &plan)?;
+        if revoke {
+            *job.scope.active.write().unwrap() = false;
+        } else {
+            app.store
+                .lock()?
+                .execute("UPDATE attempts SET human_acceptance_at='replacement'", [])?;
+        }
+        assert!(write_input(&mut pipe, &mut remaining, Some(&mut mutation)).is_err());
+        assert_eq!(pipe.take().unwrap().observed, &bytes[..capacity]);
+        assert!(matches!(release.failure(), Outcome::Uncertain));
+        assert!(!admin::available(&*app.store.lock()?, &plan)?);
+        std::fs::remove_dir_all(root)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn complete_input_still_needs_exact_readback() -> Result<()> {
+    let (root, app, ..) = server_test_application();
+    let mut plan = plan(Step::Branch);
+    plan.source = json_hash(&accepted(&*app.store.lock()?)?)?;
+    let job = pending_mutation(&app, &plan)?;
+    let mut release = Release::Unstarted;
+    let mut observed = Vec::new();
+    let mut pipe = Some(&mut observed);
+    let bytes = br#"{"query":"fixture"}"#;
+    let mut remaining = bytes.as_slice();
+    let mut mutation = Mutation {
+        job: &job,
+        plan: &plan,
+        release: &mut release,
+    };
+    write_input(&mut pipe, &mut remaining, Some(&mut mutation))?;
+    assert_eq!(remaining, b"}");
+    write_input(&mut pipe, &mut remaining, Some(&mut mutation))?;
+    assert!(pipe.is_none());
+    assert_eq!(observed.as_slice(), bytes);
+    assert!(matches!(release.failure(), Outcome::Uncertain));
+    let remote = json!({"id":plan.repository,"nameWithOwner":plan.repo,
+        "ref":{"name":plan.branch,"target":{"oid":plan.base}}});
+    admin::settle(&app, &job.intent.id, &plan, &remote)?;
+    assert_eq!(
+        job.intent.existing(&app, &job.scope)?.unwrap()["state"],
+        "APPLIED"
+    );
     std::fs::remove_dir_all(root)?;
     Ok(())
 }
