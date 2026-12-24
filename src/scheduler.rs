@@ -140,11 +140,6 @@ fn is_run_control_hold(reason: &str) -> bool {
 }
 
 fn scheduler_capacity(connection: &Connection) -> Result<(i64, Vec<serde_json::Value>)> {
-    let global_active = connection.query_row(
-        "SELECT (SELECT COUNT(*) FROM claims WHERE state IN ('reserved','launching','running','unknown','stopping'))+(SELECT COUNT(*) FROM conversation_reservations WHERE state!='released')",
-        [],
-        |row| row.get(0),
-    )?;
     let active_claims = {
         let mut statement = connection.prepare(
             "SELECT id,task_id,attempt_id,repository_identity,state FROM claims
@@ -164,7 +159,8 @@ fn scheduler_capacity(connection: &Connection) -> Result<(i64, Vec<serde_json::V
             .collect::<rusqlite::Result<Vec<_>>>()?;
         rows
     };
-    Ok((global_active, active_claims))
+    let task_active = i64::try_from(active_claims.len())?;
+    Ok((task_active, active_claims))
 }
 
 fn load_ready_tasks(connection: &Connection) -> Result<Vec<ReadyTask>> {
@@ -427,12 +423,6 @@ fn evaluate_ready_task(
             None,
             Vec::new(),
         ));
-    }
-    let conversation_reserved: bool=connection.query_row("SELECT EXISTS(SELECT 1 FROM conversation_reservations WHERE repository_identity=?1 AND state!='released')",[&task.repository_identity],|row|row.get(0))?;
-    if conversation_reserved {
-        return Ok(blocked_scheduler_evaluation(&task,"scheduler.conversation_repository_reserved",DecisionEvidenceState::Pending,DecisionOwner::Service,
-            serde_json::json!({"repository_identity":task.repository_identity}),Some("A conversation still owns this repository. Stop it and verify that its processes are quiet before starting a task.".into()),
-            prerequisites,SchedulerMutation::None,None,Vec::new()));
     }
     let repository_claim: Option<(String, String, String, String, String, i64)> = connection
         .query_row(

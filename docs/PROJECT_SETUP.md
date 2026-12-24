@@ -7,10 +7,7 @@ and choose **Set up and start** on first use or **Start service** if it is
 already installed. Starting at login is optional. See [service and recovery
 options](OPERATIONS.md#background-service-and-menu-bar).
 
-If you used a development build, start with an empty workspace. Choose
-**Recovery steps → Start fresh…** when available, check the two folder
-paths, then choose **Create empty workspace**. The old data stays in its
-folder. Add your projects again in the new workspace.
+For an incompatible database, open [Start fresh](OPERATIONS.md#start-fresh-and-retained-data) in Settings or Recovery steps. Check the two folders and leave **Keep old data** selected to preserve the original. Add your projects again in the empty workspace.
 
 In the sidebar, expand **Projects** and choose **Add project**.
 Choose an existing Git repository with **Choose folder…** or paste its
@@ -266,10 +263,7 @@ You can keep using other providers. No update starts a paid check.
 For a paid project check, return to **Project settings → Setup**. The service
 also checks task-specific permissions before work starts.
 
-Local inspection shows TRIP, Single agent writing and Codex chat
-separately. In **Chat**, choose **Check Codex locally**. When the
-version is compatible, use **Set up chat** to prepare, test and activate
-a read-only profile. A writer check cannot activate conversations.
+Local inspection reports TRIP and Single agent writing separately.
 
 A supported TRIP version still needs project verification for each selected
 role. AgentPane checks Claude sign-in under the service’s Mac account for
@@ -511,8 +505,7 @@ The unqualified repository-reader/reviewer execution paths are retired. Their
 stored metadata does not activate a profile. Codex and Claude writer support,
 local installation/authentication diagnostics and historical check receipts remain.
 App-wide model-check starts are refused; preserved observation metadata is part
-of compatibility validation, not permission for a model call. Conversation
-admission and its own cleanup remain separate.
+of compatibility validation, not permission for a model call.
 
 ## Existing workflow files
 
@@ -703,7 +696,7 @@ Final Verifier always needs a new invocation.
    replacement. The previous activation stays in place until then.
 
 Keep the previous installation and its helpers in place for active work.
-When a task or conversation records an exact installation, AgentPane can
+When a task records an exact installation, AgentPane can
 reuse it on resume even if the default CLI now points elsewhere. Missing,
 changed or withdrawn files can prevent an exact resume. AgentPane never
 downloads or copies an older CLI. Review **Watch → Sessions**

@@ -1,491 +1,6 @@
-use super::conversation::conversation_messages_in;
 use super::*;
 use crate::domain::Provider;
 use crate::{config::InstancePaths, database};
-
-#[test]
-fn idle_disconnect_holds_through_eof_and_settles_only_at_exact_quiescence() {
-    use std::os::unix::process::CommandExt;
-    let root = std::env::temp_dir().join(format!("agentpane-disconnect-{}", uuid::Uuid::new_v4()));
-    std::fs::create_dir_all(&root).unwrap();
-    let store = Store::open(&root.join("state.sqlite3")).unwrap();
-    let mut child = std::process::Command::new("/bin/sleep")
-        .arg("30")
-        .process_group(0)
-        .spawn()
-        .unwrap();
-    let pid = child.id();
-    let anchor = crate::domain::ProcessGenerationAnchor {
-        pid,
-        process_group_id: pid as i32,
-        native_start_marker: crate::supervisor::native_start_marker(pid).unwrap(),
-        boot_identity: crate::supervisor::system_boot_identity().unwrap(),
-    };
-    let process = serde_json::to_string(&crate::domain::ProcessIdentity {
-        pid,
-        process_group_id: anchor.process_group_id,
-        native_start_marker: anchor.native_start_marker.clone(),
-        observed_started_at: "now".into(),
-    })
-    .unwrap();
-    store.lock().unwrap().execute_batch(
-            "INSERT INTO projects(id,display_name,repository_path,repository_identity,base_revision,created_at,updated_at)
-               VALUES('p','p','/synthetic/repository','repository','head','now','now');
-             INSERT INTO execution_config_revisions(id,project_id,revision,config_json,content_hash,approved_at,created_at)
-               VALUES('e','p',1,'{}','config','now','now');
-             INSERT INTO conversation_profiles(id,project_id,execution_config_revision_id,profile_json,profile_hash,created_at)
-               VALUES('pr','p','e','{}','profile','now');
-             INSERT INTO conversation_admissions(id,profile_revision_id,identity_json,identity_hash,state,created_at,updated_at)
-               VALUES('a','pr','{}','identity','active','now','now');
-             INSERT INTO conversations(id,project_id,admission_id,identity_json,identity_hash,generation,native_thread_id,state,created_at,updated_at)
-               VALUES('c','p','a','{}','identity','g','thread','running','now','now');
-             INSERT INTO sessions(id,conversation_id,provider,status,launch_config_json,executable_version,transcript_epoch,created_at,updated_at)
-               VALUES('s','c','codex','running','{}','synthetic','g','now','now');
-             INSERT INTO conversation_reservations(conversation_id,session_id,repository_identity,state,created_at,updated_at)
-               VALUES('c','s','repository','running','now','now');"
-        ).unwrap();
-    store.lock().unwrap().execute(
-            "UPDATE sessions SET process_identity_json=?1,recovery_anchor_json=?2,recovery_process_group_id=?3,launch_boot_identity=?4 WHERE id='s'",
-            params![process,serde_json::to_string(&anchor).unwrap(),anchor.process_group_id,anchor.boot_identity],
-        ).unwrap();
-    let request = serde_json::json!({"action":"disconnect_idle"});
-    let reserve = |session, generation, process: &str| {
-        store.conversation_reserve_disconnect(
-            "disconnect",
-            &request,
-            "c",
-            session,
-            generation,
-            process,
-        )
-    };
-    assert!(reserve("s", "g", &process).is_err(), "running is not idle");
-    store
-        .lock()
-        .unwrap()
-        .execute("UPDATE conversations SET state='idle' WHERE id='c'", [])
-        .unwrap();
-    assert!(reserve("wrong", "g", &process).is_err());
-    assert!(reserve("s", "stale", &process).is_err());
-    assert!(reserve("s", "g", "wrong-process").is_err());
-    assert!(reserve("s", "g", &process).unwrap().1);
-    assert!(store
-        .conversation_reserve_input("submit", &request, "c", "new", None)
-        .is_err());
-    store.conversation_transport_closed("c", "g").unwrap();
-    assert!(store
-        .conversation_reconcile_quiescence("inspect-live", &request, "c")
-        .is_err());
-    let receipt = store
-        .conversation_receipt("disconnect", &request)
-        .unwrap()
-        .unwrap();
-    assert_eq!(receipt["delivery_state"], "sending");
-    assert!(
-        !reserve("s", "g", &process).unwrap().1,
-        "replay cannot deliver"
-    );
-    let held: bool = store.lock().unwrap().query_row(
-            "SELECT c.binding_valid=1 AND c.state='stopping' AND r.state='stopping'
-             FROM conversations c JOIN conversation_reservations r ON r.conversation_id=c.id WHERE c.id='c'",
-            [], |r|r.get(0),
-        ).unwrap();
-    assert!(held, "EOF is neither input uncertainty nor quiescence");
-    store.reconcile_conversation_restart().unwrap();
-    assert_eq!(
-        store
-            .conversation_receipt("disconnect", &request)
-            .unwrap()
-            .unwrap()["delivery_state"],
-        "unknown"
-    );
-    assert!(!reserve("s", "g", &process).unwrap().1);
-    child.kill().unwrap();
-    child.wait().unwrap();
-    let reconciled = store
-        .conversation_reconcile_quiescence("quiet", &request, "c")
-        .unwrap();
-    assert_eq!(reconciled["reservation"], "released");
-    assert_eq!(reconciled["unknown_delivery_preserved"], false);
-    let receipt = store
-        .conversation_receipt("disconnect", &request)
-        .unwrap()
-        .unwrap();
-    assert_eq!(receipt["delivery_state"], "completed");
-    assert_eq!(receipt["quiescence"], "verified");
-    let preserved: bool = store.lock().unwrap().query_row(
-            "SELECT binding_valid=1 AND native_thread_id='thread' AND generation='g' AND state='idle'
-             FROM conversations WHERE id='c'", [], |r|r.get(0),
-        ).unwrap();
-    assert!(preserved);
-    assert!(!reserve("s", "g", &process).unwrap().1);
-    let unknown = serde_json::json!({"action":"submit","operation_id":"uncertain","conversation_id":"c","input":"unknown"});
-    store.lock().unwrap().execute("INSERT INTO conversation_operations(operation_id,actor_key,request_hash,kind,conversation_id,generation,state,input_json,result_json,created_at,updated_at) VALUES('uncertain','human_control',?1,'submit','c','g','unknown',?2,'{}','now','now')",params![json_hash(&unknown).unwrap(),unknown.to_string()]).unwrap();
-    let lookup = || {
-        store
-            .conversation_lookup_receipt("p", "uncertain", &unknown, &json_hash(&unknown).unwrap())
-            .unwrap()
-    };
-    assert!(lookup().retained_uncertainty_session_id.is_none());
-    store
-        .lock()
-        .unwrap()
-        .execute(
-            "UPDATE conversations SET state='history_only',binding_valid=0 WHERE id='c'",
-            [],
-        )
-        .unwrap();
-    assert_eq!(
-        lookup().retained_uncertainty_session_id.as_deref(),
-        Some("s")
-    );
-    store
-        .lock()
-        .unwrap()
-        .execute(
-            "UPDATE conversation_operations SET generation='stale' WHERE operation_id='uncertain'",
-            [],
-        )
-        .unwrap();
-    assert!(lookup().retained_uncertainty_session_id.is_none());
-}
-
-#[test]
-fn recorded_message_sources_require_complete_identity_and_confirmed_delivery() -> Result<()> {
-    use crate::providers::codex_app_server::ConversationSourceSelection as Selection;
-    let root = std::env::temp_dir().join(format!(
-        "agentpane-message-sources-{}",
-        uuid::Uuid::new_v4()
-    ));
-    std::fs::create_dir_all(&root)?;
-    let store = Store::open(&root.join("state.sqlite3"))?;
-    store.lock()?.execute_batch(
-            "INSERT INTO projects(id,display_name,repository_path,repository_identity,base_revision,created_at,updated_at)
-               VALUES('p','p','/synthetic/repository','repository','head','now','now');
-             INSERT INTO execution_config_revisions(id,project_id,revision,config_json,content_hash,approved_at,created_at)
-               VALUES('e','p',1,'{}','config','now','now');
-             INSERT INTO conversation_profiles(id,project_id,execution_config_revision_id,profile_json,profile_hash,created_at)
-               VALUES('pr','p','e','{}','profile','now');
-             INSERT INTO conversation_admissions(id,profile_revision_id,identity_json,identity_hash,state,created_at,updated_at)
-               VALUES('a','pr','{}','identity','active','now','now');
-             INSERT INTO conversations(id,project_id,admission_id,identity_json,identity_hash,generation,native_thread_id,state,active_turn_id,created_at,updated_at)
-               VALUES('c','p','a','{}','identity','g','thread','running','turn','now','now');
-             INSERT INTO conversation_operations(operation_id,actor_key,request_hash,kind,conversation_id,generation,native_thread_id,state,input_json,created_at,updated_at)
-               VALUES('input','human_control','hash','submit','c','g','thread','sending','{}','now','now');
-             INSERT INTO conversation_events(conversation_id,sequence,generation,native_thread_id,operation_id,kind,payload_json,observed_at)
-               VALUES('c',1,'g','thread','input','user_message','{\"text\":\"question\"}','now');"
-        )?;
-    let pending = store.conversation_messages("p", "c")?;
-    assert!(!pending.messages[0].selectable);
-    let ack = serde_json::json!({"turn":{"id":"turn"}});
-    store.conversation_response("c", "g", "input", &ack, false)?;
-    let event =
-        |kind, payload| store.conversation_event("c", "g", "thread", Some("turn"), kind, &payload);
-    event(
-        "agent_message",
-        serde_json::json!({"item_id":"item","delta":"first "}),
-    )?;
-    for _ in 0..51 {
-        event("usage", serde_json::json!({}))?;
-    }
-    event(
-        "agent_message",
-        serde_json::json!({"item_id":"item","delta":"second"}),
-    )?;
-    event("agent_message", serde_json::json!({"delta":"missing item"}))?;
-    let before = store.conversation_messages("p", "c")?;
-    assert_eq!(before.messages[0].id, pending.messages[0].id);
-    assert!(before.messages[0].selectable);
-    assert_eq!(before.messages[1].text, "first second");
-    assert!(!before.messages[1].selectable);
-    assert_eq!(before.messages[1].first_sequence, 2);
-    assert_eq!(before.messages[1].last_sequence, 54);
-    event("turn_completed", serde_json::json!({"status":"completed"}))?;
-    let complete = store.conversation_messages("p", "c")?;
-    assert_eq!(complete.messages[1].id, before.messages[1].id);
-    assert!(complete.messages[1].selectable);
-    assert!(!complete.messages[2].selectable);
-    let source = Selection {
-        message_id: complete.messages[1].id.clone(),
-        content_hash: complete.messages[1].content_hash.clone(),
-    };
-    let mut connection = store.lock()?;
-    let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let select = |sources: &[Selection]| conversation_messages_in(&tx, "p", "c", Some(sources));
-    assert_eq!(select(&[source.clone()])?.messages[0].text, "first second");
-    let invalid = Selection {
-        message_id: "absent".into(),
-        ..source.clone()
-    };
-    assert!(select(&[invalid]).is_err());
-    let changed = Selection {
-        content_hash: "changed".into(),
-        ..source.clone()
-    };
-    assert!(select(&[changed]).is_err());
-    assert!(conversation_messages_in(&tx, "other", "c", None).is_err());
-    tx.execute("UPDATE conversation_events SET payload_json='{\"status\":\"interrupted\"}' WHERE kind='turn_completed'",[])?;
-    assert!(!conversation_messages_in(&tx, "p", "c", None)?.messages[1].selectable);
-    assert!(select(&[source.clone()]).is_err());
-    tx.execute("UPDATE conversation_events SET payload_json='{\"status\":\"failed\"}' WHERE kind='turn_completed'",[])?;
-    assert!(!conversation_messages_in(&tx, "p", "c", None)?.messages[1].selectable);
-    tx.rollback()?;
-    drop(connection);
-    let refused = serde_json::json!({"action":"prepare","operation_id":"refused-setup","profile_revision_id":"pr"});
-    store.conversation_record_pre_delivery_refusal(
-        &refused,
-        "Saved profile is stale; prepare current setup.",
-    )?;
-    let lookup =
-        store.conversation_lookup_receipt("p", "refused-setup", &refused, &json_hash(&refused)?)?;
-    assert!(lookup.found);
-    assert_eq!(lookup.state.as_deref(), Some("refused"));
-    assert_eq!(lookup.delivery_state.as_deref(), Some("failed"));
-    assert_eq!(lookup.profile_revision_id.as_deref(), Some("pr"));
-    assert!(store
-        .conversation_receipt("refused-setup", &refused)
-        .unwrap_err()
-        .to_string()
-        .contains("Saved profile is stale"));
-    store.conversation_record_pre_delivery_refusal(&refused, "replacement message")?;
-    assert!(store
-        .conversation_receipt("refused-setup", &refused)
-        .unwrap_err()
-        .to_string()
-        .contains("Saved profile is stale"));
-    let mut changed = refused.clone();
-    changed["profile_revision_id"] = "other".into();
-    assert!(store
-        .conversation_record_pre_delivery_refusal(&changed, "changed")
-        .is_err());
-    let unknown = serde_json::json!({"action":"submit","operation_id":"held-input","conversation_id":"c","input":"held"});
-    store.lock()?.execute("INSERT INTO conversation_operations(operation_id,actor_key,request_hash,kind,conversation_id,generation,state,input_json,result_json,created_at,updated_at) VALUES('held-input','human_control',?1,'submit','c','g','unknown',?2,'{}','now','now')",params![json_hash(&unknown)?,unknown.to_string()])?;
-    store.conversation_record_pre_delivery_refusal(&unknown, "not proof of nondelivery")?;
-    let held =
-        store.conversation_lookup_receipt("p", "held-input", &unknown, &json_hash(&unknown)?)?;
-    assert_eq!(held.delivery_state.as_deref(), Some("unknown"));
-    assert_ne!(held.state.as_deref(), Some("refused"));
-    let oversized = serde_json::json!({"action":"submit","operation_id":"legacy-large","conversation_id":"c","input":"\"".repeat(10000)});
-    let parsed: crate::providers::codex_app_server::ConversationOperation =
-        serde_json::from_value(oversized.clone())?;
-    assert!(parsed.validate().is_err());
-    let envelope = crate::providers::codex_app_server::ConversationOperation::Receipt {
-        project_id: "p".into(),
-        operation_id: "legacy-large".into(),
-        original_request: oversized.clone(),
-        request_hash: json_hash(&oversized)?,
-    };
-    envelope.validate()?;
-    let mut accepted = oversized.clone();
-    accepted["input"] = "\"".repeat(8000).into();
-    let accepted_op: crate::providers::codex_app_server::ConversationOperation =
-        serde_json::from_value(accepted.clone())?;
-    accepted_op.validate()?;
-    let accepted_envelope = crate::providers::codex_app_server::ConversationOperation::Receipt {
-        project_id: "p".repeat(128),
-        operation_id: "legacy-large".into(),
-        original_request: accepted,
-        request_hash: "0".repeat(64),
-    };
-    accepted_envelope.validate()?;
-    let refused = store.conversation_lookup_receipt(
-        "p",
-        "legacy-large",
-        &oversized,
-        &json_hash(&oversized)?,
-    )?;
-    assert_eq!(refused.state.as_deref(), Some("refused"));
-    assert!(store
-        .conversation_lookup_receipt(
-            "p",
-            "legacy-large",
-            &serde_json::to_value(envelope)?,
-            &"0".repeat(64)
-        )
-        .is_err());
-    store.lock()?.execute_batch(
-            "INSERT INTO sessions(id,conversation_id,provider,status,launch_config_json,executable_version,transcript_epoch,created_at,updated_at)
-               VALUES('spawn-session','c','codex','launch_reserved','{}','synthetic','g','now','now');
-             INSERT INTO conversation_reservations(conversation_id,session_id,repository_identity,state,created_at,updated_at)
-               VALUES('c','spawn-session','repository','reserved','now','now');"
-        )?;
-    store.lock()?.execute_batch("INSERT INTO conversation_operations(operation_id,actor_key,request_hash,kind,conversation_id,generation,state,input_json,result_json,created_at,updated_at) VALUES('peer-reserved','human_control','peer','start','c','g','reserved','{}','{}','now','now'),('peer-sending','human_control','peer','submit','c','g','sending','{}','{}','now','now');")?;
-    for kind in ["start", "probe", "resume"] {
-        let op = format!("spawn-{kind}");
-        let request = if kind == "resume" {
-            serde_json::json!({"action":kind,"operation_id":op,"conversation_id":"c"})
-        } else if kind == "start" {
-            serde_json::json!({"action":kind,"operation_id":op,"admission_id":"a","input":"hello"})
-        } else {
-            serde_json::json!({"action":kind,"operation_id":op,"admission_id":"a"})
-        };
-        store.lock()?.execute_batch("UPDATE conversations SET state='reserved',binding_valid=1 WHERE id='c'; UPDATE sessions SET launch_state='spawning',status='launch_reserved' WHERE id='spawn-session'; UPDATE conversation_reservations SET state='reserved' WHERE conversation_id='c';")?;
-        store.lock()?.execute("INSERT INTO conversation_operations(operation_id,actor_key,request_hash,kind,conversation_id,generation,state,input_json,result_json,created_at,updated_at) VALUES(?1,'human_control',?2,?3,'c','g','reserved',?4,?5,'now','now')",params![op,json_hash(&request)?,kind,request.to_string(),serde_json::json!({"session_id":"spawn-session"}).to_string()])?;
-        assert!(store
-            .conversation_proven_spawn_failure("c", "stale-session")
-            .is_err());
-        store.conversation_proven_spawn_failure("c", "spawn-session")?;
-        let receipt =
-            store.conversation_lookup_receipt("p", &op, &request, &json_hash(&request)?)?;
-        assert_eq!(receipt.state.as_deref(), Some("refused"));
-        assert_eq!(receipt.delivery_state.as_deref(), Some("failed"));
-        assert!(store.conversation_receipt(&op, &request).is_err());
-        let peer_states: (String,String) = store.lock()?.query_row("SELECT (SELECT state FROM conversation_operations WHERE operation_id='peer-reserved'),(SELECT state FROM conversation_operations WHERE operation_id='peer-sending')",[],|r|Ok((r.get(0)?,r.get(1)?)))?;
-        assert_eq!(peer_states, ("reserved".into(), "sending".into()));
-        assert_eq!(
-            store
-                .conversation_lookup_receipt("p", "held-input", &unknown, &json_hash(&unknown)?)?
-                .delivery_state
-                .as_deref(),
-            Some("unknown")
-        );
-    }
-    let unowned = serde_json::json!({"action":"prepare","operation_id":"no-owner","profile_revision_id":"missing"});
-    store.conversation_record_pre_delivery_refusal(&unowned, "No saved owner")?;
-    assert!(
-        !store
-            .conversation_lookup_receipt("p", "no-owner", &unowned, &json_hash(&unowned)?)?
-            .found
-    );
-    let create = serde_json::json!({"operation_id":"refused-profile","project_id":"p","execution_config_revision_id":"missing","model":"gpt-6.1-sol","effort":"medium","instructions":"read"});
-    store.conversation_record_pre_delivery_refusal(
-        &create,
-        "Choose a saved execution configuration",
-    )?;
-    let original = serde_json::json!({"action":"create_profile","input":create});
-    assert!(
-        store
-            .conversation_lookup_receipt(
-                "p",
-                "refused-profile",
-                &original,
-                &json_hash(&original["input"])?
-            )?
-            .found
-    );
-    drop(store);
-    std::fs::remove_dir_all(root)?;
-    Ok(())
-}
-
-#[test]
-fn resumed_historical_usage_is_ignored_only_for_validated_history() {
-    let root =
-        std::env::temp_dir().join(format!("agentpane-resume-usage-{}", uuid::Uuid::new_v4()));
-    std::fs::create_dir_all(&root).unwrap();
-    let store = Store::open(&root.join("state.sqlite3")).unwrap();
-    store.lock().unwrap().execute_batch(
-            "INSERT INTO projects(id,display_name,repository_path,repository_identity,base_revision,created_at,updated_at)
-               VALUES('p','p','/synthetic/repository','repository','head','now','now');
-             INSERT INTO execution_config_revisions(id,project_id,revision,config_json,content_hash,approved_at,created_at)
-               VALUES('e','p',1,'{}','config','now','now');
-             INSERT INTO conversation_profiles(id,project_id,execution_config_revision_id,profile_json,profile_hash,created_at)
-               VALUES('pr','p','e','{}','profile','now');
-             INSERT INTO conversation_admissions(id,profile_revision_id,identity_json,identity_hash,state,created_at,updated_at)
-               VALUES('a','pr','{}','identity','active','now','now');
-             INSERT INTO conversations(id,project_id,admission_id,identity_json,identity_hash,generation,native_thread_id,state,created_at,updated_at)
-               VALUES('c','p','a','{}','identity','new','thread','reserved','now','now');
-             INSERT INTO sessions(id,conversation_id,provider,status,launch_config_json,executable_version,transcript_epoch,created_at,updated_at)
-               VALUES('s','c','codex','running','{}','synthetic','new','now','now');
-             INSERT INTO conversation_reservations(conversation_id,session_id,repository_identity,state,created_at,updated_at)
-               VALUES('c','s','repository','running','now','now');
-             INSERT INTO conversation_operations(operation_id,actor_key,request_hash,kind,conversation_id,generation,native_thread_id,native_turn_id,state,input_json,result_json,created_at,updated_at)
-               VALUES('first','human_control','first','start','c','old','thread','prior','completed','{}','{\"outcome\":\"completed\"}','now','now'),
-                     ('resume','human_control','resume','resume','c','new','thread',NULL,'reserved','{}','{}','now','now');"
-        ).unwrap();
-    let history = serde_json::json!({"id":"thread","turns":[{"id":"prior","status":"completed"}]});
-    let mut divergent = history.clone();
-    divergent["turns"][0]["status"] = "failed".into();
-    assert!(store
-        .conversation_validate_history("c", &divergent)
-        .is_err());
-    let validated = store.conversation_validate_history("c", &history).unwrap();
-    assert!(store
-        .conversation_restored_usage("c", "new", "thread", Some("prior"), "usage", &validated)
-        .is_err());
-    store
-        .conversation_bind_thread("c", "new", "thread")
-        .unwrap();
-    store
-        .conversation_resume_bound("c", "new", "resume")
-        .unwrap();
-    let payload = serde_json::json!({"last":{"total_tokens":10},"cumulative":{"total_tokens":10}});
-    // The original event fence rejects this legitimate post-resume snapshot.
-    assert!(store
-        .conversation_event("c", "new", "thread", Some("prior"), "usage", &payload)
-        .is_err());
-    let dispatch = |generation, thread, turn, kind, history: &[String]| -> Result<()> {
-        if !store.conversation_restored_usage("c", generation, thread, Some(turn), kind, history)? {
-            store.conversation_event("c", generation, thread, Some(turn), kind, &payload)?;
-        }
-        Ok(())
-    };
-    dispatch("new", "thread", "prior", "usage", &validated).unwrap();
-    dispatch("new", "thread", "prior", "usage", &validated).unwrap();
-    for (generation, thread, turn, kind) in [
-        ("old", "thread", "prior", "usage"),
-        ("new", "wrong-thread", "prior", "usage"),
-        ("new", "thread", "unknown", "usage"),
-        ("new", "thread", "prior", "agent_message"),
-        ("new", "thread", "prior", "tool_activity"),
-        ("new", "thread", "prior", "turn_completed"),
-    ] {
-        assert!(dispatch(generation, thread, turn, kind, &validated).is_err());
-    }
-    assert!(dispatch("new", "thread", "prior", "usage", &[]).is_err());
-    let unchanged: bool = store
-        .lock()
-        .unwrap()
-        .query_row(
-            "SELECT state='idle' AND active_turn_id IS NULL AND binding_valid=1
-             AND NOT EXISTS(SELECT 1 FROM conversation_events WHERE conversation_id='c')
-             AND NOT EXISTS(SELECT 1 FROM conversation_operations WHERE state!='completed')
-             FROM conversations WHERE id='c'",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap();
-    assert!(
-        unchanged,
-        "restored usage must not create usage, a turn, or work"
-    );
-    let request = serde_json::json!({"input":"next"});
-    let (_, fresh) = store
-        .conversation_reserve_input("next", &request, "c", "next", None)
-        .unwrap();
-    assert!(fresh);
-    let (_, input, kind, turn) = store.conversation_send_intent("c", "new", "next").unwrap();
-    assert_eq!(
-        (input.as_str(), kind.as_str(), turn),
-        ("next", "submit", None)
-    );
-    store
-        .conversation_response(
-            "c",
-            "new",
-            "next",
-            &serde_json::json!({"turn":{"id":"live"}}),
-            false,
-        )
-        .unwrap();
-    dispatch("new", "thread", "live", "usage", &validated).unwrap();
-    let recorded: i64 = store
-        .lock()
-        .unwrap()
-        .query_row(
-            "SELECT COUNT(*) FROM conversation_events WHERE kind='usage' AND generation='new'
-             AND native_turn_id='live'",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap();
-    assert_eq!(
-        recorded, 1,
-        "live usage still uses the normal event projection"
-    );
-    drop(store);
-    std::fs::remove_dir_all(root).unwrap();
-}
 
 #[test]
 fn committed_role_report_replays_receipt_without_duplicate_result_or_audit() {
@@ -1027,8 +542,6 @@ fn indexes_serve_runtime_and_history_queries() -> Result<()> {
         ("attempts_task_history", "SELECT id,created_at FROM attempts WHERE task_id='t' ORDER BY created_at,id"),
         ("sessions_role_generation", "SELECT id FROM sessions WHERE role_generation_id='g'"),
         ("hook_events_session_event", "SELECT COUNT(*) FROM hook_events WHERE session_id='s' AND event_name='UserPromptSubmit'"),
-        ("conversation_requests_recent", "SELECT generation,native_thread_id,native_turn_id,request_id,method,state FROM conversation_requests WHERE conversation_id='c' ORDER BY created_at DESC,generation,request_id LIMIT 50"),
-        ("conversation_events_turn", "SELECT payload_json FROM conversation_events WHERE conversation_id='c' AND generation='g' AND native_thread_id='thread' AND native_turn_id='turn' AND kind='turn_completed' ORDER BY sequence LIMIT 1"),
         ("permission_requests_pending_session", "SELECT id FROM permission_requests WHERE state='pending' AND session_id='s'"),
         ("role_generations_attempt_history", "SELECT id FROM role_generations WHERE attempt_id='a'"),
     ] {
@@ -1104,8 +617,46 @@ fn restore_holds_provider_validation_until_quiescence_is_proven() {
 }
 
 #[test]
+fn initialize_schema_rolls_back_an_interrupted_creation_then_retries() -> Result<()> {
+    let mut db = Connection::open_in_memory()?;
+    db.execute_batch("PRAGMA max_page_count=4;")?;
+    let error = initialize_schema(&mut db).unwrap_err();
+    assert_eq!(
+        error
+            .downcast_ref::<rusqlite::Error>()
+            .and_then(|e| e.sqlite_error_code()),
+        Some(rusqlite::ErrorCode::DiskFull)
+    );
+    assert!(db.is_autocommit());
+    let state: (i64, i64, i64) = db.query_row(
+        "SELECT user_version,application_id,(SELECT count(*) FROM sqlite_schema)
+         FROM pragma_user_version,pragma_application_id",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )?;
+    assert_eq!(state, (0, 0, 0));
+    db.execute_batch("PRAGMA max_page_count=100000;")?;
+    initialize_schema(&mut db)?;
+    require_current_schema(&db)?;
+    assert_eq!(
+        db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?,
+        2
+    );
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM claims", [], |r| r.get::<_, i64>(0))?,
+        0
+    );
+    Ok(())
+}
+
+#[test]
 fn initialize_schema_refuses_foreign_and_unversioned_databases() -> Result<()> {
-    for (version, application) in [(CURRENT_SCHEMA_VERSION, 123), (0, 0)] {
+    for (version, application) in [
+        (CURRENT_SCHEMA_VERSION, 123),
+        (CURRENT_SCHEMA_VERSION - 1, APPLICATION_ID),
+        (CURRENT_SCHEMA_VERSION + 1, APPLICATION_ID),
+        (0, 0),
+    ] {
         let mut db = Connection::open_in_memory()?;
         db.execute_batch("CREATE TABLE unrelated(id INTEGER);")?;
         db.pragma_update(None, "user_version", version)?;

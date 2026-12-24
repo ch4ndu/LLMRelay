@@ -28,7 +28,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 mod context_delivery;
-mod conversation;
 
 #[derive(Debug)]
 pub(crate) struct CheckedOperationRefused {

@@ -25,14 +25,9 @@ use std::fs;
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 
-mod conversation;
 pub(crate) mod direct_writer;
 mod manager_notice;
 pub mod task_reports;
-
-pub(crate) use conversation::{
-    conversation_attention_in, freeze_conversation_source_in, task_source_reference_in,
-};
 
 pub(crate) const SWITCH_SETTLED_STATES_SQL: &str =
     "('dispatched','completed','cancelled','rejected','superseded')";
@@ -504,12 +499,6 @@ fn provider_validation_preview_in(
                         crate::providers::check_artifact(bundles,cli,&format!("trip:{role}")).err().map(|e|e.to_string())
                     })
                         .or_else(|| inspection.package_issue.clone())
-                }),
-                conversation_unavailable_reason: installation.filter(|cli|cli.provider==Provider::Codex).and_then(|cli|{
-                    if !bundles.conversation_versions().contains(&cli.executable_version) {
-                        return Some(inspection.local_issue.clone().unwrap_or_else(|| "This Codex version is unavailable for conversations. Check for compatibility updates.".into()));
-                    }
-                    crate::providers::check_artifact(bundles,cli,"conversation").err().map(|error|error.to_string())
                 }),
                 writer_unavailable_reason: match &inspection.installation {
                     Err(reason) => Some(reason.clone()),
@@ -1525,10 +1514,6 @@ impl Store {
         let mut connection = self.lock()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         provider_validation_batch_in(&transaction, batch_id)?;
-        let conversation_probe:bool=transaction.query_row("SELECT EXISTS(SELECT 1 FROM conversation_admissions a JOIN provider_validation_invocations v ON v.id=a.probe_invocation_id WHERE v.batch_id=?1)",[batch_id],|row|row.get(0))?;
-        if conversation_probe {
-            bail!("This is a project conversation probe. Use its conversation Interrupt operation to stop it.")
-        }
         transaction.execute(
             "UPDATE provider_validation_batches SET state='cancel_requested',updated_at=?1
              WHERE id=?2 AND state='running'",
@@ -2947,76 +2932,6 @@ fn record_execution_boundary_in(
     Ok(())
 }
 
-fn settle_conversation_disconnect_in(
-    tx: &Transaction<'_>,
-    id: &str,
-    session: &str,
-    generation: &str,
-    now: &str,
-) -> Result<()> {
-    let mismatched: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM conversation_operations o WHERE o.conversation_id=?1
-         AND o.kind='disconnect_idle' AND o.state IN ('reserved','sending','bound','unknown')
-         AND NOT EXISTS(SELECT 1 FROM sessions s JOIN conversation_reservations r ON r.session_id=s.id
-             WHERE s.id=?2 AND s.conversation_id=?1 AND r.conversation_id=?1
-             AND s.transcript_epoch=?3 AND o.generation=?3
-             AND json_extract(o.result_json,'$.session_id')=s.id
-             AND json_extract(o.result_json,'$.process_identity_json')=s.process_identity_json))",
-        params![id,session,generation], |r|r.get(0),
-    )?;
-    if mismatched {
-        bail!("Disconnect ownership changed. Keep this conversation held and inspect its exact process binding before reconciliation.")
-    }
-    tx.execute("UPDATE conversation_operations SET state='completed',result_json=json_set(result_json,'$.state','disconnected','$.quiescence','verified','$.reservation','released'),updated_at=?1 WHERE conversation_id=?2 AND generation=?3 AND kind='disconnect_idle' AND state IN ('reserved','sending','bound','unknown')",params![now,id,generation])?;
-    Ok(())
-}
-
-fn settle_conversation_probe_in(
-    tx: &Transaction<'_>,
-    conversation: &str,
-    evidence_hash: Option<&str>,
-    now: &str,
-) -> Result<()> {
-    let (admission_state, invocation_state) = if evidence_hash.is_some() {
-        ("proven", "succeeded")
-    } else {
-        ("unknown", "delivery_unknown")
-    };
-    let settled = tx.execute(
-        "UPDATE conversation_admissions SET state=?1,evidence_hash=?2,updated_at=?3
-         WHERE state='probing' AND probe_invocation_id=?4
-           AND id=(SELECT admission_id FROM conversations WHERE id=?4)",
-        params![admission_state, evidence_hash, now, conversation],
-    )?;
-    if settled == 0 {
-        return Ok(());
-    }
-    let invocation = tx.execute(
-        "UPDATE provider_validation_invocations SET state=?1,updated_at=?2,finished_at=?2
-         WHERE id=?3 AND batch_id=?3",
-        params![invocation_state, now, conversation],
-    )?;
-    if invocation != 1 {
-        bail!("Conversation probe lost its exact provider-validation invocation");
-    }
-    // A conversation probe closes its single-invocation batch even when delivery is unknown.
-    tx.execute(
-        "UPDATE provider_validation_batches SET state='finished',finished_at=?1,updated_at=?1
-         WHERE id=?2",
-        params![now, conversation],
-    )?;
-    Ok(())
-}
-
-fn hold_conversation_in(tx: &Transaction<'_>, id: &str, reason: &str) -> Result<()> {
-    let now = Utc::now().to_rfc3339();
-    tx.execute("UPDATE conversations SET state='recovery_required',updated_at=?1 WHERE id=?2 AND state!='history_only'",params![now,id])?;
-    tx.execute("UPDATE conversation_operations SET state='unknown',updated_at=?1 WHERE conversation_id=?2 AND state IN ('reserved','sending','bound')",params![now,id])?;
-    tx.execute("UPDATE conversation_reservations SET state='unknown',updated_at=?1 WHERE conversation_id=?2 AND state!='released'",params![now,id])?;
-    tx.execute("UPDATE sessions SET status='recovery_required',launch_error=?1,updated_at=?2 WHERE conversation_id=?3 AND status IN ('launch_reserved','running','interrupt_requested','recovery_required')",params![reason,now,id])?;
-    tx.execute("UPDATE conversation_requests SET state='expired' WHERE conversation_id=?1 AND state='denied'",[id])?;
-    Ok(())
-}
 // Same value rusqlite installs at open; set explicitly before any pragma or DDL can contend.
 pub(crate) const STATE_DATABASE_BUSY_TIMEOUT: std::time::Duration =
     std::time::Duration::from_secs(5);
@@ -3866,6 +3781,18 @@ impl Store {
     }
 
     pub fn open(path: &Path) -> Result<Self> {
+        if path.try_exists()? && fs::metadata(path)?.len() != 0 {
+            let mut wal = path.as_os_str().to_owned();
+            wal.push("-wal");
+            let mut shm = path.as_os_str().to_owned();
+            shm.push("-shm");
+            if Path::new(&wal).try_exists()? || Path::new(&shm).try_exists()? {
+                // A writable close can checkpoint even a refused database.
+                drop(Self::open_current_readonly(path)?);
+            } else {
+                reject_incompatible_header(path)?;
+            }
+        }
         let mut connection = Connection::open(path)
             .with_context(|| format!("open state database {}", path.display()))?;
         connection.busy_timeout(STATE_DATABASE_BUSY_TIMEOUT)?;
@@ -3879,23 +3806,46 @@ impl Store {
     /// Only a missing service database may start a new workspace.
     pub(crate) fn open_service(path: &Path) -> Result<Self> {
         if !path.try_exists()? {
-            for suffix in ["-wal", "-shm", "-journal"] {
-                let mut sidecar = path.as_os_str().to_owned();
-                sidecar.push(suffix);
-                match std::fs::symlink_metadata(&sidecar) {
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(error) => return Err(error.into()),
-                    Ok(_) => bail!("The workspace is missing its database but still has recovery files. Choose Start fresh to use a new folder."),
-                }
-            }
-            return Self::open(path);
+            return Self::create_service(path);
         }
         let store = Self::open_current_writable(path)?;
         store.lock()?.pragma_update(None, "journal_mode", "WAL")?;
         Ok(store)
     }
 
+    pub(crate) fn create_service(path: &Path) -> Result<Self> {
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        for suffix in ["-wal", "-shm", "-journal"] {
+            let mut sidecar = path.as_os_str().to_owned();
+            sidecar.push(suffix);
+            match fs::symlink_metadata(&sidecar) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+                Ok(_) => bail!("The workspace is missing its database but still has recovery files. Choose Start fresh to use a new folder."),
+            }
+        }
+        let created = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(path)?;
+        let before = created.metadata()?;
+        drop(created);
+        let store = Self::open(path)?;
+        let after = fs::symlink_metadata(path)?;
+        if !after.is_file()
+            || after.nlink() != 1
+            || before.dev() != after.dev()
+            || before.ino() != after.ino()
+        {
+            bail!("The new database changed during initialization.");
+        }
+        Ok(store)
+    }
+
     pub fn open_current_readonly(path: &Path) -> Result<Self> {
+        reject_incompatible_header(path)?;
         let connection = Connection::open_with_flags(
             path,
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -5846,14 +5796,7 @@ impl Store {
                  SELECT 1 FROM provider_validation_invocations invocation
                  JOIN provider_validation_batches batch ON batch.id=invocation.batch_id
                  WHERE invocation.id=sessions.provider_validation_invocation_id
-                   AND invocation.state='reserved' AND batch.state='running'))
-               AND (conversation_id IS NULL OR EXISTS(SELECT 1 FROM conversations c
-                 JOIN conversation_admissions a ON a.id=c.admission_id
-                 WHERE c.id=sessions.conversation_id AND c.generation=sessions.transcript_epoch
-                   AND c.binding_valid=1 AND c.state='reserved' AND a.identity_hash=c.identity_hash
-                   AND (a.state='active' OR (a.state='probing' AND EXISTS(
-                     SELECT 1 FROM provider_validation_invocations v JOIN provider_validation_batches b ON b.id=v.batch_id
-                     WHERE v.id=a.probe_invocation_id AND v.state='reserved' AND b.state='running')))))",
+                   AND invocation.state='reserved' AND batch.state='running'))",
             params![boot_identity, Utc::now().to_rfc3339(), session_id, transcript_epoch],
         )?;
         if changed != 1 {
@@ -5900,20 +5843,6 @@ impl Store {
     ) -> Result<()> {
         let now = Utc::now().to_rfc3339();
         let mut connection = self.lock()?;
-        if let SessionOwner::Conversation(conversation) = session_owner_in(&connection, session_id)?
-        {
-            let transaction =
-                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let changed=transaction.execute("UPDATE sessions SET status='running',launch_state='started',process_identity_json=?1,updated_at=?2 WHERE id=?3 AND conversation_id=?4 AND transcript_epoch=?5 AND status='launch_reserved' AND launch_state='spawning'",params![process_json,now,session_id,conversation,transcript_epoch])?;
-            if changed != 1 {
-                bail!("Conversation process reservation is stale")
-            }
-            transaction.execute("UPDATE conversation_reservations SET state='running',updated_at=?1 WHERE conversation_id=?2 AND session_id=?3 AND state='reserved'",params![now,conversation,session_id])?;
-            transaction.execute("UPDATE conversations SET state='starting',updated_at=?1 WHERE id=?2 AND generation=?3 AND state='reserved'",params![now,conversation,transcript_epoch])?;
-            transaction.execute("UPDATE provider_validation_invocations SET state='running',updated_at=?1 WHERE id=?2 AND state='reserved'",params![now,conversation])?;
-            transaction.commit()?;
-            return Ok(());
-        }
         if let SessionOwner::ProviderValidationInvocation(invocation_id) =
             session_owner_in(&connection, session_id)?
         {
@@ -6069,18 +5998,13 @@ impl Store {
         start: &str,
         pgid: i32,
         ppid: u32,
-        recovery_anchor_json: Option<&str>,
     ) -> Result<()> {
         let connection = self.lock()?;
         connection.execute("INSERT INTO session_processes(session_id,pid,native_start_marker,process_group_id,parent_pid,last_seen_at)
              SELECT ?1,?2,?3,?4,?5,?6 WHERE EXISTS(
                SELECT 1 FROM sessions WHERE id=?1 AND transcript_epoch=?7
-                 AND (conversation_id IS NULL OR status!='exited')
-                 AND (status='launch_reserved' OR process_identity_json=?8
-                      OR (conversation_id IS NOT NULL AND status='recovery_required'
-                          AND launch_state='spawning' AND process_identity_json IS NULL
-                          AND recovery_anchor_json=?9)))
-             ON CONFLICT(session_id,pid,native_start_marker) DO UPDATE SET process_group_id=excluded.process_group_id,parent_pid=excluded.parent_pid,last_seen_at=excluded.last_seen_at",params![session_id,pid as i64,start,pgid,ppid as i64,Utc::now().to_rfc3339(),transcript_epoch,invocation_process_json,recovery_anchor_json])?;
+                 AND (status='launch_reserved' OR process_identity_json=?8))
+             ON CONFLICT(session_id,pid,native_start_marker) DO UPDATE SET process_group_id=excluded.process_group_id,parent_pid=excluded.parent_pid,last_seen_at=excluded.last_seen_at",params![session_id,pid as i64,start,pgid,ppid as i64,Utc::now().to_rfc3339(),transcript_epoch,invocation_process_json])?;
         Ok(())
     }
 
@@ -6253,11 +6177,6 @@ impl Store {
         let now = Utc::now().to_rfc3339();
         let mut connection = self.lock()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if let SessionOwner::Conversation(id) = session_owner_in(&transaction, session_id)? {
-            hold_conversation_in(&transaction, &id, reason)?;
-            transaction.commit()?;
-            return Ok(());
-        }
         if let SessionOwner::ProviderValidationInvocation(invocation_id) =
             session_owner_in(&transaction, session_id)?
         {
@@ -6595,11 +6514,6 @@ impl Store {
         let now = Utc::now().to_rfc3339();
         let mut connection = self.lock()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if let SessionOwner::Conversation(id) = session_owner_in(&transaction, session_id)? {
-            hold_conversation_in(&transaction, &id, reason)?;
-            transaction.commit()?;
-            return Ok(());
-        }
         if let SessionOwner::ProviderValidationInvocation(invocation_id) =
             session_owner_in(&transaction, session_id)?
         {
@@ -7078,63 +6992,6 @@ impl Store {
         )
     }
 
-    pub(crate) fn record_failed_conversation_cleanup(
-        &self,
-        conversation: &str,
-        session_id: &str,
-        transcript_epoch: &str,
-        anchor: &crate::domain::ProcessGenerationAnchor,
-        exit: &serde_json::Value,
-    ) -> Result<bool> {
-        if anchor.native_start_marker.is_empty() || exit["process_group_quiescent"] != true {
-            bail!("Failed conversation cleanup requires an exact generation and proven process quiescence");
-        }
-        let anchor_json = serde_json::to_string(anchor)?;
-        let now = Utc::now().to_rfc3339();
-        let mut connection = self.lock()?;
-        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let changed = tx.execute(
-            "UPDATE sessions SET status='exited',launch_state='finished',desired_running=0,
-                 capture_state='complete',exit_json=json_set(?1,'$.failed_spawn_cleanup',json('true')),
-                 updated_at=?2
-             WHERE id=?3 AND conversation_id=?4 AND transcript_epoch=?5
-               AND status='recovery_required' AND launch_state='spawning'
-               AND process_identity_json IS NULL AND recovery_anchor_json=?6
-               AND EXISTS(SELECT 1 FROM conversations c JOIN conversation_reservations r
-                   ON r.conversation_id=c.id WHERE c.id=?4 AND c.generation=?5
-                   AND c.state='recovery_required' AND r.session_id=?3 AND r.state='unknown')",
-            params![exit.to_string(), now, session_id, conversation, transcript_epoch,
-                anchor_json],
-        )?;
-        if changed == 0 {
-            let already_settled: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM sessions s JOIN conversation_reservations r
-                    ON r.session_id=s.id AND r.conversation_id=s.conversation_id
-                 WHERE s.id=?1 AND s.conversation_id=?2 AND s.transcript_epoch=?3
-                   AND s.recovery_anchor_json=?4 AND s.process_identity_json IS NULL
-                   AND s.status='exited' AND s.launch_state='finished' AND r.state='released'
-                   AND json_extract(s.exit_json,'$.process_group_quiescent')=1)",
-                params![session_id, conversation, transcript_epoch, anchor_json],
-                |row| row.get(0),
-            )?;
-            if !already_settled {
-                return Ok(false);
-            }
-        } else {
-            let released = tx.execute(
-                "UPDATE conversation_reservations SET state='released',updated_at=?1
-                 WHERE conversation_id=?2 AND session_id=?3 AND state='unknown'",
-                params![now, conversation, session_id],
-            )?;
-            if released != 1 {
-                bail!("Conversation reservation changed before recording failed startup cleanup");
-            }
-        }
-        settle_conversation_probe_in(&tx, conversation, None, &now)?;
-        tx.commit()?;
-        Ok(true)
-    }
-
     pub(crate) fn update_session_observed_exit(
         &self,
         session_id: &str,
@@ -7223,48 +7080,6 @@ impl Store {
                 observed_at,
             )?;
         }
-        if let SessionOwner::Conversation(id) = session_owner_in(&transaction, session_id)? {
-            if exit
-                .get("process_group_quiescent")
-                .and_then(serde_json::Value::as_bool)
-                != Some(true)
-            {
-                bail!("Conversation ownership cannot be released without proven process quiescence")
-            }
-            let unresolved:bool=transaction.query_row("SELECT EXISTS(SELECT 1 FROM conversation_operations WHERE conversation_id=?1 AND kind!='disconnect_idle' AND state IN ('reserved','sending','bound','unknown'))",[&id],|r|r.get(0))?;
-            if unresolved {
-                hold_conversation_in(&transaction,&id,"The process stopped with an unresolved native outcome; no request will be replayed.")?;
-            } else {
-                transaction.execute("UPDATE conversations SET state='idle',active_turn_id=NULL,updated_at=?1 WHERE id=?2 AND binding_valid=1",params![now,id])?;
-            }
-            settle_conversation_disconnect_in(
-                &transaction,
-                &id,
-                session_id,
-                transcript_epoch,
-                &now,
-            )?;
-            transaction.execute("UPDATE conversation_reservations SET state='released',updated_at=?1 WHERE conversation_id=?2 AND session_id=?3",params![now,id,session_id])?;
-            transaction.execute("UPDATE sessions SET status='exited',capture_state='complete',updated_at=?1 WHERE id=?2",params![now,session_id])?;
-            transaction.execute("UPDATE conversation_requests SET state='expired' WHERE conversation_id=?1 AND state='denied'",[&id])?;
-            let probe: bool = transaction.query_row("SELECT EXISTS(SELECT 1 FROM conversation_admissions WHERE probe_invocation_id=?1 AND state='probing')",[&id],|r|r.get(0))?;
-            if probe {
-                let success:bool=transaction.query_row("SELECT EXISTS(SELECT 1 FROM conversation_events WHERE conversation_id=?1 AND kind='turn_completed' AND json_extract(payload_json,'$.status')='completed')",[&id],|r|r.get(0))?;
-                let authorized:bool=transaction.query_row("SELECT EXISTS(SELECT 1 FROM provider_validation_invocations v JOIN provider_validation_batches b ON b.id=v.batch_id WHERE v.id=?1 AND v.state='running' AND b.state='running')",[&id],|r|r.get(0))?;
-                let success = success && !unresolved && authorized;
-                let evidence = json_hash(
-                    &serde_json::json!({"conversation_id":id,"identity":transaction.query_row::<String,_,_>("SELECT identity_hash FROM conversations WHERE id=?1",[&id],|r|r.get(0))?,"exit":exit,"native_turn_completed":success}),
-                )?;
-                settle_conversation_probe_in(
-                    &transaction,
-                    &id,
-                    success.then_some(evidence.as_str()),
-                    &now,
-                )?;
-            }
-            transaction.commit()?;
-            return Ok(true);
-        }
         transaction.execute(
             "UPDATE resume_invocations SET state='exited',updated_at=?1
              WHERE session_id=?2 AND transcript_epoch=?3 AND process_identity_json=?4
@@ -7337,9 +7152,6 @@ impl Store {
 
     pub fn session_json(&self, session_id: &str) -> Result<serde_json::Value> {
         let connection = self.lock()?;
-        if let SessionOwner::Conversation(id) = session_owner_in(&connection, session_id)? {
-            return Ok(connection.query_row("SELECT status,transcript_epoch,process_identity_json,launch_state,launch_error,exit_json FROM sessions WHERE id=?1",[session_id],|r|Ok(serde_json::json!({"id":session_id,"conversation_id":id,"status":r.get::<_,String>(0)?,"transcript_epoch":r.get::<_,String>(1)?,"process_identity":parse_optional_value(r.get::<_,Option<String>>(2)?),"launch_state":r.get::<_,String>(3)?,"launch_error":r.get::<_,Option<String>>(4)?,"exit":parse_optional_value(r.get::<_,Option<String>>(5)?)})))?);
-        }
         connection.query_row(
             "SELECT s.id, s.status, s.provider, s.validation_cell, s.launch_config_json, s.executable_version,
                     s.native_session_id, s.native_identity_source, s.process_identity_json, s.transcript_epoch,
@@ -14903,20 +14715,14 @@ pub(crate) fn verify_input_lease_in(
 }
 
 pub(crate) fn session_owner_in(connection: &Connection, session_id: &str) -> Result<SessionOwner> {
-    let (role_generation_id, invocation_id, conversation_id): (Option<String>, Option<String>, Option<String>) = connection
+    let (role_generation_id, invocation_id) = connection
         .query_row(
-            "SELECT role_generation_id,provider_validation_invocation_id,conversation_id FROM sessions WHERE id=?1",
+            "SELECT role_generation_id,provider_validation_invocation_id FROM sessions WHERE id=?1",
             params![session_id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()?
         .ok_or_else(|| anyhow!("unknown session {session_id}"))?;
-    if let Some(id) = conversation_id {
-        if role_generation_id.is_some() || invocation_id.is_some() {
-            bail!("session {session_id} has multiple owners")
-        }
-        return Ok(SessionOwner::Conversation(id));
-    }
     SessionOwner::from_columns(role_generation_id, invocation_id)
         .map_err(|error| anyhow!("session {session_id}: {error}"))
 }
@@ -14928,18 +14734,13 @@ pub(crate) fn refuse_validation_session_in(
     session_id: &str,
     operation: &str,
 ) -> Result<()> {
-    let invocation: Option<(Option<String>, Option<String>)> = connection
-        .query_row(
-            "SELECT provider_validation_invocation_id,conversation_id FROM sessions WHERE id=?1",
-            params![session_id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .optional()?;
-    if matches!(invocation, Some((Some(_), _))) {
+    let validation: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?1 AND provider_validation_invocation_id IS NOT NULL)",
+        [session_id],
+        |row| row.get(0),
+    )?;
+    if validation {
         bail!("{operation} is available only for workflow role sessions, not provider validation checks")
-    }
-    if matches!(invocation, Some((_, Some(_)))) {
-        bail!("{operation} is available only for workflow role sessions, not conversations")
     }
     Ok(())
 }
@@ -15607,15 +15408,6 @@ impl Store {
                     "or request access to the original repository. Report any verification limits. ",
                     "AgentPane captures the candidate after you stop."
                 ).into();
-            }
-            if let Some(reference) = task_source_reference_in(
-                &connection,
-                &context.project_id,
-                &context.task_id,
-                &context.session_id,
-                &context.attempt_id,
-            )? {
-                value["task"]["untrusted_conversation_reference"] = reference;
             }
         }
         if serde_json::to_vec(&value)?.len() > 1024 * 1024 {
@@ -16615,7 +16407,7 @@ fn existing_schedule_reservation_in(
     Ok(true)
 }
 
-pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 1;
+pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 2;
 pub(crate) const APPLICATION_ID: i64 = 0x4150_4e45; // APNE
 
 /// Reads the durable state cursor. It is committed state only when the
@@ -16626,13 +16418,61 @@ pub(crate) fn read_state_revision(connection: &Connection) -> rusqlite::Result<i
         .query_row([], |row| row.get(0))
 }
 
-pub(crate) fn require_current_schema(connection: &Connection) -> Result<()> {
-    let version: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-    let application: i64 = connection.query_row("PRAGMA application_id", [], |row| row.get(0))?;
+// Even a read-only SQLite open can create sidecars. A versioned main file
+// from another schema is never eligible for migration by replaying a WAL.
+pub(crate) fn reject_incompatible_header(path: &Path) -> Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    // Leave open families to SQLite. Closing a raw descriptor can release
+    // another connection's process-scoped file locks.
+    let mut shm = path.as_os_str().to_owned();
+    shm.push("-shm");
+    if Path::new(&shm).try_exists()? {
+        return Ok(());
+    }
+    let mut file = match fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error).context("read database version"),
+    };
+    if let Some((version, application)) = schema_header(&mut file)? {
+        if version != 0 || application != 0 {
+            require_version(version.into(), application.into())?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn schema_header(file: &mut fs::File) -> Result<Option<(u32, u32)>> {
+    use std::io::Read;
+    let mut header = [0; 72];
+    if file.metadata()?.len() < header.len() as u64 {
+        return Ok(None);
+    }
+    file.read_exact(&mut header)?;
+    if !header.starts_with(b"SQLite format 3\0") {
+        return Ok(None);
+    }
+    Ok(Some((
+        u32::from_be_bytes(header[60..64].try_into()?),
+        u32::from_be_bytes(header[68..72].try_into()?),
+    )))
+}
+
+fn require_version(version: i64, application: i64) -> Result<()> {
     if version != CURRENT_SCHEMA_VERSION || application != APPLICATION_ID {
         bail!("unsupported database schema version {version}; choose Start fresh in AgentPane to use a new folder")
     }
     Ok(())
+}
+
+pub(crate) fn require_current_schema(connection: &Connection) -> Result<()> {
+    let version = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    let application = connection.query_row("PRAGMA application_id", [], |row| row.get(0))?;
+    require_version(version, application)
 }
 
 pub(crate) fn browser_launch_receipt_in(

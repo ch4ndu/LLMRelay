@@ -1,6 +1,8 @@
 //! A signed catalog may select an existing adapter. It never defines one.
 use crate::domain::Provider;
-use crate::provider_compatibility::{reusable_profile, validate_profile, BundleSet, TRIP_ROLES};
+use crate::provider_compatibility::{
+    release_number, reusable_profile, validate_profile, BundleSet, TRIP_ROLES,
+};
 use crate::providers::{self, ProviderInstallation};
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -54,6 +56,17 @@ struct Entry {
     #[serde(default)]
     helpers: BTreeMap<String, String>,
 }
+
+impl Entry {
+    // This signed v1 scope still pins its build, but cannot select an adapter.
+    fn retired(&self) -> bool {
+        self.provider == Provider::Codex
+            && self.scope == "conversation"
+            && self.profile == "codex-cli 0.170.0"
+            && release_number(self.provider, &self.version).is_ok_and(|v| v > [0, 170, 0])
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct Revocation {
@@ -158,8 +171,7 @@ impl Payload {
         Ok(())
     }
 
-    // A signed row for a newer adapter still pins its build and scope. Never
-    // let a local observation supply an older adapter in its place.
+    // Unsupported signed scopes still pin their builds across local checks.
     fn separate_unsupported(&mut self) -> Vec<Entry> {
         let (applicable, unsupported) = std::mem::take(&mut self.entries)
             .into_iter()
@@ -168,8 +180,11 @@ impl Payload {
         unsupported
     }
 
-    fn check_profiles(&self) -> Result<()> {
+    fn check_profiles(&self, signed: bool) -> Result<()> {
         for e in &self.entries {
+            if signed && e.retired() {
+                continue;
+            }
             validate_profile(e.provider, &e.version, &e.profile, &e.scope).context(
                 "This catalog requires a different AgentPane version. Check for an app update.",
             )?;
@@ -256,7 +271,7 @@ pub(crate) fn inspect(path: &Path, signed: bool, allow_expired: bool) -> Result<
         parse_payload(&bytes)?
     };
     if !allow_expired {
-        payload.check_profiles()?;
+        payload.check_profiles(signed)?;
     }
     if !allow_expired || payload.issued_at > Utc::now() {
         payload.check_time(Utc::now())?;
@@ -454,11 +469,90 @@ pub(crate) struct Status {
     local_checks: bool,
     expired: bool,
     problem: Option<String>,
-    conversation_versions: Vec<String>,
 }
 
 const CACHE: &str = "compatibility.signed.json";
 const PREFERENCES: &str = "compatibility.settings.json";
+
+// Both instances are stopped and locked. The signature covers the original
+// bytes, including profiles this build cannot interpret.
+pub(crate) fn carry_settings(source: &Path, destination: &Path) -> Result<()> {
+    carry_verified(source, destination, KEYS)
+}
+
+pub(crate) fn settings_seal(root: &Path) -> Result<String> {
+    use std::os::unix::fs::MetadataExt;
+    let mut hash = Sha256::new();
+    for name in [CACHE, PREFERENCES] {
+        let path = root.join("state").join(name);
+        hash.update(name);
+        match std::fs::symlink_metadata(&path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            result => {
+                let file = result?;
+                ensure!(
+                    file.is_file()
+                        && file.nlink() == 1
+                        && file.uid() == unsafe { libc::geteuid() }
+                        && file.mode() & 0o077 == 0,
+                    "Untrusted compatibility files. Keep this folder."
+                );
+                hash.update(file.dev().to_be_bytes());
+                hash.update(file.ino().to_be_bytes());
+                hash.update(Sha256::digest(read_bounded(&path)?));
+            }
+        }
+    }
+    Ok(hex::encode(hash.finalize()))
+}
+
+fn carry_verified(source: &Path, destination: &Path, keys: &str) -> Result<()> {
+    let source_seal = settings_seal(source)?;
+    let destination_seal = settings_seal(destination)?;
+    let from = Catalog::load(source, keys)?;
+    let to = Catalog::load(destination, keys)?;
+    let old = from.snapshot.read().map_err(|_| anyhow!(INVALID_CACHE))?;
+    let current = to.snapshot.read().map_err(|_| anyhow!(INVALID_CACHE))?;
+    ensure!(
+        !old.damaged
+            && !current.damaged
+            && old.settings.problem.is_none()
+            && current.settings.problem.is_none(),
+        INVALID_CACHE
+    );
+    let mut settings = current.settings.clone();
+    settings.automatic = old.settings.automatic;
+    settings.local_checks_disabled = old.settings.local_checks_disabled;
+    settings.previously_checked.clear();
+    let mut transfer = None;
+    if let Some(candidate) = &old.verified {
+        if let Some(newer) = current
+            .verified
+            .as_ref()
+            .filter(|v| v.payload.sequence >= candidate.payload.sequence)
+        {
+            Checkpoint::from(candidate).permits(newer)?;
+        } else {
+            if let Some(saved) = &settings.checkpoint {
+                saved.permits(candidate)?;
+            }
+            let bytes = read_bounded(&from.directory.join(CACHE))?;
+            ensure!(verify(&bytes, keys)?.hash == candidate.hash, INVALID_CACHE);
+            transfer = Some(bytes);
+            settings.checkpoint = Some(Checkpoint::from(candidate));
+            settings.updated_at = old.settings.updated_at;
+        }
+    }
+    ensure!(
+        source_seal == settings_seal(source)? && destination_seal == settings_seal(destination)?,
+        "Compatibility settings changed while switching workspaces."
+    );
+    if let Some(bytes) = transfer {
+        crate::config::atomic_write_mode(&to.directory.join(CACHE), &bytes, Some(0o600))?;
+    }
+    to.persist_settings(&settings)
+}
+
 impl Catalog {
     pub(crate) fn open(root: &Path) -> Result<Self> {
         Self::load(root, KEYS)
@@ -585,13 +679,6 @@ impl Catalog {
                     .writer_supported_versions(provider)
                     .iter()
                     .any(|v| v == version),
-                "conversation" => {
-                    provider == Provider::Codex
-                        && embedded
-                            .conversation_versions()
-                            .iter()
-                            .any(|v| v == version)
-                }
                 _ => scope
                     .strip_prefix("trip:")
                     .and_then(|r| r.parse().ok())
@@ -727,7 +814,7 @@ impl Catalog {
 }
 
 // The worker probe exercises both writer and reviewer policies. A failed
-// worker check must not suppress an independent writer or conversation check.
+// worker check must not suppress an independent writer check.
 fn check_codex_scopes(
     candidates: &mut Vec<Entry>,
     check: impl Fn(&str) -> Result<()>,
@@ -844,14 +931,11 @@ impl Catalog {
         } else {
             let mut scopes = vec!["diagnostics".to_owned(), "writer".to_owned()];
             scopes.extend(TRIP_ROLES.map(|role| format!("trip:{role}")));
-            if provider == Provider::Codex {
-                scopes.push("conversation".to_owned());
-            }
             scopes
         };
         let mut candidates = Vec::new();
+        let profile = reusable_profile(provider)?;
         for scope in scopes {
-            let profile = reusable_profile(provider, &scope)?;
             if validate_profile(provider, version, profile, &scope).is_err() {
                 continue;
             }
@@ -926,7 +1010,7 @@ impl Catalog {
                 });
                 current.local.push(entry);
             }
-            if only.is_none() || only == Some("conversation") {
+            if only.is_none() {
                 let hints = &mut current.settings.previously_checked;
                 hints.retain(|old| old.provider != provider || old.executable_version != *version);
                 hints.insert(0, cli.clone());
@@ -1073,7 +1157,6 @@ pub(crate) fn request(
         }
         _ => bail!("Unknown compatibility request."),
     }
-    let conversation_versions = bundles.conversation_versions();
     let state = catalog
         .snapshot
         .read()
@@ -1088,11 +1171,10 @@ pub(crate) fn request(
         expired: current.is_some_and(|p| p.check_time(Utc::now()).is_err()),
         expires_at: current.map(|p| p.expires_at),
         problem: state.settings.problem.clone().or_else(|| {
-            (!state.skipped.is_empty()).then(|| {
+            state.skipped.iter().any(|e| !e.retired()).then(|| {
                 "Some entries require a newer version of AgentPane. Check for an app update.".into()
             })
         }),
-        conversation_versions,
     })
 }
 
@@ -1128,9 +1210,102 @@ mod tests {
     }
 
     #[test]
+    fn workspace_switch_preserves_stronger_signed_withdrawals_on_return_and_clear() -> Result<()> {
+        let home = std::env::temp_dir().join(format!("agentpane-carry-{}", uuid::Uuid::new_v4()));
+        let original = home.join("old");
+        let fresh = home.join("new");
+        let (first, keys) = signed(&example(1));
+        let mut next = example(2);
+        next["entries"] = json!([]);
+        next["revoked_versions"] = json!([{"provider":"claude","version":PROFILE}]);
+        next["revoked_digests"] = json!(["a".repeat(64)]);
+        let second = signed(&next).0;
+        Catalog::load(&original, &keys)?.install(&first, &keys)?;
+        carry_verified(&original, &fresh, &keys)?;
+        assert_eq!(std::fs::read(fresh.join("state").join(CACHE))?, first);
+        Catalog::load(&fresh, &keys)?.install(&second, &keys)?;
+        carry_verified(&fresh, &original, &keys)?;
+        carry_verified(&original, &original, &keys)?;
+        carry_verified(&original, &fresh, &keys)?;
+        for path in [&original, &fresh] {
+            let loaded = Catalog::load(path, &keys)?;
+            assert!(loaded.install(&first, &keys).is_err());
+            assert!(loaded.install(&signed(&example(3)).0, &keys).is_err());
+            assert!(loaded
+                .profile_version(Provider::Claude, PROFILE, "writer")
+                .is_none());
+            assert_eq!(std::fs::read(path.join("state").join(CACHE))?, second);
+        }
+        std::fs::write(fresh.join("state").join(CACHE), b"damaged")?;
+        assert!(carry_verified(&fresh, &original, &keys).is_err());
+        assert_eq!(std::fs::read(original.join("state").join(CACHE))?, second);
+        std::fs::remove_dir_all(home)?;
+        Ok(())
+    }
+
+    #[test]
+    fn retired_signed_scope_keeps_pins_and_withdrawals_without_granting_access() -> Result<()> {
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let mut data = example(1);
+        let version = "codex-cli 0.179.0";
+        let retired = json!({
+            "provider":"codex", "version":version, "profile":"codex-cli 0.170.0",
+            "scope":"conversation", "os":"macos", "arch":"aarch64", "sha256":"a".repeat(64)
+        });
+        data["entries"]
+            .as_array_mut()
+            .unwrap()
+            .push(retired.clone());
+        data["revoked_versions"] = json!([{"provider":"codex", "version":"codex-cli 0.177.4"}]);
+        let (bytes, key) = signed(&data);
+        let verified = verify(&bytes, &key)?;
+        verified.payload.check_profiles(true)?;
+        assert!(verified.payload.check_profiles(false).is_err());
+        Catalog::load(&root, &key)?.install(&bytes, &key)?;
+        let catalog = Catalog::load(&root, &key)?;
+        let bundles = BundleSet::embedded().with_catalog(catalog.clone());
+        let status = request(&bundles, "status", Value::Null)?;
+        assert_eq!(status.sequence, Some(1));
+        assert!(status.problem.is_none());
+        assert_eq!(std::fs::read(root.join("state").join(CACHE))?, bytes);
+        assert!(catalog.versions(Provider::Codex, "conversation").is_empty());
+        assert!(catalog
+            .check_artifact(
+                Provider::Codex,
+                version,
+                "conversation",
+                &"a".repeat(64),
+                &BTreeMap::new(),
+            )
+            .is_err());
+        assert!(catalog
+            .profile_version(Provider::Codex, "codex-cli 0.177.4", "writer")
+            .is_none());
+        let mut local: Entry = serde_json::from_value(retired)?;
+        local.scope = "diagnostics".into();
+        local.profile = "codex-cli 0.178.0".into();
+        assert!(catalog.snapshot.read().unwrap().permits_local(&local));
+        local.sha256 = "b".repeat(64);
+        assert!(!catalog.snapshot.read().unwrap().permits_local(&local));
+        for (field, value) in [
+            ("version", "codex-cli 0.179.0-beta"),
+            ("profile", "codex-cli 0.178.0"),
+        ] {
+            let mut invalid = data.clone();
+            invalid["entries"][1][field] = json!(value);
+            assert!(verify(&signed(&invalid).0, &key)?
+                .payload
+                .check_profiles(true)
+                .is_err());
+        }
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
     fn losing_the_manager_terminal_only_removes_that_role() -> Result<()> {
         let mut candidates = Vec::new();
-        for scope in ["trip:manager", "trip:explorer", "writer", "conversation"] {
+        for scope in ["trip:manager", "trip:explorer", "writer"] {
             let mut entry: Entry = serde_json::from_value(example(1)["entries"][0].clone())?;
             entry.provider = Provider::Codex;
             entry.scope = scope.to_owned();
@@ -1138,16 +1313,13 @@ mod tests {
         }
         assert!(check_codex_scopes(&mut candidates, |scope| match scope {
             "trip:manager" => bail!(providers::codex::MissingManagerTerminal),
-            "trip:explorer" | "conversation" => Ok(()),
+            "trip:explorer" => Ok(()),
             _ => panic!("The worker check already covered writing"),
         })
         .is_none());
         let scopes =
             |entries: &[Entry]| entries.iter().map(|e| e.scope.clone()).collect::<Vec<_>>();
-        assert_eq!(
-            scopes(&candidates),
-            ["trip:explorer", "writer", "conversation"]
-        );
+        assert_eq!(scopes(&candidates), ["trip:explorer", "writer"]);
         assert!(check_codex_scopes(&mut candidates, |scope| match scope {
             "writer" => Ok(()),
             _ => bail!("unavailable"),
@@ -1387,7 +1559,7 @@ mod tests {
         second["revoked_versions"] = json!([{"provider":"claude","version":PROFILE}]);
         second["revoked_digests"] = json!(["a".repeat(64)]);
         let next = signed(&second).0;
-        assert!(verify(&next, &key)?.payload.check_profiles().is_err());
+        assert!(verify(&next, &key)?.payload.check_profiles(true).is_err());
         catalog.install(&next, &key)?;
         assert!(catalog.versions(Provider::Claude, "writer").is_empty());
         assert!(status(&bundles)?.problem.is_some());

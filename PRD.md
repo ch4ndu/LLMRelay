@@ -105,13 +105,22 @@ eligible work moving within my limits. When I return, **While away** should
 distinguish work completed, work attempted and work that never started.
 Silence is never approval or evidence of success.
 
+### Start over safely
+
+I can open Start fresh from Settings or offline recovery. I see both folders,
+active work, unapplied results, saved requests, drafts and known backups.
+Unavailable information is clear. Keep is the default. The app verifies the
+stop before switching and can tell me what happened if the reply is lost.
+Deleting verified items takes separate confirmation. I can review remaining
+work after an interruption. An explicit launch leaves my usual folder alone.
+
 ## 5. Follow, steer and finish the work
 
 I can see the current step, session, decisions and progress on the task.
 I can open a supported live session, take the keyboard, give guidance and
 hand control back. Closing the viewer should leave the job running.
 The app tells me whether guidance is queued, delivered or acknowledged.
-I can ask a separate read-only question where supported.
+Separate chat is unavailable in this version. Progress, handoff and task guidance stay available.
 
 TRIP helps me decide. It should never trap me at a review limit. New tasks
 allow up to five plan reviews and five ordinary code reviews automatically,

@@ -96,7 +96,6 @@ pub(crate) fn check_local_compatibility(
         .context("Codex did not report its CLI version.")?;
     let policies: &[LocalPolicy] = match scope {
         "diagnostics" => &[],
-        "conversation" => &[LocalPolicy::Conversation],
         "writer" => &[LocalPolicy::Writer],
         _ if crate::provider_compatibility::TRIP_ROLES
             .iter()
@@ -273,7 +272,6 @@ enum NativeUserConfig {
 enum NativeLaunchMode {
     InteractiveStandalone,
     ObservationExec,
-    ConversationStdio,
     WriterStdio,
 }
 
@@ -1191,9 +1189,6 @@ fn inspect_native_compatibility(
 fn native_version_supported(version: &str, launch_mode: NativeLaunchMode) -> bool {
     match launch_mode {
         NativeLaunchMode::WriterStdio => is_structured_version(version),
-        NativeLaunchMode::ConversationStdio => {
-            super::codex_app_server::schema_for_version(version).is_some()
-        }
         NativeLaunchMode::InteractiveStandalone => [
             EXACT_CODEX_VERSION,
             SINGLE_AGENT_QUALIFICATION_VERSION,
@@ -1339,7 +1334,6 @@ fn inspect_single_agent_compatibility(
         "shared_app_server": match launch_mode {
             NativeLaunchMode::InteractiveStandalone => INTERACTIVE_STANDALONE_MODE,
             NativeLaunchMode::ObservationExec => "absent",
-            NativeLaunchMode::ConversationStdio => "owned_local_stdio_v1",
             NativeLaunchMode::WriterStdio => "codex_app_server_v4",
         },
         "capability_roots": "not_supplied_by_local_cli_adapter",
@@ -1355,97 +1349,6 @@ fn inspect_single_agent_compatibility(
         identity,
         account,
     })
-}
-
-fn validate_conversation_config(value: &toml::Value) -> Result<()> {
-    validate_local_config(value, "conversation layer")?;
-    let policy = super::codex_app_server::POLICY;
-    // Recursive layer merging can retain inherited grants beneath our policy.
-    if value
-        .get("permissions")
-        .and_then(|permissions| permissions.get(policy))
-        .is_some()
-    {
-        bail!("Conversation configuration defines reserved permissions.{policy}; remove that profile definition from system, user, or repository ancestor Codex configuration before preparing or resuming a conversation. AgentPane supplies this profile.")
-    }
-    if value
-        .get("model_provider")
-        .is_some_and(|value| value.as_str() != Some("openai"))
-        || ["model_providers", "chatgpt_base_url", "openai_base_url"]
-            .iter()
-            .any(|key| value.get(key).is_some())
-    {
-        bail!("Conversation preflight does not admit custom inference providers or endpoint overrides")
-    }
-    Ok(())
-}
-
-/// Reuse the bounded local checks without exporting account or token material.
-/// This entry point has no workflow role, credential copy or PTY predicate.
-pub(crate) fn inspect_conversation_preflight(
-    cwd: &Path,
-    version: &str,
-) -> Result<(Vec<String>, serde_json::Value)> {
-    if super::codex_app_server::schema_for_version(version).is_none() {
-        bail!("Unsupported Codex conversation protocol version")
-    }
-    let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
-        .context("Conversation preflight requires an absolute HOME")?;
-    let canonical = cwd
-        .canonicalize()
-        .context("Resolve conversation configuration scope")?;
-    home.to_str()
-        .context("Conversation HOME must be a UTF-8 path")?;
-    canonical
-        .to_str()
-        .context("Conversation repository must be a UTF-8 path")?;
-    let mut layers = BTreeSet::from([
-        PathBuf::from("/etc/codex/config.toml"),
-        home.join(".codex/config.toml"),
-    ]);
-    layers.extend(
-        canonical
-            .ancestors()
-            .map(|path| path.join(".codex/config.toml")),
-    );
-    let mut layer_hashes = Vec::new();
-    for path in layers {
-        if let Some(value) = parse_config(&path, "conversation layer")? {
-            validate_conversation_config(&value)?;
-            // Bind every parsed setting, including settings unrelated to MCP.
-            // Only a digest leaves this helper; account/token bytes never do.
-            layer_hashes.push(serde_json::json!({
-                "path":path,
-                "hash":crate::store::json_hash(&serde_json::to_value(&value)?)?
-            }));
-        } else {
-            layer_hashes.push(serde_json::json!({"path":path,"state":"absent"}));
-        }
-    }
-    let compatibility = inspect_single_agent_compatibility(
-        cwd,
-        version,
-        NativeUserConfig::Load,
-        NativeLaunchMode::ConversationStdio,
-    )?;
-    let mut configuration = compatibility.identity;
-    configuration["revision"] = serde_json::json!(format!(
-        "conversation-local-config-v3-{}",
-        version.trim_start_matches("codex-cli ")
-    ));
-    configuration["class"] = serde_json::json!("prelaunch_checks_only_native_unqualified");
-    Ok((
-        compatibility.disabled_mcp_servers.into_iter().collect(),
-        serde_json::json!({
-            "configuration":configuration,
-            "configuration_layers":layer_hashes,
-            "credential_contract":CREDENTIAL_CONTRACT_REVISION,
-            "credential_class":"existing_personal_chatgpt_file_auth",
-            "transport":"owned_local_stdio_v1"
-        }),
-    ))
 }
 
 /// Local eligibility for an app-wide model check, inspected in the empty app
@@ -1888,31 +1791,22 @@ mod executor_environment_tests {
     use super::*;
 
     #[test]
-    fn conversation_version_gate_preserves_existing_launch_modes() {
-        for (version, conversation, standalone, observation) in [
-            ("codex-cli 0.162.1", false, true, true),
-            ("codex-cli 0.166.0", false, true, true),
-            ("codex-cli 0.167.0", true, true, false),
+    fn native_versions_are_bound_to_each_launch_mode() {
+        for (version, standalone, observation, writer) in [
+            ("codex-cli 0.162.1", true, true, false),
+            ("codex-cli 0.166.0", true, true, false),
+            ("codex-cli 0.167.0", true, false, false),
             ("codex-cli 0.167.1", false, false, false),
             ("codex-cli 0.168.0", false, false, false),
-            (
-                super::super::codex_app_server::VERSION_0170,
-                true,
-                false,
-                false,
-            ),
+            ("codex-cli 0.170.0", false, false, false),
             ("0.167.0", false, false, false),
-            ("codex-cli 0.177.4", false, false, false),
-            ("codex-cli 0.178.0", false, false, false),
+            ("codex-cli 0.177.4", false, false, true),
+            ("codex-cli 0.178.0", false, false, true),
         ] {
             assert_eq!(
-                native_version_supported(version, NativeLaunchMode::ConversationStdio),
-                conversation,
-                "conversation version {version}"
-            );
-            assert_eq!(
                 native_version_supported(version, NativeLaunchMode::WriterStdio),
-                matches!(version, "codex-cli 0.177.4" | "codex-cli 0.178.0")
+                writer,
+                "structured writer version {version}"
             );
             for (mode, expected) in [
                 (NativeLaunchMode::InteractiveStandalone, standalone),
@@ -1933,36 +1827,6 @@ mod executor_environment_tests {
                     );
                 }
             }
-        }
-    }
-
-    #[test]
-    fn conversation_config_rejects_reserved_profile_without_changing_legacy_scope() {
-        for definition in [
-            "[permissions.conversation_read_only_v1]",
-            "[permissions.conversation_read_only_v1]\nextends = 'other'",
-            "[permissions.conversation_read_only_v1.filesystem]\n'/repository/output' = 'write'",
-            "[permissions.conversation_read_only_v1.filesystem]\n'/protected/child' = 'read'",
-            "[permissions]\nconversation_read_only_v1 = {}",
-            "[permissions]\nconversation_read_only_v1 = false",
-        ] {
-            let value = definition.parse::<toml::Value>().unwrap();
-            let error = validate_conversation_config(&value)
-                .unwrap_err()
-                .to_string();
-            assert!(error.contains("reserved permissions.conversation_read_only_v1"));
-            assert!(error.contains("remove that profile definition"));
-            assert!(validate_local_config(&value, "legacy layer").is_ok());
-        }
-        for definition in [
-            "",
-            "[permissions.other]\nextends = 'read-only'",
-            "[permissions.other.filesystem]\n'/repository/output' = 'write'",
-            "[permissions.conversation_read_only_v10]",
-        ] {
-            let value = definition.parse::<toml::Value>().unwrap();
-            assert!(validate_conversation_config(&value).is_ok());
-            assert!(validate_local_config(&value, "legacy layer").is_ok());
         }
     }
 

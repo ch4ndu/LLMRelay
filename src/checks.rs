@@ -1131,12 +1131,12 @@ impl CheckService {
             CheckReservation::Existing(existing) => return Ok(BrowserCheckRun::Existing(existing)),
         };
         if let Err(error) = self.verify_candidate(&snapshot, &workspace, &candidate) {
-            self.finish_failed(&id, "precondition_failed", &format!("{error:#}"))?;
+            self.finish_unspawned(&id, "precondition_failed", &format!("{error:#}"))?;
             return Err(error);
         }
         let check_root = self.root.join(&id);
         if let Err(error) = std::fs::create_dir_all(&check_root) {
-            self.finish_failed(&id, "launch_failed", &format!("{error:#}"))?;
+            self.finish_unspawned(&id, "launch_failed", &format!("{error:#}"))?;
             return Err(error.into());
         }
         let execution_cwd = match crate::trip::contained_path(
@@ -1146,12 +1146,12 @@ impl CheckService {
         ) {
             Ok(path) => path,
             Err(error) => {
-                self.finish_failed(&id, "precondition_failed", &format!("{error:#}"))?;
+                self.finish_unspawned(&id, "precondition_failed", &format!("{error:#}"))?;
                 return Err(error);
             }
         };
         if !execution_cwd.is_dir() {
-            self.finish_failed(
+            self.finish_unspawned(
                 &id,
                 "precondition_failed",
                 "selected check working directory is no longer a contained directory",
@@ -1195,7 +1195,7 @@ impl CheckService {
         ) {
             Ok(spawned) => spawned,
             Err(error) => {
-                self.finish_failed(&id, "launch_failed", &format!("{error:#}"))?;
+                self.finish_unspawned(&id, "launch_failed", &format!("{error:#}"))?;
                 return Err(error);
             }
         };
@@ -2160,7 +2160,7 @@ impl CheckService {
         tx.commit()?;
         // A crash or write failure after spawn must leave output ownership
         // unresolved until positive EOF evidence has been saved.
-        if let Some(limit) = schedule_limit {
+        let check_schedule = |limit: &ScheduledCheckLimit| -> Result<()> {
             self.require_schedule_check_in(&connection, limit, true)?;
             let selected = selected
                 .ok_or_else(|| anyhow!("Scheduled checks require exact selected authority"))?;
@@ -2193,30 +2193,53 @@ impl CheckService {
             if Instant::now() >= limit.command_deadline {
                 bail!("The configured check timeout ended before spawn")
             }
+            Ok(())
+        };
+        if let Some(limit) = schedule_limit {
+            if let Err(error) = check_schedule(limit) {
+                // This caller still owns the marker and has not called spawn.
+                let message = format!("{error:#}");
+                connection.execute(
+                    "UPDATE check_runs SET status='launch_failed',launch_state='proven_nondelivery',
+                       launch_boot_identity=NULL,launch_error=?3,finished_at=?4,
+                       evidence_json=json_object('delivery','proven_nondelivery','error',?3)
+                     WHERE id=?1 AND status='launch_reserved' AND launch_state='spawning'
+                       AND launch_boot_identity=?2 AND recovery_root_pid IS NULL
+                       AND recovery_process_group_id IS NULL AND recovery_anchor_json IS NULL
+                       AND NOT EXISTS(SELECT 1 FROM check_processes WHERE check_id=?1)",
+                    params![id, boot_identity, message, Utc::now().to_rfc3339()],
+                )?;
+                return Err(error);
+            }
         }
         let spawned = spawn_check_process(command)
             .with_context(|| format!("launch configured check {suite}"));
-        drop(connection);
         match spawned {
             Ok((child, pgid)) => Ok((child, pgid, boot_identity)),
             Err(error) => {
-                self.finish_failed(id, "launch_failed", &format!("{error:#}"))?;
+                let message = format!("{error:#}");
+                connection.execute(
+                    "UPDATE check_runs SET status='launch_failed',launch_state='failed',
+                        launch_error=?1,evidence_json=json_object('error',?1),finished_at=?2
+                     WHERE id=?3 AND status='launch_reserved' AND launch_state='spawning'
+                       AND launch_boot_identity=?4",
+                    params![message, Utc::now().to_rfc3339(), id, boot_identity],
+                )?;
                 Err(error)
             }
         }
     }
 
-    fn finish_failed(&self, id: &str, status: &str, error: &str) -> Result<()> {
+    fn finish_unspawned(&self, id: &str, status: &str, error: &str) -> Result<()> {
         let connection = self.store.lock()?;
         connection.execute(
-            "UPDATE check_runs SET status=?1,launch_state='failed',launch_error=?2,evidence_json=?3,finished_at=?4 WHERE id=?5",
-            params![
-                status,
-                error,
-                serde_json::json!({"error":error}).to_string(),
-                Utc::now().to_rfc3339(),
-                id
-            ],
+            &format!(
+                "UPDATE check_runs AS c SET status=?1,launch_state='proven_nondelivery',
+                    launch_error=?2,evidence_json=json_object('error',?2,'delivery','proven_nondelivery'),
+                    finished_at=?3 WHERE c.id=?4 AND c.status='launch_reserved' AND ({})",
+                crate::recovery::CHECK_UNSPAWNED
+            ),
+            params![status, error, Utc::now().to_rfc3339(), id],
         )?;
         Ok(())
     }
@@ -3927,6 +3950,50 @@ mod tests {
     }
 
     #[test]
+    fn workspace_switch_check_refusal_requires_an_unspawned_reservation() -> Result<()> {
+        let (root, _cleanup) = temp_root("refused-before-spawn");
+        let (store, service) = seeded_service(&root, "candidate-check");
+        let births = || {
+            let db = store.lock()?;
+            crate::service::shutdown::verify_check_births(&db, "fixture-boot")
+        };
+        service.finish_unspawned("candidate-check", "precondition_failed", "late failure")?;
+        assert_eq!(
+            durable_recovery_state(&store, "candidate-check").1,
+            "spawning"
+        );
+        assert!(births().is_err());
+        store.lock()?.execute_batch(
+            "UPDATE check_runs SET launch_state='reserved',launch_boot_identity=NULL,evidence_json='{}'",
+        )?;
+        let error = service
+            .verify_candidate("missing", "/fixture", "candidate")
+            .unwrap_err();
+        service.finish_unspawned("candidate-check", "precondition_failed", &error.to_string())?;
+        let state = durable_recovery_state(&store, "candidate-check");
+        assert_eq!(state.0, "precondition_failed");
+        assert_eq!(state.1, "proven_nondelivery");
+        births()?;
+        crate::recovery::verify_installed_root_quiescent(&store)?;
+        assert_eq!(
+            store.lock()?.execute(
+                "UPDATE check_runs SET status='retry_superseded'
+                 WHERE id='candidate-check' AND status='precondition_failed'",
+                [],
+            )?,
+            1
+        );
+        births()?;
+        crate::recovery::verify_installed_root_quiescent(&store)?;
+        store
+            .lock()?
+            .execute("UPDATE check_runs SET recovery_root_pid=123", [])?;
+        assert!(births().is_err());
+        assert!(crate::recovery::verify_installed_root_quiescent(&store).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn capture_marker_write_failure_prevents_spawn_and_restart_proves_nondelivery() {
         let (root, _cleanup) = temp_root("capture-before-spawn");
         let (store, service) = seeded_service(&root, "unspawned-check");
@@ -4578,10 +4645,10 @@ mod tests {
         });
         service.reap_pending_children().unwrap();
         assert_eq!(service.pending_captures.lock().unwrap().len(), 1);
-        drop(stdout_writer);
+        stdout_writer.shutdown(std::net::Shutdown::Write).unwrap();
         service.reap_pending_children().unwrap();
         assert_eq!(service.pending_captures.lock().unwrap().len(), 1);
-        drop(stderr_writer);
+        stderr_writer.shutdown(std::net::Shutdown::Write).unwrap();
         service.reap_pending_children().unwrap();
         assert!(service.pending_captures.lock().unwrap().is_empty());
     }

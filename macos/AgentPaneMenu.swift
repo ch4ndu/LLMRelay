@@ -67,6 +67,24 @@ private final class CommandRunner: Sendable {
         }, completion: completion)
     }
 
+    func folders(_ command: FolderCommand, source: InstanceIdentity, selection: FolderSelection,
+                 journal: DesktopJournal, pending: SavedMutation?, checkRequest: Bool,
+                 completion: @escaping @MainActor @Sendable (Result<FolderReport, Error>) -> Void) {
+        schedule(duringShutdown: false, operation: {
+            let root = command.recoverySource ?? source.data_dir
+            if command.recoverySource != nil {
+                guard selection == .usual, command.operationID != nil, source.data_dir == command.destination,
+                      [.recover, .retry, .cancel].contains(command.action) else { throw DesktopError.changed }
+            }
+            let key = command.recoverySource == nil ? source.instance_key : desktopDigest(root)
+            let journals = try journal.workspaceJournals(key, expected: pending, checkRequest: checkRequest)
+            guard command.journals == nil || command.journals == journals else { throw DesktopError.stale }
+            let arguments = command.arguments(selection: selection, journals: journals)
+            let data = try self.invoke(root: root, expectedInstanceKey: key, arguments: arguments)
+            return try command.decode(data, source: root, key: key, selection: selection, journals: journals)
+        }, completion: completion)
+    }
+
     func previewStop(_ identity: InstanceIdentity,
                      completion: @escaping @MainActor @Sendable (Result<StopImpact, Error>) -> Void) {
         schedule(duringShutdown: true, operation: {
@@ -122,13 +140,14 @@ private final class CommandRunner: Sendable {
                         input: Data? = nil, cancellation: Progress? = nil, desktopTimeout: TimeInterval = 15) throws -> Data {
         if cancellation?.isCancelled == true { throw CancellationError() }
         let desktop = arguments == ["desktop"]
+        let switching = arguments.first == "switch-workspace"
         let guardArguments = expectedInstanceKey.map { ["--expected-instance-key", $0] } ?? []
         let serviceArguments = guardArguments + arguments
         let useDefault = root.isEmpty && arguments == ["resolve"]
         guard useDefault || root.hasPrefix("/"), root.utf8.count <= 4096,
               expectedInstanceKey != nil || arguments == ["resolve"], desktop == (input != nil),
               (input?.count ?? 0) <= 1024 * 1024 - 4096,
-              serviceArguments.count <= 12, serviceArguments.allSatisfy({ $0.utf8.count <= 4096 }) else {
+              serviceArguments.count <= (switching ? 17 : 12), serviceArguments.allSatisfy({ $0.utf8.count <= 4096 }) else {
             throw MenuError.message("Check the selected data folder and try again.")
         }
         let process = Process()
@@ -175,11 +194,17 @@ private final class CommandRunner: Sendable {
         case ["start"]: timeout = 55
         case ["quit"]: timeout = 45
         case ["desktop"]: timeout = desktopTimeout
+        case _ where switching:
+            if !arguments.contains("--confirm") { timeout = 30 }
+            else if arguments.contains("review-delete") { timeout = 65 }
+            else if arguments.contains("clear-passes") || arguments.contains("cancel") { timeout = 90 }
+            else { timeout = 210 } // A single confirmation can drain, restart and clean up.
         default: timeout = 15
         }
         let deadline = ProcessInfo.processInfo.systemUptime + timeout
         let workspace = arguments == ["workspace"]
-        let outputLimit = desktop ? NativeClient.responseLimit + 1 : (workspace ? WorkspaceSnapshot.maxBytes + 1 : 128 * 1024)
+        let serviceLimit = switching ? 1024 * 1024 : 128 * 1024
+        let outputLimit = desktop ? NativeClient.responseLimit + 1 : (workspace ? WorkspaceSnapshot.maxBytes + 1 : serviceLimit)
         var written = 0
         var stdout = Data(), stderr = Data()
         func readAvailable(_ handle: FileHandle, _ data: inout Data, limit: Int) throws {
@@ -279,6 +304,9 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
     private var runner: CommandRunner?
     private var identity: InstanceIdentity?
     private var selectedRoot = ""
+    private var checkedFolderRecovery = false
+    private var unresolvedFolder: (InstanceIdentity, FolderCommand)?
+    private var recoveryContext: (source: InstanceIdentity, command: FolderCommand)?
     private var status: ServiceStatus? { workspace.status }
     private var busy = false
     private var queuedAction: (WorkspaceAction, ServiceStatus)?
@@ -426,7 +454,7 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
             desktop.showError("Choose Finish typing in Watch before closing.")
             return false
         }
-        guard !desktop.busy, !shuttingDown else {
+        guard !desktop.busy, !shuttingDown, workspace.folderReview == nil, workspace.pendingDeletionReview == nil else {
             notice = "Wait for the current action to finish before closing."
             return false
         }
@@ -443,7 +471,8 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
 
     private func suspendWorkspace() {
         desktop.noteLeavingWorkspace()
-        guard desktop.terminalOwner.isEmpty, ChangesWindow.editing == nil else { return }
+        guard desktop.terminalOwner.isEmpty, ChangesWindow.editing == nil,
+              workspace.folderReview == nil, workspace.pendingDeletionReview == nil else { return }
         generation += 1
         waitingActivation = nil
         desktop.suspend()
@@ -475,8 +504,7 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
         case .start: start()
         case .stop: stop()
         case .diagnostics: showDiagnostics()
-        case .startFresh: prepareWorkspace()
-        case .selectWorkspace(let path): prepareWorkspace(path)
+        case .folders(let entry): prepareFolders(entry, status: status)
         case .notifications: toggleNotifications()
         case .setupAndStart: setupAndStart()
         case .login: toggleLogin()
@@ -484,108 +512,217 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
         }
     }
 
-    private struct SwitchReceipt: Decodable, Equatable {
-        let instance_key, destination, confirmation: String
-        let pending, destination_pending, selected: Bool
-    }
+    private var folderSelection: FolderSelection { workspace.explicitFolder ? .explicit : .usual }
 
-    private func prepareWorkspace(_ existing: String? = nil) {
-        let saved = desktop.pending
-        guard let runner, let window, window.attachedSheet == nil, let status, status.canStartFresh,
-              !workspace.explicitFolder, !workspace.stopUnconfirmed,
-              status.data_dir == selectedRoot, status.instance_key == identity?.instance_key,
-              existing.map({ workspace.otherWorkspaces.contains($0) }) ?? true,
-              desktop.verifyWorkspaceSwitch(status.instance_key, expected: saved) else {
-            notice = "Check the connection and finish any open edits before switching workspaces."
+    private func prepareFolders(_ entry: FolderEntry, status: ServiceStatus) {
+        guard workspaceVisible, workspace.folderReview == nil, runner != nil,
+              status.data_dir == selectedRoot, identity?.instance_key == status.instance_key,
+              !desktop.hasOlderJournal || !status.online,
+              desktop.workspaceSwitchBlock == nil,
+              desktop.identity == nil || (desktop.identity?.instanceKey == status.instance_key
+                                          && desktop.identity?.incarnation == status.incarnation) else {
+            notice = desktop.workspaceSwitchBlock ?? "Check the connection and review this data folder again."
             return
         }
-        let folder = existing ?? WorkspaceFolders.instances.appendingPathComponent(UUID().uuidString.lowercased()).path
-        let arguments = ["switch-workspace", folder] + (existing == nil ? ["--create"] : [])
         timer?.invalidate()
         busy = true
         workspace.busy = true
+        let session = FolderReviewSession(entry: entry, status: status, pending: desktop.pending,
+                                          hasOlderJournal: desktop.hasOlderJournal, selection: folderSelection,
+                                          canOpenSession: !desktop.readOnly && !desktop.state.isNull,
+                                          run: { [weak self] in self?.runFolderCommand($0) },
+                                          close: { [weak self] in self?.closeFolders(openSessions: $0) })
+        workspace.folderReview = session
         rebuildMenu()
-        runner.run(root: selectedRoot, expectedInstanceKey: status.instance_key, arguments: arguments, decode: {
-            try JSONDecoder().decode(SwitchReceipt.self, from: $0)
-        }) { [weak self] result in
-            guard let self else { return }
-            guard let preview = try? result.get(), !preview.selected, preview.destination == folder,
-                  preview.instance_key == status.instance_key, preview.pending == (saved != nil),
-                  preview.confirmation.utf8.count == 64, self.status == status,
-                  window.attachedSheet == nil, self.workspaceVisible, self.desktop.verifyWorkspaceSwitch(status.instance_key, expected: saved) else {
-                self.endSwitchReview("Couldn’t verify both folders. Check that both services are stopped and start at login is off. Refresh before trying again.")
+        runFolderCommand(entry == .recovery ? recoveryContext?.command ?? session.lastCommand : session.lastCommand)
+    }
+
+    private func runFolderCommand(_ command: FolderCommand) {
+        guard let session = workspace.folderReview, let runner, let identity else { return }
+        let before = session.status
+        guard before == status, identity.instance_key == before.instance_key, selectedRoot == before.data_dir,
+              session.selection == folderSelection, !shuttingDown,
+              session.changed || (desktop.workspaceSwitchBlock == nil && session.pending == desktop.pending &&
+                                  session.hasOlderJournal == desktop.hasOlderJournal) else {
+            session.page = .failed("The workspace changed. Close this review and check the connection.")
+            return
+        }
+        if command.changesState {
+            guard workspaceVisible else {
+                session.page = .failed("Open the workspace and review the folders again.")
                 return
             }
-            let alert = NSAlert()
-            alert.messageText = existing == nil ? "Start with an empty workspace?" : "Return to this workspace?"
-            var detail = "Keep projects and drafts here\n\(status.data_dir)\n\nUse this folder in the app and command line\n\(folder)"
-            if let saved {
-                detail += "\n\n“\(saved.title)” is unconfirmed. Return to the first folder in Recovery steps to check it. Don’t repeat the action."
+            if !session.changed {
+                desktop.noteLeavingWorkspace()
+                desktop.suspend()
             }
-            if preview.destination_pending { detail += "\n\nThe selected folder also has an unconfirmed request." }
-            alert.informativeText = detail + "\n\nNothing will be sent or started."
-            alert.addButton(withTitle: "Cancel")
-            alert.addButton(withTitle: existing == nil ? "Create empty workspace" : "Return to folder")
-            alert.beginSheetModal(for: window) { [weak self] response in
-                guard let self else { return }
-                guard response == .alertSecondButtonReturn else { self.endSwitchReview(""); return }
-                guard self.status == status, !self.workspace.stopUnconfirmed,
-                      self.identity?.instance_key == status.instance_key,
-                      self.desktop.verifyWorkspaceSwitch(status.instance_key, expected: saved) else {
-                    self.endSwitchReview("This workspace changed. Review the current request before switching.")
-                    return
+            session.changed = true
+            session.selectedRoot = nil
+        }
+        session.lastCommand = command
+        session.page = .working(command.progress)
+        let source = session.entry == .recovery ? recoveryContext?.source ?? identity : identity
+        // Incompatible journals stay opaque. The helper still verifies both exact file digests.
+        let checkRequest = !session.hasOlderJournal && command.action != .recover && command.operationID == nil
+        runner.folders(command, source: source, selection: session.selection, journal: desktop.journal,
+                       pending: session.pending, checkRequest: checkRequest) {
+            [weak self, weak session] result in
+            guard let self, let session, session === self.workspace.folderReview else { return }
+            guard self.identity?.instance_key == identity.instance_key, self.status == before else {
+                session.uncertain = command.changesState || session.uncertain
+                session.page = .failed("The service changed. Close this review to check the selected folder.")
+                return
+            }
+            switch result {
+            case .success(let report):
+                let receipt = report.receipt
+                if !command.changesState && command.action != .recover && receipt.phase == .preview {
+                    let inventory = receipt.source_inventory
+                    if session.hasOlderJournal && inventory.database.state != .incompatible {
+                        session.page = .failed(DesktopError.olderJournal.localizedDescription)
+                        return
+                    }
+                    guard inventory.login_enabled == before.login_enabled,
+                          inventory.generation == nil || before.generation == nil || inventory.generation == before.generation,
+                          inventory.service_state != .offline || !before.online else {
+                        session.page = .failed("The service or Start at login setting changed. Close this review and refresh.")
+                        return
+                    }
                 }
-                self.selectWorkspace(runner, arguments: arguments, preview: preview)
+                session.selectedRoot = receipt.selected_root
+                if receipt.selected_root != before.data_dir { session.changed = true }
+                self.recordFolderRecovery(report, source: source)
+                if receipt.phase == .deleteReview, command.action == .reviewDelete {
+                    // A second sheet gets fresh keyboard focus only after the first has closed.
+                    self.workspace.pendingDeletionReview = (session, report)
+                    self.workspace.folderReview = nil
+                } else {
+                    session.page = .ready(report)
+                }
+            case .failure(let error):
+                if command.changesState {
+                    // A missing reply may follow publication. Only observe the recorded outcome.
+                    session.uncertain = true
+                    self.runFolderCommand(command.observe())
+                } else {
+                    session.page = .failed(error.localizedDescription)
+                }
             }
         }
     }
 
-    private func endSwitchReview(_ message: String) {
+    private func closeFolders(openSessions: Bool) {
+        guard let session = workspace.folderReview else { return }
+        if case .working = session.page { return }
+        workspace.folderReview = nil
         busy = false
         workspace.busy = false
-        notice = message
-        rebuildMenu()
-        poll()
+        if openSessions && session.changed { workspace.openSessionsAfterRefresh = session.status.instance_key }
+        if !session.changed {
+            if openSessions && session.canOpenSession {
+                desktop.openOverview(.sessions, revision: desktop.state["revision"].text, project: "")
+            }
+            rebuildMenu()
+            poll()
+            return
+        }
+        suspendWorkspace()
+        let source = session.entry == .recovery ? recoveryContext?.source ?? identity : identity
+        identity = nil
+        desktop.managedDataDirectory = nil
+        workspace.path = ""
+        workspace.status = nil
+        workspace.installFailure = nil
+        workspace.startFailure = nil
+        workspace.justInstalled = false
+        workspace.notificationsDenied = false
+        workspace.notificationsEnabled = false
+        ledger = Ledger()
+        ledgerReady = false
+        ledgerReconciled = false
+        deliveryInFlight = false
+        nextStep = nil
+        attentionCount = 0
+        attentionLabel = "Can’t check for alerts"
+        if workspace.explicitFolder {
+            if let root = session.selectedRoot {
+                selectedRoot = root
+            } else if let source {
+                unresolvedFolder = (source, session.lastCommand.observe())
+            }
+        } else {
+            selectedRoot = ""
+        }
+        if let root = session.selectedRoot, root != session.status.data_dir { workspace.stopUnconfirmed = false }
+        resolveInstance(afterSwitch: session.selectedRoot ?? "")
     }
 
-    private func selectWorkspace(_ runner: CommandRunner, arguments: [String], preview: SwitchReceipt) {
-        runner.run(root: selectedRoot, expectedInstanceKey: preview.instance_key,
-                   arguments: arguments + ["--confirm", preview.confirmation], decode: {
-            try JSONDecoder().decode(SwitchReceipt.self, from: $0)
-        }) { [weak self] result in
-            guard let self else { return }
-            let receipt = try? result.get()
-            let confirmed = receipt?.selected == true && receipt?.confirmation == preview.confirmation &&
-                receipt?.instance_key == preview.instance_key && receipt?.destination == preview.destination
-            // A lost reply could follow publication. Resolve the actual default once,
-            // even on failure. Never replay the switch or send a saved action.
-            self.suspendWorkspace()
-            self.identity = nil
-            self.selectedRoot = ""
-            self.desktop.managedDataDirectory = nil
-            self.workspace.path = ""
-            self.workspace.status = nil
-            self.workspace.installFailure = nil
-            self.workspace.startFailure = nil
-            self.workspace.justInstalled = false
-            self.workspace.notificationsDenied = false
-            self.workspace.notificationsEnabled = false
-            self.workspace.otherWorkspaces = []
-            self.ledger = Ledger()
-            self.ledgerReady = false
-            self.ledgerReconciled = false
-            self.deliveryInFlight = false
-            self.nextStep = nil
-            self.attentionCount = 0
-            self.attentionLabel = "Can’t check for alerts"
-            self.busy = false
-            self.resolveInstance(afterSwitch: confirmed ? preview.destination : "")
+    private func recordFolderRecovery(_ report: FolderReport, source: InstanceIdentity) {
+        if report.receipt.unfinished {
+            workspace.folderRecovery = "A data folder change needs your attention."
+            if report.command.changesState || report.command.action == .recover,
+               let observe = report.followUp(.recover) {
+                recoveryContext = (source, observe)
+            }
+        } else if report.command.action == .recover || report.command.changesState {
+            recoveryContext = nil
+            workspace.folderRecovery = ""
         }
+    }
+
+    private func observeFolderSelection(_ source: InstanceIdentity, command: FolderCommand) {
+        guard let runner else { return }
+        busy = true
+        workspace.busy = true
+        runner.folders(command, source: source, selection: folderSelection, journal: desktop.journal,
+                       pending: nil, checkRequest: false) { [weak self] result in
+            guard let self else { return }
+            self.busy = false
+            self.workspace.busy = false
+            switch result {
+            case .success(let report):
+                self.unresolvedFolder = nil
+                self.recordFolderRecovery(report, source: source)
+                let selected = report.receipt.selected_root
+                if selected != source.data_dir {
+                    self.selectedRoot = self.workspace.explicitFolder ? selected : ""
+                    self.resolveInstance(afterSwitch: selected)
+                } else {
+                    self.connectFolder(source)
+                }
+            case .failure:
+                if self.unresolvedFolder != nil {
+                    self.notice = "Couldn’t verify the selected folder. Check the connection again. No action was repeated."
+                    self.workspace.clear(.configuration(self.notice))
+                    self.rebuildMenu()
+                } else {
+                    self.workspace.folderRecovery = "Couldn’t check for an interrupted folder change."
+                    self.connectFolder(source)
+                }
+            }
+        }
+    }
+
+    private func connectFolder(_ identity: InstanceIdentity) {
+        self.identity = identity
+        desktop.managedDataDirectory = identity.data_dir
+        selectedRoot = identity.data_dir
+        workspace.path = identity.data_dir
+        workspace.clear()
+        UserDefaults.standard.set(identity.data_dir, forKey: "root.\(identity.instance_key)")
+        loadLedger()
+        reconcileNotifications()
+        checkNotificationAccess()
+        poll()
     }
 
     private func resolveInstance(afterSwitch: String? = nil) {
         guard let runner, !busy else { return }
         timer?.invalidate()
+        if let (source, command) = unresolvedFolder {
+            observeFolderSelection(source, command: command)
+            return
+        }
         busy = true
         workspace.busy = true
         runner.run(root: selectedRoot, expectedInstanceKey: identity?.instance_key, arguments: ["resolve"], decode: {
@@ -600,22 +737,19 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
                       identity.diagnostics == URL(fileURLWithPath: identity.data_dir).appendingPathComponent("logs").path else {
                     throw MenuError.message("The service reported a different workspace. Check the selected data folder.")
                 }
-                self.identity = identity
-                self.desktop.managedDataDirectory = identity.data_dir
-                self.selectedRoot = identity.data_dir
-                self.workspace.path = identity.data_dir
-                self.workspace.otherWorkspaces = self.workspace.explicitFolder ? [] : WorkspaceFolders.others(excluding: identity.data_dir)
-                self.workspace.clear()
-                if let afterSwitch {
-                    self.notice = identity.data_dir == afterSwitch
-                        ? "Workspace selected. To switch back, open Recovery steps."
-                        : "Couldn’t confirm the switch. Check the selected folder above. Nothing was sent again."
+                if self.workspace.explicitFolder && identity.data_dir != self.selectedRoot {
+                    throw WorkspaceProblem.changed
+                }
+                if !self.checkedFolderRecovery {
+                    self.checkedFolderRecovery = true
+                    self.observeFolderSelection(identity, command: FolderEntry.recovery.command)
+                    return
+                }
+                if let afterSwitch, identity.data_dir != afterSwitch {
+                    self.notice = "The selection differs from the last response. Check the active folder. No action was repeated."
+                    self.recoveryContext = nil
                 } else { self.notice = "" }
-                UserDefaults.standard.set(identity.data_dir, forKey: "root.\(identity.instance_key)")
-                self.loadLedger()
-                self.reconcileNotifications()
-                self.checkNotificationAccess()
-                self.poll()
+                self.connectFolder(identity)
             } catch {
                 self.notice = error.localizedDescription
                 self.workspace.clear(.configuration(self.notice))
@@ -786,7 +920,7 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
                 self.workspace.startFailure = nil
             }
             if status == self.status, !status.online, self.workspace.problem == nil, !self.workspace.settingUp {
-                if self.forceWorkspace || !self.desktop.storageAvailable {
+                if self.forceWorkspace || (!self.desktop.storageAvailable && !self.desktop.hasOlderJournal) {
                     self.desktop.loadOfflineRequest(for: status.instance_key)
                     self.forceWorkspace = false
                 }
@@ -802,6 +936,7 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
                 self.desktop.suspend(changed: status.online && status.incarnation?.isEmpty == false)
             }
             if !status.online {
+                self.workspace.openSessionsAfterRefresh = nil
                 self.waitingActivation = nil
                 self.desktop.loadOfflineRequest(for: status.instance_key)
             }
@@ -1100,7 +1235,7 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
         case .idle: break
         }
         let discard = quitting && desktop.hasDraft
-        if discard { details.append("Unsaved edits and pending imports will be lost. Locally saved drafts stay on this Mac.") }
+        if discard { details.append("Unsaved edits will be lost. Locally saved drafts stay on this Mac.") }
         if !quitting && desktop.hasDraft {
             details.append("Open edits become read-only when the service stops. Save or copy them first.")
         }

@@ -1474,17 +1474,6 @@ impl Application {
             } else {
                 None
             };
-        let task_source_reference = if ordinary_task && !independent_review {
-            crate::store::task_source_reference_in(
-                &connection,
-                &context.project_id,
-                &context.task_id,
-                &context.session_id,
-                &context.attempt_id,
-            )?
-        } else {
-            None
-        };
         let mut task: Value = serde_json::from_str(&task)?;
         let allow_documents = ordinary_task
             && regular_session
@@ -1633,9 +1622,6 @@ impl Application {
         }
         if allow_documents {
             value["commands"]["optional_documents"] = crate::domain::REPORT_DOCUMENTS.into();
-        }
-        if let Some(reference) = task_source_reference {
-            value["task"]["untrusted_conversation_reference"] = reference;
         }
         if serde_json::to_vec(&value)?.len() > 1024 * 1024 {
             bail!("task-scoped role context exceeds the 1 MiB response bound; shorten task context or guidance before retrying")

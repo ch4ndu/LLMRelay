@@ -1,12 +1,11 @@
 use serde::{Deserialize, Serialize};
 
-pub const GENERATION: u32 = 1;
+pub const GENERATION: u32 = 2;
 pub const HTTP_HEADER: &str = "x-agentpane-protocol";
 pub const MAX_DECLARATION_BYTES: usize = 512;
 pub const GUIDANCE: &str =
     "Use the matching AgentPane app and service versions. Check for an update before restarting.";
-/// Browser operations added after generation 1 are typed and refused unless
-/// the request declares the feature, so an older dashboard keeps its behavior.
+/// Optional operations require an explicit feature declaration.
 pub const HISTORY_VIEW_FEATURE: &str = "history_view_v1";
 pub const PROVIDER_VALIDATION_FEATURE: &str = "provider_validation_v1";
 pub const TASK_INTERACTIONS_FEATURE: &str = "task_interactions_v1";
@@ -17,7 +16,6 @@ pub const SINGLE_AGENT_PRESETS_FEATURE: &str = "single_agent_presets_v1";
 pub const NATIVE_COMPANION_FEATURE: &str = "native_companion_v1";
 pub(crate) const DESKTOP_FEATURE: &str = "native_desktop_v1";
 pub const DESKTOP_TARGET_FEATURE: &str = "desktop_target_v1";
-pub const CONVERSATION_FEATURE: &str = "conversation_v1";
 pub const SCHEDULE_OCCURRENCE_STOP_INTENT_FEATURE: &str = "schedule_occurrence_stop_intent_v1";
 pub const SCHEDULE_EXECUTION_AUTHORIZATION_FEATURE: &str = "schedule_execution_authorization_v1";
 
@@ -33,7 +31,6 @@ pub(crate) const DESKTOP_FEATURES: &[&str] = &[
     TASK_INTERACTIONS_FEATURE,
     HISTORY_INSIGHTS_FEATURE,
     WORKFLOW_COMPARISONS_FEATURE,
-    CONVERSATION_FEATURE,
     SCHEDULE_EXECUTION_AUTHORIZATION_FEATURE,
     SCHEDULE_OCCURRENCE_STOP_INTENT_FEATURE,
     crate::knowledge::TASK_KNOWLEDGE_FEATURE,
@@ -60,7 +57,6 @@ impl ClientKind {
                 HISTORY_INSIGHTS_FEATURE,
                 WORKFLOW_COMPARISONS_FEATURE,
                 DESKTOP_TARGET_FEATURE,
-                CONVERSATION_FEATURE,
                 SCHEDULE_EXECUTION_AUTHORIZATION_FEATURE,
                 SCHEDULE_OCCURRENCE_STOP_INTENT_FEATURE,
                 crate::knowledge::TASK_KNOWLEDGE_FEATURE,
@@ -191,9 +187,9 @@ mod tests {
 
     #[test]
     fn exact_generation_and_closed_features() {
-        let matching = br#"{"generation":1,"client_kind":"browser","required_features":["http_operational_v1"]}"#;
+        let matching = br#"{"generation":2,"client_kind":"browser","required_features":["http_operational_v1"]}"#;
         assert!(parse_declaration(matching, ClientKind::Browser).is_ok());
-        for generation in [0, 2] {
+        for generation in [0, 1, 3] {
             let mut value: serde_json::Value = serde_json::from_slice(matching).unwrap();
             value["generation"] = generation.into();
             let error =
@@ -204,6 +200,14 @@ mod tests {
         }
         let wrong_kind = parse_declaration(matching, ClientKind::HumanCli).unwrap_err();
         assert_eq!(wrong_kind.reason, "wrong_client_kind");
+        let retired =
+            br#"{"generation":2,"client_kind":"browser","required_features":["conversation_v1"]}"#;
+        assert_eq!(
+            parse_declaration(retired, ClientKind::Browser)
+                .unwrap_err()
+                .reason,
+            "missing_required_feature"
+        );
         let mut value: serde_json::Value = serde_json::from_slice(matching).unwrap();
         value["required_features"] = serde_json::json!(["native_provider_supported"]);
         assert_eq!(

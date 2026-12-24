@@ -15,11 +15,29 @@ use tokio::sync::{watch, Semaphore};
 const MAX_FIRST_FRAME_CONNECTIONS: usize = 64;
 const FIRST_FRAME_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
 
+// Nest the request so a generation-one reader cannot dispatch it as a bare operation.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RoleFrame<T> {
+    generation: u32,
+    request: T,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RoleRequest {
     pub credential: String,
     #[serde(flatten)]
     pub operation: RoleOperation,
+}
+
+impl RoleRequest {
+    pub(crate) fn decode_frame(bytes: &[u8]) -> Result<Self> {
+        let frame: RoleFrame<Self> = serde_json::from_slice(bytes)?;
+        if frame.generation != crate::protocol::GENERATION {
+            bail!("Incompatible role protocol. {}", crate::protocol::GUIDANCE)
+        }
+        Ok(frame.request)
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -255,33 +273,57 @@ async fn serve_bound_with_limits(
     first_frame_deadline: std::time::Duration,
 ) -> Result<()> {
     let first_frame_admission = Arc::new(Semaphore::new(max_first_frame_connections));
-    loop {
+    let mut connections = tokio::task::JoinSet::new();
+    let serving = loop {
+        if *stop.borrow() {
+            break Ok(());
+        }
         let permit = tokio::select! {
+            Some(joined) = connections.join_next(), if !connections.is_empty() => {
+                if let Err(error) = joined {
+                    break Err(anyhow::anyhow!("role connection failed: {error}"));
+                }
+                continue;
+            }
             permit = Arc::clone(&first_frame_admission).acquire_owned() => {
                 permit.map_err(|_| anyhow::anyhow!("role first-frame admission closed"))?
             }
             changed = stop.changed() => {
-                if changed.is_err() || *stop.borrow() { return Ok(()) }
+                if changed.is_err() || *stop.borrow() { break Ok(()) }
                 continue
             }
         };
         let stream = tokio::select! {
-            accepted = listener.accept() => accepted?.0,
+            accepted = listener.accept() => match accepted {
+                Ok((stream, _)) => stream,
+                Err(error) => break Err(error.into()),
+            },
             changed = stop.changed() => {
-                if changed.is_err() || *stop.borrow() { return Ok(()) }
+                if changed.is_err() || *stop.borrow() { break Ok(()) }
                 continue
             }
         };
         let app = app.clone();
         let connection_stop = stop.clone();
-        tokio::spawn(async move {
+        connections.spawn(async move {
             if let Err(error) =
                 handle(stream, app, connection_stop, first_frame_deadline, permit).await
             {
                 tracing::warn!(error = %error, "role request failed");
             }
         });
-    }
+    };
+    drop(listener);
+    let joined = async {
+        while let Some(result) = connections.join_next().await {
+            result?;
+        }
+        Ok::<_, anyhow::Error>(())
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(5), joined)
+        .await
+        .map_err(|_| anyhow::anyhow!("role connections did not close before the deadline"))??;
+    serving
 }
 
 async fn handle(
@@ -316,8 +358,9 @@ async fn handle(
     };
     first_frame_result.map_err(|_| anyhow::anyhow!("role first-frame deadline expired"))??;
     drop(first_frame_permit);
-    let request: RoleRequest = serde_json::from_str(&line)?;
+    let request = RoleRequest::decode_frame(line.as_bytes())?;
     let waiting = matches!(request.operation, RoleOperation::WaitForManagerNotice);
+    let approval = matches!(request.operation, RoleOperation::PermissionRequest { .. });
     let operation_kind = match &request.operation {
         RoleOperation::Context => "context",
         RoleOperation::ContextRole => "context_role",
@@ -354,7 +397,15 @@ async fn handle(
     let mut trailing = [0_u8; 1];
     let dispatched = tokio::select! {
         biased;
-        _ = stop.wait_for(|stopping| *stopping), if waiting => return Ok(()),
+        _ = async { let _ = stop.wait_for(|stopping| *stopping).await; }, if waiting || approval => {
+            if approval {
+                let nonce = connection_nonce.clone();
+                response_store(&app, move |store| {
+                    crate::permissions::expire_connection(store, &nonce, "Service stopped during approval")
+                }).await?;
+            }
+            return Ok(());
+        }
         read = reader.read(&mut trailing) => {
             let (reason, message) = match read {
                 // A terminal keystroke can win the bridge's select and drop its wait.
@@ -1206,7 +1257,11 @@ pub async fn request(socket: &Path, request: &RoleRequest) -> Result<RoleRespons
     let mut stream = UnixStream::connect(socket)
         .await
         .with_context(|| format!("connect role socket {}", socket.display()))?;
-    stream.write_all(&serde_json::to_vec(request)?).await?;
+    let frame = RoleFrame {
+        generation: crate::protocol::GENERATION,
+        request,
+    };
+    stream.write_all(&serde_json::to_vec(&frame)?).await?;
     stream.write_all(b"\n").await?;
     let mut line = String::new();
     BufReader::new(stream)
@@ -2139,6 +2194,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn role_protocol_rejects_unversioned_and_wrong_generation_before_admission() -> Result<()>
+    {
+        let (root, app) = test_application();
+        let socket = app.paths.role_socket.clone();
+        let listener = bind(&app)?;
+        let (stop_tx, stop) = watch::channel(false);
+        let server = tokio::spawn(serve_bound(app, listener, stop));
+        let bare = RoleRequest {
+            credential: "unknown".into(),
+            operation: RoleOperation::Context,
+        };
+        let current = serde_json::to_vec(&RoleFrame {
+            generation: crate::protocol::GENERATION,
+            request: &bare,
+        })?;
+        assert!(serde_json::from_slice::<RoleRequest>(&current).is_err());
+        for frame in [
+            serde_json::to_vec(&bare)?,
+            serde_json::to_vec(&RoleFrame {
+                generation: 1,
+                request: &bare,
+            })?,
+        ] {
+            let mut client = UnixStream::connect(&socket).await?;
+            client
+                .write_all(&[frame.as_slice(), b"\n"].concat())
+                .await?;
+            let closed = tokio::time::timeout(FIRST_FRAME_DEADLINE, client.read_u8()).await?;
+            assert_eq!(
+                closed.unwrap_err().kind(),
+                std::io::ErrorKind::UnexpectedEof
+            );
+        }
+        stop_tx.send(true)?;
+        server.await??;
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn first_frame_timeout_releases_admission_for_the_next_connection() {
         let (root, app) = test_application();
         let socket = app.paths.role_socket.clone();
@@ -2153,9 +2248,11 @@ mod tests {
         ));
         let _parked = UnixStream::connect(&socket).await.unwrap();
         let mut next = UnixStream::connect(&socket).await.unwrap();
-        next.write_all(b"{\"credential\":\"unknown\",\"kind\":\"context\"}\n")
-            .await
-            .unwrap();
+        next.write_all(
+            b"{\"generation\":2,\"request\":{\"credential\":\"unknown\",\"kind\":\"context\"}}\n",
+        )
+        .await
+        .unwrap();
         let mut reader = BufReader::new(next);
         let mut line = String::new();
         assert!(tokio::time::timeout(
@@ -2194,9 +2291,11 @@ mod tests {
         let disconnected = UnixStream::connect(&socket).await.unwrap();
         drop(disconnected);
         let mut next = UnixStream::connect(&socket).await.unwrap();
-        next.write_all(b"{\"credential\":\"unknown\",\"kind\":\"context\"}\n")
-            .await
-            .unwrap();
+        next.write_all(
+            b"{\"generation\":2,\"request\":{\"credential\":\"unknown\",\"kind\":\"context\"}}\n",
+        )
+        .await
+        .unwrap();
         let mut reader = BufReader::new(next);
         let mut line = String::new();
         tokio::time::timeout(

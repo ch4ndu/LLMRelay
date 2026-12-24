@@ -29,7 +29,7 @@ async fn receive(listener: &UnixListener, credential: &str) -> Result<(UnixStrea
         bytes.ends_with(b"\n") && input.buffer().is_empty(),
         "Invalid request frame"
     );
-    let request: RoleRequest = serde_json::from_slice(&bytes).context("Invalid role request")?;
+    let request = RoleRequest::decode_frame(&bytes).context("Invalid role request")?;
     ensure!(
         request.credential == credential,
         "Unexpected role credential"

@@ -504,7 +504,7 @@ pub(super) mod tests {
         let (mut stream, _) = listener.accept().await?;
         let mut line = String::new();
         BufReader::new(&mut stream).read_line(&mut line).await?;
-        let request: RoleRequest = serde_json::from_str(&line)?;
+        let request = RoleRequest::decode_frame(line.as_bytes())?;
         assert_eq!(request.credential, "fixture");
         assert_eq!(json!(request.operation), json!(expected));
         let response = json!({"ok":true,"result":page,"error":null});
@@ -563,7 +563,8 @@ pub(super) mod tests {
                     .unwrap();
                 assert_eq!(
                     serde_json::from_str::<Value>(&line).unwrap(),
-                    json!({"kind":"context_role","credential":"fixture"})
+                    json!({"generation":crate::protocol::GENERATION,
+                           "request":{"kind":"context_role","credential":"fixture"}})
                 );
                 stream
                     .write_all(b"{\"ok\":true,\"result\":\"explorer\",\"error\":null}\n")

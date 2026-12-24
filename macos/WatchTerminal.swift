@@ -72,11 +72,12 @@ private final class WatchSocket: @unchecked Sendable {
             do {
                 guard !self.closed, self.fd == -1 else { throw DesktopError.unavailable }
                 try self.openSocket(identity.instanceKey)
-                let hello = try self.exchange(["kind": "hello", "generation": 1, "client_kind": "attachment",
+                let hello = try self.exchange(["kind": "hello", "generation": 2, "client_kind": "attachment",
                                                "required_features": ["control_requests_v1", "attachment_v1"]])
                 let info = hello["descriptor"]
-                guard hello["ok"].flag, info["generation"] == 1, !info["instance_id"].text.isEmpty,
+                guard hello["ok"].flag, info["generation"] == 2, !info["instance_id"].text.isEmpty,
                       !info["server_version"].text.isEmpty,
+                      info["supported_features"].items.contains("control_requests_v1"),
                       info["supported_features"].items.contains("attachment_v1"),
                       hello["instance_key"].text == identity.instanceKey,
                       hello["incarnation"].text == identity.incarnation else { throw DesktopError.changed }

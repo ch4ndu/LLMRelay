@@ -75,6 +75,13 @@ pub enum ControlRequest {
     StopInstalled {
         binding: crate::service::InstalledStopBinding,
     },
+    DrainWorkspace {
+        operation_id: uuid::Uuid,
+        instance_key: String,
+        boot_id: String,
+        generation: Option<String>,
+        revision: Option<u64>,
+    },
     CapabilityLaunch {
         request: ValidationLaunchRequest,
     },
@@ -618,6 +625,7 @@ impl ConnectionState {
                 | ControlRequest::Desktop { .. }
                 | ControlRequest::PairCmux
                 | ControlRequest::StopInstalled { .. }
+                | ControlRequest::DrainWorkspace { .. }
         ) && (negotiated.client_kind != ClientKind::HumanCli
             || !negotiated
                 .required_features
@@ -904,7 +912,7 @@ pub async fn serve_bound(
             }
             Some(result) = connections.join_next(), if !connections.is_empty() => {
                 if let Err(error) = result {
-                    tracing::warn!(error = %error, "control connection task failed");
+                    break Err(anyhow!("control connection task failed: {error}"));
                 }
                 continue
             }
@@ -949,12 +957,15 @@ async fn finish_control_connections(
         shutdown.send_replace(true);
     }
     // Stop can be signalled inside dispatch, before its response has been written.
+    let mut failure = serving;
     while let Some(result) = connections.join_next().await {
         if let Err(error) = result {
-            tracing::warn!(error = %error, "control connection task failed during shutdown");
+            failure = Err(anyhow!(
+                "control connection task failed during shutdown: {error}"
+            ));
         }
     }
-    serving
+    failure
 }
 
 async fn handle(
@@ -1403,6 +1414,26 @@ fn dispatch(
             ControlResponse::success(app.pair_cmux(proof)?)
         }
         ControlRequest::RestartPreview => ControlResponse::success(app.restart_preview()?),
+        ControlRequest::DrainWorkspace {
+            instance_key,
+            boot_id,
+            generation,
+            revision,
+            operation_id,
+        } => {
+            connection.native_peer(app)?;
+            crate::service::shutdown::request_drain(
+                app,
+                &instance_key,
+                &boot_id,
+                generation.as_deref(),
+                revision,
+                operation_id,
+            )?;
+            ControlResponse::success(serde_json::json!({
+                "instance_key": instance_key, "boot_id": boot_id, "draining": true
+            }))
+        }
         ControlRequest::StopInstalled { binding } => {
             connection.native_peer(app)?;
             let stopped = crate::service::request_bound_drain(app, &binding)?;
@@ -2162,6 +2193,7 @@ fn blocking_control_request(request: &ControlRequest) -> bool {
         | ControlRequest::RestartPreview
         | ControlRequest::Stop { .. }
         | ControlRequest::StopInstalled { .. }
+        | ControlRequest::DrainWorkspace { .. }
         | ControlRequest::CapabilityLaunch { .. }
         | ControlRequest::CapabilityWorkflowLaunch { .. }
         | ControlRequest::CapabilityList
@@ -3029,6 +3061,38 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("Protocol negotiation refused (missing_required_feature)"));
+        let old_generation = async {
+            let (reader, mut writer) = accept_control_stream(&listener).await?.into_split();
+            let mut reader = BufReader::new(reader);
+            let frame = read_control_message(&mut reader, protocol::MAX_DECLARATION_BYTES, "hello")
+                .await?
+                .context("missing client handshake")?;
+            let hello: Hello = serde_json::from_slice(&frame)?;
+            assert_eq!(hello.declaration.generation, 2);
+            let mut descriptor = protocol::Descriptor::new("older".into(), ClientKind::HumanCli);
+            descriptor.generation = 1;
+            write_protocol_response(
+                &mut writer,
+                &serde_json::json!({"ok":true,"descriptor":descriptor}),
+            )
+            .await?;
+            assert!(
+                read_control_message(&mut reader, MAX_CONTROL_REQUEST_BYTES, "request")
+                    .await?
+                    .is_none()
+            );
+            Ok::<_, anyhow::Error>(())
+        };
+        let (sent, refused) = tokio::join!(
+            tokio::time::timeout(std::time::Duration::from_secs(5), old_generation),
+            ControlConnection::connect(socket)
+        );
+        sent??;
+        assert!(refused
+            .err()
+            .context("accepted generation one")?
+            .to_string()
+            .contains("incompatible protocol"));
         let older_peer = async {
             let (reader, mut writer) = accept_control_stream(&listener).await?.into_split();
             let mut reader = BufReader::new(reader);
@@ -3992,11 +4056,13 @@ mod tests {
         let (shutdown, _) = watch::channel(false);
         for (first, reason) in [
             (br#"{"kind":"status"}"#.as_slice(), "missing"),
-            (br#"{"kind":"hello","generation":2,"client_kind":"human_cli","required_features":[]}"#.as_slice(), "incompatible_generation"),
+            (br#"{"kind":"hello","generation":1,"client_kind":"human_cli","required_features":[]}"#.as_slice(), "incompatible_generation"),
+            (br#"{"kind":"hello","generation":3,"client_kind":"human_cli","required_features":[]}"#.as_slice(), "incompatible_generation"),
+            (br#"{"kind":"hello","generation":2,"client_kind":"human_cli","required_features":["native_desktop_v1","conversation_v1"]}"#.as_slice(), "missing_required_feature"),
             (br#"{"kind":"hello","generation":0,"client_kind":"human_cli","required_features":[]}"#.as_slice(), "incompatible_generation"),
-            (br#"{"kind":"hello","generation":1,"client_kind":"browser","required_features":[]}"#.as_slice(), "wrong_client_kind"),
-            (br#"{"kind":"hello","generation":1,"client_kind":"human_cli","required_features":["native_provider_supported"]}"#.as_slice(), "missing_required_feature"),
-            (br#"{"kind":"hello","generation":1,"client_kind":"human_cli","required_features":[],"extra":true}"#.as_slice(), "malformed"),
+            (br#"{"kind":"hello","generation":2,"client_kind":"browser","required_features":[]}"#.as_slice(), "wrong_client_kind"),
+            (br#"{"kind":"hello","generation":2,"client_kind":"human_cli","required_features":["native_provider_supported"]}"#.as_slice(), "missing_required_feature"),
+            (br#"{"kind":"hello","generation":2,"client_kind":"human_cli","required_features":[],"extra":true}"#.as_slice(), "malformed"),
         ] {
             let (server, client) = UnixStream::pair().unwrap();
             let (server_reader, mut server_writer) = server.into_split();
@@ -4047,7 +4113,7 @@ mod tests {
         });
         let (client_reader, mut client_writer) = client.into_split();
         let mut client_reader = BufReader::new(client_reader);
-        let hello = b"{\"kind\":\"hello\",\"generation\":1,\"client_kind\":\"human_cli\",\"required_features\":[\"control_requests_v1\"]}\n";
+        let hello = b"{\"kind\":\"hello\",\"generation\":2,\"client_kind\":\"human_cli\",\"required_features\":[\"control_requests_v1\"]}\n";
         client_writer.write_all(hello).await.unwrap();
         let mut response = Vec::new();
         client_reader
@@ -4190,7 +4256,7 @@ mod tests {
         });
         let (client_reader, mut client_writer) = client.into_split();
         let mut client_reader = BufReader::new(client_reader);
-        client_writer.write_all(b"{\"kind\":\"hello\",\"generation\":1,\"client_kind\":\"attachment\",\"required_features\":[\"attachment_v1\"]}\n").await.unwrap();
+        client_writer.write_all(b"{\"kind\":\"hello\",\"generation\":2,\"client_kind\":\"attachment\",\"required_features\":[\"attachment_v1\"]}\n").await.unwrap();
         let mut descriptor = Vec::new();
         client_reader
             .read_until(b'\n', &mut descriptor)

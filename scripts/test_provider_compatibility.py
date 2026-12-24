@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import runpy
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -269,6 +270,31 @@ class Publication(unittest.TestCase):
             publisher.changes(previous, dict(previous, sequence=2, revoked_digests=[]))
         self.assertEqual([self.entry], publisher.changes(
             previous, dict(previous, sequence=2, entries=[self.entry])))
+
+    def test_prepare_retires_only_the_old_scope_and_keeps_withdrawals(self):
+        retired = dict(provider="codex", scope="conversation", version="codex-cli 0.179.0",
+                       profile="codex-cli 0.170.0", os="macos", arch="aarch64", sha256="b" * 64)
+        previous = dict(sequence=1, entries=[retired, self.entry], revoked_digests=["c" * 64],
+                        revoked_versions=[dict(provider="codex", version="codex-cli 0.177.4")])
+        args = SimpleNamespace(provider="codex", scope=["conversation"], baseline="old",
+                               candidate="new", out=self.review.with_name("candidate.json"))
+        builds = [("codex-cli 0.178.0", "a" * 64, set()), (retired["version"], "b" * 64, set())]
+        with patch.object(publisher, "inspect_cli", side_effect=builds) as inspect, \
+                patch("sys.platform", "darwin"), patch("platform.machine", return_value="arm64"), \
+                patch("builtins.print"):
+            with self.assertRaisesRegex(ValueError, "retired"):
+                publisher.prepare(args, previous)
+            inspect.assert_not_called()
+            args.scope = ["diagnostics"]
+            publisher.prepare(args, previous)
+        candidate = json.loads(args.out.read_bytes())
+        self.assertEqual(previous["entries"], [retired, self.entry])
+        diagnostics = dict(retired, scope="diagnostics", profile="codex-cli 0.178.0")
+        self.assertEqual(candidate["entries"], [self.entry, diagnostics])
+        self.assertEqual(publisher.changes(previous, candidate), candidate["entries"][1:])
+        candidate["entries"].append(retired)
+        with self.assertRaisesRegex(ValueError, "retired"):
+            publisher.changes(previous, candidate)
 
     def test_changed_public_baseline_cannot_be_overwritten(self):
         with patch.object(publisher, "gh", return_value=b'[{"tagName":"existing"}]') as gh, \

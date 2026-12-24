@@ -1,63 +1,6 @@
 import SwiftUI
 
 @MainActor
-struct WatchQuestions: View {
-    @Environment(\.studio) private var studio
-    let scope: SessionScope
-    let task: J
-    @State private var asking = false
-    @State private var question = ""
-
-    var body: some View {
-        Button("Ask separately") { asking = true }
-            .desktopAction(.secondary)
-            .help("Ask Codex in Chat without sending a message to this task.")
-            .popover(isPresented: $asking) {
-                VStack(alignment: .leading, spacing: 10) {
-                    Label("Ask Codex separately", systemImage: "bubble.left").font(.title3.bold())
-                    Text("Codex can read your project folder. It won’t see this session’s messages or separate workspace. Sending may use credits.")
-                    if task["workflow"]["family"] == "single_agent" {
-                        Text("You can choose a new agent for a separate task draft. This question leaves your current task unchanged.")
-                            .foregroundColor(studio.muted)
-                    } else {
-                        Text("To guide this task, use Take keyboard in Watch or open Details and choose Queue guidance if available.")
-                            .foregroundColor(studio.muted)
-                    }
-                    Text("Your question").fontWeight(.semibold)
-                    TextEditor(text: $question).frame(height: 100).padding(6)
-                        .overlay(RoundedRectangle(cornerRadius: 8).stroke(studio.border))
-                        .accessibilityLabel("Your question")
-                    HStack {
-                        Button("Cancel") { asking = false }.desktopAction(.secondary)
-                        Spacer()
-                        Button("Review in Chat") { review() }.desktopAction(.primary)
-                            .disabled(question.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
-                                      question.utf8.count > 12 * 1024 || question.utf8.contains(0))
-                    }
-                    if question.utf8.count > 12 * 1024 { Text("Shorten your question to 12 KiB or less.") }
-                }.padding(studio.inset).frame(width: 400).background(studio.colors.paper)
-            }
-    }
-
-    private func review() {
-        let model = scope.model
-        guard scope.current, let identity = scope.identity, model.terminalOwner.isEmpty,
-              task.id == scope.taskID, task["project_id"].text == scope.projectID else {
-            model.showError("Choose Finish typing in Watch and reopen this task before reviewing the question.")
-            return
-        }
-        model.openOverview(.conversations, revision: scope.state["revision"].text, project: scope.projectID, task: task.id)
-        guard model.page == .conversations, model.target.isNull, model.projectID == scope.projectID,
-              model.taskID == task.id, model.identity == identity else {
-            model.showError("Couldn’t open Chat. Nothing was sent. Reopen this task and try again.")
-            return
-        }
-        model.watchQuestion = (identity, scope.projectID, task.id, question)
-        asking = false
-    }
-}
-
-@MainActor
 struct SessionProgress: View {
     @Environment(\.studio) private var studio
     let scope: SessionScope
@@ -69,14 +12,7 @@ struct SessionProgress: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: studio.gap) {
-            HStack {
-                Label("Save a note or continue later", systemImage: "bookmark").font(.title3.bold())
-                Spacer()
-                if scope.taskID == task.id && scope.projectID == agent.project.id {
-                    WatchQuestions(scope: scope, task: task)
-                        .disabled(!scope.current || model.busy || !model.terminalOwner.isEmpty)
-                }
-            }
+            Label("Save a note or continue later", systemImage: "bookmark").font(.title3.bold())
             Text("AgentPane saves task summaries on this Mac while it’s open. Summaries don’t include files or terminal output.")
                 .font(.callout).foregroundColor(studio.muted)
             if model.progressUnavailable {
@@ -151,7 +87,7 @@ struct SessionProgress: View {
         Text("A new draft won’t start work or change the original task.")
         if let saved = model.savedProgress.first(where: { $0.belongs(to: task) }) {
             let source = saved.automatic ? "automatic summary" : "manual note"
-            Text("The draft includes your \(source) and acceptance criteria. It omits workspace files, private history, terminal output, grants and side questions.")
+            Text("The draft includes your \(source) and acceptance criteria. It omits workspace files, private history, terminal output and grants.")
                 .font(.callout).foregroundColor(studio.muted)
             Button("Create a follow-up draft") {
                 let request = """
@@ -159,7 +95,7 @@ struct SessionProgress: View {
                 Saved \(source) · \(saved.savedAt.formatted())
                 \(saved.summary)
 
-                The original task’s workspace files, terminal output, private history, side questions and permissions are not included. Check the project files before continuing.
+                The original task’s workspace files, terminal output, private history and permissions are not included. Check the project files before continuing.
                 """
                 _ = model.newFollowUpDraft(projectID: agent.project.id, taskID: task.id, request: request,
                                            criteria: task["acceptance_criteria"].items.map(\.text))
@@ -314,7 +250,7 @@ private struct HandoffEditor: View {
     }
 
     @ViewBuilder private var editor: some View {
-        Text("Review what the new agent will receive. It gets this summary, the file checkpoint references, task details and workspace. Private history, Watch output, separate questions and local notes stay out of this summary.")
+        Text("Review what the new agent will receive. It gets this summary, the file checkpoint references, task details and workspace. Private history, Watch output and local notes stay out of this summary.")
             .font(.callout)
         if !omission.isEmpty { Text(verbatim: omission).foregroundColor(studio.colors.warning) }
         Text("Handoff summary").font(.headline)

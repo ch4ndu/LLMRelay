@@ -9,13 +9,13 @@ use crate::transcript::{self, TranscriptSink};
 use anyhow::{anyhow, bail, Context, Result};
 use chrono::{Duration, Utc};
 use portable_pty::{native_pty_system, MasterPty, PtySize};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, BorrowedFd};
 use std::os::unix::fs::MetadataExt;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration as StdDuration, Instant};
 
 const SERVICE_STOP_SETTLING_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
@@ -23,8 +23,6 @@ pub(crate) const GRACEFUL_STOP_SECONDS: i64 = 30;
 
 #[derive(Clone)]
 pub struct Supervisor {
-    #[cfg(test)]
-    diagnostic_commands: Arc<Mutex<HashMap<(String, String, String), Option<serde_json::Value>>>>,
     store: Store,
     transcripts_root: std::path::PathBuf,
     sessions: Arc<RwLock<HashMap<String, Arc<SessionHandle>>>>,
@@ -120,7 +118,6 @@ struct SessionHandle {
     group_leader: ProcessGenerationAnchor,
     child: Mutex<Box<dyn portable_pty::Child + Send + Sync>>,
     input: Mutex<Box<dyn Write + Send>>,
-    conversation_input: Mutex<Option<VecDeque<PendingConversationWrite>>>,
     io_boundary: Mutex<()>,
     known_members: Mutex<HashMap<u32, String>>,
     first_stop_requested_at: Mutex<Option<std::time::Instant>>,
@@ -130,23 +127,8 @@ struct SessionHandle {
     manager_notice: tokio::sync::Notify,
     agy_turn: Mutex<Option<crate::providers::agy_launch::RoleSession>>,
     reader_pending: Arc<AtomicBool>,
-    launch_anchor_cleanup_pending: AtomicBool,
     _master: Mutex<Option<Box<dyn MasterPty + Send>>>,
 }
-
-impl SessionHandle {
-    fn awaiting_anchor_cleanup(&self) -> bool {
-        self.launch_anchor_cleanup_pending.load(Ordering::Acquire)
-    }
-
-    fn conversation_reader_pending(&self) -> bool {
-        matches!(&self.owner, SessionOwner::Conversation(_))
-            && self.reader_pending.load(Ordering::Acquire)
-    }
-}
-
-const CONVERSATION_WRITE_TIMEOUT: StdDuration = StdDuration::from_secs(10);
-const CONVERSATION_OPERATION_TIMEOUT: StdDuration = StdDuration::from_secs(600);
 
 struct ReaderPending(Arc<AtomicBool>);
 
@@ -156,178 +138,6 @@ impl Drop for ReaderPending {
     }
 }
 
-struct ConversationInput<'a>(&'a SessionHandle);
-
-impl Drop for ConversationInput<'_> {
-    fn drop(&mut self) {
-        let mut input = self
-            .0
-            .conversation_input
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        *input = None;
-    }
-}
-
-struct PendingConversationWrite {
-    bytes: Vec<u8>,
-    written: usize,
-    deadline: Instant,
-    method: Option<String>,
-    id: Option<String>,
-    delivered: mpsc::Sender<()>,
-}
-
-impl PendingConversationWrite {
-    fn write_available(&mut self, input: &mut impl Write) -> Result<bool> {
-        if Instant::now() >= self.deadline {
-            bail!("Conversation input delivery deadline elapsed")
-        }
-        match input.write(&self.bytes[self.written..]) {
-            Ok(0) => bail!("Conversation input pipe closed during delivery"),
-            Ok(count) => {
-                self.written += count;
-                Ok(self.written == self.bytes.len())
-            }
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
-                ) =>
-            {
-                Ok(false)
-            }
-            Err(error) => Err(error).context("write native conversation input"),
-        }
-    }
-
-    fn confirm_delivery(
-        self,
-        deadlines: &mut ConversationTurnDeadlines,
-        now: Instant,
-    ) -> Result<()> {
-        if self.method.is_some() {
-            let operation = self
-                .id
-                .context("Conversation turn frame has no operation ID")?;
-            deadlines.0.insert(
-                operation,
-                ConversationTurnDeadline {
-                    at: now + CONVERSATION_OPERATION_TIMEOUT,
-                    turn: None,
-                },
-            );
-        }
-        let _ = self.delivered.send(());
-        Ok(())
-    }
-}
-
-#[derive(Default)]
-struct ConversationTurnDeadlines(HashMap<String, ConversationTurnDeadline>);
-
-struct ConversationTurnDeadline {
-    at: Instant,
-    turn: Option<String>,
-}
-
-impl ConversationTurnDeadlines {
-    fn next(&self) -> Option<Instant> {
-        self.0.values().map(|deadline| deadline.at).min()
-    }
-
-    fn check_elapsed(
-        &mut self,
-        store: &Store,
-        conversation: &str,
-        generation: &str,
-        now: Instant,
-    ) -> Result<()> {
-        if self.next().is_none_or(|next| now < next) {
-            return Ok(());
-        }
-        let connection = store.lock()?;
-        let mut pending = connection.prepare_cached(
-            "SELECT EXISTS(SELECT 1 FROM conversation_operations
-             WHERE operation_id=?1 AND conversation_id=?2 AND generation=?3
-             AND state IN ('sending','bound'))",
-        )?;
-        for (operation, deadline) in &self.0 {
-            if now >= deadline.at
-                && pending.query_row(
-                    rusqlite::params![operation, conversation, generation],
-                    |row| row.get::<_, bool>(0),
-                )?
-            {
-                bail!("Conversation turn deadline elapsed")
-            }
-        }
-        self.0.retain(|_, deadline| now < deadline.at);
-        Ok(())
-    }
-
-    fn acknowledge(
-        &mut self,
-        store: &Store,
-        conversation: &str,
-        generation: &str,
-        operation: &str,
-    ) -> Result<()> {
-        let Some(deadline) = self.0.get_mut(operation) else {
-            return Ok(());
-        };
-        let (state, turn): (String, Option<String>) = store.lock()?.query_row(
-            "SELECT state,native_turn_id FROM conversation_operations
-             WHERE operation_id=?1 AND conversation_id=?2 AND generation=?3",
-            rusqlite::params![operation, conversation, generation],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )?;
-        if state == "bound" {
-            deadline.turn = turn;
-        } else if state != "sending" {
-            self.0.remove(operation);
-        }
-        Ok(())
-    }
-
-    fn complete(&mut self, turn: &str) {
-        self.0
-            .retain(|_, deadline| deadline.turn.as_deref() != Some(turn));
-    }
-}
-
-fn queue_conversation_frame(
-    handle: &SessionHandle,
-    value: &serde_json::Value,
-) -> Result<mpsc::Receiver<()>> {
-    let mut bytes = serde_json::to_vec(value)?;
-    if bytes.len() > crate::providers::codex_app_server::MAX_FRAME_BYTES {
-        bail!("Conversation input frame exceeds its limit")
-    }
-    bytes.push(b'\n');
-    let mut input = handle
-        .conversation_input
-        .lock()
-        .map_err(|_| anyhow!("Conversation input lock unavailable"))?;
-    let input = input.as_mut().context("Conversation input closed")?;
-    if input.len() >= 8 {
-        bail!("Conversation input queue reached its limit")
-    }
-    let (delivered, receipt) = mpsc::channel();
-    input.push_back(PendingConversationWrite {
-        bytes,
-        written: 0,
-        deadline: Instant::now() + CONVERSATION_WRITE_TIMEOUT,
-        method: value["method"]
-            .as_str()
-            .filter(|method| method.starts_with("turn/"))
-            .map(str::to_owned),
-        id: value["id"].as_str().map(str::to_owned),
-        delivered,
-    });
-    Ok(receipt)
-}
-
 fn set_nonblocking(fd: &impl AsRawFd) -> std::io::Result<()> {
     let fd = fd.as_raw_fd();
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
@@ -335,44 +145,6 @@ fn set_nonblocking(fd: &impl AsRawFd) -> std::io::Result<()> {
         return Err(std::io::Error::last_os_error());
     }
     Ok(())
-}
-
-fn poll_conversation_pipes(
-    stdout: libc::c_int,
-    stdin: Option<libc::c_int>,
-    deadline: Option<Instant>,
-) -> Result<[libc::c_short; 2]> {
-    let mut descriptors = [
-        libc::pollfd {
-            fd: stdout,
-            events: libc::POLLIN,
-            revents: 0,
-        },
-        libc::pollfd {
-            fd: stdin.unwrap_or(-1),
-            events: libc::POLLOUT,
-            revents: 0,
-        },
-    ];
-    // Incoming work can be queued while only the provider's output is armed.
-    let wake_at = deadline.map_or_else(
-        || Instant::now() + StdDuration::from_millis(50),
-        |deadline| deadline.min(Instant::now() + StdDuration::from_millis(50)),
-    );
-    loop {
-        let remaining = wake_at.saturating_duration_since(Instant::now());
-        let ms = remaining.as_nanos().div_ceil(1_000_000) as libc::c_int;
-        if unsafe { libc::poll(descriptors.as_mut_ptr(), 2, ms) } >= 0 {
-            return Ok([descriptors[0].revents, descriptors[1].revents]);
-        }
-        let error = std::io::Error::last_os_error();
-        if error.kind() != std::io::ErrorKind::Interrupted {
-            return Err(error).context("poll conversation pipes");
-        }
-        if Instant::now() >= wake_at {
-            return Ok([0, 0]);
-        }
-    }
 }
 
 struct StartupCapture {
@@ -981,988 +753,8 @@ impl std::error::Error for SpawnFailure {
 }
 
 impl Supervisor {
-    pub(crate) fn spawn_conversation(
-        &self,
-        session: &str,
-        conversation: &str,
-        generation: &str,
-        operation: &str,
-        prepared: crate::providers::codex_app_server::PreparedConversation,
-        supervision_executable: &std::path::Path,
-        resume_thread: Option<String>,
-    ) -> Result<()> {
-        use std::process::Stdio;
-        if self.store.compatibility_bundles.is_synthetic() {
-            bail!("Synthetic compatibility cannot launch a native conversation.")
-        }
-        let owner = SessionOwner::Conversation(conversation.to_owned());
-        if self.store.session_owner(session)? != owner {
-            bail!("Conversation session owner changed before launch.")
-        }
-        let boot = system_boot_identity()?;
-        let anchor_root = self.transcripts_root.join(".launch-anchors");
-        std::fs::create_dir_all(&anchor_root)?;
-        let anchor_path = anchor_root.join(format!("{session}-{generation}.json"));
-        if anchor_path.exists() {
-            bail!("Conversation launch anchor already exists; this generation cannot be replayed.")
-        }
-        crate::providers::require_unchanged_artifact(
-            &self.store.compatibility_bundles,
-            Provider::Codex,
-            &prepared.identity.executable_version,
-            &prepared.identity.executable,
-            "conversation",
-        )?;
-        self.store
-            .mark_session_spawning(session, generation, &boot)?;
-        // Use the same app-owned group wrapper as PTY launches, with pipes.
-        let mut command = Command::new(supervision_executable);
-        command.env_clear();
-        for key in [
-            "HOME",
-            "PATH",
-            "SHELL",
-            "TMPDIR",
-            "USER",
-            "LOGNAME",
-            "LANG",
-            "SSL_CERT_FILE",
-            "SSL_CERT_DIR",
-        ] {
-            if let Some(value) = std::env::var_os(key) {
-                command.env(key, value);
-            }
-        }
-        command
-            .arg("internal-launch")
-            .arg("--anchor")
-            .arg(&anchor_path)
-            .arg("--executable")
-            .arg(&prepared.identity.executable.canonical_path)
-            .arg("--")
-            .args(&prepared.arguments)
-            .current_dir(&prepared.identity.repository_root)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let mut child = match command.spawn() {
-            Ok(child) => child,
-            Err(error) => {
-                self.store
-                    .conversation_proven_spawn_failure(conversation, session)?;
-                return Err(error).context("start local conversation wrapper");
-            }
-        };
-        let root_pid = child.id();
-        // The Child stays locally owned until either the complete live handle
-        // or a cleanup-only handle is installed. No post-spawn `?` escapes it.
-        let root_start = native_start_marker(root_pid);
-        let mut cleanup_identity = None;
-        let setup = (|| -> Result<_> {
-            let root_start = root_start.as_ref().map_err(|error| anyhow!("{error:#}"))?;
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-            let (leader, provider) = loop {
-                if let Ok(bytes) = std::fs::read(&anchor_path) {
-                    if bytes.len() > 16 * 1024 {
-                        bail!("Conversation launch handshake is oversized")
-                    }
-                    match serde_json::from_slice::<LaunchHandshake>(&bytes)? {
-                        LaunchHandshake::ProviderSpawned { leader, provider } => {
-                            break (leader, provider)
-                        }
-                        LaunchHandshake::PreProviderSpawnFailed { .. } => {
-                            bail!("Conversation wrapper could not start the provider")
-                        }
-                        LaunchHandshake::ProviderExited { .. } => {
-                            bail!("Conversation provider exited during startup")
-                        }
-                    }
-                }
-                if child.try_wait()?.is_some() {
-                    bail!("Conversation wrapper exited before its handshake")
-                }
-                if std::time::Instant::now() >= deadline {
-                    bail!("Conversation startup acknowledgement is unknown")
-                }
-                std::thread::sleep(std::time::Duration::from_millis(10));
-            };
-            if leader.pid != root_pid
-                || leader.process_group_id != root_pid as i32
-                || provider.process_group_id != leader.process_group_id
-                || provider.pid == root_pid
-                || leader.boot_identity != boot
-                || provider.boot_identity != boot
-                || !same_process_start(root_start, &leader.native_start_marker)
-                || !same_process_start(&native_start_marker(root_pid)?, &leader.native_start_marker)
-                || !same_process_start(
-                    &native_start_marker(provider.pid)?,
-                    &provider.native_start_marker,
-                )
-            {
-                bail!("Conversation process generation does not match its launch anchor")
-            }
-            let process = ProcessIdentity {
-                pid: provider.pid,
-                process_group_id: provider.process_group_id,
-                native_start_marker: provider.native_start_marker.clone(),
-                observed_started_at: Utc::now().to_rfc3339(),
-            };
-            cleanup_identity = Some((leader.clone(), process.clone()));
-            let inventory = self.process_inventory()?;
-            if !inventory.iter().any(|p| {
-                p.pid == provider.pid && p.ppid == root_pid && p.pgid == leader.process_group_id
-            }) {
-                bail!("Conversation provider is not an exact child of its owned wrapper")
-            }
-            self.store
-                .record_session_anchor(session, generation, &leader)?;
-            let process_json = serde_json::to_string(&process)?;
-            self.store.record_session_process(
-                session,
-                generation,
-                &process_json,
-                provider.pid,
-                &provider.native_start_marker,
-                provider.process_group_id,
-                root_pid,
-                None,
-            )?;
-            self.store
-                .update_session_running(session, generation, &process_json)?;
-            let input = child
-                .stdin
-                .take()
-                .context("Conversation input pipe is unavailable")?;
-            set_nonblocking(&input).context("configure conversation input")?;
-            let stdout = child
-                .stdout
-                .take()
-                .context("Conversation output pipe is unavailable")?;
-            let stderr = child
-                .stderr
-                .take()
-                .context("Conversation diagnostic pipe is unavailable")?;
-            let sessions = self
-                .sessions
-                .write()
-                .map_err(|_| anyhow!("Supervisor session map unavailable"))?;
-            Ok((leader, provider, process, input, stdout, stderr, sessions))
-        })();
-        let reader_pending = Arc::new(AtomicBool::new(false));
-        let make_handle = |child: std::process::Child,
-                           leader: ProcessGenerationAnchor,
-                           process: ProcessIdentity,
-                           conversation_input,
-                           known| {
-            Arc::new(SessionHandle {
-                session_id: session.into(),
-                owner: owner.clone(),
-                transcript_epoch: generation.into(),
-                process,
-                group_leader: leader.clone(),
-                child: Mutex::new(Box::new(child)),
-                input: Mutex::new(Box::new(std::io::sink())),
-                conversation_input: Mutex::new(conversation_input),
-                io_boundary: Mutex::new(()),
-                known_members: Mutex::new(known),
-                first_stop_requested_at: Mutex::new(None),
-                codex_helper_image: None,
-                codex_helper_identity: Mutex::new(None),
-                role_mcp_helper: Mutex::new(None),
-                manager_notice: tokio::sync::Notify::new(),
-                agy_turn: Mutex::new(None),
-                reader_pending: Arc::clone(&reader_pending),
-                launch_anchor_cleanup_pending: AtomicBool::new(false),
-                _master: Mutex::new(None),
-            })
-        };
-        let (input, stdout, mut stderr) = match setup {
-            Ok((leader, provider, process, input, stdout, stderr, mut sessions)) => {
-                let known = HashMap::from([
-                    (root_pid, leader.native_start_marker.clone()),
-                    (provider.pid, provider.native_start_marker.clone()),
-                ]);
-                let handle = make_handle(child, leader, process, Some(VecDeque::new()), known);
-                reader_pending.store(true, Ordering::Release);
-                sessions.insert(session.into(), handle);
-                (input, stdout, stderr)
-            }
-            Err(error) => {
-                let start = root_start.unwrap_or_default();
-                let leader = ProcessGenerationAnchor {
-                    pid: root_pid,
-                    process_group_id: root_pid as i32,
-                    native_start_marker: start.clone(),
-                    boot_identity: boot,
-                };
-                let process = ProcessIdentity {
-                    pid: root_pid,
-                    process_group_id: root_pid as i32,
-                    native_start_marker: start.clone(),
-                    observed_started_at: Utc::now().to_rfc3339(),
-                };
-                let (leader, process) = cleanup_identity.unwrap_or((leader, process));
-                let known = HashMap::from([
-                    (root_pid, start.clone()),
-                    (process.pid, process.native_start_marker.clone()),
-                ]);
-                let handle = make_handle(child, leader.clone(), process, None, known);
-                // Restore the map's single-entry insertion invariant while its
-                // exclusive guard is held, keeping exact stop/drain usable.
-                let mut sessions = self
-                    .sessions
-                    .write()
-                    .unwrap_or_else(|error| error.into_inner());
-                sessions.insert(session.into(), handle);
-                self.sessions.clear_poison();
-                drop(sessions);
-                let _ = self.store.record_session_spawn_uncertainty(
-                    session,
-                    Some(root_pid),
-                    Some(root_pid as i32),
-                    &[],
-                );
-                let _ = self
-                    .store
-                    .record_session_anchor(session, generation, &leader);
-                let _ = self.store.conversation_hold(
-                    conversation,
-                    "Conversation startup is uncertain; ownership remains held until exact cleanup is verified.",
-                );
-                // Never signal an unverified/reused PID or group. Reconcile is
-                // bounded and releases only after observing exact quiescence.
-                if !start.is_empty() {
-                    let _ = self.force_stop_exact_managed_process(session);
-                    let _ = self.reconcile();
-                }
-                return Err(error);
-            }
-        };
-        // Diagnostics are drained and discarded. Native stderr can contain
-        // account/configuration material and is never a transcript or API event.
-        let supervisor = self.clone();
-        let conversation_id = conversation.to_owned();
-        let diagnostic_supervisor = self.clone();
-        let diagnostic_conversation = conversation.to_owned();
-        let diagnostic_generation = generation.to_owned();
-        let diagnostic_session = session.to_owned();
-        let started = std::thread::Builder::new()
-            .name(format!("conversation-stderr-{session}"))
-            .spawn(move || {
-                let mut buffer = [0_u8; 4096];
-                loop {
-                    match stderr.read(&mut buffer) {
-                        Ok(0) => break,
-                        Ok(_) => {}
-                        Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-                        Err(_) => {
-                            let _ = diagnostic_supervisor.store.conversation_hold_generation(
-                                &diagnostic_conversation,
-                                &diagnostic_generation,
-                                "The native diagnostic pipe failed; inspect this conversation before continuing.",
-                            );
-                            let _ = diagnostic_supervisor.interrupt_once(&diagnostic_session);
-                            break;
-                        }
-                    }
-                }
-            });
-        if let Err(error) = started {
-            tracing::error!(session_id = %session, %error, "Conversation diagnostic reader could not start");
-            let _ = self.store.conversation_hold(
-                conversation,
-                "Conversation diagnostics could not be drained.",
-            );
-            reader_pending.store(false, Ordering::Release);
-            let _ = self.force_stop_exact_managed_process(session);
-            let _ = self.reconcile();
-            bail!("Conversation diagnostic reader could not start")
-        }
-        let tracked_session = session.to_owned();
-        let tracked_generation = generation.to_owned();
-        let tracked_operation = operation.to_owned();
-        let reader_completion = Arc::clone(&reader_pending);
-        let start = std::thread::Builder::new()
-            .name(format!("conversation-stdout-{session}"))
-            .spawn(move || {
-                let _pending = ReaderPending(reader_completion);
-                supervisor.run_conversation_reader(
-                    input,
-                    stdout,
-                    &tracked_session,
-                    &conversation_id,
-                    &tracked_generation,
-                    &tracked_operation,
-                    &prepared,
-                    resume_thread.as_deref(),
-                );
-            });
-        if let Err(error) = start {
-            tracing::error!(session_id = %session, %error, "Conversation output reader could not start");
-            let _ = self
-                .store
-                .conversation_hold(conversation, "Conversation output reader could not start.");
-            reader_pending.store(false, Ordering::Release);
-            let _ = self.force_stop_exact_managed_process(session);
-            let _ = self.reconcile();
-            bail!("Conversation output reader could not start")
-        }
-        Ok(())
-    }
-
-    pub(crate) fn send_conversation(
-        &self,
-        session: &str,
-        conversation: &str,
-        generation: &str,
-        operation: &str,
-        effort: &str,
-    ) -> Result<()> {
-        let handle = self.handle(session)?;
-        let receipt =
-            self.queue_conversation_turn(&handle, conversation, generation, operation, effort)?;
-        if receipt.recv().is_err() {
-            self.store.conversation_hold_generation(
-                conversation,
-                generation,
-                "The message may have been delivered; it will not be sent again.",
-            )?;
-            bail!("Conversation message delivery is unknown. Inspect before retrying.")
-        }
-        Ok(())
-    }
-
-    fn queue_conversation_turn(
-        &self,
-        handle: &SessionHandle,
-        conversation: &str,
-        generation: &str,
-        operation: &str,
-        effort: &str,
-    ) -> Result<mpsc::Receiver<()>> {
-        let _boundary = conversation_io_boundary(handle)?;
-        self.verify_process(handle)?;
-        if handle.owner != SessionOwner::Conversation(conversation.into())
-            || handle.transcript_epoch != generation
-        {
-            bail!("Conversation process generation changed")
-        }
-        let (thread, input, kind, turn) =
-            self.store
-                .conversation_send_intent(conversation, generation, operation)?;
-        let frame = crate::providers::codex_app_server::turn_request(
-            operation,
-            &thread,
-            &input,
-            effort,
-            if kind == "steer" {
-                turn.as_deref()
-            } else {
-                None
-            },
-        );
-        queue_conversation_frame(handle, &frame).or_else(|error| {
-            self.store.conversation_hold_generation(
-                conversation,
-                generation,
-                "The message may have been delivered; it will not be sent again.",
-            )?;
-            Err(error.context("Conversation message delivery is unknown. Inspect before retrying."))
-        })
-    }
-
-    pub(crate) fn interrupt_conversation(
-        &self,
-        session: &str,
-        conversation: &str,
-        generation: &str,
-        operation: &str,
-    ) -> Result<bool> {
-        let handle = self.handle(session)?;
-        let _boundary = handle
-            .io_boundary
-            .lock()
-            .map_err(|_| anyhow!("Conversation I/O unavailable"))?;
-        self.verify_process(&handle)?;
-        if handle.owner != SessionOwner::Conversation(conversation.into())
-            || handle.transcript_epoch != generation
-        {
-            bail!("Conversation process generation changed")
-        }
-        if let Some(frame) =
-            self.store
-                .conversation_interrupt_send_intent(conversation, generation, operation)?
-        {
-            let receipt = queue_conversation_frame(&handle, &frame)?;
-            drop(_boundary);
-            receipt
-                .recv()
-                .context("Conversation interrupt ended before delivery")?;
-            return Ok(true);
-        }
-        Ok(false)
-    }
-
-    pub(crate) fn disconnect_idle_conversation(
-        &self,
-        operation: &str,
-        request: &serde_json::Value,
-        conversation: &str,
-        session: &str,
-        generation: &str,
-    ) -> Result<serde_json::Value> {
-        if let Some(receipt) = self.store.conversation_receipt(operation, request)? {
-            return Ok(receipt);
-        }
-        let handle = self.handle(session)?;
-        let _boundary = handle
-            .io_boundary
-            .lock()
-            .map_err(|_| anyhow!("Conversation I/O unavailable"))?;
-        let mut first_stop = handle
-            .first_stop_requested_at
-            .lock()
-            .map_err(|_| anyhow!("Conversation stop state unavailable"))?;
-        if handle.owner != SessionOwner::Conversation(conversation.into())
-            || handle.transcript_epoch != generation
-            || first_stop.is_some()
-        {
-            bail!("The conversation session changed or is already stopping. Refresh and inspect its outcome.")
-        }
-        self.verify_process(&handle)?;
-        let (result, fresh) = self.store.conversation_reserve_disconnect(
-            operation,
-            request,
-            conversation,
-            session,
-            generation,
-            &serde_json::to_string(&handle.process)?,
-        )?;
-        if !fresh {
-            return Ok(result);
-        }
-        // Reserve in memory before either verification or delivery can fail.
-        // EOF cleanup and replay also consult the durable disconnect receipt.
-        *first_stop = Some(std::time::Instant::now());
-        let delivered = self
-            .verify_process(&handle)
-            .and_then(|()| {
-                // The same managed group has just been verified under its I/O boundary.
-                if unsafe { libc::kill(-handle.process.process_group_id, libc::SIGINT) } != 0 {
-                    return Err(std::io::Error::last_os_error())
-                        .context("disconnect verified idle conversation");
-                }
-                Ok(())
-            })
-            .is_ok();
-        self.store
-            .conversation_disconnect_delivery(operation, delivered)?;
-        self.store
-            .conversation_receipt(operation, request)?
-            .context(
-            "Disconnect receipt is unavailable; refresh and inspect before taking another action.",
-        )
-    }
-
-    // Only the existing stdout reader completes these requests. Waiter cancellation
-    // leaves the exact generation and RPC ownership in this registry.
-    #[cfg(test)]
-    pub(crate) fn diagnostic_command(
-        &self,
-        session: &str,
-        generation: &str,
-        rpc: &str,
-        argv: &[String],
-        cwd: &std::path::Path,
-        timeout: std::time::Duration,
-    ) -> Result<serde_json::Value> {
-        if argv.is_empty() || timeout.is_zero() || timeout > std::time::Duration::from_secs(10) {
-            bail!("Invalid bounded diagnostic command")
-        }
-        let handle = self.handle(session)?;
-        let _boundary = handle
-            .io_boundary
-            .try_lock()
-            .map_err(|_| anyhow!("Diagnostic I/O unavailable"))?;
-        self.verify_process(&handle)?;
-        if !matches!(&handle.owner, SessionOwner::Conversation(_))
-            || handle.transcript_epoch != generation
-        {
-            bail!("Diagnostic conversation generation changed")
-        }
-        let key = (session.into(), generation.into(), rpc.into());
-        let mut pending = self
-            .diagnostic_commands
-            .lock()
-            .map_err(|_| anyhow!("Diagnostic registry unavailable"))?;
-        if pending.contains_key(&key) || pending.len() >= 3 {
-            bail!("Diagnostic request already owned or allowance exhausted")
-        }
-        let frame = serde_json::json!({"id":rpc,"method":"command/exec","params":{
-            "command":argv,"cwd":cwd,"timeoutMs":timeout.as_millis(),"outputBytesCap":2048
-        }});
-        pending.insert(key, None);
-        drop(pending);
-        let receipt = queue_conversation_frame(&handle, &frame)?;
-        drop(_boundary);
-        receipt
-            .recv()
-            .context("Diagnostic input ended before delivery")?;
-        Ok(
-            serde_json::json!({"session_id":session,"generation":generation,"rpc_id":rpc,
-            "process":handle.process,"group":handle.group_leader}),
-        )
-    }
-
-    #[cfg(test)]
-    fn route_diagnostic_command(
-        &self,
-        session: &str,
-        generation: &str,
-        frame: &[u8],
-    ) -> Result<bool> {
-        if frame.len() > crate::providers::codex_app_server::MAX_FRAME_BYTES {
-            bail!("Diagnostic frame exceeds the native transport bound")
-        }
-        let value: serde_json::Value = serde_json::from_slice(frame)?;
-        if value.get("method").is_some() {
-            return Ok(false);
-        }
-        let Some(id) = value["id"].as_str() else {
-            return Ok(false);
-        };
-        let mut pending = self
-            .diagnostic_commands
-            .lock()
-            .map_err(|_| anyhow!("Diagnostic registry unavailable"))?;
-        let Some(result) = pending.get_mut(&(session.into(), generation.into(), id.into())) else {
-            return Ok(false);
-        };
-        #[derive(serde::Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct Terminal {
-            id: String,
-            result: Output,
-        }
-        #[derive(serde::Deserialize)]
-        #[serde(deny_unknown_fields, rename_all = "camelCase")]
-        struct Output {
-            exit_code: i32,
-            stdout: String,
-            stderr: String,
-        }
-        let terminal = serde_json::from_slice::<Terminal>(frame);
-        let valid = terminal.as_ref().is_ok_and(|terminal| {
-            terminal.id == id
-                && terminal.result.stdout.len() <= 2048
-                && terminal.result.stderr.len() <= 2048
-                && value["result"]["exitCode"] == terminal.result.exit_code
-        });
-        if result.is_some() || !valid {
-            *result = None;
-            bail!("Malformed diagnostic terminal response; diagnostic quiescence unknown")
-        }
-        let body = &value["result"];
-        *result = Some(body.clone());
-        Ok(true)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn diagnostic_result(
-        &self,
-        session: &str,
-        generation: &str,
-        rpc: &str,
-    ) -> Result<Option<serde_json::Value>> {
-        Ok(self
-            .diagnostic_commands
-            .lock()
-            .map_err(|_| anyhow!("Diagnostic registry unavailable"))?
-            .get(&(session.into(), generation.into(), rpc.into()))
-            .cloned()
-            .flatten())
-    }
-
-    #[cfg(test)]
-    pub(crate) fn diagnostic_pending(&self) -> Result<Vec<(String, String, String)>> {
-        Ok(self
-            .diagnostic_commands
-            .lock()
-            .map_err(|_| anyhow!("Diagnostic registry unavailable"))?
-            .iter()
-            .filter(|(_, result)| result.is_none())
-            .map(|(key, _)| key.clone())
-            .collect())
-    }
-
-    fn run_conversation_reader(
-        &self,
-        mut input: std::process::ChildStdin,
-        stdout: std::process::ChildStdout,
-        session: &str,
-        conversation: &str,
-        generation: &str,
-        operation: &str,
-        prepared: &crate::providers::codex_app_server::PreparedConversation,
-        resume_thread: Option<&str>,
-    ) {
-        if self
-            .read_conversation(
-                &mut input,
-                stdout,
-                session,
-                conversation,
-                generation,
-                operation,
-                prepared,
-                resume_thread,
-            )
-            .is_err()
-        {
-            let _ = self.store.conversation_hold_generation(
-                conversation,
-                generation,
-                "The native conversation outcome is unknown. Refresh and inspect it; the request will not be replayed.",
-            );
-            let _ = self.interrupt_once(session);
-        }
-    }
-
-    fn read_conversation(
-        &self,
-        input: &mut std::process::ChildStdin,
-        mut stdout: std::process::ChildStdout,
-        session: &str,
-        conversation: &str,
-        generation: &str,
-        operation: &str,
-        prepared: &crate::providers::codex_app_server::PreparedConversation,
-        resume_thread: Option<&str>,
-    ) -> Result<()> {
-        use crate::providers::codex_app_server::{self as adapter, Projection};
-        let handle = self.handle(session)?;
-        let _close_input = ConversationInput(&handle);
-        let initialize_id = uuid::Uuid::new_v4().to_string();
-        let thread_id = uuid::Uuid::new_v4().to_string();
-        let history_id = uuid::Uuid::new_v4().to_string();
-        set_nonblocking(input).context("configure conversation input")?;
-        set_nonblocking(&stdout).context("configure conversation output")?;
-        queue_conversation_frame(&handle, &adapter::initialize(&initialize_id))?;
-        let startup_deadline = Instant::now() + CONVERSATION_OPERATION_TIMEOUT;
-        let mut turn_deadlines = ConversationTurnDeadlines::default();
-        let mut pending = Vec::new();
-        let mut buffer = [0_u8; 8192];
-        let mut initialized = false;
-        let mut bound = false;
-        let mut validated_history = Vec::new();
-        type PendingEvent = (String, Option<String>, &'static str, serde_json::Value);
-        let mut awaiting_ack: HashMap<String, Vec<PendingEvent>> = HashMap::new();
-        let mut buffered_count = 0;
-        loop {
-            let now = Instant::now();
-            if !bound && now >= startup_deadline {
-                bail!("Conversation startup deadline elapsed")
-            }
-            turn_deadlines.check_elapsed(&self.store, conversation, generation, now)?;
-            let write_deadline = handle
-                .conversation_input
-                .lock()
-                .map_err(|_| anyhow!("Conversation input lock unavailable"))?
-                .as_ref()
-                .context("Conversation input closed")?
-                .front()
-                .map(|frame| frame.deadline);
-            let timeout = [
-                (!bound).then_some(startup_deadline),
-                turn_deadlines.next(),
-                write_deadline,
-            ]
-            .into_iter()
-            .flatten()
-            .min();
-            if write_deadline.is_some_and(|deadline| now >= deadline) {
-                bail!("Conversation input delivery deadline elapsed")
-            }
-            let ready = poll_conversation_pipes(
-                stdout.as_raw_fd(),
-                write_deadline.map(|_| input.as_raw_fd()),
-                timeout,
-            )?;
-            if ready[1] != 0 && ready[0] & libc::POLLHUP == 0 {
-                let _boundary = conversation_io_boundary(&handle)?;
-                let stopping = handle
-                    .first_stop_requested_at
-                    .lock()
-                    .map_err(|_| anyhow!("Conversation stop state unavailable"))?;
-                let current: bool = self.store.lock()?.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM conversations WHERE id=?1 AND generation=?2
-                      AND binding_valid=1 AND state NOT IN ('history_only','recovery_required'))",
-                    rusqlite::params![conversation, generation],
-                    |row| row.get(0),
-                )?;
-                if stopping.is_some() || !current {
-                    bail!("Conversation stopped before input delivery completed")
-                }
-                let mut outgoing = handle
-                    .conversation_input
-                    .lock()
-                    .map_err(|_| anyhow!("Conversation input lock unavailable"))?;
-                let queue = outgoing.as_mut().context("Conversation input closed")?;
-                let frame = queue.front_mut().context("No pending conversation frame")?;
-                if frame.write_available(input)? {
-                    let frame = queue
-                        .pop_front()
-                        .context("No completed conversation frame")?;
-                    frame.confirm_delivery(&mut turn_deadlines, Instant::now())?;
-                }
-            }
-            if ready[0] == 0 {
-                continue;
-            }
-            match stdout.read(&mut buffer) {
-                Ok(0) => {
-                    let _boundary = conversation_io_boundary(&handle)?;
-                    let undelivered = handle
-                        .conversation_input
-                        .lock()
-                        .map_err(|_| anyhow!("Conversation input lock unavailable"))?
-                        .take()
-                        .is_some_and(|queue| !queue.is_empty());
-                    if pending.is_empty() {
-                        if undelivered {
-                            self.store.conversation_hold_generation(
-                                conversation,
-                                generation,
-                                "The native transport closed before input delivery completed.",
-                            )?;
-                        } else {
-                            self.store
-                                .conversation_transport_closed(conversation, generation)?;
-                        }
-                    } else {
-                        self.store
-                            .conversation_transport_truncated(conversation, generation)?;
-                    }
-                    let _ = self.interrupt_once(session);
-                    return Ok(());
-                }
-                Ok(count) => pending.extend_from_slice(&buffer[..count]),
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
-                    ) =>
-                {
-                    continue
-                }
-                Err(error) => return Err(error.into()),
-            }
-            while let Some(end) = pending.iter().position(|byte| *byte == b'\n') {
-                let frame = pending.drain(..=end).collect::<Vec<_>>();
-                #[cfg(test)]
-                if self.route_diagnostic_command(session, generation, &frame)? {
-                    continue;
-                }
-                let projection = adapter::project(&frame)?;
-                if let Projection::Response { id, .. } = &projection {
-                    let awaiting_delivery = handle
-                        .conversation_input
-                        .lock()
-                        .map_err(|_| anyhow!("Conversation input lock unavailable"))?
-                        .as_ref()
-                        .is_some_and(|queue| {
-                            queue.iter().any(|frame| frame.id.as_ref() == Some(id))
-                        });
-                    if awaiting_delivery {
-                        bail!("Native response arrived before its request was delivered")
-                    }
-                }
-                match projection {
-                    Projection::Response {
-                        id,
-                        result: _,
-                        failed,
-                    } if id == initialize_id && !initialized => {
-                        if failed {
-                            bail!("Native initialization was rejected")
-                        }
-                        initialized = true;
-                        queue_conversation_frame(
-                            &handle,
-                            &serde_json::json!({"method":"initialized"}),
-                        )?;
-                        if let Some(thread) = resume_thread {
-                            queue_conversation_frame(
-                                &handle,
-                                &serde_json::json!({"id":history_id,"method":"thread/read","params":{"threadId":thread,"includeTurns":true}}),
-                            )?;
-                        } else {
-                            queue_conversation_frame(
-                                &handle,
-                                &adapter::thread_request(&thread_id, prepared, None),
-                            )?;
-                        }
-                    }
-                    Projection::Response { id, result, failed }
-                        if id == history_id && initialized && !bound =>
-                    {
-                        if failed {
-                            bail!("Native history reconciliation is unavailable")
-                        }
-                        validated_history = self
-                            .store
-                            .conversation_validate_history(conversation, &result["thread"])?;
-                        queue_conversation_frame(
-                            &handle,
-                            &adapter::thread_request(&thread_id, prepared, resume_thread),
-                        )?;
-                    }
-                    Projection::Response { id, result, failed }
-                        if id == thread_id && initialized && !bound =>
-                    {
-                        if failed {
-                            bail!("Native thread admission was rejected")
-                        }
-                        adapter::validate_thread_settings(
-                            &result,
-                            &prepared.identity.profile.model,
-                            &prepared.identity.profile.effort,
-                            &prepared.identity.repository_root,
-                        )?;
-                        let native = result["thread"]["id"]
-                            .as_str()
-                            .context("Native thread acknowledgement lacks its identity")?;
-                        if resume_thread.is_some_and(|expected| expected != native) {
-                            bail!("Native resume returned a different thread")
-                        }
-                        self.store
-                            .conversation_bind_thread(conversation, generation, native)?;
-                        bound = true;
-                        if resume_thread.is_some() {
-                            self.store.conversation_resume_bound(
-                                conversation,
-                                generation,
-                                operation,
-                            )?;
-                        } else {
-                            self.queue_conversation_turn(
-                                &handle,
-                                conversation,
-                                generation,
-                                operation,
-                                &prepared.identity.profile.effort,
-                            )?;
-                        }
-                    }
-                    Projection::Response { id, result, failed } if bound => {
-                        self.store.conversation_response(
-                            conversation,
-                            generation,
-                            &id,
-                            &result,
-                            failed,
-                        )?;
-                        turn_deadlines.acknowledge(&self.store, conversation, generation, &id)?;
-                        if let Some(events) = awaiting_ack.remove(&id) {
-                            buffered_count -= events.len();
-                            for (thread, turn, kind, payload) in events {
-                                self.store.conversation_event(
-                                    conversation,
-                                    generation,
-                                    &thread,
-                                    turn.as_deref(),
-                                    kind,
-                                    &payload,
-                                )?;
-                                if let ("turn_completed", Some(turn)) = (kind, turn.as_deref()) {
-                                    turn_deadlines.complete(turn);
-                                }
-                            }
-                        }
-                    }
-                    Projection::Response { .. } => bail!("Unexpected native response rejected"),
-                    Projection::Event {
-                        thread,
-                        turn,
-                        kind,
-                        payload,
-                    } if bound => {
-                        if self.store.conversation_restored_usage(
-                            conversation,
-                            generation,
-                            &thread,
-                            turn.as_deref(),
-                            kind,
-                            &validated_history,
-                        )? {
-                            continue;
-                        }
-                        if let Some(operation) = self.store.conversation_pending_turn_send(
-                            conversation,
-                            generation,
-                            &thread,
-                            turn.as_deref(),
-                        )? {
-                            if buffered_count >= 32 {
-                                bail!("Native pre-acknowledgement event limit exceeded")
-                            }
-                            awaiting_ack
-                                .entry(operation)
-                                .or_default()
-                                .push((thread, turn, kind, payload));
-                            buffered_count += 1;
-                        } else {
-                            self.store.conversation_event(
-                                conversation,
-                                generation,
-                                &thread,
-                                turn.as_deref(),
-                                kind,
-                                &payload,
-                            )?;
-                            if let ("turn_completed", Some(turn)) = (kind, turn.as_deref()) {
-                                turn_deadlines.complete(turn);
-                            }
-                        }
-                    }
-                    Projection::Deny {
-                        id,
-                        thread,
-                        turn,
-                        method,
-                        response,
-                    } => {
-                        self.store.conversation_native_denial(
-                            conversation,
-                            generation,
-                            &thread,
-                            &turn,
-                            &id,
-                            &method,
-                        )?;
-                        queue_conversation_frame(&handle, &response)?;
-                    }
-                    Projection::Ignore | Projection::Event { .. } => {}
-                }
-            }
-            if pending.len() > adapter::MAX_FRAME_BYTES {
-                bail!("Native conversation frame exceeds its limit")
-            }
-            if bound && self.store.conversation_ready_to_stop(conversation)? {
-                if let Err(error) = self.interrupt_once(session) {
-                    // An exited provider may still have complete frames in the pipe.
-                    if self.verify_process(&handle).is_ok() {
-                        return Err(error);
-                    }
-                }
-            }
-        }
-    }
-
     pub fn new(store: Store, transcripts_root: std::path::PathBuf) -> Self {
         Self {
-            #[cfg(test)]
-            diagnostic_commands: Arc::new(Mutex::new(HashMap::new())),
             store,
             transcripts_root,
             sessions: Arc::new(RwLock::new(HashMap::new())),
@@ -2528,7 +1320,6 @@ impl Supervisor {
             &native_start_marker,
             process_group_id,
             leader_anchor.pid,
-            None,
         ) {
             return Err(self.classify_spawn_failure(
                 &mut startup_capture,
@@ -2549,7 +1340,6 @@ impl Supervisor {
             group_leader: leader_anchor.clone(),
             child: Mutex::new(child),
             input: Mutex::new(writer),
-            conversation_input: Mutex::new(None),
             io_boundary: Mutex::new(()),
             known_members: Mutex::new(known_members),
             first_stop_requested_at: Mutex::new(None),
@@ -2559,7 +1349,6 @@ impl Supervisor {
             manager_notice: tokio::sync::Notify::new(),
             agy_turn: Mutex::new(managed.map(|m| m.session)),
             reader_pending: Arc::new(AtomicBool::new(true)),
-            launch_anchor_cleanup_pending: AtomicBool::new(false),
             _master: Mutex::new(Some(pair.master)),
         });
         match self.sessions.write() {
@@ -2876,150 +1665,6 @@ impl Supervisor {
         }
     }
 
-    pub(crate) fn require_conversation_reader_settled(&self, conversation: &str) -> Result<()> {
-        let sessions = self
-            .sessions
-            .read()
-            .map_err(|_| anyhow!("Supervisor session map unavailable"))?;
-        if sessions.values().any(|handle| {
-            !handle.awaiting_anchor_cleanup()
-                && matches!(&handle.owner, SessionOwner::Conversation(id) if id == conversation)
-                && handle.conversation_reader_pending()
-        }) {
-            bail!("This conversation is still processing its final output. Refresh and try again after it settles.")
-        }
-        Ok(())
-    }
-
-    pub(crate) fn reconcile_conversation_quiescence(
-        &self,
-        operation: &str,
-        request: &serde_json::Value,
-        conversation: &str,
-    ) -> Result<serde_json::Value> {
-        let Some(handle) = self.attached_conversation_handle(conversation)? else {
-            return self
-                .store
-                .conversation_reconcile_quiescence(operation, request, conversation);
-        };
-        let _boundary = conversation_io_boundary(&handle)?;
-        let child_reaped = self.verify_attached_conversation_quiescence(&handle)?;
-        let result =
-            self.store
-                .conversation_reconcile_quiescence(operation, request, conversation)?;
-        if child_reaped && self.conversation_handle_settled(&handle)? {
-            self.remove_settled_handle(&handle)?;
-        }
-        Ok(result)
-    }
-
-    pub(crate) fn reserve_conversation_resume(
-        &self,
-        operation: &str,
-        request: &serde_json::Value,
-        conversation: &str,
-        identity: &crate::providers::codex_app_server::ConversationNativeIdentity,
-    ) -> Result<(serde_json::Value, String)> {
-        let handle = self.attached_conversation_handle(conversation)?;
-        // Keep the old generation locked through replacement of its reservation.
-        let _boundary = handle
-            .as_ref()
-            .map(|handle| {
-                handle
-                    .io_boundary
-                    .lock()
-                    .map_err(|_| anyhow!("session I/O boundary poisoned"))
-            })
-            .transpose()?;
-        if let Some(handle) = &handle {
-            self.verify_attached_conversation_quiescence(handle)?;
-        }
-        self.store
-            .conversation_reserve_resume(operation, request, conversation, identity)
-    }
-
-    fn attached_conversation_handle(
-        &self,
-        conversation: &str,
-    ) -> Result<Option<Arc<SessionHandle>>> {
-        let (session, generation): (Option<String>, String) = self.store.lock()?.query_row(
-            "SELECT r.session_id,c.generation FROM conversations c
-             LEFT JOIN conversation_reservations r ON r.conversation_id=c.id WHERE c.id=?1",
-            [conversation],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )?;
-        let Some(session) = session else {
-            return Ok(None);
-        };
-        let Some(handle) = self.attached_handle(&session)? else {
-            return Ok(None);
-        };
-        if !matches!(&handle.owner, SessionOwner::Conversation(id) if id == conversation)
-            || handle.transcript_epoch != generation
-        {
-            bail!("The attached conversation generation changed before quiescence inspection");
-        }
-        Ok(Some(handle))
-    }
-
-    fn verify_attached_conversation_quiescence(&self, handle: &SessionHandle) -> Result<bool> {
-        if handle.conversation_reader_pending() {
-            bail!("This conversation is still processing its final output. Refresh and try again after it settles.");
-        }
-        let child_reaped = handle
-            .child
-            .lock()
-            .map_err(|_| anyhow!("provider child lock poisoned"))?
-            .try_wait()?
-            .is_some();
-        if !self.conversation_handle_settled(handle)? {
-            self.sync_conversation_members(handle)?;
-            if !child_reaped {
-                bail!("The attached conversation child is still running");
-            }
-        }
-        Ok(child_reaped)
-    }
-
-    fn sync_conversation_members(&self, handle: &SessionHandle) -> Result<()> {
-        if handle.process.native_start_marker.is_empty() {
-            bail!("The attached conversation process generation is unknown");
-        }
-        let inventory = self
-            .process_inventory()
-            .context("inspect attached conversation processes before settling quiescence")?;
-        self.observe_members(handle, &inventory)?;
-        if !self.remaining_members(handle, &inventory)?.is_empty() {
-            bail!("The attached conversation still has live process members");
-        }
-        Ok(())
-    }
-
-    fn conversation_handle_settled(&self, handle: &SessionHandle) -> Result<bool> {
-        let SessionOwner::Conversation(conversation) = &handle.owner else {
-            return Ok(false);
-        };
-        Ok(self.store.lock()?.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sessions s
-             WHERE s.id=?1 AND s.conversation_id=?2 AND s.transcript_epoch=?3
-               AND s.recovery_anchor_json=?4
-               AND (s.process_identity_json IS NULL OR s.process_identity_json=?5)
-               AND s.status='exited' AND s.launch_state='finished'
-               AND json_type(s.exit_json,'$.process_group_quiescent')='true'
-               AND NOT EXISTS(SELECT 1 FROM conversation_reservations r
-                 WHERE r.conversation_id=s.conversation_id AND r.session_id=s.id
-                   AND r.state!='released'))",
-            rusqlite::params![
-                handle.session_id,
-                conversation,
-                handle.transcript_epoch,
-                serde_json::to_string(&handle.group_leader)?,
-                serde_json::to_string(&handle.process)?
-            ],
-            |row| row.get(0),
-        )?)
-    }
-
     /// Persists the same exits and ambiguity as `reconcile` and verifies inventory
     /// even when no attached handle could be checked.
     pub(crate) fn reconcile_inventory(&self) -> Result<ProcessInventory> {
@@ -3049,14 +1694,7 @@ impl Supervisor {
     /// reported as unknown rather than as an error or an empty session list.
     pub(crate) fn session_inventory(&self) -> Result<SessionInventory> {
         Ok(match self.observe_attached_sessions()? {
-            Ok(mut active) => {
-                for session in self.store.conversation_active_sessions()? {
-                    if !active.contains(&session) {
-                        active.push(session);
-                    }
-                }
-                SessionInventory::Observed(active)
-            }
+            Ok(active) => SessionInventory::Observed(active),
             Err(error) => SessionInventory::Unknown {
                 attached: self.attached_session_ids()?,
                 reason: format!("{error:#}"),
@@ -3081,10 +1719,6 @@ impl Supervisor {
         };
         let mut active = Vec::new();
         for handle in self.handles()? {
-            let _boundary = conversation_io_boundary(&handle)?;
-            if handle.awaiting_anchor_cleanup() || self.conversation_handle_settled(&handle)? {
-                continue;
-            }
             if handle.process.native_start_marker.is_empty() {
                 active.push(handle.session_id.clone());
                 continue;
@@ -3137,53 +1771,16 @@ impl Supervisor {
         let mut unavailable = None;
         let mut inventory_observed = false;
         let mut observed = Vec::new();
-        for handle in self.handles_including_anchor_cleanup()? {
-            let boundary = if matches!(&handle.owner, SessionOwner::Conversation(_)) {
-                match handle.io_boundary.try_lock() {
-                    Ok(boundary) => Some(boundary),
-                    Err(std::sync::TryLockError::WouldBlock) => continue,
-                    Err(std::sync::TryLockError::Poisoned(_)) => {
-                        bail!("session I/O boundary poisoned")
-                    }
-                }
-            } else {
-                None
-            };
-            let exit = if handle.awaiting_anchor_cleanup() {
-                None
-            } else {
-                Some(
-                    handle
-                        .child
-                        .lock()
-                        .map_err(|_| anyhow!("provider child lock poisoned"))?
-                        .try_wait(),
-                )
-            };
-            drop(boundary);
+        for handle in self.handles()? {
+            let exit = handle
+                .child
+                .lock()
+                .map_err(|_| anyhow!("provider child lock poisoned"))?
+                .try_wait();
             observed.push((handle, exit));
         }
         let mut pass_inventory = None;
-        for (handle, observed_exit) in observed {
-            let conversation = matches!(&handle.owner, SessionOwner::Conversation(_));
-            let _conversation_boundary = if conversation {
-                match handle.io_boundary.try_lock() {
-                    Ok(boundary) => Some(boundary),
-                    Err(std::sync::TryLockError::WouldBlock) => continue,
-                    Err(std::sync::TryLockError::Poisoned(_)) => {
-                        bail!("session I/O boundary poisoned")
-                    }
-                }
-            } else {
-                None
-            };
-            if handle.awaiting_anchor_cleanup() {
-                self.remove_settled_handle(&handle)?;
-                continue;
-            }
-            let Some(child_exit) = observed_exit else {
-                continue;
-            };
+        for (handle, child_exit) in observed {
             if handle.process.native_start_marker.is_empty() {
                 // Reaping the owned child cannot prove descendant absence without its generation.
                 if let Err(error) = child_exit {
@@ -3192,12 +1789,6 @@ impl Supervisor {
                 continue;
             }
             let child_exit = child_exit?;
-            if self.conversation_handle_settled(&handle)? {
-                if child_exit.is_some() && !handle.conversation_reader_pending() {
-                    self.remove_settled_handle(&handle)?;
-                }
-                continue;
-            }
             let inventory = match pass_inventory.get_or_insert_with(|| self.process_inventory()) {
                 Ok(inventory) => inventory,
                 Err(error) => {
@@ -3206,10 +1797,6 @@ impl Supervisor {
                     let Some(status) = child_exit.as_ref() else {
                         return Ok(AttachedReconciliation::LiveRootUnverified(error));
                     };
-                    if handle.conversation_reader_pending() {
-                        unavailable = Some(error);
-                        continue;
-                    }
                     if !service_stop_is_settling(
                         *handle
                             .first_stop_requested_at
@@ -3231,22 +1818,12 @@ impl Supervisor {
             inventory_observed = true;
             self.observe_members(&handle, inventory)?;
             if let Some(status) = child_exit {
-                // The last stdout frame can settle a request even after the wrapper exits.
-                if handle.conversation_reader_pending() {
-                    continue;
-                }
                 let remaining = self.remaining_members(&handle, inventory)?;
                 if remaining.is_empty() {
-                    let _boundary = if conversation {
-                        None
-                    } else {
-                        Some(
-                            handle
-                                .io_boundary
-                                .lock()
-                                .map_err(|_| anyhow!("session I/O boundary poisoned"))?,
-                        )
-                    };
+                    let _boundary = handle
+                        .io_boundary
+                        .lock()
+                        .map_err(|_| anyhow!("session I/O boundary poisoned"))?;
                     let process_json = serde_json::to_string(&handle.process)?;
                     let output_tail = (!status.success())
                         .then(|| {
@@ -3266,28 +1843,14 @@ impl Supervisor {
                         "output_tail": output_tail,
                         "structured_result_required": true, "process_group_quiescent": true
                     });
-                    let recorded = self.store.update_session_observed_exit(
+                    self.store.update_session_observed_exit(
                         &handle.session_id,
                         &handle.transcript_epoch,
                         &process_json,
                         &exit.to_string(),
                     )?;
-                    let failed_spawn_cleaned = match &handle.owner {
-                        SessionOwner::Conversation(id) if !recorded => {
-                            self.store.record_failed_conversation_cleanup(
-                                id,
-                                &handle.session_id,
-                                &handle.transcript_epoch,
-                                &handle.group_leader,
-                                &exit,
-                            )?
-                        }
-                        _ => false,
-                    };
-                    if (recorded && conversation)
-                        || failed_spawn_cleaned
-                        || (!handle.reader_pending.load(Ordering::Acquire)
-                            && self.session_capture_settled(&handle, &process_json)?)
+                    if !handle.reader_pending.load(Ordering::Acquire)
+                        && self.session_capture_settled(&handle, &process_json)?
                     {
                         self.remove_settled_handle(&handle)?;
                     }
@@ -3322,8 +1885,7 @@ impl Supervisor {
         if !matches!(
             session["status"].as_str(),
             Some("exited" | "recovery_required")
-        ) && !self.conversation_handle_settled(handle)?
-        {
+        ) {
             self.store
                 .mark_session_delivery_ambiguous(&handle.session_id, reason)?;
         }
@@ -3331,40 +1893,6 @@ impl Supervisor {
     }
 
     fn remove_settled_handle(&self, handle: &Arc<SessionHandle>) -> Result<()> {
-        let conversation = matches!(&handle.owner, SessionOwner::Conversation(_));
-        let anchor = self.transcripts_root.join(".launch-anchors").join(format!(
-            "{}-{}.json",
-            handle.session_id, handle.transcript_epoch
-        ));
-        let directory_lock = if conversation {
-            {
-                let sessions = self
-                    .sessions
-                    .read()
-                    .map_err(|_| anyhow!("Supervisor session map unavailable"))?;
-                if !sessions
-                    .get(&handle.session_id)
-                    .is_some_and(|current| Arc::ptr_eq(current, handle))
-                {
-                    return Ok(());
-                }
-                handle
-                    .launch_anchor_cleanup_pending
-                    .store(true, Ordering::Release);
-            }
-            match crate::cli::try_lock_launch_anchor_directory(&anchor) {
-                Ok(lock) => Some(lock),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => return Ok(()),
-                Err(error) => {
-                    tracing::warn!(session_id = %handle.session_id, path = %anchor.display(), %error,
-                        "Could not lock settled conversation launch anchor; cleanup will retry");
-                    return Ok(());
-                }
-            }
-        } else {
-            None
-        };
         let mut sessions = self
             .sessions
             .write()
@@ -3374,15 +1902,6 @@ impl Supervisor {
             .is_some_and(|current| Arc::ptr_eq(current, handle))
         {
             return Ok(());
-        }
-        if let Some(_lock) = directory_lock {
-            if let Err(error) = std::fs::remove_file(&anchor) {
-                if error.kind() != std::io::ErrorKind::NotFound {
-                    tracing::warn!(session_id = %handle.session_id, path = %anchor.display(), %error,
-                        "Could not remove settled conversation launch anchor; cleanup will retry");
-                    return Ok(());
-                }
-            }
         }
         sessions.remove(&handle.session_id);
         handle.manager_notice.notify_waiters();
@@ -3986,7 +2505,7 @@ impl Supervisor {
             .lock()
             .map_err(|_| anyhow!("PTY master lock poisoned"))?
             .as_ref()
-            .context("This conversation has no terminal to resize")?
+            .context("This session has no terminal to resize")?
             .resize(PtySize {
                 rows,
                 cols,
@@ -4134,11 +2653,6 @@ impl Supervisor {
     }
 
     pub fn interrupt_once(&self, session_id: &str) -> Result<InterruptOutcome> {
-        // An intentional disconnect has its own durable one-delivery boundary,
-        // including a failed signal. Transport cleanup must never retry it.
-        if self.store.conversation_disconnect_owns_stop(session_id)? {
-            return Ok(InterruptOutcome::AlreadyRequested);
-        }
         let handle = self.handle(session_id)?;
         let mut first_stop = handle
             .first_stop_requested_at
@@ -4301,10 +2815,7 @@ impl Supervisor {
             .sessions
             .read()
             .map_err(|_| anyhow!("session registry poisoned"))?;
-        let Some(handle) = sessions
-            .get(&binding.session_id)
-            .filter(|handle| !handle.awaiting_anchor_cleanup())
-        else {
+        let Some(handle) = sessions.get(&binding.session_id) else {
             let process = binding
                 .process
                 .as_ref()
@@ -5063,7 +3574,7 @@ impl Supervisor {
             // Capability inspection remains available after a PTY's exit is
             // recorded and its handle is dropped.
             let exited: bool = self.store.lock()?.query_row(
-                "SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?1 AND conversation_id IS NULL
+                "SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?1
                  AND status='exited' AND json_extract(exit_json,'$.process_group_quiescent')=1
                  AND capture_state IN ('complete','failed'))",
                 [session_id],
@@ -5089,12 +3600,6 @@ impl Supervisor {
     }
 
     fn handles(&self) -> Result<Vec<Arc<SessionHandle>>> {
-        let mut handles = self.handles_including_anchor_cleanup()?;
-        handles.retain(|handle| !handle.awaiting_anchor_cleanup());
-        Ok(handles)
-    }
-
-    fn handles_including_anchor_cleanup(&self) -> Result<Vec<Arc<SessionHandle>>> {
         Ok(self
             .sessions
             .read()
@@ -5115,7 +3620,6 @@ impl Supervisor {
             .read()
             .map_err(|_| anyhow!("supervisor session map poisoned"))?
             .get(session_id)
-            .filter(|handle| !handle.awaiting_anchor_cleanup())
             .cloned())
     }
 
@@ -5250,9 +3754,6 @@ impl Supervisor {
     }
 
     fn verify_process(&self, handle: &SessionHandle) -> Result<()> {
-        if handle.awaiting_anchor_cleanup() {
-            bail!("session {} has already settled", handle.session_id);
-        }
         let observed = native_start_marker(handle.process.pid)?;
         if !same_process_start(&observed, &handle.process.native_start_marker) {
             bail!(
@@ -5273,9 +3774,6 @@ impl Supervisor {
     }
 
     fn observe_members(&self, handle: &SessionHandle, inventory: &[ProcessInfo]) -> Result<()> {
-        if handle.awaiting_anchor_cleanup() {
-            return Ok(());
-        }
         let mut known = handle
             .known_members
             .lock()
@@ -5310,9 +3808,6 @@ impl Supervisor {
             .collect::<Vec<_>>();
         drop(known);
         let invocation_process_json = serde_json::to_string(&handle.process)?;
-        let recovery_anchor_json = matches!(&handle.owner, SessionOwner::Conversation(_))
-            .then(|| serde_json::to_string(&handle.group_leader))
-            .transpose()?;
         for process in observed {
             self.store.record_session_process(
                 &handle.session_id,
@@ -5322,7 +3817,6 @@ impl Supervisor {
                 &process.start,
                 process.pgid,
                 process.ppid,
-                recovery_anchor_json.as_deref(),
             )?;
         }
         Ok(())
@@ -5333,9 +3827,6 @@ impl Supervisor {
         handle: &SessionHandle,
         inventory: &[ProcessInfo],
     ) -> Result<Vec<ProcessInfo>> {
-        if handle.awaiting_anchor_cleanup() {
-            return Ok(Vec::new());
-        }
         let known = handle
             .known_members
             .lock()
@@ -5351,19 +3842,6 @@ impl Supervisor {
             .cloned()
             .collect())
     }
-}
-
-fn conversation_io_boundary(
-    handle: &SessionHandle,
-) -> Result<Option<std::sync::MutexGuard<'_, ()>>> {
-    matches!(&handle.owner, SessionOwner::Conversation(_))
-        .then(|| {
-            handle
-                .io_boundary
-                .lock()
-                .map_err(|_| anyhow!("session I/O boundary poisoned"))
-        })
-        .transpose()
 }
 
 fn attachment_matches_handle(binding: &AttachmentBinding, handle: &SessionHandle) -> bool {
@@ -5854,202 +4332,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn completed_turn_deadline_cannot_expire_partially_written_follow_up() -> Result<()> {
-        let store = Store::open(std::path::Path::new(":memory:"))?;
-        store.lock()?.execute_batch(
-            "INSERT INTO projects(id,display_name,repository_path,repository_identity,base_revision,created_at,updated_at)
-               VALUES('p','p','/fixture','repo','base','now','now');
-             INSERT INTO execution_config_revisions(id,project_id,revision,config_json,content_hash,approved_at,created_at)
-               VALUES('e','p',1,'{}','config','now','now');
-             INSERT INTO conversation_profiles(id,project_id,execution_config_revision_id,profile_json,profile_hash,created_at)
-               VALUES('pr','p','e','{}','profile','now');
-             INSERT INTO conversation_admissions(id,profile_revision_id,identity_json,identity_hash,state,created_at,updated_at)
-               VALUES('a','pr','{}','identity','active','now','now');
-             INSERT INTO conversations(id,project_id,admission_id,identity_json,identity_hash,generation,native_thread_id,state,created_at,updated_at)
-               VALUES('c','p','a','{}','identity','g','thread','starting','now','now');
-             INSERT INTO conversation_operations(operation_id,actor_key,request_hash,kind,conversation_id,
-                 generation,native_thread_id,state,input_json,created_at,updated_at)
-               VALUES('first','human_control','first','start','c','g','thread','sending','{}','now','now');",
-        )?;
-        let frame = |id: &str| {
-            let (delivered, receipt) = mpsc::channel();
-            let frame = PendingConversationWrite {
-                bytes: b"x\n".to_vec(),
-                written: 0,
-                deadline: Instant::now() + CONVERSATION_WRITE_TIMEOUT,
-                method: Some("turn/start".into()),
-                id: Some(id.into()),
-                delivered,
-            };
-            (frame, receipt)
-        };
-        let mut deadlines = ConversationTurnDeadlines::default();
-        let now = Instant::now();
-        let (mut first, _) = frame("first");
-        assert!(first.write_available(&mut std::io::sink())?);
-        first.confirm_delivery(&mut deadlines, now)?;
-        let old_deadline = deadlines.next().context("first turn deadline missing")?;
-        store.conversation_response(
-            "c",
-            "g",
-            "first",
-            &serde_json::json!({"turn":{"id":"t1"}}),
-            false,
-        )?;
-        deadlines.acknowledge(&store, "c", "g", "first")?;
-        let terminal = serde_json::json!({"status":"completed"});
-        store.conversation_event("c", "g", "thread", Some("t1"), "turn_completed", &terminal)?;
-        deadlines.complete("t1");
-        assert!(deadlines.next().is_none());
-
-        let before_old_deadline = old_deadline - StdDuration::from_millis(1);
-        deadlines.check_elapsed(&store, "c", "g", before_old_deadline)?;
-        store.lock()?.execute(
-            "INSERT INTO conversation_operations(operation_id,actor_key,request_hash,kind,conversation_id,
-                 generation,native_thread_id,state,input_json,created_at,updated_at)
-               VALUES('second','human_control','second','submit','c','g','thread','sending','{}','now','now')",
-            [],
-        )?;
-        let (mut second, receipt) = frame("second");
-        let mut first_byte = [0_u8; 1];
-        let mut partial_output = &mut first_byte[..];
-        assert!(!second.write_available(&mut partial_output)?);
-        assert_eq!(receipt.try_recv(), Err(mpsc::TryRecvError::Empty));
-        let after_old_deadline = old_deadline + StdDuration::from_millis(1);
-        deadlines.check_elapsed(&store, "c", "g", after_old_deadline)?;
-        deadlines.0.insert(
-            "first".into(),
-            ConversationTurnDeadline {
-                at: old_deadline,
-                turn: None,
-            },
-        );
-        deadlines.check_elapsed(&store, "c", "g", after_old_deadline)?;
-        assert!(deadlines.next().is_none());
-        assert_eq!(receipt.try_recv(), Err(mpsc::TryRecvError::Empty));
-        assert!(second.write_available(&mut std::io::sink())?);
-        second.confirm_delivery(&mut deadlines, after_old_deadline)?;
-        assert_eq!(receipt.try_recv(), Ok(()));
-        assert_eq!(
-            deadlines.next(),
-            Some(after_old_deadline + CONVERSATION_OPERATION_TIMEOUT)
-        );
-
-        store.conversation_response(
-            "c",
-            "g",
-            "second",
-            &serde_json::json!({"turn":{"id":"t2"}}),
-            false,
-        )?;
-        deadlines.acknowledge(&store, "c", "g", "second")?;
-        store.conversation_event("c", "g", "thread", Some("t2"), "turn_completed", &terminal)?;
-        deadlines.complete("t2");
-        assert!(deadlines.next().is_none());
-        let connection = store.lock()?;
-        assert_eq!(
-            connection.query_row(
-                "SELECT state FROM conversation_operations WHERE operation_id='second'",
-                [],
-                |row| row.get::<_, String>(0),
-            )?,
-            "completed"
-        );
-        assert_eq!(
-            connection.query_row("SELECT state FROM conversations WHERE id='c'", [], |row| {
-                row.get::<_, String>(0)
-            },)?,
-            "idle"
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn conversation_sandbox_requires_read_only_and_boolean_false_or_absent_network() {
-        use crate::providers::codex_app_server::conversation_network_disabled;
-        use serde_json::json;
-        for sandbox in [
-            json!({"type":"readOnly"}),
-            json!({"type":"readOnly","networkAccess":false}),
-        ] {
-            assert!(conversation_network_disabled(&sandbox));
-        }
-        for sandbox in [
-            json!({"type":"readOnly","networkAccess":true}),
-            json!({"type":"readOnly","networkAccess":"false"}),
-            json!({"type":"readOnly","networkAccess":0}),
-            json!({"type":"readOnly","networkAccess":null}),
-            json!({"type":"workspaceWrite","networkAccess":false}),
-        ] {
-            assert!(!conversation_network_disabled(&sandbox), "{sandbox}");
-        }
-    }
-
-    #[test]
-    fn conversation_backpressure_keeps_stdout_readable_and_partial_delivery_ambiguous() -> Result<()>
-    {
-        use std::fs::File;
-        use std::os::fd::FromRawFd;
-
-        fn pipe() -> Result<(File, File)> {
-            let mut descriptors = [-1; 2];
-            if unsafe { libc::pipe(descriptors.as_mut_ptr()) } < 0 {
-                return Err(std::io::Error::last_os_error().into());
-            }
-            Ok(unsafe {
-                (
-                    File::from_raw_fd(descriptors[0]),
-                    File::from_raw_fd(descriptors[1]),
-                )
-            })
-        }
-
-        let (_native_stdin, mut input) = pipe()?;
-        let (mut output, mut native_stdout) = pipe()?;
-        set_nonblocking(&input)?;
-        let (delivered, receipt) = mpsc::channel();
-        let mut pending = PendingConversationWrite {
-            bytes: vec![b'x'; 2 * 1024 * 1024],
-            written: 0,
-            deadline: Instant::now() + StdDuration::from_secs(2),
-            method: None,
-            id: None,
-            delivered,
-        };
-        assert!(!pending.write_available(&mut input)?);
-        assert!(pending.written > 0);
-        assert!(!pending.write_available(&mut input)?);
-        assert_eq!(receipt.try_recv(), Err(mpsc::TryRecvError::Empty));
-
-        native_stdout.write_all(b"progress")?;
-        let deadline = Instant::now() + StdDuration::from_millis(50);
-        pending.deadline = deadline;
-        let readiness =
-            poll_conversation_pipes(output.as_raw_fd(), Some(input.as_raw_fd()), Some(deadline))?;
-        assert_ne!(readiness[0] & libc::POLLIN, 0);
-        assert_eq!(readiness[1], 0);
-        let mut bytes = [0; 8];
-        output.read_exact(&mut bytes)?;
-        assert_eq!(&bytes, b"progress");
-        while Instant::now() < deadline {
-            let readiness = poll_conversation_pipes(
-                output.as_raw_fd(),
-                Some(input.as_raw_fd()),
-                Some(deadline),
-            )?;
-            assert_eq!(readiness, [0, 0]);
-        }
-        assert!(pending
-            .write_available(&mut input)
-            .unwrap_err()
-            .to_string()
-            .contains("deadline"));
-        drop(pending);
-        assert_eq!(receipt.try_recv(), Err(mpsc::TryRecvError::Disconnected));
-        Ok(())
-    }
-
-    #[test]
     fn process_inventory_keeps_start_marker_when_command_is_non_utf8() -> Result<()> {
         let rows = parse_supervisor_process_inventory(
             b"27 1 27 Mon Jan  5 09:08:07 2026 /tmp/na\xffme\n",
@@ -6475,7 +4757,6 @@ exit 23
                 kill_count: Arc::new(Default::default()),
             })),
             input: Mutex::new(Box::new(std::io::sink())),
-            conversation_input: Mutex::new(None),
             io_boundary: Mutex::new(()),
             known_members: Mutex::new(HashMap::new()),
             first_stop_requested_at: Mutex::new(None),
@@ -6485,7 +4766,6 @@ exit 23
             manager_notice: tokio::sync::Notify::new(),
             agy_turn: Mutex::new(None),
             reader_pending: Arc::new(AtomicBool::new(false)),
-            launch_anchor_cleanup_pending: AtomicBool::new(false),
             _master: Mutex::new(None),
         })
     }
@@ -6516,1062 +4796,6 @@ exit 23
         attach();
         assert!(pending.now_or_never().unwrap().is_err());
         Ok(())
-    }
-
-    #[test]
-    fn contended_launch_anchor_cleanup_leaves_sibling_lookup_available() -> Result<()> {
-        let root = std::env::temp_dir().join(format!(
-            "agentpane-anchor-contention-{}",
-            uuid::Uuid::new_v4()
-        ));
-        let anchors = root.join(".launch-anchors");
-        std::fs::create_dir_all(&anchors)?;
-        let anchor = anchors.join("settled-epoch.json");
-        std::fs::write(&anchor, b"anchor")?;
-        let supervisor =
-            Supervisor::new(Store::open(std::path::Path::new(":memory:"))?, root.clone());
-        let settled = make_handle("settled", SessionOwner::Conversation("c".into()));
-        let sibling = make_handle("sibling", SessionOwner::RoleGeneration("g".into()));
-        {
-            let mut sessions = supervisor.sessions.write().unwrap();
-            sessions.insert("settled".into(), Arc::clone(&settled));
-            sessions.insert("sibling".into(), sibling);
-        }
-        let lock = crate::cli::lock_launch_anchor_directory(&anchor)?;
-        let (send, receive) = mpsc::channel();
-        let worker = supervisor.clone();
-        let owned = Arc::clone(&settled);
-        let cleanup = std::thread::spawn(move || {
-            send.send((|| -> Result<_> {
-                worker.remove_settled_handle(&owned)?;
-                Ok((
-                    owned.awaiting_anchor_cleanup(),
-                    worker.attached_handle("sibling")?.is_some(),
-                ))
-            })())
-            .unwrap();
-        });
-        let observed = receive.recv_timeout(StdDuration::from_secs(1));
-        let anchor_present = anchor.is_file();
-        drop(lock);
-        cleanup.join().unwrap();
-        assert_eq!(observed??, (true, true));
-        assert!(anchor_present);
-        supervisor.remove_settled_handle(&settled)?;
-        assert!(!anchor.exists());
-        let sessions = supervisor.sessions.read().unwrap();
-        assert!(!sessions.contains_key("settled"));
-        assert!(sessions.contains_key("sibling"));
-        drop(sessions);
-        std::fs::remove_dir_all(root)?;
-        Ok(())
-    }
-
-    #[test]
-    fn failed_conversation_startup_reconciles_without_blocking_siblings() {
-        use std::os::unix::process::CommandExt;
-        use std::process::Stdio;
-
-        for (marker_known, operator_launch_state, obstruct_anchor, reservation_replaced) in [
-            (false, None, false, false),
-            (true, None, false, false),
-            (true, Some("spawning"), false, false),
-            (true, Some("spawning"), false, true),
-            (true, Some("started"), false, false),
-            (true, None, true, false),
-        ] {
-            let operator_first = operator_launch_state.is_some();
-            let started = operator_launch_state == Some("started");
-            let root = std::env::temp_dir().join(format!(
-                "agentpane-failed-conversation-{}",
-                uuid::Uuid::new_v4()
-            ));
-            let paths = crate::config::InstancePaths::resolve(Some(root.clone())).unwrap();
-            paths.create().unwrap();
-            let anchors = paths.transcripts.join(".launch-anchors");
-            std::fs::create_dir_all(&anchors).unwrap();
-            let store = Store::open(&paths.database).unwrap();
-            store.lock().unwrap().execute_batch(
-                "INSERT INTO projects(id,display_name,repository_path,repository_identity,base_revision,created_at,updated_at)
-                   VALUES('p','p','/fixture','repo','base','now','now');
-                 INSERT INTO execution_config_revisions(id,project_id,revision,config_json,content_hash,approved_at,created_at)
-                   VALUES('e','p',1,'{}','config','now','now');
-                 INSERT INTO conversation_profiles(id,project_id,execution_config_revision_id,profile_json,profile_hash,created_at)
-                   VALUES('pr','p','e','{}','profile','now');
-                 INSERT INTO conversation_admissions(id,profile_revision_id,identity_json,identity_hash,state,created_at,updated_at)
-                   VALUES('admission','pr','{}','identity','active','now','now');
-                 INSERT INTO conversations(id,project_id,admission_id,identity_json,identity_hash,generation,state,created_at,updated_at)
-                   VALUES('c','p','admission','{}','identity','epoch','recovery_required','now','now');
-                 INSERT INTO tasks(id,project_id,title,lifecycle,created_at,updated_at)
-                   VALUES('t','p','t','in_progress','now','now');
-                 INSERT INTO attempts(id,task_id,context_id,phase,base_revision,configuration_revision,status,created_at,updated_at)
-                   VALUES('a','t','context','implementation','base',1,'running','now','now');
-                 INSERT INTO role_generations(id,attempt_id,role,provider,generation,config_revision,status,authority_generation,created_at,updated_at)
-                   VALUES('sibling-g','a','manager','codex',1,1,'running','authority','now','now'),
-                         ('overdue-g','a','implementer','codex',1,1,'running','authority','now','now');
-                 INSERT INTO sessions(id,conversation_id,role_generation_id,provider,status,launch_config_json,
-                     executable_version,transcript_epoch,launch_state,interrupt_requested_at,created_at,updated_at)
-                   VALUES('failed','c',NULL,'codex','recovery_required','{}','fixture','epoch','spawning',NULL,'now','now'),
-                         ('sibling',NULL,'sibling-g','codex','running','{}','fixture','epoch','started',NULL,'now','now'),
-                         ('overdue',NULL,'overdue-g','codex','interrupt_requested','{}','fixture','epoch','started',
-                           '2000-01-01T00:00:00Z','now','now');
-                 INSERT INTO conversation_reservations(conversation_id,session_id,repository_identity,state,created_at,updated_at)
-                   VALUES('c','failed','repo','unknown','now','now');",
-            ).unwrap();
-
-            if operator_first || obstruct_anchor {
-                store.lock().unwrap().execute_batch(
-                    "INSERT INTO provider_validation_batches(id,operation_id,request_hash,preview_hash,selection_json,
-                         max_fresh_calls,native_calls_authorized,state,created_at,updated_at)
-                     VALUES('c','c','request','preview','[]',1,1,'running','now','now'),
-                           ('unrelated','unrelated','request','preview','[]',1,1,'running','now','now');
-                     INSERT INTO provider_validation_invocations(id,batch_id,ordinal,provider,model,effort,
-                         evidence_key,state,created_at,updated_at)
-                     VALUES('c','c',0,'codex','fixture','none','key','reserved','now','now');
-                     UPDATE conversation_admissions SET state='probing',probe_invocation_id='c'
-                     WHERE id='admission';",
-                ).unwrap();
-            }
-
-            let app = crate::operations::Application::new(
-                paths,
-                store.clone(),
-                std::env::current_exe().unwrap(),
-            )
-            .unwrap();
-            let supervisor = &app.supervisor;
-            let attach = |session: &str, owner, start_known, wait_before_reconcile| {
-                let mut child = Command::new("/bin/cat")
-                    .process_group(0)
-                    .stdin(Stdio::piped())
-                    .spawn()
-                    .unwrap();
-                let pid = child.id();
-                let start = if start_known {
-                    native_start_marker(pid).unwrap()
-                } else {
-                    String::new()
-                };
-                let process = ProcessIdentity {
-                    pid,
-                    process_group_id: pid as i32,
-                    native_start_marker: start.clone(),
-                    observed_started_at: Utc::now().to_rfc3339(),
-                };
-                let anchor = ProcessGenerationAnchor {
-                    pid,
-                    process_group_id: pid as i32,
-                    native_start_marker: start.clone(),
-                    boot_identity: system_boot_identity().unwrap(),
-                };
-                drop(child.stdin.take());
-                if wait_before_reconcile {
-                    child.wait().unwrap();
-                }
-                if session == "failed" {
-                    store
-                        .lock()
-                        .unwrap()
-                        .execute(
-                            "UPDATE sessions SET recovery_anchor_json=?1 WHERE id=?2",
-                            rusqlite::params![serde_json::to_string(&anchor).unwrap(), session],
-                        )
-                        .unwrap();
-                    if started {
-                        let connection = store.lock().unwrap();
-                        connection
-                            .execute(
-                                "UPDATE sessions SET launch_state='started',process_identity_json=?1
-                             WHERE id=?2",
-                                rusqlite::params![serde_json::to_string(&process).unwrap(), session],
-                            )
-                            .unwrap();
-                        connection
-                            .execute(
-                                "UPDATE provider_validation_invocations SET state='running' WHERE id='c'",
-                                [],
-                            )
-                            .unwrap();
-                    }
-                } else {
-                    store
-                        .lock()
-                        .unwrap()
-                        .execute(
-                            "UPDATE sessions SET process_identity_json=?1 WHERE id=?2",
-                            rusqlite::params![serde_json::to_string(&process).unwrap(), session],
-                        )
-                        .unwrap();
-                }
-                supervisor.sessions.write().unwrap().insert(
-                    session.into(),
-                    Arc::new(SessionHandle {
-                        session_id: session.into(),
-                        owner,
-                        transcript_epoch: "epoch".into(),
-                        process,
-                        group_leader: anchor,
-                        child: Mutex::new(Box::new(child)),
-                        input: Mutex::new(Box::new(std::io::sink())),
-                        conversation_input: Mutex::new(None),
-                        io_boundary: Mutex::new(()),
-                        known_members: Mutex::new(HashMap::from([(pid, start)])),
-                        first_stop_requested_at: Mutex::new(None),
-                        codex_helper_image: None,
-                        codex_helper_identity: Mutex::new(None),
-                        role_mcp_helper: Mutex::new(None),
-                        manager_notice: tokio::sync::Notify::new(),
-                        agy_turn: Mutex::new(None),
-                        reader_pending: Arc::new(AtomicBool::new(false)),
-                        launch_anchor_cleanup_pending: AtomicBool::new(false),
-                        _master: Mutex::new(None),
-                    }),
-                );
-                pid
-            };
-            let failed = attach(
-                "failed",
-                SessionOwner::Conversation("c".into()),
-                marker_known,
-                operator_first,
-            );
-            attach(
-                "sibling",
-                SessionOwner::RoleGeneration("sibling-g".into()),
-                true,
-                true,
-            );
-            let overdue_identity = ProcessIdentity {
-                pid: 429496729,
-                process_group_id: 429496729,
-                native_start_marker: "unverified".into(),
-                observed_started_at: "2000-01-01T00:00:00Z".into(),
-            };
-            store
-                .lock()
-                .unwrap()
-                .execute(
-                    "UPDATE sessions SET process_identity_json=?1 WHERE id='overdue'",
-                    [serde_json::to_string(&overdue_identity).unwrap()],
-                )
-                .unwrap();
-            let anchor_file = anchors.join("failed-epoch.json");
-            if obstruct_anchor {
-                std::fs::create_dir(&anchor_file).unwrap();
-                std::fs::write(anchor_file.join("obstruction"), "fixture").unwrap();
-            } else {
-                std::fs::write(&anchor_file, "{}").unwrap();
-            }
-            if marker_known && !operator_first && !obstruct_anchor {
-                let busy = supervisor.attached_handle("failed").unwrap().unwrap();
-                busy.child.lock().unwrap().wait().unwrap();
-                let held_state = || -> String {
-                    store.lock().unwrap().query_row(
-                        "SELECT json_array(s.status,s.updated_at,s.exit_json,r.state,r.updated_at)
-                         FROM sessions s JOIN conversation_reservations r ON r.session_id=s.id
-                         WHERE s.id='failed'",
-                        [],
-                        |row| row.get(0),
-                    ).unwrap()
-                };
-                let before = held_state();
-                std::thread::scope(|scope| {
-                    let (send, receive) = std::sync::mpsc::channel();
-                    let boundary = busy.io_boundary.lock().unwrap();
-                    scope.spawn(move || {
-                        let _ = send.send(supervisor.reconcile_attached());
-                    });
-                    let completed = receive.recv_timeout(std::time::Duration::from_secs(10));
-                    drop(boundary);
-                    assert!(matches!(
-                        completed
-                            .expect("reconciliation blocked on conversation I/O")
-                            .unwrap(),
-                        AttachedReconciliation::Complete {
-                            unavailable: None,
-                            ..
-                        }
-                    ));
-                });
-                assert!(Arc::ptr_eq(
-                    &supervisor.attached_handle("failed").unwrap().unwrap(),
-                    &busy,
-                ));
-                assert_eq!(held_state(), before);
-                assert!(anchor_file.is_file());
-                assert_eq!(store.session_json("sibling").unwrap()["status"], "exited");
-                assert_eq!(
-                    store.session_json("overdue").unwrap()["status"],
-                    "recovery_required"
-                );
-            }
-            let assert_probe_outcome = || {
-                let probe_outcome: (String, String, String, bool, bool, i64) = store
-                    .lock()
-                    .unwrap()
-                    .query_row(
-                        "SELECT a.state,i.state,b.state,b.finished_at IS NOT NULL,
-                            (SELECT state='running' AND updated_at='now' AND finished_at IS NULL
-                             FROM provider_validation_batches WHERE id='unrelated'),
-                            (SELECT COUNT(*) FROM provider_observations)
-                         FROM conversation_admissions a
-                         JOIN provider_validation_invocations i ON i.id=a.probe_invocation_id
-                         JOIN provider_validation_batches b ON b.id=i.batch_id
-                         WHERE a.id='admission' AND a.evidence_hash IS NULL",
-                        [],
-                        |row| {
-                            Ok((
-                                row.get(0)?,
-                                row.get(1)?,
-                                row.get(2)?,
-                                row.get(3)?,
-                                row.get(4)?,
-                                row.get(5)?,
-                            ))
-                        },
-                    )
-                    .unwrap();
-                assert_eq!(
-                    probe_outcome,
-                    (
-                        "unknown".to_owned(),
-                        "delivery_unknown".to_owned(),
-                        "finished".to_owned(),
-                        true,
-                        true,
-                        0,
-                    ),
-                );
-            };
-            let operator_exit = operator_launch_state.map(|launch_state| {
-                let (stored_launch_state, has_identity, invocation_state): (String, bool, String) =
-                    store
-                        .lock()
-                        .unwrap()
-                        .query_row(
-                            "SELECT s.launch_state,s.process_identity_json IS NOT NULL,i.state
-                         FROM sessions s JOIN conversations c ON c.id=s.conversation_id
-                         JOIN conversation_admissions a ON a.id=c.admission_id
-                         JOIN provider_validation_invocations i ON i.id=a.probe_invocation_id
-                         WHERE s.id='failed' AND a.state='probing'",
-                            [],
-                            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-                        )
-                        .unwrap();
-                assert_eq!(stored_launch_state, launch_state);
-                assert_eq!(has_identity, started);
-                assert_eq!(
-                    invocation_state,
-                    if started { "running" } else { "reserved" }
-                );
-                if !started {
-                    let mut descendant = Command::new("/bin/cat")
-                        .process_group(0)
-                        .stdin(Stdio::piped())
-                        .spawn()
-                        .unwrap();
-                    let pid = descendant.id();
-                    let marker = native_start_marker(pid).unwrap();
-                    let handle = supervisor.attached_handle("failed").unwrap().unwrap();
-                    assert_ne!(pid as i32, handle.process.process_group_id);
-                    handle
-                        .known_members
-                        .lock()
-                        .unwrap()
-                        .insert(pid, marker.clone());
-                    let error = app
-                        .conversation_operation(
-                            crate::providers::codex_app_server::ConversationOperation::Reconcile {
-                                operation_id: "operator-live-descendant".into(),
-                                conversation_id: "c".into(),
-                            },
-                        )
-                        .unwrap_err();
-                    assert!(
-                        error.to_string().contains("still has live process members"),
-                        "{error:#}"
-                    );
-                    let recorded_start: String = store.lock().unwrap().query_row(
-                        "SELECT native_start_marker FROM session_processes WHERE session_id='failed'
-                           AND pid=?1 AND process_group_id=?1",
-                        [pid],
-                        |row| row.get(0),
-                    ).unwrap();
-                    assert!(same_process_start(&recorded_start, &marker));
-                    let error = store
-                        .conversation_reconcile_quiescence(
-                            "store-live-descendant",
-                            &serde_json::json!({"conversation_id":"c"}),
-                            "c",
-                        )
-                        .unwrap_err();
-                    assert!(
-                        format!("{error:#}").contains("process identities remain live"),
-                        "{error:#}"
-                    );
-                    assert!(store
-                        .lock()
-                        .unwrap()
-                        .query_row(
-                            "SELECT s.status='recovery_required' AND s.exit_json IS NULL
-                             AND r.state='unknown' AND a.state='probing' AND i.state='reserved'
-                             AND b.state='running'
-                         FROM sessions s JOIN conversation_reservations r ON r.session_id=s.id
-                         JOIN conversations c ON c.id=r.conversation_id
-                         JOIN conversation_admissions a ON a.id=c.admission_id
-                         JOIN provider_validation_invocations i ON i.id=a.probe_invocation_id
-                         JOIN provider_validation_batches b ON b.id=i.batch_id
-                         WHERE s.id='failed'",
-                            [],
-                            |row| row.get::<_, bool>(0),
-                        )
-                        .unwrap());
-                    drop(descendant.stdin.take());
-                    assert!(descendant.wait().unwrap().success());
-                }
-                let result = store
-                    .conversation_reconcile_quiescence(
-                        "operator-reconcile",
-                        &serde_json::json!({"conversation_id":"c"}),
-                        "c",
-                    )
-                    .unwrap();
-                assert_eq!(result["reservation"], "released");
-                assert_probe_outcome();
-                assert!(supervisor.attached_handle("failed").unwrap().is_some());
-                assert!(anchor_file.is_file());
-                store.session_json("failed").unwrap()["exit"].clone()
-            });
-            if reservation_replaced {
-                store.lock().unwrap().execute_batch(
-                    "INSERT INTO sessions(id,conversation_id,provider,status,launch_config_json,
-                         executable_version,transcript_epoch,created_at,updated_at)
-                     VALUES('resumed','c','codex','launch_reserved','{}','fixture','new-epoch','now','now');
-                     UPDATE conversations SET generation='new-epoch',state='reserved' WHERE id='c';
-                     UPDATE conversation_reservations SET session_id='resumed',state='reserved'
-                     WHERE conversation_id='c' AND session_id='failed' AND state='released';",
-                ).unwrap();
-            }
-            let reuse = (operator_first && !started).then(|| {
-                let inventory = supervisor.process_inventory().unwrap();
-                let unrelated = inventory
-                    .into_iter()
-                    .find(|process| process.pid == std::process::id())
-                    .unwrap();
-                let mut sessions = supervisor.sessions.write().unwrap();
-                let handle = sessions.get_mut("failed").unwrap();
-                assert!(!handle.awaiting_anchor_cleanup());
-                Arc::get_mut(handle).unwrap().process.process_group_id = unrelated.pgid;
-                (Arc::clone(handle), unrelated.pid)
-            });
-
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-            loop {
-                assert!(matches!(
-                    supervisor.reconcile_attached().unwrap(),
-                    AttachedReconciliation::Complete {
-                        unavailable: None,
-                        ..
-                    }
-                ));
-                if unsafe { libc::getpgid(failed as i32) } == -1 {
-                    break;
-                }
-                assert!(
-                    std::time::Instant::now() < deadline,
-                    "failed child was never reaped"
-                );
-                std::thread::sleep(std::time::Duration::from_millis(10));
-            }
-            assert_eq!(store.session_json("sibling").unwrap()["status"], "exited");
-            assert_eq!(
-                store.session_json("overdue").unwrap()["status"],
-                "recovery_required"
-            );
-            if obstruct_anchor {
-                assert!(anchor_file.is_dir());
-                assert_eq!(store.session_json("failed").unwrap()["status"], "exited");
-                assert_probe_outcome();
-                let inventory = supervisor.process_inventory().unwrap();
-                let unrelated = inventory
-                    .iter()
-                    .find(|process| process.pid == std::process::id())
-                    .unwrap();
-                {
-                    let mut sessions = supervisor.sessions.write().unwrap();
-                    let handle = Arc::get_mut(sessions.get_mut("failed").unwrap()).unwrap();
-                    // Model numeric PGID reuse without waiting for the OS to recycle one.
-                    handle.process.process_group_id = unrelated.pgid;
-                }
-                assert!(supervisor.attached_handle("failed").unwrap().is_none());
-                assert!(supervisor
-                    .handles()
-                    .unwrap()
-                    .iter()
-                    .all(|handle| handle.session_id != "failed"));
-                assert!(supervisor
-                    .attached_session_ids()
-                    .unwrap()
-                    .iter()
-                    .all(|id| id != "failed"));
-                assert!(supervisor.active_session_ids().unwrap().is_empty());
-                let drain = app.drain_status().unwrap();
-                assert_eq!(drain["active"], serde_json::json!([]));
-                assert_eq!(drain["quiescent"], true);
-                {
-                    let sessions = supervisor.sessions.read().unwrap();
-                    let handle = sessions.get("failed").unwrap();
-                    assert!(handle.awaiting_anchor_cleanup());
-                    assert!(!handle
-                        .known_members
-                        .lock()
-                        .unwrap()
-                        .contains_key(&unrelated.pid));
-                }
-                assert!(anchor_file.is_dir());
-                std::fs::remove_dir_all(&anchor_file).unwrap();
-                std::fs::write(&anchor_file, "{}").unwrap();
-                assert!(matches!(
-                    supervisor.reconcile_attached().unwrap(),
-                    AttachedReconciliation::Complete {
-                        unavailable: None,
-                        ..
-                    }
-                ));
-            }
-            if let Some(exit) = operator_exit {
-                assert_probe_outcome();
-                assert_eq!(store.session_json("failed").unwrap()["exit"], exit);
-            }
-            if let Some((handle, unrelated_pid)) = reuse {
-                assert!(!supervisor.sessions.read().unwrap().contains_key("failed"));
-                assert!(!anchor_file.exists());
-                assert!(!handle
-                    .known_members
-                    .lock()
-                    .unwrap()
-                    .contains_key(&unrelated_pid));
-                assert!(!store.lock().unwrap().query_row(
-                    "SELECT EXISTS(SELECT 1 FROM session_processes WHERE session_id='failed' AND pid=?1)",
-                    [unrelated_pid],
-                    |row| row.get::<_, bool>(0),
-                ).unwrap());
-                if reservation_replaced {
-                    let drain = app.drain_status().unwrap();
-                    assert_eq!(drain["active"], serde_json::json!(["resumed"]));
-                    assert_eq!(drain["quiescent"], false);
-                    store.lock().unwrap().execute_batch(
-                        "UPDATE sessions SET status='exited',launch_state='finished',
-                             exit_json=json_object('process_group_quiescent',json('true')) WHERE id='resumed';
-                         UPDATE conversation_reservations SET state='released' WHERE session_id='resumed';
-                         UPDATE conversations SET state='idle' WHERE id='c';",
-                    ).unwrap();
-                }
-                assert_eq!(app.drain_status().unwrap()["quiescent"], true);
-            }
-            let removed = !supervisor.sessions.read().unwrap().contains_key("failed");
-            assert_eq!(removed, marker_known);
-            assert_eq!(anchor_file.exists(), !marker_known);
-            let connection = store.lock().unwrap();
-            let outcome: (String, String, String, Option<bool>) = connection.query_row(
-                "SELECT c.state,r.state,s.status,json_extract(s.exit_json,'$.failed_spawn_cleanup')
-                 FROM conversations c JOIN conversation_reservations r ON r.conversation_id=c.id
-                 JOIN sessions s ON s.conversation_id=c.id WHERE c.id='c' AND s.id='failed'",
-                [],
-                |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?)),
-            ).unwrap();
-            assert_eq!(
-                outcome.0,
-                if operator_first {
-                    "idle"
-                } else {
-                    "recovery_required"
-                }
-            );
-            if marker_known {
-                assert_eq!(
-                    (outcome.1.as_str(), outcome.2.as_str(), outcome.3),
-                    ("released", "exited", (!operator_first).then_some(true))
-                );
-                assert!(connection.query_row(
-                    "SELECT json_extract(exit_json,'$.process_group_quiescent') FROM sessions WHERE id='failed'",
-                    [], |row| row.get::<_, bool>(0),
-                ).unwrap());
-            } else {
-                assert_eq!(
-                    (outcome.1.as_str(), outcome.2.as_str(), outcome.3),
-                    ("unknown", "recovery_required", None)
-                );
-            }
-            drop(connection);
-            drop(app);
-            drop(store);
-            std::fs::remove_dir_all(root).unwrap();
-        }
-    }
-
-    #[test]
-    fn conversation_reader_distinguishes_complete_and_truncated_eof() {
-        use crate::providers::codex_app_server::{
-            ConversationNativeIdentity, ConversationOperation, ConversationProfileRevision,
-            PreparedConversation,
-        };
-        use std::os::unix::process::CommandExt;
-        use std::process::Stdio;
-
-        for (mode, delivery, terminal, operator_first, resume_first) in [
-            ("complete", "completed", true, false, false),
-            ("partial", "unknown", false, false, false),
-            ("partial-tail", "completed", true, false, false),
-            ("partial", "unknown", false, true, false),
-            ("complete", "completed", true, false, true),
-        ] {
-            let root =
-                std::env::temp_dir().join(format!("agentpane-transport-{}", uuid::Uuid::new_v4()));
-            let paths = crate::config::InstancePaths::resolve(Some(root.clone())).unwrap();
-            paths.create().unwrap();
-            let store = Store::open(&paths.database).unwrap();
-            let app = crate::operations::Application::new(
-                paths,
-                store.clone(),
-                std::env::current_exe().unwrap(),
-            )
-            .unwrap();
-            let supervisor = &app.supervisor;
-            store.lock().unwrap().execute_batch(
-                "INSERT INTO projects(id,display_name,repository_path,repository_identity,base_revision,created_at,updated_at)
-                   VALUES('p','p','/fixture','repo','base','now','now');
-                 INSERT INTO execution_config_revisions(id,project_id,revision,config_json,content_hash,approved_at,created_at)
-                   VALUES('e','p',1,'{}','config','now','now');
-                 INSERT INTO conversation_profiles(id,project_id,execution_config_revision_id,profile_json,profile_hash,created_at)
-                   VALUES('pr','p','e','{}','profile','now');
-                 INSERT INTO conversation_admissions(id,profile_revision_id,identity_json,identity_hash,state,created_at,updated_at)
-                   VALUES('a','pr','{}','identity','active','now','now');
-                 INSERT INTO conversations(id,project_id,admission_id,identity_json,identity_hash,generation,state,created_at,updated_at)
-                   VALUES('c','p','a','{}','identity','g','reserved','now','now');
-                 INSERT INTO sessions(id,conversation_id,provider,status,launch_config_json,executable_version,transcript_epoch,launch_state,created_at,updated_at)
-                   VALUES('s','c','codex','running','{}','fixture','g','started','now','now');
-                 INSERT INTO conversation_reservations(conversation_id,session_id,repository_identity,state,created_at,updated_at)
-                   VALUES('c','s','repo','running','now','now');
-                 INSERT INTO conversation_operations(operation_id,actor_key,request_hash,kind,conversation_id,
-                     generation,native_thread_id,native_turn_id,state,input_json,created_at,updated_at)
-                   VALUES('old','human_control','old','start','c','old-g','thread','turn','completed','{}','earlier','earlier'),
-                         ('input','human_control','input','start','c','g',NULL,NULL,'reserved','{\"message\":\"fixture\"}','now','now'),
-                         ('other','human_control','other','interrupt','c','g','thread',NULL,'sending','{}','now','now');",
-            ).unwrap();
-            if operator_first {
-                store.lock().unwrap().execute_batch(
-                    "INSERT INTO provider_validation_batches(id,operation_id,request_hash,preview_hash,selection_json,
-                         max_fresh_calls,native_calls_authorized,state,created_at,updated_at)
-                     VALUES('c','c','request','preview','[]',1,1,'running','now','now'),
-                           ('unrelated','unrelated','request','preview','[]',1,1,'running','now','now');
-                     INSERT INTO provider_validation_invocations(id,batch_id,ordinal,provider,model,effort,
-                         evidence_key,state,created_at,updated_at)
-                     VALUES('c','c',0,'codex','fixture','none','key','running','now','now');
-                     UPDATE conversation_admissions SET state='probing',probe_invocation_id='c' WHERE id='a';",
-                ).unwrap();
-            }
-            let prepared = PreparedConversation {
-                identity: ConversationNativeIdentity {
-                    executable: image("/bin/sh"),
-                    executable_version: "fixture".into(),
-                    schema_hash: "fixture".into(),
-                    adapter_revision: "fixture".into(),
-                    adapter_hash: "fixture".into(),
-                    profile: ConversationProfileRevision {
-                        id: "pr".into(),
-                        project_id: "p".into(),
-                        execution_config_revision_id: "e".into(),
-                        model: "fixture".into(),
-                        effort: "none".into(),
-                        instructions: String::new(),
-                        instructions_hash: "fixture".into(),
-                        profile_hash: "profile".into(),
-                    },
-                    repository_identity: "repo".into(),
-                    repository_root: root.clone(),
-                    guidance_hash: "fixture".into(),
-                    execution_config_hash: "config".into(),
-                    policy_hash: "fixture".into(),
-                    credential_contract: "fixture".into(),
-                    configuration_hash: "fixture".into(),
-                    release_binding: "fixture".into(),
-                    instance_id: "fixture".into(),
-                    restore_epoch: "fixture".into(),
-                },
-                arguments: Vec::new(),
-                config: Default::default(),
-                guidance: String::new(),
-            };
-            // The seeded independent reply exercises demultiplexing through
-            // the production reader without a native provider.
-            let mut child = Command::new("/bin/sh")
-                .args(["-c", r#"
-read_id() {
-    IFS= read -r frame || exit 29
-    reply_id=$(printf '%s\n' "$frame" | /usr/bin/sed -n 's/^{"id":"\([^"]*\)".*/\1/p')
-}
-read_id
-printf '{"id":"%s","result":{}}\n' "$reply_id"
-IFS= read -r initialized || exit 29
-read_id
-printf '{"id":"%s","result":{"model":"fixture","modelProvider":"openai","reasoningEffort":"none","cwd":%s,"approvalPolicy":"never","sandbox":{"type":"readOnly"},"thread":{"id":"thread"}}}\n' "$reply_id" "$2"
-read_id
-terminal='{"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"turn","status":"completed"}}}'
-if [ "$1" != partial ]; then printf '%s\n' "$terminal"; fi
-printf '{"id":"other","result":{}}\n'
-printf '{"id":"%s","result":{"turn":{"id":"turn"}}}\n' "$reply_id"
-if [ "$1" = partial ]; then
-    printf '%s' "$terminal"
-elif [ "$1" = partial-tail ]; then
-    printf '{"method":'
-fi
-exec 1>&-
-exec /bin/sleep 5
-"#, "fixture", mode])
-                .arg(serde_json::to_string(&root).unwrap())
-                .process_group(0)
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .spawn()
-                .unwrap();
-            let pid = child.id();
-            let process = ProcessIdentity {
-                pid,
-                process_group_id: pid as i32,
-                native_start_marker: native_start_marker(pid).unwrap(),
-                observed_started_at: Utc::now().to_rfc3339(),
-            };
-            let group_leader = ProcessGenerationAnchor {
-                pid,
-                process_group_id: process.process_group_id,
-                native_start_marker: process.native_start_marker.clone(),
-                boot_identity: system_boot_identity().unwrap(),
-            };
-            store
-                .lock()
-                .unwrap()
-                .execute(
-                    "UPDATE sessions SET process_identity_json=?1,recovery_anchor_json=?2 WHERE id='s'",
-                    [
-                        serde_json::to_string(&process).unwrap(),
-                        serde_json::to_string(&group_leader).unwrap(),
-                    ],
-                )
-                .unwrap();
-            let stdout = child.stdout.take().unwrap();
-            let input = child.stdin.take().unwrap();
-            let handle = Arc::new(SessionHandle {
-                session_id: "s".into(),
-                owner: SessionOwner::Conversation("c".into()),
-                transcript_epoch: "g".into(),
-                known_members: Mutex::new(HashMap::from([(
-                    pid,
-                    process.native_start_marker.clone(),
-                )])),
-                process,
-                group_leader,
-                child: Mutex::new(Box::new(child)),
-                input: Mutex::new(Box::new(std::io::sink())),
-                conversation_input: Mutex::new(Some(VecDeque::new())),
-                io_boundary: Mutex::new(()),
-                first_stop_requested_at: Mutex::new(None),
-                codex_helper_image: None,
-                codex_helper_identity: Mutex::new(None),
-                role_mcp_helper: Mutex::new(None),
-                manager_notice: tokio::sync::Notify::new(),
-                agy_turn: Mutex::new(None),
-                reader_pending: Arc::new(AtomicBool::new(true)),
-                launch_anchor_cleanup_pending: AtomicBool::new(false),
-                _master: Mutex::new(None),
-            });
-            supervisor
-                .sessions
-                .write()
-                .unwrap()
-                .insert("s".into(), Arc::clone(&handle));
-            let anchors = supervisor.transcripts_root.join(".launch-anchors");
-            std::fs::create_dir_all(&anchors).unwrap();
-            let anchor_file = anchors.join("s-g.json");
-            std::fs::write(&anchor_file, "{}").unwrap();
-            supervisor
-                .run_conversation_reader(input, stdout, "s", "c", "g", "input", &prepared, None);
-            assert!(
-                handle.first_stop_requested_at.lock().unwrap().is_some(),
-                "{mode}"
-            );
-            assert_eq!(
-                supervisor.interrupt_once("s").unwrap(),
-                InterruptOutcome::AlreadyRequested
-            );
-            handle.child.lock().unwrap().wait().unwrap();
-            crate::recovery::verify_session_quiescent(&store, "s").unwrap();
-            if resume_first {
-                handle.reader_pending.store(false, Ordering::Release);
-                *handle.first_stop_requested_at.lock().unwrap() = None;
-                let identity = &prepared.identity;
-                let identity_hash =
-                    crate::store::json_hash(&serde_json::to_value(identity).unwrap()).unwrap();
-                {
-                    let connection = store.lock().unwrap();
-                    connection.execute(
-                        "UPDATE conversations SET identity_hash=?1,state='idle',native_thread_id='thread'
-                         WHERE id='c'",
-                        [&identity_hash],
-                    ).unwrap();
-                    connection
-                        .execute(
-                            "UPDATE conversation_admissions SET identity_hash=?1 WHERE id='a'",
-                            [&identity_hash],
-                        )
-                        .unwrap();
-                }
-                let reservation =
-                    || -> (String, String, String) {
-                        store.lock().unwrap().query_row(
-                        "SELECT r.session_id,r.state,s.status FROM conversation_reservations r
-                         JOIN sessions s ON s.id=r.session_id WHERE r.conversation_id='c'",
-                        [],
-                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-                    ).unwrap()
-                    };
-                let before = reservation();
-                let request = serde_json::to_value(ConversationOperation::Resume {
-                    operation_id: "resume-before-reconciliation".into(),
-                    conversation_id: "c".into(),
-                })
-                .unwrap();
-                let (resumed, thread) = std::thread::scope(|scope| {
-                    let boundary = handle.io_boundary.lock().unwrap();
-                    let (started, ready) = std::sync::mpsc::channel();
-                    let (send, receive) = std::sync::mpsc::channel();
-                    scope.spawn(move || {
-                        started.send(()).unwrap();
-                        let _ = send.send(supervisor.reserve_conversation_resume(
-                            "resume-before-reconciliation",
-                            &request,
-                            "c",
-                            identity,
-                        ));
-                    });
-                    ready
-                        .recv_timeout(std::time::Duration::from_secs(10))
-                        .unwrap();
-                    assert!(matches!(
-                        receive.recv_timeout(std::time::Duration::from_millis(250)),
-                        Err(std::sync::mpsc::RecvTimeoutError::Timeout)
-                    ));
-                    assert_eq!(reservation(), before);
-                    drop(boundary);
-                    receive
-                        .recv_timeout(std::time::Duration::from_secs(10))
-                        .unwrap()
-                        .unwrap()
-                });
-                assert_eq!(thread, "thread");
-                assert!(handle.io_boundary.try_lock().is_ok());
-                let new_reservation = reservation();
-                assert_eq!(resumed["session_id"], new_reservation.0);
-                assert_ne!(new_reservation.0, before.0);
-                assert_eq!(new_reservation.1, "reserved");
-                assert_eq!(new_reservation.2, "launch_reserved");
-                let old_exit = store.session_json("s").unwrap()["exit"].to_string();
-                assert!(supervisor.conversation_handle_settled(&handle).unwrap());
-
-                supervisor
-                    .fail_process_inventory_for_tests(Some("inventory unavailable after resume"));
-                // Reach the inventory-failure branch with an exited session lacking boolean proof.
-                store.lock().unwrap().execute(
-                    "UPDATE sessions SET exit_json=json_set(exit_json,'$.process_group_quiescent',1)
-                     WHERE id='s'",
-                    [],
-                ).unwrap();
-                assert!(!supervisor.conversation_handle_settled(&handle).unwrap());
-                assert!(matches!(
-                    supervisor.reconcile_attached().unwrap(),
-                    AttachedReconciliation::Complete {
-                        unavailable: Some(_),
-                        ..
-                    }
-                ));
-                assert_eq!(store.session_json("s").unwrap()["status"], "exited");
-                assert_eq!(reservation(), new_reservation);
-                assert!(anchor_file.is_file());
-
-                store
-                    .lock()
-                    .unwrap()
-                    .execute("UPDATE sessions SET exit_json=?1 WHERE id='s'", [&old_exit])
-                    .unwrap();
-                assert!(matches!(
-                    supervisor.reconcile_attached().unwrap(),
-                    AttachedReconciliation::Complete {
-                        unavailable: None,
-                        ..
-                    }
-                ));
-                assert!(!supervisor.sessions.read().unwrap().contains_key("s"));
-                assert!(!anchor_file.exists());
-                assert_eq!(reservation(), new_reservation);
-                std::fs::remove_dir_all(&root).unwrap();
-                continue;
-            }
-            let manual_recovery = || {
-                [
-                    ConversationOperation::Reconcile {
-                        operation_id: "reconcile-pending".into(),
-                        conversation_id: "c".into(),
-                    },
-                    ConversationOperation::Resume {
-                        operation_id: "resume-pending".into(),
-                        conversation_id: "c".into(),
-                    },
-                ]
-            };
-            for operation in manual_recovery() {
-                let error = app.conversation_operation(operation).unwrap_err();
-                assert!(
-                    error
-                        .to_string()
-                        .contains("still processing its final output"),
-                    "{mode}: {error}"
-                );
-            }
-            if operator_first {
-                let truncation_reason: String = store
-                    .lock()
-                    .unwrap()
-                    .query_row(
-                        "SELECT i.failure_reason FROM provider_validation_invocations i
-                         JOIN provider_validation_batches b ON b.id=i.batch_id
-                         JOIN conversation_admissions a ON a.probe_invocation_id=i.id
-                         WHERE i.id='c' AND i.state='delivery_unknown' AND i.finished_at IS NULL
-                           AND b.state='running' AND a.state='probing'",
-                        [],
-                        |row| row.get(0),
-                    )
-                    .unwrap();
-                assert!(truncation_reason.contains("middle of a frame"));
-                handle.reader_pending.store(false, Ordering::Release);
-                let reconciled = store
-                    .conversation_reconcile_quiescence(
-                        "reconcile-truncated-probe",
-                        &serde_json::json!({"conversation_id":"c"}),
-                        "c",
-                    )
-                    .unwrap();
-                assert_eq!(reconciled["reservation"], "released");
-                assert!(store.lock().unwrap().query_row(
-                    "SELECT a.state='unknown' AND a.evidence_hash IS NULL
-                         AND i.state='delivery_unknown' AND i.finished_at IS NOT NULL
-                         AND i.failure_reason=?1 AND b.state='finished' AND b.finished_at IS NOT NULL
-                         AND EXISTS(SELECT 1 FROM provider_validation_batches
-                                    WHERE id='unrelated' AND state='running'
-                                      AND updated_at='now' AND finished_at IS NULL)
-                         AND NOT EXISTS(SELECT 1 FROM provider_observations)
-                     FROM conversation_admissions a
-                     JOIN provider_validation_invocations i ON i.id=a.probe_invocation_id
-                     JOIN provider_validation_batches b ON b.id=i.batch_id
-                     WHERE a.id='a' AND i.id='c' AND b.id='c'",
-                    [&truncation_reason],
-                    |row| row.get::<_, bool>(0),
-                ).unwrap());
-                assert!(supervisor.attached_handle("s").unwrap().is_some());
-                assert!(anchor_file.is_file());
-                supervisor.reconcile().unwrap();
-                assert!(!supervisor.sessions.read().unwrap().contains_key("s"));
-                assert!(!anchor_file.exists());
-                std::fs::remove_dir_all(&root).unwrap();
-                continue;
-            }
-            supervisor.reconcile().unwrap();
-            assert_eq!(
-                store.session_json("s").unwrap()["status"],
-                "interrupt_requested"
-            );
-            assert_eq!(
-                store.conversation_active_sessions().unwrap(),
-                vec!["s".to_owned()]
-            );
-            assert!(anchor_file.exists());
-            handle.reader_pending.store(false, Ordering::Release);
-            supervisor.reconcile().unwrap();
-            assert!(supervisor.handles().unwrap().is_empty());
-            assert!(!anchor_file.exists());
-            let session = store.session_json("s").unwrap();
-            assert_eq!(session["status"], "exited");
-            assert_eq!(session["exit"]["app_stop_requested"], true);
-            assert_eq!(session["exit"]["process_group_quiescent"], true);
-            {
-                let connection = store.lock().unwrap();
-                let (state, bound, reservation, input, other): (String, bool, String, String, String) =
-                    connection.query_row(
-                        "SELECT c.state,c.binding_valid,r.state,i.state,o.state
-                         FROM conversations c JOIN conversation_reservations r ON r.conversation_id=c.id
-                         JOIN conversation_operations i ON i.operation_id='input'
-                         JOIN conversation_operations o ON o.operation_id='other' WHERE c.id='c'",
-                        [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
-                    ).unwrap();
-                assert_eq!(input, delivery, "{mode}");
-                assert_eq!(other, "completed", "{mode}");
-                assert_eq!(reservation, "released", "{mode}");
-                assert_eq!(bound, mode == "complete", "{mode}");
-                assert_eq!(
-                    state,
-                    if bound { "idle" } else { "recovery_required" },
-                    "{mode}"
-                );
-                let projected: Vec<(String, String, String)> = connection
-                    .prepare("SELECT generation,native_turn_id,operation_id FROM conversation_events WHERE kind='turn_completed'")
-                    .unwrap()
-                    .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
-                    .unwrap().collect::<rusqlite::Result<_>>().unwrap();
-                let expected: Vec<(String, String, String)> = if terminal {
-                    vec![("g".into(), "turn".into(), "input".into())]
-                } else {
-                    vec![]
-                };
-                assert_eq!(projected, expected, "{mode}");
-            }
-            if mode != "complete" {
-                assert!(session["launch_error"]
-                    .as_str()
-                    .unwrap()
-                    .contains("middle of a frame"));
-            }
-            for operation in manual_recovery() {
-                let error = app.conversation_operation(operation).unwrap_err();
-                assert!(
-                    error
-                        .to_string()
-                        .contains("still processing its final output"),
-                    "{mode}: {error}"
-                );
-            }
-            let reconcile = ConversationOperation::Reconcile {
-                operation_id: "reconcile-settled".into(),
-                conversation_id: "c".into(),
-            };
-            let reconciled = app.conversation_operation(reconcile.clone()).unwrap();
-            assert_eq!(reconciled["reservation"], "released");
-            assert_eq!(reconciled["unknown_delivery_preserved"], mode == "partial");
-            assert_eq!(
-                app.conversation_operation(reconcile).unwrap()["delivery_state"],
-                "completed"
-            );
-
-            app.request_drain();
-            let error = app
-                .conversation_operation(ConversationOperation::Resume {
-                    operation_id: "resume-settled".into(),
-                    conversation_id: "c".into(),
-                })
-                .unwrap_err();
-            assert!(error
-                .to_string()
-                .contains("dispatch is stopped, draining, or synthetic"));
-            std::fs::remove_dir_all(&root).unwrap();
-        }
     }
 
     fn process(pid: u32, ppid: u32, start: &str) -> ProcessInfo {
@@ -7954,7 +5178,6 @@ exec /bin/sleep 5
                     kill_count: kill_count.clone(),
                 })),
                 input: Mutex::new(Box::new(std::io::sink())),
-                conversation_input: Mutex::new(None),
                 io_boundary: Mutex::new(()),
                 known_members: Mutex::new(HashMap::from([(42, "fixture-start".into())])),
                 first_stop_requested_at: Mutex::new(Some(
@@ -7966,7 +5189,6 @@ exec /bin/sleep 5
                 manager_notice: tokio::sync::Notify::new(),
                 agy_turn: Mutex::new(None),
                 reader_pending: Arc::new(AtomicBool::new(false)),
-                launch_anchor_cleanup_pending: AtomicBool::new(false),
                 _master: Mutex::new(Some(pty.master)),
             }),
         );
@@ -7993,7 +5215,6 @@ exec /bin/sleep 5
                     kill_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
                 })),
                 input: Mutex::new(Box::new(std::io::sink())),
-                conversation_input: Mutex::new(None),
                 io_boundary: Mutex::new(()),
                 known_members: Mutex::new(HashMap::from([(43, "unrelated-start".into())])),
                 first_stop_requested_at: Mutex::new(None),
@@ -8003,7 +5224,6 @@ exec /bin/sleep 5
                 manager_notice: tokio::sync::Notify::new(),
                 agy_turn: Mutex::new(None),
                 reader_pending: Arc::new(AtomicBool::new(false)),
-                launch_anchor_cleanup_pending: AtomicBool::new(false),
                 _master: Mutex::new(Some(unrelated_pty.master)),
             }),
         );
@@ -8218,7 +5438,6 @@ exec /bin/sleep 5
                 kill_count: kill_count.clone(),
             })),
             input: Mutex::new(Box::new(std::io::sink())),
-            conversation_input: Mutex::new(None),
             io_boundary: Mutex::new(()),
             known_members: Mutex::new(HashMap::from([(42, "fixture-start".into())])),
             first_stop_requested_at: Mutex::new(None),
@@ -8228,7 +5447,6 @@ exec /bin/sleep 5
             manager_notice: tokio::sync::Notify::new(),
             agy_turn: Mutex::new(None),
             reader_pending: Arc::new(AtomicBool::new(false)),
-            launch_anchor_cleanup_pending: AtomicBool::new(false),
             _master: Mutex::new(Some(pty.master)),
         });
         app.supervisor
@@ -8435,7 +5653,6 @@ exec /bin/sleep 5
                         group_leader: anchor,
                         child: Mutex::new(child),
                         input: Mutex::new(pty.master.take_writer().unwrap()),
-                        conversation_input: Mutex::new(None),
                         io_boundary: Mutex::new(()),
                         known_members: Mutex::new(HashMap::from([(
                             pid,
@@ -8448,7 +5665,6 @@ exec /bin/sleep 5
                         manager_notice: tokio::sync::Notify::new(),
                         agy_turn: Mutex::new(None),
                         reader_pending: Arc::new(AtomicBool::new(false)),
-                        launch_anchor_cleanup_pending: AtomicBool::new(false),
                         _master: Mutex::new(Some(pty.master)),
                     }),
                 );
@@ -10014,7 +7230,6 @@ exec /bin/sleep 5
                         kill_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
                     })),
                     input: Mutex::new(Box::new(std::fs::File::create(&terminal_input).unwrap())),
-                    conversation_input: Mutex::new(None),
                     io_boundary: Mutex::new(()),
                     known_members: Mutex::new(HashMap::from([(
                         pid,
@@ -10027,7 +7242,6 @@ exec /bin/sleep 5
                     manager_notice: tokio::sync::Notify::new(),
                     agy_turn: Mutex::new(None),
                     reader_pending: Arc::new(AtomicBool::new(false)),
-                    launch_anchor_cleanup_pending: AtomicBool::new(false),
                     _master: Mutex::new(Some(pty.master)),
                 }),
             );
@@ -10718,7 +7932,6 @@ exec /bin/sleep 5
                     kill_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
                 })),
                 input: Mutex::new(Box::new(std::fs::File::create(&terminal_input).unwrap())),
-                conversation_input: Mutex::new(None),
                 io_boundary: Mutex::new(()),
                 known_members: Mutex::new(HashMap::from([(
                     pid,
@@ -10731,7 +7944,6 @@ exec /bin/sleep 5
                 manager_notice: tokio::sync::Notify::new(),
                 agy_turn: Mutex::new(None),
                 reader_pending: Arc::new(AtomicBool::new(false)),
-                launch_anchor_cleanup_pending: AtomicBool::new(false),
                 _master: Mutex::new(Some(pty.master)),
             }),
         );

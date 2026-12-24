@@ -48,8 +48,7 @@ workspace. Earlier manual checks stay attached to their original tasks.
 
 Sign in through the provider’s own CLI. In **AI tools → Overview**,
 choose **Check locally** or **Check again**. Expand **Details** to see
-the version. Check sign-in, Single agent writing, TRIP and Codex
-Conversations separately. **Project settings → History** shows past project
+the version. Check sign-in, Single agent writing and TRIP separately. **Project settings → History** shows past project
 checks. Use **Setup** there to review new checks and their cost.
 
 Expand **Compatibility updates** in **AI tools** to change these options.

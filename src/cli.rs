@@ -134,7 +134,17 @@ enum ServiceAction {
         destination: PathBuf,
         #[arg(long)]
         create: bool,
+        #[arg(long, value_enum, default_value = "default")]
+        selection: crate::service::reset::Selection,
+        #[arg(long, value_enum)]
+        action: Option<crate::service::reset::Action>,
         #[arg(long)]
+        operation_id: Option<uuid::Uuid>,
+        #[arg(long, requires = "forms_sha256", value_parser = journal_digest)]
+        pending_sha256: Option<String>,
+        #[arg(long, requires = "pending_sha256", value_parser = journal_digest)]
+        forms_sha256: Option<String>,
+        #[arg(long, value_parser = switch_digest)]
         confirm: Option<String>,
     },
     #[command(hide = true)]
@@ -1191,6 +1201,26 @@ struct UnixConnectProbeArgs {
     path: PathBuf,
 }
 
+fn switch_digest(value: &str) -> Result<String, String> {
+    if value.len() == 64
+        && value
+            .bytes()
+            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+    {
+        Ok(value.to_owned())
+    } else {
+        Err("Expected a lowercase SHA-256 digest".into())
+    }
+}
+
+fn journal_digest(value: &str) -> Result<String, String> {
+    if value == "absent" {
+        Ok(value.to_owned())
+    } else {
+        switch_digest(value)
+    }
+}
+
 async fn run_service(args: ServiceArgs) -> Result<()> {
     if matches!(
         args.action,
@@ -1205,8 +1235,15 @@ async fn run_service(args: ServiceArgs) -> Result<()> {
         bail!("Desktop requests require --data-dir and --expected-instance-key")
     }
     let report_bundle = matches!(args.action, ServiceAction::Resolve);
+    let reviewing = matches!(args.action, ServiceAction::SwitchWorkspace { .. });
     let (paths, bundled_hash) = tokio::task::spawn_blocking(move || -> Result<_> {
-        let paths = InstancePaths::resolve(args.data_dir)?;
+        let paths = if reviewing {
+            InstancePaths::for_workspace_review(
+                args.data_dir.as_deref().context("Missing --data-dir")?,
+            )?
+        } else {
+            InstancePaths::resolve(args.data_dir)?
+        };
         let hash = report_bundle
             .then(crate::service::bundled_executable_sha256)
             .transpose()?;
@@ -1225,11 +1262,28 @@ async fn run_service(args: ServiceArgs) -> Result<()> {
         ServiceAction::SwitchWorkspace {
             destination,
             create,
+            selection,
+            action,
+            operation_id,
+            pending_sha256,
+            forms_sha256,
             confirm,
         } => {
-            control::check_desktop_offline(&paths.control_socket).await?;
+            let runtime = tokio::runtime::Handle::current();
             tokio::task::spawn_blocking(move || {
-                crate::service::switch_workspace(&paths, &destination, create, confirm.as_deref())
+                crate::service::switch_workspace(
+                    &paths,
+                    crate::service::reset::Switch {
+                        destination: &destination,
+                        create,
+                        selection,
+                        confirm: confirm.as_deref(),
+                        journals: pending_sha256.as_deref().zip(forms_sha256.as_deref()),
+                    },
+                    action,
+                    operation_id,
+                    &runtime,
+                )
             })
             .await??
         }
@@ -1374,6 +1428,7 @@ pub async fn run(cli: Cli) -> Result<()> {
                 args.clean_environment,
             )?;
             let startup = paths.clone();
+            let generation = args.generation.clone();
             let lock = tokio::task::spawn_blocking(move || {
                 crate::service::acquire_startup(&startup, &args.generation)
             })
@@ -1385,6 +1440,7 @@ pub async fn run(cli: Cli) -> Result<()> {
                     directory: None,
                 },
                 lock,
+                Some(generation),
             )
             .await
         }
@@ -1791,26 +1847,13 @@ fn run_internal_launch(args: InternalLaunchArgs) -> Result<()> {
 pub(crate) fn lock_launch_anchor_directory(
     path: &std::path::Path,
 ) -> std::io::Result<std::fs::File> {
-    launch_anchor_directory_lock(path, libc::LOCK_EX)
-}
-
-pub(crate) fn try_lock_launch_anchor_directory(
-    path: &std::path::Path,
-) -> std::io::Result<std::fs::File> {
-    launch_anchor_directory_lock(path, libc::LOCK_EX | libc::LOCK_NB)
-}
-
-fn launch_anchor_directory_lock(
-    path: &std::path::Path,
-    flags: libc::c_int,
-) -> std::io::Result<std::fs::File> {
     let parent = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| std::path::Path::new("."));
     let directory = std::fs::File::open(parent)?;
     loop {
-        if unsafe { libc::flock(directory.as_raw_fd(), flags) } == 0 {
+        if unsafe { libc::flock(directory.as_raw_fd(), libc::LOCK_EX) } == 0 {
             return Ok(directory);
         }
         let error = std::io::Error::last_os_error();
@@ -2861,7 +2904,6 @@ async fn run_workflow(args: WorkflowArgs) -> Result<()> {
             acceptance_criteria: criteria,
             priority,
             selection: selection.selection(true)?,
-            conversation_source: None,
         },
         WorkflowCliCommand::SetTaskWorkflow {
             task,
@@ -3592,6 +3634,87 @@ mod attach_input_tests {
             .to_string()
             .contains("1 MiB"));
         Ok(())
+    }
+
+    #[test]
+    fn workspace_switch_cli_binds_selection_and_both_journal_digests() {
+        let digest = "a".repeat(64);
+        let parse = |extra: &[&str]| {
+            Cli::try_parse_from(
+                [
+                    "agentpane",
+                    "service",
+                    "--data-dir",
+                    "/source",
+                    "--expected-instance-key",
+                    &digest,
+                    "switch-workspace",
+                    "/destination",
+                    "--create",
+                ]
+                .into_iter()
+                .chain(extra.iter().copied()),
+            )
+        };
+        let parsed = parse(&[
+            "--selection",
+            "explicit",
+            "--pending-sha256",
+            "absent",
+            "--forms-sha256",
+            &digest,
+        ])
+        .unwrap();
+        let Command::Service(args) = parsed.command else {
+            panic!("expected a service command");
+        };
+        assert!(
+            matches!(args.action, super::ServiceAction::SwitchWorkspace {
+            selection: crate::service::reset::Selection::Explicit, create: true, confirm: None,
+            pending_sha256: Some(pending), forms_sha256: Some(forms), ..
+        } if pending == "absent" && forms == digest)
+        );
+        assert!(parse(&["--pending-sha256", "absent"]).is_err());
+        assert!(parse(&["--forms-sha256", "absent"]).is_err());
+        assert!(parse(&["--selection", "automatic"]).is_err());
+        assert!(parse(&["--confirm", "absent"]).is_err());
+        assert!(parse(&["--confirm", &digest]).is_ok());
+    }
+
+    #[test]
+    fn workspace_switch_cli_accepts_the_full_recovery_and_consent_binding() {
+        let digest = "a".repeat(64);
+        let id = uuid::Uuid::new_v4().to_string();
+        let parse = |action: &str, operation: &str| {
+            Cli::try_parse_from([
+                "agentpane",
+                "service",
+                "--data-dir",
+                "/source",
+                "--expected-instance-key",
+                &digest,
+                "switch-workspace",
+                "/destination",
+                "--selection",
+                "default",
+                "--create",
+                "--pending-sha256",
+                "absent",
+                "--forms-sha256",
+                &digest,
+                "--action",
+                action,
+                "--operation-id",
+                operation,
+                "--confirm",
+                &digest,
+            ])
+        };
+        for action in ["delete", "retry", "cancel"] {
+            assert!(parse(action, &id).is_ok());
+        }
+        assert!(parse("delete", "invalid").is_err());
+        assert!(parse("unknown", &id).is_err());
     }
 
     #[test]

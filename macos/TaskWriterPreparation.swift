@@ -100,7 +100,7 @@ func writerPreparation(_ scope: PreparationScope,
             if !previous["guidance"].items.isEmpty && previous["base_revision"] != scope.project["base_revision"] {
                 return .blocked("The saved instructions refer to an older commit. Review those files before adding tests, or continue without a test.")
             }
-            changes.append("Keep the current instructions and add tests in a new revision. You may need to recheck conversations or agents that use older settings.")
+            changes.append("Keep the current instructions and add tests in a new revision. You may need to recheck agents that use older settings.")
         }
         if !commands.isEmpty {
             changes.append("Save these tests in the workspace root, with a 10 minute limit each. You’ll approve execution separately.\n" + commands.joined(separator: "\n"))

@@ -134,7 +134,7 @@ struct CompatibilityUpdates: View {
             // Opening Overview establishes a baseline. It must not cancel a local check.
             let firstRead = status.isNull
             let updated = firstRead ? (imported || online) :
-                ["sequence", "expired", "conversation_versions", "local_checks"].contains { next[$0] != status[$0] }
+                ["sequence", "expired", "local_checks"].contains { next[$0] != status[$0] }
             status = next
             if updated { changed() }
             if (imported || online) && next["problem"].isNull && !next["expired"].flag {
@@ -167,7 +167,6 @@ struct ProviderUpgrade: View {
     @Environment(\.studio) private var studio
     let installations: [J]
     let state: J
-    let conversationVersions: [String]?
     @State private var provider = "codex"
     @State private var proposals: [String: String] = [:]
 
@@ -181,7 +180,7 @@ struct ProviderUpgrade: View {
                 }
             }.pickerStyle(.segmented).labelsHidden()
             if let installation = installations.first(where: { $0["provider"].text == provider }) {
-                UpgradeCheck(installation: installation, state: state, conversationVersions: conversationVersions,
+                UpgradeCheck(installation: installation, state: state,
                              proposed: Binding(get: { proposals[provider] ?? "" }, set: { proposals[provider] = $0 }))
                     .id(provider)
             } else {
@@ -200,7 +199,6 @@ private struct UpgradeCheck: View {
     @Environment(\.studio) private var studio
     let installation: J
     let state: J
-    let conversationVersions: [String]?
     @Binding var proposed: String
     @State private var submitted: String?
 
@@ -222,16 +220,11 @@ private struct UpgradeCheck: View {
         if submitted == proposed {
             if let version = UpgradePreview.version(proposed, provider: provider) {
                 Divider()
-                Text(verbatim: UpgradePreview.advice(version, installation: installation,
-                                                     conversationVersions: conversationVersions))
+                Text(verbatim: UpgradePreview.advice(version, installation: installation))
                     .font(.headline).fixedSize(horizontal: false, vertical: true)
                 Text(verbatim: "Proposed · " + version).textSelection(.enabled)
                 Text("TRIP · \(UpgradePreview.status(version, versions: installation["trip_supported_versions"]))")
                 Text("Single agent · \(UpgradePreview.status(version, versions: installation["writer_supported_versions"]))")
-                if provider == "codex" {
-                    let chat = ConversationSupport.status(provider: provider, version: version, versions: conversationVersions)
-                    Text(verbatim: "Chat · " + chat)
-                }
                 let projects = UpgradePreview.projects(state, provider: provider)
                 if !projects.isEmpty {
                     StudioDisclosure("Projects using this tool (\(projects.count))") {
@@ -243,10 +236,6 @@ private struct UpgradeCheck: View {
                 }
                 if version != installed {
                     Text("After updating, check the tool again. Review affected teams in Project setup.")
-                        .font(.callout).foregroundColor(studio.muted)
-                }
-                if provider == "codex" {
-                    Text("Chat profiles are separate. Review them in Chat before changing versions. A saved session may no longer resume.")
                         .font(.callout).foregroundColor(studio.muted)
                 }
             } else {
@@ -290,7 +279,7 @@ enum UpgradePreview {
             : "Not checked yet. AgentPane can test the installed version on this Mac."
     }
 
-    static func advice(_ version: String, installation: J, conversationVersions: [String]?) -> String {
+    static func advice(_ version: String, installation: J) -> String {
         let installed = installation["executable_version"].text
         if installed == version { return "You already have this version." }
         let trip = installation["trip_supported_versions"].items
@@ -301,9 +290,7 @@ enum UpgradePreview {
         let proposed = J.string(version)
         let current = J.string(installed)
         let losesMode = (trip.contains(current) && !trip.contains(proposed)) ||
-            (writer.contains(current) && !writer.contains(proposed)) ||
-            (installation["provider"] == "codex" && conversationVersions?.contains(installed) == true
-                && conversationVersions?.contains(version) == false)
+            (writer.contains(current) && !writer.contains(proposed))
         if losesMode { return "Keep your current tool until active tasks finish. Some features need another check after updating." }
         if !trip.contains(proposed) && !writer.contains(proposed) {
             return "This release needs local checks for both coding modes."

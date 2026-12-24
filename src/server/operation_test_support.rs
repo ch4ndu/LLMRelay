@@ -360,6 +360,11 @@ fn require_browser(state: &WebState, headers: &HeaderMap) -> std::result::Result
         );
         return Err(response);
     }
+    let raw = headers.get(protocol::HTTP_HEADER).map_or(&[][..], HeaderValue::as_bytes);
+    if let Err(error) = protocol::parse_declaration(raw, ClientKind::Browser) {
+        let body = serde_json::json!({"error":error.guidance, "protocol_error":error});
+        return Err((StatusCode::CONFLICT, Json(body)).into_response());
+    }
     Ok(())
 }
 

@@ -1,4 +1,4 @@
--- AgentPane database schema 1. The service creates it in a single transaction.
+-- AgentPane database schema 2. The service creates it in a single transaction.
 
 -- Projects, tasks and workspaces
 
@@ -1187,18 +1187,15 @@ CREATE TABLE sessions (
     setup_permit_id TEXT,
     interrupt_requested_at TEXT,
     provider_validation_invocation_id TEXT REFERENCES provider_validation_invocations(id),
-    conversation_id TEXT REFERENCES conversations(id),
     schedule_occurrence_id TEXT REFERENCES recipe_schedule_fires(id),
     schedule_authorization_id TEXT REFERENCES recipe_schedule_authorizations(id),
-    CHECK((role_generation_id IS NOT NULL)+(provider_validation_invocation_id IS NOT NULL)+(conversation_id IS NOT NULL)=1)
+    CHECK((role_generation_id IS NOT NULL)+(provider_validation_invocation_id IS NOT NULL)=1)
 );
 CREATE INDEX sessions_launch_state_idx ON sessions(status,launch_state);
 CREATE INDEX sessions_interrupt_requested_deadline ON sessions(status,interrupt_requested_at)
     WHERE status='interrupt_requested' AND interrupt_requested_at IS NOT NULL;
 CREATE UNIQUE INDEX sessions_one_per_validation_invocation ON sessions(provider_validation_invocation_id)
     WHERE provider_validation_invocation_id IS NOT NULL;
-CREATE UNIQUE INDEX sessions_one_live_conversation ON sessions(conversation_id)
-    WHERE conversation_id IS NOT NULL AND status IN ('launch_reserved','running','interrupt_requested','recovery_required');
 CREATE INDEX sessions_schedule_occurrence ON sessions(schedule_occurrence_id) WHERE schedule_occurrence_id IS NOT NULL;
 CREATE INDEX sessions_role_generation ON sessions(role_generation_id);
 
@@ -1773,111 +1770,6 @@ CREATE TABLE single_agent_admission_challenges (
     updated_at TEXT NOT NULL
 );
 
--- Conversation state
-
-CREATE TABLE conversation_runtime (
-    singleton INTEGER PRIMARY KEY CHECK(singleton=1),
-    restore_epoch TEXT NOT NULL
-);
-
-CREATE TABLE conversation_profiles (
-    id TEXT PRIMARY KEY,
-    project_id TEXT NOT NULL REFERENCES projects(id),
-    execution_config_revision_id TEXT NOT NULL REFERENCES execution_config_revisions(id),
-    profile_json TEXT NOT NULL CHECK(json_valid(profile_json)),
-    profile_hash TEXT NOT NULL,
-    created_at TEXT NOT NULL
-);
-
-CREATE TABLE conversation_admissions (
-    id TEXT PRIMARY KEY,
-    profile_revision_id TEXT NOT NULL REFERENCES conversation_profiles(id),
-    identity_json TEXT NOT NULL CHECK(json_valid(identity_json)),
-    identity_hash TEXT NOT NULL,
-    state TEXT NOT NULL CHECK(state IN ('prepared','probing','proven','active','invalidated','unknown')),
-    probe_invocation_id TEXT REFERENCES provider_validation_invocations(id),
-    evidence_hash TEXT,
-    created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
-);
-
-CREATE TABLE conversations (
-    id TEXT PRIMARY KEY,
-    project_id TEXT NOT NULL REFERENCES projects(id),
-    admission_id TEXT NOT NULL REFERENCES conversation_admissions(id),
-    identity_json TEXT NOT NULL CHECK(json_valid(identity_json)),
-    identity_hash TEXT NOT NULL,
-    generation TEXT NOT NULL,
-    native_thread_id TEXT,
-    binding_valid INTEGER NOT NULL DEFAULT 1 CHECK(binding_valid IN (0,1)),
-    state TEXT NOT NULL CHECK(state IN ('reserved','starting','idle','running','stopping','recovery_required','history_only')),
-    active_turn_id TEXT,
-    created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
-);
-
-CREATE TABLE conversation_reservations (
-    conversation_id TEXT PRIMARY KEY REFERENCES conversations(id),
-    session_id TEXT NOT NULL UNIQUE REFERENCES sessions(id),
-    repository_identity TEXT NOT NULL,
-    state TEXT NOT NULL CHECK(state IN ('reserved','running','stopping','unknown','released')),
-    created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
-);
-CREATE UNIQUE INDEX conversation_repository_exclusive ON conversation_reservations(repository_identity)
-    WHERE state!='released';
-
-CREATE TABLE conversation_operations (
-    operation_id TEXT PRIMARY KEY,
-    actor_key TEXT NOT NULL CHECK(actor_key='human_control'),
-    request_hash TEXT NOT NULL,
-    kind TEXT NOT NULL,
-    conversation_id TEXT REFERENCES conversations(id),
-    generation TEXT,
-    native_thread_id TEXT,
-    native_turn_id TEXT,
-    state TEXT NOT NULL CHECK(state IN ('reserved','sending','bound','completed','failed','unknown')),
-    input_json TEXT NOT NULL CHECK(json_valid(input_json)),
-    result_json TEXT NOT NULL DEFAULT '{}' CHECK(json_valid(result_json)),
-    created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
-);
-
-CREATE TABLE conversation_events (
-    conversation_id TEXT NOT NULL REFERENCES conversations(id),
-    sequence INTEGER NOT NULL CHECK(sequence>0),
-    generation TEXT NOT NULL,
-    native_thread_id TEXT,
-    native_turn_id TEXT,
-    operation_id TEXT REFERENCES conversation_operations(operation_id),
-    kind TEXT NOT NULL,
-    payload_json TEXT NOT NULL CHECK(json_valid(payload_json)),
-    observed_at TEXT NOT NULL,
-    PRIMARY KEY(conversation_id,sequence)
-);
-CREATE INDEX conversation_events_turn
-ON conversation_events(conversation_id,generation,native_thread_id,native_turn_id,kind,sequence);
-
-CREATE TABLE conversation_requests (
-    conversation_id TEXT NOT NULL REFERENCES conversations(id),
-    generation TEXT NOT NULL,
-    native_thread_id TEXT NOT NULL,
-    native_turn_id TEXT NOT NULL,
-    request_id TEXT NOT NULL,
-    method TEXT NOT NULL,
-    state TEXT NOT NULL CHECK(state IN ('denied','expired','acknowledged')),
-    created_at TEXT NOT NULL,
-    PRIMARY KEY(conversation_id,generation,request_id)
-);
-CREATE INDEX conversation_requests_recent
-ON conversation_requests(conversation_id,created_at DESC,generation,request_id);
-
-CREATE TABLE task_conversation_sources (
-    task_id TEXT PRIMARY KEY REFERENCES tasks(id),
-    bundle_json TEXT NOT NULL CHECK(json_valid(bundle_json)),
-    bundle_hash TEXT NOT NULL
-);
-
 -- Recipes and schedules
 
 CREATE TABLE task_recipes (
@@ -2162,12 +2054,10 @@ CREATE TABLE knowledge_operation_receipts (
 CREATE TABLE knowledge_manifests (
     id TEXT PRIMARY KEY,
     project_id TEXT NOT NULL REFERENCES projects(id),
-    attempt_id TEXT UNIQUE REFERENCES attempts(id),
-    conversation_operation_id TEXT UNIQUE REFERENCES conversation_operations(operation_id),
+    attempt_id TEXT NOT NULL UNIQUE REFERENCES attempts(id),
     manifest_json TEXT NOT NULL CHECK(json_valid(manifest_json)),
     manifest_hash TEXT NOT NULL,
-    created_at TEXT NOT NULL,
-    CHECK((attempt_id IS NOT NULL) != (conversation_operation_id IS NOT NULL))
+    created_at TEXT NOT NULL
 );
 
 CREATE TABLE knowledge_manifest_items (
@@ -2459,7 +2349,6 @@ VALUES (1, 1, 0, strftime('%Y-%m-%dT%H:%M:%fZ','now'));
 
 INSERT INTO state_revision(singleton, revision) VALUES (1, 0);
 
-INSERT INTO conversation_runtime(singleton, restore_epoch) VALUES (1, lower(hex(randomblob(16))));
 
 -- Each visible row change advances the service revision inside the same transaction.
 -- Update predicates omit liveness fields to avoid refreshing the UI on every heartbeat.
@@ -2492,10 +2381,6 @@ BEGIN UPDATE state_revision SET revision = revision + 1; END;
 
 CREATE TRIGGER state_revision_tasks_delete AFTER DELETE ON tasks
 BEGIN UPDATE state_revision SET revision = revision + 1; END;
-
-CREATE TRIGGER task_conversation_source_task_delete BEFORE DELETE ON tasks
-WHEN EXISTS(SELECT 1 FROM task_conversation_sources WHERE task_id=OLD.id)
-BEGIN SELECT RAISE(ABORT,'This task has frozen conversation sources and cannot be deleted. Keep its source history; archive it when the task workflow permits.'); END;
 
 CREATE TRIGGER state_revision_tasks_update AFTER UPDATE ON tasks
 WHEN OLD.id IS NOT NEW.id OR OLD.project_id IS NOT NEW.project_id OR OLD.title IS NOT NEW.title
@@ -2592,28 +2477,16 @@ BEGIN UPDATE state_revision SET revision = revision + 1; END;
 CREATE TRIGGER state_revision_claims_delete AFTER DELETE ON claims
 BEGIN UPDATE state_revision SET revision = revision + 1; END;
 
-CREATE TRIGGER claims_conversation_admission BEFORE INSERT ON claims
+CREATE TRIGGER claims_task_admission BEFORE INSERT ON claims
 WHEN NEW.state IN ('reserved','launching','running','unknown','stopping')
-BEGIN
-    SELECT CASE WHEN EXISTS(SELECT 1 FROM conversation_reservations
-        WHERE repository_identity=NEW.repository_identity AND state!='released')
-        THEN RAISE(ABORT,'repository is reserved by a conversation') END;
-    SELECT CASE WHEN (SELECT COUNT(*) FROM claims WHERE state IN ('reserved','launching','running','unknown','stopping'))
-        +(SELECT COUNT(*) FROM conversation_reservations WHERE state!='released')>=2
-        THEN RAISE(ABORT,'global active-work limit reached') END;
-END;
+ AND (SELECT COUNT(*) FROM claims WHERE state IN ('reserved','launching','running','unknown','stopping'))>=2
+BEGIN SELECT RAISE(ABORT,'global active-work limit reached'); END;
 
-CREATE TRIGGER claims_conversation_readmission BEFORE UPDATE OF state ON claims
+CREATE TRIGGER claims_task_readmission BEFORE UPDATE OF state ON claims
 WHEN NEW.state IN ('reserved','launching','running','unknown','stopping')
  AND OLD.state NOT IN ('reserved','launching','running','unknown','stopping')
-BEGIN
-    SELECT CASE WHEN EXISTS(SELECT 1 FROM conversation_reservations
-        WHERE repository_identity=NEW.repository_identity AND state!='released')
-        THEN RAISE(ABORT,'repository is reserved by a conversation') END;
-    SELECT CASE WHEN (SELECT COUNT(*) FROM claims WHERE state IN ('reserved','launching','running','unknown','stopping'))
-        +(SELECT COUNT(*) FROM conversation_reservations WHERE state!='released')>=2
-        THEN RAISE(ABORT,'global active-work limit reached') END;
-END;
+ AND (SELECT COUNT(*) FROM claims WHERE state IN ('reserved','launching','running','unknown','stopping'))>=2
+BEGIN SELECT RAISE(ABORT,'global active-work limit reached'); END;
 
 CREATE TRIGGER state_revision_claims_update AFTER UPDATE ON claims
 WHEN (OLD.id,OLD.task_id,OLD.attempt_id,OLD.repository_identity,
@@ -3725,7 +3598,6 @@ WHEN OLD.id IS NOT NEW.id OR OLD.role_generation_id IS NOT NEW.role_generation_i
   OR OLD.lane_id IS NOT NEW.lane_id OR OLD.setup_permit_id IS NOT NEW.setup_permit_id
   OR OLD.interrupt_requested_at IS NOT NEW.interrupt_requested_at
   OR OLD.provider_validation_invocation_id IS NOT NEW.provider_validation_invocation_id
-  OR OLD.conversation_id IS NOT NEW.conversation_id
   OR OLD.schedule_occurrence_id IS NOT NEW.schedule_occurrence_id
   OR OLD.schedule_authorization_id IS NOT NEW.schedule_authorization_id
 BEGIN UPDATE state_revision SET revision=revision+1; END;
@@ -4181,63 +4053,6 @@ WHEN (OLD.task_id, OLD.admission_id, OLD.purpose, OLD.nonce, OLD.answer_hash, OL
 IS NOT (NEW.task_id, NEW.admission_id, NEW.purpose, NEW.nonce, NEW.answer_hash, NEW.first_session_id,
       NEW.first_native_session_id, NEW.first_result_id, NEW.final_result_id, NEW.state, NEW.created_at,
       NEW.updated_at)
-BEGIN UPDATE state_revision SET revision=revision+1; END;
-
-CREATE TRIGGER conversation_profile_immutable BEFORE UPDATE ON conversation_profiles
-BEGIN SELECT RAISE(ABORT,'conversation profile revisions are immutable'); END;
-
-CREATE TRIGGER state_revision_conversation_admissions_update AFTER UPDATE ON conversation_admissions
-BEGIN UPDATE state_revision SET revision=revision+1; END;
-
-CREATE TRIGGER state_revision_conversations_insert AFTER INSERT ON conversations
-BEGIN UPDATE state_revision SET revision=revision+1; END;
-
-CREATE TRIGGER state_revision_conversations_update AFTER UPDATE ON conversations
-BEGIN UPDATE state_revision SET revision=revision+1; END;
-
-CREATE TRIGGER conversation_task_admission BEFORE INSERT ON conversation_reservations
-WHEN NEW.state!='released'
-BEGIN
-    SELECT CASE WHEN EXISTS(SELECT 1 FROM claims WHERE repository_identity=NEW.repository_identity
-        AND state IN ('reserved','launching','running','unknown','stopping'))
-        THEN RAISE(ABORT,'repository is reserved by a task') END;
-    SELECT CASE WHEN (SELECT COUNT(*) FROM claims WHERE state IN ('reserved','launching','running','unknown','stopping'))
-        +(SELECT COUNT(*) FROM conversation_reservations WHERE state!='released')>=2
-        THEN RAISE(ABORT,'global active-work limit reached') END;
-END;
-
-CREATE TRIGGER delivery_conversation BEFORE INSERT ON conversation_reservations
-WHEN NEW.state!='released'
- AND EXISTS(SELECT 1 FROM operation_receipts WHERE actor_key=NEW.repository_identity AND operation_kind='taskdeck_delivery_pending')
-BEGIN SELECT RAISE(ABORT,'finish applying or undoing the saved result first'); END;
-
-CREATE TRIGGER delivery_conversation_resume BEFORE UPDATE OF state,repository_identity ON conversation_reservations
-WHEN NEW.state!='released'
- AND EXISTS(SELECT 1 FROM operation_receipts WHERE actor_key=NEW.repository_identity AND operation_kind='taskdeck_delivery_pending')
-BEGIN SELECT RAISE(ABORT,'finish applying or undoing the saved result first'); END;
-
-CREATE TRIGGER state_revision_conversation_operations_insert AFTER INSERT ON conversation_operations
-BEGIN UPDATE state_revision SET revision=revision+1; END;
-
-CREATE TRIGGER state_revision_conversation_operations_update AFTER UPDATE ON conversation_operations
-BEGIN UPDATE state_revision SET revision=revision+1; END;
-
-CREATE TRIGGER state_revision_conversation_events_insert AFTER INSERT ON conversation_events
-BEGIN UPDATE state_revision SET revision=revision+1; END;
-
-CREATE TRIGGER state_revision_conversation_requests_insert AFTER INSERT ON conversation_requests
-BEGIN UPDATE state_revision SET revision=revision+1; END;
-
-CREATE TRIGGER state_revision_conversation_requests_update AFTER UPDATE ON conversation_requests
-BEGIN UPDATE state_revision SET revision=revision+1; END;
-
-CREATE TRIGGER task_conversation_source_immutable_update BEFORE UPDATE ON task_conversation_sources
-BEGIN SELECT RAISE(ABORT,'task conversation sources are immutable'); END;
-
-CREATE TRIGGER task_conversation_source_immutable_delete BEFORE DELETE ON task_conversation_sources
-BEGIN SELECT RAISE(ABORT,'task conversation sources are immutable'); END;
-
-CREATE TRIGGER state_revision_task_conversation_sources_insert AFTER INSERT ON task_conversation_sources
 BEGIN UPDATE state_revision SET revision=revision+1; END;
 
 CREATE TRIGGER state_revision_task_recipes_insert AFTER INSERT ON task_recipes
@@ -4782,7 +4597,7 @@ BEGIN UPDATE state_revision SET revision=revision+1; END;
 
 CREATE TRIGGER knowledge_manifest_immutable_update BEFORE UPDATE ON knowledge_manifests
 WHEN OLD.id IS NOT NEW.id OR OLD.project_id IS NOT NEW.project_id
- OR OLD.attempt_id IS NOT NEW.attempt_id OR OLD.conversation_operation_id IS NOT NEW.conversation_operation_id
+ OR OLD.attempt_id IS NOT NEW.attempt_id
  OR OLD.manifest_json IS NOT NEW.manifest_json OR OLD.manifest_hash IS NOT NEW.manifest_hash
  OR OLD.created_at IS NOT NEW.created_at
 BEGIN SELECT RAISE(ABORT,'knowledge manifests are immutable'); END;

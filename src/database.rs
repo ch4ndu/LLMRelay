@@ -150,6 +150,10 @@ pub struct InstanceLock {
 }
 
 impl InstanceLock {
+    pub(crate) fn validate(&self, paths: &InstancePaths) -> Result<()> {
+        validate_lock_file(&self.file, &paths.lock_file)
+    }
+
     pub fn acquire(paths: &InstancePaths) -> Result<Self> {
         Self::try_acquire(paths)?
             .with_context(|| format!("another AgentPane instance owns {}", paths.root.display()))
@@ -219,7 +223,6 @@ struct BackupManifest {
     // Backups without a source identity are never pruned automatically.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     source_instance: Option<String>,
-    conversation_restore_epoch: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]
@@ -330,6 +333,8 @@ pub(crate) fn open_service_locked(paths: &InstancePaths, lock: &InstanceLock) ->
 }
 
 pub fn backup(paths: &InstancePaths, configured: Option<&Path>) -> Result<serde_json::Value> {
+    validate_live_database_family(paths)?;
+    crate::store::reject_incompatible_header(&paths.database)?;
     paths.create()?;
     let _lock = InstanceLock::acquire(paths)?;
     recover_interrupted_restore_locked(paths)?;
@@ -348,7 +353,9 @@ pub fn backup(paths: &InstancePaths, configured: Option<&Path>) -> Result<serde_
     drop(transaction);
     drop(connection);
     drop(source);
-    finalize_backup(&destination, copied, &source_instance, None)?.require_complete()
+    let backup = finalize_backup(&destination, copied, &source_instance, None)?;
+    crate::service::ownership::remember_backup(paths, &backup.snapshot);
+    backup.require_complete()
 }
 
 pub(crate) fn validate_online_backup_destination(
@@ -392,12 +399,14 @@ pub(crate) fn backup_online(
     drop(transaction);
     drop(connection);
     drop(source);
-    finalize_backup(destination, copied, &source_instance, Some(control))
+    let backup = finalize_backup(destination, copied, &source_instance, Some(control))?;
+    crate::service::ownership::remember_backup(paths, &backup.snapshot);
+    Ok(backup)
 }
 
 // The canonical instance root, not a database or boot identity, defines the
 // retention domain so restarts and restores keep it while relocations start anew.
-fn backup_source_instance(paths: &InstancePaths) -> Result<String> {
+pub(crate) fn backup_source_instance(paths: &InstancePaths) -> Result<String> {
     let root = resolve_missing(&paths.root).context("resolve canonical instance root")?;
     let mut digest = Sha256::new();
     digest.update(b"agentpane-backup-source-instance-v1\0");
@@ -506,12 +515,6 @@ fn finalize_backup(
             integrity_check: integrity,
             foreign_key_violations: foreign_keys,
             source_instance: Some(source_instance.to_owned()),
-            // Published snapshots must remain sidecar-free for ownership classification.
-            conversation_restore_epoch: open_sqlite_for_verification(&database)?.query_row(
-                "SELECT restore_epoch FROM conversation_runtime WHERE singleton=1",
-                [],
-                |row| row.get(0),
-            )?,
         };
         write_private_json(&staging.join("manifest.json"), &manifest)?;
         sync_directory(&staging)?;
@@ -608,6 +611,8 @@ pub fn verify(backup: &Path) -> Result<serde_json::Value> {
 }
 
 pub fn restore(paths: &InstancePaths, backup: &Path) -> Result<serde_json::Value> {
+    validate_live_database_family(paths)?;
+    crate::store::reject_incompatible_header(&paths.database)?;
     paths.create()?;
     let _lock = InstanceLock::acquire(paths)?;
     if let Some(previous) = read_journal(paths)? {
@@ -1154,7 +1159,7 @@ fn establish_restore_hold(paths: &InstancePaths, journal: &RestoreJournal) -> Re
            AND json_extract(detail_json,'$.kind') IN (
              'database_restore_session','database_restore_check',
              'database_restore_claim','database_restore_freeze','database_restore_preparation',
-             'database_restore_conversation','database_restore_provider_validation')
+             'database_restore_provider_validation')
            AND COALESCE(json_extract(detail_json,'$.operation_id'),'')!=?3",
         rusqlite::params![now, HOLD_ID, journal.operation_id],
     )?;
@@ -1422,48 +1427,6 @@ fn establish_restore_hold(paths: &InstancePaths, journal: &RestoreJournal) -> Re
     tx.execute("UPDATE provider_validation_invocations SET state='delivery_unknown',failure_reason='database restore cannot show whether this provider check ran; check the provider before validating again',updated_at=?1 WHERE state IN ('reserved','running','cancel_requested')", [&now])?;
     crate::store::finish_settled_provider_batches_in(&tx, &now)?;
     tx.execute("UPDATE history_pane_views SET state='unknown',failure_reason='database restore cannot show whether this history pane opened; check cmux before opening another history pane',updated_at=?1 WHERE state='reserved'", [&now])?;
-    tx.execute(
-        "INSERT OR IGNORE INTO recovery_records(id,session_id,attempt_id,state,
-             process_identity_json,detail_json,created_at,updated_at)
-         SELECT ?1||':conversation:'||s.id,s.id,NULL,'attention_required',
-             s.process_identity_json,json_object('kind','database_restore_conversation',
-                 'operation_id',?1,'automatic_signal',0),?2,?2
-         FROM sessions s JOIN conversation_reservations r ON r.session_id=s.id
-         WHERE r.state!='released'",
-        rusqlite::params![journal.operation_id, now],
-    )?;
-    tx.execute(
-        "UPDATE conversation_runtime SET restore_epoch=lower(hex(randomblob(16))) WHERE singleton=1",
-        [],
-    )?;
-    tx.execute(
-        "UPDATE conversations SET binding_valid=0,state='history_only',updated_at=?1",
-        [&now],
-    )?;
-    tx.execute(
-        "UPDATE conversation_admissions SET state='invalidated',updated_at=?1",
-        [&now],
-    )?;
-    tx.execute(
-        "UPDATE conversation_operations SET state='unknown',updated_at=?1
-         WHERE state IN ('reserved','sending','bound')",
-        [&now],
-    )?;
-    tx.execute(
-        "UPDATE conversation_requests SET state='expired' WHERE state='denied'",
-        [],
-    )?;
-    tx.execute(
-        "UPDATE conversation_reservations SET state='unknown',updated_at=?1 WHERE state!='released'",
-        [&now],
-    )?;
-    tx.execute(
-        "UPDATE sessions SET status='recovery_required',
-         launch_error='Restored conversation history cannot authorize signalling or resuming its old native process.',
-         desired_running=0,updated_at=?1 WHERE conversation_id IS NOT NULL
-         AND status IN ('launch_reserved','launching','running','interrupt_requested','recovery_required')",
-        [&now],
-    )?;
     crate::knowledge::invalidate_restored_observations_in(&tx, &journal.operation_id)?;
     // Restoring cannot restore knowledge of external delivery or candidate
     // bytes. Preserve every spent reservation and repair receipt.
@@ -1822,6 +1785,26 @@ fn manifest_path(backup: &Path) -> Result<PathBuf> {
     }
 }
 
+pub(crate) fn default_backup_root(paths: &InstancePaths) -> Result<PathBuf> {
+    let parent = paths.root.parent().context("instance root has no parent")?;
+    let name = paths
+        .root
+        .file_name()
+        .context("instance root has no directory name")?;
+    Ok(parent.join(format!("{}.backups", name.to_string_lossy())))
+}
+
+pub(crate) fn backup_matches_source(bytes: &[u8], source: &str, size: u64) -> Result<bool> {
+    let manifest: BackupManifest = serde_json::from_slice(bytes)?;
+    Ok(manifest.schema == MANIFEST_SCHEMA
+        && matches!(manifest.sqlite_schema_version, 1 | CURRENT_SCHEMA_VERSION)
+        && manifest.source_instance.as_deref() == Some(source)
+        && manifest.database_file == "database.sqlite3"
+        && manifest.database_bytes == size
+        && manifest.integrity_check == "ok"
+        && manifest.foreign_key_violations == 0)
+}
+
 fn backup_root(paths: &InstancePaths, configured: Option<&Path>) -> Result<PathBuf> {
     if let Some(configured) = configured {
         if !configured.is_absolute() {
@@ -1829,12 +1812,7 @@ fn backup_root(paths: &InstancePaths, configured: Option<&Path>) -> Result<PathB
         }
         return resolve_missing(configured);
     }
-    let parent = paths.root.parent().context("instance root has no parent")?;
-    let name = paths
-        .root
-        .file_name()
-        .context("instance root has no directory name")?;
-    resolve_missing(&parent.join(format!("{}.backups", name.to_string_lossy())))
+    resolve_missing(&default_backup_root(paths)?)
 }
 
 fn validate_backup_instance_overlap(paths: &InstancePaths, destination: &Path) -> Result<()> {

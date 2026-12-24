@@ -79,9 +79,6 @@ enum WebOperation {
     RecipeScheduleExecutionPreview {
         request: crate::domain::RecipeSchedulePreviewRequest,
     },
-    Conversation {
-        operation: crate::providers::codex_app_server::ConversationOperation,
-    },
     SchedulerRunOnce,
     SnapshotFreeze {
         attempt_id: String,
@@ -258,7 +255,6 @@ impl WebOperation {
             Self::RecipeScheduleExecutionPreview { .. } => {
                 Some(protocol::SCHEDULE_EXECUTION_AUTHORIZATION_FEATURE)
             }
-            Self::Conversation { .. } => Some(protocol::CONVERSATION_FEATURE),
             Self::Workflow { command } => Some(if command.uses_single_agent_presets() {
                 protocol::SINGLE_AGENT_PRESETS_FEATURE
             } else {
@@ -300,6 +296,7 @@ impl WebOperation {
 }
 
 struct ScheduledBackup {
+    join_failed: bool,
     interval: Duration,
     destination: PathBuf,
     next_due: Instant,
@@ -359,10 +356,13 @@ impl ScheduledBackup {
         if let Some(worker) = self.worker.take() {
             let (finished, result) = match worker.await {
                 Ok(result) => result,
-                Err(error) => (
-                    Instant::now(),
-                    Err(anyhow!("scheduled backup worker failed: {error}")),
-                ),
+                Err(error) => {
+                    self.join_failed = true;
+                    (
+                        Instant::now(),
+                        Err(anyhow!("scheduled backup worker failed: {error}")),
+                    )
+                }
             };
             self.next_due = finished + self.interval;
             record_backup_outcome(app, result);
@@ -459,11 +459,14 @@ pub(crate) async fn serve(paths: InstancePaths, backup_options: BackupOptions) -
     let owned = paths.clone();
     let (lock, backup_options) = tokio::task::spawn_blocking(move || -> Result<_> {
         backup_options.resolve(&owned)?;
+        if owned.database.try_exists()? {
+            crate::service::shutdown::preflight(&owned)?;
+        }
         owned.create()?;
         Ok((Arc::new(InstanceLock::acquire(&owned)?), backup_options))
     })
     .await??;
-    serve_locked(paths, backup_options, lock).await
+    serve_locked(paths, backup_options, lock, None).await
 }
 
 fn bind_local_sockets(app: &Application) -> Result<(UnixListener, UnixListener)> {
@@ -476,18 +479,34 @@ pub(crate) async fn serve_locked(
     paths: InstancePaths,
     backup_options: BackupOptions,
     lock: Arc<InstanceLock>,
+    generation: Option<String>,
 ) -> Result<()> {
     let startup_paths = paths.clone();
     let startup_lock = lock.clone();
-    let (app, backup_configuration) = tokio::task::spawn_blocking(move || -> Result<_> {
+    let (app, backup_configuration, activation) = tokio::task::spawn_blocking(move || -> Result<_> {
     let paths = startup_paths;
     let lock = startup_lock;
     let backup_configuration = backup_options.resolve(&paths)?;
     crate::database::recover_interrupted_restore_locked(&paths)?;
     crate::database::validate_live_database_family(&paths)?;
-    let store = crate::database::open_service_locked(&paths, &lock)?;
+    let new_database = !paths.database.try_exists()?;
+    crate::service::shutdown::preflight(&paths)?;
+    let store = if new_database {
+        lock.validate(&paths)?;
+        Store::create_service(&paths.database)?
+    } else {
+        crate::database::open_service_locked(&paths, &lock)?
+    };
     let executable = std::env::current_exe().context("resolve AgentPane service executable")?;
     let app = Application::new(paths.clone(), store, executable)?;
+    let activation = if cfg!(target_os = "macos") {
+        let home = crate::service::owner_identity()?.0;
+        Some(crate::service::shutdown::activate(
+            &home, &paths, app.service_boot_id(), generation, new_database,
+        )?)
+    } else {
+        None
+    };
     let restore_held = crate::database::hold_active(&app.store)?;
     let retired_cmux_presentations = app
         .store
@@ -544,7 +563,7 @@ pub(crate) async fn serve_locked(
         None,
         serde_json::json!({"enabled":backup_configuration.is_some(),"interval_hours":backup_options.every_hours,"destination":backup_configuration.as_ref().map(|(_, path)|path)}),
     );
-    Ok((app, backup_configuration))
+    Ok((app, backup_configuration, activation))
     }).await??;
     let endpoint_app = app.clone();
     let (control_listener, role_listener) =
@@ -604,7 +623,7 @@ pub(crate) async fn serve_locked(
     let role_app = app.clone();
     let role_tx = shutdown_tx.clone();
     let role_failure = failure_tx.clone();
-    tokio::spawn(async move {
+    let role_task = tokio::spawn(async move {
         if let Err(error) =
             crate::task_cli::serve_bound(role_app, role_listener, role_tx.subscribe()).await
         {
@@ -628,6 +647,7 @@ pub(crate) async fn serve_locked(
     let coordinator_cancelled = Arc::clone(&backup_cancelled);
     let mut scheduled_backup =
         backup_configuration.map(|(interval, destination)| ScheduledBackup {
+            join_failed: false,
             interval,
             destination,
             next_due: Instant::now() + interval,
@@ -635,6 +655,7 @@ pub(crate) async fn serve_locked(
             cancelled: coordinator_cancelled.clone(),
         });
     let coordinator_task = tokio::spawn(async move {
+        let mut worker_error = None;
         let service_started_at = chrono::Utc::now();
         if let Some(catalog) = coordinator_app
             .store
@@ -650,6 +671,7 @@ pub(crate) async fn serve_locked(
             .await
             {
                 tracing::warn!(%error, "Unable to restore local provider checks");
+                worker_error = Some(format!("catalog check worker failed: {error}"));
             }
         }
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
@@ -716,6 +738,7 @@ pub(crate) async fn serve_locked(
                         }
                         Err(error) => {
                             tracing::error!(error=%error, "coordinator worker failed; retaining ownership while drain reconciles");
+                            worker_error = Some(format!("coordinator worker failed: {error}"));
                             coordinator_app.request_drain();
                         }
                     }
@@ -726,7 +749,11 @@ pub(crate) async fn serve_locked(
         coordinator_cancelled.store(true, AtomicOrdering::SeqCst);
         if let Some(backup) = &mut scheduled_backup {
             backup.finish(&coordinator_app).await;
+            if backup.join_failed {
+                worker_error = Some("scheduled backup worker did not finish normally".into());
+            }
         }
+        worker_error
     });
 
     println!("AgentPane ready. Open AgentPane.app or use agentpane status.");
@@ -756,28 +783,39 @@ pub(crate) async fn serve_locked(
 
     backup_cancelled.store(true, AtomicOrdering::SeqCst);
     let _ = shutdown_tx.send(true);
-    if let Some(task) = automatic {
-        let _ = task.await;
-    }
+    let automatic_error = if let Some(task) = automatic {
+        task.await
+            .err()
+            .map(|error| format!("catalog worker failed: {error}"))
+    } else {
+        None
+    };
     let shutdown_error = match shutdown_owner.await {
-        Ok(Ok(())) => None,
+        Ok(Ok(true)) => None,
+        Ok(Ok(false)) => Some("shutdown ended without a confirmed drain".to_owned()),
         Ok(Err(error)) => Some(format!("shutdown owner failed: {error:#}")),
         Err(error) => Some(format!("shutdown owner task failed: {error}")),
     };
     let coordinator_error = coordinator_task
         .await
-        .err()
-        .map(|error| format!("coordinator loop failed: {error}"));
-    let control_error = control_task
+        .unwrap_or_else(|error| Some(format!("coordinator loop failed: {error}")));
+    let role_error = role_task
         .await
         .err()
-        .map(|error| format!("control listener task failed: {error}"));
+        .map(|error| format!("role listener task failed: {error}"));
+    let control_error = match tokio::time::timeout(Duration::from_secs(6), control_task).await {
+        Ok(Ok(())) => None,
+        Ok(Err(error)) => Some(format!("control listener task failed: {error}")),
+        Err(_) => Some("Control connections did not close before the deadline.".into()),
+    };
 
     let listener_failure = failure_tx
         .borrow()
         .clone()
         .or(shutdown_error)
         .or(coordinator_error)
+        .or(automatic_error)
+        .or(role_error)
         .or(control_error);
     let final_record = InstanceRecord {
         status: if listener_failure.is_some() {
@@ -788,8 +826,17 @@ pub(crate) async fn serve_locked(
         ..record
     };
     let final_path = paths.instance_file.clone();
-    tokio::task::spawn_blocking(move || {
-        atomic_write(&final_path, &serde_json::to_vec_pretty(&final_record)?)
+    let healthy = listener_failure.is_none();
+    let closing = Arc::clone(&lock);
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        let data = serde_json::to_vec_pretty(&final_record)?;
+        atomic_write(&final_path, &data)?;
+        if let Some(activation) = activation.filter(|_| healthy) {
+            if let Err(error) = crate::service::shutdown::finish(activation, app, &closing, &data) {
+                tracing::warn!(%error, "Shutdown evidence is incomplete. Workspace changes are on hold.");
+            }
+        }
+        Ok(())
     })
     .await??;
     drop(lock);
@@ -806,7 +853,7 @@ async fn shutdown_owner(
     mut interrupt: tokio::signal::unix::Signal,
     mut terminate: tokio::signal::unix::Signal,
     observation: Arc<tokio::sync::Notify>,
-) -> Result<()> {
+) -> Result<bool> {
     let mut stopped = shutdown.subscribe();
     let mut interval = tokio::time::interval(Duration::from_secs(1));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -816,7 +863,7 @@ async fn shutdown_owner(
             _ = terminate.recv() => app.request_drain(),
             _ = interval.tick() => {},
             _ = observation.notified() => {},
-            _ = stopped.wait_for(|value| *value) => return Ok(()),
+            _ = stopped.wait_for(|value| *value) => return Ok(false),
         }
         if !app.is_draining() {
             continue;
@@ -837,14 +884,17 @@ async fn shutdown_owner(
                 continue;
             }
         };
-        if status.0.is_ok()
-            && status
-                .1
-                .as_ref()
-                .is_ok_and(|value| value["quiescent"] == true)
+        if status.0.as_ref().is_ok_and(|value| {
+            value["unknown"].as_array().is_some_and(Vec::is_empty)
+                && value["draining"] == true
+                && value["new_dispatch"] == false
+        }) && status
+            .1
+            .as_ref()
+            .is_ok_and(|value| value["quiescent"] == true)
         {
             control::signal_shutdown(&shutdown)?;
-            return Ok(());
+            return Ok(true);
         }
     }
 }
@@ -1111,9 +1161,6 @@ enum KnowledgeRead {
     Manifest {
         manifest_id: String,
     },
-    ConversationConsumer {
-        conversation_id: String,
-    },
 }
 
 #[derive(Deserialize)]
@@ -1252,9 +1299,6 @@ fn knowledge_read_bytes(
         KnowledgeRead::Manifest { manifest_id } => {
             serde_json::to_vec(&store.knowledge_manifest(project, &manifest_id)?)?
         }
-        KnowledgeRead::ConversationConsumer { conversation_id } => {
-            serde_json::to_vec(&store.knowledge_conversation_consumer(project, &conversation_id)?)?
-        }
     })
 }
 
@@ -1382,14 +1426,6 @@ fn operation_features(
     if let Some(feature) = operation.required_feature() {
         require_operation_feature(features, feature, operation_id)?;
     }
-    if matches!(
-        operation,
-        WebOperation::Conversation {
-            operation: crate::providers::codex_app_server::ConversationOperation::WithKnowledge { .. }
-        }
-    ) {
-        require_knowledge_feature(features)?;
-    }
     Ok(())
 }
 
@@ -1422,7 +1458,6 @@ fn execute_operation(
         WebOperation::RecipeScheduleExecutionPreview { request } => Ok(serde_json::to_value(
             app.store.recipe_schedule_execution_preview(&request)?,
         )?),
-        WebOperation::Conversation { operation } => app.conversation_operation(operation),
         WebOperation::SchedulerRunOnce => app.coordinator_tick(),
         WebOperation::SnapshotFreeze {
             attempt_id,
@@ -2009,6 +2044,7 @@ pub(crate) mod web_operation_tests {
         let interval = Duration::from_secs(3600);
         let finished = boot + interval * 12;
         let mut backup = ScheduledBackup {
+            join_failed: false,
             interval,
             destination: root.with_extension("backups"),
             next_due: boot + interval,
@@ -2080,6 +2116,7 @@ pub(crate) mod web_operation_tests {
         });
         pinned.wait();
         let mut backup = ScheduledBackup {
+            join_failed: false,
             interval: Duration::from_secs(3600),
             destination: destination.clone(),
             next_due: Instant::now(),
@@ -2151,6 +2188,7 @@ pub(crate) mod web_operation_tests {
         let lock = Arc::new(InstanceLock::acquire(&app.paths).unwrap());
         let destination = root.with_extension("backups");
         let mut backup = ScheduledBackup {
+            join_failed: false,
             interval: Duration::from_secs(3600),
             destination: destination.clone(),
             next_due: Instant::now(),
@@ -2185,6 +2223,32 @@ pub(crate) mod web_operation_tests {
         drop(lock);
         drop(app);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn serve_refuses_other_schema_before_creating_runtime_files() -> Result<()> {
+        for version in [1, 3] {
+            let root =
+                std::env::temp_dir().join(format!("agentpane-schema-{}", uuid::Uuid::new_v4()));
+            let paths = InstancePaths::resolve(Some(root))?;
+            std::fs::create_dir_all(&paths.state)?;
+            Store::open(&paths.database)?
+                .lock()?
+                .pragma_update(None, "user_version", version)?;
+            let bytes = std::fs::read(&paths.database)?;
+            let error = serve(paths.clone(), BackupOptions::default())
+                .await
+                .unwrap_err();
+            assert!(error
+                .to_string()
+                .contains(&format!("unsupported database schema version {version}")));
+            assert_eq!(std::fs::read(&paths.database)?, bytes);
+            assert_eq!(std::fs::read_dir(&paths.state)?.count(), 1);
+            assert!(!paths.runtime.try_exists()?);
+            assert!(!paths.socket_dir.try_exists()?);
+            std::fs::remove_dir_all(paths.root)?;
+        }
+        Ok(())
     }
 
     #[tokio::test]
@@ -2464,6 +2528,8 @@ pub(crate) mod web_operation_tests {
             )]))),
         };
         let mut headers = HeaderMap::new();
+        headers.insert(protocol::HTTP_HEADER, HeaderValue::from_static(
+            r#"{"generation":2,"client_kind":"browser","required_features":["http_operational_v1"]}"#));
         headers.insert(
             header::HOST,
             HeaderValue::from_static("server-boundary.test"),
@@ -2825,6 +2891,23 @@ pub(crate) mod web_operation_tests {
                 0
             );
             features.push("multi_workflow_v1".into());
+            for body in [
+                serde_json::json!({"kind":"conversation","operation":{"action":"start"}}),
+                serde_json::json!({"kind":"workflow","command":{
+                    "kind":"create_task","operation_id":"retired","project_id":"project",
+                    "title":"Rejected","description":"","acceptance_criteria":[],
+                    "priority":1,"conversation_source":null
+                }}),
+            ] {
+                let revision = app.store.state_revision()?;
+                let mut retired = request.clone();
+                retired.body = body;
+                assert_eq!(
+                    desktop::dispatch(&app, &features, retired).status(),
+                    StatusCode::UNPROCESSABLE_ENTITY
+                );
+                assert_eq!(app.store.state_revision()?, revision);
+            }
             let accepted = desktop::dispatch(&app, &features, request.clone());
             assert_eq!(accepted.status(), StatusCode::OK);
             request.body["command"]["expected_version"] = 1.into();
@@ -3621,7 +3704,7 @@ updated: 2026-01-01T00:00:00Z
         let (root, app, _, _) = server_test_application();
         let (state, mut headers, _shutdown) = browser_state(app);
         headers.insert(HeaderName::from_static(protocol::HTTP_HEADER), HeaderValue::from_static(
-            r#"{"generation":1,"client_kind":"browser","required_features":["http_operational_v1","project_knowledge_v1"]}"#));
+            r#"{"generation":2,"client_kind":"browser","required_features":["http_operational_v1","project_knowledge_v1"]}"#));
         let actor = KnowledgeUserActor {
             user_id: "human_control".into(),
         };
@@ -3815,7 +3898,7 @@ updated: 2026-01-01T00:00:00Z
         );
         let mut headers = headers;
         headers.insert(HeaderName::from_static(protocol::HTTP_HEADER), HeaderValue::from_static(
-            r#"{"generation":1,"client_kind":"browser","required_features":["http_operational_v1","project_knowledge_v1"]}"#));
+            r#"{"generation":2,"client_kind":"browser","required_features":["http_operational_v1","project_knowledge_v1"]}"#));
         let response = api_knowledge_preview(
             State(state.clone()),
             make_request(headers.clone(), " ".repeat(32 * 1024 + 1)),
@@ -3990,7 +4073,7 @@ updated: 2026-01-01T00:00:00Z
         .entity_id;
         let (state, mut headers, _shutdown) = browser_state(app);
         headers.insert(HeaderName::from_static(protocol::HTTP_HEADER), HeaderValue::from_static(
-            r#"{"generation":1,"client_kind":"browser","required_features":["http_operational_v1","project_knowledge_v1"]}"#));
+            r#"{"generation":2,"client_kind":"browser","required_features":["http_operational_v1","project_knowledge_v1"]}"#));
         let store = &state.app.store;
         let operation_id = "revalidate-oversized";
         let draft = serde_json::json!({"kind":"mutate","request":{
@@ -4287,7 +4370,7 @@ updated: 2026-01-01T00:00:00Z
 
         let (state, mut headers, _shutdown) = browser_state(app);
         headers.insert(HeaderName::from_static(protocol::HTTP_HEADER), HeaderValue::from_static(
-            r#"{"generation":1,"client_kind":"browser","required_features":["http_operational_v1","project_knowledge_v1"]}"#));
+            r#"{"generation":2,"client_kind":"browser","required_features":["http_operational_v1","project_knowledge_v1"]}"#));
         let persisted = || {
             state
                 .app
@@ -4425,7 +4508,7 @@ updated: 2026-01-01T00:00:00Z
         let before = snapshot();
         let (state, mut headers, _) = browser_state(app.clone());
         headers.insert(protocol::HTTP_HEADER, HeaderValue::from_static(
-            r#"{"generation":1,"client_kind":"browser","required_features":["http_operational_v1","task_interactions_v1"]}"#,
+            r#"{"generation":2,"client_kind":"browser","required_features":["http_operational_v1","task_interactions_v1"]}"#,
         ));
         let mut sample = crate::domain::PermissionCoverageSample {
             request_id: "preview-request".into(),
@@ -5002,7 +5085,7 @@ updated: 2026-01-01T00:00:00Z
         let (root, app, _, _) = server_test_application();
         let (state, mut headers, _) = browser_state(app);
         headers.insert(protocol::HTTP_HEADER, HeaderValue::from_static(
-            r#"{"generation":1,"client_kind":"browser","required_features":["http_operational_v1"]}"#,
+            r#"{"generation":2,"client_kind":"browser","required_features":["http_operational_v1"]}"#,
         ));
         let command = HumanCommand::RequestRecipeScheduleOccurrenceStop {
             operation_id: "typed-stop".into(),
@@ -5045,7 +5128,7 @@ updated: 2026-01-01T00:00:00Z
             StatusCode::ACCEPTED
         );
         headers.insert(protocol::HTTP_HEADER, HeaderValue::from_str(&serde_json::json!({
-            "generation":1,"client_kind":"browser",
+            "generation":2,"client_kind":"browser",
             "required_features":["http_operational_v1",protocol::SCHEDULE_OCCURRENCE_STOP_INTENT_FEATURE]
         }).to_string()).unwrap());
         assert_eq!(
@@ -5443,7 +5526,7 @@ updated: 2026-01-01T00:00:00Z
             protocol::HTTP_HEADER,
             HeaderValue::from_str(
                 &serde_json::json!({
-                    "generation": 1,
+                    "generation": 2,
                     "client_kind": "browser",
                     "required_features": ["http_operational_v1", protocol::HISTORY_VIEW_FEATURE],
                 })
@@ -5510,9 +5593,19 @@ updated: 2026-01-01T00:00:00Z
 
         headers.insert(
             protocol::HTTP_HEADER,
+            HeaderValue::from_static(
+                r#"{"generation":1,"client_kind":"browser","required_features":["http_operational_v1","provider_validation_v1"]}"#,
+            ),
+        );
+        let (status, body) = invoke_operation(state.clone(), headers.clone(), inspect()).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body["protocol_error"]["reason"], "incompatible_generation");
+
+        headers.insert(
+            protocol::HTTP_HEADER,
             HeaderValue::from_str(
                 &serde_json::json!({
-                    "generation": 1,
+                    "generation": 2,
                     "client_kind": "browser",
                     "required_features": ["http_operational_v1", protocol::PROVIDER_VALIDATION_FEATURE],
                 })

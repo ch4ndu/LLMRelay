@@ -188,7 +188,6 @@ extension DesktopPage {
         case .tickets: return "checklist"
         case .decisions: return "checkmark.circle"
         case .sessions: return "terminal"
-        case .conversations: return "bubble.left.and.bubble.right"
         case .projects: return "folder"
         case .providers: return "cpu"
         case .history: return "clock"
@@ -201,7 +200,6 @@ extension DesktopPage {
         switch self {
         case .inbox: return "Task"
         case .sessions: return "Watch"
-        case .conversations: return "Chat"
         case .decisions: return "Needs you"
         case .providers: return "AI tools"
         case .ledger: return "Memory"
@@ -236,6 +234,7 @@ private struct StudioWorkspace: View {
     @State private var settings = false
     @State private var showProjects = false
     @State private var recoverySheet = false
+    @State private var afterDismissal: (WorkspaceAction, ServiceStatus)?
     @State private var offlinePage: DesktopPage?
     @Environment(\.colorScheme) private var colorScheme
     @AppStorage("workspaceAppearance") private var appearance = "system"
@@ -256,7 +255,7 @@ private struct StudioWorkspace: View {
                     }.disabled(model.busy)
                     Divider()
                 }
-                if !workspace.notice.isEmpty { notice(workspace.notice) }
+                workspaceNotices
                 if workspace.notificationsDenied {
                     HStack {
                         Text("Notifications are off in macOS. Allow AgentPane alerts, then check Settings.")
@@ -304,13 +303,69 @@ private struct StudioWorkspace: View {
             applyAppearance()
             appIcon.apply()
         }
-        .onChange(of: offline) { if !$0 { offlinePage = nil } }
+        .onChange(of: offline) { disconnected in
+            guard !disconnected else { return }
+            offlinePage = nil
+            if let key = workspace.openSessionsAfterRefresh {
+                workspace.openSessionsAfterRefresh = nil
+                if key == model.identity?.instanceKey {
+                    model.openOverview(.sessions, revision: model.state["revision"].text, project: "")
+                }
+            }
+        }
         .onChange(of: workspace.path) { _ in offlinePage = nil }
         .onChange(of: appearance) { _ in applyAppearance() }
         .onChange(of: appIcon) { $0.apply() }
         .sheet(item: Binding(get: { model.confirmation }, set: { if $0 == nil { model.cancelConfirmation() } })) { review in
             confirmation(review).desktopDialog()
         }
+        .sheet(isPresented: $recoverySheet, onDismiss: finishDismissal) {
+            VStack {
+                WorkspaceRecovery(model: workspace, desktop: model, send: dismissAndSend)
+                Button("Close") { recoverySheet = false }.keyboardShortcut(.cancelAction).padding()
+            }
+            .frame(minWidth: 500, idealWidth: 620, maxWidth: 900, minHeight: 320, idealHeight: 450, maxHeight: 850)
+            .desktopDialog()
+        }
+        .sheet(item: $workspace.folderReview, onDismiss: presentDeletionReview) { session in
+            StartFreshReview(session: session).desktopDialog().interactiveDismissDisabled()
+        }
+    }
+
+    private func presentDeletionReview() {
+        guard let next = workspace.pendingDeletionReview else { return }
+        workspace.pendingDeletionReview = nil
+        next.session.page = .ready(next.report)
+        workspace.folderReview = next.session
+    }
+
+    @ViewBuilder private var workspaceNotices: some View {
+        if !workspace.notice.isEmpty { notice(workspace.notice) }
+        if !workspace.folderRecovery.isEmpty {
+            HStack {
+                Text(verbatim: workspace.folderRecovery)
+                Spacer()
+                Button("Check recovery…") { send(.folders(.recovery)) }
+                    .disabled(workspace.busy || model.workspaceSwitchBlock != nil || workspace.status == nil)
+            }.padding(10).background(studio.colors.warningFill)
+        }
+    }
+
+    private func dismissAndSend(_ action: WorkspaceAction) {
+        guard case .folders = action, let status = workspace.status else { send(action); return }
+        afterDismissal = (action, status)
+        settings = false
+        recoverySheet = false
+    }
+
+    private func finishDismissal() {
+        guard let (action, shown) = afterDismissal else { return }
+        afterDismissal = nil
+        guard shown == workspace.status else {
+            model.showError("The service changed. Review the current folder and try again.")
+            return
+        }
+        send(action)
     }
 
     private var pageContent: some View {
@@ -399,7 +454,7 @@ private struct StudioWorkspace: View {
         }
         .foregroundColor(studio.colors.navText).background(studio.colors.nav)
         .disabled(model.busy)
-        .sheet(isPresented: $settings) { preferences.desktopDialog() }
+        .sheet(isPresented: $settings, onDismiss: finishDismissal) { preferences.desktopDialog() }
     }
 
     @ViewBuilder private var projectSelector: some View {
@@ -431,7 +486,6 @@ private struct StudioWorkspace: View {
             }
         }
         destination(.sessions)
-        destination(.conversations)
         if !model.visibleProjectID.isEmpty { destination(.ledger) }
         destination(.automation)
         destination(.history)
@@ -474,6 +528,7 @@ private struct StudioWorkspace: View {
                 VStack(alignment: .leading, spacing: studio.inset) {
                     Text("Preferences for this Mac. Change how a project works in Project settings.")
                         .foregroundColor(studio.muted)
+                    WorkspaceFolderControls(workspace: workspace, desktop: model, send: dismissAndSend).studioCard()
                     VStack(alignment: .leading, spacing: studio.gap) {
                         HStack {
                             Text("Appearance").font(.title2.bold())
@@ -766,14 +821,6 @@ private struct StudioWorkspace: View {
                 Spacer(minLength: 4)
                 if model.page == .diagnostics {
                     Button("Workspace recovery…") { recoverySheet = true }
-                        .sheet(isPresented: $recoverySheet) {
-                            VStack {
-                                WorkspaceRecovery(model: workspace, desktop: model, send: send)
-                                Button("Close") { recoverySheet = false }.keyboardShortcut(.cancelAction).padding()
-                            }
-                            .frame(minWidth: 500, idealWidth: 620, maxWidth: 900, minHeight: 320, idealHeight: 450, maxHeight: 850)
-                            .desktopDialog()
-                        }
                 }
                 if !project.isNull && ![.projects, .tickets, .providers].contains(model.page) {
                     Button {
@@ -821,7 +868,7 @@ private struct StudioWorkspace: View {
                     Text(verbatim: project["display_name"].text).tag(project.id)
                 }
             }.frame(maxWidth: 300)
-            if [.decisions, .sessions, .conversations, .history, .automation, .diagnostics].contains(model.page) {
+            if [.decisions, .sessions, .history, .automation, .diagnostics].contains(model.page) {
                 Picker("Task", selection: model.guardedSelection($model.taskID)) {
                     Text(model.page == .history ? "All tasks" : "No task selected").tag("")
                     ForEach(model.state["tasks"].items.filter {
@@ -831,7 +878,7 @@ private struct StudioWorkspace: View {
                     }
                 }.frame(maxWidth: 360)
             }
-        }.disabled(model.ticketHasEdits || !model.promotion.isNull)
+        }.disabled(model.ticketHasEdits)
     }
 
     private var content: some View {
@@ -863,23 +910,9 @@ private struct StudioWorkspace: View {
         case .ledger: ProjectLedgerView(model: model)
         case .presets: TeamPresetsView(model: model)
         case .overview: WorkspaceView(model: workspace, desktop: model, send: send)
-        case .tickets:
-            if model.draftDetached && !model.promotion.isNull {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 12) {
-                        Text("Chat waiting to become a task").font(.headline)
-                        if !model.promotion["link_only"].flag { Text(verbatim: model.promotion["original_request"].text) }
-                        ForEach(model.promotion["previews"].items, id: \.id) { preview in
-                            Text(verbatim: preview["text"].text)
-                        }
-                    }.textSelection(.enabled).padding()
-                }
-            } else {
-                TicketsView.init(model: model)
-            }
+        case .tickets: TicketsView.init(model: model)
         case .decisions: DecisionsView.init(model: model)
         case .sessions: SessionsView.init(model: model)
-        case .conversations: ConversationsView.init(model: model)
         case .projects: ProjectsView.init(model: model)
         case .providers: ProvidersView.init(model: model)
         case .history: HistoryView.init(model: model)
@@ -911,7 +944,6 @@ private struct StudioWorkspace: View {
                         if !record.projectID.isEmpty { Text(verbatim: "Project " + record.projectID) }
                         if !record.taskID.isEmpty { Text(verbatim: "Task " + record.taskID) }
                         if !record.operationID.isEmpty { Text(verbatim: record.operationID) }
-                        if let id = record.reconciliationID { Text(verbatim: id.uuidString) }
                         if let saved = record.savedAt {
                             Text("Saved on this Mac \(Date(timeIntervalSince1970: TimeInterval(saved)).formatted(date: .abbreviated, time: .shortened))")
                         }
@@ -925,8 +957,6 @@ private struct StudioWorkspace: View {
                 Text("This action is saved in the original workspace. Reconnect to check it. Nothing is resent automatically.")
             } else if record.identity != model.identity {
                 Text("This request belongs to a previous service session. Inspect the current workspace before removing the record.")
-            } else if record.reconciliationID != nil {
-                Text("Check whether the earlier recovery request finished. The original request stays saved.")
             } else if model.checkedRequest == record.id && model.checkedRevision == model.state["revision"].text {
                 Text(verbatim: model.resendBlock ?? "Latest workspace checked. Delivery is unconfirmed. Check the affected item to avoid repeating a change.")
             } else {
@@ -939,14 +969,14 @@ private struct StudioWorkspace: View {
                 } else {
                     Button("Check request status") { model.checkRequestStatus() }
                 }
-                if !offline && model.canRecover && record.recovery != .conversation {
+                if !offline && model.canRecover {
                     Button(recoveryTitle(record.recovery)) {
                         model.reviewRecovery()
                     }
                 }
                 Spacer()
                 if !offline && model.storageAvailable {
-                    Button(record.reconciliationID == nil ? "Remove saved request…" : "Remove saved reconciliation…") {
+                    Button("Remove saved request…") {
                         model.reviewRemoval()
                     }
                 }
@@ -959,7 +989,6 @@ private struct StudioWorkspace: View {
     private func recoveryTitle(_ recovery: DesktopRecovery) -> String {
         switch recovery {
         case .provider: return "Reconcile provider checks…"
-        case .conversation: return "Check request status…"
         case .resend: return "Resend saved request…"
         case .inspect: return "Review"
         }

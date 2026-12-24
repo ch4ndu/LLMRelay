@@ -740,7 +740,6 @@ private struct SessionBrowser: View {
             HStack {
                 Button("Task settings") { scope.model.navigate(.tickets) }.desktopAction(.navigation)
                 Button("Project settings") { scope.model.navigate(.projects) }.desktopAction(.navigation)
-                Button("Open Chat") { scope.model.navigate(.conversations) }.desktopAction(.navigation)
             }
         }
     }
@@ -859,10 +858,6 @@ private struct WatchDeck: View {
                 .desktopAction(.navigation)
                 .help("Review the automatic summary, save a note or open file checkpoint controls in Details.")
                 .disabled(!scope.current || scope.model.busy || !scope.model.terminalOwner.isEmpty)
-                WatchQuestions(scope: scope, task: task)
-                    .id([task.id, task["active_attempt"].id])
-                    .disabled(!scope.model.terminalOwner.isEmpty || !scope.current || scope.model.busy)
-                    .help("Ask Codex separately in Chat.")
             }
             if let terminal = connections.items.values.first(where: { $0.ownsKeyboard }) {
                 FinishTyping(terminal: terminal).fixedSize().layoutPriority(1)
@@ -1022,7 +1017,7 @@ private struct WatchPane: View {
                 }
                 Text(verbatim: footer).lineLimit(2).foregroundColor(owner ? studio.colors.good : studio.muted)
                 if terminal.run.manager, terminal.run.interactive, agent.session["launch"]["argv"].items.first == "internal-codex-trip" {
-                    DesktopHelp("Talk to the Manager", "Press Return to send the Manager a message. This can change the work and use credits. Choose Ask separately to open Chat. Use AgentPane to stop work or approve a request.")
+                    DesktopHelp("Talk to the Manager", "Press Return to send the Manager a message. This can change the work and use credits. Use AgentPane to stop work or approve a request.")
                 }
                 if agent.session["provider"] == "agy", let folder = agent.terminalFolder(model.identity) {
                     DesktopHelp("Antigravity folder trust",

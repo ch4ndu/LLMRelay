@@ -411,7 +411,6 @@ private extension J {
         case "user_assertion": return "Your statement"
         case "repository": return "Committed file · \(self["path"].text)"
         case "historical": return self["source"]["kind"] == "task" ? "Task" : self["source"]["kind"].words.capitalized
-        case "conversation": return "Confirmed chat messages · \(self["source"]["messages"].items.count)"
         case "finding": return "Finding · \(self["field"].words)"
         default: return "Unsupported source"
         }
@@ -427,10 +426,6 @@ private extension J {
             let label = source["kind"] == "task" ? "Task" : source["kind"].words.capitalized
             return "\(label) \(source.id) · task \(source["task_id"].text)"
                 + (source["attempt_id"].isNull ? "" : " · run \(source["attempt_id"].text)")
-        case "conversation":
-            return "Conversation \(source["conversation_id"].text)\n" + source["messages"].items.map {
-                "Message \($0["message_id"].text) · \($0["content_hash"].text)"
-            }.joined(separator: "\n")
         case "finding":
             let identity = parent["kind"] == "explorer" ? "Explorer \(parent["decision_id"].text)"
                 : "Review \(parent["delivery_id"].text) · report \(parent["role_result_id"].text)"
@@ -544,7 +539,7 @@ private struct ProjectNotes: View {
                             Label("New note", systemImage: "plus")
                         }.desktopAction(.primary)
                     }
-                    Label("Approve a version, then choose which tasks or chats can use it. Notes grant no extra access.", systemImage: "lock")
+                    Label("Approve a version, then choose which tasks can use it. Notes grant no extra access.", systemImage: "lock")
                     Text("To draft a guide, open Memory → Lessons and compare verified sources from at least two independent tasks.")
                         .font(.callout)
                     Divider()
@@ -614,7 +609,7 @@ private struct NoteDetail: View {
 
     private func status(_ entry: J) -> String {
         if !entry["archived_at"].isNull { return "Archived \(entry["archived_at"].localTime)" }
-        if entry["approved_revision_id"] == revisionID { return "Approved · Select this version in Task notes or attach it to a conversation." }
+        if entry["approved_revision_id"] == revisionID { return "Approved · Select this version in Task notes." }
         return entry["latest_draft_id"] == revisionID ? "Latest draft" : "Earlier version"
     }
 
@@ -634,7 +629,7 @@ private struct NoteDetail: View {
                   if selector["kind"] == "lesson" {
                       return selector["entry_id"].identifier && selector["fingerprint"].digest
                   }
-                  return ["historical", "conversation", "finding", "repository", "user_assertion"].contains(selector["kind"].text)
+                  return ["historical", "finding", "repository", "user_assertion"].contains(selector["kind"].text)
               }), observation["revision_id"] == revisionID, observation["state"].freshness,
               observation["checked_at"].identifier, observation["fingerprint"].digest, facts.list
         else { throw DesktopError.invalid }
@@ -728,7 +723,7 @@ private struct NoteDetail: View {
             let previous = entry["approved_revision_id"]
             let action = previous.isNull ? "Approve this version" : "Replace approved version"
             let effect = previous.isNull
-                ? "Approval lets you attach this version to tasks or conversations. Nothing is sent now."
+                ? "Approval lets you attach this version to tasks. Nothing is sent now."
                 : "Future selections use this version. Existing attachments stay the same. Nothing is sent now."
             Text(unavailable ? "Approval requires every linked lesson. Check the sources again or edit the draft." : effect)
             Button(action + "…") {
@@ -1179,19 +1174,16 @@ private struct NoteSourcePicker: View {
     @State private var query = ""
     @State private var search = ""
     @State private var cursor: J = .null
-    @State private var conversation: J = .null
 
     var body: some View {
         Picker("Add from", selection: $mode) {
             Text("Choose a source").tag("")
             Text("Project history").tag("history")
             Text("Selected task’s reports and findings").tag("task")
-            Text("Confirmed chat messages").tag("messages")
-        }.onChange(of: mode) { _ in cursor = .null; conversation = .null }
+        }.onChange(of: mode) { _ in cursor = .null }
         switch mode {
         case "history": history
         case "task": reports
-        case "messages": conversations
         default: EmptyView()
         }
     }
@@ -1250,43 +1242,6 @@ private struct NoteSourcePicker: View {
             if !cursor.isNull { Button("First page") { cursor = .null } }
             if !page["next_cursor"].text.isEmpty { Button("Next page") { cursor = page["next_cursor"] } }
         }
-    }
-
-    @ViewBuilder private var conversations: some View {
-        if conversation.isNull {
-            let operation: J = ["action": "list", "project_id": scope.project["id"], "cursor": cursor]
-            AutomationRead(scope: scope, key: operation, load: { try await conversationRead(operation) }) { page in
-                if page["items"].items.isEmpty { Text("No conversations on this page.") }
-                ForEach(page["items"].items, id: \.id) { item in
-                    Button("Open chat · \(item["updated_at"].localTime) · \(item["state"].words) · \(item.id)") {
-                        conversation = item["id"]
-                    }
-                }
-                paging(page)
-            }
-        } else {
-            Button("Back to conversations") { conversation = .null }
-            let operation: J = ["action": "messages", "project_id": scope.project["id"], "conversation_id": conversation]
-            AutomationRead(scope: scope, key: operation, load: { try await conversationRead(operation) }) { page in
-                let messages = page["messages"].items.filter { $0["selectable"].flag }
-                Text("History coverage · \(page["history_coverage"].words)")
-                if messages.isEmpty { Text("No confirmed messages are available to select.") }
-                ForEach(messages, id: \.id) { message in
-                    let source: J = ["conversation_id": conversation, "messages": [
-                        ["message_id": message["id"], "content_hash": message["content_hash"]]
-                    ]]
-                    add(["kind": "conversation", "source": source],
-                        label: "\(message["source"]["kind"].words) · \(message["coverage"].words)",
-                        excerpt: message["text"].text)
-                }
-            }
-        }
-    }
-
-    private func conversationRead(_ operation: J) async throws -> J {
-        let body: J = ["kind": "conversation", "operation": operation]
-        let response = try await scope.model.read("/api/operation", body: body)
-        return response["result"]
     }
 
     @ViewBuilder private var reports: some View {

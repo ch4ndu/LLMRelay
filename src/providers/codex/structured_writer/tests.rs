@@ -161,7 +161,7 @@ async fn candidate_local_compatibility() -> Result<()> {
             executable: providers::provider_fingerprint(Provider::Codex, &executable)?,
             executable_version: format!("codex-cli {release}"),
         };
-        for scope in ["diagnostics", "trip:manager", "conversation"] {
+        for scope in ["diagnostics", "trip:manager"] {
             super::super::check_local_compatibility(&installation, scope).context(scope)?;
         }
         Ok(())
@@ -188,31 +188,6 @@ async fn check_local_policy(executable: &Path, release: &str, policy: LocalPolic
     let outcome = probe(&base, executable, release, policy).await;
     fs::remove_dir_all(&base)?;
     outcome
-}
-
-#[test]
-fn local_conversation_requires_the_requested_read_only_policy() {
-    let cwd = Path::new("/project");
-    let expected = json!({
-        "model": "gpt-6.1-sol", "modelProvider": "openai", "reasoningEffort": "medium",
-        "cwd": cwd, "approvalPolicy": "never", "sandbox": {"type": "readOnly","networkAccess":false}
-    });
-    let validate =
-        |result: &Value| rpc::validate_thread_settings(result, CONVERSATION_MODEL, "medium", cwd);
-    validate(&expected).unwrap();
-    for (path, value) in [
-        ("/sandbox/type", json!("workspaceWrite")),
-        ("/sandbox/networkAccess", json!(true)),
-        ("/approvalPolicy", json!("untrusted")),
-        ("/model", json!("fallback")),
-        ("/modelProvider", json!("unexpected")),
-        ("/reasoningEffort", json!("low")),
-        ("/cwd", json!("/other")),
-    ] {
-        let mut drifted = expected.clone();
-        *drifted.pointer_mut(path).unwrap() = value;
-        assert!(validate(&drifted).is_err(), "{path}");
-    }
 }
 
 #[test]
@@ -243,14 +218,20 @@ fn structured_tool_requires_a_live_exact_call() {
 
 #[test]
 fn structured_writer_rejects_layered_overrides() {
+    validate_config(&"model_provider='openai'".parse().unwrap()).unwrap();
     for value in [
         "[permissions.agentpane_role]\nextends=':workspace'",
+        "[permissions.agentpane_role.filesystem]\n'/protected'='read'",
         "features.network_proxy.enabled=true",
+        "features.realtime_conversation=true",
         "shell_environment_policy.set.PATH='other'",
         "shell_environment_policy.inherit='all'",
         "model_provider='custom'",
+        "[model_providers.custom]",
+        "chatgpt_base_url='https://example.invalid'",
+        "openai_base_url='https://example.invalid'",
     ] {
-        assert!(validate_config(&value.parse().unwrap()).is_err());
+        assert!(validate_config(&value.parse().unwrap()).is_err(), "{value}");
     }
 }
 
@@ -380,7 +361,12 @@ fn writer_overrides_notification_and_subagent_settings() -> Result<()> {
     ] {
         assert!(args.windows(2).any(|w| w == ["--config", setting]));
     }
-    for feature in ["hooks", "multi_agent", "multi_agent_v2"] {
+    for feature in [
+        "hooks",
+        "multi_agent",
+        "multi_agent_v2",
+        "realtime_conversation",
+    ] {
         assert!(args.windows(2).any(|w| w == ["--disable", feature]));
     }
     Ok(())
@@ -469,7 +455,7 @@ async fn upgrade_replay_binds_the_bridge_to_its_reserved_release() -> Result<()>
             let agent = format!("agentpane/{} (macOS)", observed.number());
             let mut server =
                 replay(&[json!({"id":"init","result":{"userAgent":agent,"codexHome":home}})]);
-            let result = server.initialize(release.number(), &home, true).await;
+            let result = server.initialize(release.number(), &home).await;
             assert_eq!(result.is_ok(), expected == observed);
         }
     }
@@ -503,6 +489,7 @@ async fn upgrade_replay_resume_needs_exact_release_and_idle_thread() -> Result<(
         .into_iter::<Value>()
         .collect::<serde_json::Result<Vec<_>>>()?;
     assert_eq!(sent.len(), 4);
+    assert_eq!(sent[0]["params"]["capabilities"]["experimentalApi"], true);
     assert_eq!(sent[2]["method"], "thread/resume");
     assert_eq!(sent[2]["params"]["threadId"], id);
     assert_eq!(sent[3]["method"], "thread/read");

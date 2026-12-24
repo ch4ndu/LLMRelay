@@ -93,7 +93,7 @@ Open any board card, including a task in progress. **Overview** shows the reques
 - **Watch** appears when sessions are live. In a supported [Manager terminal](docs/TASKDECK_MANAGER.md), choose **Take keyboard** to ask a question or redirect the current turn. Choose **Finish typing** so automatic steps can continue. Closing a pane leaves the agent running. If you disconnect, check the latest output before typing again.
 - TRIP can use up to five plan reviews and five code reviews automatically. Each stops on approval. In **Decisions**, inspect the evidence, grant more rounds, request a repair, skip a recommendation or accept saved work with the outstanding risks recorded. See [Review choices](docs/WORKFLOWS.md#review-choices).
 - Open **Decisions** on a task to see what needs your input. With the usual prompts in TRIP, **Approve plan** confirms the scope and **Allow file changes** authorizes edits. Read the command and folder before choosing **Allow one check**. Typing in Watch cannot grant these approvals.
-- **Progress** in Watch opens saved notes and [options for continuing with another agent](docs/OPERATIONS.md#continue-with-another-agent). Use **Ask separately** for a separate read-only conversation.
+- **Progress** in Watch opens saved notes and [options for continuing with another agent](docs/OPERATIONS.md#continue-with-another-agent).
 - **Overview → Checks by requirement…** shows which expectations have matching tests. Link a local screenshot or recording for reference, or draft a focused follow-up.
 - **Changes → View changes** opens a separate comparison window. Check all edits or compare with the last result you returned for changes. [Save comments](docs/OPERATIONS.md#review-a-saved-result), request revisions or accept the result.
 - **Reports** collects the workflow’s reports and the Markdown and HTML documents agents submit. Choose **Open in new window** to read one beside the diff. Press **⌘F** to find text. **History → Reports** keeps [earlier copies](docs/WORKFLOWS.md#task-reports-and-documents) after the workspace is gone.
@@ -112,7 +112,7 @@ Open a task’s **Context → Lesson delivery for this task** to see which hints
 
 In **AI tools → Overview**, choose **Check locally** or **Check again** beside the tool. Open **Details** for the installed version. For project checks, open **Project settings → History**. AgentPane checks eligible newer versions on your Mac without using model credits. You can turn off **Test new tool versions on this Mac** under **Compatibility updates**. Keep the previous installation intact while tasks still use it.
 
-Check each feature separately. A Codex version can work for writing while **Chat** still needs its own read-only profile. If a feature stays unavailable, try **Check for updates** and check the provider again. See [local checks and signed updates](docs/PROVIDER_COMPATIBILITY.md#check-an-installed-cli).
+Check each feature separately. Support for one role does not establish support for another. If a feature stays unavailable, try **Check for updates** and check the provider again. See [local checks and signed updates](docs/PROVIDER_COMPATIBILITY.md#check-an-installed-cli).
 
 Sign-in, writing files and managing a team have separate checks. The table summarizes earlier **Separate workspace** checks on macOS. Each project still needs matching access checks.
 
@@ -124,18 +124,18 @@ Sign-in, writing files and managing a team have separate checks. The table summa
 
 On Apple Silicon, you can select Opus 5.6 High for local testing with Claude Code [2.1.354](docs/provider-qualification-20261011.md#claude-code-21354-on-apple-silicon) or [2.1.356](docs/provider-qualification-20261011.md#claude-code-21356-on-apple-silicon) in a separate worktree. Existing selections and defaults stay the same.
 
-Earlier TRIP checks covered a different interaction path. [Full interactive Manager qualification for Claude and AGY](docs/NEXT_MILESTONE_PLAN.md#next-after-the-redesign) is still pending. Check the exact version and role before choosing a team. See [provider compatibility](docs/PROVIDER_COMPATIBILITY.md) and [experimental read-only conversations](docs/SECURITY.md#experimental-structured-conversations).
+Earlier TRIP checks covered a different interaction path. [Full interactive Manager qualification for Claude and AGY](docs/NEXT_MILESTONE_PLAN.md#next-after-the-redesign) is still pending. Check the exact version and role before choosing a team. See [provider compatibility](docs/PROVIDER_COMPATIBILITY.md).
 
 ## Pause, restart and recover
 
 - **Pause now** or **Cancel task** stops work on a task. Wait for confirmation. Switching to Manual leaves running tasks, approved checks and separately authorized starts in place.
 - **Close window** (⌘W) leaves the service running. **Quit AgentPane** (⌘Q) stops the selected service and waits for it to exit. **Stop service** keeps the app open.
 - After restarting, open the task and choose **Resume after restart** when offered. If an action’s outcome is unclear, refresh and inspect the recorded result before trying again. See [restart and recovery](docs/OPERATIONS.md#restart-and-restore).
-- If the database is incompatible, **Start fresh…** creates a separate empty instance and preserves the old folder. Use **Service status → Recovery steps** to inspect a startup problem.
+- Choose **Settings → Start fresh…** or **Recovery steps → Start fresh…**. **Keep old data** is selected initially. Check the location and stop status before confirming.
 
 ### Data and command-line tools
 
-This beta starts with a fresh database in `~/Library/Application Support/AgentPane/Instances/Default`. It reopens workspaces created by this beta. If you tried a development build, choose [**Recovery steps → Start fresh…**](docs/OPERATIONS.md#background-service-and-menu-bar) to keep its data in the old folder. Use an empty folder for a custom location.
+This pre-beta build creates a schema 2 database in an empty folder. Without a saved selection the default is `~/Library/Application Support/AgentPane/Instances/Default`. Existing schema 1 data requires a matching app. There is no automatic migration. Review [Start fresh and retained data](docs/OPERATIONS.md#start-fresh-and-retained-data) before switching.
 
 The ZIP includes `bin/agentpane`. The app also includes the same CLI at `AgentPane.app/Contents/Helpers/agentpane`. Add the directory containing the CLI to your PATH or use the full path.
 

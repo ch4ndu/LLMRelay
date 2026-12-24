@@ -20,6 +20,7 @@ ASSET = "compatibility.signed.json"
 DOWNLOAD = f"https://github.com/{REPO}/releases/latest/download/{ASSET}"
 HELPERS = ("codex-code-mode-host", "codex-exec-server")
 IDENTITY = ("provider", "version", "profile", "scope", "os", "arch")
+RETIRED_SCOPE = ("codex", "conversation")
 
 
 def require(ok, reason):
@@ -77,6 +78,8 @@ def inspect_cli(executable):
 
 
 def prepare(args, previous):
+    require(all((args.provider, scope) != RETIRED_SCOPE for scope in args.scope),
+            "This compatibility scope is retired.")
     baseline, _, old_options = inspect_cli(args.baseline)
     version, sha, new_options = inspect_cli(args.candidate)
     require(version != baseline, "Choose a different CLI version from the embedded baseline.")
@@ -84,7 +87,7 @@ def prepare(args, previous):
     print("Removed flags", sorted(old_options - new_options))
     arch = {"arm64": "aarch64", "x86_64": "x86_64"}.get(platform.machine())
     require(sys.platform == "darwin" and arch, "Run the comparison on the target Mac.")
-    entries = previous["entries"].copy()
+    entries = [e for e in previous["entries"] if (e["provider"], e["scope"]) != RETIRED_SCOPE]
     for scope in args.scope:
         entry = dict(provider=args.provider, version=version, profile=baseline,
                      os="macos", arch=arch, scope=scope, sha256=sha)
@@ -104,6 +107,8 @@ def prepare(args, previous):
 
 def changes(previous, candidate):
     require(candidate["sequence"] == previous["sequence"] + 1, "Use the next catalog sequence.")
+    require(all((e["provider"], e["scope"]) != RETIRED_SCOPE for e in candidate["entries"]),
+            "Remove the retired compatibility scope from the new catalog.")
     for key in ("revoked_versions", "revoked_digests"):
         require(all(r in candidate[key] for r in previous[key]), "Restore prior revocations.")
     return [e for e in candidate["entries"] if e not in previous["entries"]]

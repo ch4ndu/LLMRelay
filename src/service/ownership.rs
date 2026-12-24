@@ -1,0 +1,1070 @@
+use super::reset_state::{Database, Identity};
+use super::shutdown::Observation;
+use super::*;
+use anyhow::ensure;
+use base64::Engine;
+use serde_json::Value;
+use std::collections::BTreeSet;
+
+// The receipt counts roots. The private record also bounds every descendant.
+pub(super) const ENTRY_LIMIT: usize = 2048;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Entry {
+    pub path: PathBuf,
+    pub identity: Identity,
+    pub parent: Identity,
+    pub directory: bool,
+    pub bytes: u64,
+    pub digest: Option<String>,
+}
+
+impl Entry {
+    pub fn same_file(&self, other: &Self) -> bool {
+        self.path == other.path
+            && self.identity == other.identity
+            && self.parent == other.parent
+            && self.directory == other.directory
+    }
+
+    pub fn inspect(path: &Path, digest: bool, deadline: Instant) -> Result<Self> {
+        ensure!(
+            Instant::now() < deadline && path.is_absolute() && path.to_str().is_some(),
+            "Invalid cleanup path or expired review."
+        );
+        let parent = path.parent().context("Missing cleanup parent.")?;
+        let parent_metadata = fs::symlink_metadata(parent)?;
+        verify_metadata(&parent_metadata, true, false)?;
+        let metadata = fs::symlink_metadata(path)?;
+        let directory = metadata.is_dir();
+        verify_metadata(&metadata, directory, false)?;
+        ensure!(
+            directory || metadata.nlink() == 1,
+            "Linked files must be kept."
+        );
+        ensure!(
+            fs::canonicalize(path)? == path,
+            "Changed or non-canonical cleanup path."
+        );
+        let identity = Identity::from(&metadata);
+        let bytes = if directory { 0 } else { metadata.len() };
+        let digest = if digest && !directory {
+            let mut file = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+                .open(path)?;
+            ensure!(
+                Identity::from(&file.metadata()?) == identity,
+                "File changed during review."
+            );
+            let mut buffer = [0; 64 * 1024];
+            let mut hasher = Sha256::new();
+            let mut read = 0_u64;
+            loop {
+                ensure!(Instant::now() < deadline, "Ownership review timed out.");
+                let size = file.read(&mut buffer)?;
+                if size == 0 {
+                    break;
+                }
+                read += size as u64;
+                ensure!(read <= bytes, "File grew during review.");
+                hasher.update(&buffer[..size]);
+            }
+            let after = file.metadata()?;
+            ensure!(
+                read == bytes
+                    && after.nlink() == 1
+                    && metadata.ctime() == after.ctime()
+                    && metadata.ctime_nsec() == after.ctime_nsec(),
+                "File changed during review."
+            );
+            Some(hex::encode(hasher.finalize()))
+        } else {
+            None
+        };
+        Ok(Self {
+            path: path.to_owned(),
+            identity,
+            parent: Identity::from(&parent_metadata),
+            directory,
+            bytes,
+            digest,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub(super) enum Origin {
+    Backup {
+        path: PathBuf,
+        manifest: String,
+        digest: String,
+    },
+    Worktree {
+        path: PathBuf,
+        project: PathBuf,
+        project_id: Identity,
+        common: PathBuf,
+        common_id: Identity,
+        admin: PathBuf,
+        head: String,
+    },
+}
+
+impl Origin {
+    pub fn path(&self) -> &Path {
+        match self {
+            Self::Backup { path, .. } | Self::Worktree { path, .. } => path,
+        }
+    }
+
+    pub fn roots(&self) -> impl Iterator<Item = &Path> {
+        let admin = match self {
+            Self::Worktree { admin, .. } => Some(admin.as_path()),
+            Self::Backup { .. } => None,
+        };
+        std::iter::once(self.path()).chain(admin)
+    }
+
+    pub fn context_matches(&self, paths: &InstancePaths) -> Result<()> {
+        match self {
+            Self::Backup { path, .. } => {
+                let parent = path.parent().context("Missing backup parent.")?;
+                ensure!(
+                    !parent.starts_with(&paths.root)
+                        && !paths.root.starts_with(parent)
+                        && fs::canonicalize(parent)? == parent,
+                    "Backup destination changed."
+                );
+                verify_metadata(&fs::symlink_metadata(parent)?, true, true)?;
+            }
+            Self::Worktree {
+                path,
+                project,
+                project_id,
+                common,
+                common_id,
+                admin,
+                head,
+            } => {
+                ensure!(
+                    path.parent() == Some(paths.artifacts.join("worktrees").as_path())
+                        && !project.starts_with(path)
+                        && !path.starts_with(project)
+                        && !common.starts_with(path)
+                        && admin.parent() == Some(common.join("worktrees").as_path())
+                        && matches!(head.len(), 40 | 64)
+                        && head.bytes().all(|b| b.is_ascii_hexdigit()),
+                    "This is not a managed detached task copy."
+                );
+                for (root, expected) in [(project, project_id), (common, common_id)] {
+                    let metadata = fs::symlink_metadata(root)?;
+                    verify_metadata(&metadata, true, false)?;
+                    ensure!(
+                        fs::canonicalize(root)? == *root && Identity::from(&metadata) == *expected,
+                        "The original project or repository identity changed."
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn validate(&self, paths: &InstancePaths) -> Result<()> {
+        self.context_matches(paths)?;
+        match self {
+            Self::Backup {
+                path,
+                manifest,
+                digest,
+            } => {
+                verify_metadata(&fs::symlink_metadata(path)?, true, true)?;
+                let data = read_optional(&path.join("manifest.json"), RECORD_LIMIT)?
+                    .context("Missing backup manifest.")?;
+                let body: serde_json::Value = serde_json::from_slice(&data)?;
+                ensure!(
+                    hash(&data) == *manifest
+                        && body["database_sha256"].as_str() == Some(digest.as_str())
+                        && crate::database::backup_matches_source(
+                            &data,
+                            &crate::database::backup_source_instance(paths)?,
+                            fs::symlink_metadata(path.join("database.sqlite3"))?.len()
+                        )?,
+                    "The backup manifest changed."
+                );
+            }
+            Self::Worktree {
+                path,
+                common,
+                admin,
+                head,
+                ..
+            } => {
+                let link = read_text(&path.join(".git"))?;
+                ensure!(
+                    link == format!("gitdir: {}", admin.display())
+                        && read_text(&admin.join("gitdir"))? == path.join(".git").to_string_lossy()
+                        && read_text(&admin.join("HEAD"))? == *head
+                        && fs::canonicalize(admin.join(read_text(&admin.join("commondir"))?))?
+                            == *common,
+                    "Detached Git registration changed. Keep the task copy."
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
+fn read_text(path: &Path) -> Result<String> {
+    let data = read_owned_optional(path, 4096, false)?.context("Missing Git registration.")?;
+    Ok(String::from_utf8(data)?.trim_end_matches('\n').to_owned())
+}
+
+fn desktop_identity(identity: &Value, key: &str) -> bool {
+    identity.as_object().is_some_and(|fields| fields.len() == 2)
+        && identity["instanceKey"] == key
+        && identity["incarnation"]
+            .as_str()
+            .is_some_and(|id| !id.is_empty())
+}
+
+fn uuid(value: &Value) -> Option<uuid::Uuid> {
+    let id = value.as_str()?;
+    (id.len() == 36)
+        .then(|| uuid::Uuid::parse_str(id).ok())
+        .flatten()
+}
+
+fn draft_fields(kind: &str, fields: &Value, legacy: bool) -> bool {
+    let Some(fields) = fields.as_object().filter(|f| !f.is_empty()) else {
+        return false;
+    };
+    let profile = |profile: &Value| {
+        profile.as_object().is_some_and(|p| {
+            !p.is_empty()
+                && p.iter().all(|(name, v)| match name.as_str() {
+                    "provider" | "model" | "effort" => v.is_string(),
+                    "clearTier" | "useBuiltIn" => kind == "setup" && v.is_boolean(),
+                    _ => false,
+                })
+        })
+    };
+    fields
+        .iter()
+        .all(|(name, value)| match (kind, name.as_str()) {
+            (
+                "ticket",
+                "edit" | "role" | "title" | "description" | "criteria" | "configuration"
+                | "profile" | "dependency" | "reference",
+            )
+            | ("setup", "name" | "guidance" | "documentation" | "coverage" | "cmux" | "family")
+            | ("checkSuite", "name" | "executable" | "position" | "timeout") => value.is_string(),
+            ("ticket", "single" | "main" | "parallel") | ("checkSuite", "enabled") => {
+                value.is_boolean()
+            }
+            ("ticket", "priority") => value.is_i64(),
+            ("ticket", "checks" | "regressionChecks") | ("checkSuite", "arguments") => value
+                .as_array()
+                .is_some_and(|v| v.iter().all(Value::is_string)),
+            ("ticket", "roles") | ("setup", "profiles") => {
+                value.as_object().is_some_and(|v| v.values().all(profile))
+            }
+            ("ticket", "writerChoice") | ("setup", "manager") => profile(value),
+            ("setup", "commands" | "profileIDs") => value
+                .as_object()
+                .is_some_and(|v| v.values().all(Value::is_string)),
+            ("ticket", "teamPreset") => {
+                uuid(&value["id"]).is_some()
+                    && value["name"].is_string()
+                    && value["revision"]
+                        .as_u64()
+                        .is_some_and(|n| (1..=u64::from(u32::MAX)).contains(&n))
+                    && value.as_object().is_some_and(|o| o.len() == 3)
+            }
+            ("ticket", "ledgerReference") => {
+                ["project_id", "title", "id"]
+                    .iter()
+                    .all(|k| value[*k].is_string())
+                    && value.as_object().is_some_and(|o| o.len() == 3)
+            }
+            ("ticket", "source") if legacy => {
+                value["conversation_id"].is_string()
+                    && value.as_object().is_some_and(|o| o.len() == 2)
+                    && value["messages"].as_array().is_some_and(|items| {
+                        items.iter().all(|m| {
+                            m["message_id"].is_string()
+                                && m["content_hash"].is_string()
+                                && m.as_object().is_some_and(|o| o.len() == 2)
+                        })
+                    })
+            }
+            _ => false,
+        })
+}
+
+pub(super) fn forms_generation(file: &Value) -> Option<u32> {
+    match file.as_object()?.len() {
+        2 if file["version"] == 1 => Some(1),
+        3 if file["journalGeneration"] == 2 && file["formsVersion"] == 2 => Some(2),
+        _ => None,
+    }
+}
+
+fn desktop_forms(file: &Value, key: &str, legacy: bool) -> bool {
+    let Some(records) = file["records"].as_array() else {
+        return false;
+    };
+    let mut ids = BTreeSet::new();
+    forms_generation(file) == Some(if legacy { 1 } else { 2 })
+        && (1..=100).contains(&records.len())
+        && records.iter().all(|form| {
+            let scope = &form["scope"];
+            let Some(kind) = scope["kind"].as_str() else {
+                return false;
+            };
+            uuid(&form["id"]).is_some_and(|id| ids.insert(id))
+                && uuid(&form["stamp"]).is_some()
+                && form.get("intent").is_none_or(|v| uuid(v).is_some())
+                && form
+                    .as_object()
+                    .is_some_and(|o| o.len() == 4 + usize::from(o.contains_key("intent")))
+                && desktop_identity(&scope["identity"], key)
+                && ["projectID", "repository", "path"]
+                    .iter()
+                    .all(|k| scope[*k].as_str().is_some_and(|s| !s.is_empty()))
+                && ["baseRevision", "taskID", "setupID", "setupRevision"]
+                    .iter()
+                    .all(|k| scope[*k].is_string())
+                && scope["projectVersion"].as_i64().is_some_and(|v| v >= 0)
+                && scope.get("taskVersion").is_none_or(Value::is_i64)
+                && scope
+                    .as_object()
+                    .is_some_and(|o| o.len() == 10 + usize::from(o.contains_key("taskVersion")))
+                && draft_fields(kind, &form["fields"], legacy)
+        })
+}
+
+fn desktop_pending(file: &Value, key: &str, legacy: bool) -> bool {
+    if !desktop_identity(&file["identity"], key)
+        || uuid(&file[if legacy { "id" } else { "mutationID" }]).is_none()
+        || ![
+            "revision",
+            "projectID",
+            "taskID",
+            "operationID",
+            "title",
+            "detail",
+        ]
+        .iter()
+        .all(|k| file[*k].is_string())
+        || !file.as_object().is_some_and(|fields| {
+            fields.iter().all(|(name, value)| match name.as_str() {
+                "id" => legacy,
+                "mutationID" | "journalGeneration" => !legacy,
+                "identity" | "revision" | "projectID" | "taskID" | "operationID" | "title"
+                | "detail" | "request" | "requestHash" => true,
+                "savedAt" | "draftVersion" => value.is_i64(),
+                "formID" => uuid(value).is_some(),
+                "reconciliationID" if legacy => uuid(value).is_some(),
+                "formPhase" => {
+                    file.get("formID").is_some()
+                        && matches!(value.as_str(), Some("preparing" | "refused" | "confirmed"))
+                }
+                "schedulePaused" => value.is_boolean(),
+                "paneGeneration" => value.is_string(),
+                "conversationHash" if legacy => value.is_string(),
+                "ticketReview" => value
+                    .as_str()
+                    .is_some_and(|s| base64::engine::general_purpose::STANDARD.decode(s).is_ok()),
+                "runtimeReview" => {
+                    value.as_object().is_some_and(|o| o.len() == 3)
+                        && value["configurationID"].is_string()
+                        && value["configurationHash"].is_string()
+                        && value["adapters"]
+                            .as_object()
+                            .is_some_and(|o| o.values().all(Value::is_string))
+                }
+                "process" if legacy => {
+                    value.as_object().is_some_and(|o| o.len() == 3)
+                        && ["conversation", "generation", "session"]
+                            .iter()
+                            .all(|k| value[*k].as_str().is_some_and(|id| !id.is_empty()))
+                }
+                _ => false,
+            })
+        })
+    {
+        return false;
+    }
+    // Inspection-only receipts omit both fields. Never replay a request to validate it.
+    let Some(request) = file.get("request") else {
+        return file.get("requestHash").is_none()
+            && file.get("process").is_none()
+            && file.get("reconciliationID").is_none();
+    };
+    let body = &request["body"];
+    let Some(path) = request["path"].as_str() else {
+        return false;
+    };
+    let kind = body["kind"].as_str().unwrap_or_default();
+    if (kind.is_empty() && path != "/api/ledger/memory")
+        || (file.get("process").is_some() && (path, kind) != ("/api/operation", "conversation"))
+        || (file.get("reconciliationID").is_some()
+            && (file.get("process").is_none() || file["reconciliationID"] == file["operationID"]))
+    {
+        return false;
+    }
+    let operation = match (path, kind) {
+        ("/api/operation", "workflow") => {
+            let command = &body["command"];
+            if !legacy && command.get("conversation_source").is_some() {
+                return false;
+            }
+            command
+        }
+        ("/api/operation", "conversation") if !legacy => return false,
+        ("/api/operation", "conversation") => {
+            let op = &body["operation"];
+            let input = if op["action"] == "create_profile" {
+                &op["input"]
+            } else {
+                op
+            };
+            if !serde_json::to_vec(input)
+                .is_ok_and(|bytes| file["conversationHash"] == hash(&bytes))
+            {
+                return false;
+            }
+            input
+        }
+        ("/api/knowledge/command", "mutate") | ("/api/command", "prepare_next_run_knowledge") => {
+            &body["request"]
+        }
+        (
+            "/api/operation"
+            | "/api/command"
+            | "/api/knowledge/command"
+            | "/api/delivery/command"
+            | "/api/ledger/memory"
+            | "/api/ledger/correction",
+            _,
+        ) => body,
+        _ => return false,
+    };
+    let payload = serde_json::json!({
+        "body": body, "incarnation": file["identity"]["incarnation"], "method": "POST", "path": path
+    });
+    request.as_object().is_some_and(|o| o.len() == 2)
+        && body.as_object().is_some_and(|o| !o.is_empty())
+        && (operation["operation_id"]
+            .as_str()
+            .is_some_and(|id| !id.trim().is_empty() && id.len() <= 128)
+            || (path == "/api/operation"
+                && matches!(kind, "provider_validation_cancel" | "snapshot_freeze")))
+        && file["operationID"] == operation["operation_id"].as_str().unwrap_or_default()
+        && serde_json::to_vec(&payload).is_ok_and(|bytes| {
+            bytes.len() <= 1024 * 1024 - 4096
+                && file["requestHash"]
+                    == base64::engine::general_purpose::STANDARD.encode(Sha256::digest(bytes))
+        })
+}
+
+pub(super) fn desktop_owned(name: &str, bytes: &[u8], key: &str, evidence: &Observation) -> bool {
+    fn sensitive(value: &Value) -> bool {
+        match value {
+            Value::Array(items) => items.iter().any(sensitive),
+            Value::Object(fields) => fields.iter().any(|(name, value)| {
+                matches!(
+                    name.to_ascii_lowercase().as_str(),
+                    "password"
+                        | "access_token"
+                        | "refresh_token"
+                        | "api_key"
+                        | "authorization_header"
+                        | "client_secret"
+                        | "token"
+                        | "session_token"
+                        | "cookie"
+                        | "credentials"
+                        | "private_key"
+                        | "bootstrap_token"
+                ) || sensitive(value)
+            }),
+            _ => false,
+        }
+    }
+    let Ok(file) = serde_json::from_slice::<Value>(bytes) else {
+        return false;
+    };
+    if sensitive(&file) {
+        return false;
+    }
+    // Only a sealed v1 folder can own the retired draft and request encodings.
+    let legacy = match evidence.schema {
+        Some(1) if file.get("journalGeneration").is_none() => true,
+        Some(2) if file["journalGeneration"] == 2 => false,
+        _ => return false,
+    };
+    match name {
+        "forms.json" => desktop_forms(&file, key, legacy),
+        "pending.json" => desktop_pending(&file, key, legacy),
+        _ => false,
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Created {
+    pub origin: Origin,
+    pub entries: Vec<Entry>,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("The ownership inventory exceeds the cleanup limit.")]
+pub(super) struct InventoryLimit;
+
+pub(super) fn incomplete_inventory(error: &anyhow::Error) -> bool {
+    error.is::<InventoryLimit>()
+        || error
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|io| io.kind() != std::io::ErrorKind::NotFound)
+}
+
+fn collect(root: &Path, deadline: Instant, entries: &mut Vec<Entry>) -> Result<()> {
+    let mut pending = vec![root.to_owned()];
+    while let Some(path) = pending.pop() {
+        ensure!(entries.len() < ENTRY_LIMIT, InventoryLimit);
+        ensure!(Instant::now() < deadline, "Ownership review timed out.");
+        let entry = Entry::inspect(&path, false, deadline)?;
+        if entry.directory {
+            for child in fs::read_dir(path)? {
+                let child = child?;
+                ensure!(
+                    entries.len() + pending.len() + 1 < ENTRY_LIMIT,
+                    InventoryLimit
+                );
+                pending.push(child.path());
+            }
+        }
+        entries.push(entry);
+    }
+    Ok(())
+}
+
+impl Created {
+    pub fn check_storage(&self, paths: &InstancePaths) -> Result<()> {
+        self.origin.context_matches(paths)?;
+        for root in self.origin.roots() {
+            let entry = self
+                .entries
+                .iter()
+                .find(|entry| entry.path == root && entry.directory)
+                .context("Missing recorded cleanup root.")?;
+            if matches!(&self.origin, Origin::Backup { .. }) {
+                let parent = root.parent().context("Missing backup directory.")?;
+                ensure!(
+                    Identity::from(&fs::symlink_metadata(parent)?) == entry.parent,
+                    "The original backup location is unavailable. Reconnect it before cleanup."
+                );
+            }
+        }
+        Ok(())
+    }
+
+    pub fn inspect(paths: &InstancePaths, origin: Origin, deadline: Instant) -> Result<Self> {
+        origin.validate(paths)?;
+        let mut entries = Vec::new();
+        collect(origin.path(), deadline, &mut entries)?;
+        match &origin {
+            Origin::Backup { path, .. } => {
+                ensure!(
+                    entries.len() == 3
+                        && entries.iter().all(|e| e.path == *path
+                            || e.path == path.join("database.sqlite3")
+                            || e.path == path.join("manifest.json")),
+                    "The backup contains other files. Keep it."
+                );
+            }
+            Origin::Worktree { admin, .. } => {
+                let first = entries.len();
+                collect(admin, deadline, &mut entries)?;
+                for entry in &entries[first..] {
+                    let name = entry
+                        .path
+                        .strip_prefix(admin)?
+                        .to_str()
+                        .context("Invalid Git path.")?;
+                    ensure!(
+                        matches!(
+                            name,
+                            "" | "HEAD"
+                                | "index"
+                                | "ORIG_HEAD"
+                                | "commondir"
+                                | "gitdir"
+                                | "logs"
+                                | "logs/HEAD"
+                        ),
+                        "Unknown Git registration file."
+                    );
+                }
+            }
+        }
+        entries.sort_by(|a, b| b.path.cmp(&a.path));
+        Ok(Self { origin, entries })
+    }
+}
+
+#[derive(Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Registry {
+    root: PathBuf,
+    database: Option<Identity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    initialized_folder: Option<Identity>,
+    items: Vec<Created>,
+}
+
+fn registry(home: &Path, paths: &InstancePaths) -> Result<Registry> {
+    let file = shutdown::record(home, paths, "created.json")?;
+    let registry: Registry = shutdown::read(home, &file)?.unwrap_or_else(|| Registry {
+        root: paths.root.clone(),
+        ..Registry::default()
+    });
+    ensure!(
+        registry.root == paths.root && registry.items.len() <= 256,
+        "Untrusted creation inventory."
+    );
+    Ok(registry)
+}
+
+// A pending restart must publish a database with the writer's schema. Keep
+// its creation identity for the first host, without claiming a clean close.
+pub(super) fn initialize_target(
+    home: &Path,
+    paths: &InstancePaths,
+    owner: &InstanceLock,
+    deadline: Instant,
+) -> Result<Database> {
+    owner.validate(paths)?;
+    let file = shutdown::record(home, paths, "created.json")?;
+    ensure!(
+        !file.try_exists()? && shutdown::observation(home, paths)?.is_none(),
+        "The new workspace already has creation or launch records."
+    );
+    shutdown::preflight(paths)?;
+    let folder = Identity::from(&fs::symlink_metadata(&paths.root)?);
+    let store = Store::create_service(&paths.database)?;
+    let database = Identity::from(&fs::symlink_metadata(&paths.database)?);
+    drop(store);
+    sync_dir(&paths.state)?;
+    let db = super::reset_state::physical_database(paths, deadline)?;
+    owner.validate(paths)?;
+    ensure!(
+        db.state == "compatible"
+            && db.identity == Some(database)
+            && db.seal.is_some()
+            && Identity::from(&fs::symlink_metadata(&paths.root)?) == folder,
+        "The new database changed during preparation."
+    );
+    shutdown::save(
+        home,
+        &file,
+        &Registry {
+            root: paths.root.clone(),
+            database: Some(database),
+            initialized_folder: Some(folder),
+            items: Vec::new(),
+        },
+    )?;
+    Ok(db)
+}
+
+pub(super) fn initialized_here(
+    home: &Path,
+    paths: &InstancePaths,
+    folder: Identity,
+    database: Identity,
+) -> bool {
+    registry(home, paths)
+        .is_ok_and(|r| r.initialized_folder == Some(folder) && r.database == Some(database))
+}
+
+pub(super) fn backup_directories(
+    home: &Path,
+    paths: &InstancePaths,
+    roots: &mut BTreeSet<PathBuf>,
+    deadline: Instant,
+) -> Result<()> {
+    for item in registry(home, paths)?.items {
+        if let Origin::Backup { path, .. } = &item.origin {
+            ensure!(Instant::now() < deadline, "Backup review timed out.");
+            roots.insert(
+                path.parent()
+                    .context("Missing backup directory.")?
+                    .to_owned(),
+            );
+            item.check_storage(paths)?;
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn remember(home: &Path, paths: &InstancePaths, origin: Origin) -> Result<()> {
+    let Some(evidence) = shutdown::observation(home, paths)? else {
+        return Ok(());
+    };
+    ensure!(
+        Identity::from(&fs::symlink_metadata(&paths.root)?) == evidence.folder
+            && Identity::from(&fs::symlink_metadata(&paths.database)?) == evidence.database,
+        "The database changed before creation could be recorded."
+    );
+    let item = Created::inspect(paths, origin, Instant::now() + Duration::from_secs(2))?;
+    let _lock = reset::lock_existing(&shutdown::record(home, paths, "created.lock")?, true)?;
+    let mut registry = registry(home, paths)?;
+    ensure!(
+        registry.database.is_none_or(|db| db == evidence.database),
+        "Previous ownership retained."
+    );
+    registry.database = Some(evidence.database);
+    registry
+        .items
+        .retain(|entry| entry.origin.path().try_exists().unwrap_or(true));
+    ensure!(
+        registry.items.len() < 256
+            && !registry
+                .items
+                .iter()
+                .any(|e| e.origin.path() == item.origin.path()),
+        "Existing creation records retained."
+    );
+    registry.items.push(item);
+    shutdown::save(
+        home,
+        &shutdown::record(home, paths, "created.json")?,
+        &registry,
+    )
+}
+
+pub(super) fn backup_origin(snapshot: &serde_json::Value) -> Result<Origin> {
+    let path = PathBuf::from(
+        snapshot["backup"]
+            .as_str()
+            .context("Missing backup path.")?,
+    );
+    let bytes = read_optional(&path.join("manifest.json"), RECORD_LIMIT)?
+        .context("Missing backup manifest.")?;
+    let digest = snapshot["database_sha256"]
+        .as_str()
+        .context("Missing verified snapshot digest.")?
+        .to_owned();
+    Ok(Origin::Backup {
+        path,
+        manifest: hash(&bytes),
+        digest,
+    })
+}
+
+pub(crate) fn remember_backup(paths: &InstancePaths, snapshot: &serde_json::Value) {
+    if !cfg!(target_os = "macos") {
+        return;
+    }
+    let result =
+        owner_identity().and_then(|(home, _, _)| remember(&home, paths, backup_origin(snapshot)?));
+    if let Err(error) = result {
+        tracing::warn!(%error, "Backup retained without cleanup authorization");
+    }
+}
+
+pub(super) fn worktree_origin(
+    repository: &crate::workspace::RepositoryInfo,
+    path: &Path,
+) -> Result<Origin> {
+    let link = read_text(&path.join(".git"))?;
+    let admin = PathBuf::from(
+        link.strip_prefix("gitdir: ")
+            .context("Missing Git worktree registration.")?,
+    );
+    let common = repository.common_directory.clone();
+    Ok(Origin::Worktree {
+        path: path.to_owned(),
+        project: repository.root.clone(),
+        project_id: Identity::from(&fs::symlink_metadata(&repository.root)?),
+        common_id: Identity::from(&fs::symlink_metadata(&common)?),
+        common,
+        head: read_text(&admin.join("HEAD"))?,
+        admin,
+    })
+}
+
+pub(crate) fn remember_worktree(repository: &crate::workspace::RepositoryInfo, path: &Path) {
+    if !cfg!(target_os = "macos") {
+        return;
+    }
+    let Some(root) = path.ancestors().nth(3) else {
+        return;
+    };
+    if path.parent() != Some(root.join("artifacts/worktrees").as_path()) {
+        return;
+    }
+    let result = owner_identity().and_then(|(home, _, _)| {
+        let paths = InstancePaths::for_workspace_review(root)?;
+        remember(&home, &paths, worktree_origin(repository, path)?)
+    });
+    if let Err(error) = result {
+        tracing::warn!(%error, "Task copy retained without cleanup authorization");
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Ownership {
+    pub version: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_clear: Option<bool>,
+    pub evidence: Observation,
+    pub inventory: String,
+    pub items: Vec<Created>,
+    pub excluded: Vec<PathBuf>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub private: Vec<Entry>,
+}
+
+fn private_files(
+    paths: &InstancePaths,
+    summary: &inventory::Summary,
+    host: &crate::server::InstanceRecord,
+    overlaps_project: impl Fn(&Path) -> bool,
+    deadline: Instant,
+) -> Vec<Entry> {
+    let mut files = Vec::new();
+    // Optional evidence must leave time for the close record. Never persist payloads.
+    let deadline = deadline.min(Instant::now() + Duration::from_secs(2));
+    let mut budget = 12 * 1024 * 1024_u64;
+    let mut capture = |path: PathBuf, valid: &dyn Fn(&[u8]) -> bool| -> Result<()> {
+        if overlaps_project(&path) || budget == 0 || Instant::now() >= deadline {
+            return Ok(());
+        }
+        let parent = path.parent().context("Missing file parent.")?;
+        verify_directory_chain(&paths.root, parent)?;
+        verify_metadata(&fs::symlink_metadata(parent)?, true, true)?;
+        let mut entry = Entry::inspect(&path, false, deadline)?;
+        if entry.directory || entry.bytes == 0 || entry.bytes > budget {
+            return Ok(());
+        }
+        budget -= entry.bytes;
+        let bytes = read_owned_optional(&path, entry.bytes, false)?.context("File moved.")?;
+        if valid(&bytes) && Entry::inspect(&path, false, deadline)? == entry {
+            entry.digest = Some(hash(&bytes));
+            files.push(entry);
+        }
+        Ok(())
+    };
+    let _ = capture(paths.logs.join("agentpane.jsonl"), &|bytes| {
+        let mut started = false;
+        let Some(lines) = bytes.strip_suffix(b"\n") else {
+            return false;
+        };
+        for line in lines.split(|byte| *byte == b'\n') {
+            if Instant::now() >= deadline || line.len() > 64 * 1024 {
+                return false;
+            }
+            let Ok(event) = serde_json::from_slice::<serde_json::Value>(line) else {
+                return false;
+            };
+            if event["schema"] != 1
+                || ![
+                    "timestamp",
+                    "severity",
+                    "event_code",
+                    "component",
+                    "outcome",
+                ]
+                .iter()
+                .all(|name| event[*name].is_string())
+            {
+                return false;
+            }
+            if event["event_code"] == "service.started" {
+                if event["data_dir"].as_str() != paths.root.to_str()
+                    || event["component"] != "server"
+                    || !event["instance_id"].is_string()
+                    || !event["boot_id"].is_string()
+                    || !event["version"].is_string()
+                    || !event["address"].is_string()
+                    || event.as_object().map(|o| o.len()) != Some(11)
+                {
+                    return false;
+                }
+                if event["boot_id"] == host.boot_id {
+                    if event["instance_id"] != host.instance_id || event["address"] != host.address
+                    {
+                        return false;
+                    }
+                    started = true;
+                }
+            } else if event.get("detail").is_none()
+                || event.as_object().map(|o| o.len())
+                    != Some(7 + usize::from(event["operation_id"].is_string()))
+            {
+                return false;
+            }
+        }
+        started
+    });
+    for (id, epoch, digest) in &summary.exports {
+        if uuid::Uuid::parse_str(id).is_ok() && uuid::Uuid::parse_str(epoch).is_ok() {
+            let path = paths
+                .artifacts
+                .join("history-exports")
+                .join(format!("{id}-{epoch}.txt"));
+            let _ = capture(path, &|bytes| hash(bytes) == *digest);
+        }
+    }
+    for (id, epoch) in &summary.sessions {
+        if uuid::Uuid::parse_str(id).is_err() || uuid::Uuid::parse_str(epoch).is_err() {
+            continue;
+        }
+        let _ = capture(paths.transcripts.join(format!("{id}.jsonl")), &|bytes| {
+            let Some(lines) = bytes.strip_suffix(b"\n") else {
+                return false;
+            };
+            lines.split(|byte| *byte == b'\n').all(|line| {
+                Instant::now() < deadline
+                    && serde_json::from_slice::<crate::domain::TranscriptFrame>(line).is_ok_and(
+                        |frame| {
+                            frame.epoch == *epoch
+                                && frame.encoding == "base64"
+                                && frame.sequence > 0
+                                && !frame.gap
+                                && chrono::DateTime::parse_from_rfc3339(&frame.captured_at).is_ok()
+                                && base64::engine::general_purpose::STANDARD
+                                    .decode(&frame.data)
+                                    .is_ok()
+                                && serde_json::to_vec(&frame).is_ok_and(|encoded| encoded == line)
+                        },
+                    )
+            })
+        });
+    }
+    files
+}
+
+pub(super) fn capture(
+    home: &Path,
+    paths: &InstancePaths,
+    evidence: &Observation,
+    host: &crate::server::InstanceRecord,
+    deadline: Instant,
+) -> Result<String> {
+    let db = Database::inspect(paths, deadline);
+    let summary = db.summary.as_ref().context("No compatible inventory.")?;
+    ensure!(
+        !summary.unresolved && !summary.check_hold && !summary.external_hold,
+        "Resolve pending work before deletion."
+    );
+    ensure!(
+        evidence.verified_close()
+            && db.schema.map(i64::from) == Some(crate::store::CURRENT_SCHEMA_VERSION)
+            && db.schema == evidence.schema
+            && db.seal == evidence.seal
+            && db.identity == Some(evidence.database)
+            && !summary.items.truncated
+            && summary.project_roots.len() <= 256,
+        "Ownership inventory is incomplete."
+    );
+    let overlaps_project = |path: &Path| {
+        summary
+            .project_roots
+            .iter()
+            .any(|root| !root.is_absolute() || root.starts_with(path) || path.starts_with(root))
+    };
+    ensure!(
+        !overlaps_project(&paths.database)
+            && !overlaps_project(&reset::journal_directory(home, paths)),
+        "The database or saved requests overlap a registered project."
+    );
+    let registry = registry(home, paths)?;
+    ensure!(
+        registry.database.is_none_or(|d| d == evidence.database),
+        "The database was replaced."
+    );
+    let mut items = Vec::new();
+    for item in registry.items {
+        ensure!(Instant::now() < deadline, "Ownership inventory timed out.");
+        if overlaps_project(item.origin.path()) {
+            continue;
+        }
+        if let Origin::Worktree {
+            path,
+            project,
+            common,
+            ..
+        } = &item.origin
+        {
+            if !summary.managed.iter().any(|(p, original, repo)| {
+                p == path && project == original && *repo == format!("git:{}", common.display())
+            }) {
+                continue;
+            }
+        }
+        if item.origin.path().try_exists()? {
+            items.push(item);
+        }
+    }
+    let mut excluded = Vec::new();
+    for entry in &summary.items.items {
+        if let Some(path) = &entry.path {
+            if !items.iter().any(|created| created.origin.path() == path) {
+                excluded.push(path.clone());
+            }
+        }
+    }
+    let private = private_files(paths, summary, host, overlaps_project, deadline);
+    let value = Ownership {
+        version: u8::try_from(crate::store::CURRENT_SCHEMA_VERSION)?,
+        delivery_clear: Some(true),
+        evidence: evidence.clone(),
+        inventory: hash(&serde_json::to_vec(summary)?),
+        items,
+        excluded,
+        private,
+    };
+    ensure!(Instant::now() < deadline, "Ownership inventory timed out.");
+    shutdown::save(
+        home,
+        &shutdown::record(home, paths, "ownership.json")?,
+        &value,
+    )?;
+    Ok(hash(&serde_json::to_vec(&value)?))
+}
+
+pub(super) fn load(
+    home: &Path,
+    paths: &InstancePaths,
+    evidence: &Observation,
+) -> Result<Ownership> {
+    let value: Ownership = shutdown::read(home, &shutdown::record(home, paths, "ownership.json")?)?
+        .context("No complete ownership inventory. Keep this folder.")?;
+    let mut expected = evidence.clone();
+    let digest = expected.ownership_sha256.take();
+    ensure!(
+        evidence.verified_close()
+            && digest == Some(hash(&serde_json::to_vec(&value)?))
+            && matches!(
+                (value.version, evidence.schema),
+                (1, Some(1)) | (2, Some(2))
+            )
+            && value.evidence == expected
+            && evidence.created
+            && value.inventory.len() == 64,
+        "The ownership inventory is stale. Keep this folder."
+    );
+    ensure!(
+        value.delivery_clear == Some(true),
+        "Cannot verify that checkout delivery is resolved. Keep this folder."
+    );
+    Ok(value)
+}

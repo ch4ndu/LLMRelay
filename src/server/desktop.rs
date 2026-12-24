@@ -8,7 +8,6 @@ use super::{
 use crate::control::DesktopRequest;
 use crate::operations::Application;
 use crate::protocol;
-use crate::providers::codex_app_server::ConversationOperation;
 use crate::store::Store;
 use anyhow::Result;
 use axum::extract::Query;
@@ -455,9 +454,6 @@ fn operation(
         | WebOperation::CheckRun {
             suite_name: Some(_),
             ..
-        }
-        | WebOperation::Conversation {
-            operation: ConversationOperation::Interrupt { .. },
         } => {
             return Err(unsupported());
         }
@@ -501,8 +497,7 @@ fn operation(
                 ));
             }
         },
-        WebOperation::Conversation { .. }
-        | WebOperation::RecipeScheduleExecutionPreview { .. }
+        WebOperation::RecipeScheduleExecutionPreview { .. }
         | WebOperation::SnapshotVerify { .. }
         | WebOperation::TripSetupDispatch { .. }
         | WebOperation::RuntimeProbeLaunch { .. }

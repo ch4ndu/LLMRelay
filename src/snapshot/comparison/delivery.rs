@@ -123,7 +123,6 @@ fn exclusive(connection: &Connection, repository: &str) -> Result<()> {
     let blocked:bool=connection.query_row(
         "SELECT EXISTS(SELECT 1 FROM claims WHERE repository_identity=?1
                AND state IN ('reserved','launching','running','unknown','stopping'))
-         OR EXISTS(SELECT 1 FROM conversation_reservations WHERE repository_identity=?1 AND state!='released')
          OR EXISTS(SELECT 1 FROM recovery_records WHERE id='database-restore-hold' AND state='attention_required')
          OR EXISTS(SELECT 1 FROM tasks t JOIN projects p ON p.id=t.project_id
             JOIN attempts a ON a.task_id=t.id WHERE p.repository_identity=?1 AND (
@@ -487,7 +486,7 @@ pub(crate) fn execute(store: &Store, artifacts: &Path, command: Command) -> Resu
         tx.commit()?;
     }
     // No SQL write lock spans filesystem or Git work. The pending receipt
-    // excludes claims and conversations until exact verification succeeds.
+    // excludes claims until exact verification succeeds.
     let transfer = (|| -> Result<()> {
         let fresh = preview_in(store, artifacts, target, &plan)?;
         ensure!(fresh["preview"] == command.preview, "Checkout changed");

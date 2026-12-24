@@ -361,7 +361,7 @@ struct TicketQueueState {
         return .eligible
     }
 
-    enum Remedy { case project, workflow, content, dependencies, knowledge, conversations, decisions, refresh }
+    enum Remedy { case project, workflow, content, dependencies, knowledge, decisions, refresh }
 
     var label: String {
         ticketLabel(task["lifecycle"].text) + " · " + progress.message
@@ -388,7 +388,6 @@ struct TicketQueueState {
              "scheduler.capability_authority_stale", "scheduler.task_profile_authority_stale":
             return ("Review this task’s team and check access again.", .workflow)
         case "scheduler.knowledge_hold", "scheduler.recipe_pin_stale": return ("Review project notes and recipes", .knowledge)
-        case "scheduler.conversation_repository_reserved": return ("A conversation is using this folder", .conversations)
         case "scheduler.dependency_incomplete": return ("Waiting for another task", .dependencies)
         case "scheduler.checkout_authorization_stale": return ("Review folder access in Workflow", .workflow)
         case "scheduler.task_access_stale": return ("Full access no longer matches. Revoke it and review the task settings.", nil)
@@ -582,7 +581,6 @@ private enum TicketEdit: Equatable {
             self = .create
             return
         }
-        guard fields["source"].isNull else { return nil }
         switch fields["edit"].text {
         case "fields": self = .fields
         case "workflow": self = .workflow
@@ -600,7 +598,6 @@ private struct TicketDraft: Equatable {
     let target: J
     let project: J
     let task: J
-    let source: J
     var title: String
     var description: String
     var criteria: String
@@ -613,14 +610,13 @@ private struct TicketDraft: Equatable {
     var dependency = ""
     var reference = ""
 
-    @MainActor init(_ edit: TicketEdit, scope: TicketScope, form: DesktopForm, source: J = .null) {
+    @MainActor init(_ edit: TicketEdit, scope: TicketScope, form: DesktopForm) {
         self.form = form
         self.edit = edit
         identity = scope.identity
         target = scope.target
         project = scope.project
         task = scope.task
-        self.source = source
         title = task["title"].text
         description = task["description"].text
         criteria = task["acceptance_criteria"].items.map(\.text).joined(separator: "\n")
@@ -633,7 +629,7 @@ private struct TicketDraft: Equatable {
         if case .integration(let id) = edit { dependency = id }
     }
 
-    var ordinaryCreate: Bool { edit == .create && source.isNull && !workflow.single && !workflow.main && !workflow.allowParallel }
+    var ordinaryCreate: Bool { edit == .create && !workflow.single && !workflow.main && !workflow.allowParallel }
 
     var teamDefaults: [String: TicketRole] {
         return TeamPreset.choices(project["settings"]["roles"]) ?? [:]
@@ -694,7 +690,7 @@ private struct TicketDraft: Equatable {
     }
 
     // Save the editable selection even if it is incomplete. Only the service can
-    // turn these references into a workflow, a conversation bundle or permission.
+    // turn these references into a workflow or permission.
     var localFields: J {
         var fields: J = ["edit": .string(edit.key)]
         if edit == .create || edit == .fields {
@@ -716,7 +712,6 @@ private struct TicketDraft: Equatable {
         if !roles.isEmpty { fields["roles"] = .object(roles.mapValues(\.config)) }
         if !teamPreset.isNull { fields["teamPreset"] = teamPreset }
         if !ledgerReference.isNull { fields["ledgerReference"] = ledgerReference }
-        if !source.isNull { fields["source"] = source }
         switch edit {
         case .addDependency: fields["dependency"] = .string(dependency)
         case .integration:
@@ -730,7 +725,7 @@ private struct TicketDraft: Equatable {
     @MainActor init?(resuming form: DesktopForm, fields: J, scope: TicketScope) {
         guard scope.current, scope.project.id == form.scope.projectID, scope.task.id == form.scope.taskID,
               let edit = TicketEdit(fields: fields, taskID: scope.task.id) else { return nil }
-        self.init(edit, scope: scope, form: form, source: fields["source"])
+        self.init(edit, scope: scope, form: form)
         if edit == .create || edit == .fields {
             guard let priority = fields["priority"].number else { return nil }
             self.priority = priority
@@ -915,13 +910,6 @@ private struct TicketDraft: Equatable {
             }
             command["selection"] = workflow.selection
             if !teamInput.isNull { command["selection"]["trip_team"] = teamInput }
-            if !source.isNull {
-                let messages = source["messages"].items
-                command["conversation_source"] = source
-                detail += messages.isEmpty
-                    ? "\n\nLink conversation \(source["conversation_id"].text) without attaching any messages."
-                    : "\n\nSave a reference copy of \(messages.count) selected messages from \(source["conversation_id"].text)."
-            }
             if preparing { return TicketRequest(command, "Add to queue", detail, route: .workflow) }
             return TicketRequest(command, edit.saveLabel, detail, route: .workflow)
         case .fields:
@@ -1005,7 +993,6 @@ struct TicketsView: View {
     @State private var grouped = true
     @State private var draftsProject = ""
     @State private var requestedEdit: (edit: TicketEdit, taskID: String, version: J)?
-    @State private var discardImport = false
     @FocusState private var searching: Bool
 
     var body: some View {
@@ -1017,8 +1004,6 @@ struct TicketsView: View {
             } else if model.state.isNull {
                 Text("Connect to the service to load tasks.")
                 Button("Refresh") { model.refresh() }.desktopAction(.primary)
-            } else if !model.promotion.isNull {
-                promotion(model.promotion).studioCard()
             } else if model.state["projects"].items.isEmpty {
                 Text("Add a project before creating tasks.")
                 Button("Add project…") { model.addProject() }.desktopAction(.primary)
@@ -1092,7 +1077,7 @@ struct TicketsView: View {
               model.page == .tickets, id != model.projectID, model.state.canAddTask(to: id),
               !model.busy, !model.readOnly, model.confirmation == nil, model.pending == nil, model.flushForms() else { return }
         if let editor {
-            guard editor.edit == .create, editor.source.isNull, editor.matchesProject(TicketScope(model)),
+            guard editor.edit == .create, editor.matchesProject(TicketScope(model)),
                   model.state.canAddTask(to: editor.project.id), model.preparation?.owns(editor.form) != true else { return }
             if model.formStatus(editor.form) == .unsaved {
                 finish(nil)
@@ -1194,15 +1179,14 @@ struct TicketsView: View {
         return nil
     }
 
-    private func begin(_ edit: TicketEdit, scope: TicketScope, promotion: J = .null,
+    private func begin(_ edit: TicketEdit, scope: TicketScope,
                        copyingTextFrom saved: DesktopForm? = nil, followUp: DesktopModel.FollowUpDraft? = nil) {
         if let followUp, followUp.identity != model.identity || followUp.projectID != scope.project.id {
             model.showError("The project changed. Open the original task to create a follow-up.")
             return
         }
         guard scope.current, editor == nil, !model.ticketHasEdits, !scope.project.isNull,
-              !model.busy, model.confirmation == nil, promotion == model.promotion,
-              promotion.isNull || promotion["project_id"].text == scope.project.id else {
+              !model.busy, model.confirmation == nil else {
             model.showError(DesktopError.stale.localizedDescription)
             return
         }
@@ -1224,14 +1208,7 @@ struct TicketsView: View {
             guard model.taskID == taskID, model.target.isNull else { return }
         }
         guard let form = model.makeForm(.ticket, taskID: taskID) else { return }
-        var source = J.null
-        if !promotion.isNull {
-            let selection = promotion["source"]
-            source = ["conversation_id": selection["conversation_id"], "messages": .array(selection["messages"].items.map {
-                ["message_id": $0["message_id"], "content_hash": $0["content_hash"]]
-            })]
-        }
-        var draft = TicketDraft(edit, scope: TicketScope(model), form: form, source: source)
+        var draft = TicketDraft(edit, scope: TicketScope(model), form: form)
         if edit == .create {
             if let saved {
                 draft.title = saved.fields["title"].text
@@ -1244,23 +1221,18 @@ struct TicketsView: View {
                     draft.regressionChecks = selected
                     draft.workflow.checks = draft.workflow.checks.filter { selected.contains($0) }
                 }
-            } else if !promotion.isNull {
-                if !promotion["link_only"].flag { draft.setRequest(promotion["original_request"].text) }
-            } else {
-                if let citation = model.ledgerCitationForDraft(projectID: scope.project.id) {
-                    draft.ledgerReference = ["project_id": .string(scope.project.id), "title": .string(citation.title),
-                                             "id": .string(citation.id)]
-                }
+            } else if let citation = model.ledgerCitationForDraft(projectID: scope.project.id) {
+                draft.ledgerReference = ["project_id": .string(scope.project.id), "title": .string(citation.title),
+                                         "id": .string(citation.id)]
             }
             model.ledgerCitation = nil
         }
-        if edit != .create || saved != nil || followUp != nil || !promotion.isNull || !draft.ledgerReference.isNull {
+        if edit != .create || saved != nil || followUp != nil || !draft.ledgerReference.isNull {
             model.saveForm(form, fields: draft.localFields)
         }
         closeDrafts()
         editor = draft
         model.editingTicketID = draft.form.id
-        if !promotion.isNull { model.clearPromotion() }
     }
 
     private func resume(_ form: DesktopForm, scope: TicketScope) {
@@ -1359,7 +1331,7 @@ struct TicketsView: View {
               model.projectID == scope.projectID, project.id == scope.projectID,
               project["repository_identity"].text == scope.repository, project["repository_path"].text == scope.path,
               project["base_revision"].text == scope.baseRevision else { return true }
-        guard model.taskID.isEmpty, model.sessionID.isEmpty, model.target.isNull, model.promotion.isNull,
+        guard model.taskID.isEmpty, model.sessionID.isEmpty, model.target.isNull,
               model.confirmation == nil, !model.ticketHasEdits else { return true }
         return model.creatingTicket || editor != nil ||
             model.choosingTaskProject || !draftsProject.isEmpty || search != created.search || section != created.section
@@ -1382,57 +1354,6 @@ struct TicketsView: View {
         model.openOverview(.inbox, revision: model.state["revision"].text, project: created.scope.projectID, task: created.task)
         if model.page == .inbox && model.projectID == created.scope.projectID && model.taskID == created.task {
             model.beginCreatedPreparationIfNeeded()
-        }
-    }
-
-    private func promotion(_ handoff: J) -> some View {
-        let project = model.state["projects"].items.first { $0.id == handoff["project_id"].text }
-        let source = handoff["source"]
-        let linkOnly = handoff["link_only"].flag
-        return VStack(alignment: .leading, spacing: 12) {
-            Text("Create a draft from this conversation?").font(studio.title)
-            Text(verbatim: project?["display_name"].text ?? "Project unavailable")
-            if !linkOnly && !handoff["original_request"].text.isEmpty {
-                Text("Task description").font(.headline)
-                ScrollView {
-                    Text(verbatim: handoff["original_request"].text).textSelection(.enabled)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }.frame(maxHeight: 130)
-            }
-            if linkOnly {
-                Text(verbatim: "Link conversation \(source["conversation_id"].text) without messages. The task starts blank. No agent will run.")
-            } else {
-                Text("When you save, AgentPane checks that the selected messages still match. No agent will start.")
-            }
-            if !model.forms(.ticket).isEmpty {
-                Text("This creates a separate local draft. Your other drafts stay on this Mac.")
-            }
-            if let block = startBlock("") { Text(verbatim: block) }
-            let ready = model.state.canAddTask(to: handoff["project_id"].text)
-            if !ready { StudioBadge("Finish project setup before creating this draft", .pending) }
-            HStack {
-                Button("Create local draft") {
-                    guard model.promotion == handoff, let project, model.project == project, !model.ticketHasEdits else { return }
-                    guard !source["conversation_id"].text.isEmpty, case .array(let messages) = source["messages"],
-                          messages.isEmpty == linkOnly else {
-                        model.showError("The conversation selection is inconsistent. Discard this import and select the source again.")
-                        return
-                    }
-                    begin(.create, scope: TicketScope(model), promotion: handoff)
-                }.desktopAction(.primary).disabled(!ready || project != model.project || model.ticketHasEdits || startBlock("") != nil)
-                Button("Discard import…", role: .destructive) { discardImport = true }
-                    .alert("Discard this import?", isPresented: $discardImport) {
-                        Button("Keep import", role: .cancel) {}
-                        Button("Discard import", role: .destructive) {
-                            if model.promotion == handoff { model.clearPromotion() }
-                        }
-                    } message: {
-                        Text("The conversation stays unchanged. You will lose this unsaved selection.")
-                    }
-            }
-            if !linkOnly {
-                ScrollView { TicketExcerpts(messages: handoff["previews"].items) }
-            }
         }
     }
 
@@ -1629,9 +1550,6 @@ private struct TicketDraftRow: View {
                 Text(verbatim: (fields["single"].flag ? "Single agent" : "TRIP team") +
                     (fields["main"].flag ? " · Original folder" : " · Separate workspace"))
             }
-            if !fields["source"].isNull {
-                Text("Conversation linked · \(fields["source"]["messages"].items.count) references")
-            }
             if !fields["description"].text.isEmpty {
                 Text(verbatim: fields["description"].text).lineLimit(2).foregroundColor(.secondary)
             }
@@ -1653,12 +1571,6 @@ private struct TicketDraftRow: View {
                     ForEach(fields["roles"].fields.keys.sorted(), id: \.self) { role in
                         let choice = TicketRole(fields["roles"][role])
                         Text(verbatim: "\(ticketLabel(role)) · \(choice.provider) · \(choice.model) · \(choice.effort)")
-                    }
-                    if !fields["source"].isNull {
-                        Text(verbatim: "Conversation · " + fields["source"]["conversation_id"].text)
-                        Text(verbatim: fields["source"]["messages"].items.map {
-                            $0["message_id"].text + " · " + $0["content_hash"].text
-                        }.joined(separator: "\n"))
                     }
                     Text(verbatim: "Local draft · " + form.id.uuidString).font(.caption)
                 }.frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled)
@@ -1684,9 +1596,6 @@ private struct TicketEditor: View {
     @State private var fullAccess = false
     @State private var editingOptions = false
     @State private var folderSummary = ""
-    @State private var references: [J]?
-    @State private var referenceError = ""
-    @State private var reload = 0
     @State private var copied = false
 
     private var model: DesktopModel { scope.model }
@@ -1703,9 +1612,6 @@ private struct TicketEditor: View {
             $0.scope.taskID == draft.task.id && $0.id != draft.form.id && model.formStatus($0) == .uncertain
         }) {
             return "An earlier save is unconfirmed. Finish later and check Drafts on this Mac."
-        }
-        if !draft.source.isNull && references == nil {
-            return referenceError.isEmpty ? "Checking conversation references…" : referenceError
         }
         if (draft.edit == .create || draft.edit == .workflow), draft.workflow.main,
            let reason = originalFolderIssue { return reason }
@@ -1784,7 +1690,6 @@ private struct TicketEditor: View {
             writingRequest = creating
             writingTitle = draft.edit == .fields
         }
-        .task(id: [scope.revision.text, String(reload)]) { await loadReferences() }
         .task(id: inspectionKey) { await checkProviders() }
         .task(id: [draft.project.id, String(draft.workflow.main)]) { await inspectFolder() }
     }
@@ -1860,7 +1765,6 @@ private struct TicketEditor: View {
         if !blank && !locked, let reason = issue {
             HStack {
                 Text(verbatim: reason).foregroundColor(studio.colors.bad).fixedSize(horizontal: false, vertical: true)
-                if !referenceError.isEmpty { Button("Check again") { reload += 1 } }
             }
         } else if creating {
             if needsOutcome && !blank {
@@ -1958,13 +1862,6 @@ private struct TicketEditor: View {
             Text("Expected results · One per line").font(.headline)
             TextEditor(text: $draft.criteria).frame(minHeight: 110).border(studio.border)
                 .accessibilityLabel("Expected results, one per line")
-            if !draft.source.isNull {
-                StudioDisclosure("Conversation references") {
-                    Text(verbatim: draft.source["conversation_id"].text).textSelection(.enabled)
-                    if let references { TicketExcerpts(messages: references) }
-                    else { Text("Only the link and selected message identifiers are saved locally.") }
-                }
-            }
         }
     }
 
@@ -1987,18 +1884,10 @@ private struct TicketEditor: View {
 
     private var newTask: some View {
         VStack(alignment: .leading, spacing: 12) {
-            if draft.source.isNull {
-                TaskProjectPicker(model: model, change: chooseProject)
-                if model.state.taskProjects.count > 1 {
-                    Text("Changing projects moves the request, expected results and priority. The new project’s defaults replace your settings. Full access resets to off.")
-                        .font(.callout).foregroundColor(studio.muted)
-                }
-            } else {
-                Label(draft.project["display_name"].text, systemImage: "folder")
-                StudioDisclosure("Conversation references") {
-                    Text("These messages belong to this project. Start a new task to choose another project.")
-                    if let references { TicketExcerpts(messages: references) }
-                }
+            TaskProjectPicker(model: model, change: chooseProject)
+            if model.state.taskProjects.count > 1 {
+                Text("Changing projects moves the request, expected results and priority. The new project’s defaults replace your settings. Full access resets to off.")
+                    .font(.callout).foregroundColor(studio.muted)
             }
             Text("What should change?").font(.title3.bold())
             TextEditor(text: Binding(get: { draft.description }, set: { draft.setRequest($0) }))
@@ -2347,35 +2236,6 @@ private struct TicketEditor: View {
         }
     }
 
-    private func loadReferences() async {
-        let source = draft.source
-        guard !source.isNull, !locked, references == nil, scope.current else { return }
-        referenceError = ""
-        let selected = source["messages"].items
-        var operation: J = ["action": selected.isEmpty ? "detail" : "messages",
-                            "project_id": .string(scope.project.id), "conversation_id": source["conversation_id"]]
-        if selected.isEmpty { operation["after"] = 0 }
-        do {
-            let response = try await model.read("/api/operation", body: ["kind": "conversation", "operation": operation])
-            try Task.checkCancellation()
-            guard scope.current, !locked, draft.source == source else { throw DesktopError.stale }
-            let messages = Dictionary(grouping: response["result"]["messages"].items, by: \.id)
-            var seen = Set<String>()
-            references = try selected.map { item in
-                let id = item["message_id"].text
-                guard seen.insert(id).inserted, let matches = messages[id], matches.count == 1,
-                      let message = matches.first, message["selectable"].flag,
-                      message["source"]["conversation_id"] == source["conversation_id"],
-                      message["content_hash"] == item["content_hash"] else { throw DesktopError.stale }
-                return message
-            }
-        } catch {
-            if !Task.isCancelled {
-                referenceError = "The conversation or selected messages could not be verified. Keep this draft and check the source."
-            }
-        }
-    }
-
     private func save(queue: Bool) {
         guard scope.current, !locked, saveIssue == nil, !queue || draft.edit == .create,
               !queue || (model.preparation == nil && (!draft.workflow.single || !draft.criteriaValues.items.isEmpty)),
@@ -2573,11 +2433,10 @@ private struct TicketDetail: View {
                     Button("Sessions and permissions") { scope.open(.sessions) }
                     Button("History and activity") { scope.open(.history) }
                     Button("Task notes and recipes") { scope.open(.automation) }
-                    Button("Chat") { scope.open(.conversations) }
                 }.fixedSize()
             }
             Picker("Task sections", selection: $tab) {
-                ForEach(["Details", "Workflow", "Dependencies", "Reports", "Sources"], id: \.self) {
+                ForEach(["Details", "Workflow", "Dependencies", "Reports"], id: \.self) {
                     Text($0).tag($0)
                 }
             }.pickerStyle(.segmented).labelsHidden()
@@ -2589,9 +2448,7 @@ private struct TicketDetail: View {
                     case "Dependencies":
                         dependencies
                     case "Reports":
-                        TicketRead(scope: scope, kind: .reports).id(scope.revision.text)
-                    case "Sources":
-                        TicketRead(scope: scope, kind: .sources).id(scope.revision.text)
+                        TicketReports(scope: scope).id(scope.revision.text)
                     default:
                         overview
                     }
@@ -2917,8 +2774,6 @@ private struct TicketCheckout: View {
             Button("Review dependencies") { tab = "Dependencies" }
         case .knowledge:
             Button("Open Automation") { scope.open(.automation) }
-        case .conversations:
-            Button("Open Chat") { scope.open(.conversations) }
         case .decisions:
             Button("Review in Decisions") { scope.open(.decisions) }
         case .refresh:
@@ -3084,10 +2939,8 @@ private struct TicketTeam: View {
 }
 
 @MainActor
-private struct TicketRead: View {
-    enum Kind { case reports, sources }
+private struct TicketReports: View {
     let scope: TicketScope
-    let kind: Kind
     @State private var value: J = .null
     @State private var error = ""
     @State private var reload = 0
@@ -3101,10 +2954,7 @@ private struct TicketRead: View {
             } else if value.isNull {
                 ProgressView("Loading task details…")
             } else {
-                switch kind {
-                case .reports: reports
-                case .sources: sources
-                }
+                reports
                 Button("Reload details") { reload += 1 }
             }
         }
@@ -3127,37 +2977,17 @@ private struct TicketRead: View {
         guard scope.current, !scope.task.isNull else { throw DesktopError.stale }
         let task = scope.task
         let path = "/api/tasks/" + desktopSegment(task.id)
-        switch kind {
-        case .reports:
-            let result = try await scope.model.read(path + "/content")
-            let attempt = task["active_attempt"]
-            guard result["task_id"].text == task.id, result["attempt_id"] == attempt["id"],
-                  result["content_revision"] == (attempt.isNull ? "" : attempt["content_revision"]) else { throw DesktopError.stale }
-            guard result["records"].items.allSatisfy({ record in
-                guard !record.id.isEmpty, case .string = record["summary"], !record["created_at"].text.isEmpty,
-                      record["kind"] == "report" || record["kind"] == "rework_request" else { return false }
-                if case .string = record["plan"] { return true }
-                return record["plan"].isNull
-            }) else { throw DesktopError.invalid }
-            return result
-        case .sources:
-            let command: J = ["kind": "conversation", "operation": ["action": "task_sources",
-                              "project_id": task["project_id"], "task_id": .string(task.id)]]
-            let reply = try await scope.model.read("/api/operation", body: command)
-            let result = reply["result"]
-            guard let source = result.fields["conversation_source"] else { throw DesktopError.invalid }
-            if !source.isNull {
-                let bundle = source["bundle"]
-                guard bundle["project_id"] == task["project_id"], !source["bundle_hash"].text.isEmpty,
-                      !bundle["conversation_id"].text.isEmpty, case .array(let messages) = bundle["messages"],
-                      messages.allSatisfy({ message in
-                          guard case .string = message["text"] else { return false }
-                          return !message.id.isEmpty && !message["content_hash"].text.isEmpty &&
-                              message["source"]["conversation_id"] == bundle["conversation_id"]
-                      }) else { throw DesktopError.invalid }
-            }
-            return result
-        }
+        let result = try await scope.model.read(path + "/content")
+        let attempt = task["active_attempt"]
+        guard result["task_id"].text == task.id, result["attempt_id"] == attempt["id"],
+              result["content_revision"] == (attempt.isNull ? "" : attempt["content_revision"]) else { throw DesktopError.stale }
+        guard result["records"].items.allSatisfy({ record in
+            guard !record.id.isEmpty, case .string = record["summary"], !record["created_at"].text.isEmpty,
+                  record["kind"] == "report" || record["kind"] == "rework_request" else { return false }
+            if case .string = record["plan"] { return true }
+            return record["plan"].isNull
+        }) else { throw DesktopError.invalid }
+        return result
     }
 
     @ViewBuilder private var reports: some View {
@@ -3196,50 +3026,5 @@ private struct TicketRead: View {
             Divider()
         }
         Button("Review decisions and approvals") { scope.open(.decisions) }
-    }
-
-    @ViewBuilder private var sources: some View {
-        let source = value["conversation_source"]
-        if source.isNull {
-            Text("No conversation source was saved with this task.")
-        } else {
-            let bundle = source["bundle"]
-            let attribution = bundle["attribution"]
-            Text("Saved conversation references").font(.headline)
-            Text(verbatim: "\(attribution["model"].text) · \(attribution["effort"].text) · \(bundle["history_coverage"].text)")
-            Text(verbatim: bundle["conversation_id"].text).font(.caption).textSelection(.enabled)
-            TicketExcerpts(messages: bundle["messages"].items)
-            let items = scope.model.state["attention"].items.filter {
-                let target = $0["target"]
-                return target["kind"] == "conversation" && target["project_id"] == bundle["project_id"] &&
-                    target["conversation_id"] == bundle["conversation_id"]
-            }
-            ForEach(items, id: \.id) { item in
-                Button("Review in Chat · " + item["title"].text) {
-                    scope.model.openAttention(item["target"], id: item.id)
-                }
-            }
-            Button("Open project chat") { scope.open(.conversations) }
-        }
-    }
-}
-
-private struct TicketExcerpts: View {
-    let messages: [J]
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text(messages.isEmpty ? "Conversation link only. No messages attached."
-                 : "These excerpts are for reference only. They don’t give the agent permission to act.").foregroundColor(.secondary)
-            ForEach(messages.indices, id: \.self) { index in
-                let message = messages[index]
-                Divider()
-                Text(verbatim: ticketLabel(message["source"]["kind"].text) + " · " + message["coverage"].text).font(.headline)
-                Text(verbatim: message["text"].text)
-                StudioDisclosure("Message details") {
-                    Text(verbatim: message.id + "\n" + message["content_hash"].text).font(.caption.monospaced())
-                }
-            }
-        }.textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
     }
 }

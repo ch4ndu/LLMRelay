@@ -50,7 +50,7 @@ The service calls a queued task `ready`. A queued verification starts its
 five-minute window when the service reserves that task. Changes to the
 authorized scope require another review.
 
-Open [Chat](#conversations-and-source-linked-tasks), [History](#workflow-and-provider-comparisons)
+Open [History](#workflow-and-provider-comparisons)
 or [Automation](#recipes-and-reusable-project-profiles) in the sidebar.
 Open **Watch → Sessions** for agent sessions and **Settings → Diagnostics**
 for [service recovery](OPERATIONS.md#background-service-and-menu-bar).
@@ -813,33 +813,6 @@ no cooldown or inferred reset deadline. Existing model changes retain their role
 and checkpoint requirements. See [provider recovery operations](OPERATIONS.md#provider-capacity-and-usage-recovery)
 for unsupported signals and reconnect behavior.
 
-## Conversations and source-linked tasks
-
-Choose a project and open **Chat → New conversation**.
-Conversations use a separate read-only Codex profile. Sign in through Codex.
-AgentPane checks the installed Codex version automatically for a new profile.
-If the project has no settings, choose **Save project settings…** here.
-Review the defaults shared with future Single agent tasks. Saving is free
-and starts no task.
-
-If there is no active profile, open **Set up chat**. Review the project
-settings and instructions. Choose **Save conversation profile…**, then
-**Check connection for free…**. Choose **Send test message…** to ask
-Codex about the project using your account’s credits. Choose **Review test reply** before **Enable chat…**.
-See [conversation permissions](SECURITY.md#experimental-structured-conversations).
-
-Send a message while Codex is idle or give it more direction while it works. **Stop reply…** interrupts the reply and keeps the session open. **Disconnect Codex…** releases the slot once Codex exits. **Resume conversation…** checks access and the saved session again. Recovery items under **Needs you** open the affected conversation. Denied native requests remain history, without an Allow action. Textual questions can be answered in a follow-up. History is a bounded recorded projection, not a full native transcript.
-
-Under **Create task from conversation**, choose **Link this conversation
-without excerpts** to leave the task text blank. Alternatively, choose up to
-16 messages and 24 KiB of text. To copy your own words into the task, select
-**Use my first selected message as the task request** and review the preview.
-Choose **Review task draft…** and check the request and workflow. This project
-needs a verified task workflow even if chat already works. Saving a draft
-leaves queueing for later. Disconnecting an idle conversation can free
-capacity for queued work.
-
-The task’s Conversation source section shows the frozen excerpts, coverage and attribution, and links to the source conversation. The server validates selection identities and hashes and stores the bundle atomically with the task. Both workflows treat excerpts as untrusted reference material. The fresh Final Verifier excludes them. Editing task text does not alter its evidence. Unknown create outcomes retain the original request for exact reconciliation.
 
 ## Project memory
 
@@ -853,7 +826,7 @@ TRIP and Single agent share cited findings and can receive short observations
 from accepted work in the same project when the task and file match. Use
 **Add correction** on the source to stop sharing that observation. Ordinary
 TRIP agents can request more entries. The fresh Final Verifier receives neither
-ledger history nor approved notes or conversation excerpts. Put requirements
+ledger history nor approved notes. Put requirements
 in the task or approved plan. AgentPane does not import private CLI histories
 into this ledger. See [shared project history](TASKDECK_LEDGER_DELIVERY.md#shared-project-history).
 
@@ -878,8 +851,7 @@ an ordinary note. Removing all lesson links or changing the category
 removes a new version from guide search once approved.
 
 Use **Memory → Manage project notes** to open Automation. Choose **Project notes** to create a project note.
-In a conversation, **Save as knowledge** can draft a note from a confirmed
-message. Save a draft and choose **Approve this version** to make it
+Save a draft and choose **Approve this version** to make it
 available for selection. A direct note records your assertion. A source
 reference points to the original record or committed file. If that source
 is unavailable, the service never substitutes a newer one.
@@ -893,6 +865,4 @@ stores comments separately from these attachments.
 
 A failed attachment leaves the draft available for correction. Attempt admission freezes the selected block atomically with the attempt. Rework inherits exact selectors; changed or unavailable evidence can hold continuation. For rework, Automation offers **Save notes for next run** and **Save notes and start a new run…** with current parent/result/version checks. Automatic review settlement remains recorded while a knowledge hold prevents child creation or allowance consumption. Material knowledge changes invalidate TRIP plan-approval carry; freshness-only acknowledgement can preserve otherwise eligible carry.
 
-Conversation Start, Submit and Steer each require their own explicit selection and preview. Confirmation binds the original operation and input. Resume alone adds no knowledge. The displayed user message stays separate from its attachment; an uncertain operation retains its original identity and is not automatically resent.
-
-Preview allows at most 16 selections and an 8 KiB wrapped knowledge block. Whole entries that do not fit are listed as omitted; a selection with no fitting entry is refused. Conversation input remains bounded by its existing limits, including the complete serialized mutation. Task context retains its 1 MiB limit and existing paging. **Frozen and available in context** describes retained task reference bytes, not provider receipt or understanding. Conversation reservation and confirmed delivery are also separate states.
+Preview allows at most 16 selections and an 8 KiB wrapped knowledge block. Whole entries that do not fit are listed as omitted; a selection with no fitting entry is refused. Task context retains its 1 MiB limit and existing paging. **Frozen and available in context** describes retained task reference bytes, not provider receipt or understanding.

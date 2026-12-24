@@ -416,14 +416,14 @@ fn m4a_readonly_and_restore_leave_incompatible_database_untouched() {
          PRAGMA wal_checkpoint(TRUNCATE);
          BEGIN IMMEDIATE;
          UPDATE live_marker SET value='committed-in-wal';
-         PRAGMA user_version=2;
+         PRAGMA user_version=1;
          COMMIT;",
     )
     .unwrap();
     let main_bytes = std::fs::read(&paths.database).unwrap();
     assert_eq!(
         u32::from_be_bytes(main_bytes[60..64].try_into().unwrap()),
-        1
+        2
     );
     assert!(
         std::fs::metadata(format!("{}-wal", paths.database.display()))
@@ -432,11 +432,11 @@ fn m4a_readonly_and_restore_leave_incompatible_database_untouched() {
             > 0
     );
     let unsupported = database::check(&paths).unwrap_err().to_string();
-    assert!(unsupported.contains("unsupported database schema version 2"));
+    assert!(unsupported.contains("unsupported database schema version 1"));
     assert_eq!(
         live.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
             .unwrap(),
-        2
+        1
     );
     assert_eq!(
         live.query_row("SELECT value FROM live_marker", [], |row| {
@@ -464,7 +464,7 @@ fn m4a_readonly_and_restore_leave_incompatible_database_untouched() {
 
     let refusal = database::restore(&paths, &backup).unwrap_err().to_string();
 
-    assert!(refusal.contains("unsupported database schema version 2"));
+    assert!(refusal.contains("unsupported database schema version 1"));
     assert!(!paths.state.join("database-restore-journal.json").exists());
     assert!(!paths.state.join("database-quarantine").exists());
     for (index, path) in live_family.iter().enumerate() {
@@ -478,7 +478,7 @@ fn m4a_readonly_and_restore_leave_incompatible_database_untouched() {
     assert_eq!(
         live.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
             .unwrap(),
-        2
+        1
     );
     assert_eq!(
         live.query_row("SELECT value FROM live_marker", [], |row| {
@@ -630,7 +630,7 @@ fn m4a_knowledge_roundtrip_retains_manifests_but_requires_revalidation_and_sanit
     let entry = source.store.knowledge_mutate(&actor, &approve).unwrap();
     let revision = entry.approved_revision_id.as_ref().unwrap();
     let selection = vec![task_knowledge_selection(&source, &entry)];
-    let request = task_knowledge_request(&source, "p", "t", selection.clone(), None);
+    let request = task_knowledge_request(&source, "p", "t", selection, None);
     let preview = source.store.knowledge_preview(&request).unwrap();
     {
         let mut connection = source.connection();
@@ -647,56 +647,6 @@ fn m4a_knowledge_roundtrip_retains_manifests_but_requires_revalidation_and_sanit
         agentpane::knowledge::insert_knowledge_manifest_in(&tx, &manifest).unwrap();
         tx.commit().unwrap();
     }
-    // Use the existing reservation seam without launching a native process.
-    let identity_json = serde_json::json!({
-        "executable":{"canonical_path":"/synthetic/provider","device":1,"inode":2,"bytes":3,"modified_seconds":0,"modified_nanos":0},
-        "executable_version":"synthetic","schema_hash":"schema","adapter_revision":"adapter","adapter_hash":"adapter-hash",
-        "profile":{"id":"knowledge-profile","project_id":"p","execution_config_revision_id":"knowledge-config","model":"model","effort":"medium",
-            "instructions":"instructions","instructions_hash":"instructions","profile_hash":"profile"},
-        "repository_identity":"/tmp/identity","repository_root":"/tmp/project","guidance_hash":"guidance",
-        "execution_config_hash":"config","policy_hash":"policy","credential_contract":"contract",
-        "configuration_hash":"configuration","release_binding":"release","instance_id":"instance","restore_epoch":"epoch"
-    });
-    source.execute_batch("INSERT INTO execution_config_revisions(id,project_id,revision,config_json,content_hash,approved_at,created_at)
-        VALUES('knowledge-config','p',1,'{}','config','now','now');
-        INSERT INTO conversation_profiles(id,project_id,execution_config_revision_id,profile_json,profile_hash,created_at)
-        VALUES('knowledge-profile','p','knowledge-config','{}','profile','now');");
-    source.execute("INSERT INTO conversation_admissions(id,profile_revision_id,identity_json,identity_hash,state,created_at,updated_at)
-        VALUES('knowledge-admission','knowledge-profile',?1,?2,'active','now','now')",
-        params![identity_json.to_string(), agentpane::store::json_hash(&identity_json).unwrap()]);
-    source.execute("INSERT INTO conversations(id,project_id,admission_id,identity_json,identity_hash,generation,native_thread_id,state,created_at,updated_at)
-        VALUES('knowledge-conversation','p','knowledge-admission',?1,'identity','knowledge-generation','thread','idle','now','now')",
-        [identity_json.to_string()]);
-    source.execute("INSERT INTO sessions(id,conversation_id,provider,status,launch_config_json,executable_version,transcript_epoch,created_at,updated_at,workflow_version)
-        VALUES('knowledge-session','knowledge-conversation','codex','running',?1,'synthetic','knowledge-generation','now','now','conversation_v1')",
-        [identity_json.to_string()]);
-    source.execute_batch("INSERT INTO conversation_reservations(conversation_id,session_id,repository_identity,state,created_at,updated_at)
-        VALUES('knowledge-conversation','knowledge-session','/tmp/identity','running','now','now');");
-    let operation = serde_json::json!({"action":"submit","operation_id":"knowledge-submit",
-        "conversation_id":"knowledge-conversation","input":"PRIVATE-KNOWLEDGE-USER-INPUT"});
-    let conversation_request = serde_json::from_value(serde_json::json!({
-        "project_id":"p","consumer":{"kind":"conversation","conversation_id":"knowledge-conversation",
-        "operation_kind":"submit","operation":operation},"expected_consumer_version":0,
-        "user_text":"PRIVATE-KNOWLEDGE-USER-INPUT","selection":selection})).unwrap();
-    let conversation_preview = source
-        .store
-        .knowledge_preview(&conversation_request)
-        .unwrap();
-    let confirmed = serde_json::json!({"action":"with_knowledge","operation_id":"knowledge-submit",
-        "operation":operation,"project_id":"p","expected_consumer_version":0,
-        "selection":selection,"preview_fingerprint":conversation_preview.fingerprint});
-    let (receipt, fresh) = source
-        .store
-        .conversation_reserve_input(
-            "knowledge-submit",
-            &confirmed,
-            "knowledge-conversation",
-            "PRIVATE-KNOWLEDGE-USER-INPUT",
-            None,
-        )
-        .unwrap();
-    assert!(fresh);
-    let conversation_id = receipt["conversation_id"].as_str().unwrap();
     let manifests_sql = "SELECT json_group_array(json_object('id',id,'body',manifest_json,'hash',manifest_hash)) FROM (SELECT * FROM knowledge_manifests ORDER BY id)";
     let manifests = source.scalar::<String>(manifests_sql);
     let revision_json = source.scalar::<String>("SELECT body_json FROM knowledge_revisions");
@@ -849,14 +799,6 @@ fn m4a_knowledge_roundtrip_retains_manifests_but_requires_revalidation_and_sanit
             .to_string()
             .contains("database restore hold")
     );
-    assert!(restored
-        .store
-        .conversation_send_intent(
-            conversation_id,
-            receipt["generation"].as_str().unwrap(),
-            "knowledge-submit"
-        )
-        .is_err());
     let delete = HumanCommand::DeleteDraftTask {
         operation_id: "delete-knowledge-history".into(),
         task_id: "t".into(),
@@ -883,7 +825,6 @@ fn m4a_knowledge_roundtrip_retains_manifests_but_requires_revalidation_and_sanit
     for sql in [
         "DELETE FROM attempts WHERE id='a'",
         "DELETE FROM projects WHERE id='p'",
-        "DELETE FROM conversation_operations WHERE operation_id='knowledge-submit'",
         "DELETE FROM knowledge_manifests",
         "DELETE FROM knowledge_manifest_items",
     ] {
@@ -1355,9 +1296,7 @@ fn m4a_restore_session_check_and_claim_recovery_never_resurrects_work() {
     source.execute_batch(
         "INSERT INTO recovery_records(id,state,detail_json,created_at,updated_at)
          VALUES('old-provider-record','attention_required',
-                 '{\"kind\":\"database_restore_provider_validation\",\"operation_id\":\"old\"}','now','now'),
-               ('old-conversation-record','attention_required',
-                 '{\"kind\":\"database_restore_conversation\",\"operation_id\":\"old\"}','now','now');",
+                 '{\"kind\":\"database_restore_provider_validation\",\"operation_id\":\"old\"}','now','now');",
     );
     let mut source_paths = m4a_paths("process-recovery-source");
     source_paths.database = source.database.clone();
@@ -1412,11 +1351,17 @@ fn m4a_restore_session_check_and_claim_recovery_never_resurrects_work() {
     let target = m4a_paths("process-recovery-target");
     database::restore(&target, &backup).unwrap();
     let connection = Connection::open(&target.database).unwrap();
-    assert_eq!(connection.query_row(
-        "SELECT COUNT(*) FROM recovery_records
-         WHERE id IN ('old-provider-record','old-conversation-record') AND state='resolved_superseded'",
-        [], |row| row.get::<_, i64>(0),
-    ).unwrap(), 2);
+    assert_eq!(
+        connection
+            .query_row(
+                "SELECT COUNT(*) FROM recovery_records
+         WHERE id='old-provider-record' AND state='resolved_superseded'",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap(),
+        1
+    );
     let session_recovery =
         |session: &str, kind: &str| -> String {
             connection.query_row(
@@ -2241,538 +2186,6 @@ struct Fixture {
     database: PathBuf,
     store: Store,
     synthetic_bundles: Option<agentpane::provider_compatibility::BundleSet>,
-}
-
-#[test]
-fn conversation_promotion_is_atomic_replayable_and_frozen() {
-    let fixture = Fixture::new("conversation-promotion").with_synthetic_claude();
-    let connection = fixture.connection();
-    connection.execute_batch("INSERT INTO projects(id,display_name,repository_path,repository_identity,base_revision,created_at,updated_at)
-        VALUES('cp','Conversation','/synthetic/repository','promotion-repository','head','now','now'),
-              ('foreign','Foreign','/synthetic/foreign','foreign-repository','head','now','now');
-        INSERT INTO execution_config_revisions(id,project_id,revision,config_json,content_hash,approved_at,created_at)
-        VALUES('ce','cp',1,'{}','config','now','now');
-        INSERT INTO conversation_profiles(id,project_id,execution_config_revision_id,profile_json,profile_hash,created_at)
-        VALUES('cr','cp','ce','{}','profile','now');
-        INSERT INTO conversation_admissions(id,profile_revision_id,identity_json,identity_hash,state,created_at,updated_at)
-        VALUES('ca','cr','{}','identity','active','now','now');
-        INSERT INTO conversations(id,project_id,admission_id,identity_json,identity_hash,generation,native_thread_id,state,created_at,updated_at)
-        VALUES('cc','cp','ca','{}','identity','generation','thread','idle','now','now');
-        INSERT INTO conversation_events(conversation_id,sequence,generation,native_thread_id,native_turn_id,kind,payload_json,observed_at)
-        VALUES('cc',1,'generation','thread','turn','agent_message','{\"item_id\":\"item\",\"delta\":\"frozen answer\"}','now'),
-              ('cc',2,'generation','thread','turn','turn_completed','{\"status\":\"completed\"}','now');").unwrap();
-    let identity = serde_json::json!({
-        "executable":{"canonical_path":"/private/provider","device":1,"inode":2,"bytes":3,"modified_seconds":0,"modified_nanos":0},
-        "executable_version":"synthetic-version","schema_hash":"schema","adapter_revision":"adapter","adapter_hash":"adapter-hash",
-        "profile":{"id":"cr","project_id":"cp","execution_config_revision_id":"ce","model":"model","effort":"medium",
-            "instructions":"private instructions","instructions_hash":"instructions","profile_hash":"profile"},
-        "repository_identity":"promotion-repository","repository_root":"/private/repository","guidance_hash":"guidance",
-        "execution_config_hash":"config","policy_hash":"policy","credential_contract":"private-contract",
-        "configuration_hash":"configuration","release_binding":"release","instance_id":"instance","restore_epoch":"epoch"
-    });
-    connection
-        .execute(
-            "UPDATE conversations SET identity_json=?1 WHERE id='cc'",
-            [identity.to_string()],
-        )
-        .unwrap();
-    let app = single_agent_application(&fixture);
-    let preview = app
-        .conversation_operation(
-            serde_json::from_value(serde_json::json!({
-                "action":"messages","project_id":"cp","conversation_id":"cc"
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-    let request = serde_json::json!({"kind":"create_task","operation_id":"promote","project_id":"cp",
-        "title":"Promoted draft","description":"Editable","acceptance_criteria":["Done"],"priority":0,
-        "selection":{"family":"trip"},"conversation_source":{"conversation_id":"cc","messages":[{
-            "message_id":preview["messages"][0]["id"],"content_hash":preview["messages"][0]["content_hash"]}]}});
-    let before = fixture.scalar::<i64>("SELECT COUNT(*) FROM tasks");
-    let mut foreign = request.clone();
-    foreign["operation_id"] = "foreign-promotion".into();
-    foreign["project_id"] = "foreign".into();
-    assert!(workflow_command(&fixture, foreign)
-        .unwrap_err()
-        .to_string()
-        .contains("project"));
-    let mut bad_hash = request.clone();
-    bad_hash["operation_id"] = "bad-hash".into();
-    bad_hash["conversation_source"]["messages"][0]["content_hash"] = "0".repeat(64).into();
-    assert!(workflow_command(&fixture, bad_hash)
-        .unwrap_err()
-        .to_string()
-        .contains("changed"));
-    assert_eq!(fixture.scalar::<i64>("SELECT COUNT(*) FROM tasks"), before);
-    assert!(workflow_command(&fixture, request.clone())
-        .unwrap_err()
-        .to_string()
-        .contains("Project setup"));
-    agentpane::trip::register_project_state(&connection, "cp", "now").unwrap();
-    seed_synthetic_installed_project(
-        &fixture,
-        "cp",
-        &fixture.repository("promotion"),
-        Provider::Codex,
-    );
-    seed_previous_project_checks(&fixture, "cp");
-    let created = workflow_command(&fixture, request.clone()).unwrap();
-    let read = || {
-        serde_json::to_value(
-            fixture
-                .store
-                .task_sources("cp", &created.entity_id)
-                .unwrap(),
-        )
-        .unwrap()
-    };
-    let frozen = read();
-    let bundle = &frozen["conversation_source"]["bundle"];
-    assert_eq!(bundle["messages"][0]["text"], "frozen answer");
-    assert_eq!(bundle["messages"][0]["first_sequence"], 1);
-    assert_eq!(bundle["attribution"]["model"], "model");
-    assert_eq!(bundle["format_revision"], 1);
-    let typed: agentpane::providers::codex_app_server::ConversationSourceBundle =
-        serde_json::from_value(bundle.clone()).unwrap();
-    assert_eq!(
-        frozen["conversation_source"]["bundle_hash"],
-        agentpane::store::json_hash(&typed).unwrap()
-    );
-    assert!(!frozen.to_string().contains("/private/"));
-    assert!(!frozen.to_string().contains("private instructions"));
-    assert!(fixture
-        .store
-        .task_sources("foreign", &created.entity_id)
-        .is_err());
-    fixture.assert_scalar(
-        "SELECT COUNT(*) FROM audit_events WHERE operation_id='promote'",
-        1_i64,
-    );
-    fixture.assert_scalar(
-        "SELECT COUNT(*) FROM operation_receipts WHERE operation_id='promote'",
-        1_i64,
-    );
-    connection.execute_batch("INSERT INTO conversation_events(conversation_id,sequence,generation,native_thread_id,native_turn_id,kind,payload_json,observed_at)
-        VALUES('cc',3,'generation','thread','turn','agent_message','{\"item_id\":\"item\",\"delta\":\" later activity\"}','later');").unwrap();
-    connection
-        .execute(
-            "UPDATE tasks SET description='Edited' WHERE id=?1",
-            [&created.entity_id],
-        )
-        .unwrap();
-    assert_eq!(read(), frozen);
-    assert_eq!(
-        workflow_command(&fixture, request.clone())
-            .unwrap()
-            .entity_id,
-        created.entity_id
-    );
-    let mut changed = request.clone();
-    changed["title"] = "Changed replay".into();
-    assert!(workflow_command(&fixture, changed).is_err());
-    assert!(connection
-        .execute(
-            "UPDATE task_conversation_sources SET bundle_hash='changed' WHERE task_id=?1",
-            [&created.entity_id]
-        )
-        .is_err());
-    assert!(connection
-        .execute(
-            "DELETE FROM task_conversation_sources WHERE task_id=?1",
-            [&created.entity_id]
-        )
-        .is_err());
-    assert!(connection
-        .execute("DELETE FROM tasks WHERE id=?1", [&created.entity_id])
-        .unwrap_err()
-        .to_string()
-        .contains("frozen conversation sources"));
-    let mut empty = request.clone();
-    empty["operation_id"] = "empty-promotion".into();
-    empty["conversation_source"]["messages"] = serde_json::json!([]);
-    let linked = workflow_command(&fixture, empty).unwrap();
-    assert!(fixture
-        .store
-        .task_sources("cp", &linked.entity_id)
-        .unwrap()
-        .conversation_source
-        .unwrap()
-        .bundle
-        .messages
-        .is_empty());
-    let mut ordinary = request;
-    ordinary["operation_id"] = "ordinary-creation".into();
-    ordinary
-        .as_object_mut()
-        .unwrap()
-        .remove("conversation_source");
-    let normal = workflow_command(&fixture, ordinary).unwrap();
-    assert!(fixture
-        .store
-        .task_sources("cp", &normal.entity_id)
-        .unwrap()
-        .conversation_source
-        .is_none());
-    workflow::execute(
-        &fixture.store,
-        &HumanCommand::DeleteDraftTask {
-            operation_id: "delete-ordinary-draft".into(),
-            task_id: normal.entity_id.clone(),
-            expected_version: normal.version.unwrap(),
-        },
-    )
-    .unwrap();
-    assert_eq!(
-        connection
-            .query_row(
-                "SELECT COUNT(*) FROM tasks WHERE id=?1",
-                [&normal.entity_id],
-                |row| row.get::<_, i64>(0)
-            )
-            .unwrap(),
-        0
-    );
-    assert_eq!(
-        connection
-            .query_row(
-                "SELECT COUNT(*) FROM tasks WHERE id=?1",
-                [&created.entity_id],
-                |row| row.get::<_, i64>(0)
-            )
-            .unwrap(),
-        1
-    );
-}
-
-// The transport boundary can lose an acknowledgement after a paid submission.
-// Exercise the same durable reservation/send gates used by the pipe writer;
-// neither prompt matching nor a synthetic provider can prove this invariant.
-#[test]
-fn ambiguous_conversation_delivery_keeps_ownership_and_never_resubmits() {
-    let fixture = Fixture::new("conversation-unknown-delivery");
-    let connection = Connection::open(&fixture.database).unwrap();
-    connection
-        .pragma_update(None, "foreign_keys", "ON")
-        .unwrap();
-    connection.execute_batch("BEGIN IMMEDIATE;
-        INSERT INTO projects(id,display_name,repository_path,repository_identity,base_revision,created_at,updated_at)
-        VALUES('cp','Conversation','/synthetic/repository','synthetic-conversation-repository','head','now','now');
-        INSERT INTO execution_config_revisions(id,project_id,revision,config_json,content_hash,approved_at,created_at)
-        VALUES('ce','cp',1,'{}','config','now','now');
-        INSERT INTO conversation_profiles(id,project_id,execution_config_revision_id,profile_json,profile_hash,created_at)
-        VALUES('cr','cp','ce','{}','profile','now');
-        INSERT INTO conversation_admissions(id,profile_revision_id,identity_json,identity_hash,state,created_at,updated_at)
-        VALUES('ca','cr','{}','identity','active','now','now');
-        INSERT INTO conversations(id,project_id,admission_id,identity_json,identity_hash,generation,native_thread_id,state,created_at,updated_at)
-        VALUES('cc','cp','ca','{}','identity','generation','native-thread','idle','now','now');
-        INSERT INTO sessions(id,conversation_id,provider,status,launch_config_json,executable_version,transcript_epoch,created_at,updated_at)
-        VALUES('cs','cc','codex','running','{}','synthetic','generation','now','now');
-        INSERT INTO conversation_reservations(conversation_id,session_id,repository_identity,state,created_at,updated_at)
-        VALUES('cc','cs','synthetic-conversation-repository','running','now','now');
-        COMMIT;").unwrap();
-    let request =
-        serde_json::json!({"operation_id":"send-once","conversation_id":"cc","input":"question"});
-    let (_, fresh) = fixture
-        .store
-        .conversation_reserve_input("send-once", &request, "cc", "question", None)
-        .unwrap();
-    assert!(fresh);
-    assert_eq!(
-        fixture.scalar::<i64>("SELECT COUNT(*) FROM knowledge_manifests"),
-        0
-    );
-    let stored: String = connection
-        .query_row(
-            "SELECT input_json FROM conversation_operations WHERE operation_id='send-once'",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap();
-    let stored: serde_json::Value = serde_json::from_str(&stored).unwrap();
-    assert_eq!(stored["message"], "question");
-    assert_eq!(stored["assembled_input"], "question");
-    let mut submissions = 0;
-    let (thread, message, _, _) = fixture
-        .store
-        .conversation_send_intent("cc", "generation", "send-once")
-        .unwrap();
-    assert_eq!(
-        (thread.as_str(), message.as_str()),
-        ("native-thread", "question")
-    );
-    submissions += 1; // The writer now crosses its persisted sending boundary.
-    fixture
-        .store
-        .mark_session_delivery_ambiguous("cs", "transport lost after delivery")
-        .unwrap();
-    let (receipt, fresh) = fixture
-        .store
-        .conversation_reserve_input("send-once", &request, "cc", "question", None)
-        .unwrap();
-    if fresh {
-        fixture
-            .store
-            .conversation_send_intent("cc", "generation", "send-once")
-            .unwrap();
-        submissions += 1;
-    }
-    assert_eq!(submissions, 1);
-    assert_eq!(receipt["delivery_state"], "unknown");
-    assert!(!fresh);
-    assert!(fixture
-        .store
-        .conversation_send_intent("cc", "generation", "send-once")
-        .is_err());
-    assert!(fixture
-        .store
-        .conversation_reserve_input(
-            "different-operation",
-            &serde_json::json!({"input":"question"}),
-            "cc",
-            "question",
-            None
-        )
-        .is_err());
-    assert_eq!(
-        fixture.store.session_owner("cs").unwrap(),
-        agentpane::domain::SessionOwner::Conversation("cc".into())
-    );
-    let (state,session,reservation):(String,String,String)=connection.query_row(
-        "SELECT c.state,s.status,r.state FROM conversations c JOIN sessions s ON s.conversation_id=c.id JOIN conversation_reservations r ON r.conversation_id=c.id WHERE c.id='cc'",[],
-        |row|Ok((row.get(0)?,row.get(1)?,row.get(2)?))).unwrap();
-    assert_eq!(
-        (state.as_str(), session.as_str(), reservation.as_str()),
-        ("recovery_required", "recovery_required", "unknown")
-    );
-}
-
-#[test]
-fn conversation_exit_is_exact_and_released_transport_rejects_new_input() {
-    let fixture = Fixture::new("conversation-resumed-exit-fence");
-    let connection = Connection::open(&fixture.database).unwrap();
-    connection
-        .pragma_update(None, "foreign_keys", "ON")
-        .unwrap();
-    connection.execute_batch("BEGIN IMMEDIATE;
-        INSERT INTO projects(id,display_name,repository_path,repository_identity,base_revision,created_at,updated_at)
-        VALUES('cp','Conversation','/synthetic/repository','synthetic-conversation-repository','head','now','now');
-        INSERT INTO execution_config_revisions(id,project_id,revision,config_json,content_hash,approved_at,created_at)
-        VALUES('ce','cp',1,'{}','config','now','now');
-        INSERT INTO conversation_profiles(id,project_id,execution_config_revision_id,profile_json,profile_hash,created_at)
-        VALUES('cr','cp','ce','{}','profile','now');
-        INSERT INTO conversation_admissions(id,profile_revision_id,identity_json,identity_hash,state,created_at,updated_at)
-        VALUES('ca','cr','{}','identity','active','now','now');
-        INSERT INTO conversations(id,project_id,admission_id,identity_json,identity_hash,generation,native_thread_id,state,created_at,updated_at)
-        VALUES('cc','cp','ca','{}','identity','resumed','native-thread','idle','now','now');
-        INSERT INTO sessions(id,conversation_id,provider,status,launch_config_json,executable_version,transcript_epoch,process_identity_json,created_at,updated_at)
-        VALUES('old','cc','codex','exited','{}','synthetic','original','old-process','now','now'),
-              ('current','cc','codex','running','{}','synthetic','resumed','current-process','now','now');
-        INSERT INTO conversation_reservations(conversation_id,session_id,repository_identity,state,created_at,updated_at)
-        VALUES('cc','current','synthetic-conversation-repository','running','now','now');
-        COMMIT;").unwrap();
-    let store = &fixture.store;
-    let exit = serde_json::json!({"process_group_quiescent":true}).to_string();
-    assert!(!store
-        .update_session_exit("old", "original", "old-process", &exit)
-        .unwrap());
-    assert!(!store
-        .update_session_exit("current", "original", "current-process", &exit)
-        .unwrap());
-    assert!(!store
-        .update_session_exit("current", "resumed", "old-process", &exit)
-        .unwrap());
-    let reservation = || -> String {
-        connection.query_row(
-            "SELECT state FROM conversation_reservations WHERE conversation_id='cc' AND session_id='current'",
-            [], |row| row.get(0),
-        ).unwrap()
-    };
-    assert_eq!(reservation(), "running");
-    assert!(store
-        .update_session_exit("current", "resumed", "current-process", &exit)
-        .unwrap());
-    assert_eq!(reservation(), "released");
-    let request = serde_json::json!({"input":"recall"});
-    let error = store
-        .conversation_reserve_input("after-exit", &request, "cc", "recall", None)
-        .unwrap_err();
-    assert!(error.to_string().contains("process is stopped or stopping"));
-    assert!(store
-        .conversation_send_intent("cc", "resumed", "after-exit")
-        .is_err());
-    let receipts: i64 = connection
-        .query_row(
-            "SELECT COUNT(*) FROM conversation_operations WHERE operation_id='after-exit'",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap();
-    assert_eq!(receipts, 0);
-}
-
-#[test]
-fn terminal_before_steer_acknowledgement_does_not_resurrect_turn() {
-    let fixture = Fixture::new("conversation-terminal-before-steer");
-    let connection = Connection::open(&fixture.database).unwrap();
-    connection
-        .pragma_update(None, "foreign_keys", "ON")
-        .unwrap();
-    connection.execute_batch("BEGIN IMMEDIATE;
-        INSERT INTO projects(id,display_name,repository_path,repository_identity,base_revision,created_at,updated_at)
-        VALUES('cp','Conversation','/synthetic/repository','synthetic-conversation-repository','head','now','now');
-        INSERT INTO execution_config_revisions(id,project_id,revision,config_json,content_hash,approved_at,created_at)
-        VALUES('ce','cp',1,'{}','config','now','now');
-        INSERT INTO conversation_profiles(id,project_id,execution_config_revision_id,profile_json,profile_hash,created_at)
-        VALUES('cr','cp','ce','{}','profile','now');
-        INSERT INTO conversation_admissions(id,profile_revision_id,identity_json,identity_hash,state,created_at,updated_at)
-        VALUES('ca','cr','{}','identity','active','now','now');
-        INSERT INTO conversations(id,project_id,admission_id,identity_json,identity_hash,generation,native_thread_id,state,created_at,updated_at)
-        VALUES('cc','cp','ca','{}','identity','generation','native-thread','idle','now','now');
-        INSERT INTO sessions(id,conversation_id,provider,status,launch_config_json,executable_version,transcript_epoch,created_at,updated_at)
-        VALUES('cs','cc','codex','running','{}','synthetic','generation','now','now');
-        INSERT INTO conversation_reservations(conversation_id,session_id,repository_identity,state,created_at,updated_at)
-        VALUES('cc','cs','synthetic-conversation-repository','running','now','now');
-        COMMIT;").unwrap();
-    let store = &fixture.store;
-    let request = serde_json::json!({});
-    let first_ack = serde_json::json!({"turn":{"id":"turn"}});
-    let steer_ack = serde_json::json!({"turnId":"turn"});
-    store
-        .conversation_reserve_input("first", &request, "cc", "question", None)
-        .unwrap();
-    store
-        .conversation_send_intent("cc", "generation", "first")
-        .unwrap();
-    store
-        .conversation_response("cc", "generation", "first", &first_ack, false)
-        .unwrap();
-    store
-        .conversation_reserve_input("steer", &request, "cc", "clarify", Some("turn"))
-        .unwrap();
-    store
-        .conversation_send_intent("cc", "generation", "steer")
-        .unwrap();
-    let terminal = serde_json::json!({"status":"completed"});
-    let finish = || {
-        store
-            .conversation_event(
-                "cc",
-                "generation",
-                "native-thread",
-                Some("turn"),
-                "turn_completed",
-                &terminal,
-            )
-            .unwrap();
-    };
-    finish();
-    // The terminal arrives while the steer is still waiting for its response.
-    let pending: String = connection
-        .query_row(
-            "SELECT state FROM conversation_operations WHERE operation_id='steer'",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap();
-    assert_eq!(pending, "sending");
-    store
-        .conversation_response("cc", "generation", "steer", &steer_ack, false)
-        .unwrap();
-    finish();
-    let settled: bool = connection
-        .query_row(
-            "SELECT c.state='idle' AND c.active_turn_id IS NULL AND o.state='completed'
-             AND json_extract(o.result_json,'$.outcome')='completed'
-             AND (SELECT COUNT(*) FROM conversation_events WHERE kind='turn_completed')=1
-             FROM conversations c JOIN conversation_operations o ON o.conversation_id=c.id
-             WHERE o.operation_id='steer'",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap();
-    assert!(
-        settled,
-        "terminal outcome must settle steer without resurrection"
-    );
-    let (_, fresh) = store
-        .conversation_reserve_input("followup", &request, "cc", "next", None)
-        .unwrap();
-    assert!(fresh);
-    let (thread, input, kind, turn) = store
-        .conversation_send_intent("cc", "generation", "followup")
-        .unwrap();
-    assert_eq!(thread, "native-thread");
-    assert_eq!(input, "next");
-    assert_eq!(kind, "submit");
-    assert_eq!(turn, None);
-    let (s, r, c, g, t) = (store, &request, "cc", "generation", "native-thread");
-    for (send, op, terminal_first) in [
-        ("followup", "interrupt-a", false),
-        ("next-turn", "interrupt-b", true),
-    ] {
-        let ack = serde_json::json!({"turn":{"id":send}});
-        s.conversation_response(c, g, send, &ack, false).unwrap();
-        assert!(s
-            .conversation_reserve_interrupt_turn("stale", r, c, "cs", g, "old")
-            .is_err());
-        assert!(
-            s.conversation_reserve_interrupt_turn(op, r, c, "cs", g, send)
-                .unwrap()
-                .1
-        );
-        let frame = s
-            .conversation_interrupt_send_intent(c, g, op)
-            .unwrap()
-            .unwrap();
-        assert_eq!(frame["params"]["turnId"], send);
-        let end = &terminal;
-        let finish = || {
-            s.conversation_event(c, g, t, Some(send), "turn_completed", end)
-                .unwrap()
-        };
-        if terminal_first {
-            finish();
-        } else {
-            s.conversation_response(c, g, op, r, false).unwrap();
-        }
-        assert!(s
-            .conversation_reserve_input("blocked", r, c, "wait", None)
-            .is_err());
-        if terminal_first {
-            s.conversation_response(c, g, op, r, false).unwrap();
-        } else {
-            finish();
-        }
-        let retained: bool = connection.query_row(
-            "SELECT s.status='running' AND s.interrupt_requested_at IS NULL AND r.state='running'
-             AND c.state='idle' AND o.state='completed' FROM sessions s
-             JOIN conversation_reservations r ON r.session_id=s.id
-             JOIN conversations c ON c.id=r.conversation_id
-             JOIN conversation_operations o ON o.conversation_id=c.id WHERE o.operation_id=?1",
-            [op], |row| row.get(0),
-        ).unwrap();
-        assert!(
-            retained,
-            "interrupt settlement must retain the live reservation"
-        );
-        assert!(
-            !s.conversation_reserve_interrupt_turn(op, r, c, "cs", g, send)
-                .unwrap()
-                .1
-        );
-        let next = if terminal_first {
-            "last-turn"
-        } else {
-            "next-turn"
-        };
-        assert!(
-            s.conversation_reserve_input(next, r, c, "next", None)
-                .unwrap()
-                .1
-        );
-        s.conversation_send_intent(c, g, next).unwrap();
-    }
 }
 
 impl Fixture {
@@ -8062,6 +7475,91 @@ fn m5_scheduler_explanations_preserve_precedence_and_do_not_duplicate_authority(
         "SELECT COUNT(*) FROM audit_events WHERE event_code='decision.explanation.changed'",
         1,
     );
+}
+
+#[test]
+fn task_only_admission_serializes_the_last_slot_and_checks_readmission() -> anyhow::Result<()> {
+    let fixture = Fixture::new("task-only-admission");
+    let db = fixture.connection();
+    for id in ["a", "b", "c"] {
+        db.execute(
+            "INSERT INTO projects(id,display_name,repository_path,repository_identity,base_revision,created_at,updated_at)
+             VALUES(?1,?1,'/synthetic/' || ?1,?1,'base','now','now')",
+            [id],
+        )?;
+        db.execute(
+            "INSERT INTO tasks(id,project_id,title,lifecycle,created_at,updated_at)
+             VALUES(?1,?1,?1,'in_progress','now','now')",
+            [id],
+        )?;
+        db.execute(
+            "INSERT INTO attempts(id,task_id,context_id,phase,base_revision,configuration_revision,status,created_at,updated_at)
+             VALUES(?1,?1,?1,'implementation','base',1,'running','now','now')",
+            [id],
+        )?;
+    }
+    let insert = |connection: &Connection, id: &str, state: &str| {
+        connection.execute(
+            "INSERT INTO claims(id,task_id,attempt_id,repository_identity,state,created_at,updated_at)
+             VALUES(?1,?1,?1,?1,?2,'now','now')",
+            params![id, state],
+        )
+    };
+    let full = |error: rusqlite::Error| {
+        assert_eq!(
+            error.sqlite_error_code(),
+            Some(rusqlite::ErrorCode::ConstraintViolation)
+        );
+        assert!(
+            error
+                .to_string()
+                .contains("global active-work limit reached"),
+            "{error}"
+        );
+    };
+    insert(&db, "a", "unknown")?;
+    let other = fixture.connection();
+    let start = Barrier::new(2);
+    let (b, c) = std::thread::scope(|scope| {
+        let other_start = &start;
+        let b = scope.spawn(move || {
+            other_start.wait();
+            insert(&other, "b", "reserved")
+        });
+        start.wait();
+        let c = insert(&db, "c", "reserved");
+        (b.join().unwrap(), c)
+    });
+    let (retry, refused) = match (b, c) {
+        (Ok(1), Err(error)) => ("c", error),
+        (Err(error), Ok(1)) => ("b", error),
+        result => panic!("expected one reservation and one capacity refusal, got {result:?}"),
+    };
+    full(refused);
+    fixture.assert_scalar("SELECT COUNT(*) FROM claims", 2_i64);
+    let transition = |id: &str, state: &str| {
+        db.execute("UPDATE claims SET state=?2 WHERE id=?1", params![id, state])
+    };
+    assert_eq!(transition("a", "stopping")?, 1);
+    full(insert(&db, retry, "launching").unwrap_err());
+    assert_eq!(transition("a", "released")?, 1);
+    assert_eq!(insert(&db, retry, "launching")?, 1);
+    assert_eq!(transition("b", "unknown")?, 1);
+    assert_eq!(transition("c", "stopping")?, 1);
+    for state in ["reserved", "launching", "running", "unknown", "stopping"] {
+        full(transition("a", state).unwrap_err());
+    }
+    fixture.assert_scalar(
+        "SELECT state FROM claims WHERE id='a'",
+        "released".to_owned(),
+    );
+    assert_eq!(transition("c", "released")?, 1);
+    assert_eq!(transition("a", "running")?, 1);
+    fixture.assert_scalar(
+        "SELECT COUNT(*) FROM claims WHERE state IN ('running','unknown')",
+        2_i64,
+    );
+    Ok(())
 }
 
 #[test]
@@ -55255,21 +54753,6 @@ const STATE_UNPROJECTED_TABLES: [&str; 21] = [
     "trip_setup_reads",
 ];
 
-// Conversation inspect has its own event-sequence cursor, separate from
-// workflow::state. The shared revision also advances for the mutations
-// below, including value-identical updates.
-const CONVERSATION_CURSOR_TABLES: [(&str, bool, bool, bool); 9] = [
-    ("task_conversation_sources", true, false, false),
-    ("conversation_runtime", false, false, false),
-    ("conversation_profiles", false, false, false),
-    ("conversation_admissions", false, true, false),
-    ("conversations", true, true, false),
-    ("conversation_reservations", false, false, false),
-    ("conversation_operations", true, true, false),
-    ("conversation_events", true, false, false),
-    ("conversation_requests", true, true, false),
-];
-
 const KNOWLEDGE_CURSOR_TABLES: [(&str, &str, bool, bool); 7] = [
     ("knowledge_entries", "knowledge_entry", true, true),
     ("knowledge_revisions", "knowledge_revision", false, false),
@@ -55333,7 +54816,6 @@ fn state_revision_triggers_cover_exactly_the_projection_tables() {
         .iter()
         .chain(STATE_UNPROJECTED_TABLES.iter())
         .chain(["state_revision", "project_memory"].iter())
-        .chain(CONVERSATION_CURSOR_TABLES.iter().map(|(table, ..)| table))
         .chain(KNOWLEDGE_CURSOR_TABLES.iter().map(|(table, ..)| table))
         // The schedule tests exercise stop-target cursors and immutable identity.
         // The immutable project ledger has its own per-project sequence cursor.
@@ -55361,8 +54843,7 @@ fn state_revision_triggers_cover_exactly_the_projection_tables() {
     connection
         .execute_batch("DROP TRIGGER guidance_submitted_form_once;
             DROP TRIGGER task_recipe_revisions_immutable; DROP TRIGGER task_recipe_bindings_immutable;
-            DROP TRIGGER single_agent_review_results_immutable; DROP TRIGGER single_agent_repair_receipts_immutable;
-            DROP TRIGGER task_conversation_source_immutable_update; DROP TRIGGER task_conversation_source_immutable_delete;")
+            DROP TRIGGER single_agent_review_results_immutable; DROP TRIGGER single_agent_repair_receipts_immutable;")
         .unwrap();
     // Allow synthetic updates and deletes of immutable decisions and repair history
     // only in this disposable cursor fixture.
@@ -55413,7 +54894,6 @@ fn state_revision_triggers_cover_exactly_the_projection_tables() {
         .iter()
         .chain(STATE_UNPROJECTED_TABLES.iter())
         .chain(["project_memory"].iter())
-        .chain(CONVERSATION_CURSOR_TABLES.iter().map(|(table, ..)| table))
         .chain(KNOWLEDGE_CURSOR_TABLES.iter().map(|(table, ..)| table))
     {
         // Only open observations are projected; their cursor has its own test.
@@ -55421,17 +54901,10 @@ fn state_revision_triggers_cover_exactly_the_projection_tables() {
             continue;
         }
         let projected = STATE_PROJECTED_TABLES.contains(table);
-        let conversation = CONVERSATION_CURSOR_TABLES
+        let (insert_advances, update_advances, delete_advances) = KNOWLEDGE_CURSOR_TABLES
             .iter()
-            .find(|(name, ..)| name == table);
-        let (insert_advances, update_advances, delete_advances) = conversation
-            .map(|(_, insert, update, delete)| (*insert, *update, *delete))
-            .or_else(|| {
-                KNOWLEDGE_CURSOR_TABLES
-                    .iter()
-                    .find(|(name, ..)| name == table)
-                    .map(|(_, _, update, delete)| (true, *update, *delete))
-            })
+            .find(|(name, ..)| name == table)
+            .map(|(_, _, update, delete)| (true, *update, *delete))
             .unwrap_or(match *table {
                 "project_memory" => (true, true, false),
                 _ => (projected, projected, projected),
@@ -55474,27 +54947,6 @@ fn state_revision_triggers_cover_exactly_the_projection_tables() {
         assert_step(before, insert_advances, "insert");
         let mut rowid = connection.last_insert_rowid();
 
-        if *table == "conversation_profiles" {
-            let before = committed_state_revision(&connection);
-            let error = connection
-                .execute(
-                    "UPDATE conversation_profiles SET profile_hash=profile_hash",
-                    [],
-                )
-                .unwrap_err()
-                .to_string();
-            assert!(
-                error.contains("conversation profile revisions are immutable"),
-                "{error}"
-            );
-            assert_step(before, false, "rejected immutable profile update");
-            // As with the immutable recipe rows above, isolate cursor coverage
-            // after checking the production mutation restriction.
-            connection
-                .execute_batch("DROP TRIGGER conversation_profile_immutable;")
-                .unwrap();
-        }
-
         let identical = columns
             .iter()
             .map(|column| format!("{column}={column}"))
@@ -55508,11 +54960,7 @@ fn state_revision_triggers_cover_exactly_the_projection_tables() {
             )
             .unwrap();
         assert_eq!(updated, 1, "{table}");
-        assert_step(
-            before,
-            conversation.is_some() && update_advances,
-            "value-identical update",
-        );
+        assert_step(before, false, "value-identical update");
 
         for column in &columns {
             marker += 1;
@@ -55624,7 +55072,6 @@ fn state_revision_ignores_liveness_progress_but_tracks_identity_and_revocation()
                 "member-start",
                 4242,
                 parent_pid,
-                None,
             )
             .unwrap()
     };

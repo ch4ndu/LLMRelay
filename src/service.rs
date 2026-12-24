@@ -16,6 +16,15 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+mod inventory;
+pub(crate) mod ownership;
+mod removal;
+pub(crate) mod reset;
+mod reset_state;
+#[cfg(test)]
+mod reset_tests;
+pub(crate) mod shutdown;
+
 const RECORD_LIMIT: u64 = 64 * 1024;
 const EXECUTABLE_LIMIT: u64 = 256 * 1024 * 1024;
 
@@ -772,123 +781,26 @@ pub(crate) fn acquire_install_owner(paths: &InstancePaths) -> Result<InstanceLoc
     let lock = InstanceLock::acquire(paths)?;
     if paths.database.try_exists()? {
         crate::database::validate_live_database_family(paths)?;
+        shutdown::preflight(paths)?;
         let store = Store::open_current_readonly(&paths.database)?;
         crate::recovery::verify_installed_root_quiescent(&store)?;
     }
     Ok(lock)
 }
 
-// A switch only publishes a different default. Never open either database,
-// move drafts, or process a pending request as part of changing the selector.
 pub(crate) fn switch_workspace(
     current: &InstancePaths,
-    destination: &Path,
-    create: bool,
-    confirm: Option<&str>,
+    request: reset::Switch<'_>,
+    action: Option<reset::Action>,
+    operation_id: Option<uuid::Uuid>,
+    runtime: &tokio::runtime::Handle,
 ) -> Result<serde_json::Value> {
     require_macos()?;
     let (home, _, _) = owner_identity()?;
-    switch_workspace_in(&home, current, destination, create, confirm)
+    request.execute(&home, current, action, operation_id, Some(runtime))
 }
 
-struct StoppedWorkspace {
-    _lifecycle: AdvisoryLock,
-    _instance: Option<InstanceLock>,
-    _journal: AdvisoryLock,
-    fingerprint: String,
-    pending: bool,
-}
-
-fn stopped_workspace(home: &Path, paths: &InstancePaths, create: bool) -> Result<StoppedWorkspace> {
-    let layout = Layout::in_home(paths, home.to_owned(), fs::metadata(home)?.uid());
-    let lifecycle = layout.lock()?;
-    if layout.pending.try_exists()?
-        || publish_path(&layout.pending)?.try_exists()?
-        || layout.read_login()?.is_some()
-        || publish_path(&layout.login)?.try_exists()?
-        || publish_path(&layout.manifest)?.try_exists()?
-    {
-        bail!("Finish installation or login changes and turn off start at login first.")
-    }
-    let manifest = layout.read_manifest()?;
-    if let Some(record) = &manifest {
-        if create
-            || record.desired_running
-            || record.login_enabled
-            || record.login_pending.is_some()
-            || matches!(layout.loaded_job(record)?, Some(LaunchJob::Active(_)))
-        {
-            bail!("Stop the service and turn off start at login in both workspaces first.")
-        }
-    }
-    let (instance, directory) = if create {
-        if paths.root.try_exists()? {
-            bail!("This folder already exists. Review the workspace again.")
-        }
-        (None, None)
-    } else {
-        verify_directory_chain(home, &paths.root)?;
-        let root = fs::symlink_metadata(&paths.root)?;
-        verify_metadata(&root, true, true)?;
-        // Installation may be blocked by the database version or a recovery hold.
-        // Unlike install/uninstall, switching takes only a process ownership lock.
-        create_owned_directories(home, &paths.runtime)?;
-        let owner =
-            InstanceLock::acquire(paths).context("Couldn’t confirm the service stopped.")?;
-        (Some(owner), Some((root.dev(), root.ino())))
-    };
-
-    // Share DesktopJournal's advisory lock with every running copy of the app.
-    let journals = home.join("Library/Application Support/AgentPane/Menu");
-    let journal = journals.join(paths.root_key());
-    create_owned_directories(home, &journal)?;
-    verify_metadata(&fs::symlink_metadata(journals)?, true, true)?;
-    verify_metadata(&fs::symlink_metadata(&journal)?, true, true)?;
-    let lock = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
-        .open(journal.join("requests.lock"))?;
-    verify_metadata(&lock.metadata()?, false, true)?;
-    if lock.metadata()?.nlink() != 1 {
-        bail!("The workspace request lock has unexpected links.")
-    }
-    lock.try_lock_exclusive()
-        .context("Another window is saving a request.")?;
-    let lock = AdvisoryLock(lock);
-    let fingerprint = |name: &str| -> Result<Option<String>> {
-        let path = journal.join(name);
-        let Some(data) = read_optional(&path, 2 * 1024 * 1024)? else {
-            return Ok(None);
-        };
-        if fs::symlink_metadata(path)?.nlink() != 1 {
-            bail!("The workspace request file has unexpected links.")
-        }
-        Ok(Some(hash(&data)))
-    };
-    let pending = fingerprint("pending.json")?;
-    let forms = fingerprint("forms.json")?;
-    if create && (pending.is_some() || forms.is_some()) {
-        bail!("This workspace already has saved work.")
-    }
-    let fingerprint = hash(&serde_json::to_vec(&(
-        &paths.root,
-        directory,
-        manifest,
-        &pending,
-        forms,
-    ))?);
-    Ok(StoppedWorkspace {
-        _lifecycle: lifecycle,
-        _instance: instance,
-        _journal: lock,
-        fingerprint,
-        pending: pending.is_some(),
-    })
-}
-
+#[cfg(test)]
 fn switch_workspace_in(
     home: &Path,
     current: &InstancePaths,
@@ -896,60 +808,14 @@ fn switch_workspace_in(
     create: bool,
     confirm: Option<&str>,
 ) -> Result<serde_json::Value> {
-    let instances = crate::config::instances_directory(home);
-    let original = instances.join("Default");
-    let name = destination
-        .file_name()
-        .and_then(|s| s.to_str())
-        .context("Missing workspace name")?;
-    if create || destination != original {
-        let id = uuid::Uuid::parse_str(name)?;
-        if destination != instances.join(id.to_string()) {
-            bail!("Choose a workspace managed by this app.")
-        }
-    }
-    let target = InstancePaths::resolve(Some(destination.to_owned()))?;
-    if target.root != destination
-        || current.root == target.root
-        || current.root != crate::config::default_root(home)?
-    {
-        bail!("The default workspace changed. Reopen AgentPane and review it again.")
-    }
-    create_owned_directories(home, &instances)?;
-    let from = stopped_workspace(home, current, false)?;
-    let to = stopped_workspace(home, &target, create)?;
-    // All switches from this default must own its lifecycle lock. Check again
-    // after taking both locks to reject stale previews and concurrent switches.
-    if current.root != crate::config::default_root(home)? {
-        bail!("The selected workspace changed.")
-    }
-    let token = hash(&serde_json::to_vec(&(
-        &from.fingerprint,
-        &to.fingerprint,
+    reset::Switch {
+        destination,
         create,
-    ))?);
-    if let Some(confirmed) = confirm {
-        if token != confirmed {
-            bail!("The workspace or its saved work changed. Review it again.")
-        }
-        let selection = instances.join("current");
-        if create {
-            use std::os::unix::fs::DirBuilderExt;
-            fs::DirBuilder::new().mode(0o700).create(destination)?;
-            create_owned_directories(home, &target.runtime)?;
-            sync_dir(&instances)?;
-        }
-        let _created_owner = create.then(|| InstanceLock::acquire(&target)).transpose()?;
-        if destination == original {
-            remove_if_present(&selection)?;
-        } else {
-            crate::config::atomic_write_mode(&selection, name.as_bytes(), Some(0o600))?;
-        }
+        confirm,
+        selection: reset::Selection::Default,
+        journals: None,
     }
-    Ok(serde_json::json!({
-        "instance_key":current.root_key(), "destination":destination, "confirmation":token,
-        "pending":from.pending, "destination_pending":to.pending, "selected":confirm.is_some()
-    }))
+    .run(home, current)
 }
 
 fn installer_bytes() -> Result<Vec<u8>> {
@@ -967,6 +833,7 @@ pub(crate) fn bundled_executable_sha256() -> Result<String> {
 
 pub(crate) fn install(paths: &InstancePaths) -> Result<()> {
     require_macos()?;
+    shutdown::preflight(paths)?;
     let layout = Layout::new(paths)?;
     let _lifecycle = layout.lock()?;
     paths.create()?;
@@ -1017,8 +884,12 @@ pub(crate) fn install(paths: &InstancePaths) -> Result<()> {
     layout.reconcile_pending(&bytes)
 }
 
-fn request_start(paths: &InstancePaths) -> Result<(String, u64)> {
+fn request_start(
+    paths: &InstancePaths,
+    expected: Option<(String, String)>,
+) -> Result<(String, u64)> {
     require_macos()?;
+    shutdown::preflight(paths)?;
     let layout = Layout::new(paths)?;
     let _lifecycle = layout.lock()?;
     if layout.pending.try_exists()? {
@@ -1027,9 +898,15 @@ fn request_start(paths: &InstancePaths) -> Result<(String, u64)> {
     let mut manifest = layout
         .read_manifest()?
         .context("Install this instance before Start")?;
+    if let Some((generation, digest)) = expected {
+        if manifest.generation != generation || manifest.files[0].hash != digest {
+            bail!("The reviewed installation changed before startup. Inspect recovery again.")
+        }
+    }
     layout.validate_files(&manifest, false)?;
     // Also refuse a foreground owner: Start never replaces an active instance.
     let _instance = InstanceLock::acquire(paths)?;
+    shutdown::preflight(paths)?;
     let loaded = layout.loaded(&manifest)?;
     // Preflight before publishing intent, including when starting an older installation.
     crate::config::create_private_socket_directory(&paths.socket_dir)?;
@@ -1068,9 +945,16 @@ fn confirm_start(paths: &InstancePaths, current: ServiceStatus) -> Result<Servic
 }
 
 pub(crate) async fn start(paths: &InstancePaths) -> Result<ServiceStatus> {
+    start_bound(paths, None).await
+}
+
+async fn start_bound(
+    paths: &InstancePaths,
+    expected: Option<(String, String)>,
+) -> Result<ServiceStatus> {
     let owned = paths.clone();
     let (generation, revision) =
-        tokio::task::spawn_blocking(move || request_start(&owned)).await??;
+        tokio::task::spawn_blocking(move || request_start(&owned, expected)).await??;
     // The child needs both locks held by request_start. Observe it only after they drop.
     let wait = async {
         let requested = Instant::now();
@@ -1820,6 +1704,41 @@ mod tests {
     }
 
     #[test]
+    fn workspace_switch_rejects_changed_task_inventory() -> Result<()> {
+        let home = std::env::temp_dir().join(format!("agentpane-switch-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&home)?;
+        let home = fs::canonicalize(home)?;
+        let instances = crate::config::instances_directory(&home);
+        let paths = InstancePaths::resolve(Some(instances.join("Default")))?;
+        create_owned_directories(&home, &paths.state)?;
+        Store::open(&paths.database)?.lock()?.execute_batch(
+            "INSERT INTO projects(id,display_name,repository_path,repository_identity,base_revision,created_at,updated_at)
+             VALUES('p','Project','/tmp/agentpane-switch-fixture','fixture','base','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z');",
+        )?;
+        let next = instances.join(uuid::Uuid::new_v4().to_string());
+        let choose = |token: Option<&str>| switch_workspace_in(&home, &paths, &next, true, token);
+        let preview = choose(None)?;
+        let token = preview["confirmation"].as_str().unwrap();
+
+        Store::open_current_writable(&paths.database)?
+            .lock()?
+            .execute_batch(
+                "INSERT INTO tasks(id,project_id,title,lifecycle,created_at,updated_at)
+             VALUES('t','p','New draft','draft','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z');",
+            )?;
+        let confirmation = choose(Some(token));
+        let published = instances.join("current").try_exists()?;
+        let created = next.try_exists()?;
+        fs::remove_dir_all(home)?;
+
+        let error = confirmation.expect_err("a new draft must invalidate the workspace preview");
+        assert!(error.to_string().contains("saved work changed"), "{error}");
+        assert!(!published);
+        assert!(!created);
+        Ok(())
+    }
+
+    #[test]
     fn workspace_switch_refuses_explicit_roots_and_unfinished_lifecycle_changes() -> Result<()> {
         let home = std::env::temp_dir().join(format!("agentpane-switch-{}", uuid::Uuid::new_v4()));
         fs::create_dir(&home)?;
@@ -2114,9 +2033,10 @@ mod tests {
             .pragma_update(None, "user_version", version + 1)
             .unwrap();
         let refusal = acquire_install_owner(&paths).err().unwrap();
-        assert!(refusal
-            .to_string()
-            .contains("unsupported database schema version 2"));
+        assert!(refusal.to_string().contains(&format!(
+            "unsupported database schema version {}",
+            version + 1
+        )));
         store
             .lock()
             .unwrap()

@@ -475,10 +475,6 @@ final class ProviderInspections: ObservableObject {
         return observed.quota + [stamp]
     }
 
-    var conversationVersions: [String]? {
-        guard !compatibility.isNull else { return nil }
-        return compatibility["conversation_versions"].items.map(\.text)
-    }
     private var request: Task<Void, Never>?
     private var covered: [J] = []
     private var queued: [ModelChoice] = []
@@ -594,7 +590,6 @@ final class ProviderInspections: ObservableObject {
             }
         }
         guard scope.matches(model) else { throw DesktopError.stale }
-        // A free preview can add the installed build to the conversation list.
         let status = try? await model.compatibility(CompatibilityUpdates.statusRequest)
         try Task.checkCancellation()
         guard scope.matches(model) else { throw DesktopError.stale }
@@ -640,8 +635,7 @@ private struct ProviderInspection: View {
         }
         StudioDisclosure("Compare CLI versions") {
             let installations = providerIDs.compactMap { inspections.results[$0]?.installation }
-            ProviderUpgrade(installations: installations, state: model.state,
-                            conversationVersions: inspections.conversationVersions)
+            ProviderUpgrade(installations: installations, state: model.state)
         }
     }
 }
@@ -855,12 +849,6 @@ private extension ProviderObservation {
         }
     }
 
-    func conversationStatus(_ versions: [String]?) -> String {
-        ConversationSupport.status(provider: provider, version: version, versions: versions,
-                                   reason: installation["conversation_unavailable_reason"].text,
-                                   locallyChecked: checkedLocally("conversation"))
-    }
-
     var installationIssue: String {
         if installation["executable_path"].text.isEmpty {
             return "AgentPane can’t find \(providerName(provider)). Check that the tool is installed for this Mac account, then check again. Sign-in hasn’t been checked."
@@ -935,14 +923,12 @@ private extension ProviderObservation {
         return support + (installation[mode + "_requires_worktree"].flag ? " · Separate workspace only" : " · Both workspace options")
     }
 
-    func features(_ choice: ModelChoice, conversations: [String]?) -> String {
+    func features(_ choice: ModelChoice) -> String {
         var supported = [String]()
         if modeIssue("writer", choice: choice) == nil { supported.append("Single agent") }
         if modeIssue("trip", choice: choice) == nil {
             supported.append(managerTerminalIssue(installation) == nil ? "TRIP" : "TRIP workers only")
         }
-        if provider == "codex", installation["conversation_unavailable_reason"].isNull,
-           conversations?.contains(version) == true { supported.append("Chat") }
         if supported.isEmpty { return "No compatible features confirmed. See Details." }
         return supported.joined(separator: " · ")
     }
@@ -987,7 +973,7 @@ private struct ProviderRow: View {
                         } else {
                             facts("Installed · " + item.version)
                             if !item.signedIn { Text(verbatim: item.signIn).foregroundColor(.orange) }
-                            Text(verbatim: item.features(choice, conversations: inspections.conversationVersions))
+                            Text(verbatim: item.features(choice))
                         }
                     } else if let previous = inspections.previous[provider] {
                         facts("Needs a new check. Last checked " + previous.checked.formatted(date: .abbreviated, time: .shortened))
@@ -1016,7 +1002,6 @@ private struct ProviderRow: View {
 }
 
 private struct InstallationFacts: View {
-    @EnvironmentObject private var inspections: ProviderInspections
     let item: ProviderObservation
     let choice: ModelChoice
 
@@ -1038,7 +1023,6 @@ private struct InstallationFacts: View {
                 if let issue = managerTerminalIssue(installation), installation["trip_unavailable_reason"].isNull {
                     Text(verbatim: issue).foregroundColor(.orange)
                 }
-                Text(verbatim: "Chat · " + item.conversationStatus(inspections.conversationVersions))
             }
             if item.agy["runtime"] == "interactive_role_tools_observed" {
                 facts("If AGY needs its tools, open the session and enter /mcp. Close the panel when the tools appear, then choose Finish typing.")
@@ -1047,10 +1031,6 @@ private struct InstallationFacts: View {
                 VStack(alignment: .leading, spacing: 5) {
                     facts("Single agent · " + versions("writer"))
                     facts("TRIP · " + versions("trip"))
-                    if item.provider == "codex" {
-                        let versions = inspections.conversationVersions ?? []
-                        facts("Chat · " + (versions.isEmpty ? "No supported versions reported." : versions.joined(separator: ", ")))
-                    }
                     if item.provider != "agy" && !installation["guidance"].text.isEmpty { facts(installation["guidance"].text) }
                     let path = installation["executable_path"].text
                     facts(path.isEmpty ? "Executable path unknown" : path)
@@ -1063,72 +1043,6 @@ private struct InstallationFacts: View {
     private func versions(_ mode: String) -> String {
         let list = item.installation[mode + "_supported_versions"].items.map(\.text).filter { !$0.isEmpty }
         return list.isEmpty ? "No supported versions reported." : list.joined(separator: ", ")
-    }
-}
-
-@MainActor
-struct ConversationInspection: View {
-    @ObservedObject var model: DesktopModel
-    @Binding var support: ConversationSupport.Check
-    @StateObject private var inspections = ProviderInspections()
-
-    private func check() {
-        guard !model.readOnly, inspections.checking.isEmpty else { return }
-        support = .unchecked
-        inspections.invalidateChecks()
-        inspections.check([ModelChoice(ConversationSupport.selection)], model: model)
-    }
-
-    private func availability(_ item: ProviderObservation) -> (support: ConversationSupport.Check, message: String) {
-        let versions = inspections.conversationVersions
-        if item.version.isEmpty { return (.unavailable, item.installationIssue) }
-        if !item.installation["conversation_unavailable_reason"].text.isEmpty {
-            return (.unavailable, item.conversationStatus(versions))
-        }
-        if item.installation["ready"] == false { return (.unavailable, item.signIn) }
-        guard let versions else { return (.unknown, item.conversationStatus(nil)) }
-        if !versions.contains(item.version) { return (.unavailable, item.conversationStatus(versions)) }
-        return (.supported, "Codex is ready for chat setup.")
-    }
-
-    var body: some View {
-        HStack {
-            Button(inspections.checking.isEmpty ? "Check Codex locally" : "Checking Codex…", action: check)
-                .disabled(model.readOnly || !inspections.checking.isEmpty)
-            facts("Free · No model requests")
-        }
-        .task(id: model.readOnly) {
-            guard !Task.isCancelled else { return }
-            if model.readOnly {
-                inspections.reset()
-                support = .unknown
-            } else if inspections.results["codex"] == nil {
-                check()
-            }
-        }
-        .onDisappear { inspections.cancel() }
-        if let error = inspections.failures["codex"] {
-            Text(verbatim: error).foregroundColor(.orange).onAppear { support = .unknown }
-        }
-        if let item = inspections.results["codex"] {
-            let result = availability(item)
-            Text(verbatim: result.message)
-                .task(id: item.checked) {
-                    guard !Task.isCancelled, inspections.results["codex"]?.checked == item.checked else { return }
-                    support = result.support
-                }
-            StudioDisclosure("Codex details") {
-                let version = item.version.isEmpty ? "Version unknown" : item.version
-                let status = item.conversationStatus(inspections.conversationVersions)
-                facts(version + " · Checked " + item.checked.formatted(date: .abbreviated, time: .shortened))
-                if item.signIn != result.message { facts(item.signIn) }
-                if !item.version.isEmpty && status != result.message { facts(status) }
-            }
-        }
-        if support == .unknown {
-            Text("AgentPane checks access before starting a conversation.")
-                .font(.callout).foregroundColor(.secondary)
-        }
     }
 }
 

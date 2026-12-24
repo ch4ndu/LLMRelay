@@ -97,7 +97,7 @@ The ZIP command does not install, sign, notarize, publish, or upload the app. Se
 [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md) before distributing a package
 outside this machine.
 
-Open `.local/dist/AgentPane-0.1.0-macos/AgentPane.app` from Finder or extract the matching ZIP. The first beta starts with a new data folder. See [data and command-line tools](../README.md#data-and-command-line-tools).
+Open `.local/dist/AgentPane-0.1.0-macos/AgentPane.app` from Finder or extract the matching ZIP. Use a separate empty data folder for this build. See [data and command-line tools](../README.md#data-and-command-line-tools).
 
 ### Local disk image
 
@@ -208,10 +208,9 @@ or establish a real upstream outage.
 
 ## Fresh database and restore checks
 
-The initial beta creates schema 1 from `migrations/001_initial.sql`.
+This pre-beta build creates schema 2 from `migrations/001_initial.sql`.
 Use disposable instances for startup and recovery checks. Cover a fresh
-database, reopening current data and refusing incompatible files. Earlier
-development schemas have no upgrade path or test matrix.
+database, reopening current data and refusing incompatible files. Verify refusal in both directions with a retained schema 1 build. No data migration runs.
 
 Run `cargo test --locked --lib database::tests::` for backup and storage
 checks and `cargo test --locked --lib store::interruption_tests::restorepoint_new_current_`
@@ -249,7 +248,7 @@ and fixture checks alone cannot qualify a new profile for release.
 
 ## Matched local clients
 
-Build and distribute the native app with its matching CLI. The service negotiates protocol features on the private socket. For a version mismatch, check that the app and service came from the same build. See [local protocol recovery](OPERATIONS.md#local-client-protocol-compatibility).
+Build and distribute the native app with its matching CLI. The service negotiates generation 2 and its features on the private socket. For a version mismatch, check that the app and service came from the same build. See [local protocol recovery](OPERATIONS.md#local-client-protocol-compatibility).
 
 ## Claude writer diagnostic
 
@@ -318,22 +317,3 @@ test failure, even when the offline checks find the pair ready for review.
 The best result, `pending_independent_review`, still
 requires review of actual tool outcomes, model identity and native trust.
 Neither command enables a profile or queues an app task.
-
-## Structured conversation qualification
-
-The conversation adapter has separate exact release bindings for `codex-cli 0.167.0` and `codex-cli 0.170.0`. The 0.170.0 release admits `gpt-6.1-sol` at medium effort on macOS under the experimental `qualified_split_evidence_v1` contract. Only this second profile can cover eligible newer builds. Each installation requires matching project admission. Host tests do not establish native permission enforcement.
-
-The ignored `providers::native_qualification::app_server_conversation` case reuses the existing disposable fixture. Run it only with explicit task authorization, a selected supported model/effort, compatible existing authentication, a source-matched AgentPane executable and a fresh absolute disposable directory. Build the production executable and precompile the library test with `cargo test --locked --lib --no-run --message-format=json` before starting the timed run. Resolve the exact library-test executable from Cargo artifact output:
-
-```sh
-AGENTPANE_NATIVE_QUALIFICATION_DIR=<new-absolute-directory> \
-AGENTPANE_NATIVE_QUALIFICATION_EXECUTABLE=<source-matched-absolute-executable> \
-AGENTPANE_NATIVE_QUALIFICATION_PROVIDER=codex \
-AGENTPANE_NATIVE_QUALIFICATION_MODEL=<selected-model> \
-AGENTPANE_NATIVE_QUALIFICATION_EFFORT=<selected-effort> \
-AGENTPANE_NATIVE_QUALIFICATION_EXACT_VERSION='<exact unqualified candidate version>' \
-AGENTPANE_NATIVE_QUALIFICATION_HELPER_PYTHON=<canonical-absolute-python3> \
-<precompiled-library-test> providers::native_qualification::app_server_conversation --ignored --exact --nocapture --test-threads=1
-```
-
-Each separately authorized run allows three fresh conversations, seven model-generating submissions, one resume and three standalone diagnostic commands, with thirty minutes overall and ten minutes per conversation. Acquisition is capped at twenty-five minutes, with three minutes reserved for cleanup and two for setup/output. Charges precede dispatch; rejected or ambiguous delivery is not refunded. There are no automatic retries. Keep cumulative prior charges in the manager receipt; the fixture’s historical baseline accounting does not authorize another run. The helper opens disposable files without reading, writing or truncating them and connects only to an owned numeric-loopback listener. Matching host positive controls and correlated syscall permission errors are required. Standalone commands have separate lifetime ownership; an absent server group does not prove diagnostic termination. Pending diagnostics, incomplete cleanup or missing terminal interruption evidence fail qualification. Cleanup history preserves earlier errors. Forced idle-process loss and same-instance reconstruction establish only that bounded recovery path. Saved evidence remains unqualified with the residual unaccepted until independent review; only the distinctly labeled split-evidence release gate may then be considered. See the security guide for its unobserved model-tool enforcement limitation.

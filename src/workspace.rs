@@ -126,6 +126,7 @@ pub fn create_detached_worktree(
     if created.identity != repository.identity || created.head != base {
         bail!("created worktree identity/base does not match reservation")
     }
+    crate::service::ownership::remember_worktree(repository, destination);
     Ok(())
 }
 

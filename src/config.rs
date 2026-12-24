@@ -43,8 +43,7 @@ impl InstancePaths {
                 canonical_identity(&default_root(Path::new(&home))?)?
             }
         };
-        let state = root.join("state");
-        let previous_database = state.join("agenticjira.sqlite3");
+        let previous_database = root.join("state/agenticjira.sqlite3");
         match fs::symlink_metadata(&previous_database) {
             Ok(_) => bail!(
                 "This folder contains an earlier database at {}. AgentPane cannot migrate it. Choose a new folder with --data-dir to keep the existing data intact.",
@@ -55,9 +54,22 @@ impl InstancePaths {
                 return Err(error).with_context(|| format!("inspect {}", previous_database.display()))
             }
         }
+        Ok(Self::from_root(root))
+    }
+
+    // Preview can report an unsupported folder without authorizing startup.
+    pub(crate) fn for_workspace_review(path: &Path) -> Result<Self> {
+        if !path.is_absolute() {
+            bail!("The workspace folder must be an absolute path.");
+        }
+        Ok(Self::from_root(canonical_identity(path)?))
+    }
+
+    fn from_root(root: PathBuf) -> Self {
+        let state = root.join("state");
         let runtime = root.join("run");
         let socket_dir = short_socket_directory(&root);
-        Ok(Self {
+        Self {
             database: state.join("agentpane.sqlite3"),
             instance_file: runtime.join("instance.json"),
             lock_file: runtime.join("instance.lock"),
@@ -71,7 +83,7 @@ impl InstancePaths {
             root,
             state,
             runtime,
-        })
+        }
     }
 
     pub fn create(&self) -> Result<()> {

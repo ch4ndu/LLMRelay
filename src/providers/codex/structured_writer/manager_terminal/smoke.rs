@@ -101,7 +101,7 @@ async fn native_manager_steer_and_follow_up() -> Result<()> {
                 let mut client = BufReader::new(stream);
                 let mut line = String::new();
                 client.read_line(&mut line).await?;
-                let request: RoleRequest = serde_json::from_str(&line)?;
+                let request = RoleRequest::decode_frame(line.as_bytes())?;
                 assert_eq!(request.credential, "fixture");
                 assert!(matches!(
                     (wait, request.operation),

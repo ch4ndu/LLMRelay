@@ -208,7 +208,6 @@ pub(crate) fn same_process_start(left: &str, right: &str) -> bool {
 pub enum SessionOwner {
     RoleGeneration(String),
     ProviderValidationInvocation(String),
-    Conversation(String),
 }
 
 impl SessionOwner {
@@ -216,22 +215,19 @@ impl SessionOwner {
         match self {
             Self::RoleGeneration(_) => "role_generation",
             Self::ProviderValidationInvocation(_) => "provider_validation_invocation",
-            Self::Conversation(_) => "conversation",
         }
     }
 
     pub fn id(&self) -> &str {
         match self {
-            Self::RoleGeneration(id)
-            | Self::ProviderValidationInvocation(id)
-            | Self::Conversation(id) => id,
+            Self::RoleGeneration(id) | Self::ProviderValidationInvocation(id) => id,
         }
     }
 
     pub fn role_generation_id(&self) -> Option<&str> {
         match self {
             Self::RoleGeneration(id) => Some(id),
-            Self::ProviderValidationInvocation(_) | Self::Conversation(_) => None,
+            Self::ProviderValidationInvocation(_) => None,
         }
     }
 
@@ -241,16 +237,10 @@ impl SessionOwner {
 
     pub fn require_role_generation(&self, operation: &str) -> Result<&str, String> {
         self.role_generation_id().ok_or_else(|| {
-            if matches!(self,Self::Conversation(_)) {
-                format!("{operation} is available only for workflow role sessions, not conversations")
-            } else {
-                format!("{operation} is available only for workflow role sessions, not provider validation checks")
-            }
+            format!("{operation} is available only for workflow role sessions, not provider validation checks")
         })
     }
 
-    /// Decode legacy PTY ownership. The store separately checks the exclusive
-    /// conversation column before invoking this backwards-compatible decoder.
     pub fn from_columns(
         role_generation_id: Option<String>,
         provider_validation_invocation_id: Option<String>,
@@ -323,8 +313,6 @@ pub struct ProviderInstallationDto {
     pub model_calls_disabled_reason: Option<String>,
     /// Exact installed version only. A matching version still needs project proof.
     pub writer_unavailable_reason: Option<String>,
-    #[serde(default)]
-    pub conversation_unavailable_reason: Option<String>,
     /// Installed CLI compatibility only. Project verification is separate.
     pub trip_unavailable_reason: Option<String>,
     /// Exact versions in this release, independent of which CLI was found.
@@ -863,7 +851,7 @@ pub struct SingleAgentRecipeInput {
 /// Human operations of the multi-workflow feature. Older TRIP commands keep
 /// their own `HumanCommand` shapes and receipts unchanged.
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum WorkflowCommand {
     SaveExecutionConfiguration {
         operation_id: String,
@@ -963,8 +951,6 @@ pub enum WorkflowCommand {
         priority: i64,
         #[serde(default)]
         selection: Option<TaskWorkflowSelectionInput>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        conversation_source: Option<crate::providers::codex_app_server::ConversationSourceInput>,
     },
     /// Continues a held Single agent writer's exact retained conversation,
     /// bound to the session and transcript epoch the person reviewed.
@@ -3799,14 +3785,6 @@ pub struct TaskAttentionTarget {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum AttentionTarget {
-    Conversation {
-        project_id: String,
-        conversation_id: String,
-        generation: String,
-        request_id: Option<String>,
-        turn_id: Option<String>,
-        operation_id: Option<String>,
-    },
     Task(TaskAttentionTarget),
     Attempt {
         project_id: String,
@@ -3988,21 +3966,6 @@ impl DesktopActivation {
 impl AttentionTarget {
     pub(crate) fn desktop_episode_source(&self) -> Option<serde_json::Value> {
         match self {
-            Self::Conversation {
-                conversation_id,
-                generation,
-                request_id,
-                turn_id,
-                operation_id,
-                ..
-            } => Some(serde_json::json!([
-                "conversation",
-                conversation_id,
-                generation,
-                request_id,
-                turn_id,
-                operation_id
-            ])),
             Self::PermissionRequest {
                 request_id,
                 request_revision,
@@ -4298,7 +4261,7 @@ impl AttentionTarget {
             | Self::PermissionRequest { task_id, .. }
             | Self::RecoveryRecord { task_id, .. }
             | Self::RoleSettings { task_id, .. } => Some(task_id),
-            Self::Conversation { .. } | Self::ProjectSetup { .. } | Self::Diagnostics => None,
+            Self::ProjectSetup { .. } | Self::Diagnostics => None,
         }
     }
 }
@@ -5458,9 +5421,6 @@ pub enum KnowledgeSourceSelector {
     Historical {
         source: HistoricalSourceKey,
     },
-    Conversation {
-        source: crate::providers::codex_app_server::ConversationSourceInput,
-    },
     Finding {
         parent: KnowledgeFindingParent,
         field: KnowledgeFindingField,
@@ -5659,11 +5619,6 @@ pub enum KnowledgeConsumer {
         continuation: Option<String>,
         parent_binding_id: Option<String>,
     },
-    Conversation {
-        conversation_id: Option<String>,
-        operation_kind: String,
-        operation: Box<crate::providers::codex_app_server::ConversationOperation>,
-    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -5713,14 +5668,7 @@ pub struct KnowledgePreview {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum KnowledgeManifestBinding {
-    TaskAttempt {
-        attempt_id: String,
-    },
-    ConversationOperation {
-        operation_id: String,
-        assembled_input_hash: String,
-        complete_operation_hash: String,
-    },
+    TaskAttempt { attempt_id: String },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

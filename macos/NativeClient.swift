@@ -165,7 +165,7 @@ func desktopDigest(_ text: String) -> String {
 }
 
 enum DesktopPage: String, CaseIterable {
-    case inbox, board, ledger, presets, overview, tickets, decisions, sessions, conversations, projects, providers, history, automation, diagnostics
+    case inbox, board, ledger, presets, overview, tickets, decisions, sessions, projects, providers, history, automation, diagnostics
 }
 
 enum BundledCLI {
@@ -188,7 +188,7 @@ struct DesktopIdentity: Codable, Equatable {
 }
 
 enum DesktopError: LocalizedError {
-    case changed, stale, unsupported, invalid, unavailable, tooLarge, storage, pending, uncertain
+    case changed, stale, unsupported, invalid, unavailable, tooLarge, storage, olderJournal, pending, uncertain
     case refused(terminal: Bool)
 
     var errorDescription: String? {
@@ -200,6 +200,7 @@ enum DesktopError: LocalizedError {
         case .unavailable: return "The service did not respond. Check its status and refresh."
         case .tooLarge: return "Too much data to display. Choose fewer items."
         case .storage: return "Can’t verify saved requests on this Mac. Keep the files and check storage before making changes."
+        case .olderJournal: return "This version can’t open the saved drafts or requests. Keep the folder and use a compatible app to check them. Nothing was resent."
         case .pending: return "Check the saved request before submitting another change."
         case .uncertain: return "We can’t confirm this action yet. Refresh and check the saved request before trying again."
         case .refused: return "The service refused this request. Refresh and review the current requirements before continuing."
@@ -236,16 +237,12 @@ struct DesktopRequest: Codable, Equatable {
         guard let body else { return "" }
         switch (path, kind) {
         case ("/api/operation", "workflow"): return body["command"]["operation_id"].text
-        case ("/api/operation", "conversation"):
-            let operation = body["operation"]
-            return (operation["action"] == "create_profile" ? operation["input"] : operation)["operation_id"].text
         case ("/api/knowledge/command", "mutate"), ("/api/command", "prepare_next_run_knowledge"):
             return body["request"]["operation_id"].text
         default: return body["operation_id"].text
         }
     }
 
-    var isConversation: Bool { path == "/api/operation" && kind == "conversation" }
     static let compatibilityLimit = 512 * 1024
 
     var isCompatibilityChange: Bool {
@@ -282,10 +279,6 @@ struct DesktopRequest: Codable, Equatable {
             "/api/knowledge/read", "/api/knowledge/preview", "/api/snapshot-diff",
             "/api/accepted-patch", "/api/accepted-files", "/api/project-inspection"].contains(path) { return true }
         guard path == "/api/operation" else { return false }
-        if isConversation {
-            return body["operation"]["action"].oneOf("workspace_identity", "list", "profiles", "admissions",
-                                                     "detail", "messages", "task_sources", "receipt")
-        }
         return body["kind"].oneOf("legacy_preview", "snapshot_verify", "transcript", "history_page", "history_export_text",
                                   "history_pane_views", "provider_validation_preview", "provider_validation_inspect")
     }
@@ -325,15 +318,6 @@ struct DesktopRequest: Codable, Equatable {
             guard body["kind"].oneOf("mutate", "revalidate") else { throw DesktopError.unsupported }
         case "/api/operation":
             switch kind {
-            case "conversation":
-                let op = body["operation"]
-                guard op["action"].oneOf("create_profile", "prepare", "probe", "activate", "start", "submit", "steer",
-                                         "interrupt_turn", "disconnect_idle", "resume", "reconcile", "with_knowledge")
-                else { throw DesktopError.unsupported }
-                if op["action"] == "with_knowledge" {
-                    guard op["operation"]["action"].oneOf("start", "submit", "steer"),
-                          op["operation"]["operation_id"] == op["operation_id"] else { throw DesktopError.invalid }
-                }
             case "role_resume", "cmux_view":
                 guard body.has("session_id", "expected_epoch") else { throw DesktopError.stale }
             case "check_run":
@@ -372,13 +356,11 @@ struct DesktopRequest: Codable, Equatable {
 
 private extension J {
     var validCompatibilityStatus: Bool {
-        let versions = self["conversation_versions"]
         return (fields["sequence"] == .null || self["sequence"].nonnegative)
             && ["updated_at", "expires_at", "last_checked_at"].allSatisfy {
                 fields[$0] == .null || self[$0].timestampDate != nil
             }
             && self["automatic"].isBool && self["expired"].isBool && nullableStrings("problem")
-            && versions.isArray && versions.items.allSatisfy(\.present)
     }
 
     var containsCredentials: Bool {
@@ -566,7 +548,7 @@ struct NativeClient: Sendable {
                 guard preflight || (status == 409 && exact) else { throw DesktopError.uncertain }
             }
             let knowledge = request.path == "/api/knowledge/command" && status == 409 && body.fields["operation_id"] == nil
-            guard body["error"].present, !request.isConversation,
+            guard body["error"].present,
                   ((body["outcome_unknown"] == false && (exact || knowledge))
                    || (preflight && (body.fields["outcome_unknown"] == nil || body["outcome_unknown"] == false)))
             else { throw DesktopError.uncertain }
@@ -575,7 +557,7 @@ struct NativeClient: Sendable {
         if request.isRead {
             let value = request.path == "/api/operation" ? body["result"] : body
             guard body.fields["error"] == nil, !value.isNull, value.isArray || !value.fields.isEmpty,
-                  request.readMatches(value, identity: identity) else { throw DesktopError.invalid }
+                  request.readMatches(value) else { throw DesktopError.invalid }
             if request.path == "/api/state" { try body.validateSnapshot(identity) }
         } else {
             try request.validateReceipt(body)
@@ -654,7 +636,7 @@ private extension DesktopRequest {
         }
     }
 
-    func readMatches(_ value: J, identity: DesktopIdentity) -> Bool {
+    func readMatches(_ value: J) -> Bool {
         let route = String(path.prefix { $0 != "?" })
         if route.hasPrefix("/api/projects/") {
             let parts = route.split(separator: "/")
@@ -763,35 +745,6 @@ private extension DesktopRequest {
             return value.has("preview_hash") && value["checks"].isArray && value["installations"].isArray
                 && value["model_calls_required"].nonnegative
         case "provider_validation_inspect": return value.validBatch && value["id"] == body["batch_id"]
-        case "conversation":
-            let op = body["operation"]
-            switch op["action"].text {
-            case "workspace_identity":
-                return value.matches(op, "project_id") && value["storage_scope"].text == identity.instanceKey
-            case "list", "profiles", "admissions":
-                return value["items"].isArray && value["items"].items.count <= 50 && value.nullableStrings("next_cursor")
-                    && value["items"].items.allSatisfy {
-                        $0["id"].present && (op["action"] == "admissions" || $0.matches(op, "project_id"))
-                    }
-            case "detail":
-                let current = value["conversation"]
-                return current.matches(op, "project_id") && current["id"] == op["conversation_id"] && current.has("generation", "state")
-                    && value["unresolved_operation"].isBool && value["has_more"].isBool && value["next_after"].nonnegative
-                    && value["requests"].isArray && value["events"].isArray && value["events"].items.count <= 50
-            case "messages":
-                return value["messages"].isArray && value["through_sequence"].nonnegative && value["messages"].items.allSatisfy {
-                    $0.has("id", "content_hash", "coverage") && $0["text"].isString && $0["selectable"].isBool
-                        && $0["source"].matches(op, "conversation_id")
-                }
-            case "task_sources": return value.matches(op, "project_id", "task_id")
-            case "receipt":
-                return value.matches(op, "operation_id", "request_hash") && value["found"].isBool
-                    && value["error"].isNull && !value["outcome_unknown"].flag
-                    && (value["retained_uncertainty_session_id"].isNull || value["retained_uncertainty_session_id"].present)
-                    && value.nullableStrings("kind", "delivery_state", "conversation_id", "generation",
-                                             "profile_revision_id", "admission_id", "state", "quiescence")
-            default: return false
-            }
         default: return false
         }
     }
@@ -847,27 +800,6 @@ private extension DesktopRequest {
         switch kind {
         case "workflow":
             return commandMatches(request["command"], result)
-        case "conversation":
-            let op = request["operation"]
-            if op["action"] == "reconcile" {
-                return result.matches(op, "conversation_id") && result["reservation"] == "released"
-                    && result["process_quiescence"] == "verified" && result["replayed"] == false
-            }
-            guard state.present, state != "refused" else { return false }
-            switch op["action"].text {
-            case "create_profile":
-                let profile = result["profile"]
-                return state == "saved" && profile.has("id", "profile_hash", "instructions_hash")
-                    && profile.matches(op["input"], "project_id", "execution_config_revision_id", "model", "effort", "instructions")
-            case "prepare": return state == "prepared" && result["admission_id"].present
-            case "activate": return state == "active" && result.matches(op, "admission_id")
-            default:
-                let input = op["action"] == "with_knowledge" ? op["operation"] : op
-                return (input["conversation_id"].isNull || result.matches(input, "conversation_id"))
-                    && (input["expected_generation"].isNull || result["generation"].isNull || result["generation"] == input["expected_generation"])
-                    && (input["expected_session_id"].isNull || result["session_id"].isNull || result["session_id"] == input["expected_session_id"])
-                    && result["conversation_id"].present
-            }
         case "provider_validation_start": return exact && result.validBatch
         case "provider_validation_cancel": return result.validBatch && result["id"] == request["batch_id"]
         case "provider_validation_reconcile":
@@ -1442,7 +1374,6 @@ private extension J {
         case "attempt", "recovery_record": return .decisions
         case "session", "permission_request": return .sessions
         case "project_setup": return .projects
-        case "conversation": return .conversations
         case "diagnostics": return .diagnostics
         default: return nil
         }
@@ -1483,8 +1414,6 @@ extension J {
         }
         guard !project.isNull else { return false }
         switch kind {
-        case "conversation":
-            return target.has("conversation_id", "generation") && target.nullableStrings("request_id", "turn_id", "operation_id")
         case "project_setup":
             return target.nullableStrings("setup_operation_id") && project["trip"]["setup_operation_id"] == target["setup_operation_id"]
         case "permission_request":
@@ -1523,25 +1452,8 @@ extension J {
     }
 }
 
-private extension J {
-    var validPromotion: Bool {
-        let source = self["source"], messages = source["messages"].items, previews = self["previews"].items
-        guard self["project_id"].present, self["original_request"].isString, source["conversation_id"].present,
-              source["messages"].isArray, self["previews"].isArray, messages.count == previews.count else { return false }
-        if self["link_only"].flag { return messages.isEmpty }
-        guard !messages.isEmpty else { return false }
-        var seen = Set<String>()
-        return zip(messages, previews).allSatisfy { message, preview in
-            message.has("message_id", "content_hash") && message["message_id"] == preview["id"]
-                && seen.insert(preview.id).inserted && message["content_hash"] == preview["content_hash"]
-                && preview["source"].matches(source, "conversation_id") && preview["text"].isString
-                && preview["coverage"].isString && preview["selectable"].flag
-        }
-    }
-}
-
 enum DesktopRecovery: String, Codable {
-    case conversation, provider, resend, inspect
+    case provider, resend, inspect
 }
 
 extension DesktopRequest {
@@ -1573,7 +1485,6 @@ extension DesktopRequest {
         case "/api/knowledge/command": return body["kind"].oneOf("mutate", "revalidate") ? .resend : .inspect
         case "/api/operation":
             switch kind {
-            case "conversation": return .conversation
             case "provider_validation_start", "provider_validation_reconcile": return .provider
             case "workflow":
                 return body["command"]["kind"].oneOf("set_project_workflow_default", "save_execution_configuration",
@@ -1588,26 +1499,6 @@ extension DesktopRequest {
             }
         default: return .inspect
         }
-    }
-
-    func conversationHash() throws -> String {
-        guard isConversation, let operation = body?["operation"] else { throw DesktopError.invalid }
-        // serde_json sorts keys by UTF-8 bytes. Foundation's sortedKeys uses a different collation.
-        let input = operation["action"] == "create_profile" ? operation["input"] : operation
-        func canonical(_ value: J) throws -> String {
-            switch value {
-            case .object(let fields):
-                let keys = fields.keys.sorted { $0.utf8.lexicographicallyPrecedes($1.utf8) }
-                return "{" + (try keys.map { try canonical(.string($0)) + ":" + canonical(value[$0]) }).joined(separator: ",") + "}"
-            case .array(let items): return "[" + (try items.map(canonical)).joined(separator: ",") + "]"
-            case .double: throw DesktopError.invalid
-            default:
-                let encoder = JSONEncoder()
-                encoder.outputFormatting = [.withoutEscapingSlashes]
-                return String(decoding: try encoder.encode(value), as: UTF8.self)
-            }
-        }
-        return desktopDigest(try canonical(input))
     }
 }
 
@@ -1721,35 +1612,23 @@ private extension DesktopRequest {
     }
 }
 
-private struct ConversationProcess: Codable, Equatable {
-    let conversation: String
-    let generation: String
-    let session: String
-
-    func matches(_ current: J) -> Bool {
-        current.id == conversation && current["generation"].text == generation && current["session_id"].text == session
-    }
-}
-
-private enum ConversationRepair: Equatable {
-    case retrySetup
-    case reconcile(ConversationProcess)
-    case separate(ConversationProcess)
-
-    var title: String {
-        switch self {
-        case .retrySetup: return "Retry saved setup request"
-        case .reconcile: return "Reconcile process state"
-        case .separate: return "Retain uncertainty and allow separate work"
-        }
-    }
-}
-
 fileprivate enum FormJournalPhase: String, Codable {
     case preparing, refused, confirmed
 }
 
+// The old reader requires these keys before it can repair an interrupted form submission.
+private enum LegacyJournalKeys: String, CodingKey {
+    case id, version
+}
+
 struct SavedMutation: Codable, Equatable {
+    private enum CodingKeys: String, CodingKey {
+        case journalGeneration, id = "mutationID", savedAt, formID, formPhase, identity, revision
+        case projectID, taskID, operationID, title, detail, request, requestHash
+        case draftVersion, schedulePaused, runtimeReview, ticketReview, paneGeneration
+    }
+
+    let journalGeneration: Int
     let id: UUID
     let savedAt: Int64?
     fileprivate(set) var formID: UUID?
@@ -1763,15 +1642,41 @@ struct SavedMutation: Codable, Equatable {
     let detail: String
     let request: DesktopRequest?
     let requestHash: Data?
-    let conversationHash: String?
     private let draftVersion: Int64?
     private let schedulePaused: Bool?
     private let runtimeReview: RuntimeReview?
     private let ticketReview: Data?
     private let paneGeneration: String?
-    fileprivate var process: ConversationProcess?
-    fileprivate(set) var reconciliationID: UUID?
-    fileprivate var retainedReceipt: J?
+
+    init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        let legacy = try decoder.container(keyedBy: LegacyJournalKeys.self)
+        if legacy.contains(.id) {
+            guard !fields.contains(.journalGeneration), !fields.contains(.id) else { throw DesktopError.storage }
+            _ = try legacy.decode(UUID.self, forKey: .id)
+            throw DesktopError.olderJournal
+        }
+        journalGeneration = try fields.decode(Int.self, forKey: .journalGeneration)
+        guard journalGeneration == 2 else { throw DesktopError.storage }
+        id = try fields.decode(UUID.self, forKey: .id)
+        savedAt = try fields.decodeIfPresent(Int64.self, forKey: .savedAt)
+        formID = try fields.decodeIfPresent(UUID.self, forKey: .formID)
+        formPhase = try fields.decodeIfPresent(FormJournalPhase.self, forKey: .formPhase)
+        identity = try fields.decode(DesktopIdentity.self, forKey: .identity)
+        revision = try fields.decode(String.self, forKey: .revision)
+        projectID = try fields.decode(String.self, forKey: .projectID)
+        taskID = try fields.decode(String.self, forKey: .taskID)
+        operationID = try fields.decode(String.self, forKey: .operationID)
+        title = try fields.decode(String.self, forKey: .title)
+        detail = try fields.decode(String.self, forKey: .detail)
+        request = try fields.decodeIfPresent(DesktopRequest.self, forKey: .request)
+        requestHash = try fields.decodeIfPresent(Data.self, forKey: .requestHash)
+        draftVersion = try fields.decodeIfPresent(Int64.self, forKey: .draftVersion)
+        schedulePaused = try fields.decodeIfPresent(Bool.self, forKey: .schedulePaused)
+        runtimeReview = try fields.decodeIfPresent(RuntimeReview.self, forKey: .runtimeReview)
+        ticketReview = try fields.decodeIfPresent(Data.self, forKey: .ticketReview)
+        paneGeneration = try fields.decodeIfPresent(String.self, forKey: .paneGeneration)
+    }
 
     var recovery: DesktopRecovery {
         guard let request else { return .inspect }
@@ -1788,6 +1693,7 @@ struct SavedMutation: Codable, Equatable {
         guard !request.isCompatibilityChange else { throw DesktopError.unsupported }
         try request.validateMutation()
         let payload = try request.encoded(for: identity)
+        journalGeneration = 2
         id = UUID()
         savedAt = Int64(Date().timeIntervalSince1970)
         self.identity = identity
@@ -1799,7 +1705,6 @@ struct SavedMutation: Codable, Equatable {
         self.detail = detail
         self.request = request.recovery == .inspect ? nil : request
         requestHash = request.recovery == .inspect ? nil : Data(SHA256.hash(data: payload))
-        conversationHash = request.isConversation ? try request.conversationHash() : nil
         let command = request.body ?? .null
         runtimeReview = request.preparesProjectRuntime ? try RuntimeReview(command: command, snapshot: snapshot) : nil
         ticketReview = request.ticketReview(in: snapshot, projectID: projectID, taskID: taskID)
@@ -1850,141 +1755,12 @@ struct SavedMutation: Codable, Equatable {
         if let schedulePaused { return result["state"] == (schedulePaused ? "paused" : "enabled") }
         return true
     }
-
-    fileprivate func conversationReceipt(_ client: NativeClient) async throws -> J {
-        guard let request, let op = request.body?["operation"], let conversationHash,
-              identity == client.identity, !projectID.isEmpty, request.operationID == operationID,
-              op["action"] != "create_profile" || op["input"]["project_id"].text == projectID,
-              op["action"] != "with_knowledge" || op["project_id"].text == projectID,
-              try request.conversationHash() == conversationHash
-        else { throw DesktopError.storage }
-        let query: J = ["kind": "conversation", "operation": [
-            "action": "receipt", "project_id": .string(projectID), "operation_id": .string(operationID),
-            "original_request": op, "request_hash": .string(conversationHash)
-        ]]
-        let response = try await client.read("/api/operation", body: query)
-        let receipt = response["result"]
-        if !receipt["found"].flag {
-            guard receipt.missingConversationReceipt else { throw DesktopError.uncertain }
-            return receipt
-        }
-        let wrapped = op["action"] == "with_knowledge"
-        let action = wrapped ? op["operation"] : op
-        let refusal = receipt["delivery_state"] == "failed" && receipt["state"] == "refused"
-        guard receipt["kind"] == action["action"] || (refusal && receipt["kind"] == op["action"]),
-              receipt["conversation_id"].isNull || action["conversation_id"].isNull || receipt.matches(action, "conversation_id"),
-              receipt["admission_id"].isNull || action["admission_id"].isNull || receipt.matches(action, "admission_id"),
-              receipt["profile_revision_id"].isNull || action["profile_revision_id"].isNull || receipt.matches(action, "profile_revision_id")
-        else { throw DesktopError.uncertain }
-        if let process {
-            guard receipt["conversation_id"].text == process.conversation, receipt["generation"].text == process.generation
-            else { throw DesktopError.uncertain }
-        }
-        if refusal {
-            throw DesktopError.refused(terminal: true)
-        }
-        return receipt
-    }
-
-    func checkConversation(_ client: NativeClient, reply: J? = nil) async throws {
-        let receipt = try await conversationReceipt(client)
-        guard receipt["found"].flag, let op = request?.body?["operation"] else { throw DesktopError.uncertain }
-        let wrapped = op["action"] == "with_knowledge"
-        let action = wrapped ? op["operation"] : op
-        let bound = action["action"].oneOf("start", "submit", "steer", "probe") && receipt["delivery_state"] == "bound"
-        guard receipt["delivery_state"] == "completed" || bound, receipt["state"] != "refused" else {
-            throw DesktopError.uncertain
-        }
-        switch action["action"].text {
-        case "create_profile":
-            guard receipt["state"] == "saved", receipt["profile_revision_id"].present else { throw DesktopError.uncertain }
-        case "prepare":
-            guard receipt["state"] == "prepared", receipt["admission_id"].present,
-                  receipt.matches(action, "profile_revision_id") else { throw DesktopError.uncertain }
-        case "activate":
-            guard receipt["state"] == "active", receipt.matches(action, "admission_id") else { throw DesktopError.uncertain }
-        case "start", "probe":
-            // A knowledge wrapper keeps the admission inside the hashed original request.
-            guard receipt.has("conversation_id", "generation"), wrapped || receipt.matches(action, "admission_id")
-            else { throw DesktopError.uncertain }
-        case "submit", "steer", "interrupt_turn", "disconnect_idle", "resume", "reconcile":
-            guard receipt.has("conversation_id", "generation"), receipt.matches(action, "conversation_id"),
-                  action["expected_generation"].isNull || receipt["generation"] == action["expected_generation"]
-            else { throw DesktopError.uncertain }
-        default: throw DesktopError.uncertain
-        }
-        if let result = reply?["result"] {
-            for key in ["conversation_id", "admission_id", "generation"] where result[key].present {
-                guard receipt[key] == result[key] else { throw DesktopError.uncertain }
-            }
-            if result["profile"]["id"].present && result["profile"]["id"] != receipt["profile_revision_id"] {
-                throw DesktopError.uncertain
-            }
-        }
-    }
-
-    fileprivate func repair(receipt: J, current: J) -> ConversationRepair? {
-        guard recovery == .conversation, let op = request?.body?["operation"], let conversationHash,
-              receipt["operation_id"].text == operationID, receipt["request_hash"].text == conversationHash else { return nil }
-        if receipt.missingConversationReceipt {
-            guard current.isNull, reconciliationID == nil, process == nil,
-                  op["action"].oneOf("create_profile", "prepare", "activate") else { return nil }
-            return .retrySetup
-        }
-        let action = op["action"] == "with_knowledge" ? op["operation"] : op
-        guard receipt["found"].flag, receipt["kind"] == action["action"], receipt["state"] != "refused",
-              action["action"].oneOf("start", "submit", "steer", "resume", "probe", "disconnect_idle", "interrupt_turn"),
-              receipt["delivery_state"].oneOf("unknown", "reserved", "sending") ||
-                (receipt["delivery_state"] == "bound" && action["action"].oneOf("disconnect_idle", "interrupt_turn")),
-              receipt.has("conversation_id", "generation"), current.has("session_id", "reservation_state"),
-              current["project_id"].text == projectID, current.id == receipt["conversation_id"].text,
-              current["generation"] == receipt["generation"], current["binding_valid"].isBool,
-              action["conversation_id"].isNull || action["conversation_id"].text == current.id,
-              action["admission_id"].isNull || action["admission_id"] == current["admission_id"],
-              action["expected_session_id"].isNull || action["expected_session_id"] == current["session_id"],
-              action["expected_generation"].isNull || action["expected_generation"] == current["generation"],
-              current["state"].oneOf("recovery_required", "history_only", "idle", "stopping"),
-              current["reservation_state"].oneOf("reserved", "stopping", "unknown", "released") else { return nil }
-        let reviewed = ConversationProcess(conversation: current.id, generation: current["generation"].text,
-                                           session: current["session_id"].text)
-        guard process == nil || process == reviewed else { return nil }
-        if !receipt["retained_uncertainty_session_id"].isNull {
-            guard reconciliationID == nil, receipt["delivery_state"] == "unknown",
-                  receipt["retained_uncertainty_session_id"] == current["session_id"],
-                  current["state"] == "history_only", current["binding_valid"] == false,
-                  current["reservation_state"] == "released" else { return nil }
-            return .separate(reviewed)
-        }
-        return .reconcile(reviewed)
-    }
-
-    fileprivate func reconciliation() throws -> SavedMutation {
-        guard let process, let reconciliationID, operationID != reconciliationID.uuidString,
-              recovery == .conversation else { throw DesktopError.storage }
-        let child = DesktopRequest(path: "/api/operation", body: ["kind": "conversation", "operation": [
-            "action": "reconcile", "conversation_id": .string(process.conversation),
-            "operation_id": .string(reconciliationID.uuidString)
-        ]])
-        var record = try SavedMutation(identity: identity, revision: revision, projectID: projectID, taskID: taskID,
-                                       request: child, title: "Reconcile process state", detail: "")
-        record.process = process
-        return record
-    }
-}
-
-private extension J {
-    var missingConversationReceipt: Bool {
-        self["found"] == false && ["kind", "delivery_state", "conversation_id", "generation", "profile_revision_id",
-                                   "admission_id", "state", "quiescence", "retained_uncertainty_session_id"]
-            .allSatisfy { self[$0].isNull }
-    }
 }
 
 enum DesktopFormKind: String, Codable {
     case ticket, setup, checkSuite, review
 
-    // Only editable values cross the persistence boundary. Rebuild service evidence,
-    // conversation previews and all consent from the live workspace.
+    // Persist editable values only. Rebuild service evidence and consent from the live workspace.
     fileprivate func accepts(_ fields: J) -> Bool {
         guard !fields.fields.isEmpty, !fields.containsCredentials else { return false }
         if self == .review { return ReviewDraft(fields) != nil }
@@ -2021,10 +1797,6 @@ enum DesktopFormKind: String, Codable {
                 guard profile(value) else { return false }
             case (.setup, "commands"), (.setup, "profileIDs"):
                 guard case .object = value, value.fields.values.allSatisfy(\.isString) else { return false }
-            case (.ticket, "source"):
-                guard value.fields.count == 2, value["conversation_id"].present, value["messages"].isArray,
-                      value["messages"].items.allSatisfy({ $0.fields.count == 2 && $0.has("message_id", "content_hash") })
-                else { return false }
             default: return false
             }
         }
@@ -2111,7 +1883,7 @@ struct DesktopForm: Codable, Equatable, Identifiable {
         switch scope.kind {
         case .ticket:
             if scope.taskID.isEmpty {
-                return project && command["kind"] == "create_task" && command["conversation_source"] == fields["source"]
+                return project && command["kind"] == "create_task"
             }
             return command["task_id"].text == scope.taskID && command["expected_version"].number == scope.taskVersion
                 && command["kind"].oneOf("update_task", "set_task_workflow", "set_role_settings", "add_dependency", "record_integration")
@@ -2138,8 +1910,32 @@ enum DesktopFormStatus: Equatable {
 }
 
 private struct DesktopForms: Codable {
-    var version = 1
+    private enum CodingKeys: String, CodingKey {
+        case journalGeneration, version = "formsVersion", records
+    }
+
+    let journalGeneration: Int
+    let version: Int
     var records: [DesktopForm] = []
+
+    init() {
+        journalGeneration = 2
+        version = 2
+    }
+
+    init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        let legacy = try decoder.container(keyedBy: LegacyJournalKeys.self)
+        if legacy.contains(.version) {
+            guard !fields.contains(.journalGeneration), !fields.contains(.version),
+                  try legacy.decode(Int.self, forKey: .version) == 1 else { throw DesktopError.storage }
+            throw DesktopError.olderJournal
+        }
+        journalGeneration = try fields.decode(Int.self, forKey: .journalGeneration)
+        version = try fields.decode(Int.self, forKey: .version)
+        guard journalGeneration == 2, version == 2 else { throw DesktopError.storage }
+        records = try fields.decode([DesktopForm].self, forKey: .records)
+    }
 }
 
 struct DesktopJournal: Sendable {
@@ -2169,9 +1965,10 @@ struct DesktopJournal: Sendable {
         }
     }
 
-    func load(_ key: String) async throws -> SavedMutation? {
+    func load(_ key: String, checkForms: Bool = false) async throws -> SavedMutation? {
         try await access(key) { directory in
             let record = try self.current(directory, key: key)
+            if checkForms { _ = try self.forms(in: directory) }
             if let record, record.formPhase != nil {
                 // A prior rename may have succeeded just before a failed sync.
                 try self.sync(directory)
@@ -2182,12 +1979,12 @@ struct DesktopJournal: Sendable {
         }
     }
 
-    func save(_ record: SavedMutation, replacing previous: SavedMutation? = nil, form: DesktopForm? = nil) async throws {
+    func save(_ record: SavedMutation, form: DesktopForm? = nil) async throws {
         try await access(record.identity.instanceKey) { directory in
-            guard try self.current(directory, key: record.identity.instanceKey) == previous else { throw DesktopError.pending }
+            guard try self.current(directory, key: record.identity.instanceKey) == nil else { throw DesktopError.pending }
             guard record.formID == form?.id, record.formPhase == nil else { throw DesktopError.storage }
             if var marked = form {
-                guard previous == nil, marked.intent == nil, marked.scope.identity == record.identity,
+                guard marked.intent == nil, marked.scope.identity == record.identity,
                       marked.scope.projectID == record.projectID,
                       let request = record.request, marked.matches(request),
                       try self.forms(in: directory).records.contains(marked) else { throw DesktopError.stale }
@@ -2195,22 +1992,17 @@ struct DesktopJournal: Sendable {
                 // preparing record proves the sender never left this lock.
                 var preparing = record
                 preparing.formPhase = .preparing
-                try self.write(preparing, directory: directory, name: "pending.json")
+                try self.write(preparing, directory: directory)
                 marked.intent = record.id
                 try self.replaceForm(in: directory, previous: form, next: marked)
             }
-            if var parent = previous {
-                parent.process = parent.process ?? record.process
-                parent.reconciliationID = record.reconciliationID
-                guard parent == record, parent.recovery == .conversation else { throw DesktopError.storage }
-            }
-            try self.write(record, directory: directory, name: "pending.json")
+            try self.write(record, directory: directory)
         }
     }
 
-    private func write(_ record: SavedMutation, directory: URL, name: String) throws {
-        try writeFile(record, directory: directory, name: name)
-        guard try current(directory, key: record.identity.instanceKey, name: name) == record else { throw DesktopError.storage }
+    private func write(_ record: SavedMutation, directory: URL) throws {
+        try writeFile(record, directory: directory, name: "pending.json")
+        guard try current(directory, key: record.identity.instanceKey) == record else { throw DesktopError.storage }
     }
 
     private func writeFile<Value: Encodable>(_ record: Value, directory: URL, name: String) throws {
@@ -2233,7 +2025,7 @@ struct DesktopJournal: Sendable {
 
     private func finishFormTransition(_ record: SavedMutation, in directory: URL) throws {
         guard let phase = record.formPhase, let id = record.formID, let request = record.request,
-              record.reconciliationID == nil, request.recovery == .resend else { throw DesktopError.storage }
+              request.recovery == .resend else { throw DesktopError.storage }
         let linked = try forms(in: directory).records.first { $0.id == id }
         if var form = linked, form.intent == record.id {
             guard form.scope.identity == record.identity, form.scope.projectID == record.projectID,
@@ -2252,33 +2044,17 @@ struct DesktopJournal: Sendable {
         try sync(directory)
     }
 
-    func remove(_ record: SavedMutation, retaining receipt: J? = nil, resolution: Resolution = .unknown) async throws {
+    func remove(_ record: SavedMutation, resolution: Resolution = .unknown) async throws {
         try await access(record.identity.instanceKey) { directory in
             let key = record.identity.instanceKey
-            guard record.reconciliationID == nil, try self.current(directory, key: key) == record else { throw DesktopError.storage }
-            if let receipt {
-                guard !receipt.containsCredentials, receipt["delivery_state"] == "unknown",
-                      receipt["operation_id"].text == record.operationID, receipt["request_hash"].text == record.conversationHash,
-                      receipt.has("conversation_id", "generation", "retained_uncertainty_session_id")
-                else { throw DesktopError.storage }
-                let name = "retained-" + record.id.uuidString + ".json"
-                var archive = record
-                archive.retainedReceipt = receipt
-                // A crash between the two directory syncs may leave both copies.
-                if let existing = try self.current(directory, key: key, name: name) {
-                    guard existing == archive else { throw DesktopError.storage }
-                    try self.sync(directory)
-                } else {
-                    try self.write(archive, directory: directory, name: name)
-                }
-            }
+            guard try self.current(directory, key: key) == record else { throw DesktopError.storage }
             if let id = record.formID, resolution != .unknown {
                 let linked = try self.forms(in: directory).records.first { $0.id == id }
                 guard linked?.intent == record.id, linked?.scope.identity == record.identity,
                       let request = record.request, linked?.matches(request) == true else { throw DesktopError.storage }
                 var resolved = record
                 resolved.formPhase = resolution == .confirmed ? .confirmed : .refused
-                try self.write(resolved, directory: directory, name: "pending.json")
+                try self.write(resolved, directory: directory)
                 try self.finishFormTransition(resolved, in: directory)
             } else {
                 // Explicit removal of an unknown request never unlocks its draft.
@@ -2309,22 +2085,21 @@ struct DesktopJournal: Sendable {
         return bytes
     }
 
-    private func current(_ directory: URL, key: String, name: String = "pending.json") throws -> SavedMutation? {
-        guard let bytes = try readFile(directory, name: name) else { return nil }
+    private func current(_ directory: URL, key: String) throws -> SavedMutation? {
+        guard let bytes = try readFile(directory, name: "pending.json") else { return nil }
+        return try decodeRequest(bytes, key: key)
+    }
+
+    private func decodeRequest(_ bytes: Data, key: String) throws -> SavedMutation {
         let saved = try JSONDecoder().decode(SavedMutation.self, from: bytes)
         guard saved.identity.instanceKey == key, !saved.identity.incarnation.isEmpty,
-              (name == "pending.json") == (saved.retainedReceipt == nil) else { throw DesktopError.storage }
-        if let process = saved.process {
-            guard saved.recovery == .conversation, !process.conversation.isEmpty, !process.generation.isEmpty,
-                  !process.session.isEmpty else { throw DesktopError.storage }
-        }
-        if saved.reconciliationID != nil { _ = try saved.reconciliation() }
+              (saved.request == nil) == (saved.requestHash == nil) else { throw DesktopError.storage }
         if let request = saved.request {
-            if saved.recovery != .inspect { try request.validateMutation() }
+            guard request.recovery != .inspect else { throw DesktopError.storage }
+            try request.validateMutation()
             let payload = try request.encoded(for: saved.identity)
             guard request.operationID == saved.operationID, request.body?.containsCredentials == false,
                   saved.requestHash == Data(SHA256.hash(data: payload)) else { throw DesktopError.storage }
-            if request.isConversation, try request.conversationHash() != saved.conversationHash { throw DesktopError.storage }
         }
         return saved
     }
@@ -2343,9 +2118,13 @@ struct DesktopJournal: Sendable {
 
     private func forms(in directory: URL) throws -> DesktopForms {
         guard let bytes = try readFile(directory, name: "forms.json") else { return DesktopForms() }
+        return try decodeForms(bytes, in: directory)
+    }
+
+    private func decodeForms(_ bytes: Data, in directory: URL) throws -> DesktopForms {
         let file = try JSONDecoder().decode(DesktopForms.self, from: bytes)
         var ids = Set<UUID>()
-        guard file.version == 1, file.records.count <= 100, file.records.allSatisfy({ form in
+        guard file.records.count <= 100, file.records.allSatisfy({ form in
             let scope = form.scope
             return ids.insert(form.id).inserted && scope.identity.instanceKey == directory.lastPathComponent
                 && !scope.identity.incarnation.isEmpty && !scope.projectID.isEmpty && !scope.repository.isEmpty
@@ -2393,7 +2172,6 @@ struct DesktopJournal: Sendable {
               previous.scope.kind == .ticket, next.scope.kind == .ticket,
               previous.scope.taskID.isEmpty, next.scope.taskID.isEmpty,
               previous.fields["edit"] == "create", next.fields["edit"] == "create",
-              previous.fields["source"].isNull, next.fields["source"].isNull,
               next.fields["ledgerReference"].isNull, next.scope.kind.accepts(next.fields)
         else { throw DesktopError.stale }
         try moveForm(previous, to: next)
@@ -2442,12 +2220,22 @@ struct DesktopJournal: Sendable {
         }
     }
 
-    func verifySavedRequest(_ key: String, expected: SavedMutation?) throws {
+    // Preview cannot create a journal or lock. The service rechecks both byte digests under its lock.
+    func workspaceJournals(_ key: String, expected: SavedMutation?, checkRequest: Bool) throws -> WorkspaceJournals {
         try Self.queue.sync {
-            try locked(key) { directory in
-                guard try current(directory, key: key) == expected else { throw DesktopError.pending }
-                _ = try forms(in: directory)
+            let directory = try menuDirectory(for: key, create: false)
+            let pending = try readFile(directory, name: "pending.json")
+            let forms = try readFile(directory, name: "forms.json")
+            if checkRequest {
+                let saved = try pending.map { try decodeRequest($0, key: key) }
+                guard saved == expected, saved?.formPhase == nil else { throw DesktopError.pending }
+                if let forms { _ = try decodeForms(forms, in: directory) }
             }
+            func digest(_ bytes: Data?) -> String {
+                guard let bytes else { return "absent" }
+                return SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+            }
+            return WorkspaceJournals(pending: digest(pending), forms: digest(forms))
         }
     }
 
@@ -2465,7 +2253,7 @@ struct DesktopJournal: Sendable {
         }
     }
 
-    func menuDirectory(for key: String) throws -> URL {
+    func menuDirectory(for key: String, create: Bool = true) throws -> URL {
         guard key.utf8.count == 64, key.allSatisfy({ $0.isHexDigit }) else { throw DesktopError.storage }
         var directory = self.root
         var parent = stat()
@@ -2473,11 +2261,13 @@ struct DesktopJournal: Sendable {
               parent.st_uid == getuid() else { throw DesktopError.storage }
         for component in ["AgentPane", "Menu", key] {
             directory.appendPathComponent(component, isDirectory: true)
-            guard Darwin.mkdir(directory.path, 0o700) == 0 || errno == EEXIST else { throw DesktopError.storage }
+            if create && Darwin.mkdir(directory.path, 0o700) != 0 && errno != EEXIST { throw DesktopError.storage }
             var info = stat()
             // The host shares AgentPane with Instances and Services. Menu and its journals are private.
             let forbidden: mode_t = component == "AgentPane" ? 0o022 : 0o077
-            guard lstat(directory.path, &info) == 0, info.st_mode & S_IFMT == S_IFDIR,
+            let found = lstat(directory.path, &info)
+            if !create, found != 0, errno == ENOENT { continue }
+            guard found == 0, info.st_mode & S_IFMT == S_IFDIR,
                   info.st_uid == getuid(), info.st_mode & forbidden == 0 else { throw DesktopError.storage }
         }
         return directory
@@ -2570,7 +2360,7 @@ struct DesktopConfirmation: Identifiable {
                 || ["cmux_discard_unknown", "force_stop_exact_process"].contains(request.kind)
                 || (request.path == "/api/ledger/memory" && request.body?["change"]["action"] == "clear")
                 || (request.kind == "checkout_delivery" && request.body?["action"] == "undo")
-        case .recover, .conversation: return false
+        case .recover: return false
         }
     }
 
@@ -2582,7 +2372,6 @@ struct DesktopConfirmation: Identifiable {
     fileprivate enum Action {
         case send(DesktopRequest, SavedMutation, DesktopForm?, ((J) -> Bool)?, ((J) -> Void)?)
         case recover(SavedMutation)
-        case conversation(SavedMutation, ConversationRepair)
         case remove(SavedMutation)
         case discardDraft
     }
@@ -2636,7 +2425,6 @@ private struct DesktopReturn {
 final class DesktopModel: ObservableObject {
     @Published private(set) var savedProgress: [RunProgress] = []
     @Published private(set) var progressUnavailable = false
-    var watchQuestion: (identity: DesktopIdentity, project: String, task: String, text: String)?
 
     func saveProgress(_ updates: [RunProgress], manual: Bool = false) {
         guard let identity else { return }
@@ -2778,7 +2566,6 @@ final class DesktopModel: ObservableObject {
         }
     }
     @Published private(set) var target: J = .null
-    @Published private(set) var promotion: J = .null
     @Published private(set) var pending: SavedMutation?
     private struct DeferredResolution: Equatable {
         let saved: SavedMutation
@@ -2786,7 +2573,6 @@ final class DesktopModel: ObservableObject {
         let creation: TicketCreation?
     }
     private var deferredResolution: DeferredResolution?
-    private(set) var separatedRequestID: UUID?
     @Published private(set) var confirmation: DesktopConfirmation?
     @Published private(set) var problem: DesktopError?
     @Published private(set) var message = "" { didSet { isReceipt = false } }
@@ -2802,6 +2588,7 @@ final class DesktopModel: ObservableObject {
     }
 
     @Published private(set) var storageAvailable = false
+    @Published private(set) var hasOlderJournal = false
     @Published private(set) var formsAvailable = false
     @Published private(set) var confirmedForm: DesktopForm.Confirmation?
     @Published private var localForms: [DesktopForm] = []
@@ -2877,7 +2664,7 @@ final class DesktopModel: ObservableObject {
 
     var task: J { state.row("tasks", taskID) }
     var project: J { state.row("projects", projectID) }
-    var hasDraft: Bool { ticketHasEdits || !promotion.isNull || editedForm != nil || !dirtyForms.isEmpty }
+    var hasDraft: Bool { ticketHasEdits || editedForm != nil || !dirtyForms.isEmpty }
     var hasOpenWork: Bool { hasDraft }
     var identity: DesktopIdentity? { client?.identity ?? draftIdentity }
     var readOnly: Bool { draftIdentity != nil || (problem != nil && !state.isNull) }
@@ -3087,7 +2874,7 @@ final class DesktopModel: ObservableObject {
 
     func canCopyTaskText(_ form: DesktopForm) -> Bool {
         guard form.scope.kind == .ticket, form.scope.taskID.isEmpty, form.intent == nil,
-              form.fields["edit"] == "create", form.fields["source"].isNull,
+              form.fields["edit"] == "create",
               form.fields["ledgerReference"].isNull, form.scope.repository == project["repository_identity"].text,
               form.scope.path == project["repository_path"].text, formStatus(form) == .stale else { return false }
         return forms(.ticket).contains(form) && ["title", "description", "criteria"].contains { form.fields[$0].present }
@@ -3095,7 +2882,7 @@ final class DesktopModel: ObservableObject {
 
     func verifyTaskTextCopy(_ form: DesktopForm) -> Bool {
         guard !readOnly, !busy, confirmation == nil, pending == nil, formsAvailable,
-              promotion.isNull, ledgerCitation == nil, flushForms(), canCopyTaskText(form) else { return false }
+              ledgerCitation == nil, flushForms(), canCopyTaskText(form) else { return false }
         do {
             try journal.verifyForm(form)
             return true
@@ -3257,16 +3044,15 @@ final class DesktopModel: ObservableObject {
         }
     }
 
-    func verifyWorkspaceSwitch(_ key: String, expected: SavedMutation?) -> Bool {
-        guard !busy, confirmation == nil, !hasOpenWork, storageAvailable,
-              deferredResolution == nil, pending == expected, client == nil else { return false }
-        do {
-            try journal.verifySavedRequest(key, expected: expected)
-            return true
-        } catch {
-            showError((error as? DesktopError ?? .storage).localizedDescription)
-            return false
+    var workspaceSwitchBlock: String? {
+        if busy || confirmation != nil { return "Finish the open action first." }
+        if !terminalOwner.isEmpty { return "Choose Finish typing in Watch first." }
+        if hasOpenWork || ChangesWindow.editing != nil { return "Save or discard open edits first." }
+        let offlineRecovery = client == nil && hasOlderJournal
+        if deferredResolution != nil || (!storageAvailable && !offlineRecovery) {
+            return "Check the connection to verify saved requests first."
         }
+        return nil
     }
 
     func trackEdits(_ id: UUID, name: String, dirty: Bool) {
@@ -3323,7 +3109,7 @@ final class DesktopModel: ObservableObject {
         draftIdentity = identity
         draftDetached = draftDetached || changed
         invalidateConnection()
-        if editedForm == nil && (ticketHasEdits || !promotion.isNull) { page = .tickets }
+        if editedForm == nil && ticketHasEdits { page = .tickets }
         if draftDetached { clearTarget() }
         problem = draftDetached ? .changed : .unavailable
     }
@@ -3355,6 +3141,7 @@ final class DesktopModel: ObservableObject {
         confirmation = nil
         pending = nil
         storageAvailable = false
+        hasOlderJournal = false
         message = ""
     }
 
@@ -3404,7 +3191,6 @@ final class DesktopModel: ObservableObject {
         confirmedForm = nil
         confirmation = nil
         clearTarget()
-        promotion = .null
         editingTicketID = nil
         editedForms.removeAll()
         returnRoutes.removeAll()
@@ -3424,7 +3210,6 @@ final class DesktopModel: ObservableObject {
         state = .null
         savedProgress = []
         progressUnavailable = false
-        watchQuestion = nil
         projectID = ""
         taskID = ""
         sessionID = ""
@@ -3439,7 +3224,7 @@ final class DesktopModel: ObservableObject {
     private func loadRequest(_ key: String) async throws -> SavedMutation? {
         let origin = generation
         let retry = deferredResolution
-        let record = try await journal.load(key)
+        let record = try await journal.load(key, checkForms: client == nil)
         guard origin == generation, !Task.isCancelled, !busy, let retry, deferredResolution == retry,
               retry.saved.identity.instanceKey == key else { return record }
         // A full disk can prevent even the first resolution write. Retry
@@ -3463,9 +3248,16 @@ final class DesktopModel: ObservableObject {
                 let record = try await loadRequest(key)
                 guard origin == generation, client == nil else { return }
                 pending = record
+                hasOlderJournal = false
                 storageAvailable = true
+            } catch DesktopError.olderJournal {
+                guard origin == generation, client == nil else { return }
+                pending = nil
+                storageAvailable = false
+                hasOlderJournal = true
             } catch {
                 guard origin == generation, client == nil else { return }
+                hasOlderJournal = false
                 storageAvailable = false
                 showError(DesktopError.storage.localizedDescription)
             }
@@ -3492,7 +3284,11 @@ final class DesktopModel: ObservableObject {
         } catch {
             guard self.generation == generation else { return }
             formsAvailable = false
-            showError("Couldn’t read local drafts. Check storage and refresh before creating a task.")
+            if case DesktopError.olderJournal = error {
+                showError(DesktopError.olderJournal.localizedDescription)
+            } else {
+                showError("Couldn’t read local drafts. Check storage and refresh before creating a task.")
+            }
         }
     }
 
@@ -3533,7 +3329,7 @@ final class DesktopModel: ObservableObject {
                     } catch {
                         guard self.generation == generation else { return }
                         self.storageAvailable = false
-                        self.showError(DesktopError.storage.localizedDescription)
+                        self.showError((error as? DesktopError ?? .storage).localizedDescription)
                     }
                 }
                 if self.storageAvailable {
@@ -3994,9 +3790,6 @@ final class DesktopModel: ObservableObject {
         if !formsAvailable { return "Check local draft storage and refresh." }
         if ticketHasEdits || composingTask { return "Finish the open task first." }
         if addProjectRequest != nil { return "Finish adding the project first." }
-        if !promotion.isNull && promotion["project_id"].text != visibleProjectID {
-            return "Return to the original project to finish or discard the chat import."
-        }
         if pending?.formID != nil { return "Check the saved request first." }
         if busy || confirmation != nil { return "Finish the current action first." }
         if !canCreateHere { return "Finish project setup first." }
@@ -4045,10 +3838,6 @@ final class DesktopModel: ObservableObject {
     func newTicket() {
         if let reason = newTicketBlock {
             showError(reason)
-            return
-        }
-        if !promotion.isNull {
-            select(.tickets, project: visibleProjectID, task: "", session: "")
             return
         }
         if select(.tickets, project: visibleProjectID, task: "", session: "") { creatingTicket = true }
@@ -4196,23 +3985,6 @@ final class DesktopModel: ObservableObject {
         return true
     }
 
-    func promote(_ draft: J) {
-        guard !busy, !readOnly, confirmation == nil, !ticketHasEdits, promotion.isNull else {
-            showError("Finish the current task draft or discard the pending import before promoting another conversation.")
-            return
-        }
-        guard draft.validPromotion, draft["project_id"].text == projectID, !project.isNull else {
-            showError("The selected messages do not match this project or conversation. Review the selection again.")
-            return
-        }
-        guard state.canAddTask(to: projectID) else {
-            showError("Finish project setup before creating a task from a conversation.")
-            return
-        }
-        if select(.tickets, project: projectID, task: "", session: "") { promotion = draft }
-    }
-
-    func clearPromotion() { if !readOnly { promotion = .null } }
     func showError(_ message: String) { self.message = message }
 
     func submit(_ path: String, body: J, confirm: String, detail: String, onSuccess: @escaping (J) -> Void) {
@@ -4507,13 +4279,6 @@ final class DesktopModel: ObservableObject {
         if let scope = request.scopedProject {
             guard !project.isNull, scope == projectID else { throw DesktopError.stale }
         }
-        if request.isConversation {
-            let op = body["operation"]
-            guard !project.isNull, op["project_id"].isNull || op["project_id"].text == projectID,
-                  op["action"] != "create_profile" || op["input"]["project_id"].text == projectID else {
-                throw DesktopError.stale
-            }
-        }
         if body["kind"].oneOf("cmux_view", "role_resume", "cmux_set_keyboard_control", "cmux_discard_unknown") {
             let session = state.row("active_sessions", body["session_id"].text)
             guard !session.isNull else { throw DesktopError.stale }
@@ -4579,10 +4344,6 @@ final class DesktopModel: ObservableObject {
     func checkRequestStatus() {
         guard let saved = pending, !busy, !readOnly, storageAvailable, let client,
               confirmation == nil, !state.isNull else { return }
-        if saved.identity == client.identity && saved.recovery == .conversation {
-            reviewRecovery()
-            return
-        }
         checkedRequest = nil
         let origin = binding
         busy = true
@@ -4621,14 +4382,6 @@ final class DesktopModel: ObservableObject {
         guard let pending, canRecover, storageAvailable, !busy, confirmation == nil, !state.isNull else { return }
         let title: String, effect: String
         switch pending.recovery {
-        case .conversation:
-            if let id = pending.reconciliationID {
-                title = "Check reconciliation status"
-                effect = "Look up reconciliation \(id.uuidString). The original request stays saved. No input will be sent."
-            } else {
-                title = "Check request status"
-                effect = "Look up the original conversation request. This does not send the message again."
-            }
         case .provider:
             title = "Reconcile provider checks"
             effect = "Find the original batch or close the request if it never started. No new check will start."
@@ -4641,49 +4394,8 @@ final class DesktopModel: ObservableObject {
                                             binding: binding, action: .recover(pending))
     }
 
-    private func conversationRepair(receipt: J, current: J) -> ConversationRepair? {
-        guard page == .conversations, !busy, !readOnly, storageAvailable, canRecover, confirmation == nil,
-              let pending, pending.projectID == projectID, !project.isNull,
-              target.isNull || (target["kind"] == "conversation" && target["conversation_id"].text == current.id
-                && target["generation"] == current["generation"] && target["project_id"].text == projectID &&
-                (target["operation_id"].isNull || target["operation_id"].text == pending.operationID)) else { return nil }
-        return pending.repair(receipt: receipt, current: current)
-    }
-
-    func conversationRepairTitle(receipt: J, current: J = .null) -> String? {
-        conversationRepair(receipt: receipt, current: current)?.title
-    }
-
-    func reviewConversationRepair(receipt: J, current: J = .null) {
-        guard let pending, let action = conversationRepair(receipt: receipt, current: current) else { return }
-        var effect: String
-        switch action {
-        case .retrySetup:
-            effect = "Check for a receipt again. Only if it is still missing, send this exact saved setup request with its original ID."
-        case .reconcile:
-            effect = "Verify process exit and release capacity. Keep the original request and any unknown delivery. No input will be sent."
-            if let id = pending.reconciliationID {
-                effect += "\nRetry reconciliation \(id.uuidString) only if its receipt is still missing."
-            }
-        case .separate:
-            effect = "Keep the original request and its unknown receipt in private storage. This conversation stays history only. You can start separate work."
-        }
-        if !current.isNull {
-            effect += "\nConversation \(current.id)\nGeneration \(current["generation"].text)\nSession \(current["session_id"].text)"
-        }
-        effect += "\n\n\(pending.title)\n\(pending.operationID)\n\(pending.detail)"
-        confirmation = DesktopConfirmation(title: action.title, detail: effect, binding: binding,
-                                            action: .conversation(pending, action))
-    }
-
     func reviewRemoval() {
         guard let pending, !busy, !readOnly, storageAvailable, confirmation == nil, !state.isNull else { return }
-        if let id = pending.reconciliationID {
-            confirmation = DesktopConfirmation(title: "Remove saved reconciliation",
-                detail: "Only remove reconciliation \(id.uuidString) after inspecting its outcome. This cannot undo it. The original conversation request will remain pending.",
-                binding: binding, action: .remove(pending))
-            return
-        }
         let draft = pending.formID == nil ? "" : " The linked draft stays locked because its outcome is unknown."
         confirmation = DesktopConfirmation(title: "Remove saved request",
             detail: "Check the affected item first. Removing this local record cannot stop work or undo changes. A new request could repeat the action." + draft + "\n\n" + pending.title + "\n" + pending.detail,
@@ -4700,7 +4412,7 @@ final class DesktopModel: ObservableObject {
     func reviewDiscard() {
         guard readOnly, hasOpenWork, !busy, confirmation == nil else { return }
         confirmation = DesktopConfirmation(title: "Discard unsaved work",
-            detail: "Discard unsaved edits and any pending import, then reload the workspace? This cannot be undone. Saved requests and local drafts remain on disk.",
+            detail: "Discard unsaved edits, then reload the workspace? This cannot be undone. Saved requests and local drafts remain on disk.",
             binding: binding, action: .discardDraft)
     }
 
@@ -4897,20 +4609,9 @@ final class DesktopModel: ObservableObject {
                         }
                         self.checkedRequest = nil
                     }
-                    if saved.reconciliationID != nil {
-                        try await self.checkReconciliation(saved, client: client, review: review)
-                    } else {
-                        try await self.deliver(request, saved: saved, client: client, review: review, validate: nil, success: nil)
-                    }
-                case .conversation(let saved, let action):
-                    try await self.repairConversation(saved, action: action, client: client, review: review)
+                    try await self.deliver(request, saved: saved, client: client, review: review, validate: nil, success: nil)
                 case .remove(let saved):
                     guard self.pending == saved else { throw DesktopError.stale }
-                    if saved.reconciliationID != nil {
-                        try await self.clearReconciliation(saved)
-                        self.message = "Removed the local reconciliation record. The original request remains pending."
-                        return
-                    }
                     try await self.release(saved)
                     self.message = "Removed the local record. This did not change the service or confirm delivery."
                 }
@@ -4918,7 +4619,7 @@ final class DesktopModel: ObservableObject {
                 guard !Task.isCancelled, self.generation == review.binding.generation else { return }
                 let problem = error as? DesktopError ?? .unavailable
                 switch problem {
-                case .storage, .pending: self.storageAvailable = false
+                case .storage, .olderJournal, .pending: self.storageAvailable = false
                 case .changed: self.readFailed(.changed)
                 default: break
                 }
@@ -4937,100 +4638,6 @@ final class DesktopModel: ObservableObject {
                 }
             }
         }
-    }
-
-    private func conversationDetail(_ process: ConversationProcess, saved: SavedMutation, client: NativeClient) async throws -> J {
-        let response = try await client.read("/api/operation", body: ["kind": "conversation", "operation": [
-            "action": "detail", "project_id": .string(saved.projectID),
-            "conversation_id": .string(process.conversation), "after": 0
-        ]])
-        let detail = response["result"]
-        guard process.matches(detail["conversation"]) else { throw DesktopError.stale }
-        return detail
-    }
-
-    private func repairConversation(_ saved: SavedMutation, action: ConversationRepair,
-                                    client: NativeClient, review: DesktopConfirmation) async throws {
-        guard canRecover, storageAvailable, saved.identity == client.identity, saved == pending,
-              page == .conversations, saved.projectID == projectID, let request = saved.request,
-              try await journal.load(saved.identity.instanceKey) == saved else { throw DesktopError.stale }
-        let snapshot = try await client.read("/api/state")
-        guard binding == review.binding, snapshot["revision"].text == binding.revision,
-              target.isNull || (snapshot.offers(target, attentionID: targetAttentionID) && snapshot.resolves(target))
-        else { throw DesktopError.stale }
-        try validateSelection(request)
-        if saved.reconciliationID != nil {
-            let child = try saved.reconciliation()
-            let status = try await child.conversationReceipt(client)
-            guard status.missingConversationReceipt else { throw DesktopError.uncertain }
-        }
-        let receipt = try await saved.conversationReceipt(client)
-        let current: J
-        switch action {
-        case .retrySetup: current = .null
-        case .separate(let process), .reconcile(let process):
-            let detail = try await conversationDetail(process, saved: saved, client: client)
-            current = detail["conversation"]
-            if !target.isNull {
-                guard target["turn_id"] == current["active_turn_id"], target["operation_id"] == detail["unresolved_operation_id"],
-                      target["request_id"].isNull || detail["requests"].items.contains(where: {
-                          $0["generation"] == target["generation"] && $0["request_id"] == target["request_id"]
-                      }) else { throw DesktopError.stale }
-            }
-        }
-        guard binding == review.binding, !readOnly, pending == saved,
-              saved.repair(receipt: receipt, current: current) == action else { throw DesktopError.stale }
-        try Task.checkCancellation()
-        switch action {
-        case .retrySetup:
-            guard try await journal.load(saved.identity.instanceKey) == saved, binding == review.binding else { throw DesktopError.stale }
-            try await deliver(request, saved: saved, client: client, review: review, validate: nil, success: nil)
-        case .separate:
-            try await journal.remove(saved, retaining: receipt)
-            try Task.checkCancellation()
-            separatedRequestID = saved.id
-            pending = nil
-            message = "Delivery remains unknown. The original request and receipt are saved in retained-\(saved.id.uuidString).json in this instance’s private request folder. Choose New conversation to start separate work."
-        case .reconcile(let process):
-            var parent = saved
-            parent.process = process
-            parent.reconciliationID = saved.reconciliationID ?? UUID()
-            let child = try parent.reconciliation()
-            guard let command = child.request else { throw DesktopError.storage }
-            try await journal.save(parent, replacing: saved)
-            try Task.checkCancellation()
-            pending = parent
-            guard binding == review.binding, !readOnly else { throw DesktopError.stale }
-            let reply = try await client.send(command)
-            try await checkReconciliation(parent, client: client, review: review, reply: reply)
-        }
-    }
-
-    private func checkReconciliation(_ parent: SavedMutation, client: NativeClient,
-                                     review: DesktopConfirmation, reply: J? = nil) async throws {
-        guard let process = parent.process else { throw DesktopError.storage }
-        let child = try parent.reconciliation()
-        do {
-            try await child.checkConversation(client, reply: reply)
-        } catch DesktopError.refused(terminal: true) {
-            guard binding == review.binding else { throw DesktopError.stale }
-            try await clearReconciliation(parent)
-            throw DesktopError.refused(terminal: true)
-        }
-        let detail = try await conversationDetail(process, saved: parent, client: client)
-        guard binding == review.binding, detail["conversation"]["reservation_state"] == "released"
-        else { throw DesktopError.uncertain }
-        try await clearReconciliation(parent)
-        message = "Process exit verified. Check the original request status or retain confirmed uncertainty before starting separate work."
-    }
-
-    private func clearReconciliation(_ saved: SavedMutation) async throws {
-        guard pending == saved, saved.reconciliationID != nil else { throw DesktopError.stale }
-        var parent = saved
-        parent.reconciliationID = nil
-        try await journal.save(parent, replacing: saved)
-        try Task.checkCancellation()
-        pending = parent
     }
 
     private func release(_ saved: SavedMutation, resolution: DesktopJournal.Resolution = .unknown,
@@ -5104,24 +4711,12 @@ final class DesktopModel: ObservableObject {
         do {
             switch recovery {
             case .inspect: throw DesktopError.uncertain
-            case .conversation:
-                try await saved.checkConversation(client)
-                response = .null
             case .provider:
                 guard var body = request.body else { throw DesktopError.storage }
                 body["kind"] = "provider_validation_reconcile"
                 response = try await client.send(DesktopRequest(path: request.path, body: body))
-            case .resend:
+            case .resend, nil:
                 response = try await client.send(request)
-            case nil:
-                do {
-                    response = try await client.send(request)
-                } catch DesktopError.uncertain where request.isConversation {
-                    // Only the exact failed/refused receipt can prove nondelivery after an ambiguous reply.
-                    try await saved.checkConversation(client)
-                    throw DesktopError.uncertain
-                }
-                if request.isConversation { try await saved.checkConversation(client, reply: response) }
             }
         } catch {
             try Task.checkCancellation()
@@ -5129,7 +4724,7 @@ final class DesktopModel: ObservableObject {
                 try await release(saved, resolution: .refused)
                 throw error
             }
-            if case DesktopError.refused(let terminal) = error, terminal || (recovery == nil && !request.isConversation) {
+            if case DesktopError.refused(let terminal) = error, terminal || recovery == nil {
                 try await release(saved, resolution: .refused)
                 throw error
             }

@@ -853,7 +853,6 @@ pub fn reconcile_restart_candidates(store: &Store) -> Result<Vec<serde_json::Val
 }
 
 pub fn reconcile_prior_boot(store: &Store) -> Result<Vec<serde_json::Value>> {
-    store.reconcile_conversation_restart()?;
     let mut results = store.release_unconsumed_launch_permits(
         None,
         "service restarted before launch permit was consumed",
@@ -1272,16 +1271,17 @@ pub fn reconcile_prior_boot(store: &Store) -> Result<Vec<serde_json::Value>> {
         }));
     }
     let checks = {
-        let mut statement =
-            connection.prepare("SELECT cr.id,cr.attempt_id,cr.launch_state,(SELECT COUNT(*) FROM check_processes cp WHERE cp.check_id=cr.id),cr.evidence_json FROM check_runs cr WHERE cr.status IN ('launch_reserved','running')")?;
+        let mut statement = connection.prepare(&format!(
+            "SELECT c.id,c.attempt_id,({CHECK_UNSPAWNED}),c.evidence_json
+             FROM check_runs c WHERE c.status IN ('launch_reserved','running')"
+        ))?;
         let rows = statement
             .query_map([], |row| {
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, i64>(3)?,
-                    row.get::<_, String>(4)?,
+                    row.get::<_, bool>(2)?,
+                    row.get::<_, String>(3)?,
                 ))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -1292,8 +1292,8 @@ pub fn reconcile_prior_boot(store: &Store) -> Result<Vec<serde_json::Value>> {
     } else {
         process_inventory()?
     };
-    for (check_id, attempt, launch_state, identity_count, prior_evidence) in checks {
-        if launch_state == "reserved" && identity_count == 0 {
+    for (check_id, attempt, unspawned, prior_evidence) in checks {
+        if unspawned {
             let now = Utc::now().to_rfc3339();
             connection.execute("UPDATE check_runs SET status='launch_failed',launch_state='proven_nondelivery',launch_error='service restarted before spawn began',evidence_json=?1,finished_at=?2 WHERE id=?3 AND status='launch_reserved'",
                 params![serde_json::json!({"delivery":"proven_nondelivery","reason":"launch intent never entered spawning state"}).to_string(),now,check_id])?;
@@ -1557,7 +1557,34 @@ fn admission_uses_prior_generation(proof: &serde_json::Value) -> bool {
     proof["current_anchor"] != true
 }
 
+// A terminal failure alone says nothing about delivery. Both shutdown paths
+// require an intact reservation or an explicit refusal without birth evidence.
+pub(crate) const CHECK_UNSPAWNED: &str = "
+    ((c.launch_state='reserved' AND c.status='launch_reserved'
+         AND json_type(c.evidence_json,'$.delivery') IS NULL)
+     OR (c.launch_state='proven_nondelivery'
+         AND c.status IN ('precondition_failed','launch_failed','retry_superseded')
+         AND COALESCE(json_extract(c.evidence_json,'$.delivery'),'')='proven_nondelivery'))
+    AND c.exit_code IS NULL AND c.launch_boot_identity IS NULL AND c.recovery_anchor_json IS NULL
+    AND c.recovery_root_pid IS NULL AND c.recovery_process_group_id IS NULL
+    AND COALESCE(json_extract(c.evidence_json,'$.capture_incomplete'),0)=0
+    AND COALESCE(json_extract(c.evidence_json,'$.descendants_remained_after_kill'),0)=0
+    AND NOT EXISTS(SELECT 1 FROM check_processes p WHERE p.check_id=c.id)";
+
 pub(crate) fn verify_installed_root_quiescent(store: &Store) -> Result<()> {
+    verify_installed_root_quiescent_before(store, None)
+}
+
+pub(crate) fn verify_installed_root_quiescent_before(
+    store: &Store,
+    deadline: Option<std::time::Instant>,
+) -> Result<()> {
+    let check_time = || -> Result<()> {
+        if deadline.is_some_and(|limit| std::time::Instant::now() >= limit) {
+            bail!("Process verification timed out. The workspace must be retained.")
+        }
+        Ok(())
+    };
     let (sessions, checks, attempts) = {
         let connection = store.lock()?;
         let ids = |sql: &str| -> Result<Vec<String>> {
@@ -1581,11 +1608,9 @@ pub(crate) fn verify_installed_root_quiescent(store: &Store) -> Result<()> {
                      AND s.recovery_anchor_json IS NULL AND s.recovery_process_group_id IS NULL
                      AND COALESCE(json_extract(s.exit_json,'$.delivery'),'')='proven_nondelivery'
                      AND NOT EXISTS(SELECT 1 FROM session_processes p WHERE p.session_id=s.id))")?;
-        let checks = ids("SELECT id FROM check_runs c WHERE NOT
-            (c.launch_state IN ('reserved','proven_nondelivery')
-             AND c.recovery_anchor_json IS NULL AND c.recovery_process_group_id IS NULL
-             AND NOT EXISTS(SELECT 1 FROM check_processes p WHERE p.check_id=c.id)
-             AND COALESCE(json_extract(c.evidence_json,'$.capture_incomplete'),0)=0)")?;
+        let checks = ids(&format!(
+            "SELECT id FROM check_runs c WHERE NOT ({CHECK_UNSPAWNED})"
+        ))?;
         let unbound = ids(
             "SELECT id FROM recovery_records WHERE state='attention_required'
             AND attempt_id IS NULL AND session_id IS NULL",
@@ -1602,15 +1627,18 @@ pub(crate) fn verify_installed_root_quiescent(store: &Store) -> Result<()> {
         (sessions, checks, attempts)
     };
     for session in sessions {
+        check_time()?;
         verify_session_quiescent(store, &session)?;
     }
     for check in checks {
+        check_time()?;
         verify_check_quiescent(store, &check)?;
     }
     for attempt in attempts {
+        check_time()?;
         verify_attempt_quiescent(store, &attempt)?;
     }
-    Ok(())
+    check_time()
 }
 
 pub fn verify_session_quiescent(store: &Store, session: &str) -> Result<serde_json::Value> {

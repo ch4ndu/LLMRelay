@@ -74,8 +74,7 @@ After updating, choose **Check locally** or **Check again** beside that provider
 checks eligible new versions on this Mac by default. If the feature you
 need is unavailable, expand **Compatibility updates**, choose **Check for updates** and check
 the provider again. AGY reports sign-in and Gemini quota separately when
-supported. For Codex chat, choose **Check Codex locally** and
-review **Set up chat**. Writing and conversations use different permissions.
+supported.
 
 Open **Project settings → History** to see earlier checks. Use **Setup** to
 recheck the affected agent or team. On an existing draft, choose **Task
@@ -180,9 +179,7 @@ and 16 MiB respectively, including framing. If a view fails, refresh and check
 service status. Drain work before replacing a running AgentPane service.
 
 If the app shows **Unconfirmed request**, refresh and inspect the affected
-item before submitting more work. Where offered, check the conversation
-receipt, reconcile provider checks or review and resend the exact saved
-request. The app never retries a change automatically. After a service restart,
+item before submitting more work. Where offered, reconcile provider checks or review and resend the exact saved request. The app never retries a change automatically. After a service restart,
 inspect the current state manually. **Remove saved request…** clears the local
 record only. It cannot undo work or establish that the service refused it.
 
@@ -190,15 +187,6 @@ After a lost response, choose **Check request status**. For a general
 request this refreshes the workspace. Check the affected project or ticket
 before deciding whether to resend. A missing result can mean the change
 already happened. Removing the notice cannot cancel the original request.
-
-In **Chat**, **Check request status** looks for a receipt.
-If a setup receipt is missing, **Retry saved setup request** checks again
-before resending the same request. **Reconcile process state** checks for
-process exit while keeping the original request. If the service confirms
-that the conversation is history only and its reservation has been released,
-**Retain uncertainty and allow separate work** saves the request and receipt
-privately. This leaves the original delivery unresolved and lets you start
-a separate conversation.
 
 Use **⌘F** on the board to search and **⌘R**
 to refresh. Wait for the local save indicator before leaving a draft.
@@ -241,18 +229,8 @@ If the stop cannot be confirmed, choose **Keep open** to check its status.
 **Quit app only** leaves the service state uncertain.
 
 If installation fails, check the error shown in the workspace. For an
-incompatible AgentPane database, choose
-**Recovery steps → Start fresh…** when available and confirm **Create empty workspace**. The app displays both paths
-before creating a separate private folder. The old instance stays intact.
-The app and CLI remember the new default. Choose **Set up and start** in the
-new instance when ready. To go back, open **Recovery steps** and choose
-**Return to folder…**. Stop both services, disable start at login and finish
-pending installation or login changes before switching. Launches with
-`--data-dir` stay on the specified folder.
+incompatible database, review [Start fresh and retained data](#start-fresh-and-retained-data).
 
-Drafts and unconfirmed requests stay with their workspace. Switching checks
-both folders again at confirmation and never resends a request. If the app
-cannot verify a folder or its pending request, it leaves the selection alone.
 To check an unconfirmed request, return to its original workspace and
 choose **Check connection**. When connected,
 choose **Check request status** before deciding what to do. **Copy recovery
@@ -462,9 +440,6 @@ Leaving the note blank keeps your previous note. While the app receives
 live updates it also saves changing task summaries on this Mac. A provider
 can stop without a quota warning. A summary alone does not save files.
 
-For a separate question, choose **Ask separately → Review in Chat**.
-Read the proposed text, choose a read-only Codex profile and decide whether
-to send it. Sending can use credits. Replies stay in Chat.
 Use Watch to steer a live Manager or **Queue guidance** to leave instructions
 for a safe pause.
 
@@ -515,13 +490,6 @@ separate an empty selection from a busy database, expired deadline,
 changed evidence, projection limit or an unconfirmed delivery. These
 events omit lesson text and paths. A missing lesson is not proof that
 the project has no matching history.
-
-## Conversation limits
-
-A managed conversation can store up to 4,096 events and 4 MiB of event
-payloads. One turn can produce many events. When either bound is reached,
-stop the conversation and start a new one. Source selection also checks
-these bounds and refuses oversized history without truncating it.
 
 ## Restart and restore
 
@@ -752,12 +720,30 @@ The export is a standards-compatible ZIP containing `manifest.json`, sanitized a
 
 The export omits setup previews, runtime proof challenges, local paths, freeform failure details and arbitrary map keys. It preserves selected states, timestamps, validated hashes, capability keys and known failure categories. It replaces freeform correlation IDs with deterministic pseudonyms. Matching pseudonyms can link records across exports, and someone who can guess an ID can check that guess. Review the ZIP before sharing it.
 
+## Start fresh and retained data
+
+Open **Settings → Start fresh…** or **Recovery steps → Start fresh…** when the service is unavailable. Check the full paths before continuing. An app opened with `--data-dir` leaves the usual selection alone. Return to the same explicit path to check the recorded outcome.
+
+**Keep old data** is selected initially. Review running work, unapplied results, saved drafts, unconfirmed requests and known backups. An unknown count means AgentPane could not inspect it. If the preview changes, review the new one. A pending request stays with the old folder. Do not send it again just because a reply was lost.
+
+Confirming asks the service to stop. AgentPane waits for its exit and checks for remaining work. If it cannot verify shutdown, keep the old folder selected. Use a matching version to stop the service and check again. If some work already stopped, check its status before resuming. An incompatible version cannot open the old database. If your last shutdown record predates the process checks, start and quit a compatible build with those checks before trying again. Finish an interrupted switch with the version that began it.
+
+A check can leave a process outside the group that AgentPane watches. After a check runs, a reset may require restarting the Mac with automatic launch disabled, then opening and quitting a compatible version. A restart cannot resolve missing launch records or unconfirmed external sessions. Review those separately.
+
+Once the selection changes, AgentPane starts the selected service and restores the previous Start at login preference. **Check recovery…** shows the recorded selection after an interruption. Finish any pending steps there. If the installed helper has changed, verify the replacement before retrying. If a backup disk is unavailable, reconnect it before continuing cleanup. Reopening a compatible retained folder can resume approved work and use provider credits.
+
+**Delete old data** requires a separate review and confirmation. Review each listed folder, backup and file. Check **Kept items** for the paths and reasons. If work added, removed or replaced files in a task copy, AgentPane generally keeps both the copy and its Git registration. A copy with only in-place edits can still be listed for deletion. A changed backup stays intact. You can still delete other verified items, including the database. Reconnect missing storage before continuing.
+
+The size estimate counts each hard link and the size of a symbolic link itself. AgentPane keeps task copies with links and copies that outgrow the 2,048-entry ownership check. If the original project has moved, restore it to its recorded location before review. An incomplete inventory, including a folder with more than 100,000 entries or a list too long to display in full, prevents deletion.
+
+If a listed target changes after review, cleanup stops. If the switch already happened, the new folder stays selected. Review the remaining items before continuing. The old folder and backups, including any outside the known locations, may contain chat text. An unfinished Apply or Undo prevents deletion. If the old version left no proof that delivery was settled, keep the data and use a compatible version to inspect it.
+
+Appearance, icon and saved teams stay on this Mac. New projects still need their own approvals. Clearing safety passes preserves signed withdrawals. You can manage retained folders from **Settings → Data folders…**.
+
 ## Choosing an AgentPane instance
 
-This first beta uses its own data folder and leaves earlier installations
-alone. If AgentPane finds an incompatible database, choose
-[**Recovery steps → Start fresh…**](#background-service-and-menu-bar)
-when available or open an empty folder with `--data-dir`.
+For an incompatible database, review [Start fresh and retained data](#start-fresh-and-retained-data)
+or choose a separate empty folder with `--data-dir`.
 
 The app and CLI select the same instance. An explicit `--data-dir` takes
 precedence over the saved selection.
@@ -1036,12 +1022,10 @@ reuse old qualification evidence to bypass these checks.
 
 ## Database restore points
 
-The initial beta creates schema 1 when you start the service in an empty
-workspace. It reopens databases created by this beta. The service checks
+This pre-beta build creates schema 2 in an empty workspace. The service checks
 the instance lock and any interrupted restore before opening the database.
-It refuses incompatible files. To keep a development workspace and start
-over, use [**Recovery steps → Start fresh…**](#background-service-and-menu-bar).
-For a custom `--data-dir`, choose a separate empty folder.
+Use a matching app to inspect earlier data. For an incompatible database,
+review [Start fresh and retained data](#start-fresh-and-retained-data).
 
 Database commands operate on the instance specified by `--data-dir`.
 Only current restore points are supported. The database in the backup must
@@ -1679,26 +1663,6 @@ create a replacement request merely because the response was lost. Permission,
 provider-capacity, quota and restart holds still require their existing recovery
 checks; functional qualification does not release them.
 
-## Experimental conversation recovery
-
-Structured conversations are available through the project’s Chat page. Execution remains closed while the compiled manifest is unqualified. The experimental `qualified_split_evidence_v1` label distinguishes real-model lifecycle evidence from standalone enforcement diagnostics; it does not claim an observed denied model-tool call. Release qualification does not replace per-project probing and activation. Active conversations share repository and global work capacity with tasks, and their processes count toward session limits. Reserved, stopping and uncertain ownership continue to hold capacity.
-
-In Chat, **Stop reply…** targets the exact session generation and active turn. It waits for both the native acknowledgement and correlated terminal outcome, keeping the process and capacity reservation for a follow-up. The legacy process-stop operation remains separate. **Disconnect Codex…** records one stop request for the exact owned idle process; only verified descendant quiescence releases capacity. Intentional transport closure alone is not proof of exit. Restored pending controls require reconciliation and never automatically resend a signal. Genuine uncertain model input remains held.
-
-Ordinary same-instance recovery may resume an exact native thread only after validating its binding, admission, native history and prior process quiescence. Uncertain delivery remains blocked rather than replayed. The bounded qualification fixture covers forced loss of an idle owned process followed by same-instance application reconstruction and resume; that evidence must not be described as an OS reboot or active-turn process-loss qualification.
-
-Database restore invalidates every conversation native binding, including idle bindings, and invalidates admissions. Restored conversations are readable history only; start a new conversation after valid admission. Restored records cannot authorize signalling the old instance's processes. Uncertain prior ownership retains recovery holds until positively resolved. Backup manifests retain the source instance and conversation restore epoch.
-
-Startup failures after process creation retain cleanup ownership and attempt exact-process cleanup. If identity, inventory or durable exit recording is unavailable, the session remains held for inspection; a failed start is not proof that no provider process exists. Qualification records cleanup even when a spawn operation returns an error, without retrying that operation.
-
-A recorded terminal turn remains authoritative if a steering acknowledgement arrives late. The acknowledgement settles against the exact generation, thread and turn without reactivating the completed turn; duplicate terminal notifications do not create another completion.
-
-AgentPane saves each conversation mutation’s exact request and operation identity before delivery, scoped to the data root and project. Reload reads the saved receipt without resending. Missing receipts and uncertain delivery keep sending blocked; a definitive persisted refusal or confirmed result can release the exact saved request. Unreadable and legacy session-scoped journals stay visible for inspection. Do not clear local draft storage to resolve an uncertain request.
-
-Promoted tasks retain immutable conversation source bundles in the state database and backups. Task edits and later conversation activity cannot rewrite them. A source-linked draft cannot be deleted; archive it when available. Restoring a backup preserves these reference bundles but never restores authority to resume a native conversation.
-
-After reconciliation proves the exact uncertain conversation is history-only and its process has exited, **Retain uncertainty and allow separate work** preserves the full original request for inspection and releases only its active request slot. This explicit action does not resolve delivery, resend input, or enable the old conversation. A separate new conversation requires a new deliberate Start. AgentPane checks fresh service evidence and retains the archived request before removing the active slot; storage failure keeps sending blocked. Serialized request limits are checked before publication, and receipt envelopes allow bounded recovery of earlier size-validation refusals. Proven wrapper-spawn nondelivery has an explicit refusal receipt; other failures remain uncertain.
-
 ## Workflow and provider comparisons
 
 Open **History → Usage**, select task or run comparisons,
@@ -1751,9 +1715,9 @@ resume authority or approval.
 
 An uncertain knowledge mutation retains its operation ID and original body in local draft storage. Refresh and inspect its outcome before choosing an explicit exact retry; do not clear the saved request merely because a response was lost. Project and task changes cannot redirect a pending completion into the new view.
 
-Private database backups retain knowledge revisions, approval events, receipts and frozen manifests. Restore preserves those historical bytes, but environmental source observations require a new explicit revalidation before future attachments. An old revalidation receipt cannot clear the restore hold. Direct assertions remain assertions. Revalidating knowledge does not release execution recovery holds or restore conversation admission.
+Private database backups retain knowledge revisions, approval events, receipts and frozen manifests. Restore preserves those historical bytes, but environmental source observations require a new explicit revalidation before future attachments. An old revalidation receipt cannot clear the restore hold. Direct assertions remain assertions. Revalidating knowledge does not release execution recovery holds.
 
-Archive and supersession affect future selection, not an already-frozen attempt or conversation operation. If a task is held on knowledge, inspect its exact revision and source, revalidate or select a valid revision, and use the next-run preparation controls. Historical task attachments report availability separately from delivery. Sanitized diagnostic exports omit knowledge freeform statements, source excerpts and assembled input; private backups retain them.
+Archiving or replacing a note affects future selections. A frozen attempt keeps its original inputs. If a task is held on knowledge, inspect its exact revision and source, revalidate or select a valid revision, and use the next-run preparation controls. Historical task attachments report availability separately from delivery. Sanitized diagnostic exports omit knowledge freeform statements, source excerpts and assembled input; private backups retain them.
 
 ## Command reference
 

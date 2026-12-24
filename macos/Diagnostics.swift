@@ -279,9 +279,7 @@ struct DiagnosticsView: View {
             } else if saved.recovery == .inspect || !sameService {
                 Text("Check request status reads the workspace without repeating the action. Delivery is unknown. Open Details and check the affected work. Resend is unavailable here.")
             }
-            Text(saved.reconciliationID == nil
-                ? "Removing this notice won’t stop work or undo changes. A new request could repeat the action."
-                : "Removing the recovery notice leaves the original request saved. It won’t stop work or undo changes.")
+            Text("Removing this notice won’t stop work or undo changes. A new request could repeat the action.")
         }
         .font(.callout).frame(maxWidth: .infinity, alignment: .leading)
         .padding(studio.gap)
@@ -508,7 +506,7 @@ private struct RestoreHold: View {
                             }
                         }
                     }
-                    Text("To use a new empty folder and keep this data, resolve saved requests and disable start at login. Then choose Start fresh in Workspace recovery.")
+                    Text("Choose Start fresh in Settings or Workspace recovery to review what will stop and how to keep this folder.")
                 }.frame(maxWidth: .infinity, alignment: .leading)
             }
         }

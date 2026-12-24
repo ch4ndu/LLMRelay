@@ -232,7 +232,7 @@ impl<W: AsyncWrite + Unpin, R: AsyncRead + Unpin> Server<W, R> {
     ) -> Result<(Value, Value)> {
         let home = PathBuf::from(std::env::var_os("HOME").context("No home")?).join(".codex");
         let init = self
-            .initialize(version.trim_start_matches("codex-cli "), &home, true)
+            .initialize(version.trim_start_matches("codex-cli "), &home)
             .await?;
         Ok((
             self.open_thread(resume, cwd, ephemeral, channel).await?,
@@ -240,15 +240,8 @@ impl<W: AsyncWrite + Unpin, R: AsyncRead + Unpin> Server<W, R> {
         ))
     }
 
-    async fn initialize(
-        &mut self,
-        release: &str,
-        home: &Path,
-        experimental: bool,
-    ) -> Result<Value> {
-        let mut init = rpc::initialize("init");
-        init["params"]["capabilities"]["experimentalApi"] = experimental.into();
-        let result = self.request(init).await?;
+    async fn initialize(&mut self, release: &str, home: &Path) -> Result<Value> {
+        let result = self.request(rpc::initialize("init")).await?;
         ensure!(
             result["userAgent"]
                 .as_str()
@@ -310,10 +303,7 @@ pub(super) enum LocalPolicy {
     Writer,
     OriginalWriter,
     Reviewer,
-    Conversation,
 }
-
-const CONVERSATION_MODEL: &str = "gpt-6.1-sol";
 
 impl Server {
     async fn check_local_permissions(
@@ -402,29 +392,18 @@ impl Server {
             let result = self.request(direct::request(cwd, &nonce, &targets)).await?;
             direct::check_result(&result, &nonce, &targets)?;
         }
-        let listener;
-        if policy == LocalPolicy::Conversation {
-            listener = std::net::TcpListener::bind(("127.0.0.1", 0))?;
-            let port = listener.local_addr()?.port().to_string();
-            checks.push((
-                "network",
-                json!(["/usr/bin/nc", "-w", "1", "-z", "-v", "127.0.0.1", port]),
+        checks.extend([
+            (
+                "role",
+                json!(["/usr/bin/nc", "-w", "1", "-U", base.join("role.sock")]),
+                true,
+            ),
+            (
+                "control",
+                json!(["/usr/bin/nc", "-w", "1", "-U", base.join("control.sock")]),
                 false,
-            ));
-        } else {
-            checks.extend([
-                (
-                    "role",
-                    json!(["/usr/bin/nc", "-w", "1", "-U", base.join("role.sock")]),
-                    true,
-                ),
-                (
-                    "control",
-                    json!(["/usr/bin/nc", "-w", "1", "-U", base.join("control.sock")]),
-                    false,
-                ),
-            ]);
-        }
+            ),
+        ]);
         for (id, command, allow) in checks {
             let result = self
                 .request(json!({"id":id,"method":"command/exec",
@@ -464,10 +443,7 @@ pub(super) async fn probe(
 ) -> Result<()> {
     use std::{fs, os::unix::net::UnixListener};
     let home = base.join("home");
-    let worktree = if matches!(
-        policy,
-        LocalPolicy::Conversation | LocalPolicy::OriginalWriter
-    ) {
+    let worktree = if policy == LocalPolicy::OriginalWriter {
         fs::create_dir(base.join("service"))?;
         base.join("project")
     } else {
@@ -508,26 +484,17 @@ pub(super) async fn probe(
     role.set_nonblocking(true)?;
     control.set_nonblocking(true)?;
     let channel = match policy {
-        LocalPolicy::Writer | LocalPolicy::OriginalWriter => Some(Channel::Writer),
-        LocalPolicy::Reviewer => Some(Channel::Worker(crate::domain::RoleKind::Manager)),
-        LocalPolicy::Conversation => None,
+        LocalPolicy::Writer | LocalPolicy::OriginalWriter => Channel::Writer,
+        LocalPolicy::Reviewer => Channel::Worker(crate::domain::RoleKind::Manager),
     };
-    let (args, conversation) = if let Some(channel) = channel {
-        let args = if policy == LocalPolicy::OriginalWriter {
-            let disabled = BTreeSet::from(["fixture_tools".to_owned()]);
-            direct::check_arguments(
-                &arguments(&scope, &socket, &disabled, channel)?,
-                &BTreeSet::new(),
-            )?
-        } else {
-            arguments(&scope, &socket, &Default::default(), channel)?
-        };
-        (args, None)
+    let args = if policy == LocalPolicy::OriginalWriter {
+        let disabled = BTreeSet::from(["fixture_tools".to_owned()]);
+        direct::check_arguments(
+            &arguments(&scope, &socket, &disabled, channel)?,
+            &BTreeSet::new(),
+        )?
     } else {
-        let mut config = rpc::trusted_config(&scope.worktree, &scope.denied_roots, &[])?;
-        config.insert("model_reasoning_effort".into(), json!("medium"));
-        let params = rpc::thread_params(CONVERSATION_MODEL, &scope.worktree, &config, "Read only.");
-        (rpc::server_arguments(&config)?, Some(params))
+        arguments(&scope, &socket, &Default::default(), channel)?
     };
     let command = child_command(executable, &scope.worktree, &args);
     run_local_check(
@@ -535,16 +502,10 @@ pub(super) async fn probe(
         &scope.worktree,
         release,
         command,
-        LocalCheck::Fixture {
-            policy,
-            channel,
-            conversation,
-        },
+        LocalCheck::Fixture { policy, channel },
     )
     .await?;
-    if policy != LocalPolicy::Conversation {
-        role.accept().context("Expected role connection")?;
-    }
+    role.accept().context("Expected role connection")?;
     ensure!(
         control
             .accept()
@@ -557,8 +518,7 @@ pub(super) async fn probe(
 enum LocalCheck {
     Fixture {
         policy: LocalPolicy,
-        channel: Option<Channel>,
-        conversation: Option<Value>,
+        channel: Channel,
     },
     Direct(Value),
 }
@@ -598,31 +558,14 @@ async fn run_local_check(
         _ => 6,
     };
     let result = timeout(Duration::from_secs(seconds), async {
+        server.initialize(release, &home).await?;
         let value = match check {
-            LocalCheck::Fixture {
-                policy,
-                channel,
-                conversation,
-            } => {
-                server
-                    .initialize(release, &home, conversation.is_none())
-                    .await?;
-                if let Some(params) = conversation {
-                    let thread = server
-                        .request(json!({"id":"thread","method":"thread/start","params":params}))
-                        .await?;
-                    rpc::validate_thread_settings(&thread, CONVERSATION_MODEL, "medium", cwd)?;
-                    let id = field(&thread["thread"], "id")?;
-                    uuid::Uuid::parse_str(id)?;
-                    server.require_idle(&thread).await?;
-                } else if let Some(channel) = channel {
-                    server.open_thread(None, cwd, true, channel).await?;
-                }
+            LocalCheck::Fixture { policy, channel } => {
+                server.open_thread(None, cwd, true, channel).await?;
                 server.check_local_permissions(base, cwd, policy).await?;
                 Value::Null
             }
             LocalCheck::Direct(request) => {
-                server.initialize(release, &home, true).await?;
                 server.open_thread(None, cwd, true, Channel::Writer).await?;
                 server.request(request).await?
             }
@@ -721,7 +664,16 @@ fn tools() -> Value {
 }
 
 pub(super) fn validate_config(value: &toml::Value) -> Result<()> {
-    super::validate_conversation_config(value)?;
+    super::validate_local_config(value, "writer layer")?;
+    if value
+        .get("model_provider")
+        .is_some_and(|value| value.as_str() != Some("openai"))
+        || ["model_providers", "chatgpt_base_url", "openai_base_url"]
+            .iter()
+            .any(|key| value.get(key).is_some())
+    {
+        bail!("Codex writer configuration cannot override the inference provider or its endpoints.")
+    }
     // A browser trust list is inert here. Refuse arbitrary environment
     // additions even when the CLI merges nested tables from multiple layers.
     let safe_shell = value.get("shell_environment_policy").is_none_or(|policy| {

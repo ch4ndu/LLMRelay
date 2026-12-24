@@ -217,8 +217,7 @@ Before dispatch the app saves a private per-instance recovery record in
 `~/Library/Application Support/AgentPane/Menu/<instance-key>/pending.json`.
 It can contain task text, paths, selections and the original request. Treat it
 as private project data. Keep credentials out of task and message text.
-While a request is pending, the app blocks unrelated changes. A confirmed
-conversation reconciliation records its own ID alongside the original request.
+While a request is pending, the app blocks unrelated changes.
 When the service confirms safe separation, the app can retain the original
 request and receipt in a private `retained-<id>.json` file in the same folder.
 
@@ -483,14 +482,17 @@ Codex API-key model discovery, the additional Codex Apps MCP protocol, and
 realtime conversation are explicitly disabled in the qualified launch. Local
 system, user, or project configuration enabling these excluded features is
 rejected during preflight; default-off settings alone are not the boundary.
-The disabled feature list participates in the capability identity. Codex 0.170.0 cannot disable realtime conversation in its native terminal. Its structured conversation release has a separate protocol and admission contract. [November CLI qualification](provider-qualification-20261011.md#november-19-2026-cli-compatibility)
+The disabled feature list participates in the capability identity. Codex 0.170.0 cannot disable realtime conversation in its native terminal. [November CLI qualification](provider-qualification-20261011.md#november-19-2026-cli-compatibility)
 
 ## Database restore confidentiality and authority
 
-The first beta requires both AgentPane’s SQLite application ID (`APNE`) and
-schema version 1. A matching version alone cannot identify an AgentPane
-database. Startup and restore reject incompatible databases. **Start fresh…**
-creates a separate workspace and leaves the old database, drafts and backups in place.
+AgentPane checks its SQLite application ID (`APNE`) and schema version 2. A matching version alone cannot identify an AgentPane
+database. Startup and restore reject incompatible databases. [Start fresh](OPERATIONS.md#start-fresh-and-retained-data)
+requires a verified shutdown. Keep preserves the previous database, drafts
+and backups. Delete requires a second confirmation for the exact verified
+items after stopping. Private shutdown, ownership and recovery records live
+outside the active workspace in `~/Library/Application Support/AgentPane/Recovery`.
+Keep that directory private. It can contain project and backup paths.
 
 Database restore points contain sensitive application state, unlike sanitized
 diagnostic exports. Keep their private directories and quarantine under the
@@ -583,7 +585,7 @@ policy before ordinary Main execution is admitted.
 
 ## Local transport compatibility gate
 
-Protocol generation and feature declarations supplement authentication.
+Protocol generation 2 and feature declarations supplement authentication.
 AgentPane uses private local sockets. An incompatible request is refused before
 the service dispatches the operation.
 The control socket admits the OS peer and checks managed-process ancestry before
@@ -626,8 +628,7 @@ compatibility data, not executable authority. The qualified ordinary writer and
 TRIP's separate Explorer/reviewer roles remain protected for both providers.
 
 Observation-policy metadata is retained where provider-pack validation requires
-it, including Claude writer admission. App-wide model checks remain refused;
-historical receipt replay and shared conversation-probe settlement remain intact.
+it, including Claude writer admission. App-wide model checks remain unavailable. The service can still check past receipts.
 Neither deleting a control nor preserving a metadata record qualifies a new
 provider version or grants authority to execute.
 
@@ -637,28 +638,11 @@ Native tool resolution is recorded independently from the app decision and respo
 
 Registering Claude Notification changes the generated hook identity and compatibility pack. Old Claude capability proofs are stale; qualify each needed profile against the current identity before a new launch. Exact resume cannot reuse earlier hook evidence. Codex retains its own hook identity. Provider versions and admission restrictions are unchanged. See the [signal matrix](PERMISSION_SIGNAL_MATRIX.md) for supported and unsupported prompt types.
 
-## Experimental structured conversations
-
-The Codex stdio conversation policy has separate bindings for CLI 0.167.0
-and 0.170.0. Only the 0.170.0 profile can cover eligible newer builds.
-The experimental macOS checks use `gpt-6.1-sol` at medium effort. Ordinary
-use requires both a compatible build and matching project admission. The
-test-only qualification entry cannot grant production access or transfer
-admission evidence.
-
-The named `conversation_read_only_v1` policy restricts filesystem writes, protects service and credential paths from tool reads, disables tool network access and denies unsupported native permission requests. Provider authentication and inference traffic are distinct from tool-network permission. The experimental `qualified_split_evidence_v1` release label requires real-model lifecycle evidence and separately labeled `app_server_standalone_enforcement` observations from the same owned server under its startup policy. Disposable syscall probes must establish write, protected-read and network denials with matching positive controls. Model-tool denial is not directly observed: shared policy machinery and matching inputs support a source-reviewed rationale, but additional model-tool permission merging remains an explicitly accepted residual limitation. Policy-input hashes are not native compiled-policy attestations. Model refusal, DNS failure or unchanged bytes alone never establish enforcement. The exact label, complete reviewed summary and evidence digest are required; project probing and activation remain separate. Users cannot supply arbitrary native methods, configuration overrides or shell-execution endpoints through the conversation API.
-
-Profiles, installed executable/protocol identity, policy and execution configuration bind admission. Delivery intent is persisted before writing to the provider. Ambiguous delivery blocks further input and never authorizes an automatic resend. Release eligibility, project admission, native turn completion and process quiescence are separate evidence requirements.
-
-The conversation permission-profile name `conversation_read_only_v1` is reserved. Preflight rejects any definition of that profile in inspected system, user, or repository-ancestor configuration, including empty definitions and inheritance through `extends`. Codex recursively merges configuration tables; rejecting collisions prevents inherited child-path grants from broadening the host's read-only or protected-read policy. This check runs before account inspection and applies to fresh and resumed preparation. The conversation configuration identity is `conversation-local-config-v3-0.167.0`; existing task configuration validation is unchanged.
-
-Conversation promotion grants no execution or tool authority. The server resolves selected source identities and hashes from its recorded events, enforces project ownership and size limits, and freezes the result with task creation. Both task workflow contexts label these excerpts as untrusted reference material. Browser preview text is not authoritative. Turn interruption and idle disconnect bind exact session generations; neither accepts an arbitrary process identifier or releases capacity without the existing ownership checks.
-
 ## Knowledge reference boundaries
 
 The additive `project_knowledge_v1` client capability exposes authenticated, project-scoped knowledge reads, lifecycle commands and preview. The host derives the human-control actor; clients cannot supply approval actors. Typed source selectors and server-computed complete-source hashes bind provenance. Committed repository reads reject path escape, symlinks, submodules and nonregular entries, and refuse over-limit sources rather than treating truncated previews as complete evidence. Filesystem freshness is a scoped observation, not a database-atomic claim about external files.
 
-Knowledge content is untrusted reference data. It cannot grant tool permissions, change AGENTS guidance, approve workflow plans or authorize execution. Selection is explicit per task or conversation input; there is no automatic injection, cross-project retrieval or provider-memory integration. Reservation recomputes preview facts and freezes original bytes transactionally. Later lifecycle changes cannot rewrite those bytes or authorize replay of uncertain delivery.
+Knowledge content is untrusted reference data. It cannot grant tool permissions, change AGENTS guidance, approve workflow plans or authorize execution. Choose sources on each task. AgentPane does not inject them automatically, retrieve them from other projects or use provider memory. Reservation recomputes preview facts and freezes original bytes transactionally. Later lifecycle changes cannot rewrite those bytes or authorize replay of uncertain delivery.
 
 Knowledge preview requests are capped at 32 KiB, preview responses at 64 KiB and exact revision/source detail at 128 KiB. Selectors and fingerprints are bounded. Existing consumer limits still apply to serialized attachments and their envelopes. Restore invalidates environmental freshness for future selection while retaining historical records and existing execution holds. Sanitized exports omit knowledge freeform content.
 

@@ -68,16 +68,6 @@ fn validate_selector(selector: &KnowledgeSourceSelector) -> Result<()> {
                 bounded(id, 128, "Attempt ID")?;
             }
         }
-        KnowledgeSourceSelector::Conversation { source } => {
-            bounded(&source.conversation_id, 128, "Conversation ID")?;
-            if source.messages.is_empty() || source.messages.len() > 16 {
-                bail!("Select between one and 16 confirmed conversation messages")
-            }
-            for message in &source.messages {
-                bounded(&message.message_id, 128, "Message ID")?;
-                bounded(&message.content_hash, 128, "Message fingerprint")?;
-            }
-        }
         KnowledgeSourceSelector::Finding {
             parent,
             content_hash,
@@ -172,12 +162,6 @@ fn database_source_text_in(
         KnowledgeSourceSelector::Historical { source } => {
             crate::workflow::knowledge_historical_text_in(connection, project, source)?
         }
-        KnowledgeSourceSelector::Conversation { source } => {
-            let frozen = crate::store::freeze_conversation_source_in(connection, project, source)?;
-            serde_json::to_string(&serde_json::json!({
-                "attribution": frozen.bundle.attribution, "messages": frozen.bundle.messages,
-            }))?
-        }
         KnowledgeSourceSelector::Finding {
             parent,
             field,
@@ -198,7 +182,7 @@ fn database_source_text_in(
         }
     };
     if text.len() > SOURCE_BYTES {
-        bail!("The complete source exceeds 64 KiB; select fewer messages or a smaller finding")
+        bail!("The complete source exceeds 64 KiB. Select a smaller source.")
     }
     Ok(text)
 }
@@ -872,7 +856,6 @@ fn observed_fact(
             let reason = match source.selector {
                 KnowledgeSourceSelector::Lesson { .. } => "Exact lesson unavailable",
                 KnowledgeSourceSelector::Historical { .. } => "Exact historical source unavailable or over 64 KiB",
-                KnowledgeSourceSelector::Conversation { .. } => "Exact confirmed conversation selection unavailable, changed or over its bound",
                 KnowledgeSourceSelector::Finding { .. } => "Exact finding parent, field or index unavailable or over its bound",
                 KnowledgeSourceSelector::Repository { .. } => "Exact registered repository or committed regular UTF-8 file unavailable or over its bound",
                 KnowledgeSourceSelector::UserAssertion => "Direct user assertion has no external source",
@@ -1101,24 +1084,6 @@ impl Store {
         Ok(events)
     }
 
-    pub(crate) fn knowledge_conversation_consumer(
-        &self,
-        project: &str,
-        id: &str,
-    ) -> Result<serde_json::Value> {
-        bounded(id, 128, "Conversation ID")?;
-        let connection = self.lock()?;
-        project_scope_in(&connection, project)?;
-        let mut consumer: serde_json::Value = connection.query_row(
-            "SELECT state,generation,active_turn_id,binding_valid FROM conversations WHERE id=?1 AND project_id=?2",
-            params![id,project], |row| Ok(serde_json::json!({"conversation_id":id,
-                "state":row.get::<_,String>(0)?,"generation":row.get::<_,String>(1)?,
-                "active_turn_id":row.get::<_,Option<String>>(2)?,"binding_valid":row.get::<_,bool>(3)?})))?;
-        consumer["expected_consumer_version"] =
-            serde_json::json!(conversation_knowledge_version_in(&connection, id)?);
-        Ok(consumer)
-    }
-
     pub fn knowledge_preview(&self, request: &KnowledgePreviewRequest) -> Result<KnowledgePreview> {
         let connection = self.lock()?;
         knowledge_preview_in(&connection, request)
@@ -1149,33 +1114,6 @@ pub(crate) fn validate_preview_request(request: &KnowledgePreviewRequest) -> Res
                 bounded(value, 128, "Task continuation identity")?;
             }
         }
-        KnowledgeConsumer::Conversation {
-            conversation_id,
-            operation_kind,
-            operation,
-        } => {
-            operation.validate()?;
-            let canonical = conversation_preview_request(
-                operation,
-                &request.project_id,
-                request.expected_consumer_version,
-                request.selection.clone(),
-            )?;
-            if serde_json::to_value(&canonical)? != serde_json::to_value(request)? {
-                bail!("Conversation input or operation changed; preview and confirm again")
-            }
-            if let Some(id) = conversation_id {
-                bounded(id, 128, "Conversation ID")?;
-            }
-            if !matches!(operation_kind.as_str(), "start" | "submit" | "steer") {
-                bail!("Select a supported conversation operation")
-            }
-            if request.user_text.len() > 12 * 1024 {
-                bail!(
-                    "Shorten the input or select fewer entries; conversation input exceeds 12 KiB"
-                )
-            }
-        }
     }
     let mut entries = BTreeSet::new();
     for selection in &request.selection {
@@ -1191,195 +1129,6 @@ pub(crate) fn validate_preview_request(request: &KnowledgePreviewRequest) -> Res
         }
     }
     Ok(())
-}
-
-pub(crate) fn conversation_preview_request(
-    operation: &crate::providers::codex_app_server::ConversationOperation,
-    project: &str,
-    version: i64,
-    selection: Vec<KnowledgeSelection>,
-) -> Result<KnowledgePreviewRequest> {
-    use crate::providers::codex_app_server::ConversationOperation as Op;
-    let (id, kind, input) = match operation {
-        Op::Start { input, .. } => (None, "start", input),
-        Op::Submit {
-            conversation_id,
-            input,
-            ..
-        } => (Some(conversation_id.clone()), "submit", input),
-        Op::Steer {
-            conversation_id,
-            input,
-            ..
-        } => (Some(conversation_id.clone()), "steer", input),
-        _ => bail!("Select Start, Submit or Steer before attaching knowledge"),
-    };
-    Ok(KnowledgePreviewRequest {
-        project_id: project.to_owned(),
-        consumer: KnowledgeConsumer::Conversation {
-            conversation_id: id,
-            operation_kind: kind.into(),
-            operation: Box::new(operation.clone()),
-        },
-        expected_consumer_version: version,
-        user_text: input.clone(),
-        selection,
-    })
-}
-
-pub(crate) fn conversation_knowledge_version_in(connection: &Connection, id: &str) -> Result<i64> {
-    Ok(connection.query_row(
-        "SELECT (SELECT COUNT(*) FROM conversation_events WHERE conversation_id=?1) +
-         (SELECT COUNT(*) FROM conversation_operations WHERE conversation_id=?1)",
-        [id],
-        |row| row.get(0),
-    )?)
-}
-
-fn conversation_consumer_facts_in(
-    connection: &Connection,
-    request: &KnowledgePreviewRequest,
-) -> Result<serde_json::Value> {
-    use crate::providers::codex_app_server::ConversationOperation as Op;
-    let KnowledgeConsumer::Conversation { operation, .. } = &request.consumer else {
-        return Ok(serde_json::Value::Null);
-    };
-    match operation.as_ref() {
-        Op::Start { admission_id, .. } => {
-            if request.expected_consumer_version != 0 {
-                bail!("Refresh the admission and preview the conversation start again")
-            }
-            let facts: serde_json::Value = connection.query_row(
-                "SELECT a.identity_hash,a.state,a.updated_at FROM conversation_admissions a
-                 JOIN conversation_profiles p ON p.id=a.profile_revision_id WHERE a.id=?1 AND p.project_id=?2",
-                params![admission_id, request.project_id], |row| Ok(serde_json::json!([
-                    row.get::<_,String>(0)?, row.get::<_,String>(1)?, row.get::<_,String>(2)?])))?;
-            if facts[1] != "active" {
-                bail!("Activate the conversation admission before previewing knowledge")
-            }
-            Ok(facts)
-        }
-        Op::Submit {
-            conversation_id, ..
-        }
-        | Op::Steer {
-            conversation_id, ..
-        } => {
-            let facts: serde_json::Value = connection.query_row(
-                "SELECT generation,state,active_turn_id,binding_valid,identity_hash FROM conversations WHERE id=?1 AND project_id=?2",
-                params![conversation_id, request.project_id], |row| Ok(serde_json::json!([
-                    row.get::<_,String>(0)?,row.get::<_,String>(1)?,row.get::<_,Option<String>>(2)?,
-                    row.get::<_,bool>(3)?,row.get::<_,String>(4)?])))?;
-            let operation_value = serde_json::to_value(operation)?;
-            let operation_id = operation_value["operation_id"]
-                .as_str()
-                .context("Missing operation ID")?;
-            let reserved: i64 = connection.query_row(
-                "SELECT COUNT(*) FROM conversation_operations WHERE conversation_id=?1 AND operation_id=?2",
-                params![conversation_id, operation_id], |row| row.get(0))?;
-            if conversation_knowledge_version_in(connection, conversation_id)? - reserved
-                != request.expected_consumer_version
-            {
-                bail!("The conversation changed; refresh, preview and confirm again")
-            }
-            if facts[3] != true {
-                bail!("Restore the conversation binding before attaching knowledge")
-            }
-            match operation.as_ref() {
-                Op::Submit { .. } if facts[1] == "idle" => {}
-                Op::Steer {
-                    expected_turn_id, ..
-                } if facts[1] == "running"
-                    && facts[2].as_str() == Some(expected_turn_id.as_str()) => {}
-                _ => bail!("The conversation turn changed; refresh and preview again"),
-            }
-            Ok(facts)
-        }
-        _ => bail!("Select Start, Submit or Steer before attaching knowledge"),
-    }
-}
-
-fn assembled_conversation_input(request: &KnowledgePreviewRequest, block: &str) -> String {
-    if block.is_empty() {
-        request.user_text.clone()
-    } else {
-        format!("{}\n\n{}", request.user_text, block)
-    }
-}
-
-fn confirmed_conversation_operation(
-    request: &KnowledgePreviewRequest,
-    fingerprint: &str,
-) -> Result<crate::providers::codex_app_server::ConversationOperation> {
-    use crate::providers::codex_app_server::ConversationOperation as Op;
-    let KnowledgeConsumer::Conversation { operation, .. } = &request.consumer else {
-        bail!("Select a conversation consumer")
-    };
-    let value = serde_json::to_value(operation)?;
-    Ok(Op::WithKnowledge {
-        operation_id: value["operation_id"]
-            .as_str()
-            .context("Missing operation ID")?
-            .into(),
-        operation: operation.clone(),
-        project_id: request.project_id.clone(),
-        expected_consumer_version: request.expected_consumer_version,
-        selection: request.selection.clone(),
-        preview_fingerprint: fingerprint.into(),
-    })
-}
-
-// Includes the original user operation, selector acknowledgements and the exact escaped send input.
-fn complete_conversation_mutation(
-    request: &KnowledgePreviewRequest,
-    block: &str,
-    fingerprint: &str,
-) -> Result<serde_json::Value> {
-    Ok(
-        serde_json::json!({"request":confirmed_conversation_operation(request, fingerprint)?,
-        "message":request.user_text,
-        "assembled_input":assembled_conversation_input(request, block)}),
-    )
-}
-
-fn conversation_block_fits(request: &KnowledgePreviewRequest, block: &str) -> Result<bool> {
-    if !matches!(request.consumer, KnowledgeConsumer::Conversation { .. }) {
-        return Ok(true);
-    }
-    use crate::providers::codex_app_server::{ConversationOperation as Op, MAX_OPERATION_BYTES};
-    let KnowledgeConsumer::Conversation { operation, .. } = &request.consumer else {
-        return Ok(true);
-    };
-    let value = serde_json::to_value(operation)?;
-    let id = value["operation_id"]
-        .as_str()
-        .context("Missing operation ID")?;
-    let steer = match operation.as_ref() {
-        Op::Steer {
-            expected_turn_id, ..
-        } => Some(expected_turn_id.as_str()),
-        _ => None,
-    };
-    // A start has no native thread ID yet. Reserve worst-case JSON escaping within the
-    // existing identifier/effort bounds so the later native envelope also fits unchanged.
-    let native = crate::providers::codex_app_server::turn_request(
-        id,
-        &"\u{1}".repeat(128),
-        &assembled_conversation_input(request, block),
-        &"\u{1}".repeat(32),
-        steer,
-    );
-    let confirmed = confirmed_conversation_operation(request, &"0".repeat(64))?;
-    let web = serde_json::json!({"kind":"conversation","operation":confirmed});
-    Ok(serde_json::to_vec(&complete_conversation_mutation(
-        request,
-        block,
-        &"0".repeat(64),
-    )?)?
-    .len()
-        <= MAX_OPERATION_BYTES
-        && serde_json::to_vec(&web)?.len() <= MAX_OPERATION_BYTES
-        && serde_json::to_vec(&native)?.len() <= MAX_OPERATION_BYTES)
 }
 
 fn wrapped_block(entries: &[serde_json::Value]) -> Result<String> {
@@ -1428,10 +1177,6 @@ pub(crate) fn knowledge_preview_in(
             bail!("Schedule changed; refresh and preview its authorization again")
         }
     }
-    let consumer_facts = conversation_consumer_facts_in(connection, request)?;
-    if !conversation_block_fits(request, "")? {
-        bail!("Shorten the input or select fewer entries; the complete conversation request exceeds 16 KiB")
-    }
     let mut included = Vec::new();
     let mut items = Vec::new();
     for selection in &request.selection {
@@ -1476,7 +1221,6 @@ pub(crate) fn knowledge_preview_in(
                     "kind": match source.selector {
                         KnowledgeSourceSelector::Lesson { .. } => "lesson",
                         KnowledgeSourceSelector::Historical { .. } => "historical",
-                        KnowledgeSourceSelector::Conversation { .. } => "conversation",
                         KnowledgeSourceSelector::Finding { .. } => "finding",
                         KnowledgeSourceSelector::Repository { .. } => "repository",
                         KnowledgeSourceSelector::UserAssertion => "user_assertion",
@@ -1490,9 +1234,7 @@ pub(crate) fn knowledge_preview_in(
         let text_hash = json_hash(&text)?;
         included.push(text);
         let candidate = wrapped_block(&included)?;
-        let disposition = if serde_json::to_vec(&candidate)?.len() > KNOWLEDGE_BLOCK_BYTES
-            || !conversation_block_fits(request, &candidate)?
-        {
+        let disposition = if serde_json::to_vec(&candidate)?.len() > KNOWLEDGE_BLOCK_BYTES {
             included.pop();
             KnowledgeDisposition::OmittedByteLimit
         } else {
@@ -1511,7 +1253,7 @@ pub(crate) fn knowledge_preview_in(
     }
     if !request.selection.is_empty() && included.is_empty() {
         bail!(
-            "No selected entry fits the knowledge or conversation byte limit; shorten the input or select a smaller approved statement"
+            "No selected entry fits the knowledge byte limit. Select a smaller approved statement."
         )
     }
     let block = wrapped_block(&included)?;
@@ -1529,14 +1271,9 @@ pub(crate) fn knowledge_preview_in(
         items,
         effective_digest,
         fingerprint: String::new(),
-        requires_consumer_validation: !matches!(
-            request.consumer,
-            KnowledgeConsumer::Conversation { .. }
-        ),
+        requires_consumer_validation: true,
     };
-    preview.fingerprint = if matches!(request.consumer, KnowledgeConsumer::Conversation { .. }) {
-        json_hash(&(1, request, &consumer_facts, &preview))?
-    } else if let KnowledgeConsumer::Schedule { schedule_id } = &request.consumer {
+    preview.fingerprint = if let KnowledgeConsumer::Schedule { schedule_id } = &request.consumer {
         // Routine cadence bookkeeping changes the optimistic version, not the pinned selection.
         json_hash(&(
             1,
@@ -1625,8 +1362,6 @@ pub(crate) fn schedule_task_knowledge_confirmation_in(
     })
 }
 
-// Task callers retain their admission/continuation checks. Conversation previews bind the
-// complete operation and current consumer facts before the reservation transaction writes.
 pub fn prepare_knowledge_manifest_in(
     transaction: &Transaction<'_>,
     request: &KnowledgePreviewRequest,
@@ -1649,28 +1384,6 @@ pub fn prepare_knowledge_manifest_in(
                 params![attempt_id, task_id, request.project_id], |row| row.get(0))?;
             if !owned {
                 bail!("The manifest attempt belongs to another task or project")
-            }
-        }
-        (
-            KnowledgeConsumer::Conversation { .. },
-            KnowledgeManifestBinding::ConversationOperation {
-                operation_id,
-                assembled_input_hash,
-                complete_operation_hash,
-            },
-        ) => {
-            let operation = confirmed_conversation_operation(request, expected_preview)?;
-            let value = serde_json::to_value(operation)?;
-            let assembled = assembled_conversation_input(request, &preview.block);
-            let complete =
-                complete_conversation_mutation(request, &preview.block, expected_preview)?;
-            if value["operation_id"].as_str() != Some(operation_id.as_str())
-                || hash_text(&assembled) != *assembled_input_hash
-                || json_hash(&complete)? != *complete_operation_hash
-                || serde_json::to_vec(&complete)?.len()
-                    > crate::providers::codex_app_server::MAX_OPERATION_BYTES
-            {
-                bail!("Conversation input changed; preview and confirm again")
             }
         }
         _ => bail!("Knowledge manifest consumer and binding do not match"),
@@ -1698,93 +1411,12 @@ pub fn prepare_knowledge_manifest_in(
     })
 }
 
-pub(crate) fn reserve_conversation_knowledge_in(
-    transaction: &Transaction<'_>,
-    operation_id: &str,
-    request: &serde_json::Value,
-    project: &str,
-    input: &str,
-    expected_operation: &crate::providers::codex_app_server::ConversationOperation,
-) -> Result<(String, Option<KnowledgeManifest>)> {
-    use crate::providers::codex_app_server::ConversationOperation as Op;
-    // Legacy operations and probes retain their original bytes and admission behavior.
-    if request["action"] != "with_knowledge" {
-        return Ok((input.to_owned(), None));
-    }
-    let operation: Op = serde_json::from_value(request.clone())?;
-    operation.validate()?;
-    let Op::WithKnowledge {
-        operation: inner,
-        project_id,
-        expected_consumer_version,
-        selection,
-        preview_fingerprint,
-        operation_id: confirmed_id,
-    } = operation
-    else {
-        bail!("Select a knowledge conversation operation")
-    };
-    if project_id != project
-        || confirmed_id != operation_id
-        || serde_json::to_value(&inner)? != serde_json::to_value(expected_operation)?
-    {
-        bail!("Select knowledge from this conversation's project and preview again")
-    }
-    let preview_request =
-        conversation_preview_request(&inner, &project_id, expected_consumer_version, selection)?;
-    if preview_request.user_text != input {
-        bail!("The input changed; preview and confirm again");
-    }
-    let preview = knowledge_preview_in(transaction, &preview_request)?;
-    let assembled = assembled_conversation_input(&preview_request, &preview.block);
-    let complete =
-        complete_conversation_mutation(&preview_request, &preview.block, &preview_fingerprint)?;
-    let manifest = prepare_knowledge_manifest_in(
-        transaction,
-        &preview_request,
-        &preview_fingerprint,
-        KnowledgeManifestBinding::ConversationOperation {
-            operation_id: operation_id.to_owned(),
-            assembled_input_hash: hash_text(&assembled),
-            complete_operation_hash: json_hash(&complete)?,
-        },
-    )?;
-    Ok((assembled, Some(manifest)))
-}
-
 pub fn insert_knowledge_manifest_in(
     transaction: &Transaction<'_>,
     manifest: &KnowledgeManifest,
 ) -> Result<()> {
     bounded(&manifest.id, 128, "Manifest ID")?;
-    let (attempt, operation) = match &manifest.binding {
-        KnowledgeManifestBinding::TaskAttempt { attempt_id } => (Some(attempt_id), None),
-        KnowledgeManifestBinding::ConversationOperation {
-            operation_id,
-            assembled_input_hash,
-            complete_operation_hash,
-        } => {
-            let stored: String = transaction.query_row(
-                "SELECT o.input_json FROM conversation_operations o JOIN conversations c ON c.id=o.conversation_id
-                 WHERE o.operation_id=?1 AND c.project_id=?2 AND o.state='reserved'",
-                params![operation_id, manifest.project_id], |row| row.get(0))?;
-            let stored: serde_json::Value = serde_json::from_str(&stored)?;
-            let assembled = stored["assembled_input"]
-                .as_str()
-                .context("Missing frozen conversation input")?;
-            if hash_text(assembled) != *assembled_input_hash
-                || json_hash(&stored)? != *complete_operation_hash
-                || stored["request"]
-                    != serde_json::to_value(confirmed_conversation_operation(
-                        &manifest.request,
-                        &manifest.preview.fingerprint,
-                    )?)?
-            {
-                bail!("The reserved conversation input does not match its knowledge manifest")
-            }
-            (None, Some(operation_id))
-        }
-    };
+    let KnowledgeManifestBinding::TaskAttempt { attempt_id } = &manifest.binding;
     let prepared = prepare_knowledge_manifest_in(
         transaction,
         &manifest.request,
@@ -1800,8 +1432,8 @@ pub fn insert_knowledge_manifest_in(
     }
     bounded_json(manifest, MANIFEST_BYTES)?;
     transaction.execute(
-        "INSERT INTO knowledge_manifests(id,project_id,attempt_id,conversation_operation_id,manifest_json,manifest_hash,created_at) VALUES(?1,?2,?3,?4,?5,?6,?7)",
-        params![manifest.id, manifest.project_id, attempt, operation, serde_json::to_string(manifest)?, json_hash(manifest)?, manifest.created_at],
+        "INSERT INTO knowledge_manifests(id,project_id,attempt_id,manifest_json,manifest_hash,created_at) VALUES(?1,?2,?3,?4,?5,?6)",
+        params![manifest.id, manifest.project_id, attempt_id, serde_json::to_string(manifest)?, json_hash(manifest)?, manifest.created_at],
     )?;
     for (position, item) in manifest.preview.items.iter().enumerate() {
         transaction.execute("INSERT INTO knowledge_manifest_items(manifest_id,position,entry_id,revision_id) VALUES(?1,?2,?3,?4)",
@@ -2312,421 +1944,6 @@ mod tests {
                 acknowledged_warning: false,
             }],
         })
-    }
-
-    fn conversation_admission(
-        store: &Store,
-    ) -> Result<crate::providers::codex_app_server::ConversationNativeIdentity> {
-        let identity: crate::providers::codex_app_server::ConversationNativeIdentity =
-            serde_json::from_value(serde_json::json!({
-                "executable":{"canonical_path":"/synthetic/provider","device":1,"inode":2,"bytes":3,"modified_seconds":0,"modified_nanos":0},
-                "executable_version":"synthetic","schema_hash":"schema","adapter_revision":"adapter","adapter_hash":"adapter-hash",
-                "profile":{"id":"pr","project_id":"p","execution_config_revision_id":"e","model":"model","effort":"medium",
-                    "instructions":"instructions","instructions_hash":"instructions","profile_hash":"profile"},
-                "repository_identity":"repo-p","repository_root":"/unavailable","guidance_hash":"guidance",
-                "execution_config_hash":"config","policy_hash":"policy","credential_contract":"contract",
-                "configuration_hash":"configuration","release_binding":"release","instance_id":"instance","restore_epoch":"epoch"
-            }))?;
-        let connection = store.lock()?;
-        connection.execute_batch(
-            "INSERT INTO execution_config_revisions(id,project_id,revision,config_json,content_hash,approved_at,created_at)
-             VALUES('e','p',1,'{}','config','now','now');
-             INSERT INTO conversation_profiles(id,project_id,execution_config_revision_id,profile_json,profile_hash,created_at)
-             VALUES('pr','p','e','{}','profile','now');")?;
-        connection.execute("INSERT INTO conversation_admissions(id,profile_revision_id,identity_json,identity_hash,state,created_at,updated_at)
-            VALUES('admission','pr',?1,?2,'active','now','now')",
-            params![serde_json::to_string(&identity)?, json_hash(&serde_json::to_value(&identity)?)?])?;
-        Ok(identity)
-    }
-
-    fn live_conversation(
-        store: &Store,
-        identity: &crate::providers::codex_app_server::ConversationNativeIdentity,
-        state: &str,
-    ) -> Result<(String, String)> {
-        let request = serde_json::json!({"action":"start","operation_id":"initial","admission_id":"admission","input":"initial text"});
-        let (receipt, _) = store.conversation_reserve_start(
-            "initial",
-            &request,
-            "admission",
-            identity,
-            "initial text",
-            false,
-        )?;
-        let id = receipt["conversation_id"]
-            .as_str()
-            .context("conversation")?
-            .to_owned();
-        let generation = receipt["generation"]
-            .as_str()
-            .context("generation")?
-            .to_owned();
-        let connection = store.lock()?;
-        connection.execute("UPDATE conversations SET state=?1,native_thread_id='thread',active_turn_id=CASE WHEN ?1='running' THEN 'turn' ELSE NULL END WHERE id=?2", params![state,id])?;
-        connection.execute(
-            "UPDATE sessions SET status='running' WHERE conversation_id=?1",
-            [&id],
-        )?;
-        connection.execute(
-            "UPDATE conversation_reservations SET state='running' WHERE conversation_id=?1",
-            [&id],
-        )?;
-        connection.execute(
-            "UPDATE conversation_operations SET state='completed' WHERE operation_id='initial'",
-            [],
-        )?;
-        Ok((id, generation))
-    }
-
-    #[test]
-    fn conversation_start_submit_steer_freeze_exact_input_and_replay_after_archive() -> Result<()> {
-        use crate::providers::codex_app_server::ConversationOperation as Op;
-        for kind in ["start", "submit", "steer"] {
-            let store = store()?;
-            let identity = conversation_admission(&store)?;
-            let entry = draft(
-                &store,
-                "draft",
-                body(
-                    "Exact selected \"reference\"\nline",
-                    vec![KnowledgeSourceSelector::UserAssertion],
-                ),
-                None,
-            )?;
-            let entry = approve(&store, "approve", &entry)?;
-            let (id, generation) = if kind == "start" {
-                (String::new(), String::new())
-            } else {
-                live_conversation(
-                    &store,
-                    &identity,
-                    if kind == "steer" { "running" } else { "idle" },
-                )?
-            };
-            let input = "User \"question\"\nnext";
-            let operation = match kind {
-                "start" => Op::Start {
-                    operation_id: "selected".into(),
-                    admission_id: "admission".into(),
-                    input: input.into(),
-                },
-                "submit" => Op::Submit {
-                    operation_id: "selected".into(),
-                    conversation_id: id.clone(),
-                    input: input.into(),
-                },
-                _ => Op::Steer {
-                    operation_id: "selected".into(),
-                    conversation_id: id.clone(),
-                    expected_turn_id: "turn".into(),
-                    input: input.into(),
-                },
-            };
-            let version = if kind == "start" {
-                0
-            } else {
-                conversation_knowledge_version_in(&*store.lock()?, &id)?
-            };
-            let request = conversation_preview_request(
-                &operation,
-                "p",
-                version,
-                preview_request(&store, &entry)?.selection,
-            )?;
-            let preview = store.knowledge_preview(&request)?;
-            assert!(!preview.requires_consumer_validation);
-            let confirmed = serde_json::to_value(confirmed_conversation_operation(
-                &request,
-                &preview.fingerprint,
-            )?)?;
-            let reservation_counts = || -> Result<(i64, i64, i64)> {
-                Ok(store.lock()?.query_row(
-                    "SELECT (SELECT COUNT(*) FROM conversation_operations),
-                    (SELECT COUNT(*) FROM conversations),(SELECT COUNT(*) FROM sessions)",
-                    [],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-                )?)
-            };
-            let before = reservation_counts()?;
-            store.lock()?.execute_batch(
-                "CREATE TRIGGER reject_test_manifest BEFORE INSERT ON knowledge_manifests
-                BEGIN SELECT RAISE(ABORT,'test manifest failure'); END;",
-            )?;
-            let refused = if kind == "start" {
-                store.conversation_reserve_start(
-                    "selected",
-                    &confirmed,
-                    "admission",
-                    &identity,
-                    input,
-                    false,
-                )
-            } else {
-                store.conversation_reserve_input(
-                    "selected",
-                    &confirmed,
-                    &id,
-                    input,
-                    if kind == "steer" { Some("turn") } else { None },
-                )
-            };
-            assert!(refused
-                .unwrap_err()
-                .to_string()
-                .contains("test manifest failure"));
-            assert_eq!(reservation_counts()?, before);
-            store
-                .lock()?
-                .execute_batch("DROP TRIGGER reject_test_manifest;")?;
-            let (receipt, fresh) = if kind == "start" {
-                store.conversation_reserve_start(
-                    "selected",
-                    &confirmed,
-                    "admission",
-                    &identity,
-                    input,
-                    false,
-                )?
-            } else {
-                store.conversation_reserve_input(
-                    "selected",
-                    &confirmed,
-                    &id,
-                    input,
-                    if kind == "steer" { Some("turn") } else { None },
-                )?
-            };
-            assert!(fresh);
-            let id = receipt["conversation_id"]
-                .as_str()
-                .context("conversation")?;
-            let generation = if kind == "start" {
-                receipt["generation"].as_str().context("generation")?
-            } else {
-                &generation
-            };
-            let manifest_id = receipt["knowledge_manifest_id"]
-                .as_str()
-                .context("manifest")?;
-            let manifest = store.knowledge_manifest("p", manifest_id)?;
-            assert_eq!(manifest.preview.block, preview.block);
-            assert!(store.knowledge_manifest("other", manifest_id).is_err());
-            store.knowledge_mutate(
-                &user(),
-                &KnowledgeMutationRequest {
-                    operation_id: "archive".into(),
-                    project_id: "p".into(),
-                    mutation: KnowledgeMutation::Archive {
-                        entry_id: entry.id,
-                        expected_version: entry.version,
-                    },
-                },
-            )?;
-            assert!(store.knowledge_preview(&request).is_err());
-            if kind == "start" {
-                let connection = store.lock()?;
-                connection.execute("UPDATE conversations SET native_thread_id='thread',state='starting' WHERE id=?1", [id])?;
-                connection.execute(
-                    "UPDATE sessions SET status='running' WHERE conversation_id=?1",
-                    [id],
-                )?;
-                connection.execute(
-                    "UPDATE conversation_reservations SET state='running' WHERE conversation_id=?1",
-                    [id],
-                )?;
-            }
-            let (_, sent, sent_kind, turn) =
-                store.conversation_send_intent(id, generation, "selected")?;
-            assert_eq!(sent, format!("{input}\n\n{}", preview.block));
-            assert_eq!(sent_kind, kind);
-            assert_eq!(
-                turn.as_deref(),
-                if kind == "steer" { Some("turn") } else { None }
-            );
-            let displayed: String = store.lock()?.query_row("SELECT json_extract(payload_json,'$.text') FROM conversation_events WHERE operation_id='selected' AND kind='user_message'", [], |row| row.get(0))?;
-            assert_eq!(displayed, input);
-            let (_, fresh) = if kind == "start" {
-                store.conversation_reserve_start(
-                    "selected",
-                    &confirmed,
-                    "admission",
-                    &identity,
-                    input,
-                    false,
-                )?
-            } else {
-                store.conversation_reserve_input(
-                    "selected",
-                    &confirmed,
-                    id,
-                    input,
-                    if kind == "steer" { Some("turn") } else { None },
-                )?
-            };
-            assert!(!fresh);
-            assert!(store
-                .conversation_send_intent(id, generation, "selected")
-                .is_err());
-            assert_eq!(
-                serde_json::to_value(store.knowledge_manifest("p", manifest_id)?)?,
-                serde_json::to_value(manifest)?
-            );
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn conversation_preview_races_and_escaped_envelope_refuse_before_reservation() -> Result<()> {
-        use crate::providers::codex_app_server::ConversationOperation as Op;
-        let store = store()?;
-        let identity = conversation_admission(&store)?;
-        let (id, _) = live_conversation(&store, &identity, "idle")?;
-        let entry = draft(&store, "draft", body("Reference", vec![comment()]), None)?;
-        let entry = approve(&store, "approve", &entry)?;
-        let version = conversation_knowledge_version_in(&*store.lock()?, &id)?;
-        let operation = Op::Submit {
-            operation_id: "new".into(),
-            conversation_id: id.clone(),
-            input: "question".into(),
-        };
-        let request = conversation_preview_request(
-            &operation,
-            "p",
-            version,
-            preview_request(&store, &entry)?.selection,
-        )?;
-        let preview = store.knowledge_preview(&request)?;
-        let original = serde_json::to_value(confirmed_conversation_operation(
-            &request,
-            &preview.fingerprint,
-        )?)?;
-        for field in ["input", "version", "consumer", "project"] {
-            let mut changed = original.clone();
-            match field {
-                "input" => changed["operation"]["input"] = "changed".into(),
-                "version" => changed["expected_consumer_version"] = (version + 1).into(),
-                "consumer" => changed["operation"]["action"] = "start".into(),
-                _ => changed["project_id"] = "other".into(),
-            }
-            let input = changed["operation"]["input"].as_str().context("input")?;
-            assert!(store
-                .conversation_reserve_input("new", &changed, &id, input, None)
-                .is_err());
-        }
-        store.lock()?.execute("INSERT INTO conversation_events(conversation_id,sequence,generation,kind,payload_json,observed_at)
-            SELECT id,1,generation,'tool_activity','{}','now' FROM conversations WHERE id=?1", [&id])?;
-        assert!(store
-            .conversation_reserve_input("new", &original, &id, "question", None)
-            .is_err());
-        store.lock()?.execute(
-            "DELETE FROM conversation_events WHERE conversation_id=?1",
-            [&id],
-        )?;
-        store.lock()?.execute(
-            "UPDATE task_comments SET body='changed source' WHERE id='comment'",
-            [],
-        )?;
-        store.knowledge_revalidate(
-            &user(),
-            "p",
-            "refresh-source",
-            &entry.id,
-            entry.approved_revision_id.as_deref().context("revision")?,
-            entry.version,
-            &request.selection[0].observation_fingerprint,
-        )?;
-        assert!(store
-            .conversation_reserve_input("new", &original, &id, "question", None)
-            .is_err());
-        let counts: (i64,i64) = store.lock()?.query_row("SELECT (SELECT COUNT(*) FROM conversation_operations WHERE operation_id='new'),(SELECT COUNT(*) FROM knowledge_manifests)", [], |row| Ok((row.get(0)?,row.get(1)?)))?;
-        assert_eq!(counts, (0, 0));
-        // The raw user text remains under 12 KiB, but JSON escaping of the complete mutation cannot fit.
-        let escaped = Op::Submit {
-            operation_id: "escaped".into(),
-            conversation_id: id,
-            input: "\"".repeat(5 * 1024),
-        };
-        escaped.validate()?;
-        let request = conversation_preview_request(&escaped, "p", version, vec![])?;
-        assert!(store
-            .knowledge_preview(&request)
-            .unwrap_err()
-            .to_string()
-            .contains("16 KiB"));
-        Ok(())
-    }
-
-    #[test]
-    fn conversation_budget_omits_whole_entries_and_resume_attaches_nothing() -> Result<()> {
-        use crate::providers::codex_app_server::ConversationOperation as Op;
-        let store = store()?;
-        let identity = conversation_admission(&store)?;
-        let small = draft(
-            &store,
-            "small",
-            body(
-                "Small reference",
-                vec![KnowledgeSourceSelector::UserAssertion],
-            ),
-            None,
-        )?;
-        let small = approve(&store, "approve-small", &small)?;
-        let large = draft(
-            &store,
-            "large",
-            body(
-                &"x".repeat(6000),
-                vec![KnowledgeSourceSelector::UserAssertion],
-            ),
-            None,
-        )?;
-        let large = approve(&store, "approve-large", &large)?;
-        let mut selection = preview_request(&store, &small)?.selection;
-        selection.extend(preview_request(&store, &large)?.selection);
-        let operation = Op::Start {
-            operation_id: "selected".into(),
-            admission_id: "admission".into(),
-            input: "u".repeat(4000),
-        };
-        let mut request = conversation_preview_request(&operation, "p", 0, selection)?;
-        let preview = store.knowledge_preview(&request)?;
-        assert_eq!(preview.items[0].disposition, KnowledgeDisposition::Included);
-        assert_eq!(
-            preview.items[1].disposition,
-            KnowledgeDisposition::OmittedByteLimit
-        );
-        let block: serde_json::Value = serde_json::from_str(&preview.block)?;
-        assert_eq!(block["entries"].as_array().context("entries")?.len(), 1);
-        assert_eq!(block["entries"][0]["statement"], "Small reference");
-        request.selection.remove(0);
-        assert!(store
-            .knowledge_preview(&request)
-            .unwrap_err()
-            .to_string()
-            .contains("No selected entry fits"));
-        let (id, _) = live_conversation(&store, &identity, "idle")?;
-        {
-            let connection = store.lock()?;
-            connection.execute(
-                "UPDATE sessions SET status='exited' WHERE conversation_id=?1",
-                [&id],
-            )?;
-            connection.execute(
-                "UPDATE conversation_reservations SET state='released' WHERE conversation_id=?1",
-                [&id],
-            )?;
-        }
-        let request =
-            serde_json::json!({"action":"resume","operation_id":"resume","conversation_id":id});
-        store.conversation_reserve_resume("resume", &request, &id, &identity)?;
-        let (manifests, input): (i64,String) = store.lock()?.query_row(
-            "SELECT (SELECT COUNT(*) FROM knowledge_manifests),input_json FROM conversation_operations WHERE operation_id='resume'",
-            [], |row| Ok((row.get(0)?,row.get(1)?)))?;
-        assert_eq!(manifests, 0);
-        let input: serde_json::Value = serde_json::from_str(&input)?;
-        assert!(input.get("assembled_input").is_none());
-        assert!(input.get("message").is_none());
-        Ok(())
     }
 
     #[test]

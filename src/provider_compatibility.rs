@@ -9,135 +9,6 @@ const CODEX_POLICY_BYTES: &str =
     include_str!("../resources/provider-compatibility/single-agent-codex.json");
 const CLAUDE_POLICY_BYTES: &str =
     include_str!("../resources/provider-compatibility/single-agent-claude.json");
-const CONVERSATION_BYTES: &str =
-    include_str!("../resources/provider-compatibility/conversation-codex.json");
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ConversationRelease {
-    schema: u32,
-    provider: Provider,
-    adapter_revision: String,
-    exact_version: String,
-    schema_hash: String,
-    policy: String,
-    eligibility: String,
-    evidence_digest: Option<String>,
-    #[serde(default)]
-    split_evidence: Option<ConversationSplitEvidence>,
-    #[serde(default)]
-    tested_scope: Option<ConversationScope>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ConversationScope {
-    platform: String,
-    model: String,
-    effort: String,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ConversationSplitEvidence {
-    evidence_basis: String,
-    lifecycle_complete: bool,
-    standalone_enforcement_complete: bool,
-    cleanup_verified: bool,
-    residual_accepted: bool,
-    model_tool_denial_observed: bool,
-}
-
-impl ConversationRelease {
-    fn independently_qualified(&self) -> bool {
-        let digest_valid = self
-            .evidence_digest
-            .as_deref()
-            .is_some_and(|hash| hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()));
-        digest_valid
-            && match self.eligibility.as_str() {
-                "qualified" => self.split_evidence.is_none(),
-                "qualified_split_evidence_v1" => {
-                    self.split_evidence.as_ref().is_some_and(|summary| {
-                        summary.evidence_basis
-                            == "app_server_standalone_enforcement_plus_model_lifecycle_v1"
-                            && summary.lifecycle_complete
-                            && summary.standalone_enforcement_complete
-                            && summary.cleanup_verified
-                            && summary.residual_accepted
-                            && !summary.model_tool_denial_observed
-                    })
-                }
-                _ => false,
-            }
-    }
-}
-
-pub(crate) fn conversation_release(
-    version: &str,
-    model: &str,
-    effort: &str,
-) -> anyhow::Result<String> {
-    conversation_release_inner(version, model, effort, std::env::consts::OS, false)
-}
-
-fn conversation_release_inner(
-    version: &str,
-    model: &str,
-    effort: &str,
-    platform: &str,
-    provisional: bool,
-) -> anyhow::Result<String> {
-    let (pack, bytes) = compiled_conversation(version)?;
-    if let Some(scope) = &pack.tested_scope {
-        if scope.platform != platform || scope.model != model || scope.effort != effort {
-            anyhow::bail!(
-                "Codex 0.170.0 conversations require {} on {} with {} effort.",
-                scope.model,
-                scope.platform,
-                scope.effort
-            );
-        }
-    }
-    if !provisional && !pack.independently_qualified() {
-        anyhow::bail!("Native conversations are unqualified in this release. An independently reviewed native qualification is required before project probing or execution.")
-    }
-    Ok(digest(bytes.as_bytes()))
-}
-
-fn compiled_conversation(version: &str) -> anyhow::Result<(ConversationRelease, &'static str)> {
-    use crate::providers::codex_app_server as conversation;
-    let bytes = match version {
-        conversation::EXACT_VERSION => CONVERSATION_BYTES,
-        conversation::VERSION_0170 => {
-            include_str!("../resources/provider-compatibility/conversation-codex-0.170.0.json")
-        }
-        _ => anyhow::bail!("This executable has no supported native conversation contract."),
-    };
-    let pack: ConversationRelease = serde_json::from_str(bytes)?;
-    if pack.schema != 1
-        || pack.provider != Provider::Codex
-        || pack.exact_version != version
-        || pack.adapter_revision != conversation::ADAPTER_REVISION
-        || Some(pack.schema_hash.as_str()) != conversation::schema_for_version(version)
-        || pack.policy != conversation::POLICY
-    {
-        anyhow::bail!("This executable has no supported native conversation contract.")
-    }
-    if version == conversation::VERSION_0170 && pack.tested_scope.is_none() {
-        anyhow::bail!("Missing tested Codex conversation scope")
-    }
-    Ok((pack, bytes))
-}
-
-#[cfg(test)]
-pub(crate) fn provisional_conversation_release(
-    version: &str,
-    model: &str,
-    effort: &str,
-) -> anyhow::Result<String> {
-    conversation_release_inner(version, model, effort, std::env::consts::OS, true)
-}
 pub const CODEX_EXACT_VERSION: &str = crate::providers::codex::EXACT_CODEX_VERSION;
 const REQUIRED_EVIDENCE: [&str; 4] = [
     "exact_native_policy",
@@ -635,7 +506,7 @@ pub(crate) const TRIP_ROLES: [RoleKind; 6] = [
     RoleKind::FinalReviewer,
 ];
 
-fn release_number(provider: Provider, version: &str) -> anyhow::Result<[u32; 3]> {
+pub(crate) fn release_number(provider: Provider, version: &str) -> anyhow::Result<[u32; 3]> {
     let version = match provider {
         Provider::Codex => version.strip_prefix("codex-cli "),
         Provider::Claude => version.strip_suffix(" (Claude Code)"),
@@ -655,16 +526,15 @@ fn release_number(provider: Provider, version: &str) -> anyhow::Result<[u32; 3]>
     Ok(numbers)
 }
 
-pub(crate) fn reusable_profile(provider: Provider, scope: &str) -> anyhow::Result<&'static str> {
-    use crate::providers::{agy, claude, codex, codex_app_server};
-    Ok(match (provider, scope) {
-        (Provider::Codex, "conversation") => codex_app_server::VERSION_0170,
-        (Provider::Codex, _) => codex::STRUCTURED_VERSIONS
+pub(crate) fn reusable_profile(provider: Provider) -> anyhow::Result<&'static str> {
+    use crate::providers::{agy, claude, codex};
+    Ok(match provider {
+        Provider::Codex => codex::STRUCTURED_VERSIONS
             .last()
             .copied()
             .ok_or_else(|| anyhow::anyhow!("Missing structured Codex profile"))?,
-        (Provider::Claude, _) => claude::WRITER_VERSION_351,
-        (Provider::Agy, _) => agy::EMBEDDED_SERVER_VERSION,
+        Provider::Claude => claude::WRITER_VERSION_351,
+        Provider::Agy => agy::EMBEDDED_SERVER_VERSION,
     })
 }
 
@@ -676,8 +546,8 @@ pub(crate) fn validate_profile(
     profile: &str,
     scope: &str,
 ) -> anyhow::Result<()> {
-    use crate::providers::{agy, claude, codex, codex_app_server};
-    let supported = reusable_profile(provider, scope)?;
+    use crate::providers::{agy, claude, codex};
+    let supported = reusable_profile(provider)?;
     anyhow::ensure!(
         profile == supported,
         "Unsupported {provider} profile for {scope}"
@@ -699,11 +569,6 @@ pub(crate) fn validate_profile(
                     bundles.resolve_policy(provider, version, mode),
                     Err(CompatibilityError::Unsupported { .. })
                 )
-        }
-        "conversation" => {
-            provider == Provider::Codex
-                && compiled_conversation(profile)?.0.independently_qualified()
-                && codex_app_server::schema_for_version(version).is_none()
         }
         "diagnostics" => match provider {
             Provider::Claude => {
@@ -785,47 +650,6 @@ impl BundleSet {
             Some(catalog) => catalog.profile_version(provider, version, scope),
             None => Some(version.to_owned()),
         }
-    }
-
-    pub(crate) fn conversation_release(
-        &self,
-        version: &str,
-        model: &str,
-        effort: &str,
-    ) -> anyhow::Result<String> {
-        let profile = self
-            .profile_version(Provider::Codex, version, "conversation")
-            .ok_or_else(|| withdrawn(version))?;
-        let hash = conversation_release(&profile, model, effort)?;
-        if profile == version {
-            return Ok(hash);
-        }
-        Ok(digest(&serde_json::to_vec(&(
-            "conversation-v1",
-            version,
-            profile,
-            hash,
-        ))?))
-    }
-
-    pub(crate) fn conversation_versions(&self) -> Vec<String> {
-        use crate::providers::codex_app_server::{EXACT_VERSION, VERSION_0170};
-        let mut versions = vec![EXACT_VERSION.to_owned(), VERSION_0170.to_owned()];
-        if let Some(catalog) = self.catalog() {
-            versions.extend(catalog.versions(Provider::Codex, "conversation"));
-        }
-        versions.retain(|v| {
-            self.profile_version(Provider::Codex, v, "conversation")
-                .is_some_and(|profile| {
-                    compiled_conversation(&profile).is_ok_and(|(pack, _)| {
-                        pack.independently_qualified()
-                            && pack
-                                .tested_scope
-                                .is_none_or(|scope| scope.platform == std::env::consts::OS)
-                    })
-                })
-        });
-        versions
     }
 
     /// Provisional, unqualified exact-version authority for the existing
@@ -1972,35 +1796,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(target_os = "macos")]
-    fn mapped_conversations_keep_the_compiled_scope_but_require_distinct_evidence() {
-        let provider = Provider::Codex;
-        let profile = "codex-cli 0.170.0";
-        let target = "codex-cli 0.178.0";
-        assert!(validate_profile(provider, target, profile, "conversation").is_ok());
-        let bundles = BundleSet::embedded().with_catalog(crate::catalog::Catalog::for_tests(
-            provider,
-            target,
-            profile,
-            "conversation",
-        ));
-        assert!(bundles.conversation_versions().contains(&target.to_owned()));
-        assert!(bundles
-            .conversation_release(target, "gpt-6.1-sol", "high")
-            .is_err());
-        let resolved = bundles
-            .conversation_release(target, "gpt-6.1-sol", "medium")
-            .unwrap();
-        assert_ne!(
-            resolved,
-            bundles
-                .conversation_release(profile, "gpt-6.1-sol", "medium")
-                .unwrap()
-        );
-        assert!(conversation_release(target, "gpt-6.1-sol", "medium").is_err());
-    }
-
-    #[test]
     fn structured_codex_versions_coexist_without_sharing_authority() {
         const ORIGINAL: &str = "codex-cli 0.177.4";
         const NEXT: &str = "codex-cli 0.178.0";
@@ -2637,78 +2432,6 @@ mod tests {
         assert!(restored.native_policy_revision.is_none());
         assert_eq!(restored.effective_hash, binding.effective_hash);
         assert_eq!(serde_json::to_value(&restored).unwrap(), original);
-    }
-
-    #[test]
-    fn conversation_0170_release_is_bound_to_the_tested_tuple() {
-        use crate::providers::codex_app_server::{EXACT_VERSION, VERSION_0170};
-        let resolve = |version, model, effort, platform| {
-            conversation_release_inner(version, model, effort, platform, false)
-        };
-        let current = resolve(VERSION_0170, "gpt-6.1-sol", "medium", "macos").unwrap();
-        let legacy = resolve(EXACT_VERSION, "gpt-6.1-sol", "medium", "macos").unwrap();
-        assert_eq!(legacy, digest(CONVERSATION_BYTES.as_bytes()));
-        assert_ne!(current, legacy);
-        assert!(resolve(VERSION_0170, "gpt-6.2-sol", "medium", "macos").is_err());
-        assert!(resolve(VERSION_0170, "gpt-6.1-sol", "high", "macos").is_err());
-        assert!(resolve(VERSION_0170, "gpt-6.1-sol", "medium", "linux").is_err());
-        assert!(resolve("codex-cli 0.170.1", "gpt-6.1-sol", "medium", "macos").is_err());
-    }
-
-    #[test]
-    fn conversation_split_release_requires_exact_complete_reviewed_summary() {
-        let mut manifest: serde_json::Value = serde_json::from_str(CONVERSATION_BYTES).unwrap();
-        manifest.as_object_mut().unwrap().remove("split_evidence");
-        manifest["eligibility"] = "qualified_split_evidence_v1".into();
-        manifest["evidence_digest"] = "a".repeat(64).into();
-        let summary = serde_json::json!({
-            "evidence_basis":"app_server_standalone_enforcement_plus_model_lifecycle_v1",
-            "lifecycle_complete":true, "standalone_enforcement_complete":true,
-            "cleanup_verified":true, "residual_accepted":true,
-            "model_tool_denial_observed":false
-        });
-        let admits = |value: &serde_json::Value| {
-            serde_json::from_value::<ConversationRelease>(value.clone())
-                .is_ok_and(|pack| pack.independently_qualified())
-        };
-        assert!(!admits(&manifest));
-        manifest["split_evidence"] = summary.clone();
-        assert!(admits(&manifest));
-        for field in summary.as_object().unwrap().keys() {
-            for replacement in [serde_json::Value::Null, "true".into(), false.into()] {
-                let mut incomplete = manifest.clone();
-                incomplete["split_evidence"][field] = replacement;
-                let expected = field == "model_tool_denial_observed"
-                    && incomplete["split_evidence"][field] == false;
-                assert_eq!(admits(&incomplete), expected, "{field}");
-            }
-            let mut missing = manifest.clone();
-            missing["split_evidence"]
-                .as_object_mut()
-                .unwrap()
-                .remove(field);
-            assert!(!admits(&missing), "missing {field}");
-        }
-        for label in ["qualified", "qualified_split_evidence_v2", "unqualified"] {
-            let mut changed = manifest.clone();
-            changed["eligibility"] = label.into();
-            assert!(!admits(&changed));
-        }
-        for (field, value) in [
-            ("model_tool_denial_observed", true.into()),
-            ("evidence_basis", "unknown".into()),
-            ("unexpected", true.into()),
-        ] {
-            let mut changed = manifest.clone();
-            changed["split_evidence"][field] = value;
-            assert!(!admits(&changed));
-        }
-        manifest["evidence_digest"] = "invalid".into();
-        assert!(!admits(&manifest));
-        manifest["eligibility"] = "qualified".into();
-        manifest.as_object_mut().unwrap().remove("split_evidence");
-        manifest["evidence_digest"] = "a".repeat(64).into();
-        assert!(admits(&manifest));
     }
 
     #[test]

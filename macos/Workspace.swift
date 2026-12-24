@@ -45,7 +45,6 @@ struct ServiceStatus: Decodable, Equatable {
         !online && installed && !desired_running && login_pending == nil && !pending_installation && !needsUpdate && startup_state != .starting
     }
     var canStop: Bool { observed == .running || (observed == .offline && desired_running) }
-    var canStartFresh: Bool { canInstall && !pending_installation && !login_enabled }
     var canSetUpAndStart: Bool {
         canInstall && !installed && !pending_installation && !login_enabled && login_pending == nil
     }
@@ -119,7 +118,7 @@ struct InstallationFailure: LocalizedError {
             detail = "An unfinished recovery record has no confirmed owner. Open Recovery steps to check this folder offline or start fresh in another folder."
         } else if incompatibleVersion != nil {
             title = "This version can’t open your saved data"
-            detail = "Open Recovery steps and choose Start fresh to use a new folder. Your existing data stays where it is."
+            detail = "Open Recovery steps and choose Start fresh to use a new folder. Keep the old folder to review its data with a compatible app. Nothing is migrated or resent."
         } else {
             title = "Couldn’t install the service"
             detail = "Check the diagnostics folder, refresh status and try again. Your project folders stay in place."
@@ -277,7 +276,10 @@ final class WorkspaceModel: ObservableObject {
     @Published var notice = ""
     @Published var notificationsDenied = false
     @Published var notificationsEnabled = false
-    @Published var otherWorkspaces: [String] = []
+    @Published var folderReview: FolderReviewSession?
+    var pendingDeletionReview: (session: FolderReviewSession, report: FolderReport)?
+    @Published var folderRecovery = ""
+    var openSessionsAfterRefresh: String?
     @Published var explicitFolder = false
     @Published var settingUp = false
     @Published var installFailure: InstallationFailure?
@@ -326,28 +328,11 @@ final class WorkspaceModel: ObservableObject {
 enum WorkspaceFolders {
     static let support = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support")
     static let instances = support.appendingPathComponent("AgentPane/Instances")
-
-    // The service independently checks the actual selector, paths and owners.
-    static func others(excluding selected: String) -> [String] {
-        let files = FileManager.default
-        let original = instances.appendingPathComponent("Default")
-        let candidates = (try? files.contentsOfDirectory(atPath: instances.path)) ?? []
-        let created = candidates.filter { UUID(uuidString: $0)?.uuidString.lowercased() == $0 }
-            .sorted().map { instances.appendingPathComponent($0) }
-        return ([original] + created).compactMap { folder in
-            guard folder.path != selected, folder.resolvingSymlinksInPath().path == folder.path,
-                  let attrs = try? files.attributesOfItem(atPath: folder.path),
-                  attrs[.type] as? FileAttributeType == .typeDirectory,
-                  (attrs[.ownerAccountID] as? NSNumber)?.uint32Value == getuid(),
-                  let mode = attrs[.posixPermissions] as? NSNumber, mode.intValue & 0o077 == 0 else { return nil }
-            return folder.path
-        }
-    }
 }
 
 enum WorkspaceAction: Equatable {
-    case refresh, install, start, stop, diagnostics, startFresh, setupAndStart, login, notificationSettings, notifications
-    case selectWorkspace(String)
+    case refresh, install, start, stop, diagnostics, setupAndStart, login, notificationSettings, notifications
+    case folders(FolderEntry)
 }
 
 @MainActor
@@ -382,33 +367,51 @@ struct WorkspaceHeader: View {
 }
 
 @MainActor
+struct WorkspaceFolderControls: View {
+    @ObservedObject var workspace: WorkspaceModel
+    @ObservedObject var desktop: DesktopModel
+    let send: (WorkspaceAction) -> Void
+
+    private var block: String? {
+        guard let status = workspace.status, status.data_dir == workspace.path else {
+            return "Check the connection to verify this folder."
+        }
+        if workspace.busy || workspace.settingUp { return "Wait for the current action to finish." }
+        return desktop.workspaceSwitchBlock
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Label("Data folders", systemImage: "folder").font(.headline).accessibilityAddTraits(.isHeader)
+            Text(workspace.explicitFolder
+                 ? "You opened a specific folder. Switching here leaves the usual data folder unchanged."
+                 : "Switching changes the usual data folder for AgentPane and its command line.")
+            if desktop.hasOlderJournal {
+                Text(verbatim: DesktopError.olderJournal.localizedDescription).foregroundColor(.orange)
+            } else if desktop.pending != nil {
+                Text("Keep this folder to check the unconfirmed request later. Don’t repeat the action.")
+                    .foregroundColor(.orange)
+            }
+            if let block {
+                Label(block, systemImage: "info.circle").foregroundColor(.secondary)
+            }
+            HStack {
+                Button("Start fresh…") { send(.folders(.fresh)) }.desktopAction(.secondary)
+                Button("Data folders…") { send(.folders(.folders)) }
+                Button("Check recovery…") { send(.folders(.recovery)) }
+            }.disabled(block != nil)
+            Text("Valid Mac-wide safety passes can carry over. New projects need their own checks. Signed withdrawals always stay.")
+                .font(.callout).foregroundColor(.secondary)
+            Button("Clear all passes…") { send(.folders(.passes)) }.disabled(block != nil)
+        }.fixedSize(horizontal: false, vertical: true)
+    }
+}
+
+@MainActor
 struct WorkspaceRecovery: View {
     @ObservedObject var model: WorkspaceModel
     @ObservedObject var desktop: DesktopModel
     let send: (WorkspaceAction) -> Void
-
-    private var switchBlock: String? {
-        guard let status = model.status, status.data_dir == model.path else { return "Refresh to verify this workspace." }
-        if model.explicitFolder { return "You opened a specific data folder. Reopen AgentPane without a folder to switch the default workspace." }
-        if model.stopUnconfirmed { return "Confirm the stop above before switching workspaces." }
-        if status.online || status.desired_running { return "Stop the service first. Review active tasks before you stop it." }
-        if status.pending_installation {
-            return model.incompatibleDatabase ? "Open this workspace in a compatible version to finish installation first."
-                : "Finish installing the service first."
-        }
-        if status.login_pending != nil || status.login_enabled { return "Finish any login change and disable start at login first." }
-        if desktop.hasDraft { return "Save or discard open edits first." }
-        if !desktop.storageAvailable { return "Refresh to check saved requests first." }
-        return status.canStartFresh ? nil : "Refresh to check the service status."
-    }
-
-    private var freshBlock: String? {
-        if let switchBlock { return switchBlock }
-        if let status = model.status, !status.installed, status.has_workspace_data == false, desktop.pending == nil {
-            return "This workspace is already empty. Choose Set up and start to use it."
-        }
-        return nil
-    }
 
     var body: some View {
         ScrollView {
@@ -447,36 +450,15 @@ struct WorkspaceRecovery: View {
                     }
                     serviceActions(status)
                 }
-                HStack {
-                    if desktop.pending == nil { Button("Check connection") { send(.refresh) } }
-                    Button("Show diagnostics folder") { send(.diagnostics) }.disabled(model.path.isEmpty)
-                }
-                Text("Check service-error.log for the cause. Remove secrets before sharing logs.")
-                    .font(.callout).foregroundColor(.secondary)
                 Group {
+                    HStack {
+                        if desktop.pending == nil { Button("Check connection") { send(.refresh) } }
+                        Button("Show diagnostics folder") { send(.diagnostics) }.disabled(model.path.isEmpty)
+                    }
+                    Text("Check service-error.log for the cause. Remove secrets before sharing logs.")
+                        .font(.callout).foregroundColor(.secondary)
                     Divider()
-                    Label("Switch app data folder", systemImage: "folder").font(.headline).accessibilityAddTraits(.isHeader)
-                    Text("Switching changes the default data folder for the app and CLI. Projects, drafts and pending requests stay in their original folder. No service starts or requests are sent.")
-                    if desktop.pending != nil {
-                        Text("To check this request later, return to this folder in Recovery steps. Don’t repeat the action in another workspace.")
-                            .foregroundColor(.orange)
-                    }
-                    if let reason = freshBlock {
-                        Label(reason, systemImage: "info.circle").foregroundColor(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                    Button("Start fresh…") { send(.startFresh) }.disabled(freshBlock != nil)
-                    if !model.otherWorkspaces.isEmpty {
-                        Text("Other workspaces").font(.headline)
-                        ForEach(model.otherWorkspaces, id: \.self) { path in
-                            HStack {
-                                Text(verbatim: path).font(.callout).textSelection(.enabled)
-                                Spacer()
-                                Button("Return to folder…") { send(.selectWorkspace(path)) }
-                                    .disabled(switchBlock != nil)
-                            }
-                        }
-                    }
+                    WorkspaceFolderControls(workspace: model, desktop: desktop, send: send)
                 }
             }
             .disabled(model.busy || model.settingUp || desktop.busy)
