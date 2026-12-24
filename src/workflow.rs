@@ -20,6 +20,7 @@ use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
+pub(crate) mod delegation;
 pub(crate) mod end;
 mod history_reads;
 mod ideas;
@@ -5648,6 +5649,7 @@ fn execute_transaction(
         )?,
     };
     if let Some((_, Some(marker))) = &admission {
+        delegation::prepare_recipe_receipt(command, &mut result);
         marker.bind(&mut result)?;
     }
     transaction.execute("INSERT INTO audit_events(id,operation_id,actor_kind,event_code,entity_kind,entity_id,new_version,detail_json,created_at,actor_id)

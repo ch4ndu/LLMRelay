@@ -1,0 +1,79 @@
+version: 1
+path: POST /mobile/v1/companion
+envelope: companion.yaml
+entry: DelegationScreen(state: CompanionState)
+permissions: |
+  Monitor and the exact feature are required on the selected project.
+  Draft, start, schedule and control are independent. Read again after a change.
+  Project and task targets are distinct. Unsent IDEA text lives in the phone
+  store for the instance, grant and project. Creating a draft copies a Mac
+  recipe only. Open its returned task and review Update to add the saved idea.
+examples:
+  projectRead: |
+    {"mode":"read","project":"project","target":{"kind":"project"},"body":{"feature":"draft","payload":{"kind":"recipes","offset":0}}}
+  projectProjection: |
+    {"project":"project","target":{"kind":"project"},"feature":"draft","projectVersion":4,"version":4,"value":{"capacity":{"project":"Sample","paused":true,"active":0,"limit":2,"automaticHeld":false,"checksHeld":false},"recipes":[{"template":{"recipe":"recipe","revision":"revision","version":3},"name":"Review","number":3,"title":"Review search","family":"single_agent","configuration":2,"team":[{"role":"Writer","provider":"codex","model":"sample","effort":"medium"}],"checks":1,"workflow":"1"}],"more":false}}
+  create: |
+    {"mode":"write","key":{"operation":"43ed91db-59a6-429f-805e-60660d35bcfe","project":"project","target":{"kind":"project"},"feature":"draft"},"projectVersion":4,"version":4,"body":{"feature":"draft","payload":{"kind":"create","template":{"recipe":"recipe","revision":"revision","version":3}}}}
+  created: |
+    {"key":{"operation":"43ed91db-59a6-429f-805e-60660d35bcfe","project":"project","target":{"kind":"project"},"feature":"draft"},"state":"APPLIED","entity":"task"}
+  startPreview: |
+    {"mode":"read","project":"project","target":{"kind":"task","task":"task"},"body":{"feature":"start","payload":{"kind":"inspect"}}}
+  startProjection: |
+    {"project":"project","target":{"kind":"task","task":"task"},"feature":"start","projectVersion":4,"version":2,"value":{"capacity":{"project":"Sample","paused":true,"active":0,"limit":2,"automaticHeld":false,"checksHeld":false},"title":"Review search","description":"Review filters","editable":false,"lifecycle":"backlog","family":"single_agent","configuration":2,"team":[{"role":"Writer","provider":"codex","model":"sample","effort":"medium"}],"parallel":false,"pending":false,"criteria":1,"finish":["Check search"],"recipe":"Review","number":3,"checks":1,"isolated":true,"scope":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}
+  start: |
+    {"mode":"write","key":{"operation":"9afd046d-e186-4968-b6fc-cd244e5743fe","project":"project","target":{"kind":"task","task":"task"},"feature":"start"},"projectVersion":4,"version":2,"body":{"feature":"start","payload":{"kind":"start","scope":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}}
+payloads:
+  draftProject:
+    configurations: '{"kind":"configurations","offset":0}'
+    configurationRow: '{"family":"single_agent","name":"Writer","profile":"profile","revision":1,"configuration":2,"team":[{"role":"Writer","provider":"codex","model":"sample","effort":"medium"}]}'
+  draftTask:
+    read: '{"kind":"inspect"}'
+    write: '{"kind":"update","title":"Review search","description":"Review filters"}'
+  scheduleProject:
+    templates: '{"kind":"recipes","offset":0}'
+    list: '{"kind":"schedules","offset":0}'
+    create: '{"kind":"schedule","template":{"recipe":"recipe","revision":"revision","version":3},"name":"Weekly","cadence":"weekly","anchor":1798761600000}'
+    resume: '{"kind":"setSchedule","schedule":"weekly","version":1,"paused":false}'
+    pause: '{"kind":"setSchedule","schedule":"weekly","version":2,"paused":true}'
+    enabledRow: '{"schedule":"weekly","version":2,"name":"Weekly","cadence":"weekly","anchor":1798761600000,"next":1799366400000,"paused":false,"recipe":"Review","number":3}'
+  controlProject:
+    read: '{"kind":"inspect"}'
+    write: '{"kind":"setQueue","paused":true,"impact":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}'
+    affectedRow: '{"task":"task","title":"Review search","version":3,"isolated":true}'
+  controlTask:
+    read: '{"kind":"inspect"}'
+    pause: '{"kind":"pause","attempt":"attempt"}'
+    resume: '{"kind":"resume","attempt":"attempt"}'
+    resolve: '{"kind":"resolve","attempt":"attempt","recovery":"record","session":"session"}'
+    exampleValue: |
+      {"capacity":{"project":"Sample","paused":true,"active":1,"limit":2,"automaticHeld":false,"checksHeld":false},"title":"Review search","isolated":true,"lifecycle":"in_progress","attention":"needs_recovery","attempt":"attempt","status":"needs_recovery","phase":"planning","startPending":false,"controlPending":false,"needsRecovery":true,"recoveries":[{"role":"manager","generation":1,"recovery":"record","session":"session"}],"canPause":false,"canResume":false}
+rules: |
+  No extra payload fields. Each write requires its own confirmation, operation
+  UUID and exact versions from the matching read. APPLIED means recorded.
+  Check the original receipt on loss. Never retry automatically.
+  Saved profiles, recipes and schedules page by zero-based offset in groups
+  of eight with capacity, configurations, recipes or schedules, and more.
+  A writer without an activated configuration omits configuration.
+  Recipe numbers identify saved
+  revisions. Profile name and profileRevision appear for TRIP teams.
+  Times are UTC epoch milliseconds aligned to whole seconds. Daily and weekly
+  schedules begin paused. A paused schedule omits next. Resume checks the
+  pinned revision and computes the next future occurrence. Only create_draft
+  schedules without execution authority are supported.
+  Task draft and start share the preview shape. Omitted description or finish
+  indicates hidden content. Editable permits title and description changes
+  on an unstarted backlog task. No workflow, team, ordering or access changes.
+  Only Start may return scope. Echo it unchanged for the next-version check.
+  The Mac rechecks setup, dispatch and folder policy. Capacity reflects visible
+  project claims, other projects can consume places. Approval rules still apply.
+  Queue returns capacity, tasks, more and impact. Omitted impact disables the
+  switch during restore or when more than 100 affected tasks prevent full
+  review. Echo impact to bind the affected set. The switch governs automatic
+  starts only. Active tasks and explicit starts can continue.
+  Task control omits attempt, status or phase when absent. Optional tokens are
+  observed Codex totals for current session epochs of the selected attempt.
+  No usage or cost estimate is implied when missing. Pause requests a role
+  boundary. Resume releases an eligible pause only. Up to 16 interrupted
+  sessions can be listed. Resolve requires the exact prior-boot record and
+  independent Mac proof of quiescence. Other holds require the Mac.
