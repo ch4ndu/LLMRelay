@@ -8,7 +8,8 @@ encoding: |
   lowercase hex digits. Never log bodies, headers, QR or secrets.
 transport: |
   POST only, no query, redirects, proxies, cookies, caching or automatic retry.
-  HTTPS to canonical private IPv4 literal and port from Offer. Check direct
+  HTTPS to the selected canonical IPv4 literal and port from Offer (see
+  routes.yaml for optional Tailscale and native route checks). Check direct
   destination, exact SHA-256 of leaf DER, IP SAN and validity before any HTTP.
   Limit body to 16 KiB request and 256 KiB response. Reject oversized content.
   All paths below relative to /mobile/v1/. All requests except pair and claim
@@ -20,7 +21,8 @@ transport: |
   revoked grant. UNAUTHORIZED alone does not establish revocation.
 types:
   Identity: "{instance:Id, boot:Id}"
-  Offer: "{version:1, host:Identity, address:IPv4, port:1..65535, fingerprint:hex64, offer:Secret, expiresAt:ms}"
+  Tunnel: "{interface:string, address:IPv4, phone:IPv4}"
+  Offer: "{version:1, host:Identity, address:IPv4, port:1..65535, fingerprint:hex64, offer:Secret, expiresAt:ms, tailscale?:Tunnel}"
   Pending: "{exchange:Secret, comparison:6 decimal digits, expiresAt:ms}"
   Grant: "{grant:Id, credential:Secret, features:[Feature]}"
   Feature: "monitor | guidance | permission | history | review | output | feedback | chat | draft | start | schedule | control | publish | merge (ignore unknown names)"
@@ -29,7 +31,7 @@ types:
   Error: "EXPIRED | UNAUTHORIZED | UNSUPPORTED | REPLACED | UNKNOWN | REVOKED | PENDING | INVALID | BLOCKED | BUSY | CONFLICT"
   Request<T>: "{version:1, host:Identity, grant?:Id, input:T} (grant required for authenticated paths)"
 routes:
-  pair: "{offer:Secret, device:string} -> Pending"
+  pair: "{offer:Secret, device:string, tailscale?:Tunnel} -> Pending"
   claim: "{exchange:Secret} -> Grant"
   queue: "{offset:int, limit:1..50, needsOnly:boolean} -> Page"
   task: "{project:Id, task:Id} -> Detail"
@@ -105,8 +107,8 @@ admin:
     Require confirmed:true on every mutation. Verify current pending id
     on approval and current grant on revoke. Disable closes all access.
   request: "{kind:status} | {kind:enable, confirmed:true, config:Config} | {kind:enroll, confirmed:true} | {kind:approve, confirmed:true, pending:Id} | {kind:revoke, confirmed:true, grant:Id} | {kind:disable, confirmed:true}"
-  Config: "{interface:string, address:IPv4, port:1..65535, projects:[Id], features:[Feature]}"
-  response: "{host:Identity, enabled:boolean, features?:[Feature], interfaces:[Interface], projects:[Project], config?:Config, offer?:Offer, pending?:Approval, device?:Device, error?:Error}"
+  Config: "{interface:string, address:IPv4, port:1..65535, projects:[Id], features:[Feature], tailscale?:Tunnel}"
+  response: "{host:Identity, enabled:boolean, features?:[Feature], interfaces:[Interface], tunnels?:[Interface], listening?:[IPv4], projects:[Project], config?:Config, offer?:Offer, pending?:Approval, device?:Device, error?:Error}"
   delivery: "See companion.yaml for native deliveries and checkoutcome readback."
   Interface: "{interface:string, address:IPv4}"
   Approval: "{pending:Id, device:string, comparison:6 decimal digits, expiresAt:ms}"

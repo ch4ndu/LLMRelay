@@ -6,6 +6,7 @@ mod delegation;
 mod delivery;
 mod evidence;
 mod inbox;
+mod network;
 pub(crate) mod receipts;
 pub(crate) mod summary;
 pub(crate) mod transport;

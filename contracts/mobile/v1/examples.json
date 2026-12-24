@@ -1,4 +1,18 @@
 {
+  "routeOffer": {
+    "version": 1, "host": {"instance":"mac","boot":"boot-1"},
+    "address": "192.168.1.10", "port": 8443,
+    "tailscale": {"interface":"utun4","address":"100.64.1.2","phone":"100.99.2.3"},
+    "fingerprint": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "offer": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "expiresAt": 120000
+  },
+  "routePair": {
+    "version": 1, "host": {"instance":"mac","boot":"boot-1"},
+    "input": {
+      "offer": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "device": "AgentPane phone",
+      "tailscale": {"interface":"utun4","address":"100.64.1.2","phone":"100.99.2.3"}
+    }
+  },
   "companionStatus": {
     "version": 1, "host": {"instance":"mac","boot":"boot-1"}, "grant": "phone",
     "input": {"mode":"status","key":{"operation":"43ed91db-59a6-429f-805e-60660d35bcfe","project":"project","target":{"kind":"project"},"feature":"chat"}}

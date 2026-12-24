@@ -18,6 +18,7 @@ pub(super) fn scope() -> Scope {
             address: "192.168.1.10".parse().unwrap(),
             interface: "en0".into(),
             port: 8443,
+            tailscale: None,
             projects: vec!["project".into()],
             features: vec![Feature::Monitor, Feature::Guidance, Feature::Permission],
         },
@@ -80,7 +81,7 @@ fn mobile_is_off_and_unavailable_to_generic_desktop_dispatch() -> Result<()> {
         },
     );
     assert_eq!(result.status(), axum::http::StatusCode::NOT_FOUND);
-    for address in ["0.0.0.0", "127.0.0.1", "8.8.8.8"] {
+    for address in ["0.0.0.0", "127.0.0.1", "8.8.8.8", "100.64.1.2"] {
         let mut config = scope().config;
         config.address = address.parse()?;
         let result = app.mobile.admin(

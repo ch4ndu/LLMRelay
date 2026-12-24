@@ -37,9 +37,9 @@ internal class MobileClient(
     fun close() = client.close()
 
     suspend fun pair(offer: Offer, device: String): Reply<Pending> {
-        require(grant == null && offer.host == host && offer.endpoint == endpoint)
+        require(grant == null && offer.host == host && offer.endpoint.copy(route = endpoint.route) == endpoint)
         require(offer.expiresAt > Clock.System.now().toEpochMilliseconds())
-        return post("pair", PairInput(offer.offer, device))
+        return post("pair", PairInput(offer.offer, device, offer.tailscale))
     }
 
     suspend fun claim(pending: Pending): Reply<Grant> {

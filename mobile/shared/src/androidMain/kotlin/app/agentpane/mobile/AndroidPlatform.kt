@@ -2,8 +2,6 @@ package app.agentpane.mobile
 
 import android.app.Activity
 import android.content.Context
-import android.net.ConnectivityManager
-import android.net.NetworkCapabilities
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import io.ktor.client.HttpClient
@@ -11,7 +9,6 @@ import io.ktor.client.engine.okhttp.OkHttp
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
-import java.net.InetAddress
 import java.net.Proxy
 import java.nio.file.Files
 import java.nio.file.NoSuchFileException
@@ -42,11 +39,11 @@ class AndroidPlatform(activity: Activity, askForAlerts: () -> Unit) : MobilePlat
     internal override val alerts = AndroidAlerts(activity, askForAlerts)
     internal override val scanner: Scanner = AndroidScanner(activity, foreground)
     internal override val storage: SecureStorage = PhoneStorage(activity.applicationContext)
-    internal override val transport: PinnedTransport = LanTransport(activity.applicationContext)
+    internal override val transport: PinnedTransport = AndroidTransport(activity.applicationContext)
 }
 
 internal fun androidBackground(context: Context) = BackgroundReader(
-    PhoneStorage(context.applicationContext), LanTransport(context.applicationContext),
+    PhoneStorage(context.applicationContext), AndroidTransport(context.applicationContext),
 )
 
 private const val KEY_ALIAS = "app.agentpane.mobile.phone.v1"
@@ -139,14 +136,16 @@ private class LeafTrust(private val endpoint: Endpoint) : X509TrustManager {
 
 private const val MAX_REPLY = 256L * 1024
 
-private class LanTransport(private val context: Context) : PinnedTransport {
+private class AndroidTransport(private val context: Context) : PinnedTransport {
     override fun open(endpoint: Endpoint): HttpClient {
+        val route = AndroidRoute(context, endpoint)
         val trust = LeafTrust(endpoint)
         val tls = SSLContext.getInstance("TLS").apply { init(null, arrayOf(trust), null) }
         return HttpClient(OkHttp) {
             followRedirects = false
             engine {
                 config {
+                    socketFactory(route.sockets)
                     sslSocketFactory(tls.socketFactory, trust)
                     protocols(listOf(Protocol.HTTP_1_1))
                     connectionPool(ConnectionPool())
@@ -160,20 +159,20 @@ private class LanTransport(private val context: Context) : PinnedTransport {
                     connectTimeout(5, TimeUnit.SECONDS)
                     addInterceptor { chain ->
                         try {
-                            send(chain, endpoint)
+                            send(chain, endpoint, route)
                         } catch (denied: SecurityException) {
                             throw IOException("Check local network access.", denied)
                         } catch (invalid: CertificateException) {
                             throw IOException("Cannot verify the Mac.", invalid)
                         }
                     }
-                    addNetworkInterceptor { chain -> exchange(chain, endpoint, trust) }
+                    addNetworkInterceptor { chain -> exchange(chain, endpoint, trust, route) }
                 }
             }
         }
     }
 
-    private fun send(chain: Interceptor.Chain, endpoint: Endpoint): Response {
+    private fun send(chain: Interceptor.Chain, endpoint: Endpoint, route: AndroidRoute): Response {
         val request = chain.request()
         val url = request.url
         val size = request.body?.contentLength() ?: 0L
@@ -182,29 +181,12 @@ private class LanTransport(private val context: Context) : PinnedTransport {
             url.fragment != null || url.encodedPath !in mobilePaths || request.method != "POST" ||
             size !in 1L..16384L
         ) throw IOException("Invalid mobile request")
-        requireLan(endpoint, null)
+        route.verify()
         return chain.proceed(request.newBuilder().header("Accept-Encoding", "identity").build())
     }
 
-    private fun requireLan(endpoint: Endpoint, local: InetAddress?) {
-        val manager = context.getSystemService(ConnectivityManager::class.java) ?: throw IOException()
-        val network = manager.activeNetwork ?: throw IOException()
-        val capabilities = manager.getNetworkCapabilities(network) ?: throw IOException()
-        val links = manager.getLinkProperties(network) ?: throw IOException()
-        val peer = InetAddress.getByName(endpoint.address)
-        val route = links.routes.filter { it.matches(peer) }.maxByOrNull { it.destination.prefixLength }
-        if (!capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN) ||
-            !(capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
-                capabilities.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)) ||
-            links.httpProxy != null || manager.defaultProxy != null ||
-            route == null || route.destination.prefixLength == 0 || route.gateway?.isAnyLocalAddress == false ||
-            links.linkAddresses.any { it.address == peer } ||
-            (local != null && links.linkAddresses.none { it.address == local })
-        ) throw IOException("Connect to the same local network as the Mac.")
-    }
-
     // Network interceptors run after TLS and before headers, including on pooled connections.
-    private fun exchange(chain: Interceptor.Chain, endpoint: Endpoint, trust: LeafTrust): Response {
+    private fun exchange(chain: Interceptor.Chain, endpoint: Endpoint, trust: LeafTrust, route: AndroidRoute): Response {
         val connection = chain.connection() ?: throw IOException()
         val socket = connection.socket() as? SSLSocket ?: throw SSLPeerUnverifiedException("TLS required")
         val leaf = socket.session.peerCertificates.firstOrNull() as? X509Certificate
@@ -213,13 +195,15 @@ private class LanTransport(private val context: Context) : PinnedTransport {
             chain.request().headers.values("Host") != listOf(authority) ||
             leaf == null || !trust.accepts(leaf, socket.inetAddress.hostAddress.orEmpty())
         ) throw SSLPeerUnverifiedException("Mac identity mismatch")
-        requireLan(endpoint, socket.localAddress)
+        val local = socket.localAddress
+        route.verify(local)
         val response = chain.proceed(chain.request())
         try {
             val body = response.body ?: throw IOException()
             if (response.code in 300..399 || response.header("Content-Encoding")?.equals("identity", true) == false ||
                 body.contentLength() > MAX_REPLY || body.source().request(MAX_REPLY + 1)
             ) throw IOException("Invalid mobile response")
+            route.verify(local)
             // OkHttp can follow a 503 with Retry-After: 0 even with connection retries disabled.
             return if (response.code == 503) response.newBuilder().removeHeader("Retry-After").build() else response
         } catch (failure: Exception) {

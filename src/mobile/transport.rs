@@ -270,6 +270,7 @@ impl std::fmt::Display for Failure {
 impl std::error::Error for Failure {}
 
 use super::access::{failure, identity, Config};
+use super::network::{self, Ingress, Link};
 use crate::operations::Application;
 use anyhow::{ensure, Context};
 use axum::body::{to_bytes, Body};
@@ -284,106 +285,13 @@ use sha2::{Digest, Sha256};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::net::{TcpListener, TcpSocket};
 use tokio::sync::{oneshot, Semaphore};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio_rustls::TlsAcceptor;
 
-#[derive(Clone, Serialize, PartialEq, Eq)]
-pub(super) struct Interface {
-    interface: String,
-    address: Ipv4Addr,
-    #[serde(skip)]
-    mask: u32,
-    #[serde(skip)]
-    index: u32,
-}
-
-impl Interface {
-    fn permits(&self, peer: Ipv4Addr, local: &[Ipv4Addr]) -> bool {
-        let host = u32::from(peer) & !self.mask;
-        peer.is_private()
-            && !local.contains(&peer)
-            && u32::from(peer) & self.mask == u32::from(self.address) & self.mask
-            && host != 0
-            && host != !self.mask
-    }
-
-    fn current(&self, peer: Option<Ipv4Addr>) -> bool {
-        inventory().is_ok_and(|(interfaces, local)| {
-            interfaces.contains(self) && peer.is_none_or(|ip| self.permits(ip, &local))
-        })
-    }
-}
-
-pub(super) fn interfaces() -> anyhow::Result<Vec<Interface>> {
-    Ok(inventory()?.0)
-}
-
-fn inventory() -> anyhow::Result<(Vec<Interface>, Vec<Ipv4Addr>)> {
-    use std::ffi::CStr;
-    let mut interfaces = Vec::new();
-    let mut local = Vec::new();
-    let mut first = std::ptr::null_mut();
-    // getifaddrs owns every pointer in this list until freeifaddrs. Copy only
-    // AF_INET values and names, including local addresses on excluded devices.
-    unsafe {
-        if libc::getifaddrs(&mut first) != 0 {
-            return Err(std::io::Error::last_os_error().into());
-        }
-        let mut cursor = first;
-        while let Some(entry) = cursor.as_ref() {
-            cursor = entry.ifa_next;
-            if entry.ifa_addr.is_null() || (*entry.ifa_addr).sa_family as i32 != libc::AF_INET {
-                continue;
-            }
-            let ip = |ptr: *const libc::sockaddr| {
-                Ipv4Addr::from(
-                    (*ptr.cast::<libc::sockaddr_in>())
-                        .sin_addr
-                        .s_addr
-                        .to_ne_bytes(),
-                )
-            };
-            let address = ip(entry.ifa_addr);
-            local.push(address);
-            let flags = entry.ifa_flags as i32;
-            let required = libc::IFF_UP | libc::IFF_RUNNING | libc::IFF_BROADCAST;
-            if !address.is_private()
-                || flags & required != required
-                || flags & (libc::IFF_LOOPBACK | libc::IFF_POINTOPOINT) != 0
-                || entry.ifa_netmask.is_null()
-                || entry.ifa_name.is_null()
-            {
-                continue;
-            }
-            let name = CStr::from_ptr(entry.ifa_name).to_string_lossy();
-            let index = libc::if_nametoindex(entry.ifa_name);
-            let mask = u32::from(ip(entry.ifa_netmask));
-            let prefix = mask.leading_ones();
-            if index != 0
-                && name
-                    .strip_prefix("en")
-                    .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
-                && (8..=30).contains(&prefix)
-                && mask.count_ones() == prefix
-            {
-                interfaces.push(Interface {
-                    interface: name.into_owned(),
-                    address,
-                    mask,
-                    index,
-                });
-            }
-        }
-        libc::freeifaddrs(first);
-    }
-    Ok((interfaces, local))
-}
-
 #[derive(Clone)]
 pub(crate) struct Peer {
-    interface: Interface,
+    interface: Link,
     address: Ipv4Addr,
     expires: chrono::NaiveDate,
     deadline: Instant,
@@ -402,11 +310,20 @@ impl Peer {
 }
 
 pub(super) struct Listener {
+    links: Vec<Link>,
     stop: oneshot::Sender<()>,
     task: JoinHandle<()>,
 }
 
 impl Listener {
+    pub(super) fn addresses(&self) -> Vec<Ipv4Addr> {
+        self.links
+            .iter()
+            .filter(|link| link.active())
+            .map(Link::address)
+            .collect()
+    }
+
     pub(super) fn stop(self) -> anyhow::Result<()> {
         let _ = self.stop.send(());
         tokio::runtime::Handle::try_current()?.block_on(self.task)?;
@@ -414,38 +331,24 @@ impl Listener {
     }
 }
 
-fn bind(interface: &Interface, port: u16) -> anyhow::Result<TcpListener> {
-    let socket = TcpSocket::new_v4()?;
-    #[cfg(target_os = "macos")]
-    {
-        use std::os::fd::AsRawFd;
-        // Bind ingress to the selected link, even on multihomed Macs.
-        let result = unsafe {
-            libc::setsockopt(
-                socket.as_raw_fd(),
-                libc::IPPROTO_IP,
-                libc::IP_BOUND_IF,
-                std::ptr::from_ref(&interface.index).cast(),
-                std::mem::size_of::<u32>() as libc::socklen_t,
-            )
-        };
-        if result != 0 {
-            return Err(std::io::Error::last_os_error().into());
-        }
-    }
-    ensure!(cfg!(target_os = "macos"), Failure::Unsupported);
-    socket.bind(SocketAddr::from((interface.address, port)))?;
-    Ok(socket.listen(8)?)
-}
-
-pub(super) fn listen(app: &Application, config: &Config) -> anyhow::Result<(Listener, String)> {
+pub(super) fn listen(app: &Application, config: &mut Config) -> anyhow::Result<(Listener, String)> {
     let runtime = tokio::runtime::Handle::try_current()?;
-    let interface = interfaces()?
-        .into_iter()
-        .find(|i| i.address == config.address && i.interface == config.interface)
-        .context(Failure::Blocked)?;
-    let listener = bind(&interface, config.port)?;
-    let mut params = rcgen::CertificateParams::new(vec![config.address.to_string()])?;
+    let listeners = network::open(config)?;
+    // Never put a rejected tunnel address in the certificate or pairing code.
+    config.tailscale = config.tailscale.take().filter(|route| {
+        listeners
+            .iter()
+            .any(|entry| entry.link.address() == route.address)
+    });
+    let links = listeners
+        .iter()
+        .map(|ingress| ingress.link.clone())
+        .collect();
+    let mut names = vec![config.address.to_string()];
+    if let Some(tunnel) = &config.tailscale {
+        names.push(tunnel.address.to_string());
+    }
+    let mut params = rcgen::CertificateParams::new(names)?;
     let now = Utc::now().date_naive();
     let date =
         |d: chrono::NaiveDate| rcgen::date_time_ymd(d.year(), d.month() as u8, d.day() as u8);
@@ -468,13 +371,12 @@ pub(super) fn listen(app: &Application, config: &Config) -> anyhow::Result<(List
     let (stop, stopped) = oneshot::channel();
     let task = runtime.spawn(serve(
         app.clone(),
-        listener,
-        interface,
+        listeners,
         TlsAcceptor::from(Arc::new(tls)),
         expires,
         stopped,
     ));
-    Ok((Listener { stop, task }, fingerprint))
+    Ok((Listener { links, stop, task }, fingerprint))
 }
 
 const CONNECTIONS: usize = 8;
@@ -482,8 +384,7 @@ const WORKERS: u32 = 3;
 
 async fn serve(
     app: Application,
-    listener: TcpListener,
-    interface: Interface,
+    mut listeners: Vec<Ingress>,
     tls: TlsAcceptor,
     expires: chrono::NaiveDate,
     mut stopped: oneshot::Receiver<()>,
@@ -492,21 +393,34 @@ async fn serve(
     let workers = Arc::new(Semaphore::new(WORKERS as usize));
     let mut tick = tokio::time::interval(Duration::from_secs(2));
     let failed = loop {
+        if listeners.is_empty() {
+            break true;
+        }
         tokio::select! {
             biased;
             _ = &mut stopped => break false,
             _ = tick.tick() => {
-                let link = interface.clone();
-                if app.is_draining() || Utc::now().date_naive() >= expires
-                    || !tokio::task::spawn_blocking(move || link.current(None)).await.unwrap_or(false) {
+                if app.is_draining() || Utc::now().date_naive() >= expires {
                     break true;
+                }
+                let links: Vec<_> = listeners.iter().map(|entry| entry.link.clone()).collect();
+                let Ok(valid) = tokio::task::spawn_blocking(move || {
+                    links.into_iter().map(|link| link.current(None)).collect::<Vec<_>>()
+                }).await else { break true };
+                for (index, current) in valid.into_iter().enumerate().rev() {
+                    if !current { listeners.remove(index); }
                 }
             }
             _ = tasks.join_next(), if !tasks.is_empty() => (),
-            accepted = listener.accept(), if tasks.len() < CONNECTIONS => {
-                let Ok((stream, remote)) = accepted else { break true };
+            (index, accepted) = network::accept(&listeners), if tasks.len() < CONNECTIONS => {
+                let Ok((stream, remote)) = accepted else {
+                    listeners.remove(index);
+                    continue;
+                };
+                let interface = listeners[index].link.clone();
+                listeners.rotate_left(1);
                 let SocketAddr::V4(remote) = remote else { continue };
-                let peer = Peer { interface:interface.clone(), address:*remote.ip(), expires,
+                let peer = Peer { interface, address:*remote.ip(), expires,
                     deadline:Instant::now() + Duration::from_secs(10) };
                 let app = app.clone();
                 let tls = tls.clone();
@@ -531,7 +445,7 @@ async fn serve(
             }
         }
     };
-    drop(listener);
+    drop(listeners);
     if failed {
         let runtime = app.mobile.clone();
         let _ = tokio::task::spawn_blocking(move || runtime.failed()).await;
@@ -671,6 +585,8 @@ fn response(host: Identity, grant: Option<String>, result: Result<Value, Failure
 struct Pair {
     offer: String,
     device: String,
+    #[serde(default, deserialize_with = "network::non_null_tunnel")]
+    tailscale: Option<network::Tunnel>,
 }
 
 #[derive(Deserialize)]
@@ -698,12 +614,13 @@ fn dispatch(
     ensure!(!app.is_draining(), Failure::Blocked);
     let mut access = app.mobile.access.lock().map_err(|_| Failure::Blocked)?;
     let config = &access.enabled()?.config;
-    let authority = format!("{}:{}", config.address, config.port);
+    let local = peer.interface.address();
+    let authority = format!("{}:{}", local, config.port);
     let host = headers[header::HOST]
         .to_str()
         .map_err(|_| Failure::Invalid)?;
     ensure!(
-        host == authority || (config.port == 443 && host == config.address.to_string()),
+        host == authority || (config.port == 443 && host == local.to_string()),
         Failure::Invalid
     );
     if route == "pair" {
@@ -712,9 +629,11 @@ fn dispatch(
             request.grant.is_none() && !headers.contains_key(header::AUTHORIZATION),
             Failure::Invalid
         );
-        return access
-            .enabled()?
-            .pair(&request.input.offer, request.input.device);
+        return access.enabled()?.pair(
+            &request.input.offer,
+            request.input.device,
+            request.input.tailscale,
+        );
     }
     if route == "claim" {
         let request = decode::<Claim>(app, bytes)?;
@@ -822,26 +741,15 @@ mod tests {
     }
 
     #[test]
-    fn peer_must_be_a_distinct_host_on_the_selected_link() {
-        let link = Interface {
-            interface: "en0".into(),
-            address: Ipv4Addr::new(192, 168, 1, 10),
-            mask: 0xffffff00,
-            index: 1,
-        };
-        let local = [link.address, Ipv4Addr::new(192, 168, 1, 12)];
-        assert!(link.permits(Ipv4Addr::new(192, 168, 1, 11), &local));
-        for peer in [
-            local[0],
-            local[1],
-            Ipv4Addr::LOCALHOST,
-            Ipv4Addr::UNSPECIFIED,
-            Ipv4Addr::new(192, 168, 2, 11),
-            Ipv4Addr::new(192, 168, 1, 255),
-            Ipv4Addr::new(192, 168, 1, 0),
-        ] {
-            assert!(!link.permits(peer, &local));
-        }
+    fn pair_example_echoes_the_tunnel_and_rejects_null() {
+        let samples = examples();
+        let pairing: Request<Pair> = serde_json::from_value(samples["routePair"].clone()).unwrap();
+        let tunnel: network::Tunnel =
+            serde_json::from_value(samples["routeOffer"]["tailscale"].clone()).unwrap();
+        assert!(pairing.input.tailscale.as_ref() == Some(&tunnel));
+        let mut invalid = samples["routePair"].clone();
+        invalid["input"]["tailscale"] = Value::Null;
+        assert!(serde_json::from_value::<Request<Pair>>(invalid).is_err());
     }
 
     #[test]

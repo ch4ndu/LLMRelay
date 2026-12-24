@@ -38,7 +38,7 @@ internal fun PairingEntry(
     var manual by remember { mutableStateOf("") }
     val code = (scan as? ScanResult.Code)?.text
     Text("Pair with your Mac", style = MaterialTheme.typography.headlineMedium)
-    Text("Join the same Wi-Fi. Open AgentPane settings on your Mac and select Mobile access. Create a pairing code.")
+    Text("Open AgentPane settings on your Mac and select Mobile access. Create a pairing code.")
     if (startScan != null) {
         OutlinedButton(onClick = {
             manual = ""
@@ -71,10 +71,24 @@ internal fun PairingEntry(
         )
         if (manual.length > 2048) Text("Code too long. Copy a new code from your Mac.")
     }
+    val raw = code ?: manual
+    val endpoint = remember(raw) {
+        try {
+            parseOffer(raw).endpoint
+        } catch (_: IllegalArgumentException) {
+            null
+        }
+    }
+    var route by remember(raw) { mutableStateOf(ConnectionRoute.LAN) }
+    if (endpoint != null && endpoint.tailscale != null) {
+        ConnectionChoice(endpoint.copy(route = route), !state.busy && !scanning) { route = it }
+    } else {
+        Caption("Join the same Wi-Fi as your Mac.")
+    }
     Button(
         enabled = !state.busy && !scanning && (code != null || (manual.isNotBlank() && manual.length <= 2048)),
         onClick = {
-            state.pair(code ?: manual)
+            state.pair(raw, route)
             manual = ""
             clearScan()
         },
@@ -84,11 +98,34 @@ internal fun PairingEntry(
 }
 
 @Composable
+private fun ConnectionChoice(endpoint: Endpoint, enabled: Boolean, choose: (ConnectionRoute) -> Unit) {
+    val tunnel = endpoint.tailscale ?: return
+    Text("Wi-Fi · ${endpoint.lan}")
+    Text("Tailscale · Mac ${tunnel.address} · Phone ${tunnel.phone}")
+    Caption("Turn on Tailscale for remote access, including over cellular. On iPhone, disconnect the VPN to use Wi-Fi directly.")
+    when (endpoint.route) {
+        ConnectionRoute.LAN -> {
+            Text("Selected Wi-Fi")
+            OutlinedButton(enabled = enabled, onClick = { choose(ConnectionRoute.TAILSCALE) }) { Text("Use Tailscale") }
+        }
+        ConnectionRoute.TAILSCALE -> {
+            Text("Selected Tailscale")
+            OutlinedButton(enabled = enabled, onClick = { choose(ConnectionRoute.LAN) }) { Text("Use Wi-Fi") }
+        }
+    }
+}
+
+@Composable
 internal fun Mac(state: MobileState, endpoint: Endpoint) {
-    var forget by remember { mutableStateOf(false) }
+    val epoch = state.epoch
+    var forget by remember(endpoint) { mutableStateOf(false) }
     Panel("${endpoint.address} · Port ${endpoint.port}") {
         Text(if (state.online) "Connected" else "Connection unconfirmed")
-        Caption("Keep your Mac awake on the same network. If the service restarts, pair again.")
+        Caption("Keep your Mac awake. If the service restarts, pair again.")
+        if (endpoint.tailscale != null) {
+            Caption("Switching also changes the connection for alerts. Pending requests stay saved for status checks.")
+            ConnectionChoice(endpoint, !state.busy) { state.switchRoute(endpoint, epoch, it) }
+        } else Caption("Use the same Wi-Fi. To add Tailscale, change Mobile access on the Mac and pair again.")
         Button(onClick = state::refresh, enabled = !state.busy) { Text("Reconnect") }
     }
     state.snapshot?.let { snapshot ->
@@ -116,7 +153,7 @@ internal fun Mac(state: MobileState, endpoint: Endpoint) {
 @Composable
 internal fun Reminders(state: MobileState) {
     for (item in state.unresolved) {
-        var confirm by remember(item) { mutableStateOf(false) }
+        var confirm by remember(item, state.endpoint) { mutableStateOf(false) }
         Panel("${item.key.kind.label()} · Check outcome") {
             Text("Check this request on the original Mac before trying again. This phone will never resend it.")
             Caption("Task ${item.key.task.value} · Project ${item.key.project.value}")

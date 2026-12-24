@@ -38,6 +38,12 @@ pub(crate) struct Config {
     pub interface: String,
     pub address: Ipv4Addr,
     pub port: u16,
+    #[serde(
+        default,
+        deserialize_with = "super::network::non_null_tunnel",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub(super) tailscale: Option<super::network::Tunnel>,
     pub projects: Vec<String>,
     pub features: Vec<Feature>,
 }
@@ -46,6 +52,7 @@ impl Config {
     fn valid(&self, projects: &[Project]) -> bool {
         self.port != 0
             && self.address.is_private()
+            && self.tailscale.as_ref().is_none_or(|route| route.valid())
             && (1..=64).contains(&self.projects.len())
             && self.projects.iter().collect::<HashSet<_>>().len() == self.projects.len()
             && self
@@ -199,13 +206,21 @@ impl Enabled {
             remaining: 8,
             pending: None,
         });
-        Ok(
-            json!({"version":1,"host":host,"address":self.config.address,"port":self.config.port,
-            "fingerprint":self.fingerprint,"offer":offer,"expiresAt":expires}),
-        )
+        let mut code = json!({"version":1,"host":host,"address":self.config.address,"port":self.config.port,
+            "fingerprint":self.fingerprint,"offer":offer,"expiresAt":expires});
+        if let Some(tunnel) = &self.config.tailscale {
+            code["tailscale"] = json!(tunnel);
+        }
+        Ok(code)
     }
 
-    pub(super) fn pair(&mut self, offer: &str, device: String) -> Result<Value> {
+    pub(super) fn pair(
+        &mut self,
+        offer: &str,
+        device: String,
+        tunnel: Option<super::network::Tunnel>,
+    ) -> Result<Value> {
+        ensure!(tunnel == self.config.tailscale, Failure::Invalid);
         ensure!(
             device.len() <= 64 && super::summary::id(&device),
             Failure::Invalid
@@ -418,9 +433,10 @@ impl Runtime {
                     Failure::Invalid
                 );
                 let mut access = self.access.lock().map_err(|_| Failure::Blocked)?;
-                let (listener, fingerprint) = transport::listen(app, config)?;
+                let mut config = config.clone();
+                let (listener, fingerprint) = transport::listen(app, &mut config)?;
                 access.enabled = Some(Enabled {
-                    config: config.clone(),
+                    config,
                     fingerprint,
                     enrollment: None,
                     device: None,
@@ -455,15 +471,24 @@ impl Runtime {
             Ok(())
         })();
         let projects = super::summary::projects(&*app.store.lock()?, None)?;
-        let interfaces = transport::interfaces();
+        let interfaces = super::network::inventory();
         let mut status = json!({"host":host,"enabled":false,"projects":projects,
             "features":super::companion::AVAILABLE,
-            "interfaces":interfaces.as_ref().ok().cloned().unwrap_or_default()});
+            "interfaces":[], "tunnels":[]});
+        if let Ok(links) = &interfaces {
+            status["interfaces"] = json!(links.lan);
+            status["tunnels"] = json!(links.tunnels);
+        }
         let mut access = self.access.lock().map_err(|_| Failure::Blocked)?;
         if let Some(enabled) = &mut access.enabled {
             enabled.expire();
             status["enabled"] = json!(true);
             status["config"] = json!(enabled.config);
+            status["listening"] = json!(control
+                .listener
+                .as_ref()
+                .context(Failure::Blocked)?
+                .addresses());
             if let Some(offer) = offer {
                 status["offer"] = offer;
             }
@@ -515,8 +540,9 @@ fn enrollment_is_single_use_and_revocation_fences_prior_admissions() -> Result<(
     let enabled = access.enabled()?;
     let offer = enabled.enroll(&host)?;
     let secret = offer["offer"].as_str().unwrap();
-    let pending = enabled.pair(secret, "Phone".into())?;
-    assert!(enabled.pair(secret, "Other".into()).is_err());
+    assert!(offer.get("tailscale").is_none());
+    let pending = enabled.pair(secret, "Phone".into(), None)?;
+    assert!(enabled.pair(secret, "Other".into(), None).is_err());
     let exchange = pending["exchange"].as_str().unwrap();
     assert_eq!(
         failure(enabled.claim(exchange).unwrap_err()),
@@ -550,12 +576,26 @@ fn enrollment_is_single_use_and_revocation_fences_prior_admissions() -> Result<(
         Failure::Unauthorized
     );
     let enabled = access.enabled()?;
+    let samples: Value =
+        serde_json::from_str(include_str!("../../contracts/mobile/v1/examples.json"))?;
+    let tunnel = &samples["routeOffer"]["tailscale"];
+    enabled.config.tailscale = Some(serde_json::from_value(tunnel.clone())?);
     let next = enabled.enroll(&host)?;
+    assert_eq!(&next["tailscale"], tunnel);
+    let secret = next["offer"].as_str().unwrap();
+    assert_eq!(
+        failure(enabled.pair(secret, "Phone".into(), None).unwrap_err()),
+        Failure::Invalid
+    );
     enabled.enrollment.as_mut().unwrap().expires = now();
     assert_eq!(
         failure(
             enabled
-                .pair(next["offer"].as_str().unwrap(), "Phone".into())
+                .pair(
+                    secret,
+                    "Phone".into(),
+                    Some(serde_json::from_value(tunnel.clone())?)
+                )
                 .unwrap_err()
         ),
         Failure::Expired

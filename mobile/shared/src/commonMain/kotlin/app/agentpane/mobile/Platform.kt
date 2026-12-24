@@ -20,6 +20,13 @@ internal data class PhoneState(
     val stamp: String = "",
 ) {
     fun disconnected() = copy(pairing = null, records = emptyList())
+
+    fun selectRoute(expected: Endpoint, route: ConnectionRoute): PhoneState? {
+        val pair = pairing ?: return null
+        if (pair.endpoint != expected || expected.route == route || expected.tailscale == null) return null
+        return copy(pairing = Pairing(expected.copy(route = route), pair.host, pair.grant))
+    }
+
     override fun toString() = "PhoneState([private])"
 }
 

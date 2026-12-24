@@ -15,6 +15,7 @@ import io.ktor.http.HttpMethod
 import io.ktor.http.URLProtocol
 import kotlinx.cinterop.*
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -24,14 +25,8 @@ import platform.CoreFoundation.*
 import platform.CoreCrypto.CC_SHA256
 import platform.Foundation.*
 import platform.Security.*
-import platform.SystemConfiguration.*
 import platform.darwin.dispatch_async
 import platform.darwin.dispatch_queue_create
-import platform.darwin.freeifaddrs
-import platform.darwin.getifaddrs
-import platform.darwin.ifaddrs
-import platform.darwin.inet_pton
-import platform.posix.*
 import kotlin.time.Clock
 import kotlin.time.Instant
 
@@ -49,13 +44,14 @@ class IosPlatform(host: IosInboxHost) : MobilePlatform() {
 internal fun iosBackground() = BackgroundReader(KeychainStorage(), PinnedTransport(::pinnedClient))
 
 private fun pinnedClient(endpoint: Endpoint): HttpClient {
-    val selected = MutableStateFlow<WifiRoute?>(null)
+    val selected = MutableStateFlow<IosRoute?>(null)
+    val vpn = endpoint.route == ConnectionRoute.TAILSCALE
     val trustQueue = dispatch_queue_create("app.agentpane.mobile.trust", null)
     val client = HttpClient(Darwin) {
         followRedirects = false
         engine {
             configureSession {
-                allowsCellularAccess = false
+                allowsCellularAccess = vpn
                 connectionProxyDictionary = mapOf<Any?, Any>(
                     "HTTPEnable" to false,
                     "HTTPSEnable" to false,
@@ -71,7 +67,7 @@ private fun pinnedClient(endpoint: Endpoint): HttpClient {
                 timeoutIntervalForResource = 15.0
             }
             configureRequest {
-                setAllowsCellularAccess(false)
+                setAllowsCellularAccess(vpn)
                 setCachePolicy(NSURLRequestReloadIgnoringLocalCacheData)
                 setHTTPShouldHandleCookies(false)
             }
@@ -106,87 +102,21 @@ private fun pinnedClient(endpoint: Endpoint): HttpClient {
         require(HttpHeaders.ProxyAuthorization !in request.headers)
         val route = withContext(Dispatchers.Default) { endpoint.directRoute() }
         check(selected.compareAndSet(null, route) || selected.value == route) {
-            "The Wi-Fi connection changed. Reconnect to your Mac."
+            "The connection changed. Reconnect to your Mac."
         }
-        execute(request)
+        val call = execute(request)
+        try {
+            check(withContext(Dispatchers.Default) { endpoint.directRoute() } == route)
+            call
+        } catch (failure: Exception) {
+            call.response.cancel()
+            throw failure
+        }
     }
     return client
 }
 
-private data class WifiRoute(val index: UInt, val address: UInt, val mask: UInt)
-
-// These are route snapshots. URLSession does not expose its own socket here.
-private fun Endpoint.directRoute(): WifiRoute = memScoped {
-    check(isLanAddress(address) && usesNoProxy())
-    val peer = alloc<sockaddr_in>()
-    memset(peer.ptr, 0, sizeOf<sockaddr_in>().convert())
-    peer.sin_len = sizeOf<sockaddr_in>().convert()
-    peer.sin_family = AF_INET.convert()
-    // Both supported arm64 targets are little-endian.
-    peer.sin_port = ((port shl 8) or (port ushr 8)).toUShort()
-    check(inet_pton(AF_INET, address, peer.sin_addr.ptr) == 1)
-    val flags = alloc<UIntVar>()
-    checkNotNull(SCNetworkReachabilityCreateWithAddress(null, peer.ptr.reinterpret())).useOwned {
-        check(SCNetworkReachabilityGetFlags(it, flags.ptr))
-    }
-    val required = kSCNetworkReachabilityFlagsReachable.toUInt() or kSCNetworkReachabilityFlagsIsDirect.toUInt()
-    val blocked = kSCNetworkReachabilityFlagsIsLocalAddress.toUInt() or
-        kSCNetworkReachabilityFlagsIsWWAN.toUInt() or kSCNetworkReachabilityFlagsConnectionRequired.toUInt()
-    check((flags.value and required) == required && (flags.value and blocked) == 0u)
-
-    val source = selectedSource(peer)
-    val target = peer.sin_addr.s_addr
-    val interfaces = alloc<CPointerVar<ifaddrs>>()
-    check(getifaddrs(interfaces.ptr) == 0)
-    val head = checkNotNull(interfaces.value)
-    try {
-        var route: WifiRoute? = null
-        var current: CPointer<ifaddrs>? = head
-        while (current != null) {
-            val entry = current.pointed
-            current = entry.ifa_next
-            val socketAddress = entry.ifa_addr ?: continue
-            if (socketAddress.pointed.sa_family.toInt() != AF_INET) continue
-            val local = socketAddress.reinterpret<sockaddr_in>().pointed.sin_addr.s_addr
-            check(local != target)
-            val state = entry.ifa_flags.toInt()
-            if (state and IFF_UP.toInt() == 0) continue
-            val name = checkNotNull(entry.ifa_name).toKString()
-            check(!name.startsWith("utun") && !name.startsWith("ipsec") && !name.startsWith("ppp"))
-            if (local != source) continue
-            check(route == null && name == "en0" && (state and IFF_RUNNING.toInt()) != 0)
-            check((state and (IFF_LOOPBACK.toInt() or IFF_POINTOPOINT.toInt())) == 0)
-            val mask = checkNotNull(entry.ifa_netmask).reinterpret<sockaddr_in>().pointed.sin_addr.s_addr
-            val network = local and mask
-            val broadcast = network or mask.inv()
-            check(mask != 0u && (target and mask) == network && target != network && target != broadcast)
-            val index = if_nametoindex(name)
-            check(index != 0u)
-            route = WifiRoute(index, local, mask)
-        }
-        checkNotNull(route)
-    } finally {
-        freeifaddrs(head)
-    }
-}
-
-// A datagram connect selects a source without sending a payload to the Mac.
-private fun selectedSource(peer: sockaddr_in): UInt = memScoped {
-    val descriptor = socket(AF_INET, SOCK_DGRAM, 0)
-    check(descriptor >= 0)
-    try {
-        check(connect(descriptor, peer.ptr.reinterpret(), sizeOf<sockaddr_in>().convert()) == 0)
-        val local = alloc<sockaddr_in>()
-        val length = alloc<socklen_tVar> { value = sizeOf<sockaddr_in>().convert() }
-        check(getsockname(descriptor, local.ptr.reinterpret(), length.ptr) == 0)
-        check(length.value.toLong() == sizeOf<sockaddr_in>() && local.sin_family.toInt() == AF_INET)
-        local.sin_addr.s_addr
-    } finally {
-        close(descriptor)
-    }
-}
-
-private fun Endpoint.usesNoProxy(): Boolean {
+internal fun Endpoint.usesNoProxy(): Boolean {
     val settings = CFNetworkCopySystemProxySettings() ?: return false
     return settings.useOwned {
         cfString("https://$address:$port/").useOwned { text ->
@@ -252,7 +182,7 @@ private fun Endpoint.matchesLeaf(der: ByteArray): Boolean {
     if (tbs.tag == 0x81) tbs.read(0x81)
     if (tbs.tag == 0x82) tbs.read(0x82)
     val extensions = DerFields(DerFields(tbs.read(0xa3)).read(0x30))
-    val ip = address.split('.').map { it.toInt().toByte() }.toByteArray()
+    val addresses = mutableSetOf<String>()
     while (extensions.hasNext) {
         val extension = DerFields(extensions.read(0x30))
         if (!extension.read(0x06).contentEquals(byteArrayOf(0x55, 0x1d, 0x11))) continue // 2.5.29.17
@@ -261,9 +191,11 @@ private fun Endpoint.matchesLeaf(der: ByteArray): Boolean {
         while (names.hasNext) {
             val type = names.tag
             val value = names.read(type)
-            if (type == 0x87 && value.contentEquals(ip)) return true
+            if (type == 0x87 && value.size == 4) {
+                addresses += value.joinToString(".") { it.toUByte().toString() }
+            }
         }
-        return false
+        return matchesAddresses(addresses)
     }
     return false
 }
@@ -391,7 +323,7 @@ private fun CFDataRef.bytes(): ByteArray {
     return checkNotNull(CFDataGetBytePtr(this)).readBytes(size.toInt())
 }
 
-private inline fun <P : CPointed, T> CPointer<P>.useOwned(block: (CPointer<P>) -> T): T =
+internal inline fun <P : CPointed, T> CPointer<P>.useOwned(block: (CPointer<P>) -> T): T =
     try {
         block(this)
     } finally {

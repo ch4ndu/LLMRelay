@@ -47,6 +47,8 @@ private struct MobilePanel: View {
     @State private var status: MobileStatus?
     @State private var transfer: MobileTransfer?
     @State private var network: MobileInterface?
+    @State private var tunnel: MobileInterface?
+    @State private var phone = ""
     @State private var port = "8443"
     @State private var projects = Set<String>()
     @State private var features: Set<MobileFeature> = [.monitor]
@@ -88,11 +90,13 @@ private struct MobilePanel: View {
                 }.disabled(saving)
             }
             Divider()
-            Text("Keep this Mac awake and both devices on the same private network. Closing the window keeps access on. Restarting the service ends access and requires a new pairing.")
+            Text("Keep this Mac awake. Use the same private network or an approved Tailscale connection. Closing the window keeps access on. Restarting the service ends access and requires a new pairing.")
                 .font(.callout).foregroundColor(studio.muted)
         }
         .onChange(of: network) { _ in review = nil }
         .onChange(of: port) { _ in review = nil }
+        .onChange(of: tunnel) { _ in review = nil }
+        .onChange(of: phone) { _ in review = nil }
         .task {
             load(.status)
             while !Task.isCancelled {
@@ -132,6 +136,8 @@ private struct MobilePanel: View {
                 if validPort == nil { Text("Enter a number from 1 to 65535.").foregroundColor(studio.colors.warning) }
             }
             Divider()
+            tunnelSettings(status.tunnels ?? [])
+            Divider()
             Text("Projects").font(.headline)
             if status.projects.isEmpty { Text("Add a project in General, then return here.") }
             ForEach(status.projects, id: \.project) { project in
@@ -149,14 +155,43 @@ private struct MobilePanel: View {
                     Text(verbatim: warning).foregroundColor(studio.muted)
                 }
             }
-            if let network, status.interfaces.contains(network), let port = validPort, !projects.isEmpty {
+            if let network, status.interfaces.contains(network), let port = validPort, !projects.isEmpty,
+               tunnel == nil || selectedTunnel?.valid == true {
                 let config = MobileConfig(interface: network.interface, address: network.address, port: port,
                                           projects: projects.sorted(),
-                                          features: status.available.filter(features.contains).map(\.rawValue))
-                action(.enable(config), "Enable mobile access", "Start listening on \(network.address) port \(port) with these settings?")
+                                          features: status.available.filter(features.contains).map(\.rawValue),
+                                          tailscale: selectedTunnel)
+                let extra = selectedTunnel.map { " Add \($0.address) for phone \($0.phone) only?" } ?? ""
+                action(.enable(config), "Enable mobile access", "Start listening on \(network.address) port \(port)?\(extra)")
             } else {
                 Text("Choose an address, a valid port and at least one project.").foregroundColor(studio.muted)
             }
+        }
+    }
+
+    private var selectedTunnel: MobileTunnel? {
+        tunnel.map { MobileTunnel(interface: $0.interface, address: $0.address, phone: phone) }
+    }
+
+    @ViewBuilder private func tunnelSettings(_ choices: [MobileInterface]) -> some View {
+        Text("Tailscale (optional)").font(.headline)
+        Text("Check both addresses in Tailscale. Only select this Mac’s Tailscale address. Other VPNs can appear here.")
+        Picker("Additional connection", selection: $tunnel) {
+            Text("Local network only").tag(nil as MobileInterface?)
+            ForEach(choices, id: \.self) { item in
+                Text(verbatim: "\(item.interface) · \(item.address)").tag(Optional(item))
+            }
+        }
+        if choices.isEmpty {
+            Text("Connect Tailscale on this Mac and refresh to choose an address.").foregroundColor(studio.muted)
+        } else if tunnel != nil {
+            TextField("Phone’s Tailscale IPv4 address", text: $phone)
+                .accessibilityLabel("Phone’s Tailscale IPv4 address")
+            if selectedTunnel?.valid != true {
+                Text("Enter the phone’s address from 100.64.0.0 through 100.127.255.255. It must differ from this Mac’s address.")
+                    .foregroundColor(studio.colors.warning)
+            }
+            Text("This phone can use the same permissions away from home. Local network access stays on.")
         }
     }
 
@@ -175,6 +210,19 @@ private struct MobilePanel: View {
 
     @ViewBuilder private func active(_ status: MobileStatus, _ config: MobileConfig) -> some View {
         Text(verbatim: "\(config.interface) · \(config.address):\(config.port)").font(.body.monospaced())
+        if let tunnel = config.tailscale {
+            Text(verbatim: "Tailscale · \(tunnel.interface) · \(tunnel.address):\(config.port) · Phone \(tunnel.phone)")
+        }
+        if let listening = status.listening {
+            if !listening.contains(config.address) {
+                Text("Local network unavailable. Check the Mac’s connection and restart mobile access to restore it.")
+                    .foregroundColor(studio.colors.warning)
+            }
+            if let tunnel = config.tailscale, !listening.contains(tunnel.address) {
+                Text("Tailscale unavailable. Check both addresses and the VPN. Stop and enable mobile access again to restore this connection.")
+                    .foregroundColor(studio.colors.warning)
+            }
+        }
         action(.disable, "Stop mobile access", "Disconnect the phone and cancel all pairing codes? Stop access before changing settings.", destructive: true)
         Divider()
         if let device = status.device {
@@ -314,6 +362,8 @@ private struct MobilePanel: View {
             features = [.monitor]
             projects.removeAll()
             network = nil
+            tunnel = nil
+            phone = ""
         }
         if status?.config != next.config || status?.pending != next.pending ||
             status?.device?.grant != next.device?.grant || status?.device?.device != next.device?.device ||
@@ -322,6 +372,12 @@ private struct MobilePanel: View {
             review = nil
         }
         if network.map({ !next.interfaces.contains($0) }) == true { network = nil }
+        if let tunnel, next.tunnels?.contains(tunnel) != true {
+            self.tunnel = nil
+            phone = ""
+            review = nil
+            changeNotice = "The selected tunnel disappeared. Check Tailscale before enabling mobile access."
+        }
         projects.formIntersection(next.projects.map(\.project))
         // Status does not echo the secret. Keep it only for this uninterrupted enrollment.
         if request != .status || status?.config != next.config || next.pending != nil ||
@@ -343,6 +399,9 @@ private struct MobilePanel: View {
             }
             if request == .status { message = explanation }
             else { changeNotice = explanation }
+        } else if case .enable(let requested) = request, requested.tailscale != nil,
+                  next.enabled, next.config?.tailscale == nil {
+            changeNotice = "Only local access started. To add Tailscale, check both addresses and the VPN, then stop and enable mobile access again."
         } else if request == .enroll && code == nil {
             changeNotice = "No pairing code arrived. Stop mobile access to cancel any open code before trying again."
         }

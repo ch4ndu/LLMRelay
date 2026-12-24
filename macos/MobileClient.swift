@@ -56,6 +56,27 @@ struct MobileInterface: Decodable, Hashable {
     }
 }
 
+private func tunnelAddress(_ address: String) -> Bool {
+    let parts = address.split(separator: ".", omittingEmptySubsequences: false).compactMap { UInt8($0) }
+    return parts.count == 4 && parts.map { String($0) }.joined(separator: ".") == address
+        && parts[0] == 100 && (64...127).contains(parts[1])
+}
+
+extension MobileInterface {
+    var isTunnel: Bool {
+        interface.hasPrefix("utun") && interface.utf8.count > 4 &&
+            interface.utf8.dropFirst(4).allSatisfy { (48...57).contains($0) } && tunnelAddress(address)
+    }
+}
+
+struct MobileTunnel: Codable, Equatable {
+    let interface, address, phone: String
+
+    var valid: Bool {
+        MobileInterface(interface: interface, address: address).isTunnel && tunnelAddress(phone) && phone != address
+    }
+}
+
 private func validLabel(_ text: String, limit: Int = 128) -> Bool {
     !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && text.utf8.count <= limit
         && text.rangeOfCharacter(from: .controlCharacters) == nil
@@ -66,11 +87,12 @@ struct MobileConfig: Decodable, Equatable {
     let port: UInt16
     let projects: [String]
     let features: [String]
+    let tailscale: MobileTunnel?
 
     var network: MobileInterface { MobileInterface(interface: interface, address: address) }
 
     var valid: Bool {
-        network.isPrivateLAN && port > 0 && (1...64).contains(projects.count)
+        network.isPrivateLAN && tailscale?.valid != false && port > 0 && (1...64).contains(projects.count)
             && Set(projects).count == projects.count && projects.allSatisfy { validLabel($0) }
             && features.contains(MobileFeature.monitor.rawValue) && Set(features).count == features.count
     }
@@ -104,6 +126,7 @@ private struct MobileOffer: Codable {
     let address: String
     let port: UInt16
     let fingerprint, offer: String
+    let tailscale: MobileTunnel?
     let expiresAt: Int64
 
     func transfer(for config: MobileConfig, expected: MobileHost) throws -> MobileTransfer {
@@ -111,7 +134,7 @@ private struct MobileOffer: Codable {
             value.utf8.count == 64 && value.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
         }
         guard version == 1, host == expected, address == config.address, port == config.port,
-              hex64(fingerprint), hex64(offer) else { throw DesktopError.invalid }
+              tailscale == config.tailscale, hex64(fingerprint), hex64(offer) else { throw DesktopError.invalid }
         let expiry = Date(timeIntervalSince1970: Double(expiresAt) / 1000)
         guard expiry > Date() else { throw DesktopError.stale }
         // Encode only the phone contract. Never copy extra desktop response fields into the QR.
@@ -141,6 +164,8 @@ struct MobileStatus: Decodable {
         return MobileFeature.allCases.filter { supported.contains($0.rawValue) }
     }
     let interfaces: [MobileInterface]
+    let tunnels: [MobileInterface]?
+    let listening: [String]?
     let projects: [MobileProject]
     let config: MobileConfig?
     let pending: MobileApproval?
@@ -156,6 +181,15 @@ struct MobileStatus: Decodable {
               projects.allSatisfy({ validLabel($0.project) && validLabel($0.title, limit: 512) }),
               [pending != nil, device != nil, offer != nil].filter({ $0 }).count <= (enabled ? 1 : 0)
         else { throw DesktopError.invalid }
+        let choices = tunnels ?? []
+        guard Set(choices).count == choices.count, choices.allSatisfy(\.isTunnel) else { throw DesktopError.invalid }
+        if let listening {
+            guard let config, Set(listening).count == listening.count,
+                  listening.allSatisfy({ $0 == config.address || $0 == config.tailscale?.address })
+            else { throw DesktopError.invalid }
+        } else if config?.tailscale != nil {
+            throw DesktopError.invalid
+        }
         if let pending {
             guard validLabel(pending.pending), validLabel(pending.device, limit: 64),
                   pending.comparison.utf8.count == 6, pending.comparison.utf8.allSatisfy({ (48...57).contains($0) }),
@@ -176,11 +210,16 @@ enum MobileRequest: Equatable {
         case .status: return ["kind": "status"]
         case .enable(let config):
             guard config.valid, config.supported else { throw DesktopError.invalid }
-            return ["kind": "enable", "confirmed": true, "config": [
+            var settings: [String: J] = [
                 "interface": .string(config.interface), "address": .string(config.address),
                 "port": .int(Int64(config.port)), "projects": .array(config.projects.map(J.string)),
                 "features": .array(config.features.map(J.string))
-            ]]
+            ]
+            if let tunnel = config.tailscale {
+                settings["tailscale"] = ["interface": .string(tunnel.interface), "address": .string(tunnel.address),
+                                         "phone": .string(tunnel.phone)]
+            }
+            return ["kind": "enable", "confirmed": true, "config": .object(settings)]
         case .enroll: return ["kind": "enroll", "confirmed": true]
         case .approve(let approval):
             guard validLabel(approval.pending), approval.expiry > Date() else { throw DesktopError.stale }

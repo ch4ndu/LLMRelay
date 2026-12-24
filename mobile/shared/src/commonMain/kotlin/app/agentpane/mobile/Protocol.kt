@@ -46,22 +46,56 @@ internal value class Secret(val value: String) {
     override fun toString() = "[private]"
 }
 
-internal fun isLanAddress(address: String): Boolean {
-    val parts = address.split('.').map {
-        val number = it.toIntOrNull() ?: return false
-        if (number !in 0..255 || number.toString() != it) return false
+private fun ipv4(address: String): List<Int>? {
+    val parts = address.split('.')
+    if (parts.size != 4) return null
+    return parts.map {
+        val number = it.toIntOrNull() ?: return null
+        if (number !in 0..255 || number.toString() != it) return null
         number
     }
-    return parts.size == 4 && (parts[0] == 10 ||
-        (parts[0] == 172 && parts[1] in 16..31) ||
-        (parts[0] == 192 && parts[1] == 168))
+}
+
+internal fun isLanAddress(address: String): Boolean {
+    val parts = ipv4(address) ?: return false
+    return parts[0] == 10 || (parts[0] == 172 && parts[1] in 16..31) ||
+        (parts[0] == 192 && parts[1] == 168)
+}
+
+private fun isTunnelAddress(address: String) =
+    ipv4(address)?.let { it[0] == 100 && it[1] in 64..127 } == true
+
+@Serializable
+internal data class Tunnel(@SerialName("interface") val name: String, val address: String, val phone: String) {
+    init {
+        require(Regex("utun[0-9]+").matches(name))
+        require(isTunnelAddress(address) && isTunnelAddress(phone) && address != phone)
+    }
 }
 
 @Serializable
-internal data class Endpoint(val address: String, val port: Int, val fingerprint: String) {
+internal enum class ConnectionRoute { LAN, TAILSCALE }
+
+@Serializable
+internal data class Endpoint(
+    @SerialName("address") val lan: String,
+    val port: Int,
+    val fingerprint: String,
+    val tailscale: Tunnel? = null,
+    val route: ConnectionRoute = ConnectionRoute.LAN,
+) {
     init {
-        require(isLanAddress(address) && port in 1..65535 && hex64.matches(fingerprint))
+        require(isLanAddress(lan) && port in 1..65535 && hex64.matches(fingerprint))
+        require(route == ConnectionRoute.LAN || tailscale != null)
     }
+
+    val address: String get() = when (route) {
+        ConnectionRoute.LAN -> lan
+        ConnectionRoute.TAILSCALE -> requireNotNull(tailscale).address
+    }
+
+    fun matchesAddresses(ipAddresses: Collection<String>) =
+        lan in ipAddresses && (tailscale == null || tailscale.address in ipAddresses)
 
     fun accepts(
         peerAddress: String,
@@ -70,7 +104,7 @@ internal data class Endpoint(val address: String, val port: Int, val fingerprint
         notBefore: Long,
         notAfter: Long,
         now: Long,
-    ): Boolean = peerAddress == address && address in ipAddresses &&
+    ): Boolean = peerAddress == address && matchesAddresses(ipAddresses) &&
         fingerprint == leafSha256 && now in notBefore..notAfter
 }
 
@@ -83,16 +117,17 @@ internal class Offer(
     val fingerprint: String,
     val offer: Secret,
     val expiresAt: Long,
+    val tailscale: Tunnel? = null,
 ) {
     @kotlinx.serialization.Transient
-    val endpoint = Endpoint(address, port, fingerprint)
+    val endpoint = Endpoint(address, port, fingerprint, tailscale)
     init {
         require(version == 1)
     }
 }
 
 @Serializable
-internal class PairInput(val offer: Secret, val device: String) {
+internal class PairInput(val offer: Secret, val device: String, val tailscale: Tunnel? = null) {
     init { require(device.isNotBlank() && device.encodeToByteArray().size <= 64) }
 }
 

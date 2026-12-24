@@ -106,7 +106,8 @@ internal fun <T : Any> Reply<T>.value(): T = data ?: throw Rejected(error ?: Fai
 internal class MobileState(private val platform: MobilePlatform) {
     private var phone by mutableStateOf<PhoneState?>(null)
     private var session: CoroutineScope? = null
-    private var enrollment by mutableStateOf<Pair<Offer, Pending>?>(null)
+    private class Enrollment(val endpoint: Endpoint, val host: Identity, val pending: Pending)
+    private var enrollment by mutableStateOf<Enrollment?>(null)
     private var statusIndex = 0
     private var revision by mutableStateOf(0L)
     private var selected by mutableStateOf(Selection())
@@ -203,8 +204,8 @@ internal class MobileState(private val platform: MobilePlatform) {
 
     val ready get() = phone != null
     val endpoint get() = phone?.pairing?.endpoint
-    val pending get() = enrollment?.second?.comparison
-    val pendingAddress get() = enrollment?.first?.address
+    val pending get() = enrollment?.pending?.comparison
+    val pendingAddress get() = enrollment?.endpoint?.address
     val unresolved get() = phone?.unresolved.orEmpty()
     val snapshot get() = last?.takeIf { it.selection == selected }
     val online get() = platform.foreground.value && connected && snapshot?.current(selected) == true
@@ -312,7 +313,7 @@ internal class MobileState(private val platform: MobilePlatform) {
             } catch (_: Exception) {
                 currentCoroutineContext().ensureActive()
                 invalidate()
-                error = "Could not verify the Mac. Check Wi-Fi and local network access. Keep the Mac awake and refresh."
+                error = "Could not verify the Mac. Check Wi-Fi or Tailscale and keep the Mac awake. If the service restarted, pair again."
             } finally {
                 busy = false
             }
@@ -347,7 +348,7 @@ internal class MobileState(private val platform: MobilePlatform) {
     }
 
     private suspend fun update() {
-        enrollment?.let { (offer, exchange) -> claim(offer, exchange) }
+        enrollment?.let { claim(it) }
         withMac { client, pair ->
             val keys = unresolved.filter { it.belongsTo(pair) }
             if (keys.isNotEmpty()) {
@@ -457,6 +458,15 @@ internal class MobileState(private val platform: MobilePlatform) {
         }
     }
 
+    fun switchRoute(expected: Endpoint, epoch: Long, route: ConnectionRoute) = runOnce {
+        if (screen != Screen.MAC || epoch != revision || endpoint != expected) return@runOnce
+        val next = stored.selectRoute(expected, route) ?: return@runOnce
+        reset(stored.pairing, null)
+        screen = Screen.MAC
+        save(next)
+        update()
+    }
+
     fun renewPairing() = runOnce {
         val baselines = stored.records.filter { it.kind == RecordKind.BASELINE }
         save(stored.disconnected().copy(records = baselines))
@@ -484,7 +494,7 @@ internal class MobileState(private val platform: MobilePlatform) {
         }
     }
 
-    fun pair(raw: String) = runOnce {
+    fun pair(raw: String, route: ConnectionRoute = ConnectionRoute.LAN) = runOnce {
         if (!ready || endpoint != null || pending != null) return@runOnce
         notice = null
         val offer = try {
@@ -493,9 +503,14 @@ internal class MobileState(private val platform: MobilePlatform) {
             error = "Invalid or expired code. Get a new code from Mobile access on your Mac."
             return@runOnce
         }
-        val client = MobileClient(checkNotNull(platform.transport), offer.endpoint, offer.host)
+        if (route == ConnectionRoute.TAILSCALE && offer.tailscale == null) {
+            error = "This code only allows Wi-Fi. Enable Tailscale on the Mac and get a new code."
+            return@runOnce
+        }
+        val selectedEndpoint = offer.endpoint.copy(route = route)
+        val client = MobileClient(checkNotNull(platform.transport), selectedEndpoint, offer.host)
         try {
-            enrollment = offer to client.pair(offer, "AgentPane phone").value()
+            enrollment = Enrollment(selectedEndpoint, offer.host, client.pair(offer, "AgentPane phone").value())
         } finally {
             client.close()
         }
@@ -509,7 +524,8 @@ internal class MobileState(private val platform: MobilePlatform) {
         }
     }
 
-    private suspend fun claim(offer: Offer, exchange: Pending) {
+    private suspend fun claim(offer: Enrollment) {
+        val exchange = offer.pending
         if (exchange.expiresAt <= nowMillis()) {
             enrollment = null
             throw Rejected(Failure.EXPIRED)

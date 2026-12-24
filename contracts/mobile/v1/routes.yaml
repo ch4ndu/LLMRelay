@@ -1,0 +1,36 @@
+version: 1
+configuration: |
+  LAN by default. The native Mac owner may add one Tunnel from the tunnels
+  list when enabling access. Check the exact Mac and phone addresses in
+  Tailscale. Both are distinct canonical IPv4 literals in 100.64.0.0/10.
+  An address alone proves neither routing nor VPN provider identity.
+  Bind each listener to its selected interface index and IPv4 on one port.
+  Require an active point-to-point utun, unique Mac source selected by the
+  route to the phone and that exact nonlocal phone peer on tunnel ingress.
+  LAN requires the selected private broadcast interface and a distinct
+  nonlocal private host on its subnet. Recheck peers and the Host header
+  against the accepting listener. Share connection limits and grant fences.
+  listening lists bound addresses. A tunnel that fails at setup is omitted
+  from the effective Config, certificate and Offer. LAN can still start.
+  Losing one link after setup closes that listener.
+  Stop and enable again to restore it. Losing both ends the pairing.
+enrollment: |
+  See routeOffer and routePair in examples.json. QR and manual codes match.
+  Omit tailscale for LAN-only access. Otherwise echo the exact configured
+  Tunnel when pairing over either link. Require one pinned leaf with both
+  Mac address IP SANs. Compare digits and approve one phone with one grant.
+  Revocation, expiry, restart and permissions apply across both links.
+selection: |
+  Start on Wi-Fi. The user can select Tailscale before requesting pairing
+  or later on the Mac screen. Keep that choice for background reads too.
+  A switch clears stale views and read bindings. Preserve secure settings
+  and unresolved IDs under the same grant. Only check outcomes. Never
+  resend, change routes automatically or fall back to a proxy or public URL.
+native: |
+  Check the selected literal, direct route and pin before HTTP. Android
+  uses the active network socket factory and checks the actual TLS socket.
+  Require VPN routing with the approved phone source for Tailscale.
+  On iPhone check the kernel-selected source on an active point-to-point
+  utun before sending and at TLS authentication. URLSession does not expose
+  socket binding or VPN provider identity. Cellular is allowed under VPN.
+  Direct iPhone Wi-Fi requires en0 without an active IPv4 VPN.

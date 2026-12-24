@@ -287,6 +287,18 @@ class ProtocolTest {
     }
 
     @Test
+    fun dualRoutePairEchoesTheConfiguredPhoneAndMac() {
+        val raw = examples.getValue("routeOffer").toString()
+        val offer = parseOffer(raw, 1)
+        assertEquals(ConnectionRoute.LAN, offer.endpoint.route)
+        assertEquals("100.64.1.2", offer.endpoint.copy(route = ConnectionRoute.TAILSCALE).address)
+        val input = PairInput(offer.offer, "AgentPane phone", offer.tailscale)
+        val request = Request(offer.host, input, null, 1)
+        assertEquals(examples.getValue("routePair"), requestJson.encodeToJsonElement(request))
+        assertFailsWith<IllegalArgumentException> { parseOffer(raw.replace("100.99.2.3", "100.64.1.2"), 1) }
+    }
+
+    @Test
     fun manualCodeRequiresCurrentOfferAndExactTransferFields() {
         val code = """
             {"version":1,"host":{"instance":"mac","boot":"boot-1"},
