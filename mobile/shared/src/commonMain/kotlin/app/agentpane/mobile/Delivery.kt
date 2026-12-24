@@ -64,6 +64,9 @@ internal fun DeliveryScreen(state: CompanionState) {
         item {
             Panel("GitHub delivery") {
                 Caption("Only accepted, verified work from a separate workspace can be sent. The Mac checks GitHub using its current account.")
+                if (CompanionFeature.MERGE in features) {
+                    Caption("Phone merge requires exactly WRITE access on GitHub. Accounts with MAINTAIN or ADMIN cannot merge from the phone.")
+                }
                 if (!state.online) Text("Reconnect to the Mac to check this task.")
                 features.forEach { choice ->
                     OutlinedButton(enabled = state.online && !state.busy, onClick = {
@@ -109,7 +112,7 @@ internal fun DeliveryScreen(state: CompanionState) {
                         value.base != value.currentBase -> Text("The target changed. Review a new result on the Mac.")
                         !value.available -> Text("The delivery record is missing, changed or unresolved. Check Mobile access on the Mac.")
                         value.step.feature != feature -> Text("This step needs ${value.step.feature.label}. Check that permission separately.")
-                        action == null -> Text("GitHub checks, reviews or branch rules prevent this step. Refresh after they change.")
+                        action == null -> Text("Check GitHub account access, checks, reviews and branch rules, then refresh.")
                         else -> {
                             Text(value.step.effect)
                             Button(enabled = state.canWrite, onClick = { confirm = true }) { Text(value.step.action) }

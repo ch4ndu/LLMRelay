@@ -280,20 +280,44 @@ internal class MobileState(private val platform: MobilePlatform) {
     internal fun perform(expected: CompanionBinding, block: suspend (CompanionClient) -> Unit): Boolean {
         if (!online || busy || session == null || binding != expected) return false
         runOnce {
-            withMac { client, _ ->
-                if (binding == expected) {
-                    try {
-                        block(CompanionClient(client))
-                    } catch (failure: Rejected) {
-                        // Do not repeat a rejected initial read on every queue refresh.
-                        route = null
-                        parent = null
-                        throw failure
-                    }
+            withMac { client, pair ->
+                performWithRefresh(expected, { read(client, pair) }) {
+                    block(CompanionClient(client))
                 }
             }
         }
         return true
+    }
+
+    internal suspend fun performWithRefresh(
+        expected: CompanionBinding,
+        refreshQueue: suspend () -> Unit,
+        request: suspend () -> Unit,
+    ) {
+        // Polling skips busy intervals. Keep the normal expiry boundary on both sides of the request.
+        var completed = false
+        try {
+            refreshQueue()
+            currentCoroutineContext().ensureActive()
+            if (!online || binding != expected) return
+            request()
+            completed = true
+            currentCoroutineContext().ensureActive()
+            if (ready && revision == expected.epoch) refreshQueue()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            if (failure !is Rejected) currentCoroutineContext().ensureActive()
+            // Recreating an initial-load screen on the next poll would repeat the failed request.
+            route = null
+            parent = null
+            if (!completed || failure is StorageFailure ||
+                (failure is Rejected && failure.failure == Failure.REVOKED)) throw failure
+            // A failed follow-up read says nothing about the operation's recorded outcome.
+            invalidate()
+            last = null
+            error = "Could not refresh the task list. Refresh to check the latest activity."
+        }
     }
 
     var screen by mutableStateOf(Screen.QUEUE)

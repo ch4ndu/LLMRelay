@@ -89,12 +89,15 @@ task-specific actions.
   On the Mac, use a standard checkout with a matching GitHub origin and
   an authenticated GitHub CLI. Select a normally accepted, independently
   verified isolated TRIP result. The original checkout and default branch
-  must still match its base. Only small text results qualify, up to 16
-  changed files and 32 KiB of before and after content. Check the account,
+  must still match its base. The saved manifest must cover the base and
+  fit within 256 entries and 4 MiB. Only small text results qualify, up to
+  16 changed files and 32 KiB of before and after content. Check the account,
   destination, checks and changes before each remote action. Create the
   branch, publish one accepted commit and open the pull request separately.
-  Review on GitHub. Merge requires approval, a clean PR with green checks
-  and a separate confirmation. The target can still move after the final
+  Review on GitHub. Phone merge requires exactly the GitHub `WRITE` role,
+  approval, a clean PR with green checks and a separate confirmation.
+  Accounts with `MAINTAIN` or `ADMIN` can publish but must merge elsewhere.
+  The target can still move after the final
   check. After an uncertain result use **Check outcome** on the Mac.
   If the result cannot be confirmed, the repository stays blocked.
 

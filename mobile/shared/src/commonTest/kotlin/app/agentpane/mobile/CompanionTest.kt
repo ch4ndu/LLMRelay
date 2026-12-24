@@ -6,6 +6,8 @@ import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlin.time.Duration.Companion.seconds
+import kotlin.time.TestTimeSource
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -22,6 +24,81 @@ class CompanionTest {
         Grant(GrantId("phone"), Secret("b".repeat(64)), names),
     )
     private val key = CompanionKey("43ed91db-59a6-429f-805e-60660d35bcfe", project, CompanionTarget.Project, CompanionFeature.CHAT)
+
+    @Test
+    @OptIn(ExperimentalCoroutinesApi::class)
+    fun slowCompanionRequestKeepsTheEditorAcrossSkippedPollsButNotARealGap() {
+        val clock = TestTimeSource()
+        val platform = object : MobilePlatform() {}
+        platform.setForeground(true)
+        val owner = MobileState(platform)
+        val features = listOf("monitor", "draft")
+        val grant = Grant(pair.grant.grant, pair.grant.credential, features)
+        owner.restore(PhoneState(Pairing(pair.endpoint, host, grant)))
+        val page = Page(features, listOf(Project(project, "Shared")), 0, 0, 0, emptyList())
+        fun poll() {
+            val snapshot = Snapshot(Selection(), page, null, Feature.supported(features), clock.markNow())
+            owner.acceptRead(owner.beginRead(), snapshot)
+        }
+        poll()
+        owner.open(CompanionRoute(Destination.DELEGATION, project))
+        val editor = CompanionState(owner, checkNotNull(owner.binding))
+        editor.idea = "Still typing"
+        var result: Projection<String>? = null
+        clock += 4.seconds
+        CoroutineScope(Dispatchers.Unconfined).async {
+            owner.performWithRefresh(editor.binding, { poll() }) {
+                clock += 8.seconds
+                assertTrue(editor.online)
+                result = Projection(project, editor.route.target, CompanionFeature.DRAFT, 1, 1, "Preview", editor.binding)
+            }
+            // Polls at 5 and 10 seconds were skipped while busy.
+            clock += 3.seconds
+            poll()
+            assertEquals(editor.binding, owner.binding)
+            assertEquals("Preview", result?.takeIf { it.binding == owner.binding }?.value)
+            assertEquals("Still typing", editor.idea)
+
+            owner.performWithRefresh(editor.binding, {
+                clock += 10.seconds
+                poll()
+            }) { error("An expired review must not send") }
+            assertFalse(editor.current)
+            assertFalse(editor.canWrite)
+            assertNull(result?.takeIf { it.binding == owner.binding })
+            assertEquals("", editor.idea)
+        }.getCompleted()
+    }
+
+    @Test
+    @OptIn(ExperimentalCoroutinesApi::class)
+    fun failedFollowUpReadKeepsTheReceiptAndStopsAutomaticReload() {
+        val platform = object : MobilePlatform() {}
+        platform.setForeground(true)
+        val owner = MobileState(platform)
+        val features = listOf("monitor", "chat")
+        val grant = Grant(pair.grant.grant, pair.grant.credential, features)
+        val pending = SavedOperation(host, grant.grant, key, Outcome.PENDING)
+        owner.restore(PhoneState(Pairing(pair.endpoint, host, grant), requests = listOf(pending)))
+        val page = Page(features, listOf(Project(project, "Shared")), 0, 0, 0, emptyList())
+        val snapshot = Snapshot(Selection(), page, null, Feature.supported(features))
+        owner.acceptRead(owner.beginRead(), snapshot)
+        owner.open(CompanionRoute(Destination.CONVERSATION, project))
+        var reads = 0
+        CoroutineScope(Dispatchers.Unconfined).async {
+            owner.performWithRefresh(checkNotNull(owner.binding), {
+                if (++reads == 2) throw Rejected(Failure.UNKNOWN)
+                owner.acceptRead(owner.beginRead(), snapshot)
+            }) {
+                owner.recordCompanion(pending, CompanionReceipt(key, Outcome.PENDING))
+            }
+        }.getCompleted()
+        assertEquals(2, reads)
+        assertEquals(pending.label(), owner.notice)
+        assertEquals(pending, owner.requests.single())
+        assertFalse(owner.online)
+        assertNull(owner.destination)
+    }
 
     @Test
     fun foregroundRouteIsBoundToTheCurrentGrantAndSubscription() {
