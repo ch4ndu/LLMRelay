@@ -1,0 +1,105 @@
+version: 1
+route: POST /mobile/v1/companion
+access: |
+  Read only. Require monitor and history for this exact project, host, boot and grant.
+  Use the companion.yaml envelope and project target even for a single task.
+  The Mac checks visible tasks before paging. No workflow action or desktop review
+  marker is read or written. Use InboxScreen(state) for Destination.INBOX.
+inputExample: |
+  {"mode":"read","project":"project","target":{"kind":"project"},"body":{"feature":"history","payload":{"kind":"count"}}}
+projectionExample: |
+  {"project":"project","target":{"kind":"project"},"feature":"history","projectVersion":1,"version":1,"value":{"count":0,"episodes":[]}}
+payloads:
+  count: '{"kind":"count"}'
+  tasks: '{"kind":"tasks","offset":0,"boundary":""}'
+  projectJournal: '{"kind":"journal","filter":{"kind":"project"},"offset":0,"boundary":""}'
+  taskJournal: '{"kind":"journal","filter":{"kind":"task","task":"task"},"offset":0,"boundary":""}'
+  check: '{"kind":"check","task":"task"}'
+valueExamples:
+  count: '{"count":1,"episodes":["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]}'
+  check: '{"visible":true,"episode":null}'
+  tasks: |
+    {"boundary":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","total":1,"offset":0,"gap":false,"rows":[{"task":"task","title":"Review","updated":1767225600000,"completed":false,"attempts":1,"wait":"CLEAR","since":null,"episode":null,"key":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","revision":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc","work":"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd","gap":false}]}
+  journal: |
+    {"boundary":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","total":1,"offset":0,"gap":false,"rows":[{"task":null,"title":"Project","at":1767225600000,"outcome":"Paused"}]}
+paging: |
+  Pages contain up to 30 rows. Send the number loaded and echo the first boundary.
+  Boundary is a SHA-256 fingerprint of the scoped projected rows and gap flag.
+  REPLACED requires a fresh first page. Do not splice a different result into a list.
+  Times are epoch milliseconds. Journal rows are newest first, up to 2,000 per
+  selection with gap on truncation. Older records may lack exact ownership.
+  Show only fixed outcomes, no raw audit detail. Use a typed project or task filter.
+  An unavailable check returns visible false and null episode. Never open that task.
+tasks: |
+  One row per visible task, in priority order PERMISSION, QUESTION, PLAN, CHANGES,
+  REVIEW, RECOVERY, WATCH, PAUSED, BLOCKED, CLEAR then newest update and task ID.
+  Since is null for unknown wait start. Completed means task lifecycle done.
+  Attempted means an eligible attempt exists, not proof of provider execution.
+  Task revision covers version, timestamp, lifecycle, attention, ending and episode.
+  Work fingerprints include eligible attempt IDs, lineage, times, status, phase,
+  plan, candidate, acceptance and last consumed report identity. More than 128
+  attempts returns 129 as a lower bound and marks a comparison gap. More than
+  1,000 visible tasks or exceeding the
+  task scan budget refuses the read. Never present an incomplete count as zero.
+baseline: |
+  Explicit Mark reviewed stores only encrypted BASELINE via CompanionState.store
+  after the full task list loads. Scope by instance and project. A renewed grant
+  requires a live project read and Compare with my earlier pairing. No silent import.
+  Store checked, partial and marks mapping 32 hex digits of task fingerprint to
+  32 hex digits each of task revision and work, three decimal digits for the
+  attempt count and a completion flag. Preserve
+  at most 150 complete marks within 16 KiB. Untracked tasks in a partial baseline,
+  missing tasks and incomplete histories need visible gaps. No phone task feed.
+alerts:
+  enabledExample: '{"preview":false,"quiet":true,"start":1320,"end":420,"version":1}'
+  settings: |
+    One encrypted ALERTS record per instance, project and grant. Absence means
+    disabled. Only use inboxSettings(raw) to accept canonical InboxAlerts v1.
+    Preview defaults off and reveals only count when enabled. Quiet defaults off.
+    Times are local wall-clock minutes 0 through 1439, start inclusive and end
+    exclusive, crossing midnight when start exceeds end. Equal endpoints invalid.
+  episode: |
+    Count returns unique 64 digit lowercase hex episodes, one per waiting task.
+    Identity hashes task, attempt, wait and its source such as the permission,
+    report, session epoch, recovery or recorded transition. An unknown source
+    can coalesce repeated waits until a confirmed clear. A repeated fetch or
+    unrelated title edit should not alert again. Scope seen sets to the exact
+    subscription and serialize foreground and scheduled checks. Retain only
+    active episodes. A quiet or denied check must not consume a new episode.
+    Cache no task text. Never publish episode IDs to widgets or notifications.
+  bridge: |
+    Implement InboxNotifications (extends NotificationBridge) on both platforms.
+    permission() returns InboxPermission.UNKNOWN, ASK, ALLOWED or DENIED without
+    prompting. enable() requests system permission from a user tap and schedules
+    refresh. Return true only when allowed. settingsChanged() must be idempotent.
+    It runs when Inbox opens and after settings change. Reconcile all current
+    subscriptions, remove disabled projects and their notifications, preserve
+    others, cancel work if empty, refresh when enabled. Also reconcile on app
+    foreground and worker entry. clear() cancels all work and clears all caches.
+    A permission dialog can interrupt foreground ownership. Never apply an old
+    callback to another binding. Return to Alerts and enable again if needed.
+  sampleKotlin: |
+    // Inside serialized native work, using androidBackground(context) or iosBackground().
+    val settings = inboxSettings(subscription.settings) ?: return
+    val result = reader.inboxCount(subscription)
+    val checked = nowMillis()
+    val permission = bridge.permission()
+    if (subscription !in reader.subscriptions()) return
+    val next = result.presentation(settings, permission, localMinute, seen)
+    // Post next.message only if non-null. Commit next.seen only after a
+    // successful post or a silent check. Recheck subscription before publishing.
+    val widget = inboxWidgetCount(result.count, checked, nowMillis())
+  failures: |
+    inboxCount calls BackgroundReader.history(subscription, inboxCountPayload()).
+    Handle Rejected(REVOKED) with clear(). Never substitute an old grant or
+    lower storage protection. Defer while locked. On a failed read show unavailable
+    or an unexpired last confirmed widget with its timestamp. Do not advance seen
+    or last checked. Preserve coroutine cancellation. Delivery is best effort.
+  widgetAndTaps: |
+    Share only count and last confirmed epoch milliseconds. Expire after
+    INBOX_WIDGET_TTL_MS (30 minutes), including clock rollback. If combining
+    projects use only a fully confirmed set and its oldest check time. Use a
+    generic launcher by default on iPhone, no App Group required. For either tap
+    call platform.openInbox(). Integration refreshes live access, selects the
+    authorized project or asks for a project, then opens a new INBOX binding.
+    Read current tasks before showing them. A tap conveys no task or write intent.
