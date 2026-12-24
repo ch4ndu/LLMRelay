@@ -6,7 +6,8 @@ struct WatchBinding: Equatable {
     let identity: DesktopIdentity
     let binding: J
     let interactive: Bool
-    let manager: Bool
+    private let taskID, attemptID, provider, role, folder: String
+    var manager: Bool { role == "manager" }
     var sessionID: String { binding["session_id"].text }
     var epoch: String { binding["transcript_epoch"].text }
 
@@ -23,32 +24,50 @@ struct WatchBinding: Equatable {
         binding = ["session_id": session["id"], "role_generation_id": session["role_generation_id"],
                    "transcript_epoch": session["transcript_epoch"], "process": process]
         interactive = session["terminal_input_supported"].flag
-        manager = session["role"] == "manager"
+        taskID = session["task_id"].text
+        attemptID = session["attempt_id"].text
+        provider = session["provider"].text
+        role = session["role"].text
+        folder = session["launch"]["cwd"].text
     }
 }
 
-// One serial connection per visible run. A failed exchange closes the socket;
+// One serial connection per watched run. A failed exchange closes the socket;
 // a keypress with an uncertain outcome must never be retried.
 private final class WatchSocket: @unchecked Sendable {
     private let queue = DispatchQueue(label: "app.taskdeck.terminal", qos: .userInitiated)
     private var fd: Int32 = -1
+    private let lock = NSLock()
     private var closed = false
 
     deinit { if fd >= 0 { Darwin.close(fd) } }
 
     func close() {
+        // Cancel queued input immediately, even while the socket waits for a reply.
+        markClosed()
         queue.async { self.disconnect() }
     }
 
-    private func disconnect() {
+    private var isClosed: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return closed
+    }
+
+    private func markClosed() {
+        lock.lock()
         closed = true
+        lock.unlock()
+    }
+
+    private func disconnect() {
+        markClosed()
         if fd >= 0 { Darwin.close(fd); fd = -1 }
     }
 
     func submit(_ commands: [J], complete: @escaping @MainActor @Sendable (Result<J, Error>) -> Void) {
         queue.async {
             do {
-                guard !self.closed else { throw DesktopError.unavailable }
                 var result = J.null
                 for command in commands {
                     let reply = try self.exchange(command)
@@ -70,12 +89,13 @@ private final class WatchSocket: @unchecked Sendable {
     func connect(_ identity: DesktopIdentity, complete: @escaping @MainActor @Sendable (Bool) -> Void) {
         queue.async {
             do {
-                guard !self.closed, self.fd == -1 else { throw DesktopError.unavailable }
+                guard !self.isClosed, self.fd == -1 else { throw DesktopError.unavailable }
                 try self.openSocket(identity.instanceKey)
-                let hello = try self.exchange(["kind": "hello", "generation": 2, "client_kind": "attachment",
+                let generation: J = 3
+                let hello = try self.exchange(["kind": "hello", "generation": generation, "client_kind": "attachment",
                                                "required_features": ["control_requests_v1", "attachment_v1"]])
                 let info = hello["descriptor"]
-                guard hello["ok"].flag, info["generation"] == 2, !info["instance_id"].text.isEmpty,
+                guard hello["ok"].flag, info["generation"] == generation, !info["instance_id"].text.isEmpty,
                       !info["server_version"].text.isEmpty,
                       info["supported_features"].items.contains("control_requests_v1"),
                       info["supported_features"].items.contains("attachment_v1"),
@@ -131,6 +151,7 @@ private final class WatchSocket: @unchecked Sendable {
             guard let base = bytes.baseAddress else { throw DesktopError.invalid }
             var start = 0
             while start < bytes.count {
+                guard !isClosed else { throw DesktopError.unavailable }
                 let sent = Darwin.send(fd, base.advanced(by: start), bytes.count - start, 0)
                 if sent < 0 && errno == EINTR { continue }
                 guard sent > 0 else { throw DesktopError.unavailable }
@@ -186,9 +207,13 @@ final class WatchTerminal: ObservableObject {
     enum Mode { case opening, watching, occupied, taking, typing, returning, failed }
     @Published private(set) var mode = Mode.opening
     @Published private(set) var notice = ""
-    @Published private(set) var revision = 0
+    private(set) var revision = 0
+    fileprivate weak var display: TerminalScroll?
+    fileprivate var viewport: (origin: NSPoint, following: Bool, discardedRows: Int)?
+    fileprivate var focusRequested = false
     let run: WatchBinding
     private weak var model: DesktopModel?
+    private let route: DesktopBinding
     private let keyboardProblem: @MainActor (WatchBinding, DesktopModel) async -> String?
     private var wire: WatchSocket?
     private var output = WatchOutput()
@@ -198,12 +223,16 @@ final class WatchTerminal: ObservableObject {
     private let owner = UUID().uuidString
     var screen: TerminalScreen { output.screen }
     var ownsKeyboard: Bool { model?.terminalOwner == owner }
-    var canTake: Bool { run.interactive && (mode == .watching || mode == .occupied) && model?.terminalOwner == "" }
+    var canTake: Bool {
+        guard let model, model.terminalOwner.isEmpty, !model.busy, model.confirmation == nil else { return false }
+        return (mode == .watching || mode == .occupied) && currentRun && inputAvailable
+    }
 
     init(_ run: WatchBinding, model: DesktopModel,
          keyboardProblem: @escaping @MainActor (WatchBinding, DesktopModel) async -> String?) {
         self.run = run
         self.model = model
+        route = model.preparationRoute
         self.keyboardProblem = keyboardProblem
     }
 
@@ -212,18 +241,17 @@ final class WatchTerminal: ObservableObject {
          "seconds": 30, "view_only": .bool(!control), "takeover": false, "expected_binding": run.binding]
     }
 
-    private var currentRun: Bool {
-        guard let model, model.page == .sessions, !model.readOnly, !model.watchInvalidated,
-              model.sessionTab == nil || model.sessionTab == 0,
-              model.target["kind"] != "permission_request",
-              !model.sessionID.isEmpty || !model.taskID.isEmpty,
-              model.sessionID.isEmpty || model.sessionID == run.sessionID,
-              model.requestedWatch == nil || model.requestedWatch == run else { return false }
+    var currentRun: Bool {
+        guard let model, model.preparationRoute == route else { return false }
         let scope = SessionScope(model)
         let agent = scope.agent(model.state.row("active_sessions", run.sessionID))
-        return scope.current && agent.live &&
-            scope.includes(agent) &&
-            WatchBinding(identity: model.identity, directory: model.managedDataDirectory, session: agent.session) == run
+        return scope.watchBinding(for: agent) == run
+    }
+
+    private var inputAvailable: Bool {
+        guard run.interactive, let model else { return false }
+        let session = model.state.row("active_sessions", run.sessionID)
+        return session.promptMatchesCurrentRun && model.state.terminalPermission(for: session) == nil
     }
 
     func start() {
@@ -249,13 +277,14 @@ final class WatchTerminal: ObservableObject {
     func stop() {
         wire?.close()
         wire = nil
+        focusRequested = false
         if model?.terminalOwner == owner { model?.terminalOwner = "" }
         sending = 0
+        mode = .failed
     }
 
     private func fail(_ text: String) {
         stop()
-        mode = .failed
         notice = text
     }
 
@@ -263,6 +292,7 @@ final class WatchTerminal: ObservableObject {
         guard let client = wire else { return }
         client.submit(commands) { [weak self] response in
             guard let self, self.wire === client else { return }
+            guard self.currentRun else { self.stop(); return }
             do { try success(response.get()) }
             catch {
                 if self.mode == .returning {
@@ -277,7 +307,12 @@ final class WatchTerminal: ObservableObject {
     }
 
     private func poll() {
-        guard let client = wire else { return }
+        guard let client = wire, mode != .returning else { return }
+        guard currentRun else { stop(); return }
+        if (mode == .taking || mode == .typing) && !ownsKeyboard {
+            fail("Keyboard control changed. Reconnect to watch this session.")
+            return
+        }
         if mode == .typing && ProcessInfo.processInfo.systemUptime >= nextRenewal {
             nextRenewal = ProcessInfo.processInfo.systemUptime + 10
             send([["kind": "attachment_renew", "seconds": 30]]) { reply in
@@ -286,8 +321,10 @@ final class WatchTerminal: ObservableObject {
         }
         send([["kind": "attachment_transcript", "after_epoch": .string(run.epoch),
                "after_sequence": .int(output.sequence), "limit_bytes": 65536]]) { page in
+            let gap = self.screen.hasGap
             try self.output.receive(page, epoch: self.run.epoch)
-            if !page["frames"].items.isEmpty { self.revision &+= 1 }
+            if gap != self.screen.hasGap { self.objectWillChange.send() }
+            if !page["frames"].items.isEmpty { self.invalidateDisplay() }
             let delay = page["has_more"].flag ? 0 : self.mode == .typing ? 50 : 300
             DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(delay)) { [weak self] in
                 guard let self, self.wire === client else { return }
@@ -297,15 +334,15 @@ final class WatchTerminal: ObservableObject {
     }
 
     func take() {
-        guard canTake, currentRun, let client = wire, let model,
-              !model.busy, model.confirmation == nil else { return }
+        guard canTake, let client = wire, let model else { return }
         model.terminalOwner = owner
         mode = .taking
         notice = ""
         Task {
             let problem = await keyboardProblem(run, model)
-            guard wire === client, model.terminalOwner == owner else { return }
-            guard problem == nil, currentRun,
+            guard wire === client else { return }
+            guard ownsKeyboard else { fail("Keyboard control changed. Reconnect to watch this session."); return }
+            guard problem == nil, currentRun, inputAvailable,
                   !model.busy, model.confirmation == nil else {
                 model.terminalOwner = ""
                 notice = problem ?? "The session changed. Check again before taking the keyboard."
@@ -318,9 +355,12 @@ final class WatchTerminal: ObservableObject {
 
     private func requestKeyboard(_ model: DesktopModel) {
         send([["kind": "attachment_detach", "return_keyboard": false], attach(true)]) { reply in
-            guard self.currentRun else { throw DesktopError.stale }
+            guard self.mode == .taking, self.ownsKeyboard, self.inputAvailable, !model.busy, model.confirmation == nil else {
+                throw DesktopError.stale
+            }
             if reply["mode"] == "owner", reply["takeover"] == false {
                 self.nextRenewal = ProcessInfo.processInfo.systemUptime + 10
+                self.focusRequested = true
                 self.mode = .typing
                 self.resize(self.size, force: true)
             } else {
@@ -335,8 +375,10 @@ final class WatchTerminal: ObservableObject {
     }
 
     func handBack() {
-        guard mode == .typing, model?.terminalOwner == owner else { return }
+        guard mode == .typing, ownsKeyboard else { return }
+        guard currentRun else { stop(); return }
         mode = .returning
+        focusRequested = false
         send([["kind": "attachment_detach", "return_keyboard": true]]) { _ in
             self.stop()
             self.start()
@@ -348,17 +390,26 @@ final class WatchTerminal: ObservableObject {
         let value = (columns: max(20, min(360, dimensions.columns)), rows: max(10, min(120, dimensions.rows)))
         guard force || size != value else { return }
         size = value
-        guard mode == .typing && model?.terminalOwner == owner else { return }
+        guard mode == .typing, ownsKeyboard, currentRun else { return }
         send([["kind": "attachment_resize", "cols": .int(Int64(size.columns)), "rows": .int(Int64(size.rows))]]) { reply in
             guard reply["cols"].number == Int64(value.columns), reply["rows"].number == Int64(value.rows)
             else { throw DesktopError.invalid }
             self.output.resize(value)
-            self.revision &+= 1
+            self.invalidateDisplay()
         }
     }
 
+    private func invalidateDisplay() {
+        revision &+= 1
+        display?.needsDisplay = true
+    }
+
     func type(_ input: String) {
-        guard mode == .typing, model?.terminalOwner == owner, currentRun, !input.isEmpty else { return }
+        guard mode == .typing, ownsKeyboard, currentRun, !input.isEmpty else { return }
+        guard inputAvailable else {
+            notice = "Choose Finish typing and review the current request before sending more input."
+            return
+        }
         let bytes = Data(input.utf8)
         guard bytes.count <= 65536 else { notice = "Paste a smaller section at a time."; return }
         guard sending + bytes.count <= 128 * 1024 else { notice = "Wait for the prompt. Check what the agent received before sending more."; return }
@@ -403,25 +454,58 @@ struct WatchTerminalView: NSViewRepresentable {
         text.textContainer?.lineFragmentPadding = 0
         text.textContainerInset = NSSize(width: 10, height: 8)
         text.maxSize = NSSize(width: 100_000, height: 10_000_000)
-        text.terminal = terminal
         scroll.documentView = text
         return scroll
     }
 
     func updateNSView(_ scroll: NSScrollView, context: Context) {
-        guard let text = scroll.documentView as? TerminalText else { return }
+        guard let scroll = scroll as? TerminalScroll, let text = scroll.documentView as? TerminalText else { return }
+        if terminal.display !== scroll {
+            (terminal.display?.documentView as? TerminalText)?.saveViewport()
+            terminal.display = scroll
+        }
         text.terminal = terminal
-        text.update(terminal)
+        scroll.needsDisplay = true
     }
 
     static func dismantleNSView(_ nsView: NSScrollView, coordinator: ()) {
-        (nsView.documentView as? TerminalText)?.terminal = nil
+        guard let text = nsView.documentView as? TerminalText else { return }
+        if let terminal = text.terminal, terminal.display === nsView {
+            text.saveViewport()
+            terminal.display = nil
+        }
+        text.terminal = nil
     }
 }
 
 private final class TerminalScroll: NSScrollView {
     private var last = NSSize.zero
     private var deferred: DispatchWorkItem?
+
+    // Transcript processing continues for hidden panes. Only build attributed text on display.
+    override func viewWillDraw() {
+        if !visibleRect.isEmpty, let text = documentView as? TerminalText,
+           let terminal = text.terminal, terminal.display === self {
+            text.update(terminal)
+        }
+        super.viewWillDraw()
+    }
+
+    override func scrollWheel(with event: NSEvent) {
+        let page: NSResponder? = superview?.enclosingScrollView ?? nextResponder
+        guard let text = documentView as? TerminalText, text.clickedForScrolling,
+              window?.firstResponder === text else {
+            page?.scrollWheel(with: event)
+            return
+        }
+        let viewport = contentView.bounds
+        let vertical = abs(event.scrollingDeltaY) > abs(event.scrollingDeltaX)
+        if vertical && (event.scrollingDeltaY > 0 ? viewport.minY <= 0 : viewport.maxY >= text.bounds.maxY) {
+            page?.scrollWheel(with: event)
+        } else {
+            super.scrollWheel(with: event)
+        }
+    }
 
     override func layout() {
         super.layout()
@@ -430,7 +514,7 @@ private final class TerminalScroll: NSScrollView {
         last = size
         deferred?.cancel()
         let work = DispatchWorkItem { [weak self] in
-            guard let text = self?.documentView as? TerminalText else { return }
+            guard let self, let text = self.documentView as? TerminalText, text.terminal?.display === self else { return }
             let font = TerminalText.fontRegular
             let height = text.layoutManager?.defaultLineHeight(for: font) ?? 16
             let width = ("M" as NSString).size(withAttributes: [.font: font]).width
@@ -448,9 +532,19 @@ private final class TerminalText: NSTextView {
         0x373d47, 0xe66b6b, 0x8bddaf, 0xe9c876, 0x7baeed, 0xc397e6, 0x77d4d1, 0xced2da,
         0x888f9b, 0xff9292, 0x9eefb7, 0xffd580, 0x9acfff, 0xdbb8ff, 0x95f2ed, 0xffffff
     ]
-    weak var terminal: WatchTerminal?
+    weak var terminal: WatchTerminal? {
+        didSet {
+            guard oldValue !== terminal else { return }
+            revision = -1
+            typing = false
+            clickedForScrolling = false
+            if oldValue != nil { string = "" }
+        }
+    }
     private var revision = -1
     private var typing = false
+    private var discardedRows = 0
+    private(set) var clickedForScrolling = false
 
     private func color(_ index: Int) -> NSColor {
         let rgb: Int
@@ -464,15 +558,28 @@ private final class TerminalText: NSTextView {
                        blue: CGFloat(rgb & 255) / 255, alpha: 1)
     }
 
+    func saveViewport() {
+        guard revision >= 0, let viewport = enclosingScrollView?.contentView.bounds else { return }
+        let following = viewport.maxY + 20 >= bounds.maxY && selectedRange().length == 0
+        terminal?.viewport = (viewport.origin, following, discardedRows)
+    }
+
     func update(_ source: WatchTerminal) {
-        let owner = source.mode == .typing
+        let owner = source.mode == .typing && source.ownsKeyboard
         guard revision != source.revision || typing != owner else { return }
-        let focus = owner && !typing
-        let follow = focus || revision < 0 || (visibleRect.maxY + 20 >= bounds.maxY && selectedRange().length == 0)
+        saveViewport()
+        let focus = owner && source.focusRequested
+        let viewport = source.viewport
+        let follow = focus || viewport?.following != false
+        var position = viewport?.origin ?? .zero
+        discardedRows = source.screen.discardedRows
+        let removed = max(0, discardedRows - (viewport?.discardedRows ?? 0))
+        if removed > 0, let layoutManager {
+            position.y = max(0, position.y - CGFloat(removed) * layoutManager.defaultLineHeight(for: Self.fontRegular))
+        }
         revision = source.revision
         typing = owner
         let selection = selectedRange()
-        let position = visibleRect.origin
         let rendered = NSMutableAttributedString()
         source.screen.render(cursor: owner) { text, style in
             let fg = style.foreground.map(color) ?? NSColor(white: 0.86, alpha: 1)
@@ -484,38 +591,57 @@ private final class TerminalText: NSTextView {
             ]))
         }
         textStorage?.setAttributedString(rendered)
-        if selection.length > 0 && NSMaxRange(selection) <= rendered.length { setSelectedRange(selection) }
-        if follow {
-            if let container = textContainer { layoutManager?.ensureLayout(for: container) }
-            scroll(NSPoint(x: 0, y: max(0, bounds.height - visibleRect.height)))
-        } else { scroll(position) }
-        if focus && window?.isKeyWindow == true { window?.makeFirstResponder(self) }
+        if removed == 0, selection.length > 0, NSMaxRange(selection) <= rendered.length { setSelectedRange(selection) }
+        if let container = textContainer { layoutManager?.ensureLayout(for: container) }
+        if follow, let viewport = enclosingScrollView?.contentView.bounds {
+            position.y = max(0, bounds.height - viewport.height)
+        }
+        scroll(position)
+        if focus {
+            source.focusRequested = false
+            if window?.isKeyWindow == true { window?.makeFirstResponder(self) }
+        }
     }
 
     override func mouseDown(with event: NSEvent) {
-        if terminal?.run.manager == true, terminal?.canTake == true { terminal?.take() }
+        clickedForScrolling = true
         super.mouseDown(with: event)
     }
 
+    override func resignFirstResponder() -> Bool {
+        guard super.resignFirstResponder() else { return false }
+        clickedForScrolling = false
+        return true
+    }
+
     private var focused: Bool {
-        typing && window?.isKeyWindow == true && window?.firstResponder === self
+        typing && terminal?.mode == .typing && terminal?.ownsKeyboard == true
+            && terminal?.display === enclosingScrollView && window?.isKeyWindow == true
+            && window?.firstResponder === self && !visibleRect.isEmpty
     }
 
     override func paste(_ sender: Any?) {
-        guard focused, let string = NSPasteboard.general.string(forType: .string) else { return }
-        terminal?.paste(string)
+        guard focused, let terminal, terminal.currentRun,
+              let string = NSPasteboard.general.string(forType: .string) else { return }
+        terminal.paste(string)
     }
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
-        if focused, event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command,
-           event.charactersIgnoringModifiers == "v" {
-            paste(nil)
-            return true
+        if focused, event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command {
+            switch event.charactersIgnoringModifiers {
+            case "v": paste(nil); return true
+            case ".": terminal?.handBack(); return true
+            default: break
+            }
         }
         return super.performKeyEquivalent(with: event)
     }
 
     override func keyDown(with event: NSEvent) {
+        if !typing && event.keyCode == 53 {
+            window?.makeFirstResponder(nil)
+            return
+        }
         guard focused, let terminal, !event.modifierFlags.contains(.command) else {
             super.keyDown(with: event)
             return

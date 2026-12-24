@@ -116,11 +116,15 @@ struct DecisionContext {
     let state, task, project, attempt, target: J
     let identity: DesktopIdentity?
     private let sessionID: String
+    private let queueFocus: QueueFocus?
+    let attentionID: String?
 
     init(_ model: DesktopModel, page: DesktopPage = .decisions) {
         self.model = model
         self.page = page
         sessionID = model.sessionID
+        queueFocus = model.queueFocus
+        attentionID = model.targetAttentionID
         state = model.state
         task = model.task
         project = model.project
@@ -149,7 +153,12 @@ struct DecisionContext {
         return teamAccess.applies(to: task, project: project) ||
             unfinishedTeamSetup(task: task, project: project, decision: decision)
     }
-    var setupHint: String { teamAccess.blocked ? teamAccess.hint : teamSetupHint }
+    var setupHint: String {
+        if !teamAccess.folderChanged, !single, !main, project.hasLocalTeamChecks {
+            return "The project has local checks on file. Choose Prepare and queue in Task settings to check this task’s roles."
+        }
+        return teamAccess.blocked ? teamAccess.hint : teamSetupHint
+    }
     var beforeStart: Bool { attempt.id.isEmpty && ["backlog", "ready"].contains(task["lifecycle"].text) }
 
     var openTask: some View {
@@ -185,6 +194,7 @@ struct DecisionContext {
         return phase == "awaiting_human_review" && !actions.contains { $0["kind"] == "migrate_attempt" }
     }
     var showsResultDecision: Bool {
+        if page == .inbox && queueFocus != nil { return false }
         guard live else { return false }
         if !single {
             return phase == "awaiting_human_review" && !actions.contains { $0["kind"] == "migrate_attempt" }
@@ -214,7 +224,8 @@ struct DecisionContext {
         return "Original folder · \(root.isEmpty ? project["repository_path"].text : root)\nWork can change existing uncommitted files."
     }
     var current: Bool {
-        model.page == page && model.sessionID == sessionID && identity != nil && model.identity == identity && model.target == target &&
+        model.page == page && model.sessionID == sessionID && model.targetAttentionID == attentionID &&
+            model.queueFocus == queueFocus && identity != nil && model.identity == identity && model.target == target &&
             model.taskID == task.id && model.projectID == project.id && model.state == state
     }
 
@@ -435,9 +446,15 @@ struct DecisionContext {
     var targetMatches: Bool {
         guard !target.isNull else { return true }
         guard target["task_id"] == task["id"], target["project_id"] == project["id"],
-              !attempt.id.isEmpty, target["attempt_id"] == attempt["id"],
-              state["attention"].items.contains(where: { $0["target"] == target }) else { return false }
+              state.offers(target, attentionID: attentionID) else { return false }
+        if target["kind"] == "task" {
+            return page == .decisions && attentionID != nil && state.resolves(target)
+        }
+        guard !attempt.id.isEmpty, target["attempt_id"] == attempt["id"] else { return false }
         switch target["kind"].text {
+        case "session":
+            guard page == .decisions, let attentionID else { return false }
+            return state.row("attention", attentionID)["action"]["kind"] == "answer_question" && state.resolves(target)
         case "attempt":
             return target["phase"] == attempt["phase"] && target["plan_hash"] == attempt["plan_hash"] &&
                 target["candidate_hash"] == attempt["candidate_hash"]
@@ -521,6 +538,10 @@ struct DecisionContext {
             if single { return detail["check_id"] == request["check_id"] }
             return entity == request["check_id"] && detail["source"] == "service_check" &&
                 detail["exact_command_hash"] == request["exact_command_hash"] && detail["lifetime"] == request["lifetime"]
+        case "replace_reviewer":
+            guard let offer = ReviewReplacement(task: task, in: self.state) else { return false }
+            return taskResult && advanced && state == "reviewer_replacement_reserved" &&
+                detail["decision"]["revision"] == request["revision"] && detail["effect"]["replacement"] == offer.binding
         case "progression":
             return taskResult && advanced && detail["decision"]["revision"] == request["revision"] &&
                 (request["action"] != "accept" || state == attempt["progression"]["prospective_acceptance_outcome"]) &&
@@ -558,7 +579,8 @@ struct DecisionContext {
             ((request["kind"] == "control" && request["action"] == "pause_now" && allows("pause_now")) ||
              (request["kind"] == "revoke_task_access" && request["grant_id"] == access["grant_id"]))
         let permitted = page == .decisions || (page == .sessions && request["kind"] == "guidance") ||
-            (page == .inbox && (accessControl || ["human_review", "accept_result", "request_rework"].contains(request["kind"].text)))
+            (page == .inbox && queueFocus == nil &&
+                (accessControl || ["human_review", "accept_result", "request_rework"].contains(request["kind"].text)))
         guard permitted, current, targetMatches, !task.id.isEmpty, !project.id.isEmpty, project["id"] == task["project_id"],
               version.number != nil, matches(request), request.permits("expected_version", version),
               !terminal || request["kind"] == "add_task_comment" else {
@@ -577,7 +599,7 @@ struct DecisionContext {
         if route == .workflow { payload = ["kind": "workflow", "command": payload] }
         let path = route == .command ? "/api/command" : "/api/operation"
         var detail = "\(project["display_name"].text) · \(task["title"].text)\n\(effect)"
-        if request["kind"] != "add_task_comment" { detail += "\n\n\(workspace)" }
+        if !request["kind"].oneOf("add_task_comment", "replace_reviewer") { detail += "\n\n\(workspace)" }
         var technical = "Task \(task.id) · version \(version.digits)"
         if !attempt.id.isEmpty { technical += "\nRun \(attempt.id) · \(attempt["phase"].words)" }
         if attempt["plan_hash"].filled { technical += "\nPlan \(attempt["plan_hash"].text)" }
@@ -672,8 +694,8 @@ struct DecisionsView: View {
         VStack(alignment: .leading, spacing: studio.gap) {
             HStack {
                 Image(systemName: "magnifyingglass").foregroundColor(studio.muted)
-                TextField("Find a task by title or ID", text: $search).desktopFind(priority: 1)
-                    .textFieldStyle(.roundedBorder).accessibilityLabel("Find a task")
+                TextField("Find a task, request or decision ID", text: $search).desktopFind(priority: 1)
+                    .textFieldStyle(.roundedBorder).accessibilityLabel("Find tasks and decisions")
                 if !search.isEmpty { Button("Clear") { search = "" }.desktopAction(.navigation) }
                 UnsentReviewDrafts(model: model, excluding: context.showsResultDecision ? ChangeTarget(context)?.reviewScope : nil)
                 Button("Refresh") { model.refresh() }.desktopAction(.secondary).disabled(model.refreshing)
@@ -697,43 +719,81 @@ struct DecisionsView: View {
         .reviewTicketFolder(model, project: model.project)
         .onChange(of: model.taskID) { _ in search = "" }
         .onChange(of: model.target) { _ in search = "" }
+        .onChange(of: model.targetAttentionID) { _ in search = "" }
     }
 
     private var taskList: some View {
         let revision = model.state["revision"].text
+        let query = search.trimmed
+        let pending = model.state["attention"].items.filter { item in
+            let target = item["target"]
+            return !query.isEmpty && (model.projectID.isEmpty || target["project_id"].text == model.projectID) &&
+                [item.id, target["request_id"].text, target["recovery_id"].text].contains {
+                    $0.localizedCaseInsensitiveContains(query)
+                }
+        }
+        let explorer = Dictionary(grouping: model.state["trip_explorer"].items, by: { $0["attempt_id"].text })
         let tasks = model.state["tasks"].items.filter { task in
-            (model.projectID.isEmpty || task["project_id"].text == model.projectID) &&
-                (search.trimmed.isEmpty || task["title"].text.localizedCaseInsensitiveContains(search.trimmed) ||
-                    task.id.localizedCaseInsensitiveContains(search.trimmed))
+            guard model.projectID.isEmpty || task["project_id"].text == model.projectID else { return false }
+            if query.isEmpty || task["title"].text.localizedCaseInsensitiveContains(query) ||
+                task.id.localizedCaseInsensitiveContains(query) { return true }
+            let attempt = task["active_attempt"]
+            let reviews = task["reviews"].items.map(\.id)
+            let choices = attempt["progression"]["decisions"].items.map { $0["decision"]["operation_id"].text }
+            let decisions = (explorer[attempt.id] ?? []).map(\.id)
+            return (reviews + choices + decisions).contains { $0.localizedCaseInsensitiveContains(query) }
         }
         return VStack(alignment: .leading, spacing: studio.gap) {
             Text(verbatim: model.projectID.isEmpty ? "All projects" : model.project["display_name"].text)
                 .font(studio.title).padding(.horizontal, studio.inset)
-            Text(tasks.isEmpty ? "No matching tasks. Clear search or choose another project." : "Select a task to review its decisions.")
+            Text(tasks.isEmpty && pending.isEmpty ? "No matching tasks. Clear search or choose another project." : "Select a request or task to review its decisions.")
                 .padding(.horizontal, 16)
-            List(tasks, id: \.id) { task in
-                Button {
-                    model.openOverview(.decisions, revision: revision, project: task["project_id"].text, task: task.id)
-                    if model.taskID == task.id && model.target.isNull { search = "" }
-                } label: {
-                    HStack {
-                        Text(verbatim: task["title"].text).font(.headline).fixedSize(horizontal: false, vertical: true)
-                        Spacer()
-                        let status = task["lifecycle"] == "backlog" ? "Draft" : task["lifecycle"].words.capitalized
-                        VStack(alignment: .trailing) {
-                            StudioBadge(task["active_attempt"]["progression"].acceptanceLabel ?? status)
-                            Text(verbatim: task.id).font(.caption.monospaced()).foregroundColor(studio.muted)
+            List {
+                ForEach(pending, id: \.id) { item in
+                    Button {
+                        guard revision == model.state["revision"].text else {
+                            model.showError(DesktopError.stale.localizedDescription)
+                            return
                         }
-                        Image(systemName: "chevron.right").foregroundColor(studio.muted)
-                    }.padding(.vertical, 6).contentShape(Rectangle())
-                }.buttonStyle(.plain)
+                        model.openAttention(item["target"], id: item.id)
+                        if model.targetAttentionID == item.id { search = "" }
+                    } label: {
+                        VStack(alignment: .leading, spacing: 5) {
+                            Text(verbatim: item["title"].text).font(.headline)
+                            Text(verbatim: item.id).font(.caption.monospaced()).foregroundColor(studio.muted)
+                        }
+                    }.buttonStyle(.plain).disabled(item["target"].isNull)
+                }
+                ForEach(tasks, id: \.id) { task in
+                    taskRow(task, revision: revision)
+                }
             }
         }
     }
 
+    private func taskRow(_ task: J, revision: String) -> some View {
+        Button {
+            model.openOverview(.decisions, revision: revision, project: task["project_id"].text, task: task.id)
+            if model.taskID == task.id && model.target.isNull { search = "" }
+        } label: {
+            HStack {
+                Text(verbatim: task["title"].text).font(.headline).fixedSize(horizontal: false, vertical: true)
+                Spacer()
+                let status = task["lifecycle"] == "backlog" ? "Draft" : task["lifecycle"].words.capitalized
+                VStack(alignment: .trailing) {
+                    StudioBadge(task["active_attempt"]["progression"].acceptanceLabel ?? status)
+                    Text(verbatim: task.id).font(.caption.monospaced()).foregroundColor(studio.muted)
+                }
+                Image(systemName: "chevron.right").foregroundColor(studio.muted)
+            }.padding(.vertical, 6).contentShape(Rectangle())
+        }.buttonStyle(.plain)
+    }
+
     private func recoveryLink(_ context: DecisionContext) -> some View {
         let target = context.target
-        let item = context.state["attention"].items.first { $0["target"] == target } ?? .null
+        let item = context.state["attention"].items.first {
+            $0["target"] == target && (context.attentionID == nil || $0.id == context.attentionID)
+        } ?? .null
         return ScrollView {
             DecisionPanel("Recovery required", "arrow.counterclockwise") {
                 prose(context.task["title"].text).font(.title3)
@@ -797,11 +857,11 @@ private struct TaskDecisions: View {
             content["content_revision"] == attempt["content_revision"] ? content : .null
     }
     private var checksFirst: Bool {
-        context.live && (["checks", "awaiting_checks"].contains(context.phase) ||
+        context.live && (context.model.selectedServiceCheck != nil || ["checks", "awaiting_checks"].contains(context.phase) ||
             (context.currentRun && context.run["stage"] == "awaiting_selected_checks"))
     }
     private var decisionFirst: Bool {
-        context.showsResultDecision || context.planDecision
+        context.showsResultDecision || context.planDecision || ReviewReplacement(task: task, in: context.state) != nil
     }
     private var sections: [String] {
         if context.beforeStart { return ["Controls", "Task notes"] }
@@ -837,6 +897,11 @@ private struct TaskDecisions: View {
                 ScrollView {
                     VStack(alignment: .leading, spacing: studio.gap) {
                         AcceptedChanges(context: context).id("Accepted changes")
+                        if let id = context.attentionID {
+                            let selected = context.state.row("attention", id)
+                            Text(verbatim: selected["title"].text).font(.headline)
+                            facts("Request " + id)
+                        }
                         status.studioCard()
                         if context.beforeStart {
                             controls.id("Controls")
@@ -940,6 +1005,15 @@ private struct TaskDecisions: View {
                 prose(progress["waiting_reason"].text)
             }
             if context.retired { Text("This preset is retired. Its recorded work remains available for review.") }
+            ForEach(context.sessions.filter { $0["first_use_id"].present }, id: \.id) { session in
+                if let observation = session.firstUseObservation {
+                    HStack {
+                        facts(session["role"].text.roleTitle + " · " + observation)
+                        Spacer()
+                        Button("Open session") { context.openSession(session.id) }.desktopAction(.navigation)
+                    }
+                }
+            }
             WaitingRequests(context: context)
             StudioDisclosure("Task and expected results") {
                 VStack(alignment: .leading, spacing: 6) {
@@ -1016,7 +1090,8 @@ private struct TaskDecisions: View {
     }
 
     private var questionTarget: J {
-        context.state["attention"].items.first {
+        if context.target["kind"] == "session" { return context.target }
+        return context.state["attention"].items.first {
             let target = $0["target"]
             return $0["action"]["kind"] == "answer_question" && target["kind"] == "session" &&
                 target["project_id"] == task["project_id"] && target["task_id"] == task["id"] &&
@@ -1490,6 +1565,14 @@ struct InboxReviewBar: View {
                         Text("This task is read-only.")
                         Spacer()
                         Button("Open History") { context.model.navigate(.history) }
+                    } else if let replacement = ReviewReplacement(task: context.task, in: context.state) {
+                        Label(replacement.failure, systemImage: "exclamationmark.triangle")
+                        Spacer()
+                        Button("Review replacement in Decisions") {
+                            guard context.current else { context.model.showError(DesktopError.stale.localizedDescription); return }
+                            context.model.openOverview(.decisions, revision: context.state["revision"].text,
+                                                       project: context.project.id, task: context.task.id)
+                        }.desktopAction(.navigation)
                     } else if context.needsTeamSetup {
                         Text(verbatim: context.setupHint)
                         Spacer()
@@ -2691,9 +2774,15 @@ private struct TripChecks: View {
     let context: DecisionContext
 
     var body: some View {
-        let selected = context.matching("trip_task_verification")
+        let requested = context.model.selectedServiceCheck
+        let selected = context.matching("trip_task_verification").sorted { lhs, rhs in
+            lhs == requested && rhs != requested
+        }
         let list = context.state["trip_checks"].items.filter { $0["project_id"] == context.project["id"] }
         let passed = selected.filter { context.currentPass($0) }
+        if let requested, !selected.contains(requested) {
+            StudioBadge("The selected check changed. Review the current checks before deciding.", .pending)
+        }
         if selected.isEmpty {
             Text("No selected checks are recorded. TRIP needs a required check to finish verification.")
         } else {
@@ -2701,6 +2790,9 @@ private struct TripChecks: View {
             if passed.count != selected.count { Text("AgentPane runs these checks. Agent permissions are separate.") }
             rows(selected) { selection in
                 Divider()
+                if selection == requested {
+                    Label("Selected in Queue", systemImage: "checkmark.circle").font(.headline)
+                }
                 TripCheck(context: context, selection: selection, check: list.first { $0["id"] == selection["check_id"] } ?? .null)
             }
         }
@@ -3395,7 +3487,14 @@ extension J {
         return progressionTitle + " · " + view["explorer_scope"]["stage"].text
     }
 
+    fileprivate func progressionOffers(_ replacement: ReviewReplacement?) -> [J] {
+        self["actions"].items.filter { $0["action"] != "replace_reviewer" || replacement?.action == $0 }
+    }
+
     fileprivate var progressionTitle: String {
+        if self["kind"] == "replace_reviewer" || self["action"] == "replace_reviewer" {
+            return "Replace reviewer"
+        }
         let gate = self["gate"].words
         switch self["action"].text {
         case "grant": return "Add capacity · " + gate
@@ -3419,6 +3518,7 @@ extension J {
 @MainActor
 struct ProgressionSummary: View {
     let view: J
+    var replacement: ReviewReplacement? = nil
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -3431,11 +3531,12 @@ struct ProgressionSummary: View {
                 if !view["current_policy"].flag {
                     Text("Older workflow. Review adoption or start a new plan before paid work. Check activation and team settings in Project setup.")
                 }
-                if view["actions"].items.isEmpty {
+                let offers = view.progressionOffers(replacement)
+                if offers.isEmpty {
                     Text("No workflow choice is available now. Check Task controls and recovery in Diagnostics.")
                 } else {
                     StudioDisclosure("Available decisions and potential paid work") {
-                        rows(view["actions"].items) { offer in
+                        rows(offers) { offer in
                             prose(offer.choiceTitle(in: view) + " · " + offer["potential_paid_work"].text)
                         }
                     }
@@ -3554,6 +3655,9 @@ struct ProgressionSummary: View {
             StudioDisclosure(decision.progressionTitle + " · " + receipt["at"].localTime) {
                 prose(decision["note"].text)
                 prose("Recorded outcome · " + receipt["effect"]["outcome"].words)
+                if decision["kind"] == "replace_reviewer" {
+                    facts("Failed request · " + decision["failed_request_id"].text + "\nNew request · " + receipt["effect"]["request_id"].text)
+                }
                 if receipt["effect"]["live_drift"].flag { Text("Later workspace edits were excluded.") }
                 evidence("Scope, charges and evidence", receipt)
             }
@@ -3590,7 +3694,8 @@ private struct ProgressionPanel: View {
     private var prospectiveOutcome: String? { view["prospective_acceptance_outcome"].exceptionOutcomeLabel }
     private var action: J { selection["action"] }
     private var gate: J { selection["gate"] }
-    private var offers: [J] { view["actions"].items }
+    private var replacement: ReviewReplacement? { ReviewReplacement(task: context.task, in: context.state) }
+    private var offers: [J] { view.progressionOffers(replacement) }
     private var main: Bool { view["workspace_mode"] == "main_checkout" && context.main }
     private var isolated: Bool { view["workspace_mode"] == "isolated_worktree" && !context.main }
     private var usesFiles: Bool { action.oneOf("accept", "replan") }
@@ -3605,7 +3710,13 @@ private struct ProgressionPanel: View {
 
     var body: some View {
         DecisionPanel("TRIP decisions", "person.crop.circle.badge.checkmark") {
-            ProgressionSummary(view: view)
+            if let replacement {
+                replacementNotice(replacement)
+            } else if view["actions"].items.contains(where: { $0["action"] == "replace_reviewer" }) {
+                Label("The saved review couldn’t be matched. Refresh and check review history.", systemImage: "exclamationmark.triangle")
+                Button("Reload review") { context.model.refresh() }.desktopAction(.secondary)
+            }
+            ProgressionSummary(view: view, replacement: replacement)
             if context.live && !view["candidate"].isNull {
                 if let target = ChangeTarget(progression: context) {
                     Button {
@@ -3623,8 +3734,15 @@ private struct ProgressionPanel: View {
             }
             if !selection.isNull {
                 if stale {
-                    Label("The task, selection or evidence changed. Copy your note and choose again.", systemImage: "exclamationmark.triangle")
+                    if action == "replace_reviewer" && context.model.pending != nil {
+                        Label("Check the saved request before choosing again.", systemImage: "info.circle")
+                    } else {
+                        Label("The task, selection or evidence changed. Copy your note and choose again.", systemImage: "exclamationmark.triangle")
+                    }
                     prose(note)
+                    if action == "replace_reviewer" && context.model.pending == nil {
+                        Button("Reload review") { context.model.refresh() }.desktopAction(.secondary)
+                    }
                 } else {
                     editor
                 }
@@ -3641,11 +3759,33 @@ private struct ProgressionPanel: View {
                 Text("Use Task controls to pause or cancel when available.").font(.caption)
             }
         }
+        .onChange(of: context.model.pending?.id) { _ in
+            guard action == "replace_reviewer", let pending = context.model.pending, pending.taskID == context.task.id,
+                  pending.request?.kind == "replace_reviewer" else { return }
+            revision = .null
+        }
         .protectEdits(context.model, name: "workflow decision", when: !note.isEmpty || !rounds.isEmpty || !limit.isEmpty || savedOnly)
+    }
+
+    @ViewBuilder private func replacementNotice(_ offer: ReviewReplacement) -> some View {
+        Label(offer.stage + " · " + offer.failure, systemImage: "exclamationmark.triangle").font(.headline)
+        prose("You can wait without sending a request. To continue this review, choose Replace reviewer below.")
+        let saved = offer.binding
+        facts("Failed request · " + saved["failed_request_id"].text + "\nGeneration · " + saved["generation_id"].text)
+        facts("Result · " + saved["candidate_hash"].text + "\nHandoff · " + saved["handoff_hash"].text)
+        let prior = view.row("review_history", saved["failed_request_id"].text)
+        if let charge = prior.fields["spent_at"] {
+            if charge.isNull { Text("No charge is recorded for this request.") }
+            else if charge.present { prose("Original delivery charged · " + charge.localTime) }
+        }
+        prose("Remaining for this review · " + saved["remaining"].digits)
+        prose(offer.consequence)
+        StudioDisclosure("Reviewer and saved handoff") { facts(offer.evidence) }
     }
 
     private var consequence: String {
         switch action.text {
+        case "replace_reviewer": return replacement?.consequence ?? "Refresh the task before deciding."
         case "grant", "until_approved", "revoke", "set_cap":
             return "Change capacity only. This does not launch work or change permissions. The total limit applies to all review types across runs."
         case "replan":
@@ -3717,8 +3857,14 @@ private struct ProgressionPanel: View {
             return "Refresh the task and check the acceptance outcome before deciding."
         }
         guard action.oneOf("grant", "until_approved", "set_cap", "revoke", "review", "repair", "waive",
-                           "accept", "replan", "fresh_plan", "refresh", "retire", "adopt") else {
+                           "accept", "replan", "fresh_plan", "refresh", "retire", "adopt", "replace_reviewer") else {
             return "Check for an app update before choosing this action."
+        }
+        if action == "replace_reviewer" {
+            guard selection == replacement?.action, rounds.isEmpty, limit.isEmpty, !savedOnly else {
+                return "The review changed. Clear the choice and inspect the saved handoff again."
+            }
+            if context.model.pending != nil { return "Check the saved request before making another decision." }
         }
         if !rounds.isEmpty || action == "grant" {
             guard let value = Int64(rounds), value > 0 else { return "Enter a positive whole number of additional rounds." }
@@ -3740,7 +3886,7 @@ private struct ProgressionPanel: View {
                 return "Increase the total task review limit to cover this choice."
             }
         }
-        if note.trimmed.isEmpty || note.utf8.count > 4096 || note.contains("\0") {
+        if note.trimmed.isEmpty || note.utf8.count > 4096 || note.utf8.contains(0) {
             return "Enter a reason of 1 to 4096 bytes."
         }
         return nil
@@ -3749,6 +3895,17 @@ private struct ProgressionPanel: View {
     private func submit() {
         guard context.current, !stale, issue == nil, context.live, view["live"].yes else {
             context.model.showError(DesktopError.stale.localizedDescription)
+            return
+        }
+        if action == "replace_reviewer" {
+            guard let replacement, selection == replacement.action else {
+                context.model.showError(DesktopError.stale.localizedDescription)
+                return
+            }
+            let request = replacement.command(in: view, note: note)
+            let details = [replacement.stage + " · " + replacement.failure, effect, view.reviewCapacity,
+                           replacement.evidence, "Evidence revision " + revision.text, "Your reason\n" + note]
+            context.submit("Authorize one independent review", request, details.joined(separator: "\n\n"), success: clear)
             return
         }
         let request: J = [

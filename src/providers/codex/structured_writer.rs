@@ -19,7 +19,7 @@ use crate::domain::ExecutableFingerprint;
 use crate::{
     domain::{HookEnvelope, Provider},
     providers::{self, SingleAgentLaunchRequest, SingleAgentNative},
-    task_cli::{self, RoleOperation, RoleRequest},
+    task_cli::{self, CodexPolicyMismatch, RoleOperation, RoleRequest},
 };
 
 pub(super) mod direct;
@@ -103,16 +103,6 @@ fn validate_thread(
     channel: Channel,
 ) -> Result<()> {
     let thread = &result["thread"];
-    ensure!(
-        result["model"] == MODEL
-            && result["modelProvider"] == "openai"
-            && result["reasoningEffort"] == "high",
-        "Unexpected Codex model, provider or effort"
-    );
-    ensure!(
-        result["approvalPolicy"] == "never" && result["approvalsReviewer"] == "user",
-        "Unexpected Codex approval settings"
-    );
     // project_doc_max_bytes limits repository documents only. The CLI
     // also reports its account owner's global guidance on this version.
     let global =
@@ -141,10 +131,53 @@ fn validate_thread(
                 "networkAccess":true,"excludeTmpdirEnvVar":true,"excludeSlashTmp":true}),
         _ => json!({"type":"readOnly","networkAccess":true}),
     };
+    // An incomplete or unfamiliar response cannot establish a policy violation.
+    let model = result["model"].as_str().context("Missing Codex model")?;
+    let approval = result["approvalPolicy"].as_str();
+    let actual = &result["sandbox"];
+    let fields = actual.as_object().context("Missing Codex sandbox")?.len();
+    let known_sandbox = match actual["type"].as_str() {
+        Some("readOnly") => fields == 2 && actual["networkAccess"].is_boolean(),
+        Some("workspaceWrite") => {
+            fields == 5
+                && actual["networkAccess"].is_boolean()
+                && actual["excludeTmpdirEnvVar"].is_boolean()
+                && actual["excludeSlashTmp"].is_boolean()
+                && actual["writableRoots"].as_array().is_some_and(|roots| {
+                    roots.iter().all(|root| {
+                        root.as_str()
+                            .is_some_and(|s| Path::new(s).is_absolute() && !s.contains('\0'))
+                    })
+                })
+        }
+        Some("dangerFullAccess") => fields == 1,
+        _ => false,
+    };
     ensure!(
-        result["sandbox"] == sandbox,
-        "Unexpected Codex sandbox settings"
+        result["modelProvider"] == "openai"
+            && result["reasoningEffort"] == "high"
+            && result["approvalsReviewer"] == "user"
+            && model.len() <= 128
+            && model.starts_with(|c: char| c.is_ascii_alphanumeric())
+            && model
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+            && matches!(
+                approval,
+                Some("never" | "on-request" | "on-failure" | "untrusted")
+            )
+            && known_sandbox,
+        "Unrecognized Codex policy response"
     );
+    if model != MODEL {
+        return Err(CodexPolicyMismatch::Model.into());
+    }
+    if approval != Some("never") {
+        return Err(CodexPolicyMismatch::Approval.into());
+    }
+    if actual != &sandbox {
+        return Err(CodexPolicyMismatch::Sandbox.into());
+    }
     Ok(())
 }
 
@@ -1536,11 +1569,21 @@ async fn run_channel(
         input: child.stdin.take().context("Codex input")?,
         output: BufReader::new(child.stdout.take().context("Codex output")?),
     };
-    let (launch, init) = timeout(
+    let connected = timeout(
         Duration::from_secs(60),
         server.connect(version, resume, &role.cwd, false, role.channel),
     )
-    .await??;
+    .await?;
+    if let Err(error) = &connected {
+        if let (Channel::Writer | Channel::Worker(_) | Channel::Probe(_, _), Some(&mismatch)) =
+            (role.channel, error.downcast_ref::<CodexPolicyMismatch>())
+        {
+            role.call(RoleOperation::CodexPolicyMismatch { mismatch })
+                .await
+                .with_context(|| error.to_string())?;
+        }
+    }
+    let (launch, init) = connected?;
     role.thread = field(&launch["thread"], "id")?.to_owned();
     let mut terminal = if release.version() == super::CATALOG_BRIDGE_VERSION
         && role.channel == Channel::Worker(crate::domain::RoleKind::Manager)

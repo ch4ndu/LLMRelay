@@ -1,65 +1,63 @@
 import SwiftUI
 
 enum StudioPalette: String, CaseIterable {
-    case studio = "Studio", relay = "Relay", desk = "Desk"
+    case honey = "Honey and slate"
+    case clay = "Clay and sage"
+    case forest = "Sand and forest"
+    case mist = "Mist and ink"
+    case rose = "Rose and plum"
+    case paper = "Paper and amber"
 
     func colors(dark: Bool) -> StudioColors {
         switch (self, dark) {
-        case (.studio, false):
-            return StudioColors(canvas: 0xf7f6f2, text: 0x242522, muted: 0x67685f, paper: 0xffffff, stroke: 0xe3e2dc,
-                accent: 0xbd3f15, ink: 0xffffff, soft: 0xfff0e6, nav: 0x222725, navText: 0xcbcfc9, active: 0x393e3c,
-                heading: 0xffffff, good: 0x187552, goodFill: 0xe4f4ec, warning: 0x8f5712, warningFill: 0xfff3d9, bad: 0xad342a)
-        case (.studio, true):
-            return StudioColors(canvas: 0x1c1b1a, text: 0xf8f1e8, muted: 0xbdb4ac, paper: 0x282623, stroke: 0x443e39,
-                accent: 0xff9b6e, ink: 0x341907, soft: 0x432f23, nav: 0x141917, navText: 0xc2ccc6, active: 0x313d38,
-                heading: 0xf8f7ed, good: 0x88dfb5, goodFill: 0x213b31, warning: 0xfbd083, warningFill: 0x403423, bad: 0xff9c90)
-        case (.relay, false):
-            return StudioColors(canvas: 0xf1f6f7, text: 0x122c35, muted: 0x4d626e, paper: 0xffffff, stroke: 0xd3e2e6,
-                accent: 0x006b58, ink: 0xffffff, soft: 0xd9f4ee, nav: 0x10212a, navText: 0xc1d3d9, active: 0x21433f,
-                heading: 0x8cebd2, good: 0x146344, goodFill: 0xdbf3e9, warning: 0x845009, warningFill: 0xfff2d6, bad: 0xb52c3c)
-        case (.relay, true):
-            return StudioColors(canvas: 0x101519, text: 0xeef5f5, muted: 0xa0b0b7, paper: 0x1a2127, stroke: 0x303940,
-                accent: 0x65e0bc, ink: 0x0a2720, soft: 0x1e3d39, nav: 0x0b1014, navText: 0xadbbc1, active: 0x203535,
-                heading: 0x7fecd2, good: 0x77e3bb, goodFill: 0x1b3733, warning: 0xf1c779, warningFill: 0x3d3221, bad: 0xff9481)
-        case (.desk, false):
-            return StudioColors(canvas: 0xf7f3e9, text: 0x192f28, muted: 0x646961, paper: 0xfffdf6, stroke: 0xdedbcb,
-                accent: 0x156449, ink: 0xffffff, soft: 0xe4eddf, nav: 0xf7f3e9, navText: 0x465f54, active: 0xe5ebdd,
-                heading: 0x124631, good: 0x20623f, goodFill: 0xe4efdc, warning: 0x925411, warningFill: 0xf7eacf, bad: 0xa83727)
-        case (.desk, true):
-            return StudioColors(canvas: 0x16231e, text: 0xf5f2df, muted: 0xb6c3b6, paper: 0x1f3028, stroke: 0x3c5043,
-                accent: 0xb1d7a4, ink: 0x152f21, soft: 0x2f483a, nav: 0x101c17, navText: 0xc1d3c5, active: 0x2a4033,
-                heading: 0xecf4d5, good: 0x9bddbf, goodFill: 0x223f33, warning: 0xf2cf87, warningFill: 0x41351e, bad: 0xffa99b)
+        case (.honey, false): return StudioColors(dark, decision: 0xf2dfae, accent: 0x45618a, running: 0x5a9391, canvas: 0xf4f3ef)
+        case (.honey, true): return StudioColors(dark, decision: 0x4e422a, accent: 0xaac9f7, running: 0x80c5c5, canvas: 0x191e25)
+        case (.clay, false): return StudioColors(dark, decision: 0xedcdbb, accent: 0x4f6b58, running: 0x86a58d, canvas: 0xf6f1eb)
+        case (.clay, true): return StudioColors(dark, decision: 0x56392d, accent: 0xacd9b8, running: 0x98c6a2, canvas: 0x221e1d)
+        case (.forest, false): return StudioColors(dark, decision: 0xe8dcbf, accent: 0x2f5d50, running: 0x6c96b0, canvas: 0xf1f2ed)
+        case (.forest, true): return StudioColors(dark, decision: 0x48412d, accent: 0x9ad5bb, running: 0x9abada, canvas: 0x17211e)
+        case (.mist, false): return StudioColors(dark, decision: 0xd5e2ee, accent: 0x2b3b50, running: 0x76a58a, canvas: 0xf2f4f7)
+        case (.mist, true): return StudioColors(dark, decision: 0x30455b, accent: 0xb2cee8, running: 0x97d1b0, canvas: 0x171f29)
+        case (.rose, false): return StudioColors(dark, decision: 0xebd0d3, accent: 0x6a4a63, running: 0x6f9a9b, canvas: 0xf6f2f3)
+        case (.rose, true): return StudioColors(dark, decision: 0x533743, accent: 0xe1b5d6, running: 0x91c1bf, canvas: 0x231c23)
+        case (.paper, false): return StudioColors(dark, decision: 0xffffff, accent: 0x33363b, running: 0x5f9490, canvas: 0xf5f5f3, amber: true)
+        case (.paper, true): return StudioColors(dark, decision: 0x282a30, accent: 0xdee1e8, running: 0x89c4bb, canvas: 0x191b1f, amber: true)
         }
     }
 }
 
 private func rgb(_ value: Int) -> Color {
-    Color(red: Double(value >> 16) / 255, green: Double(value >> 8 & 255) / 255, blue: Double(value & 255) / 255)
+    Color(.sRGB, red: Double(value >> 16) / 255, green: Double(value >> 8 & 255) / 255, blue: Double(value & 255) / 255)
 }
 
 struct StudioColors {
-    let canvas, text, muted, paper, stroke, accent, ink, soft, nav, navText, active, heading: Color
+    let canvas, text, muted, paper, stroke, accent, ink, soft: Color
     let good, goodFill, warning, warningFill, bad: Color
+    let decision, running, selection: Color
+    let decisionDot: Color?
+    var nav: Color { canvas }
+    var navText: Color { muted }
+    var active: Color { soft }
+    var heading: Color { text }
 
-    init(canvas: Int, text: Int, muted: Int, paper: Int, stroke: Int, accent: Int, ink: Int, soft: Int,
-         nav: Int, navText: Int, active: Int, heading: Int, good: Int, goodFill: Int, warning: Int, warningFill: Int, bad: Int) {
+    init(_ dark: Bool, decision: Int, accent: Int, running: Int, canvas: Int, amber: Bool = false) {
+        self.decision = rgb(decision)
+        self.running = rgb(running)
         self.canvas = rgb(canvas)
-        self.text = rgb(text)
-        self.muted = rgb(muted)
-        self.paper = rgb(paper)
-        self.stroke = rgb(stroke)
         self.accent = rgb(accent)
-        self.ink = rgb(ink)
-        self.soft = rgb(soft)
-        self.nav = rgb(nav)
-        self.navText = rgb(navText)
-        self.active = rgb(active)
-        self.heading = rgb(heading)
-        self.good = rgb(good)
-        self.goodFill = rgb(goodFill)
-        self.warning = rgb(warning)
-        self.warningFill = rgb(warningFill)
-        self.bad = rgb(bad)
+        decisionDot = amber ? rgb(0xc98a2b) : nil
+        selection = rgb(dark ? 0xaac9f7 : 0x365b85)
+        text = rgb(dark ? 0xf5f5f6 : 0x191c24)
+        muted = rgb(dark ? 0xc6cbd5 : 0x464951)
+        ink = rgb(dark ? 0x101521 : 0xffffff)
+        paper = rgb(dark ? 0x15181e : 0xffffff)
+        stroke = rgb(dark ? 0x474c55 : 0xd8dae0)
+        soft = rgb(dark ? 0x292e37 : 0xedeff3)
+        good = rgb(dark ? 0x96daba : 0x196245)
+        goodFill = rgb(dark ? 0x213b31 : 0xe4f4ec)
+        warning = rgb(dark ? 0xf6b899 : 0x873e24)
+        warningFill = rgb(dark ? 0x3c2b29 : 0xf9ede9)
+        bad = rgb(dark ? 0xffa5ac : 0xa52d39)
     }
 }
 
@@ -76,7 +74,7 @@ struct StudioStyle {
 }
 
 private enum StudioKey: EnvironmentKey {
-    static let defaultValue = StudioStyle(colors: StudioPalette.studio.colors(dark: false), compact: false, increased: false)
+    static let defaultValue = StudioStyle(colors: StudioPalette.honey.colors(dark: false), compact: false, increased: false)
 }
 
 extension EnvironmentValues {
@@ -87,7 +85,7 @@ extension EnvironmentValues {
 }
 
 private struct StudioRoot: ViewModifier {
-    @AppStorage("workspacePalette") private var palette: StudioPalette = .studio
+    @AppStorage("workspacePalette") private var palette = StudioPalette.honey.rawValue
     @AppStorage("workspaceSpacing") private var spacing = "comfortable"
     @AppStorage("workspaceAppearance") private var appearance = "system"
     @Environment(\.colorScheme) private var system
@@ -95,10 +93,13 @@ private struct StudioRoot: ViewModifier {
 
     func body(content: Content) -> some View {
         let scheme = appearance == "dark" ? ColorScheme.dark : appearance == "light" ? .light : system
-        let colors = palette.colors(dark: scheme == .dark)
+        let colors = (StudioPalette(rawValue: palette) ?? .honey).colors(dark: scheme == .dark)
         let style = StudioStyle(colors: colors, compact: spacing == "compact", increased: contrast == .increased)
         content.environment(\.studio, style).environment(\.colorScheme, scheme)
             .accentColor(colors.accent).background(colors.canvas)
+            .onAppear {
+                if StudioPalette(rawValue: palette) == nil { palette = StudioPalette.honey.rawValue }
+            }
     }
 }
 

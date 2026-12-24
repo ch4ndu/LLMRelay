@@ -323,6 +323,7 @@ fn writer_inspection_checks_the_installed_version_without_contacting_a_model() {
         let cli = local.installation.as_mut().unwrap();
         cli.provider = provider;
         cli.executable_version = version.into();
+        cli.executable.sha256 = Some("a".repeat(64));
         if provider == Provider::Codex {
             local.account = Err("Version check prevented account inspection".into());
         }
@@ -340,6 +341,14 @@ fn writer_inspection_checks_the_installed_version_without_contacting_a_model() {
         let reason = preview.installations[0]
             .writer_unavailable_reason
             .as_deref();
+        assert_eq!(
+            preview.installations[0]
+                .first_use_mapping_scopes
+                .iter()
+                .any(|scope| scope == "writer"),
+            expected.is_none(),
+            "{version}"
+        );
         match expected {
             Some(message) => {
                 let reason = reason.unwrap();

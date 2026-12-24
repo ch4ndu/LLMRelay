@@ -60,6 +60,24 @@ pub(crate) fn read_json_object(
 #[error("switch dispatch is deferred by a pending or settled pause or cancellation")]
 pub(crate) struct SwitchDispatchPaused;
 
+fn require_switch_profile(
+    db: &Connection,
+    intent: &str,
+    authority: &crate::trip::TaskProfileAuthority,
+) -> Result<()> {
+    let expected: Option<String> = db.query_row(
+        "SELECT profile_binding_hash FROM switch_intents WHERE id=?1",
+        [intent],
+        |row| row.get(0),
+    )?;
+    if let Some(expected) = expected {
+        if expected != json_hash(authority)? {
+            bail!("The prepared replacement profile changed. Review the switch again.")
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn require_switch_dispatch_unpaused(
     connection: &Connection,
     attempt_id: &str,
@@ -406,7 +424,30 @@ fn provider_validation_preview_in(
                         cli.provider, &cli.executable_version, &trip, false,
                     )
                 });
+            let mut first_use_mapping_scopes = Vec::new();
+            if let Some(cli) = installation.filter(|cli| cli.executable.sha256.is_some()
+                && inspection.package_issue.is_none()) {
+                let mapped = |scope: &str, profile: &str| {
+                    crate::providers::check_artifact(bundles,cli,scope).is_ok()
+                        && crate::providers::require_first_use_mapping(bundles,cli.provider,
+                            &cli.executable_version,profile,&cli.executable,scope).is_ok()
+                };
+                for role in crate::provider_compatibility::TRIP_ROLES {
+                    let scope = format!("trip:{role}");
+                    if bundles.resolve(cli.provider,&cli.executable_version,role)
+                        .is_ok_and(|binding| mapped(&scope,binding.profile_version())) {
+                        first_use_mapping_scopes.push(scope);
+                    }
+                }
+                if bundles.resolve_policy(cli.provider,&cli.executable_version,
+                    crate::provider_compatibility::PolicyMode::SingleAgentWriter)
+                    .is_ok_and(|binding| binding.native_calls_disabled_reason().is_none()
+                        && mapped("writer",binding.profile_version())) {
+                    first_use_mapping_scopes.push("writer".to_owned());
+                }
+            }
             ProviderInstallationDto {
+                first_use_mapping_scopes,
                 locally_checked_scopes,
                 provider: inspection.provider,
                 ready: installation.is_some() && account.is_some() && unchecked_claude.is_none(),
@@ -3932,7 +3973,7 @@ impl Store {
                 let provider: String = row.get(8)?;
                 let permissions: String = row.get(12)?;
                 Ok((
-                    row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?,
+                    row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get::<_, String>(4)?,
                     row.get(5)?, row.get(6)?, role, provider, row.get(9)?, row.get(10)?,
                     row.get::<_, String>(11)?, permissions,
                 ))
@@ -3960,6 +4001,11 @@ impl Store {
         if role == crate::domain::ExecutionActor::SINGLE_AGENT_KEY {
             bail!("this credential belongs to a Single agent run; TRIP role operations are not available to it")
         }
+        crate::trip::first_use::require_session(
+            &connection,
+            &session_id,
+            &self.compatibility_bundles,
+        )?;
         Ok(RoleContext {
             project_id,
             task_id,
@@ -4310,9 +4356,23 @@ impl Store {
             drop(connection);
             return self.save_role_result_inner(context, original, Some(documents.capture()?));
         }
+        let result_id = uuid::Uuid::new_v4().to_string();
+        if ordinary
+            && !crate::trip::first_use::observe_report(
+                &transaction,
+                &self.compatibility_bundles,
+                &context.session_id,
+                &context.transcript_epoch,
+                &context.credential_id,
+                &result_id,
+                &now,
+            )?
+        {
+            transaction.commit()?;
+            bail!("The role's first use could not be confirmed. Review the task before continuing.")
+        }
         crate::trip::record_structured_plan(&transaction, context, report)?;
         crate::trip::record_explorer_outcome(&transaction, context, report)?;
-        let result_id = uuid::Uuid::new_v4().to_string();
         transaction.execute(
             "INSERT INTO role_results(id, operation_id, session_id, role_generation_id, outcome, summary, evidence_json, metadata_json, created_at)
              VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
@@ -4493,6 +4553,148 @@ impl Store {
         Ok(())
     }
 
+    pub(crate) fn record_codex_policy_mismatch(
+        &self,
+        context: &RoleContext,
+        peer: &RolePeerProvenance,
+        mismatch: crate::task_cli::CodexPolicyMismatch,
+    ) -> Result<()> {
+        self.record_structured_mismatch(&context.into(), &context.role.to_string(), peer, mismatch)
+    }
+
+    pub(crate) fn record_codex_writer_mismatch(
+        &self,
+        context: &crate::domain::SingleAgentContext,
+        peer: &RolePeerProvenance,
+        mismatch: crate::task_cli::CodexPolicyMismatch,
+    ) -> Result<()> {
+        self.record_structured_mismatch(&context.into(), "single_agent", peer, mismatch)
+    }
+
+    fn record_structured_mismatch(
+        &self,
+        context: &crate::domain::HookInvocation,
+        role: &str,
+        peer: &RolePeerProvenance,
+        mismatch: crate::task_cli::CodexPolicyMismatch,
+    ) -> Result<()> {
+        if context.provider != Provider::Codex {
+            bail!("Only a managed Codex bridge can report a thread policy mismatch")
+        }
+        let mut connection = self.lock()?;
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let session = &context.session_id;
+        if role == "single_agent" {
+            let process: String = tx.query_row(
+                "SELECT process_identity_json FROM sessions WHERE id=?1",
+                [session],
+                |row| row.get(0),
+            )?;
+            require_codex_bridge_peer(&process, peer)?;
+        } else {
+            require_codex_trip_peer(&tx, session, role, peer, None)?;
+        }
+        let (id, revision) = codex_proof_revision(&tx, session)?
+            .context("No current authority for this structured Codex invocation")?;
+        let current: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sessions s
+               JOIN role_generations g ON g.id=s.role_generation_id
+               JOIN role_credentials rc ON rc.role_generation_id=g.id
+               JOIN audit_events pin ON pin.entity_id=s.id AND pin.actor_kind='service'
+                 AND pin.event_code=CASE g.role WHEN 'single_agent' THEN 'codex.writer.proof_bound'
+                       ELSE 'codex.trip.proof_bound' END AND pin.entity_kind='session'
+               WHERE s.id=?1 AND s.transcript_epoch=?2 AND g.id=?3 AND g.role=?4
+                 AND rc.id=?5 AND rc.revoked_at IS NULL AND g.attempt_id=?6
+                 AND s.status='running' AND s.launch_state='started' AND g.status='running'
+                 AND s.interrupt_requested_at IS NULL
+                 AND (s.resume_count=0 OR EXISTS(SELECT 1 FROM resume_invocations ri
+                   WHERE ri.session_id=s.id AND ri.transcript_epoch=s.transcript_epoch
+                     AND ri.resume_ordinal=s.resume_count AND ri.state='running'
+                     AND ri.process_identity_json=s.process_identity_json AND ri.capability_key=s.capability_key))
+                 AND json_extract(pin.detail_json,'$.revision')=?7
+                 AND NOT EXISTS(SELECT 1 FROM hook_events h WHERE h.session_id=s.id
+                   AND h.rowid>COALESCE((SELECT hook_event_boundary_rowid FROM resume_invocations
+                     WHERE session_id=s.id AND transcript_epoch=s.transcript_epoch),s.initial_hook_event_boundary_rowid)))",
+            params![
+                session,
+                context.transcript_epoch,
+                context.role_generation_id,
+                role,
+                context.credential_id,
+                context.attempt_id,
+                revision
+            ],
+            |row| row.get(0),
+        )?;
+        if !current {
+            bail!("The Codex invocation or its reserved proof is no longer current")
+        }
+        crate::providers::require_session_profile(
+            &tx,
+            &self.compatibility_bundles,
+            session,
+            &context.transcript_epoch,
+            Provider::Codex,
+        )?;
+        let now = Utc::now().to_rfc3339();
+        let gaps = serde_json::json!([mismatch]).to_string();
+        let id = if let Some(id) = id {
+            if tx.execute(
+                "UPDATE capabilities SET status='unsupported',gaps_json=?2,checked_at=?3 WHERE id=?1
+                   AND status IN ('supported','unverified')",
+                params![id,gaps,now],
+            )? != 1 {
+                bail!("The reserved Codex proof is no longer current")
+            }
+            id
+        } else {
+            let id = uuid::Uuid::new_v4().to_string();
+            tx.execute(
+                "INSERT INTO capabilities(id,provider,executable_version,role,mode,config_hash,status,gaps_json,checked_at)
+                 SELECT ?1,s.provider,s.executable_version,g.role,
+                   CASE g.role WHEN 'single_agent' THEN 'single_agent_writer' ELSE 'interactive_pty' END,
+                   s.capability_key,'unsupported',?2,?3
+                 FROM sessions s JOIN role_generations g ON g.id=s.role_generation_id WHERE s.id=?4",
+                params![id,gaps,now,session],
+            )?;
+            id
+        };
+        crate::trip::first_use::hold(&tx, session, &context.transcript_epoch, "unsupported", &now)?;
+        let detail = serde_json::json!({"capability_id":id,"revision":revision,
+            "generation":context.role_generation_id,"epoch":context.transcript_epoch,
+            "mismatch":mismatch});
+        tx.execute(
+            "UPDATE first_use_bindings SET invalidated_at=?1,invalidation_reason='Codex policy mismatch'
+             WHERE (provider,executable_version,role,capability_key) IN (
+               SELECT provider,executable_version,role,config_hash FROM capabilities
+               WHERE id=?2 AND provider='codex' AND mode IN ('interactive_pty','single_agent_writer'))
+               AND invalidated_at IS NULL",
+            params![now, id],
+        )?;
+        if role == "single_agent" {
+            tx.execute(
+                "UPDATE profile_admissions SET state='invalidated',state_reason='Codex policy mismatch',updated_at=?1
+                 WHERE state='activated' AND profile_revision_id IN (
+                   SELECT id FROM agent_profile_revisions WHERE provider='codex' AND purpose='workspace_writer')
+                   AND capability_key=(SELECT config_hash FROM capabilities
+                     WHERE id=?2 AND mode='single_agent_writer' AND role='single_agent' AND provider='codex')",
+                params![now,id],
+            )?;
+        }
+        let event = if role == "single_agent" {
+            "codex.writer.policy_mismatch"
+        } else {
+            "codex.trip.policy_mismatch"
+        };
+        tx.execute(
+            "INSERT INTO audit_events(id,operation_id,actor_kind,event_code,entity_kind,entity_id,detail_json,created_at)
+             VALUES(?1,?1,'service',?5,'session',?2,?3,?4)",
+            params![uuid::Uuid::new_v4().to_string(), session, detail.to_string(), now,event],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn save_hook_event(
         &self,
         context: &RoleContext,
@@ -4576,8 +4778,10 @@ impl Store {
         let now = Utc::now().to_rfc3339();
         let mut connection = self.lock()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let current_invocation: Option<(String, String, String)> = transaction.query_row(
-            "SELECT rg.role,t.id,COALESCE((SELECT path FROM workspaces WHERE attempt_id=a.id),p.repository_path)
+        let current_invocation: Option<(String, String, Option<String>)> = transaction.query_row(
+            "SELECT rg.role,COALESCE((SELECT path FROM workspaces WHERE attempt_id=a.id),p.repository_path),
+                    CASE WHEN s.provider='claude' AND s.first_use_id IS NOT NULL
+                         THEN COALESCE(s.process_identity_json,'') END
                FROM role_credentials rc
                JOIN role_generations rg ON rg.id=rc.role_generation_id
                JOIN sessions s ON s.role_generation_id=rg.id
@@ -4598,7 +4802,7 @@ impl Store {
             ],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         ).optional()?;
-        let Some((role, _task_id, expected_cwd)) = current_invocation else {
+        let Some((role, workspace, claude_process)) = current_invocation else {
             bail!("hook credential or invocation identity is revoked, stale, or no longer running")
         };
         if context.provider == Provider::Claude && event_name == "PreToolUse" {
@@ -4626,15 +4830,64 @@ impl Store {
         } else if trip_event {
             bail!("A Codex TRIP event requires a Codex role session")
         }
-        let expected_cwd = std::fs::canonicalize(&expected_cwd).ok();
-        let cwd_matches = payload_cwd
-            .and_then(|cwd| std::fs::canonicalize(cwd).ok())
-            .is_some_and(|cwd| expected_cwd.as_deref() == Some(cwd.as_path()));
+        let expected_cwd = fs::canonicalize(&workspace).ok();
+        let actual_cwd = payload_cwd.and_then(|cwd| fs::canonicalize(cwd).ok());
+        let cwd_matches = actual_cwd
+            .as_ref()
+            .is_some_and(|cwd| expected_cwd.as_ref() == Some(cwd));
+        let claude_binding = match claude_process.as_deref() {
+            Some(process) => crate::trip::first_use::claude_hook_binding(
+                context,
+                provenance,
+                process,
+                Path::new(&workspace),
+                payload_cwd.map(Path::new),
+                actual_cwd.as_deref(),
+            )?,
+            None => None,
+        };
         let mut identity_eligible = native_event
             && cwd_matches
             && native_session_id
                 .as_deref()
                 .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok());
+        if claude_process.is_some()
+            && identity_eligible
+            && native_session_id.as_deref() != Some(context.session_id.as_str())
+        {
+            // Claude starts with --session-id. Keep only the contradiction, never the rejected payload.
+            transaction.execute(
+                "INSERT INTO audit_events(id,operation_id,actor_kind,actor_id,event_code,entity_kind,entity_id,detail_json,created_at)
+                 VALUES(?1,?1,'service',?2,'first_use.native_session_mismatch','session',?3,
+                    json_object('transcript_epoch',?4),?5)",
+                params![
+                    uuid::Uuid::new_v4().to_string(),
+                    context.role_generation_id,
+                    context.session_id,
+                    context.transcript_epoch,
+                    now
+                ],
+            )?;
+            transaction.commit()?;
+            bail!("native session identity changed within one role generation")
+        }
+        // A new submission replaces the previous turn in the workflow projection.
+        let mut first_use_followup = None;
+        let mut prior_turn = None;
+        if let Some(binding) = claude_binding.as_deref().filter(|_| {
+            identity_eligible
+                && event_name == "UserPromptSubmit"
+                && envelope.payload["prompt"]
+                    .as_str()
+                    .is_some_and(|text| !text.trim().is_empty())
+        }) {
+            if let Some(accepted) = claude_keyboard_turn(&transaction, context, binding)? {
+                first_use_followup = Some(serde_json::json!({"keyboard_after":accepted}));
+            } else {
+                prior_turn =
+                    crate::workflow::report_reminder_turn(&transaction, &context.session_id)?;
+            }
+        }
         let hook_event_id = uuid::Uuid::new_v4().to_string();
         transaction.execute(
             "INSERT INTO hook_events(id, session_id, role_generation_id, provider, event_name, native_session_id, payload_json,
@@ -4659,6 +4912,20 @@ impl Store {
                 .is_some_and(|current| current != native_id)
             {
                 bail!("native session identity changed within one role generation")
+            }
+            if existing.is_none()
+                && event_name == "SessionStart"
+                && transaction.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM review_requests r
+                 JOIN role_generations previous ON previous.attempt_id=r.attempt_id
+                 JOIN sessions s ON s.role_generation_id=previous.id AND s.id!=r.session_id
+                 WHERE r.session_id=?1 AND r.replacement_of IS NOT NULL
+                   AND s.provider=?2 AND s.native_session_id=?3)",
+                    params![context.session_id, context.provider.to_string(), native_id],
+                    |row| row.get::<_, bool>(0),
+                )?
+            {
+                bail!("The replacement reviewer must start a new independent conversation.")
             }
             if existing.is_none() && event_name != "SessionStart" {
                 identity_eligible = false;
@@ -5268,7 +5535,7 @@ impl Store {
                 .or_else(|| envelope.payload.get("message"))
                 .and_then(|value| value.as_str());
             if let Some(text) = submitted_text {
-                match_submitted_guidance(
+                let matched = match_submitted_guidance(
                     &transaction,
                     &context.role_generation_id,
                     &context.session_id,
@@ -5276,6 +5543,22 @@ impl Store {
                     &now,
                     "matched_native_user_prompt_submit",
                 )?;
+                if let (Some((accepted, stop)), Some(guidance)) = (prior_turn, matched) {
+                    if envelope.payload["prompt"].as_str() == Some(text)
+                        && claude_followup_matches(
+                            &transaction,
+                            context,
+                            &role,
+                            &guidance,
+                            &accepted,
+                            &stop,
+                        )?
+                    {
+                        first_use_followup = Some(serde_json::json!({
+                            "guidance_id":guidance,"accepted_hook_event_id":accepted,"stop_hook_event_id":stop
+                        }));
+                    }
+                }
             }
         }
         let resume_reconciliation = if current_invocation_submit {
@@ -5299,10 +5582,20 @@ impl Store {
                 params![readiness, now, context.session_id],
             )?;
         }
+        let mut receipt = serde_json::json!({
+            "event_name": event_name, "hook_event_id": hook_event_id, "safe_idle_boundary": safe_idle_boundary
+        });
+        // Permission requests depend on the original hook payload remaining byte-for-byte intact.
+        if let Some(binding) = claude_binding {
+            receipt["first_use_binding"] = binding.into();
+        }
+        if let Some(followup) = first_use_followup {
+            receipt["first_use_followup"] = followup;
+        }
         transaction.execute(
             "INSERT INTO audit_events(id, operation_id, actor_kind, actor_id, event_code, entity_kind, entity_id, detail_json, created_at)
              VALUES(?1, ?2, 'hook', ?3, 'provider.hook.received', 'session', ?4, ?5, ?6)",
-            params![uuid::Uuid::new_v4().to_string(), uuid::Uuid::new_v4().to_string(), context.role_generation_id, context.session_id, serde_json::json!({"event_name": event_name,"hook_event_id":hook_event_id,"safe_idle_boundary":safe_idle_boundary}).to_string(), now],
+            params![uuid::Uuid::new_v4().to_string(), uuid::Uuid::new_v4().to_string(), context.role_generation_id, context.session_id, receipt.to_string(), now],
         )?;
         transaction.commit()?;
         Ok(serde_json::json!({
@@ -5743,8 +6036,8 @@ impl Store {
         let connection = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
         // The service's check record is independent of the session identity
         // being revalidated. Losing its contract marker must fail closed.
-        let attempt: Option<(String,bool)> = connection.query_row(
-            "SELECT g.attempt_id,g.role='single_agent' AND (
+        let attempt: Option<(String,bool,bool)> = connection.query_row(
+            "SELECT g.attempt_id,g.role!='single_agent',g.role='single_agent' AND (
                 EXISTS(SELECT 1 FROM controls c WHERE c.attempt_id=g.attempt_id
                   AND c.kind='main_checkout_verify' AND json_extract(c.payload_json,'$.local_writer_check')=1)
                 OR EXISTS(SELECT 1 FROM capabilities cap WHERE cap.config_hash=s.capability_key
@@ -5754,13 +6047,21 @@ impl Store {
                     THEN json_type(s.capability_identity_json,'$.security_policy.direct_writer_contract') IS NOT NULL
                     ELSE 0 END)
              FROM sessions s JOIN role_generations g ON g.id=s.role_generation_id WHERE s.id=?1",
-            [session_id], |row| Ok((row.get(0)?,row.get(1)?)),
+            [session_id], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)),
         ).optional()?;
-        if let Some((attempt, direct_writer)) = attempt {
+        if let Some((attempt, trip_role, direct_writer)) = attempt {
             if !crate::workflow::task_access::can_advance_in(&connection, &attempt)? {
                 bail!("The task's access changed before launch. Refresh the task and review its permissions.")
             }
             crate::workflow::require_supported_attempt_execution(&connection, &attempt)?;
+            if trip_role {
+                crate::trip::require_launch_guidance(&connection, &attempt)?;
+            }
+            crate::trip::first_use::require_session(
+                &connection,
+                session_id,
+                &self.compatibility_bundles,
+            )?;
             if direct_writer {
                 if dispatch_enabled
                     .is_some_and(|enabled| !enabled.load(std::sync::atomic::Ordering::SeqCst))
@@ -5965,6 +6266,12 @@ impl Store {
                 &launch,
                 &self.compatibility_bundles,
             )?;
+            require_switch_profile(&connection, &switch_intent, &authority)?;
+            if authority.first_use_id
+                != crate::trip::first_use::session_binding(&connection, session_id)?
+            {
+                bail!("The switched role's reserved authority changed before startup")
+            }
             crate::trip::replace_attempt_profile(&connection, &attempt, &authority, &now)?;
             if role == RoleKind::Manager {
                 connection.execute(
@@ -7116,6 +7423,14 @@ impl Store {
             &recorded_exit,
             &now,
         )?;
+        if exit["process_group_quiescent"] == true && exit["app_stop_requested"] == false {
+            crate::trip::first_use::record_unanswered(
+                &transaction,
+                session_id,
+                transcript_epoch,
+                &now,
+            )?;
+        }
         transaction.commit()?;
         Ok(true)
     }
@@ -7295,7 +7610,6 @@ impl Store {
                     [session], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?
                     .context("AGY needs a qualified worktree actor for ordinary dispatch")?;
                 let config: LaunchConfig = serde_json::from_str(&config)?;
-                require_supported_capability_in(&conn, &config, &self.compatibility_bundles)?;
                 crate::trip::require_attempt_profile_launch_with_bundles(
                     &conn,
                     &attempt,
@@ -7794,6 +8108,7 @@ impl Store {
             if hash != request_hash { bail!("capability proof operation was reused with different input") }
             return Ok(serde_json::from_str(&result)?)
         }
+        require_fresh_qualification(&transaction, &proof.session_id, &config_hash)?;
         let mut runtime_scopes = Vec::new();
         if let Some(existing) = transaction
             .query_row(
@@ -8188,6 +8503,7 @@ impl Store {
             &generation,
             &report,
         )?;
+        require_fresh_qualification(&tx, &proof.session_id, &key)?;
         let mut scopes = Vec::new();
         if let Some(existing) = tx.query_row(
             "SELECT proof_json FROM capabilities WHERE provider=?1 AND executable_version=?2 AND role=?3 AND mode='interactive_pty' AND config_hash=?4 AND status='supported'",
@@ -8299,7 +8615,13 @@ impl Store {
         {
             let now = Utc::now().to_rfc3339();
             if let crate::trip::ReadOnlyProfileBoundary::Pending { message, .. } =
-                crate::trip::materialize_read_only_profile(&transaction, attempt_id, role, &now)?
+                crate::trip::materialize_read_only_profile(
+                    &transaction,
+                    &self.compatibility_bundles,
+                    attempt_id,
+                    role,
+                    &now,
+                )?
             {
                 bail!("explorer profile change pending: {message}")
             }
@@ -8580,12 +8902,19 @@ impl Store {
         }
         let role: RoleKind = role_text.parse().map_err(|error: String| anyhow!(error))?;
         let config: crate::domain::RoleOverride = serde_json::from_str(&config_json)?;
-        if !validation_dispatch {
+        // A prepared switch rechecks its own binding at reservation, after the CLI is known.
+        let prepared: bool = transaction.query_row(
+            "SELECT profile_binding_hash IS NOT NULL FROM switch_intents WHERE id=?1",
+            [intent_id],
+            |row| row.get(0),
+        )?;
+        if !validation_dispatch && !prepared {
             crate::trip::require_recorded_task_profile_authority(
                 &transaction,
                 &task_id,
                 &role_text,
                 revision,
+                None,
             )?;
         }
         let allowed = match role {
@@ -9057,28 +9386,29 @@ impl Store {
                 bail!("validation role launch permit requires current validation task lifecycle")
             }
         }
-        if !validation_dispatch && !main {
-            require_supported_capability_in(&transaction, config, &self.compatibility_bundles)?;
-            if switch_intent.is_some() {
-                crate::trip::current_task_profile_authority_with_bundles(
-                    &transaction,
-                    &context.task_id,
-                    config.role,
-                    context.settings_revision,
-                    config,
-                    &self.compatibility_bundles,
-                )?;
-            } else {
-                crate::trip::require_attempt_profile_launch_with_bundles(
-                    &transaction,
-                    &attempt_id,
-                    config.role,
-                    context.settings_revision,
-                    config,
-                    &self.compatibility_bundles,
-                )?;
-            }
-        }
+        let first_use_id = if validation_dispatch || main {
+            None
+        } else if let Some(intent) = switch_intent.as_deref() {
+            let authority = crate::trip::current_task_profile_authority_with_bundles(
+                &transaction,
+                &context.task_id,
+                config.role,
+                context.settings_revision,
+                config,
+                &self.compatibility_bundles,
+            )?;
+            require_switch_profile(&transaction, intent, &authority)?;
+            authority.first_use_id
+        } else {
+            crate::trip::require_attempt_profile_launch_with_bundles(
+                &transaction,
+                &attempt_id,
+                config.role,
+                context.settings_revision,
+                config,
+                &self.compatibility_bundles,
+            )?
+        };
         if main {
             let bound: bool=transaction.query_row("SELECT EXISTS(SELECT 1 FROM trip_attempt_profiles WHERE attempt_id=?1 AND role=?2
                 AND settings_revision=?3 AND json_extract(profile_json,'$.provider')=?4
@@ -9275,7 +9605,8 @@ impl Store {
         }
         transaction.execute("INSERT INTO role_generations(id,attempt_id,role,provider,generation,config_revision,status,authority_generation,created_at,updated_at,lane_id) VALUES(?1,?2,?3,?4,?5,?6,'launch_reserved',?7,?8,?8,?9)",params![context.role_generation_id,attempt_id,config.role.to_string(),config.provider.to_string(),generation,context.settings_revision,uuid::Uuid::new_v4().to_string(),now,context.lane_id])?;
         transaction.execute("INSERT INTO role_credentials(id,role_generation_id,token_hash,permissions_json,created_at) VALUES(?1,?2,?3,?4,?5)",params![context.credential_id,context.role_generation_id,auth::hash_secret(&context.token),serde_json::to_string(&role_permissions(config.role))?,now])?;
-        transaction.execute("INSERT INTO sessions(id,role_generation_id,provider,status,launch_config_json,executable_version,transcript_epoch,hook_trust_state,created_at,updated_at,workflow_version,workflow_hash,prompt_hash,capability_key,capability_identity_json,setup_permit_id,lane_id,validation_cell) VALUES(?1,?2,?3,'launch_reserved',?4,?5,?6,'pending_observation',?7,?7,?8,?9,?10,?11,?12,?13,?14,?15)",params![context.session_id,context.role_generation_id,config.provider.to_string(),serde_json::to_string(config)?,config.executable_version,context.transcript_epoch,now,crate::workflow_resources::WORKFLOW_VERSION,crate::workflow_resources::workflow_hash(),crate::workflow_resources::prompt_hash(config.role),capability_key,capability_identity_json,setup_permit_id,context.lane_id,setup_validation_cell])?;
+        transaction.execute("INSERT INTO sessions(id,role_generation_id,provider,status,launch_config_json,executable_version,transcript_epoch,hook_trust_state,created_at,updated_at,workflow_version,workflow_hash,prompt_hash,capability_key,capability_identity_json,setup_permit_id,lane_id,validation_cell,first_use_id) VALUES(?1,?2,?3,'launch_reserved',?4,?5,?6,'pending_observation',?7,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)",params![context.session_id,context.role_generation_id,config.provider.to_string(),serde_json::to_string(config)?,config.executable_version,context.transcript_epoch,now,crate::workflow_resources::WORKFLOW_VERSION,crate::workflow_resources::workflow_hash(),crate::workflow_resources::prompt_hash(config.role),capability_key,capability_identity_json,setup_permit_id,context.lane_id,setup_validation_cell,first_use_id])?;
+        bind_codex_proof(&transaction, &context.session_id, &now)?;
         if let Some(request_id) = integration_request_id {
             let bound = transaction.execute(
                 "UPDATE trip_integration_dispatch
@@ -13363,20 +13694,15 @@ impl Store {
         if !authorized_validation_resume {
             crate::providers::require_production_capability(launch)?;
         }
-        let capability_supported: bool = transaction.query_row(
+        let capability_supported = crate::trip::first_use::require_session(
+            &transaction,
+            session_id,
+            &self.compatibility_bundles,
+        )? || transaction.query_row(
             "SELECT EXISTS(
-                SELECT 1 FROM capabilities current_capability
-                WHERE current_capability.rowid=(
-                    SELECT latest_capability.rowid FROM capabilities latest_capability
-                    WHERE latest_capability.provider=?1
-                      AND latest_capability.executable_version=?2
-                      AND latest_capability.role=?3
-                      AND latest_capability.mode='interactive_pty'
-                    ORDER BY latest_capability.checked_at DESC,
-                             latest_capability.rowid DESC LIMIT 1)
-                  AND current_capability.config_hash=?4
-                  AND current_capability.status='supported'
-                  AND current_capability.proof_json!='{}')",
+                SELECT 1 FROM capabilities
+                WHERE provider=?1 AND executable_version=?2 AND role=?3 AND mode='interactive_pty'
+                  AND config_hash=?4 AND status='supported' AND proof_json!='{}')",
             params![
                 launch.provider.to_string(),
                 launch.executable_version,
@@ -13686,6 +14012,7 @@ impl Store {
              VALUES(?1,?2,?3,?4,?5,?6,?7,'reserved',?8,?9,?10,?11,?12,?13,?14,?15,?15)",
             params![uuid::Uuid::new_v4().to_string(),session_id,ordinal,epoch,launch_json,capability_key,capability_identity_json,prior_exit,prior_epoch,prior_boot,prior_anchor,prior_root,prior_group,hook_event_boundary_rowid,now],
         )?;
+        bind_codex_proof(&transaction, session_id, &now)?;
         transaction.execute("UPDATE role_generations SET status='launch_reserved',updated_at=?1 WHERE id=(SELECT role_generation_id FROM sessions WHERE id=?2)",params![now,session_id])?;
         if matches!(
             role_text.as_str(),
@@ -13715,8 +14042,23 @@ impl Store {
             |row| row.get(0),
         )?;
         let frozen_launch: LaunchConfig = serde_json::from_str(&frozen_launch)?;
-        require_supported_capability_in(&tx, &frozen_launch, &self.compatibility_bundles)?;
-        let(generation,status,recovery_count):(String,String,i64)=tx.query_row("SELECT s.role_generation_id,s.status,(SELECT COUNT(*) FROM recovery_records r WHERE r.session_id=s.id AND r.state='resolved_quiescent') FROM sessions s JOIN role_generations rg ON rg.id=s.role_generation_id WHERE s.id=?1 AND s.native_session_id IS NOT NULL AND s.native_session_id!='' AND s.capability_identity_json IS NOT NULL AND EXISTS(SELECT 1 FROM capabilities current_capability WHERE current_capability.rowid=(SELECT latest_capability.rowid FROM capabilities latest_capability WHERE latest_capability.provider=s.provider AND latest_capability.executable_version=s.executable_version AND latest_capability.role=rg.role AND latest_capability.mode=CASE WHEN json_type(s.launch_config_json,'$.security_policy.checkout_scope')='object' THEN 'main_checkout' ELSE 'interactive_pty' END ORDER BY latest_capability.checked_at DESC,latest_capability.rowid DESC LIMIT 1) AND current_capability.config_hash=s.capability_key AND current_capability.status='supported' AND current_capability.proof_json!='{}')",params![session_id],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?))).optional()?.ok_or_else(||anyhow!("session lacks a same-generation native candidate with current Supported frozen capability evidence"))?;
+        let local =
+            crate::trip::first_use::require_session(&tx, session_id, &self.compatibility_bundles)?;
+        if !local {
+            require_supported_capability_in(&tx, &frozen_launch, &self.compatibility_bundles)?;
+        }
+        let (generation, status, recovery_count): (String, String, i64) = tx.query_row(
+            "SELECT s.role_generation_id,s.status,(SELECT COUNT(*) FROM recovery_records r
+               WHERE r.session_id=s.id AND r.state='resolved_quiescent')
+             FROM sessions s JOIN role_generations rg ON rg.id=s.role_generation_id
+             LEFT JOIN capabilities c ON c.provider=s.provider AND c.executable_version=s.executable_version
+               AND c.role=rg.role AND c.config_hash=s.capability_key
+               AND c.mode=CASE WHEN json_type(s.launch_config_json,'$.security_policy.checkout_scope')='object'
+                 THEN 'main_checkout' ELSE 'interactive_pty' END
+             WHERE s.id=?1 AND s.native_session_id!='' AND s.capability_identity_json IS NOT NULL
+               AND (?2 OR (c.status='supported' AND c.proof_json!='{}'))",
+            params![session_id,local], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)),
+        ).optional()?.context("session lacks a same-generation native candidate with current Supported frozen capability evidence")?;
         if status != "exited" {
             bail!("role resume requires a quiescent exited session")
         }
@@ -13956,28 +14298,21 @@ impl Store {
             &launch.cwd,
             &self.compatibility_bundles,
         )?;
-        let capability_supported: bool = tx.query_row(
-            "SELECT EXISTS(
-                SELECT 1 FROM capabilities current_capability
-                WHERE current_capability.rowid=(
-                    SELECT latest_capability.rowid FROM capabilities latest_capability
-                    WHERE latest_capability.provider=?1
-                      AND latest_capability.executable_version=?2
-                      AND latest_capability.role=?3
-                      AND latest_capability.mode='interactive_pty'
-                    ORDER BY latest_capability.checked_at DESC,
-                             latest_capability.rowid DESC LIMIT 1)
-                  AND current_capability.config_hash=?4
-                  AND current_capability.status='supported'
-                  AND current_capability.proof_json!='{}')",
-            params![
-                launch.provider.to_string(),
-                launch.executable_version,
-                launch.role.to_string(),
-                capability_key
-            ],
-            |row| row.get(0),
-        )?;
+        let capability_supported =
+            crate::trip::first_use::require_session(&tx, session_id, &self.compatibility_bundles)?
+                || tx.query_row(
+                    "SELECT EXISTS(
+                SELECT 1 FROM capabilities
+                WHERE provider=?1 AND executable_version=?2 AND role=?3 AND mode='interactive_pty'
+                  AND config_hash=?4 AND status='supported' AND proof_json!='{}')",
+                    params![
+                        launch.provider.to_string(),
+                        launch.executable_version,
+                        launch.role.to_string(),
+                        capability_key
+                    ],
+                    |row| row.get(0),
+                )?;
         if !main && !capability_supported {
             bail!(
                 "exact resume capability is no longer supported for the frozen invocation identity"
@@ -14018,7 +14353,7 @@ impl Store {
             if prompt_hash != Some(json_hash(&turn.prompt)?.as_str()) {
                 bail!("The prepared reviewer input differs from the reserved recheck.")
             }
-            turn.bind(&tx, &now)?;
+            turn.bind(&tx, &self.compatibility_bundles, &now)?;
         }
         let (lifecycle_current, phase_allowed, review_current, held_workflow_validation): (bool, bool, bool, bool) = tx.query_row(
             "SELECT a.status IN ('running','needs_input','held') AND t.lifecycle IN ('in_progress','validation','awaiting_review') AND t.archived_at IS NULL,
@@ -14055,6 +14390,25 @@ impl Store {
         let role: RoleKind = role_text.parse().map_err(|error: String| anyhow!(error))?;
         if role != launch.role {
             bail!("resume role changed")
+        }
+        if role == RoleKind::CodeReviewer && retained.is_none() && !main_verification {
+            let replacement: Option<String> = tx
+                .query_row(
+                    "SELECT id FROM review_requests WHERE session_id=?1 AND role_generation_id=?2
+                   AND delivery_state='delivered' AND replacement_of IS NOT NULL",
+                    params![session_id, generation],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if let Some(request) = replacement {
+                crate::review::replacement::require_independent_reviewer(
+                    &tx,
+                    &self.compatibility_bundles,
+                    &attempt,
+                    "code",
+                    &request,
+                )?;
+            }
         }
         require_no_session_provider_failure_hold(&tx, session_id)?;
         if !role_capacity_available(&tx, &provider, role, Some(session_id), None)? {
@@ -14130,6 +14484,7 @@ impl Store {
             "UPDATE role_generations SET status='launch_reserved',updated_at=?1 WHERE id=?2",
             params![now, generation],
         )?;
+        bind_codex_proof(&tx, session_id, &now)?;
         if role.is_reviewer() && !main_verification {
             crate::review::reserve_review_resume(&tx, session_id, epoch, retained.is_some())?;
         }
@@ -14394,6 +14749,87 @@ impl Store {
         )
     }
 
+    pub(crate) fn write_keyboard_submission(
+        &self,
+        binding: &AttachmentBinding,
+        lease_secret: &str,
+        write: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        let process_json = serde_json::to_string(&binding.process)?;
+        let operation = uuid::Uuid::new_v4().to_string();
+        let mut connection = self.lock()?;
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        verify_input_lease_in(
+            &tx,
+            &binding.session_id,
+            lease_secret,
+            &process_json,
+            &binding.role_generation_id,
+        )?;
+        // The hook can arrive during write_all. Reserve the preceding turn once, even
+        // if a partial write fails and a later write succeeds before the next hook.
+        let reserved = tx.execute(
+            &format!(
+                "WITH {}
+                 INSERT INTO audit_events(id,operation_id,actor_kind,actor_id,event_code,entity_kind,entity_id,detail_json,created_at)
+                 SELECT 'first-use-keyboard-reserved:'||accepted.id,?5,'service',g.id,'first_use.keyboard_reserved',
+                    'session',s.id,json_object('transcript_epoch',s.transcript_epoch,
+                      'accepted_hook_event_id',accepted.id,'first_use_binding',json_extract(receipt.detail_json,'$.first_use_binding')),?6
+                 FROM accepted JOIN sessions s ON s.id=?1
+                 JOIN role_generations g ON g.id=s.role_generation_id
+                 JOIN input_leases l ON l.session_id=s.id
+                 JOIN audit_events receipt ON receipt.entity_kind='session' AND receipt.entity_id=s.id
+                   AND receipt.actor_kind='hook' AND receipt.actor_id=g.id AND receipt.event_code='provider.hook.received'
+                   AND receipt.created_at=accepted.received_at AND json_extract(receipt.detail_json,'$.hook_event_id')=accepted.id
+                 WHERE s.provider='claude' AND s.first_use_id IS NOT NULL AND s.native_session_id=s.id
+                   AND s.transcript_epoch=?2 AND s.process_identity_json=?3 AND g.id=?4 AND g.status='running'
+                   AND l.owner_kind='human' AND TRIM(l.owner_id)!='' AND l.owner_id NOT LIKE 'guidance:%'
+                   AND json_type(receipt.detail_json,'$.first_use_binding')='text'
+                 ON CONFLICT(id) DO NOTHING",
+                crate::workflow::CURRENT_TURN_HOOKS_SQL
+            ),
+            params![
+                binding.session_id,
+                binding.transcript_epoch,
+                process_json,
+                binding.role_generation_id,
+                operation,
+                Utc::now().to_rfc3339()
+            ],
+        )?;
+        tx.commit()?;
+        drop(connection);
+
+        write()?;
+        if reserved == 0 {
+            return Ok(());
+        }
+        // The accepted turn and lease may have advanced. Confirm only this write
+        // against the original invocation, without storing any terminal content.
+        let confirmed = self.lock()?.execute(
+            "INSERT INTO audit_events(id,operation_id,actor_kind,actor_id,event_code,entity_kind,entity_id,detail_json,created_at)
+             SELECT 'first-use-keyboard:'||json_extract(r.detail_json,'$.accepted_hook_event_id'),
+                    r.operation_id,'service',g.id,'first_use.keyboard_submitted','session',s.id,r.detail_json,?5
+             FROM audit_events r JOIN sessions s ON s.id=r.entity_id
+             JOIN role_generations g ON g.id=s.role_generation_id AND g.id=r.actor_id
+             WHERE r.operation_id=?1 AND r.event_code='first_use.keyboard_reserved'
+               AND r.actor_kind='service' AND r.entity_kind='session' AND s.id=?2
+               AND s.transcript_epoch=?3 AND s.process_identity_json=?4
+               AND s.status='running' AND g.status='running'",
+            params![
+                operation,
+                binding.session_id,
+                binding.transcript_epoch,
+                process_json,
+                Utc::now().to_rfc3339()
+            ],
+        ).context("keyboard input was written but its receipt could not be saved")?;
+        if confirmed != 1 {
+            bail!("keyboard input was written but the invocation changed before confirmation")
+        }
+        Ok(())
+    }
+
     pub(crate) fn reminder_guidance_for_lease(
         connection: &Connection,
         session_id: &str,
@@ -14463,6 +14899,126 @@ impl Store {
     }
 }
 
+// A delayed publication cannot restore authority using an observation made before a failure.
+pub(crate) fn require_fresh_qualification(db: &Connection, session: &str, key: &str) -> Result<()> {
+    let stale: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sessions s JOIN role_generations g ON g.id=s.role_generation_id
+           JOIN capabilities c ON c.provider=s.provider AND c.executable_version=s.executable_version
+             AND c.role=g.role AND c.config_hash=?2
+             AND c.mode=CASE g.role WHEN 'single_agent' THEN 'single_agent_writer' ELSE 'interactive_pty' END
+           JOIN audit_events e ON e.actor_kind='service' AND e.event_code=CASE g.role
+             WHEN 'single_agent' THEN 'codex.writer.policy_mismatch' ELSE 'codex.trip.policy_mismatch' END
+             AND json_extract(e.detail_json,'$.capability_id')=c.id
+           WHERE s.id=?1 AND COALESCE(julianday(s.created_at)>julianday(e.created_at),0)=0)",
+        params![session, key],
+        |row| row.get(0),
+    )?;
+    if stale {
+        bail!("Codex reported a policy change. Run a new check for this profile.")
+    }
+    Ok(())
+}
+
+fn codex_proof_revision(
+    db: &Connection,
+    session: &str,
+) -> Result<Option<(Option<String>, String)>> {
+    let row: Option<(Option<String>, String)> = db
+        .query_row(
+            "SELECT c.id,json_array(s.id,s.transcript_epoch,g.id,rc.id,s.launch_config_json,
+                 s.capability_identity_json,c.id,c.checked_at,c.proof_json,c.config_hash,c.status,
+                 b.id,b.observed_at,b.preflight_revision,b.preflight_json,s.capability_key,
+                 g.config_revision,g.authority_generation,pa.id,pa.proof_hash,pa.prepared_scope_hash,pa.activated_at)
+         FROM sessions s JOIN role_generations g ON g.id=s.role_generation_id
+         JOIN role_credentials rc ON rc.role_generation_id=g.id AND rc.revoked_at IS NULL
+         LEFT JOIN first_use_bindings b ON b.id=s.first_use_id AND b.invalidated_at IS NULL
+           AND b.provider=s.provider AND b.executable_version=s.executable_version
+           AND b.role=g.role AND b.capability_key=s.capability_key
+         LEFT JOIN capabilities c ON c.provider=s.provider AND c.executable_version=s.executable_version
+           AND c.role=g.role AND c.config_hash=s.capability_key
+           AND c.mode=CASE g.role WHEN 'single_agent' THEN 'single_agent_writer' ELSE 'interactive_pty' END
+         LEFT JOIN execution_bindings eb ON eb.role_generation_id=g.id AND g.role='single_agent'
+           AND eb.attempt_id=g.attempt_id AND eb.actor=g.role AND eb.slot_key=g.role
+         LEFT JOIN workflow_run_profiles rp ON rp.attempt_id=eb.attempt_id AND rp.slot_key=eb.slot_key
+           AND rp.policy_hash=eb.policy_hash
+         LEFT JOIN profile_admissions pa ON pa.id=rp.admission_id AND pa.profile_revision_id=rp.profile_revision_id
+           AND pa.policy_hash=rp.policy_hash AND pa.first_use_id IS s.first_use_id
+         WHERE s.id=?1 AND s.provider='codex' AND g.provider=s.provider
+           AND ((g.role!='single_agent' AND json_extract(s.launch_config_json,'$.security_policy.transport')=?2
+             AND ((s.validation_cell IS NULL AND s.setup_permit_id IS NULL)
+               OR (s.validation_cell='trip_runtime_probe' AND EXISTS(
+                 SELECT 1 FROM trip_runtime_probes p WHERE p.attempt_id=g.attempt_id
+                   AND p.role=g.role AND p.capability_key=s.capability_key))))
+           OR (g.role='single_agent' AND s.validation_cell IS NULL AND s.setup_permit_id IS NULL
+             AND pa.state='activated' AND pa.capability_key=s.capability_key
+             AND (pa.first_use_id IS NOT NULL OR (json_extract(c.proof_json,'$.admission_id')=pa.id
+               AND json_extract(c.proof_json,'$.prepared_scope_hash')=pa.prepared_scope_hash))
+             AND json_extract(s.launch_config_json,'$.actor')=g.role
+             AND json_extract(s.launch_config_json,'$.provider')=s.provider
+             AND json_extract(s.launch_config_json,'$.executable_version')=s.executable_version
+             AND json_extract(s.launch_config_json,'$.execution_policy_hash')=eb.policy_hash
+             AND json_extract(s.launch_config_json,'$.argv[0]')=?3
+             AND json_extract(s.launch_config_json,'$.model')=?4
+             AND json_extract(s.launch_config_json,'$.effort')='high'
+             AND json_type(s.launch_config_json,'$.checkout_scope') IS NULL
+             AND json_type(s.capability_identity_json,'$.security_policy.checkout_scope') IS NULL
+             AND json_extract(s.capability_identity_json,'$.provider')=s.provider
+             AND json_extract(s.capability_identity_json,'$.executable_version')=s.executable_version
+             AND json_extract(s.capability_identity_json,'$.security_policy.model')=?4
+             AND json_extract(s.capability_identity_json,'$.security_policy.effort')='high'
+             AND json_extract(s.capability_identity_json,'$.security_policy.transport')=?5
+             AND json_extract(s.capability_identity_json,'$.security_policy.credential')='bridge_only'
+             AND json_extract(s.capability_identity_json,'$.hook_revision')=?5
+             AND json_extract(s.capability_identity_json,'$.policy_binding_hash')=
+                 json_extract(s.launch_config_json,'$.policy_binding.effective_hash')))
+           AND (s.first_use_id IS NULL OR b.id IS NOT NULL)
+           AND ((c.status='supported' AND c.proof_json!='{}')
+             OR (b.id IS NOT NULL AND (c.id IS NULL OR c.status='unverified')))",
+            params![session, crate::providers::codex::structured_writer::TRIP_TRANSPORT,
+                crate::providers::CODEX_WRITER_BRIDGE, crate::providers::codex::structured_writer::MODEL,
+                crate::providers::codex::structured_writer::TRANSPORT],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    row.map(|(id, record)| Ok((id, json_hash(&record)?)))
+        .transpose()
+}
+
+// Requalification updates a capability in place. Its ID alone cannot bind a late report.
+pub(crate) fn bind_codex_proof(db: &Connection, session: &str, now: &str) -> Result<()> {
+    if let Some((id, revision)) = codex_proof_revision(db, session)? {
+        db.execute(
+            "INSERT INTO audit_events(id,operation_id,actor_kind,event_code,entity_kind,entity_id,detail_json,created_at)
+             SELECT ?1,?1,'service',CASE role WHEN 'single_agent' THEN 'codex.writer.proof_bound'
+               ELSE 'codex.trip.proof_bound' END,'session',?2,?3,?4 FROM role_generations
+             WHERE id=(SELECT role_generation_id FROM sessions WHERE id=?2)",
+            params![uuid::Uuid::new_v4().to_string(), session,
+                serde_json::json!({"capability_id":id,"revision":revision}).to_string(), now],
+        )?;
+    }
+    Ok(())
+}
+
+fn require_codex_bridge_peer(raw: &str, peer: &RolePeerProvenance) -> Result<()> {
+    use crate::domain::same_process_start;
+    let process: crate::domain::ProcessIdentity = serde_json::from_str(raw)?;
+    if process.pid <= 1
+        || process.process_group_id <= 0
+        || peer.state != "managed_process_group_untrusted_payload"
+        || peer.peer_pid != process.pid
+        || peer.managed_root_pid != process.pid
+        || peer.peer_process_group_id != process.process_group_id
+        || !same_process_start(&peer.peer_start_marker, &process.native_start_marker)
+        || !same_process_start(
+            &peer.managed_root_start_marker,
+            &process.native_start_marker,
+        )
+    {
+        bail!("Only the current Codex bridge may use this role credential")
+    }
+    Ok(())
+}
+
 // Structured Codex roles keep their credential in the bridge. Ordinary CLI
 // hooks can come from descendants, but only the bridge may speak for stdio.
 pub(crate) fn require_codex_trip_peer(
@@ -14472,7 +15028,6 @@ pub(crate) fn require_codex_trip_peer(
     peer: &RolePeerProvenance,
     hook: Option<&serde_json::Value>,
 ) -> Result<()> {
-    use crate::domain::same_process_start;
     use crate::providers::codex::{
         is_structured_version,
         structured_writer::{MODEL, TRANSPORT as WRITER_TRANSPORT, TRIP_TRANSPORT},
@@ -14578,22 +15133,7 @@ pub(crate) fn require_codex_trip_peer(
     if !scope_matches {
         bail!("Codex worker does not match the reserved verification scope")
     }
-    let process: crate::domain::ProcessIdentity =
-        serde_json::from_str(&process.context("Missing Codex TRIP bridge process")?)?;
-    if process.pid <= 1
-        || process.process_group_id <= 0
-        || peer.state != "managed_process_group_untrusted_payload"
-        || peer.peer_pid != process.pid
-        || peer.managed_root_pid != process.pid
-        || peer.peer_process_group_id != process.process_group_id
-        || !same_process_start(&peer.peer_start_marker, &process.native_start_marker)
-        || !same_process_start(
-            &peer.managed_root_start_marker,
-            &process.native_start_marker,
-        )
-    {
-        bail!("Only the current Codex TRIP bridge may use this role credential")
-    }
+    require_codex_bridge_peer(&process.context("Missing Codex TRIP bridge process")?, peer)?;
     if let Some(event) = hook {
         if event["transport"] != TRIP_TRANSPORT
             || event["model"] != MODEL
@@ -14829,13 +15369,38 @@ pub(crate) struct ProbeRefused;
 
 fn verify_probe_launch(
     transaction: &Transaction<'_>,
+    bundles: &crate::provider_compatibility::BundleSet,
     context: &SingleAgentLaunchContext,
     launch: &crate::providers::SingleAgentLaunch,
 ) -> Result<()> {
     let Some(admission) =
         crate::workflow::single_agent_probe_admission(transaction, &context.task_id)?
     else {
-        if context.core_capability_key.is_none() {
+        let current = crate::workflow::activated_writer_identity(
+            transaction,
+            bundles,
+            &context.admission_id,
+        )?
+        .ok_or(ProbeRefused)?;
+        let matches: bool = transaction.query_row(
+            "SELECT a.first_use_id IS NULL OR (
+                r.provider=?2 AND r.model=?3 AND r.effort=?4 AND r.profile_hash=?5 AND r.adapter_hash=?6
+                AND r.id=?7 AND r.policy_hash=?8 AND a.project_id=p.project_id
+                AND json_type(?9,'$.checkout_scope') IS NULL
+                AND json_extract(?9,'$.execution_policy_hash')=r.policy_hash
+                AND json_extract(?9,'$.actor')='single_agent')
+             FROM profile_admissions a JOIN agent_profile_revisions r ON r.id=a.profile_revision_id
+             JOIN tasks p ON p.id=?10 WHERE a.id=?1",
+            params![context.admission_id,launch.record["provider"].as_str(),launch.record["model"].as_str(),
+                launch.record["effort"].as_str(),context.profile_hash,context.adapter_hash,
+                context.profile_revision_id,context.policy_hash,launch.record.to_string(),context.task_id],
+            |row| row.get(0),
+        )?;
+        if !matches {
+            bail!("The prepared writer differs from the selected isolated profile.")
+        }
+        if context.core_capability_key.as_ref() != Some(&context.core_capability_key_for(&current)?)
+        {
             return Err(ProbeRefused.into());
         }
         return Ok(());
@@ -15260,6 +15825,11 @@ impl Store {
         if !purpose.is_writer() {
             bail!("Reader and reviewer execution has been retired.")
         }
+        crate::trip::first_use::require_session(
+            &connection,
+            &session_id,
+            &self.compatibility_bundles,
+        )?;
         let review_delivery_id = None;
         Ok(Some(crate::domain::SingleAgentContext {
             purpose,
@@ -15585,6 +16155,20 @@ impl Store {
                 Some(documents.capture()?),
             );
         }
+        if !crate::trip::first_use::observe_report(
+            &transaction,
+            &self.compatibility_bundles,
+            &context.session_id,
+            &context.transcript_epoch,
+            &context.credential_id,
+            &result_id,
+            &now,
+        )? {
+            transaction.commit()?;
+            bail!(
+                "The writer's first use could not be confirmed. Review the task before continuing."
+            )
+        }
         transaction.execute(
             "INSERT INTO role_results(id,operation_id,session_id,role_generation_id,outcome,summary,evidence_json,metadata_json,created_at)
              VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
@@ -15730,6 +16314,7 @@ impl Store {
             Some(mode) => Some(
                 crate::workflow::single_agent_resume_target_for_verification(
                     &connection,
+                    &self.compatibility_bundles,
                     attempt_id,
                     Some(mode),
                     verification,
@@ -15794,12 +16379,35 @@ impl Store {
         crate::workflow::validate_workspace_checkout(&connection, &task_id, &workspace_policy)?;
         let main = crate::workspace::policy_mode(&workspace_policy)?
             == crate::domain::WorkspaceMode::MainCheckout;
+        if main
+            && connection.query_row(
+                "SELECT first_use_id IS NOT NULL FROM profile_admissions WHERE id=?1",
+                [&admission_id],
+                |row| row.get::<_, bool>(0),
+            )?
+        {
+            bail!("First use cannot authorize Original folder work")
+        }
+        let resumed_session = resume.as_ref().map(|target| target.session_id.as_str());
         let core_capability_key = capability_key.clone();
         let capability_key = if main && !verification {
-            connection.query_row("SELECT config_hash FROM capabilities WHERE mode='main_checkout' AND role='single_agent'
-                AND status='supported' AND json_extract(proof_json,'$.authorization.scope_hash')=?1
-                ORDER BY checked_at DESC,rowid DESC LIMIT 1",
-                params![workspace_policy["checkout_authorization"]["scope_hash"].as_str()], |row| row.get(0)).optional()?
+            connection.query_row(
+                "SELECT c.config_hash FROM capabilities c
+                 JOIN controls ctl ON ctl.attempt_id=?2 AND ctl.kind='main_checkout_verify'
+                   AND ctl.state='finished' AND json_extract(ctl.payload_json,'$.actor')='single_agent'
+                 WHERE c.provider=?3 AND c.mode='main_checkout' AND c.role='single_agent'
+                   AND c.status='supported' AND json_extract(c.proof_json,'$.authorization.scope_hash')=?1
+                   AND json_extract(c.proof_json,'$.config_hash')=c.config_hash
+                   AND (json_extract(ctl.payload_json,'$.capability_key')=c.config_hash
+                     OR (json_extract(c.proof_json,'$.control_id')=ctl.id
+                       AND json_extract(c.proof_json,'$.writer_admission.id')=?4
+                       AND json_extract(c.proof_json,'$.writer_admission.core_key')=?5))
+                   AND (?6 IS NULL OR c.config_hash=(SELECT capability_key FROM sessions WHERE id=?6))
+                 ORDER BY ctl.rowid DESC LIMIT 1",
+                params![workspace_policy["checkout_authorization"]["scope_hash"].as_str(),
+                    attempt_id, provider.to_string(), admission_id, core_capability_key, resumed_session],
+                |row| row.get(0),
+            ).optional()?
         } else if main {
             None
         } else {
@@ -15837,7 +16445,6 @@ impl Store {
         if compiled != policy_hash {
             bail!("This release compiles a different Single agent policy than the run bound; request rework under current authority")
         }
-        let resumed_session = resume.as_ref().map(|target| target.session_id.as_str());
         if !local_check
             && !session_capacity_available(
                 &connection,
@@ -15964,7 +16571,7 @@ impl Store {
         let now = Utc::now().to_rfc3339();
         let mut connection = self.lock()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        verify_probe_launch(&transaction, context, launch)?;
+        verify_probe_launch(&transaction, &self.compatibility_bundles, context, launch)?;
         if existing_schedule_reservation_in(&transaction, context, launch, true)? {
             return Ok(());
         }
@@ -16001,6 +16608,7 @@ impl Store {
         }
         let current = crate::workflow::single_agent_resume_target_for_verification(
             &transaction,
+            &self.compatibility_bundles,
             &context.attempt_id,
             Some(mode),
             context.verification,
@@ -16123,6 +16731,7 @@ impl Store {
             "UPDATE role_generations SET status='launch_reserved',updated_at=?1 WHERE id=?2 AND status='exited'",
             params![now, target.role_generation_id],
         )?;
+        bind_codex_proof(&transaction, &target.session_id, &now)?;
         // The person's answer, or the restart notice, supersedes the reports
         // that asked for it.
         transaction.execute(
@@ -16218,7 +16827,7 @@ impl Store {
         let now = Utc::now().to_rfc3339();
         let mut connection = self.lock()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        verify_probe_launch(&transaction, context, launch)?;
+        verify_probe_launch(&transaction, &self.compatibility_bundles, context, launch)?;
         if existing_schedule_reservation_in(&transaction, context, launch, false)? {
             return Ok(());
         }
@@ -16319,8 +16928,9 @@ impl Store {
         transaction.execute(
             "INSERT INTO sessions(id,role_generation_id,provider,status,launch_config_json,executable_version,transcript_epoch,
                hook_trust_state,created_at,updated_at,workflow_version,workflow_hash,prompt_hash,capability_key,
-               capability_identity_json,lane_id,schedule_occurrence_id,schedule_authorization_id)
-             VALUES(?1,?2,?3,'launch_reserved',?4,?5,?6,'pending_observation',?7,?7,?8,?9,?10,?11,?12,'default',?13,?14)",
+               capability_identity_json,lane_id,schedule_occurrence_id,schedule_authorization_id,first_use_id)
+             VALUES(?1,?2,?3,'launch_reserved',?4,?5,?6,'pending_observation',?7,?7,?8,?9,?10,?11,?12,'default',?13,?14,
+               (SELECT first_use_id FROM profile_admissions WHERE id=?15))",
             params![
                 context.session_id,
                 context.role_generation_id,
@@ -16335,7 +16945,8 @@ impl Store {
                 capability_key,
                 serde_json::to_string(&launch.identity)?,
                 schedule_binding.as_ref().map(|binding| &binding.occurrence_id),
-                schedule_binding.as_ref().map(|binding| &binding.authorization_id)
+                schedule_binding.as_ref().map(|binding| &binding.authorization_id),
+                context.admission_id
             ],
         )?;
         transaction.execute(
@@ -16352,6 +16963,7 @@ impl Store {
                 if context.purpose == crate::domain::ProfilePurpose::RepositoryReviewer { "fresh" } else { "retained" }
             ],
         )?;
+        bind_codex_proof(&transaction, &context.session_id, &now)?;
         transaction.commit()?;
         Ok(())
     }
@@ -16407,7 +17019,7 @@ fn existing_schedule_reservation_in(
     Ok(true)
 }
 
-pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 2;
+pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 3;
 pub(crate) const APPLICATION_ID: i64 = 0x4150_4e45; // APNE
 
 /// Reads the durable state cursor. It is committed state only when the
@@ -16440,7 +17052,7 @@ pub(crate) fn reject_incompatible_header(path: &Path) -> Result<()> {
     };
     if let Some((version, application)) = schema_header(&mut file)? {
         if version != 0 || application != 0 {
-            require_version(version.into(), application.into())?;
+            require_schema_version(version.into(), application.into())?;
         }
     }
     Ok(())
@@ -16462,7 +17074,7 @@ pub(crate) fn schema_header(file: &mut fs::File) -> Result<Option<(u32, u32)>> {
     )))
 }
 
-fn require_version(version: i64, application: i64) -> Result<()> {
+pub(crate) fn require_schema_version(version: i64, application: i64) -> Result<()> {
     if version != CURRENT_SCHEMA_VERSION || application != APPLICATION_ID {
         bail!("unsupported database schema version {version}; choose Start fresh in AgentPane to use a new folder")
     }
@@ -16472,7 +17084,7 @@ fn require_version(version: i64, application: i64) -> Result<()> {
 pub(crate) fn require_current_schema(connection: &Connection) -> Result<()> {
     let version = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
     let application = connection.query_row("PRAGMA application_id", [], |row| row.get(0))?;
-    require_version(version, application)
+    require_schema_version(version, application)
 }
 
 pub(crate) fn browser_launch_receipt_in(
@@ -19679,9 +20291,11 @@ fn match_submitted_guidance(
     text: &str,
     now: &str,
     reason: &str,
-) -> Result<()> {
+) -> Result<Option<String>> {
     let mut statement = transaction.prepare(&format!(
-        "SELECT id,COALESCE(submitted_text,body),submitted_digest
+        "SELECT id,COALESCE(submitted_text,body),submitted_digest,
+            state='written_awaiting_submit' AND reason IS 'written_through_verified_input_lease'
+              AND written_at IS NOT NULL AND submitted_text IS NOT NULL AND submitted_digest IS NOT NULL
          FROM guidance_messages
          WHERE role_generation_id=?1 AND state IN ('written_awaiting_submit','delivery_unknown')
            AND {CURRENT_GUIDANCE_DELIVERY}
@@ -19693,20 +20307,21 @@ fn match_submitted_guidance(
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
                 row.get::<_, Option<String>>(2)?,
+                row.get::<_, bool>(3)?,
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     drop(statement);
     let matching = pending
         .iter()
-        .filter(|(_, submitted, digest)| {
+        .filter(|(_, submitted, digest, _)| {
             submitted_form_intact(submitted, digest.as_deref()) && submitted.trim() == text.trim()
         })
         .collect::<Vec<_>>();
     // Bound comparison work and fail closed when more than one current
     // delivery has the same complete edge-normalized submitted form.
     if pending.len() <= 100 && matching.len() == 1 {
-        transaction.execute(
+        let changed = transaction.execute(
             &format!(
                 "UPDATE guidance_messages
                  SET state='submitted',reason=?6,submitted_at=?3
@@ -19723,8 +20338,83 @@ fn match_submitted_guidance(
                 reason
             ],
         )?;
+        // First use needs a unique verified write even when reconciliation can settle older rows.
+        if changed == 1 && pending.len() == 1 && matching[0].3 {
+            return Ok(Some(matching[0].0.clone()));
+        }
     }
-    Ok(())
+    Ok(None)
+}
+
+fn claude_keyboard_turn(
+    db: &Connection,
+    context: &crate::domain::HookInvocation,
+    binding: &str,
+) -> Result<Option<String>> {
+    Ok(db.query_row(
+        &format!(
+            "WITH {}
+             SELECT accepted.id FROM accepted JOIN audit_events e ON e.id='first-use-keyboard-reserved:'||accepted.id
+             WHERE e.entity_kind='session' AND e.entity_id=?1 AND e.actor_kind='service' AND e.actor_id=?2
+               AND e.event_code='first_use.keyboard_reserved'
+               AND json_extract(e.detail_json,'$.transcript_epoch')=?3
+               AND json_extract(e.detail_json,'$.first_use_binding')=?4
+               AND NOT EXISTS(SELECT 1 FROM guidance_messages WHERE delivery_session_id=?1
+                 AND role_generation_id=?2 AND delivery_transcript_epoch=?3
+                 AND state IN ('delivery_reserved','written_awaiting_submit','delivery_unknown'))",
+            crate::workflow::CURRENT_TURN_HOOKS_SQL
+        ),
+        params![context.session_id, context.role_generation_id, context.transcript_epoch, binding],
+        |row| row.get(0),
+    ).optional()?)
+}
+
+fn claude_followup_matches(
+    db: &Connection,
+    context: &crate::domain::HookInvocation,
+    role: &str,
+    guidance: &str,
+    accepted: &str,
+    stop: &str,
+) -> Result<bool> {
+    let reminder = match report_reminder_for_guidance(db, guidance) {
+        Ok(reservation) => reservation,
+        Err(error) if error.is::<rusqlite::Error>() => return Err(error),
+        Err(_) => return Ok(false),
+    };
+    let resume = if let Some(reservation) = &reminder {
+        let binding = &reservation.binding;
+        if binding.session_id != context.session_id
+            || binding.role_generation_id != context.role_generation_id
+            || binding.role.to_string() != role
+            || binding.attempt_id != context.attempt_id
+            || binding.transcript_epoch != context.transcript_epoch
+            || binding.accepted_hook_event_id != accepted
+            || binding.stop_hook_event_id != stop
+        {
+            return Ok(false);
+        }
+        binding.resume_invocation_id.as_deref()
+    } else if role == "manager" {
+        None
+    } else {
+        return Ok(false);
+    };
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM guidance_messages m JOIN hook_events stop ON stop.id=?2
+           WHERE m.id=?1 AND m.attempt_id=?3 AND m.state='submitted'
+             AND julianday(m.written_at) BETWEEN julianday(stop.received_at) AND julianday(m.submitted_at)
+             AND (?4=0 OR (m.delivery_resume_invocation_id IS ?5 AND m.body=?6)))",
+        params![
+            guidance,
+            stop,
+            context.attempt_id,
+            reminder.is_some(),
+            resume,
+            REPORT_REMINDER_PROMPT
+        ],
+        |row| row.get(0),
+    )?)
 }
 
 // A row without a digest was written before submitted forms were recorded, as its body.
@@ -21311,13 +22001,8 @@ fn reserve_typed_setup_fresh_route(
               AND json_extract(event.detail_json,'$.observed_capability_key')=?16
               AND EXISTS(
                 SELECT 1 FROM capabilities current_capability
-                WHERE current_capability.rowid=(
-                    SELECT latest_capability.rowid FROM capabilities latest_capability
-                    WHERE latest_capability.provider=json_extract(event.detail_json,'$.observed_identity.provider')
-                      AND latest_capability.executable_version=json_extract(event.detail_json,'$.observed_identity.executable_version')
-                      AND latest_capability.role=json_extract(event.detail_json,'$.observed_identity.role')
-                      AND latest_capability.mode=json_extract(event.detail_json,'$.observed_identity.mode')
-                    ORDER BY latest_capability.checked_at DESC,latest_capability.rowid DESC LIMIT 1)
+                WHERE current_capability.provider=?11 AND current_capability.executable_version=?12
+                  AND current_capability.role=?13 AND current_capability.mode='interactive_pty'
                   AND current_capability.status='supported'
                   AND current_capability.proof_json!='{}'
                   AND current_capability.config_hash=json_extract(event.detail_json,'$.observed_capability_key'))
@@ -21414,13 +22099,24 @@ fn validate_frozen_capability(
     let frozen = frozen_key.ok_or_else(|| {
         anyhow!("session predates frozen capability identity; exact resume requires a fresh accounted session")
     })?;
-    if frozen != current_key {
+    if frozen != current_key
+        || crate::providers::capability_identity_key(&frozen_identity)? != frozen
+    {
         bail!("executable, hook, security policy, arguments, environment, model, or effort changed; exact resume requires a fresh accounted session")
     }
+    let mode = if frozen_identity
+        .security_policy
+        .get("checkout_scope")
+        .is_some()
+    {
+        "main_checkout"
+    } else {
+        "interactive_pty"
+    };
     let proof: Option<String> = connection.query_row(
         "SELECT proof_json FROM capabilities WHERE config_hash=?1 AND provider=?2 AND executable_version=?3 AND role=?4
-           AND mode IN ('interactive_pty','main_checkout') AND status='supported' ORDER BY checked_at DESC,rowid DESC LIMIT 1",
-        params![frozen,frozen_identity.provider.to_string(),frozen_identity.executable_version,frozen_identity.role.to_string()],|row|row.get(0),
+           AND mode=?5 AND status='supported'",
+        params![frozen,frozen_identity.provider.to_string(),frozen_identity.executable_version,frozen_identity.role.to_string(),mode],|row|row.get(0),
     ).optional()?;
     if let Some(proof) = proof {
         let proof: serde_json::Value = serde_json::from_str(&proof)?;
@@ -22017,22 +22713,46 @@ pub(crate) fn require_capability_record_contract_in(
     id: &str,
     key: &str,
 ) -> Result<serde_json::Value> {
-    let proof: String = connection.query_row(
-        "SELECT proof_json FROM capabilities WHERE id=?1 AND config_hash=?2 AND status='supported'",
+    let (proof, provider, version, role): (String, String, String, String) = connection.query_row(
+        "SELECT proof_json,provider,executable_version,role FROM capabilities
+         WHERE id=?1 AND config_hash=?2 AND status='supported'",
         params![id, key],
-        |row| row.get(0),
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
     )?;
-    require_capability_proof_contract_in(connection, key, &serde_json::from_str(&proof)?)
+    let identity =
+        require_capability_proof_contract_in(connection, key, &serde_json::from_str(&proof)?)?;
+    if identity["provider"] != provider
+        || identity["executable_version"] != version
+        || (role != "single_agent" && identity["role"] != role)
+    {
+        bail!("The capability row differs from its frozen source identity")
+    }
+    Ok(identity)
 }
 
 pub(crate) fn session_capability_is_current_in(
     connection: &Connection,
     session: &str,
+    bundles: Option<&crate::provider_compatibility::BundleSet>,
 ) -> Result<bool> {
+    if crate::trip::first_use::session_binding(connection, session)?.is_some() {
+        let Some(bundles) = bundles else {
+            return Ok(false);
+        };
+        return match crate::trip::first_use::require_session(connection, session, bundles) {
+            Err(error) if !error.is::<rusqlite::Error>() => Ok(false),
+            result => result,
+        };
+    }
     let row: Option<(String, String, String)> = connection
         .query_row(
             "SELECT s.capability_key,s.capability_identity_json,s.launch_config_json
-         FROM sessions s WHERE s.id=?1 AND s.capability_key IS NOT NULL
+         FROM sessions s JOIN role_generations g ON g.id=s.role_generation_id
+         WHERE s.id=?1 AND s.capability_key IS NOT NULL
+           AND json_valid(s.launch_config_json)
+           AND g.provider=s.provider AND s.provider=json_extract(s.launch_config_json,'$.provider')
+           AND g.role=json_extract(s.launch_config_json,'$.role')
+           AND s.executable_version=json_extract(s.launch_config_json,'$.executable_version')
            AND s.capability_identity_json IS NOT NULL",
             params![session],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
@@ -22050,11 +22770,9 @@ pub(crate) fn session_capability_is_current_in(
             "interactive_pty"
         };
         let proof: String = connection.query_row(
-            "SELECT c.proof_json FROM capabilities c WHERE c.rowid=(
-               SELECT latest.rowid FROM capabilities latest WHERE latest.provider=?1
-                 AND latest.executable_version=?2 AND latest.role=?3 AND latest.mode=?4
-               ORDER BY latest.checked_at DESC,latest.rowid DESC LIMIT 1)
-               AND c.config_hash=?5 AND c.status='supported' AND c.proof_json!='{}'",
+            "SELECT proof_json FROM capabilities WHERE provider=?1
+               AND executable_version=?2 AND role=?3 AND mode=?4
+               AND config_hash=?5 AND status='supported' AND proof_json!='{}'",
             params![
                 launch.provider.to_string(),
                 launch.executable_version,
@@ -22073,7 +22791,11 @@ pub(crate) fn session_capability_is_current_in(
             bail!("session capability differs from its frozen launch identity")
         }
         crate::providers::require_qualification_contract(&launch.security_policy, &proof)?;
-        require_capability_proof_contract_in(connection, &key, &proof).map(|_| ())
+        let source = require_capability_proof_contract_in(connection, &key, &proof)?;
+        if let Some(bundles) = bundles {
+            crate::providers::require_recorded_profile(bundles, &source)?;
+        }
+        Ok(())
     };
     Ok(validation().is_ok())
 }
@@ -22140,8 +22862,21 @@ pub(crate) fn require_supported_capability_in(
     )?;
     let key = crate::providers::capability_key(config)?;
     if let Some(scope) = config.security_policy.get("checkout_scope") {
-        let exact: Option<String>=connection.query_row("SELECT proof_json FROM capabilities WHERE role=?1 AND mode='main_checkout'
-            AND config_hash=?2 AND status='supported' AND json_extract(proof_json,'$.scope_hash')=?3",params![config.role.to_string(),key,json_hash(scope)?], |row|row.get(0)).optional()?;
+        let exact: Option<String> = connection
+            .query_row(
+                "SELECT proof_json FROM capabilities WHERE role=?1 AND mode='main_checkout'
+                   AND config_hash=?2 AND status='supported' AND json_extract(proof_json,'$.scope_hash')=?3
+                   AND provider=?4 AND executable_version=?5",
+                params![
+                    config.role.to_string(),
+                    key,
+                    json_hash(scope)?,
+                    config.provider.to_string(),
+                    config.executable_version
+                ],
+                |row| row.get(0),
+            )
+            .optional()?;
         let Some(proof) = exact else {
             bail!("Verify the exact Main checkout actor, native policy and protected roots; worktree capability cannot authorize this launch")
         };
@@ -22152,15 +22887,9 @@ pub(crate) fn require_supported_capability_in(
     }
     let exact: Option<String> = connection
         .query_row(
-            "SELECT current_capability.proof_json FROM capabilities current_capability
-            WHERE current_capability.rowid=(
-                SELECT latest_capability.rowid FROM capabilities latest_capability
-                WHERE latest_capability.provider=?1 AND latest_capability.executable_version=?2
-                  AND latest_capability.role=?3 AND latest_capability.mode='interactive_pty'
-                ORDER BY latest_capability.checked_at DESC,latest_capability.rowid DESC LIMIT 1)
-              AND current_capability.config_hash=?4
-              AND current_capability.status='supported'
-              AND current_capability.proof_json!='{}'",
+            "SELECT proof_json FROM capabilities
+             WHERE provider=?1 AND executable_version=?2 AND role=?3 AND mode='interactive_pty'
+               AND config_hash=?4 AND status='supported' AND proof_json!='{}'",
             params![
                 config.provider.to_string(),
                 config.executable_version,
@@ -22723,7 +23452,7 @@ fn writer_resume_preserves_session_identity_before_admission() {
 }
 
 #[cfg(test)]
-mod interruption_tests;
+pub(crate) mod interruption_tests;
 
 #[cfg(test)]
 pub(crate) mod provider_validation_tests;

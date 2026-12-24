@@ -730,7 +730,7 @@ impl Application {
             Vec::new()
         };
         let task_profiles = {
-            let mut statement=connection.prepare("SELECT json_object('role',ap.role,'settings_revision',ap.settings_revision,'source',ap.source,'profile',json(ap.profile_json),'profile_hash',ap.profile_hash,'base_project_config_revision_id',ap.project_config_revision_id,'base_project_configuration_hash',ap.project_configuration_hash,'adapter',ap.adapter_name,'adapter_hash',ap.adapter_hash,'capability_id',ap.capability_id,'capability_key',ap.capability_key,'capability_proof_hash',ap.capability_proof_hash,'effective_for_this_generation',ap.role=?2 AND ap.settings_revision=(SELECT config_revision FROM role_generations WHERE id=?3)) FROM trip_attempt_profiles ap WHERE ap.attempt_id=?1 ORDER BY ap.role")?;
+            let mut statement=connection.prepare("SELECT json_object('role',ap.role,'settings_revision',ap.settings_revision,'source',ap.source,'profile',json(ap.profile_json),'profile_hash',ap.profile_hash,'base_project_config_revision_id',ap.project_config_revision_id,'base_project_configuration_hash',ap.project_configuration_hash,'adapter',ap.adapter_name,'adapter_hash',ap.adapter_hash,'capability_id',ap.capability_id,'capability_key',ap.capability_key,'capability_proof_hash',ap.capability_proof_hash,'first_use_id',ap.first_use_id,'effective_for_this_generation',ap.role=?2 AND ap.settings_revision=(SELECT config_revision FROM role_generations WHERE id=?3)) FROM trip_attempt_profiles ap WHERE ap.attempt_id=?1 ORDER BY ap.role")?;
             let rows = statement
                 .query_map(
                     params![

@@ -162,7 +162,8 @@ struct AllProjects: View {
             Text("\(rows.count + extra)").font(.caption.bold()).foregroundColor(.secondary)
         }.padding(.top, 16)
         if rows.isEmpty && extra == 0 {
-            Text(lane == .attention ? "No tasks need your attention." : lane == .running ? "No tasks running." : "No drafts.")
+            Text(lane == .attention ? "No tasks in this section. Check Queue for other requests." :
+                 lane == .running ? "No tasks in progress on the board." : "No drafts on the board.")
                 .foregroundColor(studio.muted).studioCard()
         }
         taskRows(rows, revision: revision)
@@ -199,6 +200,7 @@ struct ProjectNotice: View {
     @Environment(\.studio) private var studio
     let item: J
     let revision: String
+    var focused = false
 
     private var currentSetup: J? {
         let target = item["target"]
@@ -229,7 +231,7 @@ struct ProjectNotice: View {
                 ($0.projectSetup || (setup != nil && !$0.taskID.isEmpty)) ? $0 : nil
         }
         let action = projectSetup ? "Project setup" : item["action"]["label"].text
-        VStack(alignment: .leading, spacing: 6) {
+        let detail = VStack(alignment: .leading, spacing: 6) {
             if let run {
                 Text(verbatim: run.title).font(.headline)
                 Text(verbatim: run.status)
@@ -244,7 +246,7 @@ struct ProjectNotice: View {
                     Text("Finish setting up your team to use TRIP.")
                 }
             } else {
-                Text(verbatim: item["title"].text).font(.headline)
+                if !focused { Text(verbatim: item["title"].text).font(.headline) }
                 Text(verbatim: item["reason"].text).font(.callout).textSelection(.enabled)
             }
             ForEach(sessions, id: \.id) { session in
@@ -273,14 +275,9 @@ struct ProjectNotice: View {
                         return
                     }
                     model.openAttention(target, id: item.id)
-                }.desktopAction(.navigation)
+                }.desktopAction(focused ? .primary : .navigation)
             }
-            ForEach(item["held_tasks"].items, id: \.heldTaskID) { held in
-                let task = model.state["tasks"].items.first { $0.id == held.heldTaskID }
-                Button(task?["title"].text ?? held.heldTaskID) {
-                    model.openOverview(.inbox, revision: revision, project: target["project_id"].text, task: held.heldTaskID)
-                }
-            }
+            HeldTasks(model: model, item: item, revision: revision)
             if !item["details"].text.isEmpty || (projectSetup && setup != nil && !item["reason"].text.isEmpty) {
                 StudioDisclosure("Details") {
                     if projectSetup && setup != nil { Text(verbatim: item["reason"].text).textSelection(.enabled) }
@@ -288,9 +285,36 @@ struct ProjectNotice: View {
                 }
             }
         }
-        .studioCard()
-        .overlay(RoundedRectangle(cornerRadius: 15).stroke(studio.colors.warning.opacity(0.6)))
-        .padding(.bottom, 6)
+        if focused {
+            detail
+            Text(verbatim: item.id).font(.caption.monospaced()).foregroundColor(studio.muted).textSelection(.enabled)
+        } else {
+            detail.studioCard()
+                .overlay(RoundedRectangle(cornerRadius: 15).stroke(studio.colors.warning.opacity(0.6)))
+                .padding(.bottom, 6)
+        }
+    }
+}
+
+@MainActor
+struct HeldTasks: View {
+    @ObservedObject var model: DesktopModel
+    let item: J
+    let revision: String
+
+    var body: some View {
+        ForEach(item["held_tasks"].items, id: \.heldTaskID) { held in
+            let task = model.state.row("tasks", held.heldTaskID)
+            Button(task.isNull ? held.heldTaskID : task["title"].text) {
+                var target = held
+                target["kind"] = "task"
+                guard model.state.row("attention", item.id) == item, model.state.resolves(target) else {
+                    model.showError(DesktopError.stale.localizedDescription)
+                    return
+                }
+                model.openOverview(.inbox, revision: revision, project: task["project_id"].text, task: held.heldTaskID)
+            }.desktopAction(.navigation)
+        }
     }
 }
 

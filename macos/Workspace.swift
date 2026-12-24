@@ -368,6 +368,7 @@ struct WorkspaceHeader: View {
 
 @MainActor
 struct WorkspaceFolderControls: View {
+    @Environment(\.studio) private var studio
     @ObservedObject var workspace: WorkspaceModel
     @ObservedObject var desktop: DesktopModel
     let send: (WorkspaceAction) -> Void
@@ -387,10 +388,10 @@ struct WorkspaceFolderControls: View {
                  ? "You opened a specific folder. Switching here leaves the usual data folder unchanged."
                  : "Switching changes the usual data folder for AgentPane and its command line.")
             if desktop.hasOlderJournal {
-                Text(verbatim: DesktopError.olderJournal.localizedDescription).foregroundColor(.orange)
+                Text(verbatim: DesktopError.olderJournal.localizedDescription).foregroundColor(studio.colors.warning)
             } else if desktop.pending != nil {
                 Text("Keep this folder to check the unconfirmed request later. Don’t repeat the action.")
-                    .foregroundColor(.orange)
+                    .foregroundColor(studio.colors.warning)
             }
             if let block {
                 Label(block, systemImage: "info.circle").foregroundColor(.secondary)
@@ -409,6 +410,7 @@ struct WorkspaceFolderControls: View {
 
 @MainActor
 struct WorkspaceRecovery: View {
+    @Environment(\.studio) private var studio
     @ObservedObject var model: WorkspaceModel
     @ObservedObject var desktop: DesktopModel
     let send: (WorkspaceAction) -> Void
@@ -446,7 +448,7 @@ struct WorkspaceRecovery: View {
                         Text("The last stop is unconfirmed. Checking status alone can’t confirm a stop. Stopping again may interrupt work.")
                     }
                     if let warning = status.startWarning, model.canStart || model.canSetUpAndStart {
-                        Text(warning).foregroundColor(.orange)
+                        Text(warning).foregroundColor(studio.colors.warning)
                     }
                     serviceActions(status)
                 }
@@ -495,9 +497,14 @@ struct WorkspaceRecovery: View {
                 Button("Start service") { send(.start) }.desktopAction(.primary)
             }
             if model.canStop { Button(model.stopTitle) { send(.stop) } }
-            if status.installed && !status.pending_installation && (status.login_enabled || status.login_pending != nil) {
+            if status.installed && !status.pending_installation &&
+                (!model.installationHeld || status.login_enabled || status.login_pending != nil) {
                 Button(status.loginActionTitle) { send(.login) }
             }
+        }
+        if model.canInstall && !model.installationHeld && status.installed && !status.pending_installation &&
+            !status.needsUpdate && model.installFailure == nil {
+            Button(status.installTitle) { send(.install) }
         }
     }
 }
@@ -556,7 +563,7 @@ struct WorkspaceView: View {
                 }
                 startupDetails
                 if let warning = status.startWarning, model.canStart || model.canSetUpAndStart {
-                    Text(warning).font(.callout).foregroundColor(.orange)
+                    Text(warning).font(.callout).foregroundColor(studio.colors.warning)
                 }
                 if model.canSetUpAndStart {
                     Button("Set up and start") { send(.setupAndStart) }
@@ -615,16 +622,22 @@ struct WorkspaceView: View {
         return ScrollView {
             VStack(alignment: .leading, spacing: 19) {
                 HStack {
-                    Label("Local service", systemImage: "server.rack").font(studio.title)
+                    Label("Service and recovery", systemImage: "server.rack").font(studio.title)
                     Spacer()
                     Button("Check connection") { send(.refresh) }.disabled(model.busy)
                 }
                 VStack(alignment: .leading, spacing: 10) {
                     StudioBadge("Service running", .success)
+                    Text(verbatim: model.path).textSelection(.enabled).foregroundColor(studio.muted)
                     Text("Closing this window keeps the queue running. Quitting AgentPane stops the service.")
+                    if let status = model.status, status.installed && !status.pending_installation,
+                       !model.installationHeld || status.login_enabled || status.login_pending != nil {
+                        Button(status.loginActionTitle) { send(.login) }
+                            .disabled(model.busy || model.settingUp || desktop.confirmation != nil)
+                    }
                     if !connected {
                         Text("The service is running, but AgentPane hasn’t loaded this workspace. Check the connection or open Recovery steps.")
-                            .foregroundColor(.orange)
+                            .foregroundColor(studio.colors.warning)
                     }
                 }.taskPanel()
                 VStack(alignment: .leading, spacing: 12) {
@@ -633,10 +646,12 @@ struct WorkspaceView: View {
                     switch snapshot.stopImpact {
                     case .idle: Text("No work is running.")
                     case .active(let tasks):
-                        Text("Stopping may interrupt these tasks").fontWeight(.medium)
+                        Label("Stopping may interrupt these tasks", systemImage: "exclamationmark.triangle")
+                            .foregroundColor(studio.colors.warning)
                         Text(verbatim: tasks).textSelection(.enabled)
                     case .unknown:
-                        Text("AgentPane couldn’t check all active work. Stopping may interrupt tasks.").foregroundColor(.orange)
+                        Text("AgentPane couldn’t check all active work. Stopping may interrupt tasks.")
+                            .foregroundColor(studio.colors.warning)
                     }
                     HStack {
                         Button("All projects") { desktop.filterWorkspace("") }.disabled(!connected)
@@ -645,14 +660,17 @@ struct WorkspaceView: View {
                         }.disabled(!connected)
                     }
                 }.taskPanel()
+                WorkspaceFolderControls(workspace: model, desktop: desktop, send: send)
+                Divider()
                 HStack {
                     Button("Recovery steps") {
                         if let showRecovery { showRecovery() } else { desktop.navigate(.diagnostics) }
                     }
-                    Button("Show diagnostics folder") { send(.diagnostics) }.disabled(model.path.isEmpty)
+                    Button("Diagnostics") { desktop.navigate(.diagnostics) }.disabled(!connected)
                     Spacer()
                     if model.canStop { Button(model.stopTitle) { send(.stop) }.disabled(model.busy) }
                 }
+                Button("Show diagnostics folder") { send(.diagnostics) }.disabled(model.path.isEmpty)
             }.padding(26).frame(maxWidth: 760)
         }.frame(maxWidth: .infinity, maxHeight: .infinity)
     }

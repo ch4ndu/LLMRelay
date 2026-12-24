@@ -1,3 +1,5 @@
+pub(crate) mod replacement;
+
 use crate::snapshot::SnapshotManifest;
 use crate::store::Store;
 use anyhow::{anyhow, bail, Result};
@@ -1202,6 +1204,12 @@ impl ReviewService {
         if switch_dispatch {
             crate::store::require_switch_dispatch_unpaused(&transaction, attempt_id)?;
         }
+        if let Some(request) = replacement::pending(&transaction, attempt_id, kind)? {
+            if switch_dispatch || request.handoff != handoff || request.prompt != prompt {
+                bail!("The replacement must use the exact saved review handoff.")
+            }
+            return Ok(request);
+        }
         let candidate:Option<String>=transaction.query_row("SELECT CASE WHEN ?1='plan' THEN plan_hash ELSE candidate_hash END FROM attempts WHERE id=?2",params![kind,attempt_id],|row|row.get(0))?;
         let candidate = candidate.ok_or_else(|| anyhow!("review candidate is not frozen"))?;
         let existing=transaction.query_row(
@@ -1223,6 +1231,7 @@ impl ReviewService {
             }
             match final_repair_code_review_binding(
                 &transaction,
+                Some(&self.store.compatibility_bundles),
                 attempt_id,
                 existing
                     .as_ref()
@@ -1256,7 +1265,13 @@ impl ReviewService {
         {
             let now = Utc::now().to_rfc3339();
             if let crate::trip::ReadOnlyProfileBoundary::Pending { message, .. } =
-                crate::trip::materialize_read_only_profile(&transaction, attempt_id, role, &now)?
+                crate::trip::materialize_read_only_profile(
+                    &transaction,
+                    &self.store.compatibility_bundles,
+                    attempt_id,
+                    role,
+                    &now,
+                )?
             {
                 bail!("reviewer profile change pending: {message}")
             }
@@ -1387,9 +1402,26 @@ impl ReviewService {
         generation_id: &str,
         settings_revision: i64,
     ) -> Result<()> {
-        let connection = self.store.lock()?;
+        let mut db = self.store.lock()?;
+        let connection = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let now = Utc::now().to_rfc3339();
         if final_repair_recheck_request(&connection, request_id)? {
             bail!("A dedicated recheck must resume the retained reviewer through native dispatch.")
+        }
+        if connection.query_row(
+            "SELECT replacement_of IS NOT NULL FROM review_requests WHERE id=?1",
+            [request_id],
+            |row| row.get::<_, bool>(0),
+        )? {
+            replacement::bind(
+                &connection,
+                &self.store.compatibility_bundles,
+                request_id,
+                session_id,
+                generation_id,
+                settings_revision,
+                &now,
+            )?;
         }
         // Lineage guard: the launch must use the reviewer settings the attempt
         // is bound to now, not a revision replaced after the request was made.
@@ -1405,11 +1437,12 @@ impl ReviewService {
                    AND ap.role=CASE review_requests.review_kind WHEN 'plan' THEN 'plan_reviewer'
                      WHEN 'code' THEN 'code_reviewer' WHEN 'final' THEN 'final_verifier' END
                    AND ap.settings_revision!=?3)",
-            params![generation_id,session_id,settings_revision,Utc::now().to_rfc3339(),request_id],
+            params![generation_id,session_id,settings_revision,now,request_id],
         )?;
         if changed != 1 {
             bail!("review request is not available for this launch intent")
         }
+        connection.commit()?;
         Ok(())
     }
 
@@ -1577,7 +1610,11 @@ pub(crate) struct RetainedReview {
     pub prompt: String,
 }
 
-pub(crate) fn retained_review(db: &Connection, request: &str) -> Result<Option<RetainedReview>> {
+pub(crate) fn retained_review(
+    db: &Connection,
+    bundles: &crate::provider_compatibility::BundleSet,
+    request: &str,
+) -> Result<Option<RetainedReview>> {
     if !final_repair_recheck_request(db, request)? {
         return Ok(None);
     }
@@ -1605,7 +1642,7 @@ pub(crate) fn retained_review(db: &Connection, request: &str) -> Result<Option<R
                AND (previous.id=r.id OR previous.delivery_state IN ('finished','abandoned')))
            AND json_extract(s.exit_json,'$.process_group_quiescent')=1
          WHERE f.review_request_id=?1 AND f.state='reserved' AND r.budget_spent_at IS NULL
-           AND r.delivery_state IN ('reserved','nondelivered')
+           AND r.replacement_of IS NULL AND r.delivery_state IN ('reserved','nondelivered')
            AND a.id=(SELECT id FROM attempts WHERE task_id=t.id ORDER BY created_at DESC,rowid DESC LIMIT 1)",
         [request], |row| {
             let prompt: String = row.get(4)?;
@@ -1626,7 +1663,7 @@ pub(crate) fn retained_review(db: &Connection, request: &str) -> Result<Option<R
     {
         bail!("The retained review request no longer matches its saved input.")
     }
-    match final_repair_code_review_binding(db, &turn.attempt, None)? {
+    match final_repair_code_review_binding(db, Some(bundles), &turn.attempt, None)? {
         RecheckBinding::Retained => Ok(Some(turn)),
         RecheckBinding::Held(reason) => bail!("{reason}"),
         RecheckBinding::Ordinary => bail!("The retained recheck changed. Refresh the task."),
@@ -1634,8 +1671,13 @@ pub(crate) fn retained_review(db: &Connection, request: &str) -> Result<Option<R
 }
 
 impl RetainedReview {
-    pub(crate) fn bind(&self, db: &Connection, now: &str) -> Result<()> {
-        if retained_review(db, &self.request)?.as_ref() != Some(self) {
+    pub(crate) fn bind(
+        &self,
+        db: &Connection,
+        bundles: &crate::provider_compatibility::BundleSet,
+        now: &str,
+    ) -> Result<()> {
+        if retained_review(db, bundles, &self.request)?.as_ref() != Some(self) {
             bail!("The retained review changed during resume preparation.")
         }
         if db.execute(
@@ -1722,8 +1764,14 @@ fn insert_review_request(
     let operation_key = crate::store::json_hash(
         &serde_json::json!({"attempt_id":attempt_id,"kind":kind,"candidate":candidate,"prompt":prompt,"handoff":handoff}),
     )?;
-    connection.execute("INSERT INTO review_requests(id,attempt_id,review_kind,candidate_hash,prompt_hash,handoff_hash,delivery_state,created_at,updated_at,operation_key,prompt_text,handoff_json) VALUES(?1,?2,?3,?4,?5,?6,'reserved',?7,?7,?8,?9,?10)",
-        params![id,attempt_id,kind,candidate,crate::store::json_hash(&prompt)?,crate::store::json_hash(handoff)?,now,operation_key,prompt,handoff.to_string()])?;
+    let scope = replacement::scope_hash(connection, attempt_id, kind)?;
+    connection.execute(
+        "INSERT INTO review_requests(id,attempt_id,review_kind,candidate_hash,prompt_hash,handoff_hash,
+          delivery_state,created_at,updated_at,operation_key,prompt_text,handoff_json,review_scope_hash)
+         VALUES(?1,?2,?3,?4,?5,?6,'reserved',?7,?7,?8,?9,?10,?11)",
+        params![id,attempt_id,kind,candidate,crate::store::json_hash(&prompt)?,
+            crate::store::json_hash(handoff)?,now,operation_key,prompt,handoff.to_string(),scope],
+    )?;
     Ok(id)
 }
 
@@ -1958,6 +2006,16 @@ pub(crate) fn settle_final_repair_recheck(
     {
         bail!("the final-repair recheck verdict does not match its spent receipt")
     }
+    if verdict == "approved" {
+        connection.execute(
+            "UPDATE trip_recheck_lineage SET native_session_id=s.native_session_id
+             FROM review_requests r JOIN sessions s ON s.id=r.session_id
+             WHERE r.id=?1 AND r.replacement_operation=trip_recheck_lineage.operation_id
+               AND s.transcript_epoch=trip_recheck_lineage.prior_epoch
+               AND trip_recheck_lineage.native_session_id IS NULL",
+            [request_id],
+        )?;
+    }
     Ok(true)
 }
 
@@ -1972,6 +2030,7 @@ pub(crate) fn settle_final_repair_recheck(
 /// repair returns false so the caller can record the verdict and wait.
 pub(crate) fn try_begin_normal_final_repair(
     connection: &Connection,
+    bundles: Option<&crate::provider_compatibility::BundleSet>,
     attempt_id: &str,
     final_request_id: &str,
     final_result_id: &str,
@@ -2066,9 +2125,16 @@ pub(crate) fn try_begin_normal_final_repair(
     }
     if round > 0 {
         let approved_recheck: bool = connection.query_row(
-            "SELECT EXISTS(SELECT 1 FROM final_repair_rechecks WHERE attempt_id=?1
-               AND state='approved' AND review_request_id=?2 AND candidate_hash=?3
-               AND reviewer_generation_id=?4 AND reviewer_session_id=?5)",
+            "SELECT EXISTS(SELECT 1 FROM final_repair_rechecks f
+             JOIN review_requests r ON r.id=f.review_request_id AND r.attempt_id=f.attempt_id
+             WHERE f.attempt_id=?1 AND f.state='approved' AND f.review_request_id=?2
+               AND f.candidate_hash=?3 AND f.reviewer_generation_id=?4 AND f.reviewer_session_id=?5
+               AND (r.replacement_of IS NULL OR (r.replacement_operation=f.operation_id
+                 AND json_extract(f.detail_json,'$.replacement_of')=r.replacement_of
+                 AND json_extract(f.detail_json,'$.replacement_generation_id')=?4
+                 AND json_extract(f.detail_json,'$.replacement_session_id')=?5
+                 AND EXISTS(SELECT 1 FROM trip_repair_history h WHERE h.attempt_id=f.attempt_id
+                   AND h.review_request_id=r.replacement_of AND h.state='closed' AND h.verdict IS NULL))))",
             params![attempt_id, approved, candidate, generation, session],
             |r| r.get(0),
         )?;
@@ -2098,6 +2164,7 @@ pub(crate) fn try_begin_normal_final_repair(
     if !matches!(
         retained_reviewer_binding(
             connection,
+            bundles,
             attempt_id,
             &task_id,
             &generation,
@@ -2228,6 +2295,7 @@ pub(crate) enum RecheckBinding {
 /// was checked at reservation.
 pub(crate) fn final_repair_code_review_binding(
     connection: &Connection,
+    bundles: Option<&crate::provider_compatibility::BundleSet>,
     attempt_id: &str,
     active: Option<(&str, bool)>,
 ) -> Result<RecheckBinding> {
@@ -2327,6 +2395,9 @@ pub(crate) fn final_repair_code_review_binding(
             )? {
                 return held("The retained conversation has no native invocation proof.");
             }
+            if replacement::linked_recheck(connection, request_id)? {
+                return Ok(RecheckBinding::Retained);
+            }
             let exact: bool = connection.query_row(
                 "SELECT EXISTS(SELECT 1 FROM review_requests r
                  JOIN final_repair_rechecks f ON f.review_request_id=r.id
@@ -2341,7 +2412,8 @@ pub(crate) fn final_repair_code_review_binding(
                    AND ((r.delivery_state='launching' AND i.state IN ('reserved','spawning'))
                      OR (r.delivery_state IN ('delivered','ambiguous') AND f.state='spent'
                        AND i.state IN ('running','exited','delivery_unknown')))
-                 WHERE r.id=?1 AND r.session_id=s.id AND r.role_generation_id=f.reviewer_generation_id
+                 WHERE r.id=?1 AND r.replacement_of IS NULL AND r.session_id=s.id
+                   AND r.role_generation_id=f.reviewer_generation_id
                    AND r.settings_revision=f.reviewer_settings_revision)",
                 [request_id], |row| row.get(0),
             )?;
@@ -2374,6 +2446,7 @@ pub(crate) fn final_repair_code_review_binding(
     }
     retained_reviewer_binding(
         connection,
+        bundles,
         attempt_id,
         &task_id,
         &generation,
@@ -2385,6 +2458,7 @@ pub(crate) fn final_repair_code_review_binding(
 
 fn retained_reviewer_binding(
     connection: &Connection,
+    bundles: Option<&crate::provider_compatibility::BundleSet>,
     attempt_id: &str,
     task_id: &str,
     generation: &str,
@@ -2421,7 +2495,7 @@ fn retained_reviewer_binding(
             "The original reviewer input could not be verified. Review the task before continuing. {error}"
         ));
     }
-    let bound: Option<(i64, String, String, String)> = connection
+    let bound: Option<(i64, String, String, Option<String>)> = connection
         .query_row(
             "SELECT settings_revision,profile_hash,project_config_revision_id,capability_id
              FROM trip_attempt_profiles WHERE attempt_id=?1 AND role='code_reviewer'",
@@ -2446,15 +2520,19 @@ fn retained_reviewer_binding(
         return held("a newer activated code reviewer profile is waiting; the dedicated recheck keeps the retained reviewer, so a person must decide how to continue");
     }
     let current_capability: bool = connection.query_row(
-        "SELECT EXISTS(SELECT 1 FROM capabilities c WHERE c.id=?1 AND c.status='supported'
-           AND c.rowid=(SELECT latest.rowid FROM capabilities latest
-             WHERE latest.provider=c.provider AND latest.executable_version=c.executable_version
-               AND latest.role=c.role AND latest.mode=c.mode
-             ORDER BY latest.checked_at DESC,latest.rowid DESC LIMIT 1))",
-        params![capability],
+        "SELECT EXISTS(SELECT 1 FROM capabilities c
+           JOIN trip_attempt_profiles p ON p.capability_id=c.id AND p.capability_key=c.config_hash
+           JOIN sessions s ON s.id=?3 AND s.capability_key=p.capability_key
+           WHERE p.attempt_id=?2 AND p.role='code_reviewer' AND c.role=p.role
+             AND c.provider=s.provider AND c.executable_version=s.executable_version
+             AND c.id=?1 AND c.mode='interactive_pty' AND c.status='supported')",
+        params![capability, attempt_id, session],
         |row| row.get(0),
     )?;
-    if !current_capability || !crate::store::session_capability_is_current_in(connection, session)?
+    if (!current_capability && capability.is_some())
+        || (capability.is_none()
+            && crate::trip::first_use::session_binding(connection, session)?.is_none())
+        || !crate::store::session_capability_is_current_in(connection, session, bundles)?
     {
         return held("the retained code reviewer's capability evidence is no longer current");
     }
@@ -2641,7 +2719,7 @@ fn dedicated_review_pins_native_conversation_and_invalidates_same_hash_conforman
         params![verifier.session_id, verifier.role_generation_id],
     )?;
     // The unavailable profile must not mask evidence from a foreign session.
-    let open = || try_begin_normal_final_repair(&db, "attempt", "final", "result", "now");
+    let open = || try_begin_normal_final_repair(&db, None, "attempt", "final", "result", "now");
     assert!(!open()?);
     db.execute(
         "UPDATE review_requests SET session_id=?1 WHERE id='code'",
@@ -2675,7 +2753,7 @@ fn dedicated_review_pins_native_conversation_and_invalidates_same_hash_conforman
     )?;
     assert_eq!(revision, 8);
     assert!(matches!(
-        final_repair_code_review_binding(&db, "attempt", None)?,
+        final_repair_code_review_binding(&db, None, "attempt", None)?,
         RecheckBinding::Held(_)
     ));
     let RecheckLane::Dispatch(request, _) = final_repair_recheck_lane(
@@ -2807,7 +2885,8 @@ fn native_review_resume_charges_one_delivery_and_releases_proven_nondelivery() -
         "UPDATE resume_invocations SET prior_transcript_epoch=?1 WHERE resume_ordinal=1",
         [&reviewer.transcript_epoch],
     )?;
-    let view = crate::workflow::progression::projection(&db, "attempt")?;
+    let view =
+        crate::workflow::progression::projection(&db, "attempt", &app.store.compatibility_bundles)?;
     assert_eq!(
         view["review_history"][0]["epoch"],
         reviewer.transcript_epoch

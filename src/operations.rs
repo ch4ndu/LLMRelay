@@ -1876,7 +1876,11 @@ impl Application {
                 outcomes.push(held_restart_outcome(&session, &held));
                 continue;
             }
-            let mut facts = crate::recovery::restart_session_facts(&tx, Some(&session))?;
+            let mut facts = crate::recovery::restart_session_facts(
+                &tx,
+                &self.store.compatibility_bundles,
+                Some(&session),
+            )?;
             let Some(facts) = facts.pop() else {
                 omitted.push(session.clone());
                 outcomes.push(serde_json::json!({"session_id":session,"state":"omitted","reason":"session is not a durable restart candidate"}));
@@ -2107,7 +2111,11 @@ impl Application {
                 vec![held_restart_outcome(session, &held)],
             )));
         }
-        let mut facts = crate::recovery::restart_session_facts(&tx, Some(session))?;
+        let mut facts = crate::recovery::restart_session_facts(
+            &tx,
+            &self.store.compatibility_bundles,
+            Some(session),
+        )?;
         let facts = facts
             .pop()
             .ok_or_else(|| anyhow!("session is not a durable restart candidate"))?;
@@ -4531,7 +4539,17 @@ impl Application {
     ) -> Result<ValidationLaunchResult> {
         let retained = {
             let db = self.store.lock()?;
-            crate::review::retained_review(&db, &request.request_id)
+            crate::review::replacement::check_dispatch(
+                &db,
+                &self.store.compatibility_bundles,
+                request,
+                &self.paths.artifacts,
+            )?;
+            crate::review::retained_review(
+                &db,
+                &self.store.compatibility_bundles,
+                &request.request_id,
+            )
         };
         if !matches!(&retained, Ok(None)) {
             let result = retained.and_then(|turn| {
@@ -6768,7 +6786,87 @@ impl Application {
         if let crate::domain::WorkflowCommand::ResumeRun { .. } = command {
             return self.resume_single_agent_command(command);
         }
-        crate::workflow::execute_workflow_command(&self.store, command)
+        crate::workflow::execute_workflow_command_with_app(&self.store, command, Some(self))
+    }
+
+    pub(crate) fn prepare_local_writer(
+        &self,
+        project: &str,
+        admission: &str,
+    ) -> Result<providers::SingleAgentNativeIdentity> {
+        let (provider, model, effort, path, repository_identity): (
+            String,
+            String,
+            String,
+            String,
+            String,
+        ) = {
+            let db = self.store.lock()?;
+            db.query_row(
+                "SELECT r.provider,r.model,r.effort,p.repository_path,p.repository_identity
+                 FROM profile_admissions a JOIN projects p ON p.id=a.project_id
+                 JOIN agent_profile_revisions r ON r.id=a.profile_revision_id
+                 JOIN agent_profiles f ON f.id=r.profile_id AND f.project_id=p.id AND f.current_revision_id=r.id
+                 WHERE a.id=?1 AND p.id=?2 AND p.internal_purpose IS NULL AND a.state='pending'
+                   AND a.probe_task_id IS NULL AND r.purpose='workspace_writer'
+                   AND a.policy_hash=r.policy_hash AND a.adapter_hash=r.adapter_hash",
+                rusqlite::params![admission,project],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)),
+            ).optional()?.context("Choose an unprobed pending writer in Project setup.")?
+        };
+        let provider = provider.parse().map_err(anyhow::Error::msg)?;
+        let repo = crate::workspace::inspect(std::path::Path::new(&path))?;
+        if repo.identity != repository_identity {
+            bail!("The registered project folder changed.")
+        }
+        let executable = self.executable.canonicalize()?;
+        let worktrees = self.paths.artifacts.join("worktrees");
+        std::fs::create_dir_all(&worktrees)?;
+        let cwd = worktrees.join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir(&cwd)?;
+        // Compile the ordinary policy without reserving a session or issuing a credential.
+        let prepared =
+            providers::prepare_single_agent_launch(&providers::SingleAgentLaunchRequest {
+                purpose: crate::domain::ProfilePurpose::WorkspaceWriter,
+                provider,
+                model: &model,
+                effort: &effort,
+                cwd: &cwd,
+                read_denials: &[repo.root, repo.common_directory],
+                service_root: &self.paths.root,
+                prompt: "",
+                role_socket: &self.paths.role_socket,
+                token: "",
+                role_generation_id: "",
+                session_id: "",
+                native_session_id: None,
+                assets: &self.hooks,
+                executable_path: &executable,
+                bundles: &self.store.compatibility_bundles,
+                checkout_scope: None,
+            });
+        std::fs::remove_dir(&cwd).context("Remove the empty local writer check directory")?;
+        let identity = prepared?.identity;
+        let binding = self.store.compatibility_bundles.resolve_policy(
+            provider,
+            &identity.executable_version,
+            crate::provider_compatibility::PolicyMode::SingleAgentWriter,
+        )?;
+        providers::require_first_use_mapping(
+            &self.store.compatibility_bundles,
+            provider,
+            &identity.executable_version,
+            binding.profile_version(),
+            &identity.executable,
+            "writer",
+        )?;
+        providers::require_installed_writer_selection(
+            provider,
+            &identity.executable_version,
+            binding.profile_version(),
+            &model,
+            &effort,
+        )?;
+        Ok(identity)
     }
 
     pub(crate) fn desktop_workflow_error(
@@ -8136,6 +8234,20 @@ impl Application {
     ) -> Result<Option<providers::ProviderInstallation>> {
         use crate::provider_compatibility::PolicyMode;
         let bundles = &self.store.compatibility_bundles;
+        let activated = if let Some(key) = &context.core_capability_key {
+            let native = crate::workflow::activated_writer_identity(
+                &*self.store.lock()?,
+                bundles,
+                &context.admission_id,
+            )?
+            .context("The saved writer check is no longer available. Check this agent again.")?;
+            if context.core_capability_key_for(&native)? != *key {
+                return Err(providers::ProviderFilesChanged.into());
+            }
+            Some(native)
+        } else {
+            None
+        };
         let native: providers::SingleAgentNativeIdentity = if let Some(target) = &context.resume {
             let (key, json): (String, String) = self.store.lock()?.query_row(
                 "SELECT capability_key, capability_identity_json FROM sessions
@@ -8153,26 +8265,7 @@ impl Application {
                 return Err(providers::ProviderFilesChanged.into());
             }
             native
-        } else if let Some(key) = &context.core_capability_key {
-            let json: String = self
-                .store
-                .lock()?
-                .query_row(
-                    "SELECT json_extract(proof_json,'$.native_identity') FROM capabilities
-                     WHERE config_hash=?1 AND provider=?2 AND role=?3 AND mode=?4 AND status='supported'",
-                    rusqlite::params![
-                        key,
-                        context.provider.to_string(),
-                        context.purpose.slot(),
-                        PolicyMode::SingleAgentWriter.as_str()
-                    ],
-                    |row| row.get(0),
-                )
-                .context("The saved writer check is no longer available. Check this agent again.")?;
-            let native = serde_json::from_str(&json)?;
-            if context.core_capability_key_for(&native)? != *key {
-                return Err(providers::ProviderFilesChanged.into());
-            }
+        } else if let Some(native) = activated {
             native
         } else {
             // An initial profile check has no prior installation to retain.
@@ -8324,6 +8417,7 @@ impl Application {
                 // touching it, while retaining reservation and final-spawn checks.
                 crate::workflow::single_agent_resume_target_for_verification(
                     &connection,
+                    &self.store.compatibility_bundles,
                     attempt_id,
                     Some(mode),
                     verification,

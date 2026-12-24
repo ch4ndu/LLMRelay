@@ -78,15 +78,24 @@ pub(crate) struct SchedulerClaimOutcome {
     pub decision: Option<DecisionExplanation>,
 }
 
-pub(crate) fn read_only_decisions(connection: &Connection) -> Result<Vec<DecisionExplanation>> {
+pub(crate) fn read_only_decisions(
+    connection: &Connection,
+    bundles: &crate::provider_compatibility::BundleSet,
+) -> Result<Vec<DecisionExplanation>> {
     let (global_active, active_claims) = scheduler_capacity(connection)?;
     load_ready_tasks(connection)?
         .into_iter()
         .map(|task| {
             let task_id = task.task_id.clone();
-            let decision =
-                evaluate_ready_task(connection, None, global_active, &active_claims, task)?
-                    .decision;
+            let decision = evaluate_ready_task(
+                connection,
+                bundles,
+                None,
+                global_active,
+                &active_claims,
+                task,
+            )?
+            .decision;
             if decision.reason_code == "scheduler.awaiting_admission" {
                 if let Some(recorded) = recorded_admission_hold(connection, &task_id)? {
                     return Ok(recorded);
@@ -223,6 +232,7 @@ fn original_queue_predecessor(
 
 fn evaluate_ready_task(
     connection: &Connection,
+    bundles: &crate::provider_compatibility::BundleSet,
     runtime: Option<&RuntimeAdmission>,
     global_active: i64,
     active_claims: &[serde_json::Value],
@@ -529,6 +539,7 @@ fn evaluate_ready_task(
     {
         return evaluate_single_agent_ready_task(
             connection,
+            bundles,
             runtime.is_some(),
             task,
             prerequisites,
@@ -811,6 +822,7 @@ fn evaluate_ready_task(
 /// installation and six-role readiness do not apply.
 fn evaluate_single_agent_ready_task(
     connection: &Connection,
+    bundles: &crate::provider_compatibility::BundleSet,
     runtime_available: bool,
     task: ReadyTask,
     mut prerequisites: Vec<DecisionPrerequisite>,
@@ -826,7 +838,7 @@ fn evaluate_single_agent_ready_task(
         accounting_note: None,
     };
     if let Some(problem) =
-        crate::workflow::single_agent_admission_problem(connection, &task.task_id)?
+        crate::workflow::single_agent_admission_problem(connection, bundles, &task.task_id)?
     {
         return Ok(blocked_scheduler_evaluation(
             &task,
@@ -1180,6 +1192,7 @@ impl Scheduler {
         for task in tasks {
             let evaluation = evaluate_ready_task(
                 &transaction,
+                &runtime.compatibility_bundles,
                 Some(runtime),
                 global_active,
                 &active_claims,
@@ -1321,6 +1334,7 @@ impl Scheduler {
                 VALUES(?1,?2,?3,'agent_execution',?4,?5,'workspace_reserved',?6,?6,?7,?8,?9,?10,0)", params![attempt_id,task_id,uuid::Uuid::new_v4().to_string(),base_revision,selection_revision,now,scope_hash,configuration_hash,crate::workflow_resources::SINGLE_AGENT_DEFINITION_ID,crate::workflow_resources::single_agent_definition_hash()])?;
             crate::workflow::bind_single_agent_run(
                 &transaction,
+                &runtime.compatibility_bundles,
                 &task_id,
                 &attempt_id,
                 &scope_hash,

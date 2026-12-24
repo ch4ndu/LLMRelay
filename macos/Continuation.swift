@@ -181,7 +181,8 @@ enum ImplementerHandoff {
         guard matches.count == 1, let row = matches.first, row["task_id"] == task["id"],
               row["requested_revision"].number != nil, row["requested_revision"] == setting["revision"],
               choice.complete, choice == TicketRole(setting["config"]), choice == TicketRole(row["config"]),
-              row["status"] == "supported", row["qualification_contract"] == "functional-v2",
+              row["status"] == "supported" || (row["status"] == "first_use" && task["workspace_mode"] == "isolated_worktree"),
+              row["qualification_contract"] == "functional-v2",
               row["compatibility"]["status"] == "matched", !row["compatibility"]["observed_version"].text.isEmpty,
               row["exact_runtime_authority"].flag, !row["capability_key"].text.isEmpty,
               row["task_profile_source"].oneOf("project_default", "task_override") else { return nil }
@@ -270,15 +271,18 @@ private struct HandoffEditor: View {
             Button("Save provider choice…") { saveChoice() }.desktopAction(.secondary).disabled(checking)
             Text("Save the requested settings for this task. Check access and confirm the switch separately.").font(.callout)
         } else {
-            Text("If this profile needs verification, review the proposed test and credit use before it starts.")
+            Text("Local checks are free. A separate test needs your approval. Switching agents can use credits on this task.")
                 .font(.callout)
             Button(checking ? "Checking…" : "Check new agent’s access") { checkAccess() }.desktopAction(.secondary).disabled(checking)
             if accessBinding == binding, !access.isNull {
+                if access["status"] == "first_use" {
+                    Text("Local check only. The service checks delivery when this agent works on the task.").font(.callout)
+                }
                 if access["task_profile_source"] == "task_override" && !access["task_profile_activated"].flag {
                     Button("Enable this profile for this task…") { activate() }.desktopAction(.secondary)
                     Text("Check access again after activating this exact profile.").font(.callout)
                 } else {
-                    StudioBadge("Access checked · " + savedChoice.summary, .success)
+                    StudioBadge((access["status"] == "first_use" ? "Local check · " : "Access checked · ") + savedChoice.summary, .success)
                     Button("Change provider…") { changeProvider() }
                         .desktopAction(.primary).disabled(!ready)
                 }
@@ -361,6 +365,10 @@ private struct HandoffEditor: View {
                 let local = RuntimeInspection(preview: preview, fullAccess: false)
                 if let reason = local.issue(choice.config, expectedVersion: row["compatibility"]["observed_version"].text) {
                     problem = reason
+                    return
+                }
+                if row["status"] == "first_use" && !local.installation(choice.config).mapsFirstUse("trip:implementer") {
+                    problem = "This tool no longer reports a first-use mapping for the implementer. Check it again in AI tools."
                     return
                 }
                 accessBinding = request

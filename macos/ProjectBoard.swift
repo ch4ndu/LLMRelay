@@ -115,13 +115,52 @@ struct ProjectBoard: View {
 
     var body: some View {
         let all = model.workspaceTickets
-        let canAddTask = model.state.canAddTask(to: project.id)
         let queue = ProjectQueue(all)
+        VStack(alignment: .leading, spacing: studio.gap) {
+            if model.ticketFilters.queueOnly {
+                upNext(queue)
+            } else {
+                board(queue, all: all)
+            }
+        }
+        .padding(studio.inset)
+        .background(studio.colors.canvas)
+        .reviewTicketFolder(model, project: project)
+    }
+
+    private func upNext(_ queue: ProjectQueue) -> some View {
+        let revision = revision
+        let preview = QueuePreview(model: model, project: project)
+        return ScrollView {
+            VStack(alignment: .leading, spacing: studio.gap) {
+                HStack {
+                    Text("Up next").font(studio.title).accessibilityAddTraits(.isHeader)
+                    Spacer()
+                    Button("Open board") { model.filterWorkspace(project.id) }.desktopAction(.navigation)
+                    QueuePreviewButton(model: model, project: project)
+                        .id([model.state["incarnation"].text, project.id])
+                }
+                Text("Choose Queue to inspect provider usage and change Run limits.")
+                Text(verbatim: preview.summary).foregroundColor(studio.muted)
+                ForEach(queue.waiting) { ticket in
+                    Divider()
+                    Button(ticket.task["title"].text) { model.openBoardTicket(ticket, revision: revision) }
+                        .desktopAction(.navigation)
+                    if let row = preview.rows.first(where: { $0.id == ticket.id }) {
+                        Text(verbatim: row.reason)
+                    }
+                }
+            }.frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    private func board(_ queue: ProjectQueue, all: [WorkspaceTicket]) -> some View {
+        let canAddTask = model.state.canAddTask(to: project.id)
         let query = model.ticketFilters.boardSearch.trimmingCharacters(in: .whitespacesAndNewlines)
         let tickets = all.filter { matches($0, query: query) }
         let notices = model.workspaceIndex.notices.filter { $0["target"]["project_id"].text == project.id }
         let reviews = tickets.filter { $0.column == .review }
-        VStack(alignment: .leading, spacing: studio.gap) {
+        return VStack(alignment: .leading, spacing: studio.gap) {
             header(queue, canAddTask: canAddTask)
             if activeProject && !canAddTask && !all.isEmpty {
                 ProjectSetupPrompt(model: model, compact: true)
@@ -155,13 +194,17 @@ struct ProjectBoard: View {
                 }.studioCard()
                 Spacer()
             } else if all.isEmpty && !canAddTask {
-                VStack(spacing: 15) {
-                    ProjectSetupPrompt(model: model, compact: false)
-                    if model.preparation == nil {
-                        Label("Adding a folder doesn’t start any work.", systemImage: "checkmark.shield")
-                            .font(.callout).foregroundColor(.secondary)
+                GeometryReader { bounds in
+                    ScrollView {
+                        VStack(spacing: 15) {
+                            ProjectSetupPrompt(model: model, compact: false)
+                            if model.preparation == nil {
+                                Label("Adding a folder doesn’t start any work.", systemImage: "checkmark.shield")
+                                    .font(.callout).foregroundColor(.secondary)
+                            }
+                        }.frame(maxWidth: .infinity, minHeight: bounds.size.height)
                     }
-                }.frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
             } else if all.isEmpty && canAddTask {
                 VStack(alignment: .leading, spacing: studio.gap) {
                     Label("Create your first task", systemImage: "square.and.pencil").font(.title2.bold())
@@ -173,9 +216,6 @@ struct ProjectBoard: View {
                 taskColumns(queue: queue, all: all, tickets: tickets)
             }
         }
-        .padding(studio.inset)
-        .background(studio.colors.canvas)
-        .reviewTicketFolder(model, project: project)
     }
 
     private func reviewBanner(_ ticket: WorkspaceTicket, count: Int) -> some View {

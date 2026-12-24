@@ -5,7 +5,8 @@ func nextTeamPreparation(_ scope: PreparationScope, model: DesktopModel) async t
     let step = teamPreparationStep(scope)
     guard case .send(var command) = step else { return step }
     let request = command.body
-    let checkingTeam = request["action"].oneOf("begin_setup", "change_setup_manager", "revise_setup_draft", "authorize_setup_probes")
+    let localTeam = request["action"] == "check_setup_locally"
+    let checkingTeam = localTeam || request["action"].oneOf("begin_setup", "change_setup_manager", "revise_setup_draft", "authorize_setup_probes")
     let resuming = request["kind"] == "role_resume"
     guard checkingTeam || resuming || request["kind"] == "trip_setup_dispatch" else { return step }
 
@@ -50,6 +51,9 @@ func nextTeamPreparation(_ scope: PreparationScope, model: DesktopModel) async t
         if let issue = local.issue(profile) {
             return .blocked(role.roleTitle + " · " + issue)
         }
+        if localTeam && !local.installation(profile).mapsFirstUse("trip:" + role) {
+            return .blocked("\(role.roleTitle) · No first-use mapping for \(providerName(profile["provider"].text)) on this Mac. Check AI tools or choose a different tool. For a supported version you can review paid tests in Project setup.")
+        }
         if scope.main, let check = preview["checks"].items.first(where: { TicketRole($0).config == profile }),
            let issue = try mainCheckoutIssue(local.installation(profile), check: check, single: false) {
             return .blocked(role.roleTitle + " · " + issue)
@@ -60,7 +64,7 @@ func nextTeamPreparation(_ scope: PreparationScope, model: DesktopModel) async t
         try Task.checkCancellation()
         if let issue = agyProbeIssue(local.installation(agy), status: status) { return .blocked(issue) }
     }
-    if var grant = command.grant, batch || request["kind"] == "trip_setup_dispatch" {
+    if var grant = command.grant, localTeam || batch || request["kind"] == "trip_setup_dispatch" {
         guard preview["preview_hash"].present else { return .blocked("Return to Tools in setup and choose Check again.") }
         grant.setupPreview = preview["preview_hash"].text
         for profile in inspected {
@@ -73,6 +77,16 @@ func nextTeamPreparation(_ scope: PreparationScope, model: DesktopModel) async t
     return .send(command)
 }
 
+private extension PreparationScope {
+    // The same proposal can be approved against different committed files.
+    var guideRevisionSuffix: String {
+        let selected = guides ?? reviewedSetup["proposal"]["guidance"].items.map(\.text)
+        return selected.isEmpty ? "" : "-" + project["base_revision"].text
+    }
+
+    var reviseID: String { "team-revise" + guideRevisionSuffix }
+}
+
 func teamPreparationStep(_ scope: PreparationScope) -> PreparationStep {
     let project = scope.project, trip = project["trip"]
     let draft = scope.task["project_id"] == project["id"] && scope.task["lifecycle"] == "backlog" &&
@@ -83,21 +97,18 @@ func teamPreparationStep(_ scope: PreparationScope) -> PreparationStep {
     }
     let current = scope.projectSetup ? trip["setup_operation_id"]
         : scope.state.activeTripSetup(for: project)["setup_operation_id"]
-    let setups = scope.state["trip_setups"].items.filter {
-        $0["project_id"] == project["id"] && (current.isNull
-            ? !["aborted", "superseded"].contains($0["state"].text) : $0["setup_operation_id"] == current)
-    }
+    let setups = scope.teamSetups(matching: current)
     let activated = scope.replies.first { $0.key.hasPrefix("team-activate-") }
     if let activated {
         let result = activated.value["result"]
         guard let selected = setups.first, setups.count == 1, selected["state"] == "activated",
-              activated.key == "team-activate-" + current.text + "-" + selected["proposal_hash"].text,
+              activated.key == "team-activate-" + current.text + "-" + selected["proposal_hash"].text + scope.guideRevisionSuffix,
               result["entity_id"] == project["id"], result["version"] == project["version"],
               result["detail"]["config_revision_id"] == trip["active_config_revision_id"] else {
             return .blocked("The project settings changed after saving the team. Refresh and review Project setup.")
         }
     }
-    if let result = ["team-revise", "team-restart", "team-retire", "team-begin"].compactMap({ scope.replies[$0]?["result"] }).first {
+    if let result = [scope.reviseID, "team-restart", "team-retire", "team-begin"].compactMap({ scope.replies[$0]?["result"] }).first {
         let detail = result["detail"]
         guard let setup = setups.first, setups.count == 1, current.present, current == result["entity_id"],
               activated != nil || result["version"] == project["version"],
@@ -106,17 +117,25 @@ func teamPreparationStep(_ scope: PreparationScope) -> PreparationStep {
               detail["source_setup_operation_id"].isNull || setup["supersedes_setup_operation_id"] == detail["source_setup_operation_id"]
         else { return .blocked("The project changed while preparing the team. Refresh and review Project setup.") }
     }
+    let staleGuides = setups.count == 1 && setups.first?.hasStaleTeamGuides(in: project) == true
+    if staleGuides && (!scope.projectSetup || !scope.replies.isEmpty) {
+        return .blocked("The project instructions changed. Review them in Project setup.")
+    }
     if setups.count == 1, let setup = setups.first, setup["state"] == "activated",
        setup["setup_operation_id"] == current, !current.text.isEmpty, trip["readiness"] == "ready" {
+        if staleGuides { return TeamPreparation(scope: scope, setup: setup).next() }
         if case .array(let checks) = scope.state["trip_checks"], !checks.contains(where: {
             $0["project_id"] == project["id"] && $0["config_revision_id"] == trip["active_config_revision_id"] &&
                 ($0["enabled"] == true || $0["enabled"] == 1)
         }) {
             return .blocked("TRIP needs a command to verify your result. Add one in Project setup → Tests.")
         }
-        if scope.projectSetup, setupRoles.contains(where: {
-            TicketRole(project["settings"]["roles"][$0]) != scope.roles[$0]
-        }) {
+        if scope.projectSetup, activated == nil, scope.checks == nil, setup["proposal"]["workflow_storage"] == "application" {
+            return .chooseChecks([])
+        }
+        let changedTeam = setupRoles.contains { TicketRole(project["settings"]["roles"][$0]) != scope.roles[$0] }
+        let changedGuides = scope.guides.map { J.array($0.map(J.string)) != setup["proposal"]["guidance"] } ?? false
+        if scope.projectSetup && (changedTeam || changedGuides) {
             guard activated == nil else { return .blocked("The selected team changed. Refresh Project setup.") }
             return TeamPreparation(scope: scope, setup: setup).next()
         }
@@ -178,7 +197,7 @@ private struct TeamPreparation {
     private var project: J { scope.project }
     private var setupID: String { setup["setup_operation_id"].text }
     private var sessions: [J] { setup["sessions"].items }
-    private var draftID: String { "team-draft-" + setupID }
+    private var draftID: String { "team-draft-" + setupID + scope.guideRevisionSuffix }
     private var authorizeID: String { "team-authorize-" + setupID + "-" + setup["proposal_hash"].text }
     private var roster: String {
         setupRoles.compactMap { role in
@@ -192,7 +211,7 @@ private struct TeamPreparation {
             usage: "Uses your AI accounts’ allowance",
             points: [
                 .init(symbol: "folder", title: "The Manager reads selected files",
-                      detail: "It suggests checks for this project. You choose which commands to save."),
+                      detail: "Only project tests you choose are saved."),
                 .init(symbol: "checkmark.shield", title: "Only the Implementer can edit the separate copy",
                       detail: "Your project folder stays unchanged.")
             ],
@@ -276,16 +295,27 @@ private struct TeamPreparation {
     }
 
     private func revise(_ proposal: J, retry: Bool = false) -> PreparationStep {
-        let draft = setup["state"] == "draft"
+        let draft = setup["state"].oneOf("discovery", "draft")
         let commands = teamCommands(proposal["verification"]).joined(separator: "\n")
-        let effect = retry ? "The last team check ended without a verified result. Prepare another check with the same settings." :
-            "Save these assignments and project tests as a draft. Your current team stays available until you enable the new one. Existing tasks keep their settings."
-        let grant = PreparationGrant("revise-" + setupID, retry ? "Prepare another check" : "Prepare this team",
-            effect + "\n\nNo agents or project tests will run now. We’ll ask before checking the team and again before enabling it.\n\n" +
-            "Project test commands\n" + commands,
+        let effect = retry ? "The saved results no longer cover all six roles. Prepare another check with the same settings." :
+            "Save these assignments, instructions and project tests as a draft. Existing tasks keep their settings."
+        let instructions = proposal.teamInstructions(in: project, rootChange: setup.rootGuideChange)
+        let detail = [effect, "No agents or project tests will run now. You’ll review access before enabling the team.",
+                      instructions, "Project test commands\n" + commands].joined(separator: "\n\n")
+        var key = draft ? draftID : "revise-" + setupID + scope.guideRevisionSuffix
+        if let version = project["version"].number,
+           !proposal["guidance"].items.isEmpty || !setup["proposal"]["guidance"].items.isEmpty {
+            key += "-\(project.id)-\(version)"
+            if proposal["guidance"].items.contains("AGENTS.md") {
+                key += "-" + desktopDigest(proposal["agents_file"]["approved_content"].text)
+            } else if setup["proposal"]["guidance"].items.contains("AGENTS.md") {
+                key += "-removed-" + project["base_revision"].text
+            }
+        }
+        let grant = PreparationGrant(key, retry ? "Prepare another check" : "Prepare this team", detail,
             presentation: .init(heading: retry ? "Prepare another team check?" : "Save this team draft?",
                                 button: retry ? "Prepare another check" : "Save draft", roster: roster, explainTrip: true))
-        return .send(PreparationCommand(draft ? draftID : "team-revise", "Updating the team for review", [
+        return .send(PreparationCommand(draft ? draftID : scope.reviseID, "Updating the team for review", [
             "kind": "trip", "action": draft ? "save_setup_draft" : "revise_setup_draft",
             "setup_operation_id": setup["setup_operation_id"], "expected_project_version": project["version"],
             "proposal": proposal
@@ -293,10 +323,7 @@ private struct TeamPreparation {
             let result = response["result"], detail = result["detail"]
             guard detail["proposal_hash"].present, result["version"] == project["version"] else { return false }
             if draft { return result["entity_id"] == setup["setup_operation_id"] }
-            let source = detail["revised_setup_operation_id"].isNull
-                ? detail["supersedes_setup_operation_id"] : detail["revised_setup_operation_id"]
-            return result["entity_id"].present && result["entity_id"] != setup["setup_operation_id"] &&
-                source == setup["setup_operation_id"]
+            return result.matchesSetupRevision(setup["setup_operation_id"], projectID: project.id, in: scope.state)
         })
     }
 
@@ -329,9 +356,11 @@ private struct TeamPreparation {
         let discovering = setup["state"] == "discovery"
         let control = setup["manager_control"]
         let probe = setup["probe_attempt_id"].present
+        let staleGuides = setup.hasStaleTeamGuides(in: project)
         let workspace = setup[probe ? "probe_status" : "discovery_status"]["workspace_state"]
         if setup["state"] == "workspace_recovery_required" ||
             (setup["state"].oneOf("discovery", "probing") && workspace.oneOf("reserved", "recovery_required")) {
+            guard !staleGuides else { return recovery("The project instructions changed during the interrupted check.") }
             guard sameManager, control["hold"].isNull else { return recovery("Select the team that started this check.") }
             return restoreWorkspace(manager, probe: probe)
         }
@@ -345,7 +374,7 @@ private struct TeamPreparation {
         guard control["hold"].isNull else { return recovery("The previous check hasn’t stopped yet.") }
         if discovering {
             guard setup["proposal"].isNull else { return recovery("Another team proposal is already in progress.") }
-            if setup.receipt("manager").isNull {
+            if scope.paidTests && setup.receipt("manager").isNull {
                 if let prior = sessions.last(where: { $0["attempt_id"] == setup["discovery_attempt_id"] && $0["role"] == "manager" }),
                    prior["status"] == "launch_failed" || prior["resume_count"] == 1 || !prior["launch_error"].text.isEmpty {
                     return restart(manager, hold: true)
@@ -369,12 +398,17 @@ private struct TeamPreparation {
             return .blocked("Finish checking the saved team first. Select Current team in Project setup.")
         }
         let checks = scope.checks ?? teamCommands(saved["verification"])
-        if scope.checks == nil && checks.isEmpty { return .chooseChecks([]) }
+        if staleGuides && scope.guides == nil { return .chooseChecks([]) }
+        if scope.checks == nil && (checks.isEmpty || setup["state"].oneOf("draft", "preflight_complete")) {
+            return .chooseChecks([])
+        }
         if let issue = teamCheckIssue(checks) { return .blocked(issue) }
-        guard let proposal = taskTeamProposal(project: project, setup: setup, roles: scope.roles, checks: checks) else {
+        guard let proposal = taskTeamProposal(project: project, setup: setup, roles: scope.roles,
+                                              checks: checks, guides: scope.guides) else {
             return recovery("AgentPane couldn’t confirm the team settings or read the project instructions.")
         }
         if discovering {
+            if !proposal["guidance"].items.isEmpty { return revise(proposal) }
             return .send(PreparationCommand(draftID, "Preparing team settings", [
                 "kind": "trip", "action": "save_setup_draft", "setup_operation_id": setup["setup_operation_id"],
                 "expected_project_version": project["version"], "proposal": proposal
@@ -384,13 +418,59 @@ private struct TeamPreparation {
             return .blocked("The saved settings changed during these checks. Refresh and review Project setup.")
         }
         let savedSettings = J.object(saved.fields.filter { $0.key != "canonical_migration" })
-        if savedSettings != proposal || setup["state"] == "activated" {
-            guard scope.replies[draftID] == nil, scope.replies["team-revise"] == nil,
+        if staleGuides || savedSettings != proposal || setup["state"] == "activated" {
+            guard scope.replies[draftID] == nil, scope.replies[scope.reviseID] == nil,
                   scope.checks == nil || saved["verification"] == proposal["verification"] || teamCommands(saved["verification"]).isEmpty
             else { return .blocked("The saved checks changed. Refresh and review Project setup.") }
             return revise(proposal)
         }
+        if setup["state"] == "draft" && !scope.paidTests {
+            return localCheck()
+        }
+        if setup["state"] == "preflight_complete", setup.fields["probe_attempt_id"] == .null,
+           scope.replies[localID] == nil, scope.replies[authorizeID] == nil, scope.replies[scope.reviseID] == nil,
+           !setupRoles.allSatisfy({ setup.locallyCheckedRole($0) }),
+           setupRoles.contains(where: { setup.receipt($0).isNull }) {
+            return revise(proposal, retry: true)
+        }
+        if setup["state"] == "preflight_complete", !probe,
+           scope.replies[localID] != nil || setupRoles.contains(where: { setup.selection($0)["authority"] == "first_use" }) {
+            let checked = scope.replies[localID]?["result"]["detail"]["roles"].items
+            for role in setupRoles {
+                let selected = setup.selection(role)
+                guard setup.locallyCheckedRole(role), TicketRole(selected["profile"]) == scope.roles[role] else {
+                    return recovery("The local check for \(role.roleTitle) changed. Review the selected tool and team.")
+                }
+                if let checked, checked.first(where: { $0["role"].text == role })?["first_use_id"] != selected["first_use_id"] {
+                    return recovery("The saved check for \(role.roleTitle) was replaced. Review the current team.")
+                }
+            }
+            return activate(local: true)
+        }
+        if !scope.paidTests && setup["state"] == "probing" {
+            return .blocked("A paid team test is unfinished. Review History, then select paid tests in Project setup to continue that check.")
+        }
         return probes()
+    }
+
+    private var localID: String { "team-local-" + setupID + "-" + setup["proposal_hash"].text }
+
+    private func localCheck() -> PreparationStep {
+        guard setup["proposal_hash"].present, setup.fields["probe_attempt_id"] == .null,
+              setupRoles.allSatisfy({ role in
+                  let selected = setup.selection(role)
+                  return selected["selection_state"] == "selected" && TicketRole(selected["profile"]) == scope.roles[role]
+              }) else {
+            return recovery("The saved team changed. Choose the current team and review the assignments.")
+        }
+        let grant = PreparationGrant(localID, "Check six roles locally",
+            "Check the selected tools, models, effort and permissions for a separate workspace. No agent or project test will run. Each role still needs evidence from real work, which can use provider credits.",
+            presentation: .init(heading: "Check this team on your Mac?", button: "Check locally",
+                                usage: "Free · No model requests", roster: roster))
+        return .send(PreparationCommand(localID, "Checking six roles locally", [
+            "kind": "trip", "action": "check_setup_locally", "setup_operation_id": setup["setup_operation_id"],
+            "proposal_hash": setup["proposal_hash"]
+        ], grant: grant))
     }
 
     private func probes() -> PreparationStep {
@@ -428,7 +508,7 @@ private struct TeamPreparation {
                         live["generation"] == session["generation"] && live["role"] == session["role"] &&
                         (live["process_group_quiescent"] == true || live["process_group_quiescent"] == 1)
                 }) else { return recovery("AgentPane couldn’t confirm that the previous check stopped.") }
-                guard scope.replies["team-revise"] == nil else {
+                guard scope.replies[scope.reviseID] == nil else {
                     return .blocked("A team check failed again. Review Sessions before trying again.")
                 }
                 return revise(setup["proposal"], retry: true)
@@ -521,14 +601,17 @@ private struct TeamPreparation {
         })
     }
 
-    private func activate() -> PreparationStep {
-        let id = "team-activate-" + setupID + "-" + setup["proposal_hash"].text
-        let instructions = setup["proposal"]["guidance"].items.isEmpty ? "" : " Read AGENTS.md for project instructions."
+    private func activate(local: Bool = false) -> PreparationStep {
+        let id = "team-activate-" + setupID + "-" + setup["proposal_hash"].text + scope.guideRevisionSuffix
+        let guides = setup["proposal"].teamInstructions(in: project)
         let checks = teamCommands(setup["proposal"]["verification"]).joined(separator: "\n")
+        let access = local
+            ? "Six local checks complete. Each role is checked again on real work in a separate workspace. Work can use credits and will pause if evidence is missing."
+            : "We’ll check work access before queueing tasks. Any paid tests need your approval."
         let grant = PreparationGrant(id, "Save this team for the project",
-            "New TRIP tasks will wait until you verify work access. No project files or Git settings will change.\n\n" +
-            "Use moderate test coverage." + instructions +
-            " Explain when documentation needs no update. External terminal automation is off.\n\n" +
+            access + " No project files or Git settings will change.\n\n" +
+            "Use moderate test coverage. Explain when documentation needs no update. External terminal automation is off.\n\n" +
+            guides + "\n\n" +
             "Save these project tests. Running them needs separate approval.\n" + checks,
             presentation: .init(heading: "Save this TRIP team?", button: "Save team", roster: roster, explainTrip: true))
         return .send(PreparationCommand(id, "Saving the team in AgentPane", [

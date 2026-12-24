@@ -7,16 +7,20 @@ use crate::domain::{
 use anyhow::{bail, Result};
 use rusqlite::Connection;
 
-pub(super) fn ready_writers(db: &Connection, project: &str) -> Result<Vec<ReadyWriter>> {
+pub(super) fn ready_writers(
+    db: &Connection,
+    project: &str,
+    bundles: &crate::provider_compatibility::BundleSet,
+) -> Result<Vec<ReadyWriter>> {
     let mut query = db.prepare(
-        "SELECT a.profile_revision_id,a.execution_config_revision_id,a.prepared_scope_hash,c.content_hash
+        "SELECT a.profile_revision_id,a.execution_config_revision_id,a.prepared_scope_hash,c.content_hash,a.id
          FROM profile_admissions a
          JOIN agent_profile_revisions r ON r.id=a.profile_revision_id
          JOIN agent_profiles p ON p.id=r.profile_id AND p.project_id=a.project_id
          JOIN execution_config_revisions c ON c.id=a.execution_config_revision_id AND c.project_id=a.project_id
          WHERE a.project_id=?1 AND a.state='activated' AND r.purpose='workspace_writer'
            AND p.current_revision_id=r.id AND a.policy_hash=r.policy_hash AND a.adapter_hash=r.adapter_hash
-           AND a.capability_key IS NOT NULL AND a.proof_hash IS NOT NULL
+           AND a.capability_key IS NOT NULL AND (a.proof_hash IS NOT NULL OR a.first_use_id IS NOT NULL)
          ORDER BY a.activated_at DESC,a.rowid DESC",
     )?;
     let rows = query.query_map([project], |row| {
@@ -27,11 +31,15 @@ pub(super) fn ready_writers(db: &Connection, project: &str) -> Result<Vec<ReadyW
             },
             row.get::<_, String>(2)?,
             row.get::<_, String>(3)?,
+            row.get::<_, String>(4)?,
         ))
     })?;
     let mut ready = Vec::new();
     for row in rows {
-        let (writer, saved_scope, config_hash) = row?;
+        let (writer, saved_scope, config_hash, admission) = row?;
+        if super::activated_writer_identity(db, bundles, &admission)?.is_none() {
+            continue;
+        }
         let profile = match writer_profile_revision(db, project, &writer.profile_revision_id) {
             Ok(profile) => profile,
             Err(error) if error.is::<rusqlite::Error>() => return Err(error),
@@ -56,9 +64,10 @@ pub(crate) fn require_selection(
     db: &Connection,
     project: &str,
     selection: Option<&TaskWorkflowSelectionInput>,
+    bundles: &crate::provider_compatibility::BundleSet,
 ) -> Result<()> {
     if let Some(choice) = selection.filter(|s| s.family == WorkflowFamily::SingleAgent) {
-        if !ready_writers(db, project)?.iter().any(|writer| {
+        if !ready_writers(db, project, bundles)?.iter().any(|writer| {
             Some(&writer.profile_revision_id) == choice.profile_revision_id.as_ref()
                 && Some(&writer.execution_config_revision_id)
                     == choice.execution_config_revision_id.as_ref()
@@ -74,6 +83,7 @@ pub(crate) fn require_selection(
             db,
             project,
             roles.as_ref().unwrap_or(&serde_json::Value::Null),
+            bundles,
         )?;
     }
     Ok(())
@@ -96,8 +106,9 @@ pub(crate) fn require_trip_roles(
     db: &Connection,
     project: &str,
     roles: &serde_json::Value,
+    bundles: &crate::provider_compatibility::BundleSet,
 ) -> Result<()> {
-    if !crate::trip::project_team_ready(db, project)? {
+    if !crate::trip::project_team_ready(db, project, bundles)? {
         bail!("Finish TRIP in Project setup before adding a team task.")
     }
     if !roles.is_null() && !matches_team(db, project, roles)? {

@@ -428,7 +428,8 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
 
     private var findTarget: DesktopFindField.Anchor? {
         guard let active = NSApp.keyWindow else { return nil }
-        if active === window, desktop.busy || desktop.readOnly || desktop.confirmation != nil { return nil }
+        if active === window, desktop.busy || desktop.readOnly || desktop.confirmation != nil ||
+            !desktop.terminalOwner.isEmpty { return nil }
         return DesktopFindField.target(in: active)
     }
 
@@ -451,7 +452,7 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
     func windowShouldClose(_ sender: NSWindow) -> Bool {
         guard sender === window else { return true }
         guard desktop.terminalOwner.isEmpty else {
-            desktop.showError("Choose Finish typing in Watch before closing.")
+            desktop.showError("Choose Finish typing before closing.")
             return false
         }
         guard !desktop.busy, !shuttingDown, workspace.folderReview == nil, workspace.pendingDeletionReview == nil else {

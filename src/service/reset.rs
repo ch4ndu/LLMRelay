@@ -704,10 +704,13 @@ impl Session<'_> {
         );
         if op.phase == Phase::Complete {
             ensure!(
-                !op.restart_pending && !op.login_pending && !op.cleanup_pending,
+                !op.restart_pending
+                    && !op.login_pending
+                    && !op.cleanup_pending
+                    && op.required_close_version.is_none(),
                 "The completed workspace change has outstanding effects."
             );
-            if op.version != crate::store::CURRENT_SCHEMA_VERSION && matches!(op.version, 1 | 2) {
+            if matches!(op.version, 1 | 2) {
                 return Ok(None);
             }
         }
@@ -781,7 +784,9 @@ impl Session<'_> {
                 let host = shutdown::observation(self.home, self.current)?
                     .context("Missing shutdown record.")?;
                 ensure!(
-                    host.boot_id == boot && host.verified_close(),
+                    host.boot_id == boot
+                        && host.verified_close()
+                        && host.schema.map(i64::from) == Some(crate::store::CURRENT_SCHEMA_VERSION),
                     "The service relaunched or did not verify shutdown."
                 );
                 if !host.owner_exited(&crate::recovery::process_inventory()?) {
@@ -811,8 +816,8 @@ impl Operation {
     fn require_writer(&self) -> Result<()> {
         ensure!(
             self.version == crate::store::CURRENT_SCHEMA_VERSION
-                && (self.phase == Phase::Complete
-                    || self.required_close_version == Some(shutdown::CLOSE_VERSION)),
+                && self.required_close_version
+                    == (self.phase != Phase::Complete).then_some(shutdown::CLOSE_VERSION),
             "Finish the workspace change with the version of AgentPane that started it."
         );
         Ok(())
@@ -1650,7 +1655,9 @@ fn clear_passes(
         let mut connection = store.lock()?;
         let tx = connection.transaction()?;
         tx.execute_batch(
-            "UPDATE capabilities SET status='unsupported' WHERE status='supported';
+            "UPDATE capabilities SET status='unverified' WHERE status='supported';
+             UPDATE first_use_bindings SET invalidated_at=datetime('now'),invalidation_reason='Safety passes cleared'
+               WHERE invalidated_at IS NULL;
              UPDATE profile_admissions SET state='invalidated',state_reason='Safety passes cleared' WHERE state IN ('activated','pending');
              UPDATE provider_observations SET invalidated_at=datetime('now'),invalidation_reason='Safety passes cleared'
                WHERE kind='model_access' AND invalidated_at IS NULL;

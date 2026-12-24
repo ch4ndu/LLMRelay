@@ -58,13 +58,7 @@ struct WorkspaceIndex {
             $0["reason_code"] == "task.backlog_readiness"
         }, by: { $0["subject"]["task_id"].text })
         let items = state["attention"].items
-        let actions = Dictionary(grouping: items.filter { item in
-            // Generic task notices can describe an automatic wait. A separate
-            // permission or recovery item on that ticket still takes priority.
-            let target = item["target"]
-            let automatic = ["queued_capacity", "run_next_requested", "pause_requested"]
-            return target["kind"] != "task" || !automatic.contains { item.id == "task:\(target["task_id"].text):\($0)" }
-        }, by: { $0["target"]["task_id"].text })
+        let actions = Dictionary(grouping: items.filter { !$0.isAutomaticWait }, by: { $0["target"]["task_id"].text })
         // Keep the provider’s disposable test out of the user's queue. Its
         // permission requests remain visible in notices and session controls.
         let probes = state.agentCheckTaskIDs
@@ -205,6 +199,10 @@ struct WorkspaceTicket: Identifiable {
         }
         if lifecycle == "backlog" {
             if let access, access.applies(to: task, project: project) {
+                if !access.folderChanged, project.hasLocalTeamChecks, task["workflow"]["family"] == "trip",
+                   task["workspace_mode"] == "isolated_worktree" {
+                    return (.draft, "Draft · Check task settings before queueing")
+                }
                 return (.draft, "Draft · " + access.forTicket(task, project: project).hint)
             }
             let blocked = unfinishedTeamSetup(task: task, project: project, decision: draftDecision)
@@ -236,6 +234,13 @@ struct WorkspaceTicket: Identifiable {
 }
 
 extension J {
+    var isAutomaticWait: Bool {
+        let target = self["target"]
+        return target["kind"] == "task" && ["queued_capacity", "run_next_requested", "pause_requested"].contains {
+            id == "task:\(target["task_id"].text):\($0)"
+        }
+    }
+
     var automaticTaskStep: String? {
         guard self["task_access"]["state"] == "active" else { return nil }
         switch self["progress"]["reason_code"].text {

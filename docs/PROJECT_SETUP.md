@@ -9,7 +9,7 @@ options](OPERATIONS.md#background-service-and-menu-bar).
 
 For an incompatible database, open [Start fresh](OPERATIONS.md#start-fresh-and-retained-data) in Settings or Recovery steps. Check the two folders and leave **Keep old data** selected to preserve the original. Add your projects again in the empty workspace.
 
-In the sidebar, expand **Projects** and choose **Add project**.
+Open the project menu at the top right and choose **Add project…**.
 Choose an existing Git repository with **Choose folder…** or paste its
 absolute path. The folder picker supplies the project name if it is blank.
 Review the name, path, branch and commit. Choose **Review project…** and
@@ -80,6 +80,14 @@ give it access to this project. AgentPane asks before a check uses your
 AI accounts’ allowance. Review the project tests and enable the workflow
 before using it for tasks.
 
+For an eligible **Separate workspace**, you can finish setup with local
+checks. AgentPane checks the installed files and permissions for each
+selected role. A local check costs no model credits. The first real task
+can use credits. An observed response on that task does not qualify a new
+version. If a result is missing or conflicts with the settings, open the
+affected task and review its last request before trying again.
+[Original folder](#choose-a-task-checkout) has separate requirements.
+
 To add a workflow later, open **Project settings → Setup** and choose
 **Set up Single agent** or **Set up TRIP**. Saving a team preset leaves
 the project’s permissions unchanged.
@@ -88,10 +96,31 @@ The service uses the Mac account’s installed CLIs and a fixed PATH.
 It does not load your terminal’s shell startup files. Folder and hook trust
 still belong to the provider. Check the folder shown before agreeing.
 
+### Choose project instructions
+
+In **Project instructions**, choose **Browse saved guides…** to preview
+files from the registered commit. Select a file and choose **Add to
+instructions**, then **Done**. Review the list before saving. Use
+**Remove** to take a file off the list.
+
+After relinking to a different commit, remove files marked **Earlier
+commit** or **Commit unconfirmed**. Preview and add them again from
+the new commit. Even if the names match, save the new selection before
+changing tests or starting work. TRIP stops if a selected file has local
+edits or no longer belongs to the reviewed commit.
+
+You can skip extra instructions for either workflow. If the project has an
+`AGENTS.md` file at its root, TRIP includes it and marks it **Required**.
+If someone adds, edits or removes that file, return to **Tests and project
+instructions**. Review **Current root AGENTS.md** or expand **Previously
+approved AGENTS.md** after a removal. Save the draft and check the team
+again. You can keep the same agents and test commands. Saving the draft
+leaves the project files alone.
+
 ### Choose project tests
 
-A test tells you whether the change still works. At **What should pass
-before review?**, check each suggestion’s source and command. AgentPane
+A test tells you whether the change still works. In **Tests and project
+instructions**, check each suggestion’s source and command. AgentPane
 looks at the registered commit. For example, a Swift package can suggest
 `swift test`, and a Rust project can suggest `cargo test`. TRIP may also
 show suggestions from the Manager.
@@ -99,7 +128,7 @@ show suggestions from the Manager.
 Choose **Add test** or enter one command per line. Commands run from the
 top of the task workspace. If no tests appear, check the project’s README
 or ask a teammate. Omit passwords and tokens. Review the text, select
-**Use these exact commands** and choose **Save and continue**. TRIP requires
+**Use these exact commands** and choose **Continue**. TRIP requires
 at least one test. For Single agent, you can **Continue without a test**.
 
 Saving a command does not run it. Running a test can execute project code
@@ -111,19 +140,22 @@ approving a run or including it in **Full access for this task**.
 AgentPane uses its built-in TRIP workflow. Project-local skills, Git
 settings and CLI preferences stay unchanged.
 
-1. Choose a **Team preset** or **Customize team…**. Review the six
-   assignments. Choose **Edit** on a role to change it. Then choose **Review team check**.
-2. At **Can your team work on this project?**, open **How TRIP works**
-   for an example. The Manager can read selected files. Only the
-   Implementer may edit the separate copy. Choose **Check team** to
-   ask each role to respond. Matching role results can be reused.
-3. [Choose the project tests](#choose-project-tests) when prompted.
-   These commands check the work itself. Reusing a role result leaves
-   your project tests in place. If a role needs you, answer the request
-   on the setup page or open its terminal from the banner.
-4. Review **Save this TRIP team?** and choose **Save team**. The separate
-   **Check work access** request covers tasks in a **Separate workspace**.
-   **Original folder** access requires its own review on the task.
+1. Choose a saved team or edit the six assignments. Select **Continue with
+   local checks** to prepare a separate workspace without a model request.
+2. [Choose the project tests](#choose-project-tests). TRIP requires at
+   least one. [Extra project instructions](#choose-project-instructions)
+   and test suggestions are optional.
+3. Review the six roles and choose **Check locally**. If a role needs
+   attention, open **AI tools** to check its version and sign-in.
+4. Review **Save this TRIP team?** and choose **Save team**. The app
+   checks these choices again when the task uses them. **Original folder**
+   requires a separate review.
+
+To try a supported paid test instead, select **Review separate paid tests
+for these settings** before continuing. Review the agents and charges.
+The Manager can read selected files. Only the Implementer may edit the
+separate copy. A matching result can be reused. The paid option does not
+authorize future tests.
 
 New tasks offer the current team and presets that match it. To switch to
 a different team, choose **Project settings → Setup → Manage TRIP** and
@@ -196,7 +228,7 @@ Folder trust alone is insufficient.
 
 See [provider compatibility and permissions](SECURITY.md) for supported Codex accounts, exact CLI versions, and policy restrictions.
 
-Provider profiles remain `Unverified` until matching local preflight succeeds. An imported upstream preflight document is validated as installation data, but cannot by itself prove the local executable and application sandbox behavior. Changing a profile creates a pending configuration revision and requires matching evidence before that profile can run. Failed or declined probes preserve the setup draft and do not activate the project.
+Before a local check, the app cannot tell whether a profile is ready to try. An imported upstream preflight document is validated as installation data, but cannot by itself prove the local executable and application sandbox behavior. Changing a profile creates a pending configuration revision and requires matching evidence before that profile can run. Failed or declined probes preserve the setup draft and do not activate the project.
 
 Standalone checks cannot qualify a provider for AgentPane. The app binds a
 team to the bundled workflow, source and transport rules. When those change,
@@ -265,8 +297,8 @@ also checks task-specific permissions before work starts.
 
 Local inspection reports TRIP and Single agent writing separately.
 
-A supported TRIP version still needs project verification for each selected
-role. AgentPane checks Claude sign-in under the service’s Mac account for
+A supported TRIP version still needs a project check for each selected
+role. A matching local check can be enough for first use. AgentPane checks Claude sign-in under the service’s Mac account for
 the 2.1.346, 2.1.347 and 2.1.351 profiles, including newer versions that
 match the 2.1.351 diagnostics profile. It keeps only the sign-in outcome.
 If the check fails, run `claude auth status` in Terminal and sign in through
@@ -401,22 +433,34 @@ does not commit or merge changes.
 ## Single agent setup
 
 1. In **Project settings → Setup**, choose **Single agent** or **Manage
-   Single agent**. Select an existing agent or choose a provider, model
-   and effort for a new one. Choose **Review agent check**.
-2. Review any saved tests. If none are saved, [choose tests](#choose-project-tests)
-   or continue without one. Confirm any new agent settings.
-3. Review **Can this agent work on this project?**. The agent can read and edit a separate
-   copy. This can use credits and start immediately, even in Manual mode.
-   No other queued task gains permission to run.
-4. Review the result and choose **Enable Single agent**. This makes the
-   verified agent available to tasks in this project. Activation starts
-   no work.
+   Single agent**. Select a saved agent or choose a provider, model and
+   effort. Choose **Continue with local checks**.
+2. Review saved tests. If none are saved, [choose tests](#choose-project-tests)
+   or continue without one. Confirm any new settings.
+3. Review **Use this agent in a separate workspace?** and choose **Check
+   and enable** when offered. No task starts. The first real task can
+   use credits. **Original folder** needs a separate check.
+
+For a supported paid test, select **Review separate paid tests for these
+settings**, then **Review paid tests**. A test can read and edit a
+separate copy and use credits immediately, even in Manual mode. Other
+queued tasks keep their existing permissions. Review the result before
+you choose **Enable Single agent**.
+
+When you recheck the same installation, the existing approval stays in
+place until you enable the replacement. Review the successful result
+once. Enabling it does not run another test. Older tasks may need a new
+session after the change.
 
 If a test needs your input, use **Return to setup** to review the request.
-If you closed setup with a test still queued, select the same saved agent
-and project tests, then choose **Review agent check**. **Resume this agent test?**
-continues the existing check. Check **Project settings → History** for
-earlier results. A replacement test needs fresh approval.
+If you closed setup, select the same saved agent and project tests, then
+choose **Review paid tests**. Use **Review check** for a pending
+replacement. **Resume this agent test?** continues an existing check.
+For a completed test, compare the test and attempt IDs before enabling
+the agent. A saved approval applies only to that result. If you change
+installations or relink to a new commit before enabling the agent, reopen
+paid review. Check the new settings and cost before choosing **Run one
+test**. Check **Project settings → History** for earlier results.
 
 Updates elsewhere in AgentPane leave the same queued test ready to confirm.
 If your tool changed before the test started, choose **Cancel queued check**
@@ -693,7 +737,9 @@ Final Verifier always needs a new invocation.
    project result cannot grant new task-specific or original-folder access.
 3. For Single agent, preparing a replacement uses no credits. Approve a
    new test separately. Only the latest matching result can activate the
-   replacement. The previous activation stays in place until then.
+   replacement. A successful recheck leaves the previous activation in
+   place until you enable the replacement. A confirmed mismatch or a
+   withdrawal can still stop work.
 
 Keep the previous installation and its helpers in place for active work.
 When a task records an exact installation, AgentPane can

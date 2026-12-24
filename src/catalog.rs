@@ -638,6 +638,37 @@ impl Catalog {
         Some(selected.map_or_else(|| version.into(), |e| e.profile.clone()))
     }
 
+    // A local version inference can inform diagnostics but cannot authorize real work.
+    pub(crate) fn require_first_use_mapping(
+        &self,
+        provider: Provider,
+        version: &str,
+        profile: &str,
+        scope: &str,
+        digest: &str,
+        helpers: &BTreeMap<String, String>,
+    ) -> Result<()> {
+        let current = self.snapshot.read().map_err(|_| anyhow!(INVALID_CACHE))?;
+        ensure!(
+            current.allows(provider, version)
+                && current.allows(provider, profile)
+                && !current.revoked_digest(digest)
+                && helpers.values().all(|hash| !current.revoked_digest(hash)),
+            "The provider or its permission profile was withdrawn."
+        );
+        if version != profile {
+            let signed = current
+                .current()
+                .filter(|p| p.check_time(Utc::now()).is_ok());
+            ensure!(signed.is_some_and(|p| p.entries.iter().any(|e|
+                e.provider == provider && e.version == version && e.profile == profile
+                    && e.scope == scope && e.os == std::env::consts::OS && e.arch == std::env::consts::ARCH
+                    && e.sha256 == digest && (e.helpers.is_empty() || &e.helpers == helpers)
+            )), "This version needs a reviewed provider mapping. Ask the maintainer for a compatible release.");
+        }
+        Ok(())
+    }
+
     pub(crate) fn check_artifact(
         &self,
         provider: Provider,
@@ -651,6 +682,10 @@ impl Catalog {
             current.allows(provider, version) && !current.revoked_digest(sha256),
             "This provider installation was withdrawn. Check for a provider update."
         );
+        ensure!(
+            helpers.values().all(|sha| !current.revoked_digest(sha)),
+            "A provider helper was withdrawn. Check for a provider update."
+        );
         #[cfg(test)]
         if self.fixture {
             return Ok(current
@@ -658,10 +693,6 @@ impl Catalog {
                 .find(|e| e.version == version)
                 .map_or_else(|| version.to_owned(), |e| e.profile.clone()));
         }
-        ensure!(
-            helpers.values().all(|sha| !current.revoked_digest(sha)),
-            "A provider helper was withdrawn. Check for a provider update."
-        );
         if let Some(e) = current
             .entries(provider, scope)
             .find(|e| e.version == version)
@@ -1349,6 +1380,16 @@ mod tests {
             )
         };
         assert_eq!(writer(&entry.sha256)?, PROFILE);
+        assert!(catalog
+            .require_first_use_mapping(
+                Provider::Claude,
+                INSTALLED,
+                PROFILE,
+                "writer",
+                &entry.sha256,
+                &entry.helpers,
+            )
+            .is_err());
         assert!(writer(&"a".repeat(64)).is_err());
         assert!(catalog
             .versions(Provider::Claude, "trip:manager")
@@ -1415,12 +1456,15 @@ mod tests {
         let db = rusqlite::Connection::open_in_memory()?;
         db.execute_batch(
             "CREATE TABLE sessions(id TEXT,role_generation_id TEXT,transcript_epoch TEXT,
-            provider TEXT,executable_version TEXT,capability_identity_json TEXT);
+            provider TEXT,executable_version TEXT,capability_identity_json TEXT,
+            capability_key TEXT,validation_cell TEXT,setup_permit_id TEXT,first_use_id TEXT);
+            CREATE TABLE capabilities(config_hash TEXT,provider TEXT,executable_version TEXT,
+                role TEXT,mode TEXT,status TEXT);
             CREATE TABLE role_generations(id TEXT,provider TEXT,role TEXT);
             INSERT INTO role_generations VALUES ('g','claude','single_agent');",
         )?;
         db.execute(
-            "INSERT INTO sessions VALUES ('s','g','epoch','claude',?1,NULL)",
+            "INSERT INTO sessions VALUES ('s','g','epoch','claude',?1,NULL,'writer',NULL,NULL,NULL)",
             [INSTALLED],
         )?;
         let current = || {
@@ -1460,11 +1504,14 @@ mod tests {
             [serde_json::to_string(&frozen)?],
         )?;
         assert_eq!(current()?, PROFILE);
+        let recorded = serde_json::to_value(&frozen)?;
+        crate::providers::require_recorded_profile(&bundles, &recorded)?;
         let mut second = example(2);
         second["entries"] = json!([]);
         second["revoked_digests"] = json!([image.sha256]);
         catalog.install(&signed(&second).0, &key)?;
         assert!(current().is_err());
+        assert!(crate::providers::require_recorded_profile(&bundles, &recorded).is_err());
         std::fs::remove_dir_all(root)?;
         Ok(())
     }
@@ -1610,11 +1657,20 @@ mod tests {
         let mut expired = example(1);
         expired["expires_at"] = json!(Utc::now() - chrono::Duration::seconds(30));
         expired["revoked_versions"] = json!([{"provider":"agy","version":"1.6.0"}]);
+        expired["revoked_digests"] = json!(["a".repeat(64)]);
         let (bytes, key) = signed(&expired);
         crate::config::atomic_write_mode(&root.join("state").join(CACHE), &bytes, Some(0o600))?;
         let catalog = Catalog::load(&root, &key)?;
         assert!(catalog.install(&bytes, &key).is_err());
         assert!(catalog.versions(Provider::Claude, "writer").is_empty());
+        let check = |digest: &str, helpers: &BTreeMap<String, String>| {
+            catalog.check_artifact(Provider::Claude, PROFILE, "writer", digest, helpers)
+        };
+        let allowed = "b".repeat(64);
+        let removed = "a".repeat(64);
+        check(&allowed, &BTreeMap::new())?;
+        assert!(check(&removed, &BTreeMap::new()).is_err());
+        assert!(check(&allowed, &BTreeMap::from([("helper".into(), removed)])).is_err());
         assert!(catalog
             .profile_version(Provider::Agy, "1.6.0", "writer")
             .is_none());

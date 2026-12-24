@@ -1,0 +1,187 @@
+import SwiftUI
+
+enum FocusSettingsSection: String, CaseIterable {
+    case general = "General", appearance = "Appearance", notifications = "Notifications"
+    case service = "Service and recovery", tools = "AI tools", teams = "Saved teams"
+
+    var page: DesktopPage {
+        switch self {
+        case .tools: return .providers
+        case .teams: return .presets
+        default: return .overview
+        }
+    }
+}
+
+@MainActor
+struct FocusSettings: View {
+    @Environment(\.studio) private var studio
+    @ObservedObject var model: DesktopModel
+    @ObservedObject var workspace: WorkspaceModel
+    let send: (WorkspaceAction) -> Void
+    let section: FocusSettingsSection
+    let offline: Bool
+    let choose: (FocusSettingsSection) -> Void
+    let recovery: () -> Void
+
+    var body: some View {
+        GeometryReader { geometry in
+            HStack(spacing: 0) {
+                ScrollView {
+                    VStack(spacing: 4) {
+                        ForEach(FocusSettingsSection.allCases, id: \.self) { item in
+                            Button { if item != section { choose(item) } } label: {
+                                Text(item.rawValue).font(.body.weight(section == item ? .semibold : .regular))
+                                    .multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true)
+                                    .padding(.horizontal, 16)
+                                    .frame(maxWidth: .infinity, minHeight: studio.row, alignment: .leading)
+                                    .background(section == item ? studio.colors.soft : Color.clear)
+                                    .overlay(alignment: .leading) {
+                                        if section == item { studio.colors.selection.frame(width: 5) }
+                                    }
+                                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                                    .contentShape(Rectangle())
+                            }.buttonStyle(.plain)
+                                .accessibilityAddTraits(section == item ? .isSelected : [])
+                                .disabled(offline && item.page != .overview)
+                        }
+                    }.padding(studio.inset)
+                }
+                .frame(width: railWidth(geometry.size.width)).background(studio.colors.canvas)
+                Divider()
+                if section.page == .overview {
+                    page.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                } else {
+                    let width = geometry.size.width - railWidth(geometry.size.width) - 1
+                    ScrollView(.horizontal) {
+                        page.frame(width: max(750, width), height: geometry.size.height, alignment: .topLeading)
+                    }
+                }
+            }.background(studio.colors.paper)
+        }.foregroundColor(studio.colors.text)
+    }
+
+    private func railWidth(_ width: CGFloat) -> CGFloat {
+        let needsSpace = section.page != .overview
+        return max(needsSpace ? 168 : 190, min(width * 0.38, width - 1 - (needsSpace ? 750 : 550)))
+    }
+
+    @ViewBuilder private var page: some View {
+        switch section {
+        case .tools: ProvidersView(model: model)
+        case .teams: TeamPresetsView(model: model)
+        case .service:
+            if offline {
+                WorkspaceRecovery(model: workspace, desktop: model, send: send)
+            } else {
+                WorkspaceView(model: workspace, desktop: model, send: send, showRecovery: recovery)
+            }
+        case .general, .appearance, .notifications:
+            ScrollView {
+                VStack(alignment: .leading, spacing: studio.inset) {
+                    Text(section.rawValue).font(studio.title).accessibilityAddTraits(.isHeader)
+                    switch section {
+                    case .general: general
+                    case .notifications: notifications
+                    default: FocusAppearance()
+                    }
+                }
+                .padding(studio.inset + 8).frame(maxWidth: .infinity, alignment: .leading)
+            }.id(section)
+        }
+    }
+
+    private var general: some View {
+        VStack(alignment: .leading, spacing: studio.gap) {
+            Text("AgentPane on this Mac").font(.headline)
+            Text("Closing this window keeps work running. Quit stops AgentPane and its service.")
+            Text(verbatim: workspace.serviceLabel).fontWeight(.semibold)
+            Text(verbatim: workspace.path).textSelection(.enabled).foregroundColor(studio.muted)
+            Button("Service and recovery") { choose(.service) }.desktopAction(.secondary)
+            Divider()
+            Text("Projects").font(.headline)
+            Button("Manage projects") { model.filterWorkspace("") }.disabled(offline)
+            if !model.visibleProjectID.isEmpty {
+                Button("Project settings") { model.openProjectSetup() }.disabled(offline)
+            }
+            Button("Diagnostics") { model.navigate(.diagnostics) }.disabled(offline)
+        }
+    }
+
+    private var notifications: some View {
+        VStack(alignment: .leading, spacing: studio.gap) {
+            Text(workspace.notificationsEnabled ? "Workspace alerts are on." : "Workspace alerts are off.")
+            if workspace.notificationsDenied {
+                Text("Allow AgentPane alerts in macOS Notifications.").foregroundColor(studio.colors.warning)
+                Button("Notification settings…") { send(.notificationSettings) }
+            }
+            if !workspace.notificationsDenied || workspace.notificationsEnabled {
+                Button(workspace.notificationsEnabled ? "Disable notifications" : "Enable notifications…") {
+                    send(.notifications)
+                }.desktopAction(.secondary).disabled(workspace.path.isEmpty || workspace.busy)
+            }
+        }
+    }
+}
+
+private struct FocusAppearance: View {
+    @Environment(\.studio) private var studio
+    @Environment(\.colorScheme) private var scheme
+    @AppStorage("workspacePalette") private var palette = StudioPalette.honey.rawValue
+    @AppStorage("workspaceSpacing") private var spacing = "comfortable"
+    @AppStorage("workspaceAppearance") private var mode = "system"
+    @AppStorage("workspaceIcon") private var icon: AppIcon = .flare
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: studio.inset) {
+            HStack {
+                Text("Mode").font(.headline)
+                Spacer()
+                Picker("Mode", selection: $mode) {
+                    Text("System").tag("system")
+                    Text("Light").tag("light")
+                    Text("Dark").tag("dark")
+                }.pickerStyle(.segmented).labelsHidden().frame(maxWidth: 304)
+            }
+            Divider()
+            Text("Theme").font(.headline)
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 78), spacing: 6)], spacing: 12) {
+                ForEach(StudioPalette.allCases, id: \.self) { theme in
+                    choice(theme)
+                }
+            }
+            Divider()
+            HStack {
+                Text("Spacing").font(.headline)
+                Spacer()
+                Picker("Spacing", selection: $spacing) {
+                    Text("Comfortable").tag("comfortable")
+                    Text("Compact").tag("compact")
+                }.pickerStyle(.segmented).labelsHidden().frame(maxWidth: 304)
+            }
+            Divider()
+            AppIconPicker(selection: $icon)
+        }
+    }
+
+    private func choice(_ theme: StudioPalette) -> some View {
+        let colors = theme.colors(dark: scheme == .dark)
+        let selected = theme == (StudioPalette(rawValue: palette) ?? .honey)
+        return Button { palette = theme.rawValue } label: {
+            VStack(spacing: 7) {
+                HStack(spacing: 0) {
+                    colors.decision
+                    colors.accent
+                }
+                .frame(width: 56, height: 56).rotationEffect(.degrees(45))
+                .frame(width: 42, height: 42).clipShape(Circle())
+                .overlay(Circle().stroke(studio.border))
+                .padding(4).overlay(Circle().stroke(selected ? studio.colors.selection : .clear, lineWidth: 2))
+                Text(theme.rawValue).font(.callout).multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+            }.frame(maxWidth: .infinity, alignment: .top).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain).accessibilityLabel(theme.rawValue)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+}

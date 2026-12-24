@@ -4,7 +4,21 @@ typealias WriterInspection = (version: String, installationKey: String, issue: S
 
 @MainActor
 func nextWriterPreparation(_ scope: PreparationScope, model: DesktopModel) async throws -> PreparationStep {
-    try await writerPreparation(scope) {
+    let prepared = scope.replies["writer-refresh"] ?? scope.replies["writer-prepare"]
+    if !scope.main, !scope.paidTests, let writer = scope.writer, let prepared {
+        let admission = scope.execution.row("admissions", prepared["result"]["entity_id"].text)
+        if admission.fields["probe_task_id"] == .null {
+            let (installation, check) = try await inspectSelection(writer.config, model: model)
+            let inspection = try await writerInspection(installation, check: check, model: model,
+                                                        fullAccess: scope.fullAccess, main: false)
+            if let issue = inspection.issue { return .blocked(issue) }
+            guard installation.mapsFirstUse("writer") else {
+                return .blocked("\(providerName(writer.provider)) has no local Single agent mapping for this installation. Check AI tools or select another agent. For a compatible version, review paid tests in Project setup.")
+            }
+            return try await writerPreparation(scope, firstUse: true) { _ in inspection }
+        }
+    }
+    return try await writerPreparation(scope) {
         try await inspectWriterProbe($0, model: model, fullAccess: scope.fullAccess, main: scope.main)
     }
 }
@@ -39,7 +53,7 @@ private extension PreparationScope {
 }
 
 @MainActor
-func writerPreparation(_ scope: PreparationScope,
+func writerPreparation(_ scope: PreparationScope, firstUse: Bool = false,
                        inspect: @MainActor (J) async throws -> WriterInspection) async throws -> PreparationStep {
     guard !scope.main || (!scope.projectSetup && !scope.fullAccess) else { return .blocked(writerChanged) }
     guard let execution = WriterScope.validatedExecution(scope.state, projectID: scope.project.id) else {
@@ -52,6 +66,7 @@ func writerPreparation(_ scope: PreparationScope,
     let configID = savedConfig?["entity_id"].text ?? scope.configurationID
     var profileID = savedProfile?["detail"]["profile_revision_id"].text ?? scope.profileID
     let config = settings.first { $0.id == configID } ?? .null
+    let previous = settings.first { $0.id == scope.configurationID } ?? .null
     // A suggested agent must never silently inherit custom instructions.
     if scope.projectSetup, profileID.isEmpty, savedProfile == nil, let choice = scope.writer {
         let emptyInstructions = desktopDigest("")
@@ -72,8 +87,11 @@ func writerPreparation(_ scope: PreparationScope,
         return .blocked(writerChanged)
     }
     if let savedConfig {
-        let prior = settings.first { $0.id == scope.configurationID }?["revision"] ?? 0
-        guard config["revision"].follows(prior), config["content_hash"] == savedConfig["detail"]["content_hash"] else {
+        let prior = scope.configurationID.isEmpty ? J.int(0) : previous["revision"]
+        let saved = config["configuration"]
+        guard config["revision"].follows(prior), config["content_hash"] == savedConfig["detail"]["content_hash"],
+              saved["base_revision"] == scope.project["base_revision"],
+              scope.guides == nil || saved["guidance"].items.map({ $0["path"].text }) == scope.guides else {
             return .blocked(writerChanged)
         }
     }
@@ -83,25 +101,34 @@ func writerPreparation(_ scope: PreparationScope,
     }
     if scope.projectSetup {
         guard scope.task.isNull, (settings.first?.id ?? "") == configID else { return .blocked(writerChanged) }
-        if scope.checks == nil, config["checks"].items.isEmpty {
+        if scope.checks == nil {
             let local = try await inspect(choice.config)
             if let issue = local.issue { return .blocked(issue) }
             return .chooseChecks([])
         }
     }
     let commands = scope.checks ?? []
-    let addingTests = !commands.isEmpty && savedConfig == nil
-    if scope.projectSetup && (configID.isEmpty || profileID.isEmpty || addingTests) {
+    let prior = previous["configuration"]
+    let savedPaths = prior["guidance"].items.map { $0["path"].text }
+    let paths = scope.guides ?? savedPaths
+    let olderCommit = !savedPaths.isEmpty && prior["base_revision"] != scope.project["base_revision"]
+    let changedGuides = paths != savedPaths || (olderCommit && scope.guides != nil)
+    let saveConfig = savedConfig == nil && (configID.isEmpty || !commands.isEmpty || changedGuides)
+    if scope.projectSetup && (saveConfig || profileID.isEmpty) {
+        guard paths.count <= 32, Set(paths).count == paths.count, paths.allSatisfy(containedGuidePath) else {
+            return .blocked("Review the selected project instructions. Choose up to 32 different files.")
+        }
         var changes = [choice.summary, "Starting commit \(scope.project["base_revision"].text)"]
         if scope.configurationID.isEmpty {
             changes.append("Use moderate coverage. " + writerDefaultDocumentationPolicy)
-        } else if !commands.isEmpty {
-            let previous = config["configuration"]
-            if !previous["guidance"].items.isEmpty && previous["base_revision"] != scope.project["base_revision"] {
-                return .blocked("The saved instructions refer to an older commit. Review those files before adding tests, or continue without a test.")
+        } else if !commands.isEmpty || changedGuides {
+            if olderCommit && scope.guides == nil {
+                return .blocked("The saved instructions refer to an older commit. Review the files in Project setup.")
             }
-            changes.append("Keep the current instructions and add tests in a new revision. You may need to recheck agents that use older settings.")
+            changes.append("Save a new revision and keep existing tests and policies. You may need to recheck agents that use older settings.")
         }
+        changes.append(paths.isEmpty ? "No project instruction files selected." :
+            "Project instructions shared with the agent\n" + paths.joined(separator: "\n"))
         if !commands.isEmpty {
             changes.append("Save these tests in the workspace root, with a 10 minute limit each. You’ll approve execution separately.\n" + commands.joined(separator: "\n"))
         }
@@ -111,18 +138,20 @@ func writerPreparation(_ scope: PreparationScope,
         changes.append("Saving won’t run an agent or execute tests.")
         let grant = PreparationGrant("writer-settings-\(scope.project.id)", "Save agent settings?", changes.joined(separator: "\n\n"),
                                      presentation: .init(heading: "Save agent settings?", button: "Save settings"))
-        if configID.isEmpty || addingTests {
-            guard config["checks"].items.isEmpty, commands.count <= 32,
+        if saveConfig {
+            let retained = config["checks"].items
+            guard retained.isEmpty || commands.isEmpty, retained.count + commands.count <= 32,
                   commands.allSatisfy({ $0.utf8.count <= 4096 }) else { return .blocked(writerChanged) }
-            let checks = commands.enumerated().map { index, text -> J in
+            // Keep argv checks, working directories and limits intact across a guidance-only revision.
+            let existing = retained.map { J.object($0.fields.filter { $0.key != "id" }) }
+            let added = commands.enumerated().map { index, text -> J in
                 ["check_key": .string("test_\(index + 1)"), "command_kind": "exact_shell",
                  "shell_command": .string(text), "original_text": .string(text), "timeout_seconds": 600, "cwd": "."]
             }
-            let previous = config["configuration"]
             let defaults: J = [
-                "testing_coverage": configID.isEmpty ? "moderate" : previous["testing_coverage"],
-                "documentation_policy": configID.isEmpty ? .string(writerDefaultDocumentationPolicy) : previous["documentation_policy"],
-                "guidance_paths": .array(previous["guidance"].items.map { $0["path"] }), "checks": .array(checks)
+                "testing_coverage": configID.isEmpty ? "moderate" : prior["testing_coverage"],
+                "documentation_policy": configID.isEmpty ? .string(writerDefaultDocumentationPolicy) : prior["documentation_policy"],
+                "guidance_paths": .array(paths.map(J.string)), "checks": .array(existing + added)
             ]
             return scope.writerCommand("writer-settings", "Saving project settings",
                 ["kind": "save_execution_configuration", "expected_revision": configID.isEmpty ? 0 : config["revision"],
@@ -138,11 +167,11 @@ func writerPreparation(_ scope: PreparationScope,
     guard !profileID.isEmpty, !configID.isEmpty,
           scope.projectSetup || scope.matchesWriterTask(profile: profileID, configuration: configID) else { return .blocked(writerChanged) }
     let test = WriterTest(scope: scope, execution: execution, writer: writer, config: config)
-    let action = test.nextAction()
+    let action = test.nextAction(firstUse: firstUse)
     if case .stop(let reason) = action { return reason }
     let inspection = try await inspect(writer)
     if let issue = inspection.issue { return .blocked(issue) }
-    guard !inspection.version.isEmpty, !inspection.installationKey.isEmpty else {
+    guard J.string(inspection.version).present, J.string(inspection.installationKey).present else {
         return .blocked("AgentPane couldn’t identify this installation. Check it in Tools and try again.")
     }
     return test.checked(action, inspection: inspection)
@@ -216,6 +245,34 @@ struct WriterControl {
     }
 }
 
+func recordedWriterAttempt(_ probe: J, admission: J) -> J? {
+    let run = probe["workflow"]["run"]
+    guard admission.has("id", "probe_task_id"), admission["probe_task_id"] == probe["id"],
+          probe["lifecycle"] == "done", run["stage"] == "probe_evidence_recorded",
+          run["probe_admission_id"] == admission["id"], run["attempt_id"].present,
+          probe["active_attempt"].isNull || probe["active_attempt"]["id"] == run["attempt_id"] else { return nil }
+    return run["attempt_id"]
+}
+
+enum PendingWriterAttempt {
+    case current(J), changedBase, invalid
+
+    init(_ probe: J, admission: J, project: J) {
+        let active = probe["active_attempt"]
+        // Unscoped checks have a null binding. The completed attempt still records its starting commit.
+        guard admission["state"] == "pending", project.has("id", "base_revision"),
+              probe["project_id"] == project["id"],
+              let id = recordedWriterAttempt(probe, admission: admission),
+              active["id"] == id, active["base_revision"].present,
+              let binding = admission.fields["probe_binding"],
+              binding.isNull || binding["base_revision"] == active["base_revision"] else {
+            self = .invalid
+            return
+        }
+        self = active["base_revision"] == project["base_revision"] ? .current(id) : .changedBase
+    }
+}
+
 private struct WriterTest {
     let scope: PreparationScope
     let writer, config, admission, probe: J
@@ -233,26 +290,66 @@ private struct WriterTest {
     }
 
     enum Action {
-        case prepare, verified, queue, activate
+        case prepare, verified, queue, local
+        case activate(J)
         case control(String, String)
         case stop(PreparationStep)
     }
 
-    func nextAction() -> Action {
+    private var reviewedTest: Bool {
+        scope.replies.keys.contains {
+            $0 == "writer-test" || $0.hasPrefix("writer-run_next-") || $0.hasPrefix("writer-continue-")
+        }
+    }
+
+    private var reviewPendingReplacement: Bool {
+        guard scope.projectSetup, scope.paidTests, !reviewedTest, scope.replies["writer-refresh"] == nil,
+              scope.replies["writer-activate"] == nil, scope.replies["writer-local"] == nil else { return false }
+        return scope.execution["admissions"].items.contains {
+            $0["state"] == "pending" && $0["profile_revision_id"] == writer["id"] &&
+                $0["execution_config_revision_id"] == config["id"] &&
+                ($0.fields["probe_task_id"] == .null || $0["probe_task_id"].present)
+        }
+    }
+
+    func nextAction(firstUse: Bool = false) -> Action {
         // A matching pair of IDs can have historical or superseded tests.
         // Ask the host which record matches the current project and policy.
         guard scope.replies["writer-prepare"] != nil else {
             return .prepare
         }
         if let queued = scope.replies["writer-test"]?["result"] {
-            guard queued["entity_id"] == admission["id"], queued["detail"]["probe_task_id"] == admission["probe_task_id"]
+            guard queued["entity_id"] == admission["id"], queued["detail"]["probe_task_id"].present,
+                  queued["detail"]["probe_task_id"] == admission["probe_task_id"]
             else { return .stop(.blocked(testChanged)) }
         }
+        for action in ["run_next", "continue"] {
+            let prefix = "writer-" + action + "-"
+            if scope.replies.keys.contains(where: { $0.hasPrefix(prefix) && $0 != controlID(action) }) {
+                return .stop(.blocked(testChanged))
+            }
+        }
+        if let activated = scope.replies["writer-activate"]?["result"] {
+            guard admission["state"] == "activated", activated["entity_id"] == admission["id"],
+                  let attempt = recordedWriterAttempt(probe, admission: admission),
+                  activated["detail"]["probe_task_id"] == probe["id"],
+                  activated["detail"]["attempt_id"] == attempt else { return .stop(.blocked(testChanged)) }
+        }
+        if let activated = scope.replies["writer-local"]?["result"] {
+            guard firstUse, admission["state"] == "activated", activated["entity_id"] == admission["id"],
+                  admission["first_use_id"] == activated["detail"]["first_use_id"] else { return .stop(.blocked(testChanged)) }
+        }
         if admission["state"] == "activated" { return .verified }
-        guard admission["state"] == "pending", scope.replies["writer-activate"] == nil else {
+        guard admission["state"] == "pending" else {
             return .stop(.blocked(testChanged))
         }
         if admission["probe_task_id"].isNull {
+            guard !reviewedTest else { return .stop(.blocked(testChanged)) }
+            if firstUse && !scope.main && !scope.paidTests {
+                guard admission.fields["probe_task_id"] == .null, admission["prepared_scope_hash"].present,
+                      admission.fields["first_use_id"] == nil else { return .stop(.blocked(testChanged)) }
+                return .local
+            }
             guard admission["probe_available"].flag, admission.fields["probe_unavailable_reason"] == J.null else {
                 let reason = admission["probe_unavailable_reason"].text
                 return .stop(.blocked(reason.isEmpty ? "Check this agent in Tools before trying again." : reason))
@@ -268,7 +365,7 @@ private struct WriterTest {
             let queue = TicketQueueState(task: task, project: scope.project, decisions: scope.state["decisions"].items)
             if task["attention"] == "run_next_requested" { return .stop(.wait("Preparing the agent test…")) }
             if queue.canPrepare && run.isNull {
-                return control("run_next", "Preparing the agent test", task: task)
+                return control("run_next", "Preparing the agent test")
             }
             if queue.eligibleForChecks || queue.decision["reason_code"] == "scheduler.repository_claim_active" {
                 return .stop(.wait("Waiting for the agent test to start…"))
@@ -285,14 +382,19 @@ private struct WriterTest {
             if let input = sessionStep(task, attempt: attempt) { return .stop(input) }
             if run["stage"] == "waiting_to_start" && attempt["status"] == "held" {
                 guard canStartPreparedTest(task, attempt: attempt) else { return .stop(.blocked(testChanged)) }
-                return control("continue", "Starting the agent test", task: task)
+                return control("continue", "Starting the agent test")
             }
             guard ["waiting_to_start", "writing", "result_submitted_waiting_for_stop"].contains(run["stage"].text) else {
                 return .stop(.blocked("Open Project setup → History and choose View agent check. If the check failed, choose Cancel task before trying again."))
             }
             return .stop(.wait("Testing the agent in a separate copy…"))
         case "done":
-            return run["stage"] == "probe_evidence_recorded" ? .activate : retryAction
+            guard run["stage"] == "probe_evidence_recorded" else { return retryAction }
+            switch PendingWriterAttempt(probe, admission: admission, project: scope.project) {
+            case .current(let id): return .activate(id)
+            case .changedBase: return retryAction
+            case .invalid: return .stop(.blocked(testChanged))
+            }
         case "cancelled":
             return retryAction
         default: return .stop(.blocked(testChanged))
@@ -302,9 +404,11 @@ private struct WriterTest {
     // A terminal check may be replaced only with a fresh approval. A grant for
     // queuing or continuing a check never authorizes its replacement.
     private var retryAction: Action {
-        let previous = ["writer-test", "writer-run_next-\(probe.id)", "writer-continue-\(probe.id)"]
-        guard previous.allSatisfy({ scope.replies[$0] == nil }) else {
-            return .stop(.blocked("The check ended without usable results. Dismiss this message, then check the agent again in Project setup."))
+        guard !reviewedTest else {
+            return .stop(.blocked("This check has ended. Review History before choosing another paid test in Project setup."))
+        }
+        guard scope.projectSetup && scope.paidTests else {
+            return .stop(.blocked("Review this check in Project setup → History. Choose Review paid tests in setup to request a new check."))
         }
         guard probe["lifecycle"].oneOf("done", "cancelled"), admission["probe_available"].flag,
               admission.fields["probe_unavailable_reason"] == J.null else {
@@ -313,9 +417,13 @@ private struct WriterTest {
         return .queue
     }
 
-    private func control(_ action: String, _ title: String, task: J) -> Action {
-        let id = "writer-\(action)-\(task.id)"
-        guard scope.replies[id] == nil else { return .stop(.wait("Waiting for the agent test to start…")) }
+    private func controlID(_ action: String) -> String {
+        let id = "writer-\(action)-\(probe.id)"
+        return action == "continue" ? id + "-" + probe["workflow"]["run"]["attempt_id"].text : id
+    }
+
+    private func control(_ action: String, _ title: String) -> Action {
+        guard scope.replies[controlID(action)] == nil else { return .stop(.wait("Waiting for the agent test to start…")) }
         return .control(action, title)
     }
 
@@ -378,39 +486,75 @@ private struct WriterTest {
         switch action {
         case .stop(let reason): return reason
         case .prepare:
-            return scope.writerCommand("writer-prepare", "Checking previous tests",
+            return scope.writerCommand("writer-prepare", "Checking saved access",
                 ["kind": "prepare_profile_admission", "profile_revision_id": writer["id"],
                  "execution_config_revision_id": config["id"]])
         case .verified:
-            if !matchesProof(inspection) {
-                guard scope.replies["writer-refresh"] == nil, scope.replies["writer-test"] == nil,
-                      scope.replies["writer-activate"] == nil else { return .blocked(testChanged) }
-                let grant = PreparationGrant("refresh-\(key)", "Prepare a new agent test?",
-                    "\(details)\n\nThere’s no matching check for this installation. Your current approval stays in place until you activate the new one. Preparing won’t run an agent.",
-                    presentation: .init(heading: "Prepare a new agent test?", button: "Prepare test"))
+            if admission["first_use_id"].present && !scope.main && !scope.paidTests &&
+                scope.execution.localWriter(profile: writer.id, configuration: config.id) == admission {
+                return .writer(configuration: config.id, profile: writer.id)
+            }
+            let reviewPending = reviewPendingReplacement
+            if reviewPending || !matchesProof(inspection) {
+                guard scope.replies["writer-refresh"] == nil, !reviewedTest,
+                      scope.replies["writer-activate"] == nil, scope.replies["writer-local"] == nil else { return .blocked(testChanged) }
+                let title = reviewPending ? "Review the replacement check?" : "Prepare an agent check?"
+                let effect = reviewPending ? "Check the status of the pending test for these settings." :
+                    "Look for an existing check or prepare one for these settings."
+                let grant = PreparationGrant("refresh-\(key)", title,
+                    "\(details)\n\n\(effect) Your current approval stays in place until you enable a replacement. This step won’t run an agent or use credits.",
+                    presentation: .init(heading: title, button: reviewPending ? "Review check" : "Prepare check"))
                 let current = admission["id"]
-                return scope.writerCommand("writer-refresh", "Preparing a new agent test",
+                return scope.writerCommand("writer-refresh", "Checking replacement access",
                     ["kind": "prepare_profile_admission", "profile_revision_id": writer["id"],
                      "execution_config_revision_id": config["id"], "replace_admission_id": current], grant: grant) {
                     $0["result"]["state"] == "pending" && $0["result"]["entity_id"] != current
                 }
             }
             return .writer(configuration: config.id, profile: writer.id)
-        case .activate:
-            guard matchesProof(inspection) else {
-                return checked(retryAction, inspection: inspection)
-            }
+        case .local:
             let replaces = scope.execution["admissions"].items.contains {
                 $0["profile_revision_id"] == writer["id"] && $0["execution_config_revision_id"] == config["id"] &&
                     $0["state"] == "activated"
             }
-            let warning = replaces ? " This replaces an earlier check. Older tasks may be unable to resume." : ""
-            let grant = PreparationGrant("activate-\(key)-\(probe.id)", "Enable Single agent",
-                "\(details)\n\nThe test passed. Allow this agent to work on tasks in this project.\(warning) Enabling this agent won’t run a task.",
+            let warning = replaces ? " This replaces an earlier activation. Older tasks may be unable to resume." : ""
+            let grant = PreparationGrant("local-" + key, "Enable Single agent for separate workspaces",
+                "\(details)\n\nCheck the tool and its permissions locally. No agent will start. The first real task can use provider credits and will pause if evidence is missing. Original folder access requires a separate check." + warning,
+                presentation: .init(heading: "Use this agent in a separate workspace?", button: "Check and enable",
+                                    usage: "Free · No model requests"))
+            return scope.writerCommand("writer-local", "Checking the agent locally",
+                ["kind": "activate_first_use", "admission_id": admission["id"]], grant: grant)
+        case .activate(let attempt):
+            let replaces = scope.execution["admissions"].items.contains {
+                $0["profile_revision_id"] == writer["id"] && $0["execution_config_revision_id"] == config["id"] &&
+                    $0["state"] == "activated"
+            }
+            // A same-key recheck leaves the active proof in place until this approval.
+            let pending = admission.fields["pending_writer_check"]
+            if let pending {
+                guard pending.fields.count == 5,
+                      pending.has("admission_id", "probe_task_id", "attempt_id", "version", "writer_installation_key"),
+                      pending["admission_id"] == admission["id"], pending["probe_task_id"] == probe["id"],
+                      pending["attempt_id"] == attempt else { return .blocked(testChanged) }
+                guard pending["version"].text == inspection.version,
+                      pending["writer_installation_key"].text == inspection.installationKey else {
+                    return checked(retryAction, inspection: inspection)
+                }
+            } else if !matchesProof(inspection) {
+                return checked(retryAction, inspection: inspection)
+            }
+            let warning = replaces || pending != nil ? " This replaces an earlier check. Older tasks may be unable to resume." : ""
+            let result = "Test \(probe.id)\nAttempt \(attempt.text)"
+            let grant = PreparationGrant("activate-\(key)-\(probe.id)-\(attempt.text)", "Enable Single agent",
+                "\(details)\n\(result)\n\nThe test passed. Allow this agent to work on tasks in this project.\(warning) Enabling this agent won’t run a task.",
                 presentation: .init(heading: "Use this agent for new tasks?", button: "Enable Single agent"))
             return scope.writerCommand("writer-activate", "Activating the verified agent",
-                ["kind": "activate_profile_admission", "admission_id": admission["id"]], grant: grant)
+                ["kind": "activate_profile_admission", "admission_id": admission["id"],
+                 "probe_task_id": probe["id"], "attempt_id": attempt], grant: grant)
         case .queue, .control:
+            if scope.projectSetup && !scope.paidTests {
+                return .blocked("This agent has a separate test in progress or on record. Check History and select paid tests to review it, or choose another agent.")
+            }
             guard scope.state["scoped_writer_probes"] == true, admission["prepared_scope_hash"].present,
                   scope.project.has("repository_identity", "base_revision") else {
                 return .blocked("Update the service and review a fresh agent test in Project setup.")
@@ -418,28 +562,29 @@ private struct WriterTest {
             let expected: J = ["profile_revision_id": writer["id"], "execution_config_revision_id": config["id"],
                                "prepared_scope_hash": admission["prepared_scope_hash"], "base_revision": scope.project["base_revision"],
                                "writer_installation_key": .string(inspection.installationKey)]
-            let existing: String
-            if case .control = action, scope.replies["writer-test"] == nil {
-                existing = admission["probe_task_id"].text
-            } else {
-                existing = ""
-            }
-            let title = existing.isEmpty ? "Run one agent test?" : "Resume agent test?"
-            let effect = existing.isEmpty ? "This test replaces any earlier unapproved result." :
-                "This continues the existing check. No new test will be queued."
+            let control: Bool
+            if case .control = action { control = true } else { control = false }
+            let resume = control && scope.replies["writer-test"] == nil
+            let title = resume ? "Resume agent test?" : "Run one agent test?"
+            let effect = resume ? "This continues the existing check. No new test will be queued." :
+                "Run one new test. It replaces any previous unapproved result. Existing approvals stay in place until you enable a replacement."
             let hint = PreparationPresentation(
-                heading: existing.isEmpty ? "Can this agent work on this project?" : "Resume this agent test?",
-                button: existing.isEmpty ? "Check agent" : "Resume test",
+                heading: resume ? "Resume this agent test?" : "Run one paid agent test?",
+                button: resume ? "Resume test" : "Run one test",
                 usage: "Uses your AI accounts’ allowance",
                 points: [.init(symbol: "folder", title: "Changes stay in the separate copy",
                                detail: "Your original files and local edits stay unchanged.")]
             )
-            let grant = PreparationGrant("test-\(key)-\(existing)", title,
+            let attempt = probe["workflow"]["run"]["attempt_id"].text
+            let grantKey = "test-\(key)-\(control ? "resume" : "queue")-\(probe.id)-\(attempt)"
+            let previous = control ? scope.grants["writer-start-" + probe.id] : nil
+            let grant = PreparationGrant(previous?.key ?? grantKey, title,
                 "\(details)\n\n\(effect) The agent can read and edit a separate copy. It can make multiple paid requests and start immediately, even in Manual mode. Your queue settings won’t change." + scope.checkNotice,
                 presentation: hint)
             if case .control(let name, let title) = action {
                 let binding = admission["probe_binding"]
-                guard binding.matches(expected, "prepared_scope_hash", "base_revision", "writer_installation_key"),
+                guard previous == nil || (previous == grant && grant.key.hasPrefix("test-\(key)-")),
+                      binding.matches(expected, "prepared_scope_hash", "base_revision", "writer_installation_key"),
                       name != "run_next" || probe["active_attempt"].isNull,
                       !scope.state["active_sessions"].items.contains(where: { $0["task_id"] == probe["id"] }) else {
                     return .blocked(name == "run_next" ?
@@ -450,7 +595,7 @@ private struct WriterTest {
                                   "admission_id": admission["id"], "attempt_id": probe["active_attempt"]["id"]]
                 let body: J = ["kind": "control", "task_id": probe["id"], "action": .string(name),
                                "expected_version": probe["version"], "payload": payload]
-                var command = PreparationCommand("writer-\(name)-\(probe.id)", title, body, grant: grant)
+                var command = PreparationCommand(controlID(name), title, body, grant: grant)
                 command.writerControl = WriterControl(writer: writer, config: config, task: probe, owner: scope.project,
                     parent: scope.task, body: body, grant: grant, inspection: inspection)
                 return .send(command)

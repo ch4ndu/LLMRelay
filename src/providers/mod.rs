@@ -463,6 +463,61 @@ pub(crate) fn checked_profile(
 #[error("The installed provider files changed. Verify this profile and start a new session.")]
 pub(crate) struct ProviderFilesChanged;
 
+// Read-only projections check signed withdrawals without inspecting the filesystem.
+// Spawn and permission delivery separately fingerprint the installed files.
+pub(crate) fn require_recorded_profile(
+    bundles: &crate::provider_compatibility::BundleSet,
+    identity: &serde_json::Value,
+) -> Result<()> {
+    if bundles.catalog().is_none() {
+        return Ok(());
+    }
+    let installation: ProviderInstallation = serde_json::from_value(identity.clone())?;
+    let scope = if identity.get("role").is_some() {
+        let role: CapabilityIdentity = serde_json::from_value(identity.clone())?;
+        require_current_role_binding(&role, bundles)?;
+        format!("trip:{}", role.role)
+    } else {
+        let binding = bundles.resolve_policy(
+            installation.provider,
+            &installation.executable_version,
+            crate::provider_compatibility::PolicyMode::SingleAgentWriter,
+        )?;
+        anyhow::ensure!(
+            identity["policy_binding_hash"] == binding.effective_hash,
+            "The saved writer contract changed"
+        );
+        "writer".to_owned()
+    };
+    check_artifact(bundles, &installation, &scope)
+}
+
+pub(crate) fn require_first_use_mapping(
+    bundles: &crate::provider_compatibility::BundleSet,
+    provider: Provider,
+    version: &str,
+    profile: &str,
+    executable: &ExecutableFingerprint,
+    scope: &str,
+) -> Result<()> {
+    if let Some(catalog) = bundles.catalog() {
+        catalog.require_first_use_mapping(
+            provider,
+            version,
+            profile,
+            scope,
+            executable
+                .sha256
+                .as_deref()
+                .context("Missing installed provider digest")?,
+            &executable.helper_sha256,
+        )?;
+    } else if version != profile {
+        bail!("First use requires the exact reviewed provider version")
+    }
+    Ok(())
+}
+
 pub(crate) fn require_unchanged_artifact(
     bundles: &crate::provider_compatibility::BundleSet,
     provider: Provider,
@@ -503,6 +558,7 @@ pub(crate) fn require_session_profile(
             rusqlite::params![session, epoch, provider.to_string()],
             |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?)),
         )?;
+    crate::trip::first_use::require_session(db, session, bundles)?;
     // In-memory contract fixtures have no native executable and the
     // supervisor forbids launching them.
     if bundles.is_synthetic() {
@@ -536,6 +592,18 @@ pub(crate) fn require_session_profile(
         &executable.context("Verify the installed provider and start a new session.")?,
     )?;
     require_unchanged_artifact(bundles, provider, &version, &expected, &scope)?;
+    let withdrawn: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sessions s JOIN capabilities c
+           ON c.config_hash=s.capability_key AND c.provider=s.provider
+             AND c.executable_version=s.executable_version AND c.role=?2
+             AND c.mode=CASE WHEN json_type(s.capability_identity_json,'$.security_policy.checkout_scope')='object'
+               THEN 'main_checkout' WHEN ?2='single_agent' THEN 'single_agent_writer' ELSE 'interactive_pty' END
+         WHERE s.id=?1 AND s.validation_cell IS NULL AND s.setup_permit_id IS NULL
+           AND c.status='unsupported')",
+        rusqlite::params![session, role],
+        |row| row.get(0),
+    )?;
+    anyhow::ensure!(!withdrawn, "This session's provider check was invalidated");
     Ok(profile)
 }
 

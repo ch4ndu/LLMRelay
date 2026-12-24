@@ -73,6 +73,38 @@ enum J: Codable, Equatable, Sendable, ExpressibleByDictionaryLiteral, Expressibl
     }
 }
 
+extension J {
+    func revisesSetup(_ source: J) -> Bool {
+        let detail = self["detail"], predecessor = detail["supersedes_setup_operation_id"]
+        return source.present && detail["revised_setup_operation_id"] == source && predecessor.present &&
+            self["entity_id"].present && self["entity_id"] != source && self["entity_id"] != predecessor
+    }
+
+    func matchesSetupRevision(_ source: J, projectID: String, in snapshot: J, replay: Bool = false) -> Bool {
+        guard revisesSetup(source), !projectID.isEmpty else { return false }
+        let rows = snapshot["trip_setups"].items.filter { $0["project_id"].text == projectID }
+        let detail = self["detail"]
+        // On journal replay the new draft may already have replaced the reviewed one.
+        let saved = rows.filter { $0["setup_operation_id"] == self["entity_id"] }
+        if let draft = saved.first {
+            return replay && saved.count == 1 && draft.matches(detail, "supersedes_setup_operation_id", "proposal_hash")
+        }
+        let originals = rows.filter { $0["setup_operation_id"] == source }
+        guard originals.count == 1, let original = originals.first else { return false }
+        let predecessor = detail["supersedes_setup_operation_id"]
+        if original["state"] == "activated" { return predecessor == source }
+        let active = rows.filter { $0["state"] == "activated" }
+        let prior = original["supersedes_setup_operation_id"]
+        if active.isEmpty {
+            let trip = snapshot.row("projects", projectID)["trip"]
+            if trip.fields["active_config_revision_id"] == .null { return predecessor == source }
+            if trip["active_config_revision_id"].present && !prior.present { return false }
+            return predecessor == (prior.present ? prior : source)
+        }
+        return predecessor == prior && active.filter { $0["setup_operation_id"] == prior }.count == 1
+    }
+}
+
 // Keep the original strings for API requests, sorting and identity checks.
 extension J {
     func follows(_ previous: J) -> Bool {
@@ -190,6 +222,7 @@ struct DesktopIdentity: Codable, Equatable {
 enum DesktopError: LocalizedError {
     case changed, stale, unsupported, invalid, unavailable, tooLarge, storage, olderJournal, pending, uncertain
     case refused(terminal: Bool)
+    case localCheckRefused(String, terminal: Bool)
 
     var errorDescription: String? {
         switch self {
@@ -204,6 +237,7 @@ enum DesktopError: LocalizedError {
         case .pending: return "Check the saved request before submitting another change."
         case .uncertain: return "We can’t confirm this action yet. Refresh and check the saved request before trying again."
         case .refused: return "The service refused this request. Refresh and review the current requirements before continuing."
+        case .localCheckRefused(let reason, _): return reason
         }
     }
 }
@@ -211,6 +245,20 @@ enum DesktopError: LocalizedError {
 struct DesktopRequest: Codable, Equatable {
     let path: String
     let body: J?
+
+    fileprivate var writerActivation: J? {
+        guard path == "/api/operation", kind == "workflow", let command = body?["command"],
+              command["kind"] == "activate_profile_admission" else { return nil }
+        return command
+    }
+
+    var localCheck: Bool {
+        guard let body else { return false }
+        if path == "/api/command" && kind == "trip" {
+            return body["action"].oneOf("check_setup_locally", "check_runtime_locally")
+        }
+        return path == "/api/operation" && kind == "workflow" && body["command"]["kind"] == "activate_first_use"
+    }
 
     var changesLessons: Bool { path == "/api/ledger/memory" || path == "/api/ledger/correction" }
     var scopedProject: String? {
@@ -228,7 +276,7 @@ struct DesktopRequest: Codable, Equatable {
     var kind: String { body?["kind"].text ?? "" }
     // Allow the bounded version, account and usage checks to finish in sequence.
     var commandTimeout: TimeInterval {
-        if path == "/api/providers/agy/installation" || path == "/api/providers/agy/models" ||
+        if localCheck || path == "/api/providers/agy/installation" || path == "/api/providers/agy/models" ||
             kind == "provider_validation_preview" ||
             path == "/api/compatibility/refresh" { return 40 }
         return 15
@@ -296,6 +344,24 @@ struct DesktopRequest: Codable, Equatable {
         switch path {
         case "/api/command":
             guard kind != "authorize_recipe_schedule_execution" else { throw DesktopError.unsupported }
+            if localCheck {
+                if body["action"] == "check_setup_locally" {
+                    guard body.fields.count == 5, body["setup_operation_id"].present, body["proposal_hash"].isDigest
+                    else { throw DesktopError.invalid }
+                } else {
+                    let scoped = body.fields["task_id"] != nil
+                    guard body.fields.count == (scoped ? 8 : 6), body["project_id"].present,
+                          body["expected_version"].nonnegative, setupRoles.contains(body["role"].text),
+                          scoped == (body.fields["settings_revision"] != nil),
+                          !scoped || (body["task_id"].present && (body["settings_revision"].number ?? 0) > 0)
+                    else { throw DesktopError.invalid }
+                }
+            }
+            if kind == "replace_reviewer" {
+                guard ReviewReplacement.validCommand(body) else { throw DesktopError.invalid }
+            } else if kind == "progression", body["action"] == "replace_reviewer" {
+                throw DesktopError.unsupported
+            }
             if kind == "set_run_controls" {
                 guard body["project_id"].present, body["expected_version"].nonnegative,
                       body["reset"].isBool, let limits = QueueLimits(body),
@@ -317,6 +383,17 @@ struct DesktopRequest: Codable, Equatable {
         case "/api/knowledge/command":
             guard body["kind"].oneOf("mutate", "revalidate") else { throw DesktopError.unsupported }
         case "/api/operation":
+            guard body["command"]["kind"] != "replace_reviewer" else { throw DesktopError.unsupported }
+            if let command = writerActivation {
+                guard body.fields.count == 2, command.fields.count == 6,
+                      command.has("project_id", "operation_id", "admission_id", "probe_task_id", "attempt_id")
+                else { throw DesktopError.invalid }
+            }
+            if localCheck {
+                let command = body["command"]
+                guard body.fields.count == 2, command.fields.count == 4,
+                      command.has("project_id", "admission_id", "operation_id") else { throw DesktopError.invalid }
+            }
             switch kind {
             case "role_resume", "cmux_view":
                 guard body.has("session_id", "expected_epoch") else { throw DesktopError.stale }
@@ -552,7 +629,15 @@ struct NativeClient: Sendable {
                   ((body["outcome_unknown"] == false && (exact || knowledge))
                    || (preflight && (body.fields["outcome_unknown"] == nil || body["outcome_unknown"] == false)))
             else { throw DesktopError.uncertain }
-            throw DesktopError.refused(terminal: exact && body["terminal_refusal"].flag)
+            let terminal = exact && body["terminal_refusal"].flag
+            if request.localCheck, exact {
+                let reason = body["error"].text
+                if reason.utf8.count <= 512, reason.rangeOfCharacter(from: .controlCharacters) == nil,
+                   !sensitivePermissionText(reason) {
+                    throw DesktopError.localCheckRefused("Local check stopped. \(reason) Review AI tools and Project setup.", terminal: terminal)
+                }
+            }
+            throw DesktopError.refused(terminal: terminal)
         }
         if request.isRead {
             let value = request.path == "/api/operation" ? body["result"] : body
@@ -983,11 +1068,23 @@ private extension DesktopRequest {
             guard type == "agent_profile", detail["profile_revision_id"].present else { return false }
             if command["profile_id"].isNull { return state == "created" && version == 1 }
             return entity == command["profile_id"] && advanced && state.oneOf("renamed", "revised")
+        case "activate_first_use":
+            return localCheck && type == "profile_admission" && entity == command["admission_id"] &&
+                state == "activated" && result.fields["version"] == .null &&
+                detail["fresh_call_count"] == 0 && detail.localBinding
         case "prepare_profile_admission", "probe_profile_admission", "activate_profile_admission":
             guard type == "profile_admission", result.fields["version"] == J.null else { return false }
-            if command["kind"] == "prepare_profile_admission" { return state.oneOf("pending", "activated") }
+            if command["kind"] == "prepare_profile_admission" {
+                if let prior = command.fields["replace_admission_id"] {
+                    return prior.present && entity != prior && state == "pending"
+                }
+                return state.oneOf("pending", "activated")
+            }
             guard entity == command["admission_id"] else { return false }
-            if command["kind"] == "activate_profile_admission" { return state == "activated" }
+            if command["kind"] == "activate_profile_admission" {
+                return writerActivation == command && state == "activated" &&
+                    command.has("probe_task_id", "attempt_id") && detail.matches(command, "probe_task_id", "attempt_id")
+            }
             return state == "probe_queued" && detail["probe_task_id"].present
         case "upsert_task_recipe", "upsert_single_agent_recipe", "upsert_profile_set", "upsert_recipe_schedule",
              "archive_task_recipe", "archive_profile_set", "archive_recipe_schedule", "pause_recipe_schedule",
@@ -1044,6 +1141,12 @@ private extension DesktopRequest {
         case "request_plan_changes":
             return task && advanced && state == "plan_changes_requested" &&
                 detail.matches(command, "project_id", "attempt_id", "plan_hash", "feedback", "authorize_extra_review")
+        case "replace_reviewer":
+            return path == "/api/command" && task && advanced && state == "reviewer_replacement_reserved" &&
+                ReviewReplacement.validCommand(command) && detail["actor"] == "human_control" &&
+                detail["decision"] == command && detail["latest_review"]["id"] == command["failed_request_id"] &&
+                detail["spent"].nonnegative && detail["reserved"].nonnegative && detail["budgets"].isArray &&
+                ReviewReplacement.matchesEffect(detail["effect"], command: command)
         case "progression":
             let effect = detail["effect"]
             guard task, advanced, detail["actor"] == "human_control", detail["decision"] == command,
@@ -1212,16 +1315,26 @@ private extension DesktopRequest {
                 && (detail["restored_setup_operation_id"].isNull ||
                     (detail["restored_setup_operation_id"].present && detail["restored_setup_operation_id"] != entity))
         case "save_setup_draft", "revise_setup_draft":
-            guard version == command["expected_project_version"],
+            guard version.nonnegative, version == command["expected_project_version"],
                   detail["proposal_hash"].isDigest, detail["approved_preimages_hash"].isDigest else { return false }
             if action == "save_setup_draft" { return setup && state == "draft_saved" }
-            return type == "trip_setup" && state == "revision_draft_saved" && entity != command["setup_operation_id"]
-                && detail["supersedes_setup_operation_id"] == command["setup_operation_id"]
+            return type == "trip_setup" && state == "revision_draft_saved" && result.revisesSetup(command["setup_operation_id"])
         case "stop_setup_manager":
             return setup && state.oneOf("manager_interrupt_requested", "manager_quiescent", "manager_stop_held", "manager_signal_delivery_failed")
         case "change_setup_manager":
             return type == "trip_setup" && state == "manager_replacement_ready"
                 && detail["source_setup_operation_id"] == command["setup_operation_id"]
+        case "check_setup_locally":
+            let roles = detail["roles"].items
+            return localCheck && setup && result.fields["version"] == .null && state == "preflight_complete" &&
+                detail["authority"] == "first_use" && detail["fresh_call_count"] == 0 &&
+                roles.count == setupRoles.count && Set(roles.map { $0["role"].text }) == Set(setupRoles) &&
+                Set(roles.map { $0["first_use_id"].text }).count == roles.count &&
+                Set(roles.map { $0["capability_key"].text }).count == roles.count &&
+                roles.allSatisfy { $0.localBinding }
+        case "check_runtime_locally":
+            return localCheck && type == "first_use" && entity == detail["first_use_id"] && result.fields["version"] == .null &&
+                state == "first_use" && detail.localBinding && detail["fresh_call_count"] == 0 && detail.matches(command, "role")
         case "authorize_setup_probes": return setup && state.oneOf("probes_authorized", "preflight_complete")
         case "prepare_runtime_admission":
             let profiles = detail["profiles"].items
@@ -1267,6 +1380,7 @@ private extension DesktopRequest {
 
 private extension J {
     var isDigest: Bool { text.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil }
+    var localBinding: Bool { self["authority"] == "first_use" && self["first_use_id"].present && self["capability_key"].isDigest }
 
     var boundedIdentifier: Bool {
         !text.isEmpty && text.utf8.count <= 128
@@ -1466,14 +1580,16 @@ extension DesktopRequest {
                  "set_queue_paused", "set_run_controls", "create_task", "update_task", "archive", "restore", "delete_draft_task", "make_ready",
                  "add_dependency", "remove_dependency", "record_integration", "set_role_settings", "activate_task_profile",
                  "normalize_legacy_task",
-                 "approve_plan", "request_plan_changes", "progression", "extend_review_budget", "human_review", "replan_missing_checks", "add_task_comment",
+                 "approve_plan", "request_plan_changes", "progression", "replace_reviewer", "extend_review_budget",
+                 "human_review", "replan_missing_checks", "add_task_comment",
                  "guidance", "edit_guidance", "cancel_guidance", "set_task_knowledge", "prepare_next_run_knowledge",
                  "reauthorize_attempt_guidance", "upsert_profile_set", "archive_profile_set", "upsert_task_recipe",
                  "upsert_single_agent_recipe", "archive_task_recipe", "create_draft_from_recipe", "upsert_recipe_schedule",
                  "pause_recipe_schedule", "resume_recipe_schedule", "archive_recipe_schedule": return .resend
             case "trip":
                 return body["action"].oneOf("inspect_project", "adopt_installation", "begin_setup", "cancel_setup_preparation", "save_setup_draft",
-                    "revise_setup_draft", "change_setup_manager", "authorize_setup_probes", "prepare_runtime_admission",
+                    "revise_setup_draft", "change_setup_manager", "check_setup_locally", "check_runtime_locally",
+                    "authorize_setup_probes", "prepare_runtime_admission",
                     "authorize_runtime_admission", "publish_runtime_proof", "finalize_installation", "authorize_installation",
                     "apply_installation", "recover_installation", "migrate_attempt", "authorize_implementation",
                     "authorize_additional_explorer", "revoke_check_permission_rule") ? .resend : .inspect
@@ -1487,8 +1603,9 @@ extension DesktopRequest {
             switch kind {
             case "provider_validation_start", "provider_validation_reconcile": return .provider
             case "workflow":
+                if let command = writerActivation, !command.has("probe_task_id", "attempt_id") { return .inspect }
                 return body["command"]["kind"].oneOf("set_project_workflow_default", "save_execution_configuration",
-                    "save_agent_profile", "prepare_profile_admission", "probe_profile_admission", "activate_profile_admission",
+                    "save_agent_profile", "prepare_profile_admission", "probe_profile_admission", "activate_profile_admission", "activate_first_use",
                     "set_task_workflow", "accept_result", "request_rework", "create_task") ? .resend : .inspect
             case "check_run": return body["expected_candidate_hash"].present ? .resend : .inspect
             case "trip_setup_dispatch", "runtime_probe_launch", "runtime_probe_resume",
@@ -1616,16 +1733,79 @@ fileprivate enum FormJournalPhase: String, Codable {
     case preparing, refused, confirmed
 }
 
-// The old reader requires these keys before it can repair an interrupted form submission.
-private enum LegacyJournalKeys: String, CodingKey {
-    case id, version
+// Inspect only envelope keys before decoding a request or repairing a form transition.
+private struct JournalHeader: Decodable {
+    enum Kind { case pending, forms }
+    static let current = 3
+    let kind: Kind
+    let generation: Int
+
+    private enum Legacy: String, CodingKey { case id, version }
+    private struct Field: CodingKey {
+        let stringValue: String
+        var intValue: Int? { nil }
+        init(stringValue: String) { self.stringValue = stringValue }
+        init?(intValue: Int) { return nil }
+    }
+
+    init(from decoder: Decoder) throws {
+        let count = try decoder.container(keyedBy: Field.self).allKeys.count
+        let legacy = try decoder.container(keyedBy: Legacy.self)
+        let pending = try decoder.container(keyedBy: SavedMutation.CodingKeys.self)
+        if legacy.contains(.id) || pending.contains(.id) {
+            kind = .pending
+            if legacy.contains(.id) {
+                guard count == pending.allKeys.count + 1, !pending.contains(.journalGeneration),
+                      !pending.contains(.id), !pending.contains(.reviewerReplacement) else { throw DesktopError.storage }
+                _ = try legacy.decode(UUID.self, forKey: .id)
+                generation = 1
+            } else {
+                guard count == pending.allKeys.count else { throw DesktopError.storage }
+                _ = try pending.decode(UUID.self, forKey: .id)
+                generation = try pending.decode(Int.self, forKey: .journalGeneration)
+                guard generation == Self.current || (generation == 2 && !pending.contains(.reviewerReplacement))
+                else { throw DesktopError.storage }
+                if generation == Self.current {
+                    guard try pending.allKeys.allSatisfy({ try !pending.decodeNil(forKey: $0) }),
+                          pending.contains(.request) == pending.contains(.requestHash),
+                          !pending.contains(.formPhase) || pending.contains(.formID),
+                          !pending.contains(.formID) || pending.contains(.request) else { throw DesktopError.storage }
+                    let identity = try pending.nestedContainer(keyedBy: Field.self, forKey: .identity)
+                    guard Set(identity.allKeys.map(\.stringValue)) == ["instanceKey", "incarnation"] else {
+                        throw DesktopError.storage
+                    }
+                    if pending.contains(.request) {
+                        let request = try pending.nestedContainer(keyedBy: Field.self, forKey: .request)
+                        guard Set(request.allKeys.map(\.stringValue)) == ["path", "body"] else { throw DesktopError.storage }
+                    }
+                }
+            }
+        } else {
+            kind = .forms
+            let forms = try decoder.container(keyedBy: DesktopForms.CodingKeys.self)
+            if legacy.contains(.version) {
+                guard count == 2, try legacy.decode(Int.self, forKey: .version) == 1 else { throw DesktopError.storage }
+                generation = 1
+            } else {
+                generation = try forms.decode(Int.self, forKey: .journalGeneration)
+                guard count == 3, generation == 2 || generation == Self.current,
+                      try forms.decode(Int.self, forKey: .version) == generation else { throw DesktopError.storage }
+            }
+            _ = try forms.nestedUnkeyedContainer(forKey: .records)
+        }
+    }
+
+    func requireCurrent(_ expected: Kind) throws {
+        guard kind == expected else { throw DesktopError.storage }
+        guard generation == Self.current else { throw DesktopError.olderJournal }
+    }
 }
 
 struct SavedMutation: Codable, Equatable {
-    private enum CodingKeys: String, CodingKey {
+    fileprivate enum CodingKeys: String, CodingKey {
         case journalGeneration, id = "mutationID", savedAt, formID, formPhase, identity, revision
         case projectID, taskID, operationID, title, detail, request, requestHash
-        case draftVersion, schedulePaused, runtimeReview, ticketReview, paneGeneration
+        case draftVersion, schedulePaused, runtimeReview, ticketReview, paneGeneration, reviewerReplacement
     }
 
     let journalGeneration: Int
@@ -1647,17 +1827,12 @@ struct SavedMutation: Codable, Equatable {
     private let runtimeReview: RuntimeReview?
     private let ticketReview: Data?
     private let paneGeneration: String?
+    private let reviewerReplacement: J?
 
     init(from decoder: Decoder) throws {
+        try JournalHeader(from: decoder).requireCurrent(.pending)
         let fields = try decoder.container(keyedBy: CodingKeys.self)
-        let legacy = try decoder.container(keyedBy: LegacyJournalKeys.self)
-        if legacy.contains(.id) {
-            guard !fields.contains(.journalGeneration), !fields.contains(.id) else { throw DesktopError.storage }
-            _ = try legacy.decode(UUID.self, forKey: .id)
-            throw DesktopError.olderJournal
-        }
-        journalGeneration = try fields.decode(Int.self, forKey: .journalGeneration)
-        guard journalGeneration == 2 else { throw DesktopError.storage }
+        journalGeneration = JournalHeader.current
         id = try fields.decode(UUID.self, forKey: .id)
         savedAt = try fields.decodeIfPresent(Int64.self, forKey: .savedAt)
         formID = try fields.decodeIfPresent(UUID.self, forKey: .formID)
@@ -1676,6 +1851,13 @@ struct SavedMutation: Codable, Equatable {
         runtimeReview = try fields.decodeIfPresent(RuntimeReview.self, forKey: .runtimeReview)
         ticketReview = try fields.decodeIfPresent(Data.self, forKey: .ticketReview)
         paneGeneration = try fields.decodeIfPresent(String.self, forKey: .paneGeneration)
+        reviewerReplacement = try fields.decodeIfPresent(J.self, forKey: .reviewerReplacement)
+        if request?.kind == "replace_reviewer" {
+            guard let reviewerReplacement, let command = request?.body, request?.path == "/api/command",
+                  !projectID.isEmpty, command["task_id"].text == taskID, formID == nil,
+                  draftVersion == nil, schedulePaused == nil, runtimeReview == nil, ticketReview == nil, paneGeneration == nil,
+                  ReviewReplacement.matches(reviewerReplacement, command: command) else { throw DesktopError.storage }
+        } else if reviewerReplacement != nil { throw DesktopError.storage }
     }
 
     var recovery: DesktopRecovery {
@@ -1693,7 +1875,7 @@ struct SavedMutation: Codable, Equatable {
         guard !request.isCompatibilityChange else { throw DesktopError.unsupported }
         try request.validateMutation()
         let payload = try request.encoded(for: identity)
-        journalGeneration = 2
+        journalGeneration = JournalHeader.current
         id = UUID()
         savedAt = Int64(Date().timeIntervalSince1970)
         self.identity = identity
@@ -1706,6 +1888,11 @@ struct SavedMutation: Codable, Equatable {
         self.request = request.recovery == .inspect ? nil : request
         requestHash = request.recovery == .inspect ? nil : Data(SHA256.hash(data: payload))
         let command = request.body ?? .null
+        if request.kind == "replace_reviewer" {
+            guard let binding = ReviewReplacement.reviewed(in: snapshot, projectID: projectID, taskID: taskID, command: command)
+            else { throw DesktopError.stale }
+            reviewerReplacement = binding
+        } else { reviewerReplacement = nil }
         runtimeReview = request.preparesProjectRuntime ? try RuntimeReview(command: command, snapshot: snapshot) : nil
         ticketReview = request.ticketReview(in: snapshot, projectID: projectID, taskID: taskID)
         if request.kind == "history_pane_open" {
@@ -1744,7 +1931,128 @@ struct SavedMutation: Codable, Equatable {
         return nil
     }
 
-    fileprivate func matchesReviewedResult(_ result: J) -> Bool {
+    fileprivate func replacementCurrent(in snapshot: J) -> Bool {
+        guard let reviewerReplacement else { return true }
+        guard let command = request?.body else { return false }
+        return ReviewReplacement.reviewed(in: snapshot, projectID: projectID, taskID: taskID, command: command) == reviewerReplacement
+    }
+
+    // A file edit can change the root preview without advancing the service revision.
+    fileprivate func teamGuidesCurrent(in snapshot: J) -> Bool {
+        guard let request, request.kind == "trip", let body = request.body,
+              body["action"].oneOf("save_setup_draft", "revise_setup_draft", "authorize_setup_probes", "adopt_installation")
+        else { return true }
+        let project = snapshot.row("projects", projectID)
+        let adopting = body["action"] == "adopt_installation"
+        let id = adopting ? project["trip"]["setup_operation_id"] : body["setup_operation_id"]
+        let rows = snapshot["trip_setups"].items.filter {
+            $0["project_id"].text == projectID && $0["setup_operation_id"] == id
+        }
+        if body["action"] == "authorize_setup_probes" {
+            guard rows.count == 1, let setup = rows.first else { return false }
+            return setup["proposal_hash"] == body["proposal_hash"] && !setup.hasStaleTeamGuides(in: project)
+        }
+        let proposal = body[adopting ? "configuration" : "proposal"]
+        guard proposal.applicationTeamProposal else { return true }
+        guard id.present, rows.count == 1, let setup = rows.first, project["version"] == body["expected_project_version"],
+              proposal.matchesTeamRoot(setup["agents_file"]) else { return false }
+        return !adopting || (setup["proposal"] == proposal && !setup.hasStaleTeamGuides(in: project))
+    }
+
+    fileprivate func writerActivationCurrent(in snapshot: J, reconciling: Bool = false) -> Bool {
+        guard let command = request?.writerActivation else { return true }
+        guard command["project_id"].text == projectID, command.has("admission_id", "probe_task_id", "attempt_id") else { return false }
+        let execution = snapshot.workflowForProject(projectID)
+        let rows = execution["admissions"].items.filter { $0["id"] == command["admission_id"] }
+        guard rows.count == 1, let admission = rows.first, admission["state"].present,
+              admission["probe_task_id"] == command["probe_task_id"] else { return false }
+        // A committed activation can be reconciled only by its original receipt.
+        guard admission["state"] == "pending" else { return reconciling }
+        let probes = snapshot["tasks"].items.filter { $0["id"] == command["probe_task_id"] }
+        let project = snapshot.row("projects", projectID)
+        guard probes.count == 1, let probe = probes.first,
+              case .current(let attempt) = PendingWriterAttempt(probe, admission: admission, project: project)
+        else { return false }
+        return attempt == command["attempt_id"]
+    }
+
+    fileprivate func localCheckCurrent(in snapshot: J, reconciling: Bool = false) -> Bool {
+        guard let request, request.localCheck else { return true }
+        let project = snapshot.row("projects", projectID)
+        guard !project.id.isEmpty, !project["archived"].flag, let body = request.body else { return false }
+        if request.kind == "workflow" {
+            let command = body["command"]
+            guard command["project_id"] == project["id"],
+                  let execution = WriterScope.validatedExecution(snapshot, projectID: projectID) else { return false }
+            let admission = execution.row("admissions", command["admission_id"].text)
+            let pending = admission["state"] == "pending" && admission.fields["first_use_id"] == nil
+            let activated = admission["state"] == "activated" && admission["first_use_id"].present
+            guard pending || (reconciling && activated), admission.fields["probe_task_id"] == .null,
+                  admission["prepared_scope_hash"].present,
+                  execution["profiles"].items.contains(where: { $0["current_revision"]["id"] == admission["profile_revision_id"] }),
+                  execution["configurations"].items.contains(where: { $0["id"] == admission["execution_config_revision_id"] })
+            else { return false }
+            if taskID.isEmpty { return execution["configurations"].items.first?["id"] == admission["execution_config_revision_id"] }
+            let task = snapshot.row("tasks", taskID)
+            return task["project_id"] == project["id"] && !task["archived"].flag && task["lifecycle"] == "backlog" &&
+                task["workspace_mode"] == "isolated_worktree" && task["workflow"]["family"] == "single_agent" &&
+                task["workflow"].matches(admission, "profile_revision_id", "execution_config_revision_id")
+        }
+        if body["action"] == "check_setup_locally" {
+            let setups = snapshot["trip_setups"].items.filter {
+                $0["project_id"] == project["id"] && $0["setup_operation_id"] == body["setup_operation_id"]
+            }
+            guard taskID.isEmpty, project["trip"]["setup_operation_id"] == body["setup_operation_id"],
+                  setups.count == 1, let setup = setups.first else { return false }
+            guard setup["proposal_hash"] == body["proposal_hash"], setup.fields["probe_attempt_id"] == .null else { return false }
+            if setup["state"] == "draft" { return !setup.hasStaleTeamGuides(in: project) }
+            return reconciling && setup["state"] == "preflight_complete" &&
+                setupRoles.allSatisfy { setup.locallyCheckedRole($0) }
+        }
+        guard body["project_id"] == project["id"] else { return false }
+        let role = body["role"].text
+        if taskID.isEmpty { return body.fields["task_id"] == nil && project["version"] == body["expected_version"] }
+        let task = snapshot.row("tasks", taskID)
+        guard task["project_id"] == project["id"], !task["archived"].flag, !task["lifecycle"].oneOf("done", "cancelled"),
+              task["workspace_mode"] == "isolated_worktree" else { return false }
+        let setting = task.setting(role)
+        if body.fields["task_id"] == nil {
+            let chosen = TicketRole(setting["config"])
+            return project["version"] == body["expected_version"] && chosen.complete &&
+                chosen == TicketRole(project["settings"]["roles"][role])
+        }
+        return task["id"] == body["task_id"] && task["version"] == body["expected_version"] &&
+            setting["revision"] == body["settings_revision"]
+    }
+
+    fileprivate func matchesDecision(_ receipt: J) -> Bool {
+        guard let request, let command = request.body, receipt["decision"] == command,
+              receipt["actor"] == "human_control" else { return false }
+        guard let reviewerReplacement else { return request.kind == "progression" }
+        let effect = receipt["effect"]
+        return effect["replacement"] == reviewerReplacement && ReviewReplacement.matchesEffect(effect, command: command)
+    }
+
+    fileprivate func matchesReviewedResult(_ result: J, snapshot: J, replay: Bool) -> Bool {
+        if let request, request.kind == "trip", let body = request.body, body["action"] == "revise_setup_draft" {
+            return result.matchesSetupRevision(body["setup_operation_id"], projectID: projectID, in: snapshot, replay: replay)
+        }
+        if let request, request.localCheck, let body = request.body {
+            if request.kind == "workflow" {
+                let admission = snapshot.workflowForProject(projectID).row("admissions", body["command"]["admission_id"].text)
+                return admission["state"] == "pending" || admission["first_use_id"] == result["detail"]["first_use_id"]
+            }
+            if body["action"] == "check_setup_locally" {
+                guard let setup = snapshot["trip_setups"].items.first(where: {
+                    $0["project_id"].text == projectID && $0["setup_operation_id"] == body["setup_operation_id"]
+                }) else { return false }
+                if setup["state"] == "draft" { return true }
+                return result["detail"]["roles"].items.allSatisfy {
+                    setup.selection($0["role"].text)["first_use_id"] == $0["first_use_id"]
+                }
+            }
+        }
+        if let reviewerReplacement { return result["detail"]["effect"]["replacement"] == reviewerReplacement }
         if let runtimeReview { return runtimeReview.matches(result["detail"]["profiles"].items) }
         if let paneGeneration {
             let view = result["view"]
@@ -1910,7 +2218,7 @@ enum DesktopFormStatus: Equatable {
 }
 
 private struct DesktopForms: Codable {
-    private enum CodingKeys: String, CodingKey {
+    enum CodingKeys: String, CodingKey {
         case journalGeneration, version = "formsVersion", records
     }
 
@@ -1919,21 +2227,15 @@ private struct DesktopForms: Codable {
     var records: [DesktopForm] = []
 
     init() {
-        journalGeneration = 2
-        version = 2
+        journalGeneration = JournalHeader.current
+        version = JournalHeader.current
     }
 
     init(from decoder: Decoder) throws {
+        try JournalHeader(from: decoder).requireCurrent(.forms)
         let fields = try decoder.container(keyedBy: CodingKeys.self)
-        let legacy = try decoder.container(keyedBy: LegacyJournalKeys.self)
-        if legacy.contains(.version) {
-            guard !fields.contains(.journalGeneration), !fields.contains(.version),
-                  try legacy.decode(Int.self, forKey: .version) == 1 else { throw DesktopError.storage }
-            throw DesktopError.olderJournal
-        }
-        journalGeneration = try fields.decode(Int.self, forKey: .journalGeneration)
-        version = try fields.decode(Int.self, forKey: .version)
-        guard journalGeneration == 2, version == 2 else { throw DesktopError.storage }
+        journalGeneration = JournalHeader.current
+        version = JournalHeader.current
         records = try fields.decode([DesktopForm].self, forKey: .records)
     }
 }
@@ -1967,8 +2269,10 @@ struct DesktopJournal: Sendable {
 
     func load(_ key: String, checkForms: Bool = false) async throws -> SavedMutation? {
         try await access(key) { directory in
-            let record = try self.current(directory, key: key)
-            if checkForms { _ = try self.forms(in: directory) }
+            let files = try self.journalFiles(in: directory)
+            guard files.retainedGeneration == nil else { throw DesktopError.olderJournal }
+            let record = try files.pending.map { try self.decodeRequest($0, key: key) }
+            if checkForms, let forms = files.forms { _ = try self.decodeForms(forms, in: directory) }
             if let record, record.formPhase != nil {
                 // A prior rename may have succeeded just before a failed sync.
                 try self.sync(directory)
@@ -1983,11 +2287,12 @@ struct DesktopJournal: Sendable {
         try await access(record.identity.instanceKey) { directory in
             guard try self.current(directory, key: record.identity.instanceKey) == nil else { throw DesktopError.pending }
             guard record.formID == form?.id, record.formPhase == nil else { throw DesktopError.storage }
+            let forms = try self.forms(in: directory)
             if var marked = form {
                 guard marked.intent == nil, marked.scope.identity == record.identity,
                       marked.scope.projectID == record.projectID,
                       let request = record.request, marked.matches(request),
-                      try self.forms(in: directory).records.contains(marked) else { throw DesktopError.stale }
+                      forms.records.contains(marked) else { throw DesktopError.stale }
                 // Only the final replacement publishes a sendable request. A
                 // preparing record proves the sender never left this lock.
                 var preparing = record
@@ -2048,8 +2353,9 @@ struct DesktopJournal: Sendable {
         try await access(record.identity.instanceKey) { directory in
             let key = record.identity.instanceKey
             guard try self.current(directory, key: key) == record else { throw DesktopError.storage }
+            let forms = try self.forms(in: directory)
             if let id = record.formID, resolution != .unknown {
-                let linked = try self.forms(in: directory).records.first { $0.id == id }
+                let linked = forms.records.first { $0.id == id }
                 guard linked?.intent == record.id, linked?.scope.identity == record.identity,
                       let request = record.request, linked?.matches(request) == true else { throw DesktopError.storage }
                 var resolved = record
@@ -2085,6 +2391,20 @@ struct DesktopJournal: Sendable {
         return bytes
     }
 
+    private func journalFiles(in directory: URL) throws -> (pending: Data?, forms: Data?, retainedGeneration: Int?) {
+        let pending = try readFile(directory, name: "pending.json")
+        let forms = try readFile(directory, name: "forms.json")
+        let decoder = JSONDecoder()
+        let request = try pending.map { try decoder.decode(JournalHeader.self, from: $0) }
+        let drafts = try forms.map { try decoder.decode(JournalHeader.self, from: $0) }
+        guard request?.kind != .forms, drafts?.kind != .pending else { throw DesktopError.storage }
+        if let request, let drafts, request.generation != drafts.generation {
+            throw DesktopError.storage
+        }
+        let generation = request?.generation ?? drafts?.generation
+        return (pending, forms, generation == JournalHeader.current ? nil : generation)
+    }
+
     private func current(_ directory: URL, key: String) throws -> SavedMutation? {
         guard let bytes = try readFile(directory, name: "pending.json") else { return nil }
         return try decodeRequest(bytes, key: key)
@@ -2095,8 +2415,14 @@ struct DesktopJournal: Sendable {
         guard saved.identity.instanceKey == key, !saved.identity.incarnation.isEmpty,
               (saved.request == nil) == (saved.requestHash == nil) else { throw DesktopError.storage }
         if let request = saved.request {
-            guard request.recovery != .inspect else { throw DesktopError.storage }
-            try request.validateMutation()
+            if let command = request.writerActivation, request.recovery == .inspect {
+                // An earlier journal may identify only the admission. Never fill in a newer result.
+                guard request.body?.fields.count == 2, command.fields.count == 4,
+                      command.has("operation_id", "admission_id", "project_id"), request.operationID.utf8.count <= 128,
+                      command["project_id"].text == saved.projectID else { throw DesktopError.storage }
+            } else {
+                try request.validateMutation()
+            }
             let payload = try request.encoded(for: saved.identity)
             guard request.operationID == saved.operationID, request.body?.containsCredentials == false,
                   saved.requestHash == Data(SHA256.hash(data: payload)) else { throw DesktopError.storage }
@@ -2117,6 +2443,9 @@ struct DesktopJournal: Sendable {
     }
 
     private func forms(in directory: URL) throws -> DesktopForms {
+        if let pending = try readFile(directory, name: "pending.json") {
+            try JSONDecoder().decode(JournalHeader.self, from: pending).requireCurrent(.pending)
+        }
         guard let bytes = try readFile(directory, name: "forms.json") else { return DesktopForms() }
         return try decodeForms(bytes, in: directory)
     }
@@ -2224,18 +2553,20 @@ struct DesktopJournal: Sendable {
     func workspaceJournals(_ key: String, expected: SavedMutation?, checkRequest: Bool) throws -> WorkspaceJournals {
         try Self.queue.sync {
             let directory = try menuDirectory(for: key, create: false)
-            let pending = try readFile(directory, name: "pending.json")
-            let forms = try readFile(directory, name: "forms.json")
-            if checkRequest {
+            let (pending, forms, retainedGeneration) = try journalFiles(in: directory)
+            if retainedGeneration == nil {
                 let saved = try pending.map { try decodeRequest($0, key: key) }
-                guard saved == expected, saved?.formPhase == nil else { throw DesktopError.pending }
+                if checkRequest && (saved != expected || saved?.formPhase != nil) { throw DesktopError.pending }
                 if let forms { _ = try decodeForms(forms, in: directory) }
+            } else if checkRequest {
+                throw DesktopError.olderJournal
             }
             func digest(_ bytes: Data?) -> String {
                 guard let bytes else { return "absent" }
                 return SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
             }
-            return WorkspaceJournals(pending: digest(pending), forms: digest(forms))
+            return WorkspaceJournals(pending: digest(pending), forms: digest(forms),
+                                     retainedGeneration: retainedGeneration)
         }
     }
 
@@ -2325,6 +2656,8 @@ struct DesktopBinding: Equatable {
     let page: DesktopPage
     let project, task, session: String
     let target: J
+    var attentionID: String?
+    var queue: QueueFocus?
 }
 
 private struct SetupPermissionReview: Equatable {
@@ -2369,6 +2702,14 @@ struct DesktopConfirmation: Identifiable {
         return request.kind == "authorize_task_access"
     }
 
+    var authorizesReviewerReplacement: Bool {
+        switch action {
+        case .send(let request, _, _, _, _): return request.kind == "replace_reviewer"
+        case .recover(let saved): return saved.request?.kind == "replace_reviewer"
+        default: return false
+        }
+    }
+
     fileprivate enum Action {
         case send(DesktopRequest, SavedMutation, DesktopForm?, ((J) -> Bool)?, ((J) -> Void)?)
         case recover(SavedMutation)
@@ -2383,6 +2724,8 @@ enum DesktopProviderTab: String, CaseIterable {
 }
 
 struct TicketFilters {
+    var queue = QueueFilters()
+    var queueOnly = false
     var taskTab = TaskTab.overview
     var settingsTab: String?
     var boardSearch = ""
@@ -2409,10 +2752,10 @@ struct LessonDraftRequest: Equatable, Identifiable {
 
 private struct DesktopReturn {
     let filters: TicketFilters
+    let settings: FocusSettingsSection
     let identity: DesktopIdentity?
     let binding: DesktopBinding
     let workspaceProject, repository: String
-    let attentionID: String?
     let session: J
     let providerTab: DesktopProviderTab
     let history: HistorySelection
@@ -2460,7 +2803,7 @@ final class DesktopModel: ObservableObject {
     @Published private(set) var workspaceProjectID = ""
     @Published var ticketFilters = TicketFilters()
     var managedDataDirectory: String?
-    private let keyboardWarning = "Choose Finish typing in Watch before leaving this session."
+    private let keyboardWarning = "Choose Finish typing before leaving this session."
     @Published var terminalOwner = "" {
         didSet {
             if terminalOwner.isEmpty && message == keyboardWarning { message = "" }
@@ -2505,16 +2848,18 @@ final class DesktopModel: ObservableObject {
         didSet { if oldValue != providerTab { clearReceipt() } }
     }
     @Published private var returnRoutes: [DesktopReturn] = []
+    @Published private(set) var queueFocus: QueueFocus?
+    @Published private(set) var settingsSection = FocusSettingsSection.service
     var returnPage: DesktopPage? { returnRoutes.last?.binding.page }
     var watchingTask: Bool {
-        guard page == .sessions, let previous = returnRoutes.last?.binding else { return false }
+        guard page == .sessions, let previous = returnRoutes.last?.binding, previous.queue == nil else { return false }
         return previous.page == .inbox && !taskID.isEmpty && previous.task == taskID && previous.project == projectID
     }
 
     var visibleProjectID: String {
         switch page {
         case .board: return workspaceProjectID
-        case .overview: return ""
+        case .inbox where queueFocus != nil: return workspaceProjectID
         default: return projectID
         }
     }
@@ -2542,6 +2887,8 @@ final class DesktopModel: ObservableObject {
     @Published private(set) var page = DesktopPage.overview {
         didSet {
             if oldValue != page {
+                if oldValue == .inbox { queueFocus = nil }
+                if oldValue == .overview { settingsSection = .service }
                 clearLessonNavigation()
                 clearReceipt()
                 if oldValue == .sessions {
@@ -2689,11 +3036,33 @@ final class DesktopModel: ObservableObject {
             if let block = pending.ticketRetryBlock(in: state) { return block }
         }
         guard let pending, pending.recovery == .resend, let request = pending.request else { return nil }
-        if request.kind == "progression" {
+        if !pending.writerActivationCurrent(in: state, reconciling: true) {
+            return "The saved approval no longer matches the agent check or starting commit. Check History and review the current result in Project setup."
+        }
+        if request.localCheck {
+            guard pending.projectID == projectID, pending.taskID.isEmpty || pending.taskID == taskID else {
+                return "Select the original project and task to review this local check."
+            }
+            guard pending.localCheckCurrent(in: state, reconciling: true) else {
+                return "The saved check no longer matches the current settings. Review Project setup and History before starting another check."
+            }
+        }
+        if request.kind == "progression" || request.kind == "replace_reviewer" {
             guard pending.projectID == projectID, pending.taskID == taskID, task["project_id"].text == projectID else {
                 return "Select the original project and task to check this decision."
             }
             let decisions = task["active_attempt"]["progression"]["decisions"].items
+            if request.kind == "replace_reviewer" {
+                if decisions.contains(where: pending.matchesDecision) {
+                    return "The replacement was reserved. Check review history before clearing the saved request."
+                }
+                guard page == .decisions, DecisionContext(self).targetMatches else {
+                    return "Open Decisions for this task before reviewing the saved replacement."
+                }
+                guard pending.replacementCurrent(in: state) else {
+                    return "This reviewer or handoff changed. Check review history and inspect the current offer before consenting again."
+                }
+            }
             if decisions.contains(where: { $0["decision"]["operation_id"].text == pending.operationID }) {
                 return "This decision is in History. Check the saved outcome before clearing the request."
             }
@@ -2736,7 +3105,7 @@ final class DesktopModel: ObservableObject {
     private var refreshQueued = false
     private var awaitingServicePoll = false
     private var activation: DesktopActivation?
-    private var targetAttentionID: String?
+    private(set) var targetAttentionID: String?
     var preparationRoute: DesktopBinding {
         var route = binding
         route.revision = ""
@@ -2745,7 +3114,8 @@ final class DesktopModel: ObservableObject {
 
     private var binding: DesktopBinding {
         DesktopBinding(generation: generation, freshness: freshness, revision: state["revision"].text, page: page,
-                       project: projectID, task: taskID, session: sessionID, target: target)
+                       project: projectID, task: taskID, session: sessionID, target: target,
+                       attentionID: targetAttentionID, queue: queueFocus)
     }
 
     init(journal: DesktopJournal = DesktopJournal()) { self.journal = journal }
@@ -3046,7 +3416,7 @@ final class DesktopModel: ObservableObject {
 
     var workspaceSwitchBlock: String? {
         if busy || confirmation != nil { return "Finish the open action first." }
-        if !terminalOwner.isEmpty { return "Choose Finish typing in Watch first." }
+        if !terminalOwner.isEmpty { return "Choose Finish typing first." }
         if hasOpenWork || ChangesWindow.editing != nil { return "Save or discard open edits first." }
         let offlineRecovery = client == nil && hasOlderJournal
         if deferredResolution != nil || (!storageAvailable && !offlineRecovery) {
@@ -3115,6 +3485,7 @@ final class DesktopModel: ObservableObject {
     }
 
     private func invalidateConnection() {
+        leaveLiveQueue()
         clearLessonNavigation()
         ledgerCitation = nil
         preparation?.cancel()
@@ -3154,6 +3525,7 @@ final class DesktopModel: ObservableObject {
     }
 
     func readFailed(_ error: DesktopError = .unavailable) {
+        leaveLiveQueue()
         showingRefresh = false
         checkedRequest = nil
         if case .changed = error {
@@ -3180,6 +3552,8 @@ final class DesktopModel: ObservableObject {
     }
 
     private func clearState(_ error: DesktopError?) {
+        queueFocus = nil
+        settingsSection = .service
         recipeSetupReturn = [:]
         folderReview = nil
         pendingTeamRole = nil
@@ -3257,6 +3631,7 @@ final class DesktopModel: ObservableObject {
                 hasOlderJournal = true
             } catch {
                 guard origin == generation, client == nil else { return }
+                pending = nil
                 hasOlderJournal = false
                 storageAvailable = false
                 showError(DesktopError.storage.localizedDescription)
@@ -3325,9 +3700,18 @@ final class DesktopModel: ObservableObject {
                         if self.pending != record { self.checkedRequest = nil }
                         if self.pending?.formID != record?.formID { self.formsAvailable = false }
                         self.pending = record
+                        self.hasOlderJournal = false
                         self.storageAvailable = true
                     } catch {
                         guard self.generation == generation else { return }
+                        self.checkedRequest = nil
+                        self.formsAvailable = false
+                        if case DesktopError.olderJournal = error {
+                            self.hasOlderJournal = true
+                            self.pending = nil
+                        } else {
+                            self.hasOlderJournal = false
+                        }
                         self.storageAvailable = false
                         self.showError((error as? DesktopError ?? .storage).localizedDescription)
                     }
@@ -3387,7 +3771,10 @@ final class DesktopModel: ObservableObject {
             }
         }
         if first {
-            if page != .diagnostics { page = .board }
+            if page != .diagnostics {
+                page = .inbox
+                queueFocus = .list
+            }
             if selectInitial && activation == nil && message.isEmpty {
                 if let key = identity?.instanceKey, let saved = UserDefaults.standard.string(forKey: "workspaceProject." + key),
                    let match = state["projects"].items.first(where: { projectFingerprint($0) == saved }) {
@@ -3402,17 +3789,20 @@ final class DesktopModel: ObservableObject {
         if !projectID.isEmpty && project.isNull { projectID = "" }
         if !taskID.isEmpty && task.isNull && (target.isNull || staleTarget) {
             taskID = ""
-            if !hasDraft && terminalOwner.isEmpty && (page == .tickets || page == .inbox) {
+            if queueFocus != nil {
+                queueFocus = .list
+            } else if !hasDraft && terminalOwner.isEmpty && (page == .tickets || page == .inbox) {
                 page = .board
                 workspaceProjectID = projectID
             }
         }
+        if case .live? = queueFocus, queueWatchTaskID == nil { leaveLiveQueue() }
         if changed { returnRoutes.removeAll { !isCurrentRoute($0) } }
         // Keep an explicit Watch pinned. Clearing its session would select
         // every running agent under the current task.
         if !sessionID.isEmpty {
             let current = state.row("active_sessions", sessionID)
-            let pinned = page == .sessions && (requestedWatch != nil || sessionTab == 0 || watchInvalidated)
+            let pinned = showsSessionWorkspace && (requestedWatch != nil || sessionTab == 0 || watchInvalidated)
             if pinned {
                 if current.isNull || current["status"] != "running" || current["process_identity"] != session["process_identity"] ||
                     !current.matches(session, "role_generation_id", "transcript_epoch") {
@@ -3441,7 +3831,14 @@ final class DesktopModel: ObservableObject {
             clearTarget()
             if !answered && !accepted {
                 if !hasDraft && terminalOwner.isEmpty {
-                    page = .board
+                    let fromQueue = returnRoutes.last?.binding.queue != nil
+                    if fromQueue, let route = returnRoutes.popLast() {
+                        workspaceProjectID = route.workspaceProject
+                        ticketFilters = route.filters
+                        projectID = workspaceProjectID
+                    }
+                    page = fromQueue ? .inbox : .board
+                    queueFocus = fromQueue ? .list : nil
                     taskID = ""
                     sessionID = ""
                 }
@@ -3673,8 +4070,9 @@ final class DesktopModel: ObservableObject {
         // recreate its editor from just a project ID and a missing task.
         guard page != .tickets || !taskID.isEmpty, page != .projects || addProjectRequest == nil else { return }
         if returnRoutes.count >= 64 { returnRoutes.removeFirst() }
-        let route = DesktopReturn(filters: ticketFilters, identity: identity, binding: binding, workspaceProject: workspaceProjectID,
-                                  repository: project["repository_identity"].text, attentionID: targetAttentionID,
+        let route = DesktopReturn(filters: ticketFilters, settings: settingsSection,
+                                  identity: identity, binding: binding, workspaceProject: workspaceProjectID,
+                                  repository: project["repository_identity"].text,
                                   session: state.row("active_sessions", sessionID), providerTab: providerTab,
                                   history: history, diagnostics: diagnosticSection, sessionTab: sessionTab,
                                   projectPanel: currentProjectPanel)
@@ -3693,7 +4091,7 @@ final class DesktopModel: ObservableObject {
                 || (!prior.target.isNull && state.resolves(prior.target)),
               prior.session.isEmpty || (!session.isNull && session.matches(route.session, "role_generation_id", "transcript_epoch"))
                 || (route.session.isNull && prior.revision == binding.revision),
-              prior.target.isNull || (state.offers(prior.target, attentionID: route.attentionID) && state.resolves(prior.target))
+              prior.target.isNull || (state.offers(prior.target, attentionID: prior.attentionID) && state.resolves(prior.target))
         else { return false }
         return true
     }
@@ -3723,9 +4121,12 @@ final class DesktopModel: ObservableObject {
         taskID = prior.task
         sessionID = prior.session
         target = prior.target
-        targetAttentionID = route.attentionID
+        targetAttentionID = prior.attentionID
         page = prior.page
         ticketFilters = route.filters
+        queueFocus = prior.queue
+        settingsSection = route.settings
+        if case .live? = queueFocus, queueWatchTaskID == nil { leaveLiveQueue() }
         providerTab = route.providerTab
         history = route.history
         diagnosticSection = route.diagnostics
@@ -3774,11 +4175,71 @@ final class DesktopModel: ObservableObject {
         }
     }
 
-    func filterWorkspace(_ project: String, needsAttention: Bool = false) {
+    var showsSessionWorkspace: Bool { page == .sessions || queueWatchTaskID != nil }
+
+    var selectedServiceCheck: J? {
+        guard page == .decisions, target.isNull, let prior = returnRoutes.last?.binding,
+              prior.project == projectID, prior.task == taskID, case .serviceCheck(let task, let check)? = prior.queue,
+              task == taskID else { return nil }
+        return check
+    }
+
+    var queueWatchTaskID: String? {
+        guard page == .inbox, case .live(let run)? = queueFocus, target.isNull, targetAttentionID == nil,
+              sessionID.isEmpty, requestedWatch == nil, !watchInvalidated, sessionTab == nil,
+              !readOnly, identity == run.identity, state["incarnation"].text == run.identity.incarnation,
+              projectID == run.project, !projectID.isEmpty, project["repository_identity"] == run.repository,
+              taskID == run.task, !taskID.isEmpty, let ticket = selectedTask,
+              !run.attempt.isEmpty, ticket.task["active_attempt"].id == run.attempt,
+              workspaceProjectID.isEmpty || workspaceProjectID == projectID, hasQueueTerminal(ticket),
+              ticketFilters.queue.matches(.live(ticket, identity: run.identity))
+        else { return nil }
+        return taskID
+    }
+
+    private func leaveLiveQueue() {
+        guard case .live? = queueFocus else { return }
+        queueFocus = .list
+    }
+
+    func clearQueueSelection() {
+        guard page == .inbox, queueFocus != nil else { return }
+        select(.inbox, project: workspaceProjectID, task: "", session: "", focus: .list)
+    }
+
+    func openQueue(project: String) {
+        guard project.isEmpty || !state.row("projects", project).isNull,
+              select(.inbox, project: project, task: "", session: "", focus: .list) else { return }
+        if workspaceProjectID != project { ticketFilters = TicketFilters() }
+        workspaceProjectID = project
+        rememberProject(project)
+    }
+
+    func selectQueueEntry(_ entry: QueueEntry, revision: String) {
+        guard page == .inbox, queueFocus != nil, revision == state["revision"].text,
+              entry.identity == identity, entry.belongs(to: workspaceProjectID),
+              entry.taskID.isEmpty || state.row("tasks", entry.taskID)["project_id"].text == entry.projectID else {
+            showError(DesktopError.stale.localizedDescription)
+            return
+        }
+        guard select(.inbox, project: entry.projectID, task: entry.taskID, session: "", focus: entry.focus) else { return }
+        if case .live = entry.focus, queueWatchTaskID == nil {
+            leaveLiveQueue()
+            showError("Live output changed. Choose the task again or open Sessions for recorded output.")
+        }
+    }
+
+    func openSettings(_ section: FocusSettingsSection) {
+        guard select(section.page, project: visibleProjectID, task: "", session: "") else { return }
+        if section.page == .overview { settingsSection = section }
+    }
+
+    func filterWorkspace(_ project: String, needsAttention: Bool = false, queueOnly: Bool = false) {
         guard project.isEmpty || !state.row("projects", project).isNull,
               select(.board, project: project, task: "", session: "") else { return }
         if workspaceProjectID != project { ticketFilters = TicketFilters() }
         ticketFilters.needsAttention = project.isEmpty && needsAttention
+        ticketFilters.queueOnly = !project.isEmpty && queueOnly
         workspaceProjectID = project
         rememberProject(project)
     }
@@ -3787,8 +4248,9 @@ final class DesktopModel: ObservableObject {
         if !terminalOwner.isEmpty { return keyboardWarning }
         if state.isNull || readOnly { return "Connect to the service first." }
         if state["projects"].items.isEmpty { return "Add a project first." }
-        if !formsAvailable { return "Check local draft storage and refresh." }
+        if !formsAvailable || !storageAvailable { return "Check local draft storage and refresh." }
         if ticketHasEdits || composingTask { return "Finish the open task first." }
+        if hasOpenWork || ChangesWindow.editing != nil { return "Save or discard open edits first." }
         if addProjectRequest != nil { return "Finish adding the project first." }
         if pending?.formID != nil { return "Check the saved request first." }
         if busy || confirmation != nil { return "Finish the current action first." }
@@ -3804,6 +4266,7 @@ final class DesktopModel: ObservableObject {
     var backLabel: String {
         guard let route = returnRoutes.last(where: { isCurrentRoute($0) }) else { return "Back to board" }
         let prior = route.binding
+        if prior.queue != nil { return "Back to Queue" }
         if prior.page == .board && route.workspaceProject.isEmpty {
             return route.filters.needsAttention ? "Back to Needs you" : "Back to All projects"
         }
@@ -3859,18 +4322,38 @@ final class DesktopModel: ObservableObject {
                session: target["session_id"].text, target: target)
     }
 
+    func openQueueDecision(_ item: J, revision: String) {
+        let target = item["target"]
+        guard page == .inbox, queueFocus == .request(item.id, target), state["revision"].text == revision,
+              state.row("attention", item.id) == item, state.resolves(target) else {
+            showError(DesktopError.stale.localizedDescription)
+            return
+        }
+        let question = item["action"]["kind"] == "answer_question" && target["kind"] == "session" &&
+            task["active_attempt"]["id"] == target["attempt_id"]
+        let controls = target["kind"] == "task" && (!task["active_attempt"].id.isEmpty ||
+            item["category"] == "compatibility" || item["action"]["kind"] == "resolve_issue")
+        if (question || controls), !taskID.isEmpty, taskID == target["task_id"].text, projectID == target["project_id"].text {
+            select(.decisions, project: projectID, task: taskID, session: "", target: target, attentionID: item.id)
+        } else {
+            openAttention(target, id: item.id)
+        }
+    }
+
     func openAttention(_ target: J, id: String) {
         guard let page = target.destination, state.offers(target, attentionID: id), state.resolves(target) else {
             showError(DesktopError.stale.localizedDescription)
             return
         }
-        // Starting from a notification should show the complete task before
-        // a decision. The action inside the task still opens the exact review.
+        // A notification selects the exact request before opening the review.
         if self.page != .inbox || taskID != target["task_id"].text, page == .decisions,
            let action = state["attention"].items.first(where: { $0.id == id })?["action"]["kind"].text,
            ["review_plan", "review_result"].contains(action) {
-            openOverview(.inbox, revision: state["revision"].text,
-                         project: target["project_id"].text, task: target["task_id"].text)
+            let project = target["project_id"].text
+            guard select(.inbox, project: project, task: target["task_id"].text, session: "",
+                         focus: .request(id, target)) else { return }
+            if workspaceProjectID != project { workspaceProjectID = "" }
+            ticketFilters.queue = QueueFilters()
             return
         }
         let owner = target["kind"] == "permission_request" ?
@@ -3910,6 +4393,7 @@ final class DesktopModel: ObservableObject {
         guard select(page, project: project, task: task, session: session) else { return }
         if page == .board {
             if workspaceProjectID != project { ticketFilters = TicketFilters() }
+            ticketFilters.queueOnly = false
             workspaceProjectID = project
         }
         if page == .inbox { ticketFilters.taskTab = .overview }
@@ -3964,16 +4448,18 @@ final class DesktopModel: ObservableObject {
 
     @discardableResult
     private func select(_ page: DesktopPage, project: String, task: String, session: String,
-                        target: J = .null, attentionID: String? = nil) -> Bool {
+                        target: J = .null, attentionID: String? = nil, focus: QueueFocus? = nil) -> Bool {
         guard canLeave(page) else { return false }
         guard !ticketHasEdits || page != self.page else {
             showError(ticketWarning)
             return false
         }
-        if page != self.page || projectID != project || self.target != target || taskID != task || sessionID != session {
+        if page != self.page || projectID != project || self.target != target || taskID != task || sessionID != session ||
+            focus != queueFocus || attentionID != targetAttentionID {
             guard canDiscardEdits() else { return false }
         }
-        let changingTask = (page == .inbox || page == .history) && self.page == page && taskID != task
+        let changingTask = self.page == page && ((page == .history && taskID != task) ||
+            (page == .inbox && ((focus == nil) != (queueFocus == nil) || (focus == nil && taskID != task))))
         rememberReturn(to: page, changingTask: changingTask)
         if page == .providers { providerTab = .overview }
         projectID = project
@@ -3982,6 +4468,7 @@ final class DesktopModel: ObservableObject {
         self.target = target
         targetAttentionID = attentionID
         self.page = page
+        queueFocus = focus
         return true
     }
 
@@ -4102,6 +4589,13 @@ final class DesktopModel: ObservableObject {
             }
         }
         do {
+            if request.kind == "replace_reviewer" {
+                guard form == nil, preparationRun == nil, !approvedStep else { throw DesktopError.unsupported }
+            }
+            if request.localCheck {
+                guard form == nil, let preparationRun, preparationRun === preparation,
+                      preparationRun.current(self) else { throw DesktopError.stale }
+            }
             try validateSelection(request)
             var saved = try SavedMutation(identity: identity, revision: binding.revision,
                                           projectID: preparationRun?.projectID ?? projectID,
@@ -4299,6 +4793,11 @@ final class DesktopModel: ObservableObject {
                 throw DesktopError.stale
             }
         }
+        if request.kind == "replace_reviewer" {
+            guard page == .decisions, DecisionContext(self).targetMatches,
+                  ReviewReplacement.reviewed(in: state, projectID: projectID, taskID: taskID, command: body) != nil
+            else { throw DesktopError.stale }
+        }
         if request.kind == "progression" {
             let task = state.row("tasks", taskID)
             let attempt = task["active_attempt"], view = attempt["progression"]
@@ -4357,15 +4856,14 @@ final class DesktopModel: ObservableObject {
             }
             do {
                 let snapshot = try await client.read("/api/state")
-                guard try await journal.load(client.identity.instanceKey) == saved,
+                guard try await journal.load(client.identity.instanceKey, checkForms: true) == saved,
                       binding == origin, pending == saved, !Task.isCancelled else { throw DesktopError.stale }
                 try apply(snapshot, selectInitial: false)
                 checkedRequest = saved.id
                 checkedRevision = snapshot["revision"].text
-                if let request = saved.request, request.kind == "progression", let command = request.body,
-                   let receipt = snapshot.row("tasks", saved.taskID)["active_attempt"]["progression"]["decisions"].items.first(where: {
-                       $0["decision"] == command && $0["actor"] == "human_control"
-                   }) {
+                let owner = snapshot.row("tasks", saved.taskID)
+                let decisions = owner["active_attempt"]["progression"]["decisions"].items
+                if owner["project_id"].text == saved.projectID, let receipt = decisions.first(where: saved.matchesDecision) {
                     message = "Decision recorded · " + desktopWords(receipt["effect"]["outcome"].text) + ". Check History. Nothing was resent."
                 } else {
                     message = "Workspace checked. Delivery is still unknown. Inspect the affected item before deciding. Nothing was resent."
@@ -4418,6 +4916,9 @@ final class DesktopModel: ObservableObject {
 
     func confirm() {
         guard let review = confirmation, !busy else { return }
+        // Return and keypad Enter must also be harmless when the authorization button has focus.
+        if review.authorizesReviewerReplacement, let event = NSApp?.currentEvent,
+           event.type == .keyDown || event.type == .keyUp, event.keyCode == 36 || event.keyCode == 76 { return }
         confirmation = nil
         performReview(review)
     }
@@ -4525,7 +5026,10 @@ final class DesktopModel: ObservableObject {
                         run.requestID = nil
                         return
                     }
-                    guard review.setupPermission == self.setupPermissionReview(request, in: current) else {
+                    guard saved.replacementCurrent(in: current), saved.localCheckCurrent(in: current),
+                          saved.writerActivationCurrent(in: current),
+                          saved.teamGuidesCurrent(in: current),
+                          review.setupPermission == self.setupPermissionReview(request, in: current) else {
                         throw DesktopError.stale
                     }
                     try self.validateSetupDecision(request, in: current)
@@ -4573,7 +5077,7 @@ final class DesktopModel: ObservableObject {
                         self.localForms[index].intent = saved.id
                         self.originals[id] = self.localForms[index]
                     }
-                    guard self.binding == review.binding else {
+                    guard self.binding == review.binding, saved.replacementCurrent(in: self.state) else {
                         try await self.release(saved, resolution: .refused)
                         if self.reconnecting, let run = self.preparation, run.requestID == review.id {
                             run.requestID = nil
@@ -4585,13 +5089,16 @@ final class DesktopModel: ObservableObject {
                                            validate: validate, success: success)
                 case .recover(let saved):
                     guard self.canRecover, saved.identity == client.identity, self.pending == saved, let request = saved.request,
-                          try await self.journal.load(saved.identity.instanceKey) == saved,
+                          try await self.journal.load(saved.identity.instanceKey, checkForms: true) == saved,
                           self.binding == review.binding else { throw DesktopError.stale }
                     try Task.checkCancellation()
                     if saved.recovery == .resend {
                         let current = try await client.read("/api/state")
                         guard self.binding == review.binding, current["revision"].text == self.checkedRevision,
-                              self.canRecover, saved.ticketRetryBlock(in: current) == nil, !Task.isCancelled else {
+                              self.canRecover, saved.replacementCurrent(in: current),
+                              saved.writerActivationCurrent(in: current, reconciling: true),
+                              saved.localCheckCurrent(in: current, reconciling: true),
+                              saved.ticketRetryBlock(in: current) == nil, !Task.isCancelled else {
                             self.checkedRequest = nil
                             throw DesktopError.stale
                         }
@@ -4631,6 +5138,8 @@ final class DesktopModel: ObservableObject {
                     } else {
                         run.block(problem.localizedDescription)
                     }
+                } else if review.authorizesReviewerReplacement, self.pending == nil, case .refused = problem {
+                    self.showError("The service refused this replacement. Check the refreshed review history and choose again before authorizing a new delivery.")
                 } else if review.setupPermission != nil && self.pending != nil {
                     self.showError("Delivery paused. Check the saved request and Needs you. Don’t send the decision again.")
                 } else {
@@ -4724,16 +5233,20 @@ final class DesktopModel: ObservableObject {
                 try await release(saved, resolution: .refused)
                 throw error
             }
-            if case DesktopError.refused(let terminal) = error, terminal || recovery == nil {
-                try await release(saved, resolution: .refused)
-                throw error
+            switch error {
+            case DesktopError.refused(let terminal), DesktopError.localCheckRefused(_, let terminal):
+                if terminal || recovery == nil {
+                    try await release(saved, resolution: .refused)
+                    throw error
+                }
+            default: break
             }
             if case DesktopError.changed = error { throw DesktopError.changed }
             throw DesktopError.uncertain
         }
         try Task.checkCancellation()
         let result = response["result"]
-        guard review.binding == binding, saved.matchesReviewedResult(result),
+        guard review.binding == binding, saved.matchesReviewedResult(result, snapshot: state, replay: recovery == .resend),
               recovery != nil || matchesSnapshot(request, result: result),
               validate?(response) != false else { throw DesktopError.uncertain }
         let creation = try TicketCreation(saved: saved, request: request, result: result)
@@ -4745,7 +5258,9 @@ final class DesktopModel: ObservableObject {
         // A knowledge hold records the request without starting rework. Keep the feedback editable.
         let heldReview = result["state"] == "knowledge_hold" && saved.formID.flatMap { originals[$0] }?.scope.kind == .review
         try await release(saved, resolution: heldReview ? .refused : .confirmed, creation: creation) {
-            if response["result"]["outcome"] == "closed_without_start" {
+            if request.kind == "replace_reviewer" {
+                receipt("Independent review reserved. The coordinator handles dispatch. Check review history for delivery.")
+            } else if response["result"]["outcome"] == "closed_without_start" {
                 receipt("The request was closed without starting any provider checks.")
             } else if result["state"].oneOf("workspace_recovery_stale", "workspace_recovery_required") {
                 message = "The reservation changed or still needs recovery. Review the latest record in Diagnostics."

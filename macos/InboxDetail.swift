@@ -181,7 +181,7 @@ private struct TaskPage: View {
                         Text(verbatim: attempt["progression"]["blocker"].text)
                     }
                     StudioDisclosure("TRIP review limits and decisions") {
-                        ProgressionSummary(view: attempt["progression"])
+                        ProgressionSummary(view: attempt["progression"], replacement: ReviewReplacement(task: task, in: context.state))
                         Button("Open Decisions") { open(.decisions) }.desktopAction(.navigation)
                     }
                 }
@@ -466,6 +466,9 @@ private struct TaskPage: View {
                     Text(verbatim: [WorkspaceTicket.providerName(session["provider"].text), session["launch"]["model"].text,
                                     desktopWords(session["status"].text)].filter { !$0.isEmpty }.joined(separator: " · "))
                         .foregroundColor(.secondary)
+                    if let observation = session.firstUseObservation {
+                        Text(verbatim: observation).font(.callout).fixedSize(horizontal: false, vertical: true)
+                    }
                 }
                 Spacer()
                 Button("Open session") { context.openSession(session.id) }.desktopAction(.navigation)

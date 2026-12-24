@@ -188,7 +188,7 @@ private struct TicketWorkflow: Equatable {
         guard single else { return execution.tripReady ? nil : "Finish project setup to use a TRIP team." }
         guard hasReadyWriter(execution), !configurationRow(execution).isNull, !profile.isEmpty,
               writer(execution)?.complete == true, writerChoice == nil else {
-            return "Choose a verified agent or check access in Project setup."
+            return "Choose an enabled agent or check access in Project setup."
         }
         guard missingChecks(execution).isEmpty, Set(checks).count == checks.count, checks.count <= 32 else {
             return "Choose up to 32 different project checks. Remove unavailable checks."
@@ -371,7 +371,12 @@ struct TicketQueueState {
         if task["lifecycle"] == "backlog" && canQueue {
             return (task.mainCheckout ? "Review folder access" : "Ready to queue", nil)
         }
-        if let accessIssue { return (accessIssue.hint, accessIssue.folderChanged ? .project : .workflow) }
+        if let accessIssue {
+            if !accessIssue.folderChanged && !task.single && !task.mainCheckout && project.hasLocalTeamChecks {
+                return ("Review this task’s roles and permissions before queueing.", .workflow)
+            }
+            return (accessIssue.hint, accessIssue.folderChanged ? .project : .workflow)
+        }
         switch code {
         case "task.project_ready", "scheduler.project_readiness_stale":
             return (needsTeam ? teamSetupHint : "Review this task’s team before starting.", .workflow)
@@ -891,8 +896,11 @@ private struct TicketDraft: Equatable {
                 effect = "Save a project draft. Work won’t start."
             }
             var detail = effect
+            if queue && !workflow.single && !workflow.main && project.hasLocalTeamChecks {
+                detail += " The team has local checks on file. The first task can use credits and pause if a role’s delivery can’t be confirmed."
+            }
             if preparing {
-                detail += " You’ll confirm any paid checks separately."
+                detail += " Local checks are free. Paid tests require separate approval."
                 if workflow.main { detail += " You’ll also review access to the original folder." }
             }
             detail += "\n\n" + workflow.summary(execution)
@@ -1725,7 +1733,7 @@ private struct TicketEditor: View {
         case .workflow:
             workflowChoices
             if draft.task.retired {
-                Text("This preset is no longer available. Choose a verified option in Project setup.")
+                Text("This preset is no longer available. Choose another option in Project setup.")
             }
             if draft.task["lifecycle"] == "ready" {
                 Text("Save to return this task to Drafts. Then choose Prepare and queue to check access again.")
@@ -1980,7 +1988,7 @@ private struct TicketEditor: View {
 
     @ViewBuilder private var newWorkflow: some View {
         if !currentWorkflowReady {
-            StudioBadge("Choose a verified workflow", .pending)
+            StudioBadge("Choose an enabled workflow", .pending)
             workflowOptions
         } else {
             if scope.execution.tripReady && scope.execution.singleAgentReady {
@@ -1991,6 +1999,10 @@ private struct TicketEditor: View {
             }
             Text(draft.workflow.single ? "One agent makes the change." : "The team plans, edits and reviews the work.")
                 .foregroundColor(studio.muted)
+            if !draft.workflow.main {
+                Text("Local checks are free. Real work can use credits. If the service can’t confirm a role’s delivery, review the saved work in Decisions.")
+                    .font(.callout).foregroundColor(studio.muted).fixedSize(horizontal: false, vertical: true)
+            }
             StudioDisclosure("Task settings", isExpanded: $editingOptions) {
                 VStack(alignment: .leading, spacing: studio.gap) { workflowOptions }
             }
@@ -2024,14 +2036,14 @@ private struct TicketEditor: View {
     @ViewBuilder private var workflowOptions: some View {
         if !currentWorkflowReady {
             if scope.execution.singleAgentReady, let pair = scope.execution.readyWriters.first {
-                Button("Use the verified agent") {
+                Button("Use project agent") {
                     fullAccess = false
                     draft.workflow.single = true
                     draft.workflow.selectWriter(pair, in: scope.execution)
                 }
             }
             if scope.execution.tripReady {
-                Button("Use verified TRIP team") {
+                Button("Use project TRIP team") {
                     fullAccess = false
                     draft.workflow.single = false
                     draft.roles = [:]
@@ -2062,6 +2074,11 @@ private struct TicketEditor: View {
                 Text("Original folder").tag(true).disabled(unavailable != nil)
                 Text("Separate workspace").tag(false)
             }.labelsHidden().pickerStyle(.segmented)
+            if draft.workflow.main, draft.workflow.single,
+               scope.execution.localWriter(profile: draft.workflow.profile, configuration: draft.workflow.configuration) != nil {
+                Text("The local check covers a separate workspace only. Original folder needs a separately approved agent test and folder access check before work starts.")
+                    .font(.callout).foregroundColor(studio.colors.warning).fixedSize(horizontal: false, vertical: true)
+            }
             if let unavailable, compatibilityIssue == nil {
                 Label(unavailable, systemImage: "info.circle").fixedSize(horizontal: false, vertical: true)
                     .font(.callout).foregroundColor(.secondary)
@@ -2151,6 +2168,13 @@ private struct TicketEditor: View {
                 $0["state"] == "activated" && $0["profile_revision_id"].text == draft.workflow.profile &&
                     $0["execution_config_revision_id"].text == draft.workflow.configuration
             }), let profile = plannedProfiles.first?.1 else { return nil }
+            if !draft.workflow.main && admission["first_use_id"].present {
+                guard let tool = inspection["installations"].items.first(where: { $0["provider"] == profile["provider"] }),
+                      tool.mapsFirstUse("writer") else {
+                    return "Single agent · First use is unavailable for this installation. Review AI tools and recheck the agent in Project setup."
+                }
+                return nil
+            }
             let task = state.row("tasks", admission["probe_task_id"].text)
             guard let proof = writerEvidence(state, admission: admission, task: task, writer: profile),
                   let local = inspection["installations"].items.first(where: { $0["provider"] == profile["provider"] }),
@@ -2166,6 +2190,9 @@ private struct TicketEditor: View {
             let changed = plannedProfiles.filter { role, profile in
                 guard tool["provider"] == profile["provider"] else { return false }
                 let checked = probes.filter { $0["role"].text == role }
+                if !draft.workflow.main, setup.locallyCheckedRole(role),
+                   TicketRole(setup.selection(role)["profile"]) == TicketRole(profile),
+                   tool.mapsFirstUse("trip:" + role) { return false }
                 return !checked.isEmpty && !checked.contains { $0["executable_version"] == tool["executable_version"] }
             }
             if !changed.isEmpty {
@@ -2178,7 +2205,7 @@ private struct TicketEditor: View {
 
     private var originalFolderIssue: String? {
         guard currentWorkflowReady, plannedProfiles.count == (draft.workflow.single ? 1 : ticketRoles.count) else {
-            return "Choose a verified agent or a complete TRIP team to check original folder access."
+            return "Choose an enabled agent or a complete TRIP team to check original folder access."
         }
         guard inspected == inspectionKey else { return "Checking installed tools on this Mac… No credits used." }
         return providerIssue(main: true) ?? changedTool
@@ -2736,7 +2763,7 @@ private struct TicketCheckout: View {
             ? [TicketWorkflow(task: task, execution: scope.execution).writer(scope.execution)?.provider ?? ""]
             : PreparationScope.team(task, in: scope.project).values.map(\.provider)
         let issue = taskAccessIssue(main: task.mainCheckout, providers: providers)
-        Text("AgentPane will check this task’s agents. You’ll see any paid checks before they start.")
+        Text("Local checks are free. Paid tests need separate approval. Real work can use provider credits.")
         HStack {
             Button("Prepare and queue…") { scope.model.beginTaskPreparation() }
                 .desktopAction(.primary)

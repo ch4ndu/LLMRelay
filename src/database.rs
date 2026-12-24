@@ -1052,10 +1052,14 @@ fn complete_replacement(paths: &InstancePaths, journal: &mut RestoreJournal) -> 
     // Check its identity before moving any more files in this workspace.
     if matches!(
         journal.phase,
-        RestorePhase::Displacing | RestorePhase::Installing
-    ) && journal.staged_database.try_exists()?
-    {
-        require_current_schema(&open_sqlite_for_verification(&journal.staged_database)?)?;
+        RestorePhase::Verified | RestorePhase::Displacing | RestorePhase::Installing
+    ) {
+        let database = if journal.staged_database.try_exists()? {
+            &journal.staged_database
+        } else {
+            &paths.database
+        };
+        require_current_schema(&open_sqlite_for_verification(database)?)?;
     }
     if journal.phase == RestorePhase::Verified {
         journal.phase = RestorePhase::Displacing;
@@ -1797,7 +1801,10 @@ pub(crate) fn default_backup_root(paths: &InstancePaths) -> Result<PathBuf> {
 pub(crate) fn backup_matches_source(bytes: &[u8], source: &str, size: u64) -> Result<bool> {
     let manifest: BackupManifest = serde_json::from_slice(bytes)?;
     Ok(manifest.schema == MANIFEST_SCHEMA
-        && matches!(manifest.sqlite_schema_version, 1 | CURRENT_SCHEMA_VERSION)
+        && matches!(
+            manifest.sqlite_schema_version,
+            1 | 2 | CURRENT_SCHEMA_VERSION
+        )
         && manifest.source_instance.as_deref() == Some(source)
         && manifest.database_file == "database.sqlite3"
         && manifest.database_bytes == size

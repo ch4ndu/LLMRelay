@@ -881,20 +881,28 @@ pub(crate) fn attempts_waiting_on_manager_turn(
     Ok(waiting)
 }
 
-pub(crate) fn read_only_decisions(connection: &Connection) -> Result<Vec<DecisionExplanation>> {
+pub(crate) fn read_only_decisions(
+    connection: &Connection,
+    bundles: &crate::provider_compatibility::BundleSet,
+) -> Result<Vec<DecisionExplanation>> {
     let mut decisions = attempts_from_connection(connection, true)?
         .into_iter()
         .map(|attempt| Ok(evaluate_attempt(connection, &attempt)?.explanation))
         .collect::<Result<Vec<_>>>()?;
-    decisions.extend(single_agent_decisions(connection)?);
-    decisions.extend(crate::recovery::read_only_restart_decisions(connection)?);
+    decisions.extend(single_agent_decisions(connection, bundles)?);
+    decisions.extend(crate::recovery::read_only_restart_decisions(
+        connection, bundles,
+    )?);
     Ok(decisions)
 }
 
 /// The current decision of each Single agent run: the step the coordinator
 /// would take next, or the person's decision the run waits on, offered only
 /// when its command's own predicate holds.
-fn single_agent_decisions(connection: &Connection) -> Result<Vec<DecisionExplanation>> {
+fn single_agent_decisions(
+    connection: &Connection,
+    bundles: &crate::provider_compatibility::BundleSet,
+) -> Result<Vec<DecisionExplanation>> {
     let attempts = {
         let mut statement = connection.prepare(
             "SELECT a.id,a.task_id,t.project_id,a.phase,a.status,t.attention,t.version,
@@ -937,7 +945,7 @@ fn single_agent_decisions(connection: &Connection) -> Result<Vec<DecisionExplana
             &attempt.task_id,
             Some(&attempt.id),
         )?;
-        let mut decision = single_agent_decision(connection, &attempt, &controls)?;
+        let mut decision = single_agent_decision(connection, bundles, &attempt, &controls)?;
         decision.explanation.control_policy.allowed_controls = controls;
         decisions.push(decision.explanation);
     }
@@ -946,6 +954,7 @@ fn single_agent_decisions(connection: &Connection) -> Result<Vec<DecisionExplana
 
 fn single_agent_decision(
     connection: &Connection,
+    bundles: &crate::provider_compatibility::BundleSet,
     attempt: &Attempt,
     controls: &[String],
 ) -> Result<AttemptDecision> {
@@ -978,7 +987,7 @@ fn single_agent_decision(
             vec!["resolve_recovery".into()],
         ));
     }
-    let run = crate::workflow::task_workflow_projection(connection, &attempt.task_id)?
+    let run = crate::workflow::task_workflow_projection(connection, &attempt.task_id, bundles)?
         .and_then(|workflow| workflow.run)
         .filter(|run| run.attempt_id == attempt.id);
     let human_action = run.as_ref().and_then(|run| {
@@ -1078,7 +1087,7 @@ fn single_agent_decision(
         }
     }
     let ready = |code: &str| ready_attempt_decision(attempt, Vec::new(), code);
-    Ok(match single_agent_step(connection, &attempt.id)? {
+    Ok(match single_agent_step(connection, bundles, &attempt.id)? {
         SingleAgentStep::Dispatch => ready("coordinator.single_agent.start_writer"),
         SingleAgentStep::Resume => ready("coordinator.single_agent.resume_writer"),
         SingleAgentStep::StopWriter(_) => ready("coordinator.single_agent.stop_writer"),
@@ -1940,7 +1949,7 @@ fn classify_review(connection: &Connection, attempt: &Attempt) -> Result<ReviewS
             action: ReviewAction::ReconcileUnanswered(receipt),
         });
     }
-    // The final-repair recheck has no replacement, so its unanswered delivery closes.
+    // Close and charge this delivery before a human can consider a new reviewer.
     if kind == "code" {
         if let Some(request_id) =
             crate::review::unanswered_final_repair_recheck(connection, &attempt.id)?
@@ -1974,7 +1983,12 @@ fn classify_review(connection: &Connection, attempt: &Attempt) -> Result<ReviewS
         ReviewAction::Dispatch
             if kind == "code"
                 && !matches!(
-                    crate::review::final_repair_code_review_binding(connection, &attempt.id, None)?,
+                    crate::review::final_repair_code_review_binding(
+                        connection,
+                        None,
+                        &attempt.id,
+                        None
+                    )?,
                     crate::review::RecheckBinding::Ordinary
                 ) =>
         {
@@ -4396,6 +4410,11 @@ fn advance_review_request(
         "plan_hash":attempt.plan_hash,
         "candidate_hash":attempt.candidate_hash,
     });
+    let saved = {
+        let db = app.store.lock()?;
+        crate::review::replacement::pending(&db, &attempt.id, kind)?
+    };
+    let (prompt, handoff) = saved.map_or((prompt, handoff), |r| (r.prompt, r.handoff));
     let request = match app
         .reviews
         .reserve_request(&attempt.id, kind, &prompt, handoff)
@@ -4496,6 +4515,7 @@ fn consume_review_result(
         if let crate::review::RecheckBinding::Held(reason) =
             crate::review::final_repair_code_review_binding(
                 &transaction,
+                Some(&app.store.compatibility_bundles),
                 &attempt.id,
                 Some((request_id.as_str(), true)),
             )?
@@ -4514,6 +4534,7 @@ fn consume_review_result(
     }
     let repair_held = crate::workflow::progression::prepare_correction(
         &transaction,
+        &app.store.compatibility_bundles,
         &attempt.id,
         kind,
         &verdict,
@@ -5693,7 +5714,11 @@ impl WriterReport {
     }
 }
 
-fn single_agent_step(connection: &Connection, attempt_id: &str) -> Result<SingleAgentStep> {
+fn single_agent_step(
+    connection: &Connection,
+    bundles: &crate::provider_compatibility::BundleSet,
+    attempt_id: &str,
+) -> Result<SingleAgentStep> {
     if !task_access::can_advance_in(connection, attempt_id)? {
         // The pause control owns this attempt until the grant is resolved.
         return Ok(SingleAgentStep::Wait);
@@ -5712,7 +5737,7 @@ fn single_agent_step(connection: &Connection, attempt_id: &str) -> Result<Single
         |row| row.get(0),
     )?;
     match phase.as_str() {
-        "agent_execution" => agent_execution_step(connection, attempt_id),
+        "agent_execution" => agent_execution_step(connection, bundles, attempt_id),
         "result_submitted" => {
             // Only the session and transcript epoch that reported the result
             // are stopped or captured; a later retained turn never is.
@@ -5768,7 +5793,11 @@ fn single_agent_step(connection: &Connection, attempt_id: &str) -> Result<Single
     }
 }
 
-fn agent_execution_step(connection: &Connection, attempt_id: &str) -> Result<SingleAgentStep> {
+fn agent_execution_step(
+    connection: &Connection,
+    bundles: &crate::provider_compatibility::BundleSet,
+    attempt_id: &str,
+) -> Result<SingleAgentStep> {
     let writer: Option<WriterSession> = connection
         .query_row(
             "SELECT s.id,s.status,COALESCE(json_extract(s.exit_json,'$.process_group_quiescent'),0)=1
@@ -5809,6 +5838,7 @@ fn agent_execution_step(connection: &Connection, attempt_id: &str) -> Result<Sin
             && task_access::restart_allowed_in(connection, attempt_id, true)? != Some(false)
             && crate::workflow::single_agent_resume_target(
                 connection,
+                bundles,
                 attempt_id,
                 Some(crate::workflow::SingleAgentResumeMode::Automatic),
             )?
@@ -5817,7 +5847,7 @@ fn agent_execution_step(connection: &Connection, attempt_id: &str) -> Result<Sin
             SingleAgentStep::Resume
         }
         None if stopped => SingleAgentStep::Hold {
-            reason: crate::workflow::single_agent_stopped_reason(connection, attempt_id)?,
+            reason: crate::workflow::single_agent_stopped_reason(connection, bundles, attempt_id)?,
         },
         _ => SingleAgentStep::Wait,
     })
@@ -5933,15 +5963,17 @@ fn advance_one_single_agent_attempt(app: &Application) -> Result<Option<serde_js
     for attempt_id in attempts {
         let step = {
             let connection = app.store.lock()?;
-            single_agent_step(&connection, &attempt_id).map_err(|error| {
-                subject_failure(
-                    error,
-                    &attempt_id,
-                    SubjectStep::AttemptClassification,
-                    StepEffect::None,
-                    serde_json::json!({"workflow":"single_agent"}),
-                )
-            })?
+            single_agent_step(&connection, &app.store.compatibility_bundles, &attempt_id).map_err(
+                |error| {
+                    subject_failure(
+                        error,
+                        &attempt_id,
+                        SubjectStep::AttemptClassification,
+                        StepEffect::None,
+                        serde_json::json!({"workflow":"single_agent"}),
+                    )
+                },
+            )?
         };
         let failure = |error: anyhow::Error, effect: StepEffect| {
             subject_failure(
@@ -6386,6 +6418,7 @@ enum ManagerChangeBoundary {
 /// switch transaction so another reason for stopping cannot be cleared.
 pub(crate) fn blocked_manager_change(
     connection: &Connection,
+    bundles: &crate::provider_compatibility::BundleSet,
     attempt: &str,
     generation: &str,
     operation: &str,
@@ -6431,7 +6464,7 @@ pub(crate) fn blocked_manager_change(
             hold.reason.as_str(),
             "manager_resume_unavailable" | "agent_profile_unverified"
         ) && hold.source.is_none()
-    }) || crate::store::session_capability_is_current_in(connection, &session)?
+    }) || crate::store::session_capability_is_current_in(connection, &session, Some(bundles))?
     {
         return Ok(None);
     }
@@ -6464,10 +6497,14 @@ fn manager_change_boundary(
     };
     if !unblocked {
         let connection = app.store.lock()?;
-        return Ok(
-            blocked_manager_change(&connection, attempt, old_generation, operation)?
-                .map(|_| ManagerChangeBoundary::Quiescent),
-        );
+        return Ok(blocked_manager_change(
+            &connection,
+            &app.store.compatibility_bundles,
+            attempt,
+            old_generation,
+            operation,
+        )?
+        .map(|_| ManagerChangeBoundary::Quiescent));
     }
     let quiescent: bool = {
         let connection = app.store.lock()?;
@@ -8114,19 +8151,18 @@ fn dispatch_or_resume_retained_role(
              WHERE rg.attempt_id=?1 AND rg.role=?2 AND rg.status='exited'
                AND s.status='exited' AND s.native_session_id IS NOT NULL AND s.native_session_id!=''
                AND s.capability_identity_json IS NOT NULL
-               AND EXISTS(SELECT 1 FROM capabilities current_capability
-                 WHERE current_capability.rowid=(
-                   SELECT latest_capability.rowid FROM capabilities latest_capability
-                   WHERE latest_capability.provider=s.provider
-                     AND latest_capability.executable_version=s.executable_version
-                     AND latest_capability.role=rg.role
-                     AND latest_capability.mode=CASE WHEN json_type(s.launch_config_json,'$.security_policy.checkout_scope')='object'
+               AND (EXISTS(SELECT 1 FROM trip_attempt_profiles ap
+                     WHERE ap.attempt_id=a.id AND ap.role=rg.role AND ap.settings_revision=rg.config_revision
+                       AND ap.capability_key=s.capability_key AND ap.first_use_id=s.first_use_id)
+                 OR EXISTS(SELECT 1 FROM capabilities current_capability
+                 WHERE current_capability.provider=s.provider
+                   AND current_capability.executable_version=s.executable_version
+                   AND current_capability.role=rg.role
+                   AND current_capability.mode=CASE WHEN json_type(s.launch_config_json,'$.security_policy.checkout_scope')='object'
                        THEN 'main_checkout' ELSE 'interactive_pty' END
-                   ORDER BY latest_capability.checked_at DESC,
-                            latest_capability.rowid DESC LIMIT 1)
                    AND current_capability.config_hash=s.capability_key
                    AND current_capability.status='supported'
-                   AND current_capability.proof_json!='{}')
+                   AND current_capability.proof_json!='{}'))
                AND json_extract(s.exit_json,'$.process_group_quiescent')=1
                AND NOT EXISTS(SELECT 1 FROM restart_candidates rc WHERE rc.session_id=s.id
                  AND rc.state NOT IN ('resumed','released_fresh_dispatch','cancelled'))
@@ -8144,7 +8180,11 @@ fn dispatch_or_resume_retained_role(
         )?;
         let resumable = match resumable {
             Some(session)
-                if crate::store::session_capability_is_current_in(&connection, &session)? =>
+                if crate::store::session_capability_is_current_in(
+                    &connection,
+                    &session,
+                    Some(&app.store.compatibility_bundles),
+                )? =>
             {
                 Some(session)
             }
@@ -9679,6 +9719,7 @@ fn finish_continue_with_restart_hold(
         if let Some((rejection, session, generation, epoch, count, operation)) = reserved_route {
             crate::workflow::fresh_route_authorized(
                 &tx,
+                &app.store.compatibility_bundles,
                 &rejection,
                 &session,
                 &generation,

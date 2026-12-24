@@ -40,6 +40,17 @@ impl RoleRequest {
     }
 }
 
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, thiserror::Error)]
+#[serde(rename_all = "snake_case")]
+pub enum CodexPolicyMismatch {
+    #[error("Codex reported a different effective model")]
+    Model,
+    #[error("Unexpected Codex approval settings")]
+    Approval,
+    #[error("Codex reported a different sandbox")]
+    Sandbox,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum RoleOperation {
@@ -47,6 +58,9 @@ pub enum RoleOperation {
     /// Inspect only the role bound to the live credential and process. This
     /// lets an MCP client connect before a person submits the first task prompt.
     ContextRole,
+    CodexPolicyMismatch {
+        mismatch: CodexPolicyMismatch,
+    },
     /// Private MCP transport observation. This never submits a prompt or changes workflow state.
     McpToolsListed,
     /// Private bridge operations. A cancelled wait never claims a notice.
@@ -364,6 +378,7 @@ async fn handle(
     let operation_kind = match &request.operation {
         RoleOperation::Context => "context",
         RoleOperation::ContextRole => "context_role",
+        RoleOperation::CodexPolicyMismatch { .. } => "codex_policy_mismatch",
         RoleOperation::WaitForManagerNotice => "wait_for_manager_notice",
         RoleOperation::ClaimManagerNotice => "claim_manager_notice",
         RoleOperation::McpToolsListed | RoleOperation::AgyToolsListed { .. } => "mcp_tools_listed",
@@ -827,6 +842,12 @@ async fn dispatch_single_agent(
     match request.operation {
         RoleOperation::McpToolsListed | RoleOperation::AgyToolsListed { .. } => Ok(serde_json::Value::Null),
         RoleOperation::ContextRole => Ok(serde_json::json!("single_agent")),
+        RoleOperation::CodexPolicyMismatch { mismatch } => {
+            response_store(app, move |store| {
+                store.record_codex_writer_mismatch(&context, &provenance, mismatch)
+            }).await?;
+            Ok(serde_json::Value::Null)
+        }
         RoleOperation::Report { report } => {
             response_store(app, move |store| store.save_single_agent_result(&context, &report)).await
         }
@@ -1192,6 +1213,13 @@ async fn dispatch(
             Ok(serde_json::Value::Null)
         }
         RoleOperation::ContextRole => Ok(serde_json::json!(context.role.to_string())),
+        RoleOperation::CodexPolicyMismatch { mismatch } => {
+            response_store(app, move |store| {
+                store.record_codex_policy_mismatch(&context, &provenance, mismatch)
+            })
+            .await?;
+            Ok(serde_json::Value::Null)
+        }
         RoleOperation::Context
         | RoleOperation::ContextIndex
         | RoleOperation::ContextPage { .. } => bail!("context operation already dispatched"),
@@ -2216,6 +2244,14 @@ mod tests {
                 generation: 1,
                 request: &bare,
             })?,
+            serde_json::to_vec(&RoleFrame {
+                generation: 2,
+                request: &bare,
+            })?,
+            serde_json::to_vec(&RoleFrame {
+                generation: 4,
+                request: &bare,
+            })?,
         ] {
             let mut client = UnixStream::connect(&socket).await?;
             client
@@ -2249,7 +2285,7 @@ mod tests {
         let _parked = UnixStream::connect(&socket).await.unwrap();
         let mut next = UnixStream::connect(&socket).await.unwrap();
         next.write_all(
-            b"{\"generation\":2,\"request\":{\"credential\":\"unknown\",\"kind\":\"context\"}}\n",
+            b"{\"generation\":3,\"request\":{\"credential\":\"unknown\",\"kind\":\"context\"}}\n",
         )
         .await
         .unwrap();
@@ -2292,7 +2328,7 @@ mod tests {
         drop(disconnected);
         let mut next = UnixStream::connect(&socket).await.unwrap();
         next.write_all(
-            b"{\"generation\":2,\"request\":{\"credential\":\"unknown\",\"kind\":\"context\"}}\n",
+            b"{\"generation\":3,\"request\":{\"credential\":\"unknown\",\"kind\":\"context\"}}\n",
         )
         .await
         .unwrap();

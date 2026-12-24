@@ -74,9 +74,9 @@ fn exact_selected_profile_ignores_unrelated_and_newer_failed_evidence() {
         json!({"role":"plan_reviewer","provider":"codex","profile_hash":"other","result":"success","capability_key":"other-key","created_at":"2026-01-02"}),
     ];
     let capabilities = vec![
-        json!({"rowid":1,"provider":"codex","version":"v1","role":"explorer","mode":"interactive_pty","config_hash":"selected-key","checked_at":"2026-01-01","compatibility":{"status":"matched"}}),
+        json!({"rowid":1,"provider":"codex","version":"v1","role":"explorer","mode":"interactive_pty","config_hash":"selected-key","status":"supported","checked_at":"2026-01-01","compatibility":{"status":"matched"}}),
         json!({"rowid":2,"provider":"codex","version":"v2","role":"explorer","mode":"interactive_pty","config_hash":"unrelated-key","checked_at":"2026-01-03","compatibility":{"status":"unknown_version"}}),
-        json!({"rowid":3,"provider":"codex","version":"v1","role":"plan_reviewer","mode":"interactive_pty","config_hash":"other-key","checked_at":"2026-01-02","compatibility":{"status":"matched"}}),
+        json!({"rowid":3,"provider":"codex","version":"v1","role":"plan_reviewer","mode":"interactive_pty","config_hash":"other-key","status":"supported","checked_at":"2026-01-02","compatibility":{"status":"matched"}}),
     ];
     assert_eq!(
         selected_setup_capability(&selected, &receipts, &capabilities).unwrap()["config_hash"],
@@ -89,9 +89,13 @@ fn exact_selected_profile_ignores_unrelated_and_newer_failed_evidence() {
     let newer_same_scope = json!({"rowid":4,"provider":"codex","version":"v1","role":"explorer","mode":"interactive_pty","config_hash":"new-key","checked_at":"2026-01-04","compatibility":{"status":"evidence_stale"}});
     let mut superseded = capabilities.clone();
     superseded.push(newer_same_scope);
+    assert!(selected_setup_capability(&selected, &receipts, &superseded).is_some());
+    superseded[0]["status"] = json!("unsupported");
     assert!(selected_setup_capability(&selected, &receipts, &superseded).is_none());
     assert!(selected_setup_capability(&other, &receipts, &superseded).is_some());
     let mut failed = receipts.clone();
+    failed.push(json!({"role":"explorer","provider":"codex","profile_hash":"selected","result":"failure","capability_key":"new-key","created_at":"2026-01-05"}));
+    assert!(selected_setup_capability(&selected, &failed, &capabilities).is_some());
     failed.push(json!({"role":"explorer","provider":"codex","profile_hash":"selected","result":"failure","capability_key":"selected-key","created_at":"2026-01-05"}));
     assert!(selected_setup_capability(&selected, &failed, &capabilities).is_none());
     assert!(selected_setup_capability(&other, &failed, &capabilities).is_some());
@@ -128,7 +132,7 @@ fn runtime_failure_attention_tracks_exact_published_replacements() {
             probe("implementer","published")]
     });
     let capabilities = corrections["probes"].as_array().unwrap().iter().map(|probe| json!({
-            "rowid":1,"provider":"codex","version":crate::provider_compatibility::CODEX_EXACT_VERSION,
+            "id":probe["capability_id"],"rowid":1,"provider":"codex","version":crate::provider_compatibility::CODEX_EXACT_VERSION,
             "role":probe["role"],"mode":"interactive_pty","config_hash":probe["capability_key"],
             "status":"supported","checked_at":"2026-01-02T00:59:00Z",
             "compatibility":{"status":"matched"},
@@ -320,6 +324,11 @@ fn runtime_failure_attention_tracks_exact_published_replacements() {
     latest["proof"] = json!({});
     superseded.push(latest);
     assert_eq!(
+        attention(&[old.clone(), corrections.clone()], &superseded).len(),
+        1
+    );
+    superseded[2]["status"] = json!("unsupported");
+    assert_eq!(
         attention(&[old.clone(), corrections.clone()], &superseded)
             .iter()
             .map(|item| item.role.unwrap())
@@ -443,7 +452,7 @@ fn invalid_manifest_rejection_retires_only_for_newer_exact_proof() {
         &session
     ));
     let newer_unverified = json!({"provider":"codex","version":crate::provider_compatibility::CODEX_EXACT_VERSION,"role":"manager","mode":"interactive_pty","config_hash":"newest-key","status":"unverified","checked_at":"2026-01-05","proof":{}});
-    assert!(permanent_resume_rejection_is_current(
+    assert!(!permanent_resume_rejection_is_current(
         &[task.clone()],
         &[],
         &[exact.clone(), newer_unverified],

@@ -60,6 +60,55 @@ extension J {
             return selection(role).matchesSetupProfile(proposed)
         }
     }
+    var includesOptionalTeamGuides: Bool {
+        self["guidance"].items.contains { $0 != "AGENTS.md" }
+    }
+    var applicationTeamProposal: Bool {
+        self["workflow_storage"] == "application" && self["canonical_migration"].isNull
+    }
+    func matchesTeamRoot(_ file: J) -> Bool {
+        guard file["error"].isNull, case .bool(let exists) = file["exists"],
+              case .string(let content) = file["content"], case .array(let paths) = self["guidance"],
+              case .string(let approved) = self["agents_file"]["approved_content"] else { return false }
+        return paths.contains("AGENTS.md") == exists && approved.utf8.elementsEqual(content.utf8)
+    }
+    var rootGuideChange: String? {
+        let file = self["agents_file"], proposal = self["proposal"]
+        let required = proposal["guidance"].items.contains("AGENTS.md")
+        if file["exists"] == false && required {
+            return "AGENTS.md was removed. Saving removes it from the team’s instructions. No project files will change."
+        }
+        guard file["exists"] == true else { return nil }
+        if proposal.isNull { return nil }
+        if !required { return "AGENTS.md was added. Review the required instructions before saving." }
+        return proposal.matchesTeamRoot(file) ? nil : "AGENTS.md changed. Review the current contents before saving."
+    }
+    func hasStaleOptionalGuides(in project: J) -> Bool {
+        let proposal = self["proposal"]
+        guard proposal.applicationTeamProposal, proposal.includesOptionalTeamGuides else { return false }
+        guard case .string(let revision) = self["guidance_base_revision"],
+              revision.utf8.count == 40 || revision.utf8.count == 64, revision.allSatisfy(\.isHexDigit) else { return true }
+        return project["base_revision"] != self["guidance_base_revision"]
+    }
+    func hasStaleTeamGuides(in project: J) -> Bool {
+        let proposal = self["proposal"]
+        return proposal.applicationTeamProposal &&
+            (!proposal.matchesTeamRoot(self["agents_file"]) || hasStaleOptionalGuides(in: project))
+    }
+    func teamInstructions(in project: J, rootChange: String? = nil) -> String {
+        let paths = self["guidance"].items.map(\.text)
+        var detail = paths.isEmpty ? "No project instruction files selected." :
+            "Project instructions shared with the team\n" + paths.joined(separator: "\n")
+        if includesOptionalTeamGuides {
+            detail += "\nOptional files from commit " + project["base_revision"].text
+        }
+        if let rootChange { detail += "\n\n" + rootChange }
+        if paths.contains("AGENTS.md") {
+            let content = self["agents_file"]["approved_content"].text
+            detail += "\n\nRequired root AGENTS.md\n" + (content.isEmpty ? "(Empty file)" : content)
+        }
+        return detail
+    }
     func selection(_ role: String) -> J {
         let matches = self["selected_profiles"].items.filter { $0["role"].text == role && $0["selection_state"] == "selected" }
         return matches.count == 1 ? matches[0] : .null
@@ -1116,6 +1165,9 @@ private struct ProjectChecks: View {
                 if hasActiveWork {
                     Text("Finish or cancel active tasks before changing project checks. Use the task page to review a plan or ask for changes.")
                         .foregroundColor(.secondary)
+                } else if setup.hasStaleTeamGuides(in: project) {
+                    Text("Review project instructions for the current commit before changing tests.")
+                    Button("Review in Project setup") { context.model.openProjectSetup() }
                 } else if setup["state"] == "activated" {
                     addChecks
                 } else if let pending = pendingAdditions {
@@ -1126,6 +1178,11 @@ private struct ProjectChecks: View {
                 }
             }
         }.protectEdits(context.model, name: "project checks", when: !additions.isEmpty)
+    }
+
+    private var savedInstructions: String {
+        let saved = setup["proposal"]
+        return saved["guidance"].items.isEmpty ? "" : "\n\n" + saved.teamInstructions(in: project)
     }
 
     private var addChecks: some View {
@@ -1148,13 +1205,10 @@ private struct ProjectChecks: View {
                                      "expected_project_version": project["version"], "proposal": proposal],
                                     "Add project checks",
                                     "Keep existing checks and add the commands below. The current team stays available until you activate the changes. No agents or tests will start.\n\n" +
-                                    commands.joined(separator: "\n"), validate: { response in
+                                    commands.joined(separator: "\n") + savedInstructions, validate: { response in
                     let result = response["result"], detail = result["detail"]
-                    let source = detail["revised_setup_operation_id"].isNull
-                        ? detail["supersedes_setup_operation_id"] : detail["revised_setup_operation_id"]
-                    return result["version"] == project["version"] && result["entity_id"].present &&
-                        result["entity_id"] != context.setupID && source == context.setupID &&
-                        result["detail"]["proposal_hash"].isDigest
+                    return result["version"] == project["version"] && detail["proposal_hash"].isDigest &&
+                        result.matchesSetupRevision(context.setupID, projectID: project.id, in: context.state)
                 }, success: { _ in additions = "" })
             }.desktopAction(.primary).disabled(commands.isEmpty || issue != nil || context.mutationIssue != nil)
         }
@@ -1167,7 +1221,7 @@ private struct ProjectChecks: View {
               let prior = context.state["trip_setups"].items.first(where: {
                   $0["project_id"] == project["id"] && $0["state"] == "activated" &&
                       $0["setup_operation_id"] == setup["supersedes_setup_operation_id"]
-              }) else { return nil }
+              }), !prior.hasStaleTeamGuides(in: project) else { return nil }
         var old = prior["proposal"]
         let before = old["verification"]["focused"].items
         let after = setup["proposal"]["verification"]["focused"].items
@@ -1199,7 +1253,8 @@ private struct ProjectChecks: View {
                 context.setupAction(["action": "adopt_installation", "project_id": project["id"],
                                      "expected_project_version": project["version"], "configuration": setup["proposal"]],
                                     "Use these tests",
-                                    "Add these commands to this project. New TRIP tasks will wait until work access is verified again. No command will run.\n\n" + commands,
+                                    "Add these commands to this project. New TRIP tasks will wait until work access is verified again. No command will run.\n\n" +
+                                    commands + savedInstructions,
                                     validate: { response in
                     let result = response["result"]
                     return result["entity_id"] == project["id"] && result["version"].follows(project["version"]) &&
@@ -1501,17 +1556,48 @@ func teamCheckIssue(_ commands: [String]) -> String? {
     return nil
 }
 
-// Project setup supplies the exact roles and reviewed commands. Never import local
-// adapters, project scripts or another task's draft as defaults.
-func taskTeamProposal(project: J, setup: J, roles: [String: TicketRole], checks: [String]) -> J? {
+func teamGuidePaths(_ setup: J, guides: [String]? = nil) -> [String]? {
+    let instructions = setup["agents_file"]
+    guard instructions["error"].isNull, case .bool(let required) = instructions["exists"],
+          case .string = instructions["content"] else { return nil }
+    var paths: [String]
+    if let guides {
+        paths = guides
+    } else if setup["proposal"].isNull {
+        paths = []
+    } else {
+        guard case .array(let saved) = setup["proposal"]["guidance"] else { return nil }
+        paths = saved.map(\.text)
+        if !required && setup["proposal"].applicationTeamProposal {
+            paths.removeAll { $0 == "AGENTS.md" }
+        }
+    }
+    if required && !paths.contains("AGENTS.md") { paths.insert("AGENTS.md", at: 0) }
+    guard required || !paths.contains("AGENTS.md"), paths.allSatisfy(containedGuidePath),
+          Set(paths).count == paths.count else { return nil }
+    return paths
+}
+
+// A missing selection preserves a saved draft. An explicit empty selection removes optional files.
+func taskTeamProposal(project: J, setup: J, roles: [String: TicketRole], checks: [String], guides: [String]? = nil) -> J? {
     let name = project["display_name"].text.trimmingCharacters(in: .whitespacesAndNewlines)
     let instructions = setup["agents_file"]
-    guard !name.isEmpty, instructions["error"].isNull, instructions.fields["content"] != nil,
+    guard !name.isEmpty, guides != nil || !setup.hasStaleTeamGuides(in: project),
+          let paths = teamGuidePaths(setup, guides: guides), paths.count <= 32,
           let manager = roles["manager"], manager.config.completeProfile, teamCheckIssue(checks) == nil else { return nil }
+
+    let prior = setup["proposal"]
+    if prior.applicationTeamProposal, setup.canCheckTeam, teamCommands(prior["verification"]) == checks,
+       setupRoles.allSatisfy({ TicketRole(setup.selection($0)["profile"]) == roles[$0] }) {
+        var retained = J.object(prior.fields.filter { $0.key != "canonical_migration" })
+        retained["guidance"] = .array(paths.map(J.string))
+        retained["agents_file"]["approved_content"] = instructions["content"]
+        return retained
+    }
 
     var proposal: J = [
         "workflow_storage": "application", "project_name": .string(name), "host_manager": manager.config,
-        "guidance": instructions["exists"].flag ? ["AGENTS.md"] : [],
+        "guidance": .array(paths.map(J.string)),
         "documentation": ["no_change_text": "Explain why documentation stays current when no update is needed."],
         "testing": ["coverage": "moderate"], "observability": ["cmux": "off"],
         "agents_file": ["relative_path": "AGENTS.md", "approved_content": .string(instructions["content"].text)],
@@ -1527,6 +1613,10 @@ func taskTeamProposal(project: J, setup: J, roles: [String: TicketRole], checks:
     }
     for category in checkCategories {
         proposal["verification"][category] = .array((groups[category] ?? []).map(J.string))
+    }
+    if !saved.isNull, teamCommands(saved) == checks {
+        proposal["verification"] = saved
+        if let contracts = prior.fields["verification_contracts"] { proposal["verification_contracts"] = contracts }
     }
     for role in setupRoles.dropFirst() {
         guard let choice = roles[role], choice.config.completeProfile else { return nil }

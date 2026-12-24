@@ -1,11 +1,11 @@
 # Interactive Manager in Watch
 
-1. Open a running TRIP task on the board and choose **Watch**.
+1. Select a running TRIP task in **Queue** or choose **Watch** on the task.
 2. Find the Manager pane. **Terminal** accepts input. **Activity** shows
    output only. Use **Details** to inspect the session.
-3. Click inside the terminal or choose **Take keyboard**. Type a question
+3. Clicking in a pane lets you scroll. Choose **Take keyboard**. Type a question
    or correction and press Return. A follow-up can use provider quota.
-4. Choose **Finish typing** in the same pane before switching agents or
+4. Choose **Finish typing** (⌘.) in the same pane before switching agents or
    going back to the task. The Manager can continue working.
 
 If the connection drops, check the latest output before sending a message
@@ -18,7 +18,7 @@ has the keyboard, release it there first.
 | --- | --- |
 | A question or folder trust prompt inside a terminal | Read the prompt in that pane. Verify the displayed path before trusting it. A separate workspace has its own path. |
 | Antigravity cannot see the task tools | In the AGY terminal, enter `/mcp`, wait for the tools to appear, press Escape to close the panel, then choose **Finish typing**. |
-| An AgentPane permission request | Choose **Review permission** on the task or in the preparation banner. You can also find requests under **More → Sessions → Needs you**. Opening a request leaves the decision to you. |
+| An AgentPane permission request | Choose **Review permission** on the task or in the preparation banner. You can also find requests under **Tasks → Sessions and permissions → Needs you**. Opening a request leaves the decision to you. |
 | A plan or result is ready | Choose **Finish typing** and open the task to review the exact plan or saved changes. |
 
 ## Which Managers accept input?

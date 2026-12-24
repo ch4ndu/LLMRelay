@@ -3068,7 +3068,7 @@ mod tests {
                 .await?
                 .context("missing client handshake")?;
             let hello: Hello = serde_json::from_slice(&frame)?;
-            assert_eq!(hello.declaration.generation, 2);
+            assert_eq!(hello.declaration.generation, 3);
             let mut descriptor = protocol::Descriptor::new("older".into(), ClientKind::HumanCli);
             descriptor.generation = 1;
             write_protocol_response(
@@ -4057,12 +4057,13 @@ mod tests {
         for (first, reason) in [
             (br#"{"kind":"status"}"#.as_slice(), "missing"),
             (br#"{"kind":"hello","generation":1,"client_kind":"human_cli","required_features":[]}"#.as_slice(), "incompatible_generation"),
-            (br#"{"kind":"hello","generation":3,"client_kind":"human_cli","required_features":[]}"#.as_slice(), "incompatible_generation"),
-            (br#"{"kind":"hello","generation":2,"client_kind":"human_cli","required_features":["native_desktop_v1","conversation_v1"]}"#.as_slice(), "missing_required_feature"),
+            (br#"{"kind":"hello","generation":2,"client_kind":"human_cli","required_features":[]}"#.as_slice(), "incompatible_generation"),
+            (br#"{"kind":"hello","generation":4,"client_kind":"human_cli","required_features":[]}"#.as_slice(), "incompatible_generation"),
+            (br#"{"kind":"hello","generation":3,"client_kind":"human_cli","required_features":["native_desktop_v1","conversation_v1"]}"#.as_slice(), "missing_required_feature"),
             (br#"{"kind":"hello","generation":0,"client_kind":"human_cli","required_features":[]}"#.as_slice(), "incompatible_generation"),
-            (br#"{"kind":"hello","generation":2,"client_kind":"browser","required_features":[]}"#.as_slice(), "wrong_client_kind"),
-            (br#"{"kind":"hello","generation":2,"client_kind":"human_cli","required_features":["native_provider_supported"]}"#.as_slice(), "missing_required_feature"),
-            (br#"{"kind":"hello","generation":2,"client_kind":"human_cli","required_features":[],"extra":true}"#.as_slice(), "malformed"),
+            (br#"{"kind":"hello","generation":3,"client_kind":"browser","required_features":[]}"#.as_slice(), "wrong_client_kind"),
+            (br#"{"kind":"hello","generation":3,"client_kind":"human_cli","required_features":["native_provider_supported"]}"#.as_slice(), "missing_required_feature"),
+            (br#"{"kind":"hello","generation":3,"client_kind":"human_cli","required_features":[],"extra":true}"#.as_slice(), "malformed"),
         ] {
             let (server, client) = UnixStream::pair().unwrap();
             let (server_reader, mut server_writer) = server.into_split();
@@ -4113,7 +4114,7 @@ mod tests {
         });
         let (client_reader, mut client_writer) = client.into_split();
         let mut client_reader = BufReader::new(client_reader);
-        let hello = b"{\"kind\":\"hello\",\"generation\":2,\"client_kind\":\"human_cli\",\"required_features\":[\"control_requests_v1\"]}\n";
+        let hello = b"{\"kind\":\"hello\",\"generation\":3,\"client_kind\":\"human_cli\",\"required_features\":[\"control_requests_v1\"]}\n";
         client_writer.write_all(hello).await.unwrap();
         let mut response = Vec::new();
         client_reader
@@ -4256,7 +4257,7 @@ mod tests {
         });
         let (client_reader, mut client_writer) = client.into_split();
         let mut client_reader = BufReader::new(client_reader);
-        client_writer.write_all(b"{\"kind\":\"hello\",\"generation\":2,\"client_kind\":\"attachment\",\"required_features\":[\"attachment_v1\"]}\n").await.unwrap();
+        client_writer.write_all(b"{\"kind\":\"hello\",\"generation\":3,\"client_kind\":\"attachment\",\"required_features\":[\"attachment_v1\"]}\n").await.unwrap();
         let mut descriptor = Vec::new();
         client_reader
             .read_until(b'\n', &mut descriptor)

@@ -2227,11 +2227,16 @@ pub(crate) mod web_operation_tests {
 
     #[tokio::test]
     async fn serve_refuses_other_schema_before_creating_runtime_files() -> Result<()> {
-        for version in [1, 3] {
+        use std::os::unix::fs::DirBuilderExt;
+
+        for version in [1, 2, 4] {
             let root =
                 std::env::temp_dir().join(format!("agentpane-schema-{}", uuid::Uuid::new_v4()));
             let paths = InstancePaths::resolve(Some(root))?;
-            std::fs::create_dir_all(&paths.state)?;
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(&paths.state)?;
             Store::open(&paths.database)?
                 .lock()?
                 .pragma_update(None, "user_version", version)?;
@@ -2239,9 +2244,12 @@ pub(crate) mod web_operation_tests {
             let error = serve(paths.clone(), BackupOptions::default())
                 .await
                 .unwrap_err();
-            assert!(error
-                .to_string()
-                .contains(&format!("unsupported database schema version {version}")));
+            assert!(
+                error
+                    .to_string()
+                    .starts_with(&format!("unsupported database schema version {version};")),
+                "{error:#}"
+            );
             assert_eq!(std::fs::read(&paths.database)?, bytes);
             assert_eq!(std::fs::read_dir(&paths.state)?.count(), 1);
             assert!(!paths.runtime.try_exists()?);
@@ -2529,7 +2537,7 @@ pub(crate) mod web_operation_tests {
         };
         let mut headers = HeaderMap::new();
         headers.insert(protocol::HTTP_HEADER, HeaderValue::from_static(
-            r#"{"generation":2,"client_kind":"browser","required_features":["http_operational_v1"]}"#));
+            r#"{"generation":3,"client_kind":"browser","required_features":["http_operational_v1"]}"#));
         headers.insert(
             header::HOST,
             HeaderValue::from_static("server-boundary.test"),
@@ -3704,7 +3712,7 @@ updated: 2026-01-01T00:00:00Z
         let (root, app, _, _) = server_test_application();
         let (state, mut headers, _shutdown) = browser_state(app);
         headers.insert(HeaderName::from_static(protocol::HTTP_HEADER), HeaderValue::from_static(
-            r#"{"generation":2,"client_kind":"browser","required_features":["http_operational_v1","project_knowledge_v1"]}"#));
+            r#"{"generation":3,"client_kind":"browser","required_features":["http_operational_v1","project_knowledge_v1"]}"#));
         let actor = KnowledgeUserActor {
             user_id: "human_control".into(),
         };
@@ -3898,7 +3906,7 @@ updated: 2026-01-01T00:00:00Z
         );
         let mut headers = headers;
         headers.insert(HeaderName::from_static(protocol::HTTP_HEADER), HeaderValue::from_static(
-            r#"{"generation":2,"client_kind":"browser","required_features":["http_operational_v1","project_knowledge_v1"]}"#));
+            r#"{"generation":3,"client_kind":"browser","required_features":["http_operational_v1","project_knowledge_v1"]}"#));
         let response = api_knowledge_preview(
             State(state.clone()),
             make_request(headers.clone(), " ".repeat(32 * 1024 + 1)),
@@ -4073,7 +4081,7 @@ updated: 2026-01-01T00:00:00Z
         .entity_id;
         let (state, mut headers, _shutdown) = browser_state(app);
         headers.insert(HeaderName::from_static(protocol::HTTP_HEADER), HeaderValue::from_static(
-            r#"{"generation":2,"client_kind":"browser","required_features":["http_operational_v1","project_knowledge_v1"]}"#));
+            r#"{"generation":3,"client_kind":"browser","required_features":["http_operational_v1","project_knowledge_v1"]}"#));
         let store = &state.app.store;
         let operation_id = "revalidate-oversized";
         let draft = serde_json::json!({"kind":"mutate","request":{
@@ -4370,7 +4378,7 @@ updated: 2026-01-01T00:00:00Z
 
         let (state, mut headers, _shutdown) = browser_state(app);
         headers.insert(HeaderName::from_static(protocol::HTTP_HEADER), HeaderValue::from_static(
-            r#"{"generation":2,"client_kind":"browser","required_features":["http_operational_v1","project_knowledge_v1"]}"#));
+            r#"{"generation":3,"client_kind":"browser","required_features":["http_operational_v1","project_knowledge_v1"]}"#));
         let persisted = || {
             state
                 .app
@@ -4508,7 +4516,7 @@ updated: 2026-01-01T00:00:00Z
         let before = snapshot();
         let (state, mut headers, _) = browser_state(app.clone());
         headers.insert(protocol::HTTP_HEADER, HeaderValue::from_static(
-            r#"{"generation":2,"client_kind":"browser","required_features":["http_operational_v1","task_interactions_v1"]}"#,
+            r#"{"generation":3,"client_kind":"browser","required_features":["http_operational_v1","task_interactions_v1"]}"#,
         ));
         let mut sample = crate::domain::PermissionCoverageSample {
             request_id: "preview-request".into(),
@@ -5085,7 +5093,7 @@ updated: 2026-01-01T00:00:00Z
         let (root, app, _, _) = server_test_application();
         let (state, mut headers, _) = browser_state(app);
         headers.insert(protocol::HTTP_HEADER, HeaderValue::from_static(
-            r#"{"generation":2,"client_kind":"browser","required_features":["http_operational_v1"]}"#,
+            r#"{"generation":3,"client_kind":"browser","required_features":["http_operational_v1"]}"#,
         ));
         let command = HumanCommand::RequestRecipeScheduleOccurrenceStop {
             operation_id: "typed-stop".into(),
@@ -5128,7 +5136,7 @@ updated: 2026-01-01T00:00:00Z
             StatusCode::ACCEPTED
         );
         headers.insert(protocol::HTTP_HEADER, HeaderValue::from_str(&serde_json::json!({
-            "generation":2,"client_kind":"browser",
+            "generation":3,"client_kind":"browser",
             "required_features":["http_operational_v1",protocol::SCHEDULE_OCCURRENCE_STOP_INTENT_FEATURE]
         }).to_string()).unwrap());
         assert_eq!(
@@ -5526,7 +5534,7 @@ updated: 2026-01-01T00:00:00Z
             protocol::HTTP_HEADER,
             HeaderValue::from_str(
                 &serde_json::json!({
-                    "generation": 2,
+                    "generation": 3,
                     "client_kind": "browser",
                     "required_features": ["http_operational_v1", protocol::HISTORY_VIEW_FEATURE],
                 })
@@ -5605,7 +5613,7 @@ updated: 2026-01-01T00:00:00Z
             protocol::HTTP_HEADER,
             HeaderValue::from_str(
                 &serde_json::json!({
-                    "generation": 2,
+                    "generation": 3,
                     "client_kind": "browser",
                     "required_features": ["http_operational_v1", protocol::PROVIDER_VALIDATION_FEATURE],
                 })

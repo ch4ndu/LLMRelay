@@ -758,7 +758,7 @@ impl RoleService {
         {
             bail!("prepared replacement no longer matches the exact requested role revision and workspace")
         }
-        crate::trip::current_task_profile_authority_with_bundles(
+        let authority = crate::trip::current_task_profile_authority_with_bundles(
             &transaction,
             &task_id,
             replacement.role,
@@ -823,6 +823,7 @@ impl RoleService {
         {
             let control = crate::coordinator::blocked_manager_change(
                 &transaction,
+                &self.store.compatibility_bundles,
                 attempt,
                 old_generation,
                 operation_id,
@@ -842,7 +843,14 @@ impl RoleService {
             )?;
         }
         let id = uuid::Uuid::new_v4().to_string();
-        transaction.execute("INSERT INTO switch_intents(id,attempt_id,role,old_generation_id,requested_settings_revision,checkpoint_snapshot_id,handoff_json,state,created_at,updated_at,operation_id,expected_task_version,config_json,authority_fence) VALUES(?1,?2,?3,?4,?5,?6,?7,'stopping_old',?8,?8,?9,?10,?11,?12)",params![id,attempt,role,old_generation,settings_revision,snapshot_id,handoff.to_string(),now,operation_id,expected_task_version,config,authority_fence])?;
+        transaction.execute(
+            "INSERT INTO switch_intents(id,attempt_id,role,old_generation_id,requested_settings_revision,
+                checkpoint_snapshot_id,handoff_json,state,created_at,updated_at,operation_id,expected_task_version,
+                config_json,authority_fence,profile_binding_hash)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,'stopping_old',?8,?8,?9,?10,?11,?12,?13)",
+            params![id,attempt,role,old_generation,settings_revision,snapshot_id,handoff.to_string(),now,
+                operation_id,expected_task_version,config,authority_fence,crate::store::json_hash(&authority)?],
+        )?;
         // A corrected, version-checked switch is the only operation that can
         // supersede a rejected or recovery-held old-generation handoff.
         transaction.execute(

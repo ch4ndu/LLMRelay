@@ -1122,7 +1122,14 @@ async fn writer_setup(
                  WHERE s.task_id=?5",
                 params![ATTEMPT, repository.head, now, scope, task],
             )?;
-            crate::workflow::bind_single_agent_run(&transaction, task, ATTEMPT, &scope, &now)?;
+            crate::workflow::bind_single_agent_run(
+                &transaction,
+                &app.store.compatibility_bundles,
+                task,
+                ATTEMPT,
+                &scope,
+                &now,
+            )?;
         } else {
             let preset = crate::domain::SingleAgentPreset::SingleAgent;
             let definition = crate::workflow::ensure_preset_definition(&transaction, preset, &now)?;

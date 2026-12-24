@@ -312,8 +312,13 @@ pub fn apply(
         transaction.commit()?;
         return Ok(result);
     }
-    crate::workflow::project_setup::require_selection(&transaction, project_id, None)
-        .map_err(CheckedOperationRefused::new)?;
+    crate::workflow::project_setup::require_selection(
+        &transaction,
+        project_id,
+        None,
+        &store.compatibility_bundles,
+    )
+    .map_err(CheckedOperationRefused::new)?;
     let task_id = preview.frontmatter["id"].clone();
     if transaction.query_row(
         "SELECT EXISTS(SELECT 1 FROM tasks WHERE id=?1)",

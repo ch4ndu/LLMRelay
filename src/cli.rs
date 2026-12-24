@@ -478,6 +478,25 @@ replan carries saved files and remaining allowances into linked planning and may
 fresh_plan returns to backlog without copying prior files. Queue separately to start."
     )]
     Decide(ProgressionDecision),
+    /// Authorize one potentially paid fresh reviewer for an inspected technical failure.
+    ReplaceReviewer {
+        #[command(flatten)]
+        target: ProgressionTarget,
+        #[arg(long)]
+        attempt: String,
+        #[arg(long)]
+        revision: String,
+        #[arg(long)]
+        failed_request_id: String,
+        #[arg(long, value_parser = ["reviewer_exited_without_result", "delivery_failed"])]
+        reason: String,
+        #[arg(long)]
+        handoff_hash: String,
+        #[arg(long)]
+        consent_hash: String,
+        #[arg(long)]
+        note: String,
+    },
     /// Request a task pause or cancellation at the inspected task version.
     Control {
         #[command(flatten)]
@@ -599,12 +618,23 @@ enum WorkflowCliCommand {
         #[arg(long)]
         admission: String,
     },
-    /// Activate a reviewed provider admission.
+    /// Check an isolated writer locally without starting a model session.
+    ActivateFirstUse {
+        #[arg(long)]
+        project: String,
+        #[arg(long)]
+        admission: String,
+    },
+    /// Activate the exact paid writer check reviewed in state.
     ActivateAdmission {
         #[arg(long)]
         project: String,
         #[arg(long)]
         admission: String,
+        #[arg(long)]
+        probe_task: String,
+        #[arg(long)]
+        attempt: String,
     },
     /// Continues a held writer's retained conversation exactly as the task shows it.
     Resume {
@@ -2769,6 +2799,27 @@ async fn run_progression(args: ProgressionArgs) -> Result<()> {
             return Ok(());
         }
         ProgressionCommand::Decide(decision) => decision.into_command(),
+        ProgressionCommand::ReplaceReviewer {
+            target,
+            attempt,
+            revision,
+            failed_request_id,
+            reason,
+            handoff_hash,
+            consent_hash,
+            note,
+        } => HumanCommand::ReplaceReviewer {
+            operation_id: target.operation_id,
+            task_id: target.task,
+            expected_version: target.expected_version,
+            attempt_id: attempt,
+            revision,
+            failed_request_id,
+            reason: serde_json::from_value(serde_json::Value::String(reason))?,
+            handoff_hash,
+            consent_hash,
+            note,
+        },
         ProgressionCommand::Control { target, action } => HumanCommand::Control {
             operation_id: target.operation_id,
             task_id: target.task,
@@ -2850,13 +2901,25 @@ async fn run_workflow(args: WorkflowArgs) -> Result<()> {
                 admission_id: admission,
             }
         }
-        WorkflowCliCommand::ActivateAdmission { project, admission } => {
-            WorkflowCommand::ActivateProfileAdmission {
+        WorkflowCliCommand::ActivateFirstUse { project, admission } => {
+            WorkflowCommand::ActivateFirstUse {
                 operation_id,
                 project_id: project,
                 admission_id: admission,
             }
         }
+        WorkflowCliCommand::ActivateAdmission {
+            project,
+            admission,
+            probe_task,
+            attempt,
+        } => WorkflowCommand::ActivateProfileAdmission {
+            operation_id,
+            project_id: project,
+            admission_id: admission,
+            probe_task_id: probe_task,
+            attempt_id: attempt,
+        },
         WorkflowCliCommand::Resume {
             task,
             attempt,
@@ -3521,6 +3584,28 @@ mod attach_input_tests {
         Command, PersistentCmuxInputAuthority, RoleArgs, RoleCommand,
     };
     use clap::Parser;
+
+    #[test]
+    fn workflow_cli_requires_the_reviewed_paid_probe() {
+        let parse = |flags: &str| {
+            Cli::try_parse_from(
+                "agentpane workflow activate-admission --project p --admission a"
+                    .split_whitespace()
+                    .chain(flags.split_whitespace()),
+            )
+        };
+        assert!(parse("--attempt run").is_err());
+        assert!(parse("--probe-task test").is_err());
+        let cli = parse("--probe-task test --attempt run").unwrap();
+        let Command::Workflow(args) = cli.command else {
+            panic!("expected workflow")
+        };
+        assert!(matches!(
+            args.command,
+            super::WorkflowCliCommand::ActivateAdmission { probe_task, attempt, .. }
+                if probe_task == "test" && attempt == "run"
+        ));
+    }
 
     #[test]
     fn workflow_cli_preserves_explicit_folder_and_parallel_choices() {

@@ -37,15 +37,22 @@ impl Scope {
         let agents = json_rows(
             db,
             if single {
-                "SELECT json_object('role','single_agent','provider',r.provider,'model',r.model,'effort',r.effort,
-                    'profile',r.profile_hash,'revision',r.id,'config',e.content_hash,'proof',a.proof_hash,
-                    'key',a.capability_key,'version',c.executable_version)
+                "SELECT json_patch(json_object('role','single_agent','provider',r.provider,'model',r.model,'effort',r.effort,
+                    'profile',r.profile_hash,'revision',r.id,'config',e.content_hash,'proof',a.proof_hash,'key',a.capability_key,
+                    'version',CASE WHEN a.first_use_id IS NULL THEN c.executable_version ELSE b.executable_version END),
+                    CASE WHEN b.id IS NULL THEN '{}' ELSE json_object('first_use_id',b.id) END)
              FROM task_workflow_selections s JOIN agent_profile_revisions r ON r.id=s.profile_revision_id
              JOIN execution_config_revisions e ON e.id=s.execution_config_revision_id
              LEFT JOIN profile_admissions a ON a.profile_revision_id=r.id
                 AND a.execution_config_revision_id=e.id AND a.state='activated'
              LEFT JOIN capabilities c ON c.config_hash=a.capability_key AND c.status='supported'
                 AND c.provider=r.provider AND c.mode='single_agent_writer'
+             LEFT JOIN first_use_bindings b ON b.id=a.first_use_id AND b.capability_key=a.capability_key
+                AND b.invalidated_at IS NULL AND b.provider=r.provider AND b.role='single_agent'
+                AND b.profile_hash=r.profile_hash AND b.execution_config_revision_id=e.id
+                AND NOT EXISTS(SELECT 1 FROM capabilities n WHERE n.config_hash=b.capability_key
+                  AND n.provider=b.provider AND n.executable_version=b.executable_version AND n.role=b.role
+                  AND n.mode='single_agent_writer' AND n.status='unsupported')
              WHERE s.task_id=?1"
             } else {
                 "SELECT json_set(rs.config_json,'$.role',rs.role,'$.revision',rs.revision,'$.id',rs.id)

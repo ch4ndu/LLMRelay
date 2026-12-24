@@ -110,8 +110,12 @@ struct WhileAwayButton: View {
     @ObservedObject var model: DesktopModel
     @State private var showing = false
     @State private var marker: AwayMarker?
+    @State private var chosenProject = ""
+    @State private var openedKey = ""
 
-    private var project: J { model.state.row("projects", model.workspaceProjectID) }
+    private var project: J {
+        model.state.row("projects", model.workspaceProjectID.isEmpty ? chosenProject : model.workspaceProjectID)
+    }
     private var key: String {
         guard let identity = model.identity, !project.id.isEmpty else { return "" }
         return model.awayHistory.scope(identity, project)
@@ -121,24 +125,41 @@ struct WhileAwayButton: View {
     private var available: Bool { !key.isEmpty && !model.readOnly && !model.workspaceIndex.restoreHeld }
 
     var body: some View {
-        Button {
-            marker = model.awayHistory.load(key)
-            showing = true
-        } label: {
-            Label(count == 0 ? "While away" : "What changed (\(count))", systemImage: "clock.arrow.circlepath")
-        }.desktopAction(.navigation)
+        Group {
+            if model.workspaceProjectID.isEmpty {
+                Menu("While away") {
+                    ForEach(model.state["projects"].items, id: \.id) { choice in
+                        Button(choice["display_name"].text) {
+                            guard let identity = model.identity, model.state.row("projects", choice.id) == choice else { return }
+                            chosenProject = choice.id
+                            let selectedKey = model.awayHistory.scope(identity, choice)
+                            openedKey = selectedKey
+                            marker = model.awayHistory.load(selectedKey)
+                            showing = true
+                        }
+                    }
+                }.fixedSize().disabled(model.readOnly || model.workspaceIndex.restoreHeld || model.state["projects"].items.isEmpty)
+            } else {
+                Button {
+                    openedKey = key
+                    marker = model.awayHistory.load(key)
+                    showing = true
+                } label: {
+                    Label(count == 0 ? "While away" : "What changed (\(count))", systemImage: "clock.arrow.circlepath")
+                }.desktopAction(.navigation).disabled(!available)
+            }
+        }
         .help("See what changed and which tasks are still open")
-        .disabled(!available)
         .onAppear { marker = model.awayHistory.load(key) }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             marker = model.awayHistory.load(key)
         }
         .onChange(of: key) { value in
-            showing = false
+            if openedKey != value { showing = false }
             marker = model.awayHistory.load(value)
         }
         .sheet(isPresented: $showing) {
-            AwaySummary(model: model, key: key, project: project, marker: $marker, showing: $showing).desktopDialog()
+            AwaySummary(model: model, key: openedKey, project: project, marker: $marker, showing: $showing).desktopDialog()
         }
     }
 }
@@ -153,8 +174,9 @@ private struct AwaySummary: View {
     @State private var error = ""
 
     private var current: Bool {
-        guard let identity = model.identity, model.workspaceProjectID == project.id,
-              !model.readOnly, !model.workspaceIndex.restoreHeld, model.page == .board else { return false }
+        guard let identity = model.identity, !project.id.isEmpty,
+              model.workspaceProjectID == project.id || (model.queueFocus != nil && model.workspaceProjectID.isEmpty),
+              !model.readOnly, !model.workspaceIndex.restoreHeld, model.page == .board || model.queueFocus != nil else { return false }
         return model.awayHistory.scope(identity, model.state.row("projects", project.id)) == key
     }
 
@@ -237,6 +259,7 @@ private struct AwaySummary: View {
             VStack(alignment: .leading, spacing: 4) {
                 Text(verbatim: ticket.task["title"].text).font(.headline).lineLimit(2)
                 Text(verbatim: (added ? "New · " : "") + ticket.awayStatus)
+                Text(verbatim: ticket.runSummary).font(.callout).foregroundColor(studio.muted)
                 if ticket.openWhileAway || ticket.lane == .attention {
                     let progress = ticket.task["progress"]
                     let reason = queueReason ?? progress["waiting_reason"].text
@@ -262,7 +285,11 @@ private struct AwaySummary: View {
                 Button(ticket.column == .review ? "Review result" : "Open task") {
                     guard current else { return }
                     showing = false
-                    model.openBoardTicket(ticket, revision: revision)
+                    if model.queueFocus != nil {
+                        model.openOverview(.inbox, revision: revision, project: project.id, task: ticket.id)
+                    } else {
+                        model.openBoardTicket(ticket, revision: revision)
+                    }
                 }.desktopAction(.navigation).disabled(model.busy)
             }
         }

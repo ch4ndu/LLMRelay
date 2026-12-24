@@ -88,7 +88,7 @@ struct TeamPresetsView: View {
                     Button("New team") { editing = TeamEdit(roles: TeamPreset.recommended) }
                         .desktopAction(.primary).disabled(library.presets == nil)
                 }
-                Text("Reuse a TRIP team on this Mac. Each project has its own access checks and permissions.")
+                Text("Reuse six role assignments on this Mac. Saving a team makes no model requests. Each project checks its own tools and permissions. The first real task can use credits.")
                     .foregroundColor(studio.muted)
                 TripExplanation()
                 if let presets = library.presets {

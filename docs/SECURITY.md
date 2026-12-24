@@ -583,9 +583,43 @@ lineage; active verification and stopped-session resume authority never transfer
 Live qualification must be established independently for the exact effective
 policy before ordinary Main execution is admitted.
 
+## First use in a separate workspace
+
+A local check binds the exact executable, compatibility policy, model,
+effort, role, project and settings to a separate workspace. TRIP checks
+all six choices before implementation. Changes to the configuration,
+permissions or installed files can require a new check. The service
+rechecks the binding at launch and resume. A withdrawal or an explicit
+failure of the matching policy blocks use. An unrelated role's result
+cannot override that decision.
+
+The service records evidence for the current session and transcript.
+For Claude, the session starts and receives its prompt at the workspace
+root. A tool can then work in a subfolder of the same workspace.
+Compacting the conversation preserves the original session. Neither a
+directory change nor compaction establishes a new identity. A different
+session, an outside directory or a conflicting effort level prevents
+confirmation. A rejected session change leaves a record of the conflict
+for that invocation without keeping the rejected prompt.
+
+When you take the keyboard and press Return, the service can match the
+next Claude prompt to the current turn. It records the successful send
+under your keyboard lease without copying the keys into that record.
+Releasing the keyboard keeps that evidence.
+
+Guidance delivered by AgentPane requires a verified stop and one matching
+delivery. An automatic report reminder must also match its reservation.
+If a later report cannot be confirmed, the task waits for review. Earlier
+confirmed work stays in the history.
+
+A first-use result grants no reusable provider pass. Original folder,
+Full access, role permissions and project checks retain their own gates.
+Without enough evidence, inspect the affected task before authorizing
+more work.
+
 ## Local transport compatibility gate
 
-Protocol generation 2 and feature declarations supplement authentication.
+Protocol generation 3 and feature declarations supplement authentication.
 AgentPane uses private local sockets. An incompatible request is refused before
 the service dispatches the operation.
 The control socket admits the OS peer and checks managed-process ancestry before

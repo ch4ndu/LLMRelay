@@ -2001,8 +2001,8 @@ private struct Recipes: View {
                             Text("This preset is no longer available. Create a template with a current preset.")
                         } else if !item["archived"].flag && scope.canAddTask && !scope.canCreate(item) {
                             Text(item["family"] == "trip"
-                                 ? "The saved TRIP team or settings don’t match this project. Edit the template to use the verified team or open Project setup."
-                                 : "The saved agent or settings are unavailable. Edit the template to choose a verified agent or open Project setup.")
+                                 ? "The saved TRIP team or settings don’t match this project. Edit the template to use the project team or open Project setup."
+                                 : "The saved agent or settings are unavailable. Edit the template to choose an enabled agent or open Project setup.")
                                 .foregroundColor(studio.colors.bad)
                             Button("Project setup") { scope.model.openProjectSetup() }.desktopAction(.navigation)
                         }
@@ -2223,7 +2223,7 @@ private struct RecipeEditor: View {
             if config.isNull { return "Choose project settings." }
             if !agentReady { return "Choose an agent checked for these project settings." }
         } else if profile.isEmpty || team.isNull {
-            return "Choose a verified team for this template."
+            return "Choose a team enabled for this project."
         }
         if !missing.isEmpty { return "Remove unavailable checks before saving." }
         if selected.count > 32 { return "Select at most 32 checks." }
@@ -2307,7 +2307,7 @@ private struct RecipeEditor: View {
             }
         }
         if agentReady {
-            StudioBadge("Agent verified for these settings", .success)
+            StudioBadge("Agent enabled for these settings", .success)
         } else if writers.isEmpty || configurations.isEmpty || (!profile.isEmpty && !configuration.isEmpty) {
             Text("Choose a checked agent or update Single agent in Project setup.")
             Button("Project setup", action: openSetup).desktopAction(.navigation)
@@ -2321,7 +2321,7 @@ private struct RecipeEditor: View {
             let saved = scope.profiles
             Text("TRIP team").font(.headline)
             Menu {
-                Button("Use verified project team") { chooseTeam("Project team", current) }
+                Button("Use project team") { chooseTeam("Project team", current) }
                 if !matching.isEmpty {
                     Section("Team presets") {
                         ForEach(matching) { preset in
@@ -2357,10 +2357,10 @@ private struct RecipeEditor: View {
                 Text("Couldn’t read your saved team presets.").foregroundColor(studio.colors.warning)
             }
             if !profile.isEmpty && team.isNull {
-                Text("This team no longer matches the project. Choose “Use verified project team” or recheck the team in Project setup.")
+                Text("This team no longer matches the project. Choose “Use project team” or recheck the team in Project setup.")
                     .foregroundColor(studio.colors.bad)
             } else {
-                Text("Only teams verified for this project are available.")
+                Text("Only teams enabled for this project are available.")
             }
             Button("Project setup", action: openSetup).desktopAction(.navigation)
             if let roles = TeamPreset.choices(team["roles"]) {
@@ -2781,7 +2781,7 @@ private struct DraftSchedules: View {
     @ViewBuilder private func controls(_ item: J) -> some View {
         if scope.canAddTask && item.draftSchedule && !item["archived"].flag && !eligible(item) && item.savedTimes != nil {
             if item["recipe_family"] == "trip" && item["recipe_archived"] == false {
-                Text("Update the template to use this project’s verified TRIP team. Then edit this schedule and choose the updated version.")
+                Text("Update the template to use this project’s TRIP team. Then edit this schedule and choose the updated version.")
                     .foregroundColor(studio.colors.bad)
                 Button("Project setup") { scope.model.openProjectSetup() }.desktopAction(.navigation)
             } else if item["recipe_archived"].flag {

@@ -55,11 +55,11 @@ struct CompatibilityUpdates: View {
                 })).disabled(controlsDisabled)
             }
             if case .bool = status["local_checks"] {
-                Toggle("Test new tool versions on this Mac", isOn: Binding(get: { status["local_checks"].flag }, set: { value in
+                Toggle("Run free compatibility checks on this Mac", isOn: Binding(get: { status["local_checks"].flag }, set: { value in
                     run(DesktopRequest(path: "/api/compatibility/settings",
                                        body: ["automatic": status["automatic"], "local_checks": .bool(value)]))
                 })).disabled(controlsDisabled)
-                Text("Free checks use temporary files and make no model requests.")
+                Text("Free checks use temporary files and make no model requests. Unlisted versions need maintainer review.")
                     .font(.callout).foregroundColor(studio.muted)
             }
             if !error.isEmpty { Label(error, systemImage: "exclamationmark.triangle").foregroundColor(studio.colors.bad) }
@@ -275,8 +275,8 @@ enum UpgradePreview {
             return "No verified version list available."
         }
         return list.contains(.string(version))
-            ? "Compatible version."
-            : "Not checked yet. AgentPane can test the installed version on this Mac."
+            ? "Listed version. Check the installation in AI tools."
+            : "Unlisted version. Ask a maintainer to review it."
     }
 
     static func advice(_ version: String, installation: J) -> String {
@@ -293,12 +293,12 @@ enum UpgradePreview {
             (writer.contains(current) && !writer.contains(proposed))
         if losesMode { return "Keep your current tool until active tasks finish. Some features need another check after updating." }
         if !trip.contains(proposed) && !writer.contains(proposed) {
-            return "This release needs local checks for both coding modes."
+            return "This release is unlisted for both coding modes."
         }
         if trip.contains(proposed) != writer.contains(proposed) {
-            return "One coding mode needs a local check after updating."
+            return "This release is listed for only one coding mode."
         }
-        return "Both coding modes are compatible."
+        return "Listed for both coding modes. Check your settings again after updating."
     }
 
     static func projects(_ state: J, provider: String) -> [Project] {

@@ -52,6 +52,7 @@ pub(crate) fn admission(db: &Connection, bundles: &BundleSet, task: &str) -> Res
         UNAVAILABLE
     );
     let proof: Value = serde_json::from_str(&proof)?;
+    providers::require_recorded_profile(bundles, &proof["native_identity"])?;
     let native: SingleAgentNativeIdentity =
         serde_json::from_value(proof["native_identity"].clone())?;
     ensure!(

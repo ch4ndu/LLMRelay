@@ -131,7 +131,7 @@ pub(crate) fn has_capacity(db: &Connection, attempt: &str, count: i64) -> Result
 
 pub(crate) fn repair_available(db: &Connection, attempt: &str) -> Result<bool> {
     let available: bool = db.query_row(
-        "SELECT (SELECT COUNT(*) FROM trip_repair_cycles WHERE task_id=a.task_id)
+        "SELECT (SELECT COUNT(*) FROM trip_counted_repairs WHERE task_id=a.task_id)
              < 1+COALESCE(l.extra_repairs,0)
          FROM attempts a LEFT JOIN trip_review_limits l ON l.task_id=a.task_id WHERE a.id=?1",
         [attempt],
@@ -151,7 +151,7 @@ pub(crate) fn cycles(db: &Connection, task: &str) -> Result<Vec<Value>> {
             'final_request_id',final_request_id,
             'closed_reason',closed_reason,'reviewer_generation_id',reviewer_generation_id,
             'reviewer_session_id',reviewer_session_id,'reviewer_settings_revision',reviewer_settings_revision)
-         FROM trip_repair_cycles WHERE task_id=?1 ORDER BY created_at,cycle", task)
+         FROM trip_counted_repairs WHERE task_id=?1 ORDER BY created_at,cycle", task)
 }
 
 // A delivered request may be retired only after its exact session has
@@ -255,8 +255,9 @@ fn review_history(db: &Connection, task: &str) -> Result<Vec<Value>> {
             'candidate_hash',r.candidate_hash,'delivery_state',r.delivery_state,'verdict',r.verdict,
             'spent_at',r.budget_spent_at,'cycle',f.cycle,'session_id',r.session_id,
             'generation_id',r.role_generation_id,'revision',r.settings_revision,
+            'replacement_of',r.replacement_of,'closed_reason',f.closed_reason,
             'epoch',CASE
-              WHEN f.review_request_id IS NOT NULL THEN (
+              WHEN f.review_request_id IS NOT NULL AND r.replacement_of IS NULL THEN (
                 SELECT i.transcript_epoch FROM trip_review_resumes m
                 JOIN resume_invocations i ON i.id=m.invocation_id AND i.session_id=r.session_id
                 WHERE m.request_id=r.id AND m.dedicated=1 AND i.state NOT LIKE 'proven_nondelivery%'
@@ -273,7 +274,11 @@ fn review_history(db: &Connection, task: &str) -> Result<Vec<Value>> {
     )
 }
 
-pub(crate) fn projection(db: &Connection, attempt: &str) -> Result<Value> {
+pub(crate) fn projection(
+    db: &Connection,
+    attempt: &str,
+    bundles: &crate::provider_compatibility::BundleSet,
+) -> Result<Value> {
     if !installed(db)?
         || !db.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='trip_review_resumes')",
@@ -442,6 +447,16 @@ pub(crate) fn projection(db: &Connection, attempt: &str) -> Result<Value> {
     }
     view["prospective_acceptance_outcome"] = json!(prospective_acceptance_outcome(&view));
     view["actions"] = actions(&view);
+    if let Some(offer) = crate::review::replacement::offer(db, bundles, &view)? {
+        let actions = view["actions"]
+            .as_array_mut()
+            .context("Missing progression actions")?;
+        actions.push(json!({
+            "action":"replace_reviewer", "gate":offer.gate(),
+            "potential_paid_work":"One new independent review delivery",
+            "replacement":offer,
+        }));
+    }
     view["revision"] = json!(json_hash(&view)?);
     Ok(view)
 }
@@ -450,6 +465,7 @@ pub(crate) fn projection(db: &Connection, attempt: &str) -> Result<Value> {
 /// authorization and verdict consumption share the caller's transaction.
 pub(crate) fn prepare_correction(
     db: &Connection,
+    bundles: &crate::provider_compatibility::BundleSet,
     attempt: &str,
     kind: &str,
     verdict: &str,
@@ -457,12 +473,20 @@ pub(crate) fn prepare_correction(
     result: &str,
     now: &str,
 ) -> Result<bool> {
+    crate::review::replacement::require_independent_reviewer(db, bundles, attempt, kind, request)?;
     if verdict == "approved" {
         return Ok(false);
     }
     if kind == "final" {
         return Ok(verdict == "request_changes"
-            && !crate::review::try_begin_normal_final_repair(db, attempt, request, result, now)?);
+            && !crate::review::try_begin_normal_final_repair(
+                db,
+                Some(bundles),
+                attempt,
+                request,
+                result,
+                now,
+            )?);
     }
     ordinary_correction_held(db, attempt, kind)
 }
@@ -615,6 +639,13 @@ fn actions(v: &Value) -> Value {
     }
     if saved {
         let same = review["candidate_hash"] == candidate["manifest_hash"];
+        let retired = same
+            && review["delivery_state"] == "abandoned"
+            && review["verdict"].is_null()
+            && v["review_history"].as_array().is_some_and(|rows| {
+                rows.iter()
+                    .any(|r| r["id"] == review["id"] && r["spent_at"].is_string())
+            });
         let rejected = same
             && matches!(
                 review["verdict"].as_str(),
@@ -631,7 +662,9 @@ fn actions(v: &Value) -> Value {
                 || phase == "implementation"
                 || (phase == "needs_input" && same && review["kind"] == "code"))
         {
-            offer("review", "code_review", "code reviewer");
+            if !(retired && review["kind"] == "code") {
+                offer("review", "code_review", "code reviewer");
+            }
             offer("waive", "code_review", "checks and final review");
             if rejected && review["kind"] == "code" && review["result_id"].is_string() {
                 offer("repair", "code_review", "implementation and code review");
@@ -646,7 +679,9 @@ fn actions(v: &Value) -> Value {
         }
         if phase == "final_review" || (same && review["kind"] == "final" && phase == "needs_input")
         {
-            offer("review", "final_review", "fresh final reviewer");
+            if !(retired && review["kind"] == "final") {
+                offer("review", "final_review", "fresh final reviewer");
+            }
             offer("waive", "final_review", "none, human acceptance remains");
         }
         if (rejected && review["kind"] == "final" && phase == "needs_input")
@@ -824,7 +859,7 @@ fn main_baseline(
     Ok(baseline)
 }
 
-fn checked_source(
+pub(crate) fn checked_source(
     db: &Connection,
     v: &Value,
     artifacts: &Path,
@@ -1132,6 +1167,7 @@ fn reopen_recheck(
 
 fn advance(
     tx: &Transaction<'_>,
+    bundles: &crate::provider_compatibility::BundleSet,
     v: &Value,
     action: &str,
     gate: &str,
@@ -1207,6 +1243,7 @@ fn advance(
                 )?;
                 if !crate::review::try_begin_normal_final_repair(
                     tx,
+                    Some(bundles),
                     attempt,
                     request,
                     review["result_id"]
@@ -1220,7 +1257,7 @@ fn advance(
                 }
             }
             if let crate::review::RecheckBinding::Held(reason) =
-                crate::review::final_repair_code_review_binding(tx, attempt, None)?
+                crate::review::final_repair_code_review_binding(tx, Some(bundles), attempt, None)?
             {
                 bail!("Resolve the retained reviewer binding first. {reason}")
             }
@@ -1266,8 +1303,75 @@ fn advance(
     Ok(())
 }
 
+pub(super) fn replace_reviewer(
+    tx: &Transaction<'_>,
+    bundles: &crate::provider_compatibility::BundleSet,
+    command: &HumanCommand,
+    artifacts: &Path,
+    now: &str,
+) -> Result<OperationResult> {
+    let HumanCommand::ReplaceReviewer {
+        operation_id,
+        task_id,
+        attempt_id,
+        expected_version,
+        revision,
+        failed_request_id,
+        reason,
+        handoff_hash,
+        consent_hash,
+        note,
+    } = command
+    else {
+        bail!("Expected a reviewer replacement.")
+    };
+    if note.trim().is_empty()
+        || note.len() > 4096
+        || note.contains('\0')
+        || operation_id.len() > 128
+        || failed_request_id.len() > 128
+        || revision.len() != 64
+        || handoff_hash.len() != 64
+        || consent_hash.len() != 64
+    {
+        bail!("Use the inspected replacement and include a reason of 1 to 4096 bytes.")
+    }
+    task_version(tx, task_id, *expected_version)?;
+    let view = projection(tx, attempt_id, bundles)?;
+    let action = view["actions"]
+        .as_array()
+        .and_then(|items| {
+            items
+                .iter()
+                .find(|item| item["action"] == "replace_reviewer")
+        })
+        .context("A fresh reviewer is unavailable. Refresh the task.")?;
+    let offer: crate::review::replacement::Offer =
+        serde_json::from_value(action["replacement"].clone())?;
+    if view["task_id"] != task_id.as_str()
+        || view["revision"] != revision.as_str()
+        || offer.failed_request_id != *failed_request_id
+        || offer.reason != *reason
+        || offer.handoff_hash != *handoff_hash
+        || offer.consent_hash != *consent_hash
+    {
+        bail!("The failed request or its handoff changed. Review the current replacement.")
+    }
+    checked_source(tx, &view, artifacts, false)?;
+    let request_id = crate::review::replacement::reserve(tx, &offer, operation_id, now)?;
+    bump_task(tx, task_id, *expected_version, now)?;
+    let effect = crate::review::replacement::ReplacementReceipt {
+        version: 1,
+        outcome: "reviewer_replacement_reserved",
+        request_id,
+        replacement: offer,
+    };
+    record_decision(tx, command, &view, serde_json::to_value(effect)?, now)
+}
+
 pub(super) fn apply(
     tx: &Transaction<'_>,
+    bundles: &crate::provider_compatibility::BundleSet,
     command: &HumanCommand,
     runtime: Option<&crate::trip::CapabilityRuntime>,
     artifacts: Option<&Path>,
@@ -1303,7 +1407,7 @@ pub(super) fn apply(
         bail!("Check the decision scope and include a reason of 1 to 4096 bytes.")
     }
     task_version(tx, task_id, *expected_version)?;
-    let view = projection(tx, attempt_id)?;
+    let view = projection(tx, attempt_id, bundles)?;
     if view["task_id"].as_str() != Some(task_id.as_str())
         || view["revision"].as_str() != Some(revision.as_str())
         || !view["actions"].as_array().is_some_and(|items| {
@@ -1477,7 +1581,7 @@ pub(super) fn apply(
             json!({"outcome":"queue_required_without_file_carryover"})
         }
         "review" | "waive" | "repair" => {
-            advance(tx, &view, action, gate, operation_id, now)?;
+            advance(tx, bundles, &view, action, gate, operation_id, now)?;
             json!({"outcome":action})
         }
         "grant" | "until_approved" | "set_cap" | "revoke" => {
@@ -1509,17 +1613,49 @@ fn record_decision(
     effect: Value,
     now: &str,
 ) -> Result<OperationResult> {
-    let HumanCommand::Progression {
-        operation_id,
-        task_id,
-        attempt_id,
-        action,
-        gate,
-        expected_version,
-        ..
-    } = command
-    else {
-        bail!("Missing human decision.")
+    let (operation_id, task_id, attempt_id, action, gate, expected_version) = match command {
+        HumanCommand::Progression {
+            operation_id,
+            task_id,
+            attempt_id,
+            action,
+            gate,
+            expected_version,
+            ..
+        } => (
+            operation_id,
+            task_id,
+            attempt_id,
+            action.as_str(),
+            gate.as_str(),
+            expected_version,
+        ),
+        HumanCommand::ReplaceReviewer {
+            operation_id,
+            task_id,
+            attempt_id,
+            expected_version,
+            ..
+        } => {
+            let gate = view["actions"]
+                .as_array()
+                .and_then(|items| {
+                    items
+                        .iter()
+                        .find(|item| item["action"] == "replace_reviewer")
+                })
+                .and_then(|action| action["gate"].as_str())
+                .context("Missing reviewer replacement gate")?;
+            (
+                operation_id,
+                task_id,
+                attempt_id,
+                "replace_reviewer",
+                gate,
+                expected_version,
+            )
+        }
+        _ => bail!("Missing human decision."),
     };
     let detail = json!({"decision":command,"actor":"human_control","at":now,
         "policy":view["workflow_version"],"policy_hash":view["workflow_hash"],
@@ -1820,7 +1956,8 @@ mod tests {
             pending_explorer(&db, "attempt")?,
             Some(("rescue".into(), None))
         );
-        assert_eq!(projection(&db, "attempt")?["explorer"], "rescue");
+        let bundles = crate::provider_compatibility::BundleSet::embedded();
+        assert_eq!(projection(&db, "attempt", &bundles)?["explorer"], "rescue");
         assert!(crate::store::require_restart_role_authority(
             &db,
             "attempt",

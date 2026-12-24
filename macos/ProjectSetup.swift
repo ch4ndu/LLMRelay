@@ -67,6 +67,7 @@ struct ProjectSetupWizard: View {
     @State private var profile = ""
     @State private var restored = false
     @State private var choseWriter = false
+    @State private var paidTests = false
 
     private var draftKey: String {
         ProjectSetupDraft.key(project: model.project, identity: model.identity)
@@ -165,7 +166,7 @@ struct ProjectSetupWizard: View {
         VStack(alignment: .leading, spacing: studio.gap) {
             SetupStep(number: 1, single: single, title: "How do you want to work?",
                       summary: "Set up one workflow now. You can add the other later.")
-            StudioBadge("We’ll ask before using your AI accounts’ allowance", .pending)
+            StudioBadge("Local checks are free · Paid tests need approval", .neutral)
             HStack(alignment: .top, spacing: studio.gap) {
                 option(true, icon: "person", title: "Single agent",
                        detail: "One agent edits a separate copy. You review the changes. Good for small fixes.")
@@ -210,11 +211,11 @@ struct ProjectSetupWizard: View {
                 Button(single ? "Choose an agent" : "Choose a team") { step = .assignment }
                     .desktopAction(.primary).disabled(blocked)
             case .assignment:
-                Button(single ? "Review agent check" : "Review team check") {
+                Button(paidTests ? "Review paid tests" : "Continue with local checks") {
                     guard !archived else { return }
                     draft.save(draftKey)
                     model.beginProjectSetup(roles: single ? [:] : team, writer: single ? writer : nil,
-                                            profile: single ? profile : "")
+                                            profile: single ? profile : "", paidTests: paidTests)
                 }.desktopAction(.primary).disabled(blocked || missing != nil)
             }
         }
@@ -242,6 +243,7 @@ struct ProjectSetupWizard: View {
     private func select(_ one: Bool) {
         guard !archived else { return }
         single = one
+        paidTests = false
         if one {
             if !choseWriter, let first = agents.first {
                 profile = first["current_revision"].id
@@ -258,8 +260,18 @@ struct ProjectSetupWizard: View {
     private var connection: some View {
         Group {
             SetupStep(number: 3, single: single, title: single ? "Choose your agent" : "Choose your team",
-                      summary: single ? "We’ll check whether the agent can edit a separate copy." :
-                        "Each role needs to respond before the team can work on a task.")
+                      summary: single ? "Check the selected agent and its permissions for a separate workspace." :
+                        "Check all six roles. Choose at least one project test before saving the team.")
+            VStack(alignment: .leading, spacing: 6) {
+                Label("Local checks are free", systemImage: "desktopcomputer").font(.headline)
+                Text("For eligible tools, setup sends no model requests. The first real task can use provider credits. Work pauses if a required result can’t be confirmed.")
+                Toggle("Review separate paid tests for these settings", isOn: $paidTests)
+                if paidTests && single {
+                    Text("Review a pending check for the selected agent. Enabling a matching result won’t run another test. A new test needs separate approval and can use several paid requests.")
+                } else if paidTests {
+                    Text("Only compatible tools can run these tests. You’ll review the exact agents and possible charges before any test starts. Tests can use several model requests.")
+                }
+            }.fixedSize(horizontal: false, vertical: true)
             assignment.studioCard()
             StudioDisclosure("Check available tools") {
                 InlineSetupTools(model: model)
@@ -302,10 +314,24 @@ struct ProjectSetupWizard: View {
     private var ready: some View {
         VStack(alignment: .leading, spacing: studio.gap) {
             Label("Ready to add tasks", systemImage: "checkmark.circle.fill").font(studio.title).foregroundColor(studio.colors.good)
-            Text("\(execution.enabledWorkflows) · Verified for a separate workspace")
+            Text("\(execution.enabledWorkflows) · Separate workspace")
+            if execution.singleAgentReady {
+                let local = execution.readyWriters.contains {
+                    execution.localWriter(profile: $0["profile_revision_id"].text, configuration: $0["execution_config_revision_id"].text) != nil
+                }
+                Text(local ? "Single agent · Local checks saved. Review the selected agent in History." :
+                     "Single agent · Agent enabled. Access is checked again before work starts.")
+            }
+            if execution.tripReady {
+                let active = model.state.activeTripSetup(for: model.project)
+                let local = setupRoles.filter { active.locallyCheckedRole($0) }
+                Text(local.isEmpty ? "TRIP · Team saved. Each role is checked before use." :
+                     "TRIP · Local checks saved for " + local.map { $0.roleTitle }.joined(separator: ", ") + ".")
+            }
+            Text("Real work can use provider credits. A local check leaves the first task result unconfirmed.")
             Text(pending && execution.tripReady
-                 ? "New tasks still use the verified team while you review its replacement."
-                 : "Only verified options appear on new tasks. Original folder access needs its own check.")
+                 ? "New tasks still use the active team while you review its replacement."
+                 : "Original folder access needs its own check.")
                 .foregroundColor(studio.muted)
             HStack {
                 Button(execution.singleAgentReady ? "Manage Single agent" : "Set up Single agent") { select(true) }
@@ -355,18 +381,20 @@ struct ProjectSetupProgress: View {
     }
     private var title: String {
         if run.blocked { return "Setup paused" }
-        if run.choosingChecks { return "What should pass before review?" }
-        if run.checkingAccess { return "Verify work access" }
+        if run.choosingChecks { return "Tests and project instructions" }
+        if run.checkingAccess { return "Check work access" }
         return run.singleAgent ? "Checking the connection" : "Checking your team"
     }
     private var summary: String {
         if run.blocked { return "Review the issue below. Check History for saved results before trying again." }
         if run.choosingChecks {
+            if !run.savedChecks.isEmpty { return "Keep the saved tests and review which instructions to share with agents." }
             return run.singleAgent ? "Choose an optional test to help you review changes." :
                 "Choose at least one project test. The Manager uses these checks to plan how to verify the work."
         }
         if run.checkingAccess {
-            return "Verify access for future tasks in a separate copy. Your original folder stays unchanged."
+            return run.paidTests ? "Review paid tests before they start. Your original folder stays unchanged." :
+                "Check permissions locally for a separate workspace. Real work can use credits later."
         }
         return "You can keep browsing. Return here to review requests or follow the active session in Watch."
     }
@@ -384,9 +412,16 @@ struct ProjectSetupProgress: View {
                             if !run.singleAgent { roleProgress(now: clock.date) }
                         }
                         if run.blocked {
-                            Button("View history") {
-                                model.stopPreparation()
-                                model.projectSetupPanel = "History"
+                            HStack {
+                                Button("Review settings") { model.stopPreparation() }
+                                Button("AI tools") {
+                                    model.stopPreparation()
+                                    model.openProviders(.overview)
+                                }
+                                Button("View history") {
+                                    model.stopPreparation()
+                                    model.projectSetupPanel = "History"
+                                }
                             }.desktopAction(.navigation)
                         }
                     }.padding(2)
@@ -401,17 +436,19 @@ struct ProjectSetupProgress: View {
         let verifier = run.verifierProgress(model, now: now)
         let prompt = active.flatMap { preparationPrompt($0, now: now) }
         let access = model.teamAccess(model.project)
+        let local = Set(setupRoles.filter { setup.locallyCheckedRole($0) &&
+            TicketRole(setup.selection($0)["profile"]) == run.projectRoles[$0] })
         let verified = Set(setupRoles.filter { key in
-            if run.waitingRole == key { return false }
+            if run.waitingRole == key || local.contains(key) { return false }
             if run.checkingAccess { return access.saved && !access.missing.contains(key) }
             return !setup.receipt(key).isNull && TicketRole(setup.selection(key)["profile"]) == run.projectRoles[key]
         })
         let current = run.waitingRole
         return VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Text(run.checkingAccess ? "Work access" : "Team responses").font(.headline)
+                Text(run.checkingAccess ? "Work access" : "Team checks").font(.headline)
                 Spacer()
-                Text("\(verified.count) of \(setupRoles.count) verified")
+                Text("\(local.count) local · \(verified.count) with test results")
             }
             ForEach(setupRoles, id: \.self) { key in
                 HStack(spacing: 10) {
@@ -442,8 +479,10 @@ struct ProjectSetupProgress: View {
                             } else {
                                 Text("Running")
                             }
+                        } else if local.contains(key) {
+                            Label("Local check", systemImage: "desktopcomputer")
                         } else if verified.contains(key) {
-                            Label(run.reusedRoles.contains(key) ? "Reused" : "Verified", systemImage: "checkmark.circle")
+                            Label(run.reusedRoles.contains(key) ? "Reused" : "Result saved", systemImage: "checkmark.circle")
                                 .foregroundColor(studio.colors.good)
                         } else {
                             Text("Waiting").foregroundColor(studio.muted)
@@ -461,9 +500,17 @@ private struct ProjectSetupTests: View {
     @ObservedObject var run: TaskPreparation
     @State private var approved = ""
 
-    private var skip: Bool { run.singleAgent && run.commands.isEmpty }
+    private var skip: Bool { run.singleAgent && run.savedChecks.isEmpty && run.commands.isEmpty }
     private var issue: String? {
         if !run.current(model) { return "The project changed. Stop setup and review your choices." }
+        if model.pending != nil { return "Check the saved request before continuing." }
+        if !model.storageAvailable { return "Restore access to saved requests before continuing." }
+        if !run.staleGuides.isEmpty {
+            if run.singleAgent { return "Remove files from the earlier commit. Browse the current commit to add them again." }
+            return "Remove the marked files. To use them again, preview and add them from the current commit."
+        }
+        if run.guidePaths.count > 32 { return "Keep up to 32 project instructions." }
+        if !run.savedChecks.isEmpty { return run.singleAgent ? nil : teamCheckIssue(run.savedChecks) }
         if skip { return nil }
         if let error = teamCheckIssue(run.commands) { return error }
         if run.singleAgent && (run.commands.count > 32 || run.commands.contains { $0.utf8.count > 4096 }) {
@@ -476,30 +523,94 @@ private struct ProjectSetupTests: View {
         VStack(alignment: .leading, spacing: 12) {
             ScrollView {
                 VStack(alignment: .leading, spacing: studio.gap) {
-                    Label("Suggested tests", systemImage: "checklist").font(.title3.bold())
-                    ProjectTestSuggestions(model: model, managerCommands: run.suggestedChecks, text: $run.checkText)
-                    Text("Test commands").font(.headline)
-                    Text("Enter one per line. Tests run from the root of the task workspace. Leave out passwords and tokens.")
-                    TextEditor(text: $run.checkText).font(.body.monospaced()).frame(height: 88)
-                        .border(studio.border).accessibilityLabel("Project test commands")
-                        .onChange(of: run.checkText) { _ in approved = "" }
-                    Toggle("Use these exact commands", isOn: Binding(
-                        get: { !approved.isEmpty && approved == run.checkText },
-                        set: { approved = $0 ? run.checkText : "" }
-                    )).disabled(run.commands.isEmpty)
-                    Text("Saving won’t run these commands. Running a test later lets project code run on your Mac.")
-                        .foregroundColor(studio.muted).fixedSize(horizontal: false, vertical: true)
+                    instructions
+                    Divider()
+                    if run.savedChecks.isEmpty {
+                        tests
+                    } else {
+                        Label("Saved tests · Unchanged", systemImage: "checklist").font(.headline)
+                        ForEach(run.savedChecks.indices, id: \.self) { index in
+                            Text(verbatim: run.savedChecks[index]).font(.body.monospaced()).textSelection(.enabled)
+                        }
+                    }
                 }.studioCard().padding(2)
             }
             if let issue { Text(issue).foregroundColor(studio.colors.bad) }
             HStack {
                 Button("Stop setup") { model.stopPreparation() }.desktopAction(.secondary)
                 Spacer()
-                Button(skip ? "Continue without a test" : "Save and continue") {
+                Button(skip ? "Continue without a test" : "Continue") {
                     guard issue == nil, model.preparation === run else { return }
                     run.useChecks(model)
                 }.desktopAction(.primary).disabled(issue != nil || model.busy || model.confirmation != nil)
             }
+        }
+    }
+
+    private var instructions: some View {
+        VStack(alignment: .leading, spacing: studio.gap) {
+            Label("Project instructions", systemImage: "book").font(.title3.bold())
+            Text(run.requiresAgentsFile
+                 ? "TRIP requires the project’s existing AGENTS.md. Additional files are optional."
+                 : "Optional. Choose files to share with agents or leave this list empty.")
+                .fixedSize(horizontal: false, vertical: true)
+            if !run.singleAgent && run.current(model) {
+                let setup = run.scope(in: model.state).reviewedSetup
+                if let change = setup.rootGuideChange {
+                    Label(change, systemImage: "doc.text").foregroundColor(studio.colors.warning)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                if run.requiresAgentsFile {
+                    let text = setup["agents_file"]["content"].text
+                    Text("Current root AGENTS.md").font(.headline)
+                    Text(verbatim: text.isEmpty ? "(Empty file)" : text)
+                        .font(.body.monospaced()).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                } else if setup.rootGuideChange != nil {
+                    StudioDisclosure("Previously approved AGENTS.md") {
+                        Text(verbatim: setup["proposal"]["agents_file"]["approved_content"].text)
+                            .font(.body.monospaced()).textSelection(.enabled)
+                    }
+                }
+            }
+            ForEach(run.guidePaths, id: \.self) { path in
+                HStack {
+                    Text(verbatim: path).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                    Spacer()
+                    if run.requiresAgentsFile && path == "AGENTS.md" {
+                        Label("Required", systemImage: "lock")
+                    } else {
+                        if run.staleGuides.contains(path) {
+                            Text(run.singleAgent ? "Earlier commit" : "Commit unconfirmed").foregroundColor(studio.colors.warning)
+                        }
+                        Button("Remove") { run.updateGuides(run.guidePaths.filter { $0 != path }, in: model) }
+                            .desktopAction(.secondary).accessibilityLabel("Remove " + path)
+                            .disabled(!run.current(model) || model.busy || model.pending != nil || model.confirmation != nil)
+                    }
+                }
+            }
+            if run.current(model) {
+                GuideChooser(project: model.project, paths: Binding(
+                    get: { run.guidePaths }, set: { run.updateGuides($0, in: model) }
+                ), model: model, trip: !run.singleAgent)
+            }
+        }
+    }
+
+    private var tests: some View {
+        VStack(alignment: .leading, spacing: studio.gap) {
+            Label("Suggested tests", systemImage: "checklist").font(.title3.bold())
+            ProjectTestSuggestions(model: model, managerCommands: run.suggestedChecks, text: $run.checkText, offersGuidePreview: false)
+            Text("Test commands").font(.headline)
+            Text("Enter one per line. Tests run from the root of the task workspace. Leave out passwords and tokens.")
+            TextEditor(text: $run.checkText).font(.body.monospaced()).frame(height: 88)
+                .border(studio.border).accessibilityLabel("Project test commands")
+                .onChange(of: run.checkText) { _ in approved = "" }
+            Toggle("Use these exact commands", isOn: Binding(
+                get: { !approved.isEmpty && approved == run.checkText },
+                set: { approved = $0 ? run.checkText : "" }
+            )).disabled(run.commands.isEmpty)
+            Text("Saving won’t run these commands. Running a test later lets project code run on your Mac.")
+                .foregroundColor(studio.muted).fixedSize(horizontal: false, vertical: true)
         }
     }
 }
@@ -509,6 +620,7 @@ struct ProjectTestSuggestions: View {
     @ObservedObject var model: DesktopModel
     let managerCommands: [String]
     @Binding var text: String
+    var offersGuidePreview = true
     @State private var suggestions: [J] = []
     @State private var loading = true
     @State private var issue = ""
@@ -531,7 +643,9 @@ struct ProjectTestSuggestions: View {
                 Text("No suggested tests. Look in the project’s README or ask a teammate which command to use.")
             }
             if !issue.isEmpty { Text(issue).foregroundColor(studio.colors.warning) }
-            GuideChooser(project: model.project, paths: .constant(""), model: model, previewOnly: true)
+            if offersGuidePreview {
+                GuideChooser(project: model.project, paths: .constant([]), model: model, previewOnly: true)
+            }
             ForEach(Array(rows.enumerated()), id: \.offset) { _, item in
                 let command = item["command"].text
                 let included = text.components(separatedBy: .newlines).contains(command)

@@ -118,7 +118,7 @@ struct SessionHandle {
     group_leader: ProcessGenerationAnchor,
     child: Mutex<Box<dyn portable_pty::Child + Send + Sync>>,
     input: Mutex<Box<dyn Write + Send>>,
-    io_boundary: Mutex<()>,
+    io_boundary: Mutex<KeyboardStream>,
     known_members: Mutex<HashMap<u32, String>>,
     first_stop_requested_at: Mutex<Option<std::time::Instant>>,
     codex_helper_image: Option<Mutex<Option<ExecutableFingerprint>>>,
@@ -128,6 +128,42 @@ struct SessionHandle {
     agy_turn: Mutex<Option<crate::providers::agy_launch::RoleSession>>,
     reader_pending: Arc<AtomicBool>,
     _master: Mutex<Option<Box<dyn MasterPty + Send>>>,
+}
+
+// Bracketed paste markers can straddle reads on the same PTY. Retain only
+// control state for this invocation, never the operator's input.
+#[derive(Clone, Copy, Default)]
+struct KeyboardStream {
+    pasting: bool,
+    matched: usize,
+    uncertain: bool,
+}
+
+impl KeyboardStream {
+    fn has_submission(&mut self, bytes: &[u8]) -> bool {
+        if self.uncertain {
+            return false;
+        }
+        let mut submitted = false;
+        for &byte in bytes {
+            let marker = if self.pasting {
+                b"\x1b[201~"
+            } else {
+                b"\x1b[200~"
+            };
+            if marker.get(self.matched) == Some(&byte) {
+                self.matched += 1;
+                if self.matched == marker.len() {
+                    self.pasting = !self.pasting;
+                    self.matched = 0;
+                }
+            } else {
+                self.matched = usize::from(byte == 0x1b);
+                submitted |= !self.pasting && matches!(byte, b'\r' | b'\n');
+            }
+        }
+        submitted
+    }
 }
 
 struct ReaderPending(Arc<AtomicBool>);
@@ -1340,7 +1376,7 @@ impl Supervisor {
             group_leader: leader_anchor.clone(),
             child: Mutex::new(child),
             input: Mutex::new(writer),
-            io_boundary: Mutex::new(()),
+            io_boundary: Mutex::default(),
             known_members: Mutex::new(known_members),
             first_stop_requested_at: Mutex::new(None),
             codex_helper_image,
@@ -2393,11 +2429,33 @@ impl Supervisor {
             }
         };
         let handle = self.attachment_handle(binding, reminder.as_deref())?;
-        let _boundary = handle
+        let mut boundary = handle
             .io_boundary
             .lock()
             .map_err(|_| anyhow!("session I/O boundary poisoned"))?;
         self.verify_attachment_binding_locked(&handle, binding, reminder.as_deref())?;
+        let human = reminder.is_none() && guidance_id.is_none();
+        let mut next = *boundary;
+        let submitted = human && next.has_submission(bytes);
+        let mut write = || -> Result<()> {
+            let mut input = handle
+                .input
+                .lock()
+                .map_err(|_| anyhow!("PTY input lock poisoned"))?;
+            let result = input.write_all(bytes).and_then(|_| input.flush());
+            if human {
+                // A partial write leaves the PTY's paste state unknown.
+                next.uncertain |= result.is_err();
+                *boundary = next;
+            }
+            result?;
+            Ok(())
+        };
+        if submitted {
+            return self
+                .store
+                .write_keyboard_submission(binding, lease_secret, write);
+        }
         let process_json = serde_json::to_string(&binding.process)?;
         if let Some(guidance) = reminder {
             if !self.native_idle_ready(&binding.session_id)? {
@@ -2407,7 +2465,8 @@ impl Supervisor {
                 .into());
             }
             let mut connection = self.store.lock()?;
-            // Keep the I/O boundary and IMMEDIATE transaction through the write decision and bytes.
+            // Serialize the final lease and reminder checks, then keep only the
+            // session I/O boundary while writing to the PTY.
             let transaction =
                 connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             crate::store::require_current_report_reminder(&transaction, &guidance)?;
@@ -2429,14 +2488,9 @@ impl Supervisor {
                 &process_json,
                 &binding.role_generation_id,
             )?;
-            let mut input = handle
-                .input
-                .lock()
-                .map_err(|_| anyhow!("PTY input lock poisoned"))?;
-            input.write_all(bytes)?;
-            input.flush()?;
             transaction.commit()?;
-            return Ok(());
+            drop(connection);
+            return write();
         }
         self.store.verify_input_lease(
             &binding.session_id,
@@ -2444,13 +2498,7 @@ impl Supervisor {
             &process_json,
             &binding.role_generation_id,
         )?;
-        let mut input = handle
-            .input
-            .lock()
-            .map_err(|_| anyhow!("PTY input lock poisoned"))?;
-        input.write_all(bytes)?;
-        input.flush()?;
-        Ok(())
+        write()
     }
 
     pub fn release_input(&self, session_id: &str, lease_secret: &str) -> Result<()> {
@@ -4757,7 +4805,7 @@ exit 23
                 kill_count: Arc::new(Default::default()),
             })),
             input: Mutex::new(Box::new(std::io::sink())),
-            io_boundary: Mutex::new(()),
+            io_boundary: Mutex::default(),
             known_members: Mutex::new(HashMap::new()),
             first_stop_requested_at: Mutex::new(None),
             codex_helper_image: None,
@@ -5178,7 +5226,7 @@ exit 23
                     kill_count: kill_count.clone(),
                 })),
                 input: Mutex::new(Box::new(std::io::sink())),
-                io_boundary: Mutex::new(()),
+                io_boundary: Mutex::default(),
                 known_members: Mutex::new(HashMap::from([(42, "fixture-start".into())])),
                 first_stop_requested_at: Mutex::new(Some(
                     std::time::Instant::now() - std::time::Duration::from_secs(31),
@@ -5215,7 +5263,7 @@ exit 23
                     kill_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
                 })),
                 input: Mutex::new(Box::new(std::io::sink())),
-                io_boundary: Mutex::new(()),
+                io_boundary: Mutex::default(),
                 known_members: Mutex::new(HashMap::from([(43, "unrelated-start".into())])),
                 first_stop_requested_at: Mutex::new(None),
                 codex_helper_image: None,
@@ -5438,7 +5486,7 @@ exit 23
                 kill_count: kill_count.clone(),
             })),
             input: Mutex::new(Box::new(std::io::sink())),
-            io_boundary: Mutex::new(()),
+            io_boundary: Mutex::default(),
             known_members: Mutex::new(HashMap::from([(42, "fixture-start".into())])),
             first_stop_requested_at: Mutex::new(None),
             codex_helper_image: None,
@@ -5653,7 +5701,7 @@ exit 23
                         group_leader: anchor,
                         child: Mutex::new(child),
                         input: Mutex::new(pty.master.take_writer().unwrap()),
-                        io_boundary: Mutex::new(()),
+                        io_boundary: Mutex::default(),
                         known_members: Mutex::new(HashMap::from([(
                             pid,
                             process.native_start_marker,
@@ -7142,6 +7190,27 @@ exit 23
     }
 
     #[test]
+    fn keyboard_submission_tracks_split_paste_and_mixed_terminal_reads() {
+        let mut stream = KeyboardStream::default();
+        assert!(!stream.has_submission(b"text\t\x7f\x1b[A\x03"));
+        assert!(stream.has_submission(b"\r"));
+        assert!(stream.has_submission(b"reply\n\x1b[B"));
+        assert!(stream.has_submission(b"next\rmore\x1b[20"));
+        assert!(!stream.has_submission(b"0~one\r\ntwo\x1b[2"));
+        assert!(!stream.has_submission(b"01~"));
+        assert!(stream.has_submission(b"\r\x1b[C"));
+
+        let paste = b"\x1b[200~a\rb\nc\x1b[201~";
+        for split in 0..=paste.len() {
+            let mut stream = KeyboardStream::default();
+            assert!(!stream.has_submission(&paste[..split]));
+            assert!(!stream.has_submission(&paste[split..]));
+            assert!(stream.has_submission(b"\r"));
+        }
+        assert!(stream.has_submission(b"\x1b[200~line\n\x1b[201~\r"));
+    }
+
+    #[test]
     fn report_reminder_write_boundaries_preserve_ordinary_guidance_and_lease_cleanup() {
         use std::os::unix::process::CommandExt;
         for refusal in [
@@ -7230,7 +7299,7 @@ exit 23
                         kill_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
                     })),
                     input: Mutex::new(Box::new(std::fs::File::create(&terminal_input).unwrap())),
-                    io_boundary: Mutex::new(()),
+                    io_boundary: Mutex::default(),
                     known_members: Mutex::new(HashMap::from([(
                         pid,
                         process.native_start_marker.clone(),
@@ -7932,7 +8001,7 @@ exit 23
                     kill_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
                 })),
                 input: Mutex::new(Box::new(std::fs::File::create(&terminal_input).unwrap())),
-                io_boundary: Mutex::new(()),
+                io_boundary: Mutex::default(),
                 known_members: Mutex::new(HashMap::from([(
                     pid,
                     process.native_start_marker.clone(),

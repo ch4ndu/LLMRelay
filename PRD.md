@@ -26,6 +26,12 @@ and has checked the features I want. A local check should be safe to run
 without asking an AI to do any work. Before a paid check I see what it
 will do, where, with which account and how much it can use.
 
+For a supported agent in a separate workspace, I can finish setup with
+local checks and spend credits on the task itself. I can see whether the
+agent is ready to try, has delivered a result on this task or passed an
+independent check. An unexpected response pauses the affected work. I can
+inspect the result before deciding whether to try again.
+
 ## 2. Describe the job and choose who does it
 
 I can save an unfinished draft on this Mac, add a task to the project
@@ -117,8 +123,11 @@ work after an interruption. An explicit launch leaves my usual folder alone.
 ## 5. Follow, steer and finish the work
 
 I can see the current step, session, decisions and progress on the task.
-I can open a supported live session, take the keyboard, give guidance and
-hand control back. Closing the viewer should leave the job running.
+I can open a running task in Queue and see the live sessions for that task.
+I can scroll without sending input. Take keyboard lets me type in one eligible
+session. Finish typing or ⌘. gives the keyboard back. Closing the viewer
+leaves the job running. After a session change, input for the old session
+must never reach the new one.
 The app tells me whether guidance is queued, delivered or acknowledged.
 Separate chat is unavailable in this version. Progress, handoff and task guidance stay available.
 

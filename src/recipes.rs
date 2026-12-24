@@ -139,7 +139,7 @@ fn current_version(
 
 pub(crate) fn apply_command(
     tx: &Transaction<'_>,
-    _bundles: &crate::provider_compatibility::BundleSet,
+    bundles: &crate::provider_compatibility::BundleSet,
     command: &HumanCommand,
     now: &str,
 ) -> Result<OperationResult> {
@@ -408,7 +408,7 @@ pub(crate) fn apply_command(
             if !belongs {
                 bail!("exact recipe revision does not belong to the requested recipe")
             }
-            let task_id = materialize(tx, project_id, recipe_revision_id, None, now)?;
+            let task_id = materialize(tx, bundles, project_id, recipe_revision_id, None, now)?;
             let version =
                 tx.query_row("SELECT version FROM tasks WHERE id=?1", [&task_id], |row| {
                     row.get(0)
@@ -440,7 +440,7 @@ pub(crate) fn apply_command(
             let anchor = parse_utc(anchor_utc)?;
             period(cadence)?;
             require_recipe_revision(tx, project_id, recipe_revision_id)?;
-            if let Some(reason) = fire_ineligible(tx, project_id, recipe_revision_id)? {
+            if let Some(reason) = fire_ineligible(tx, bundles, project_id, recipe_revision_id)? {
                 bail!("recipe revision cannot be scheduled under current pins: {reason}")
             }
             let (id, version, paused, next_fire) = match (schedule_id, expected_version) {
@@ -548,7 +548,7 @@ pub(crate) fn apply_command(
             }
             let (anchor, cadence, revision_id): (String,String,String) = tx.query_row("SELECT anchor_utc,cadence,recipe_revision_id FROM recipe_schedules WHERE id=?1 AND project_id=?2 AND version=?3 AND archived_at IS NULL AND paused=1", params![schedule_id,project_id,expected_version], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?))).optional()?.ok_or_else(||anyhow!("schedule version is stale or not paused"))?;
             require_recipe_revision(tx, project_id, &revision_id)?;
-            if let Some(reason) = fire_ineligible(tx, project_id, &revision_id)? {
+            if let Some(reason) = fire_ineligible(tx, bundles, project_id, &revision_id)? {
                 bail!("recipe revision cannot be enabled under current pins: {reason}")
             }
             let command_time = DateTime::parse_from_rfc3339(now)?.with_timezone(&Utc);
@@ -1258,13 +1258,14 @@ pub(crate) fn require_binding_current(connection: &Connection, task_id: &str) ->
 
 fn materialize(
     tx: &Transaction<'_>,
+    bundles: &crate::provider_compatibility::BundleSet,
     project_id: &str,
     revision_id: &str,
     schedule: Option<(&str, &str)>,
     now: &str,
 ) -> Result<String> {
     if recipe_family(tx, revision_id)? == "single_agent" {
-        return materialize_single_agent(tx, project_id, revision_id, schedule, now);
+        return materialize_single_agent(tx, bundles, project_id, revision_id, schedule, now);
     }
     let (config_id, hash) = active_pin(tx, project_id)?;
     let row: Option<(String,String,String,i64,String,String,String,String,String,String,String)> = tx.query_row(
@@ -1304,7 +1305,7 @@ fn materialize(
     let roles_value: Value = serde_json::from_str(&roles)?;
     validate_roles(&roles_value)?;
     let criteria: Vec<String> = serde_json::from_str(&criteria)?;
-    crate::workflow::project_setup::require_trip_roles(tx, project_id, &roles_value)?;
+    crate::workflow::project_setup::require_trip_roles(tx, project_id, &roles_value, bundles)?;
     let task_id = crate::workflow::insert_task_rows(
         tx,
         project_id,
@@ -1369,23 +1370,30 @@ fn single_agent_selection(
 
 fn single_agent_draft_selection(
     connection: &Connection,
+    bundles: &crate::provider_compatibility::BundleSet,
     project_id: &str,
     revision_id: &str,
 ) -> Result<crate::domain::TaskWorkflowSelectionInput> {
     let selection = single_agent_selection(connection, project_id, revision_id)?;
-    crate::workflow::project_setup::require_selection(connection, project_id, Some(&selection))?;
+    crate::workflow::project_setup::require_selection(
+        connection,
+        project_id,
+        Some(&selection),
+        bundles,
+    )?;
     Ok(selection)
 }
 
 fn materialize_single_agent(
     tx: &Transaction<'_>,
+    bundles: &crate::provider_compatibility::BundleSet,
     project_id: &str,
     revision_id: &str,
     schedule: Option<(&str, &str)>,
     now: &str,
 ) -> Result<String> {
     visible_project(tx, project_id)?;
-    let selection = single_agent_draft_selection(tx, project_id, revision_id)?;
+    let selection = single_agent_draft_selection(tx, bundles, project_id, revision_id)?;
     let (title, description, criteria, priority): (String,String,String,i64) = tx.query_row("SELECT title,description,acceptance_criteria_json,priority FROM task_recipe_revisions WHERE id=?1",[revision_id],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?)))?;
     let task = crate::workflow::insert_task_rows(
         tx,
@@ -1481,6 +1489,7 @@ fn expected_ineligibility(
 
 fn fire_ineligible(
     connection: &Connection,
+    bundles: &crate::provider_compatibility::BundleSet,
     project_id: &str,
     revision_id: &str,
 ) -> Result<Option<&'static str>> {
@@ -1488,7 +1497,7 @@ fn fire_ineligible(
         return expected_ineligibility(error, "project_unavailable");
     }
     if recipe_family(connection, revision_id)? == "single_agent" {
-        return match single_agent_draft_selection(connection, project_id, revision_id) {
+        return match single_agent_draft_selection(connection, bundles, project_id, revision_id) {
             Ok(_) => Ok(None),
             Err(error) => expected_ineligibility(error, "single_agent_recipe_pins_unavailable"),
         };
@@ -1534,7 +1543,7 @@ fn fire_ineligible(
     if validate_roles(&roles).is_err() {
         return Ok(Some("profile_invalid"));
     }
-    if !crate::trip::project_team_ready(connection, project_id)? {
+    if !crate::trip::project_team_ready(connection, project_id, bundles)? {
         return Ok(Some("project_setup_required"));
     }
     if !crate::workflow::project_setup::matches_team(connection, project_id, &roles)? {
@@ -1667,7 +1676,7 @@ fn scheduled_intake_tick_inner(
         let fire_time = newest.to_rfc3339_opts(SecondsFormat::Secs, true);
         let missed_first = (missed_count > 0).then_some(next_text.as_str());
         let reason = if eligible && grant.is_none() {
-            fire_ineligible(&tx, &project_id, &revision_id)?
+            fire_ineligible(&tx, &store.compatibility_bundles, &project_id, &revision_id)?
         } else if eligible {
             None
         } else {
@@ -1692,6 +1701,7 @@ fn scheduled_intake_tick_inner(
                     "task_created".to_owned(),
                     Some(materialize(
                         &tx,
+                        &store.compatibility_bundles,
                         &project_id,
                         &revision_id,
                         Some((&schedule_id, &fire_time)),

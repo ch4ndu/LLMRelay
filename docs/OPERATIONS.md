@@ -92,7 +92,7 @@ See [local inspection](PROJECT_SETUP.md#providers-local-inspection) for coverage
 | What you see | What to do first |
 | --- | --- |
 | AgentPane cannot reach the service | Check the selected data folder, start the matching AgentPane service and refresh. |
-| The board has no New task button | Choose **Finish setup**. Verify one workflow for this project. |
+| The **+** button is disabled | Choose **Finish setup**. Verify one workflow for this project. |
 | A task in To do has not started | Open its card. Check whether it is a draft, starts are Manual, an earlier task holds the folder or a check is missing. |
 | An agent requests permission for an action | Check the command, role and folder in setup, or choose **Review permission**. Find pending requests under **Watch → Needs you**. |
 | An agent asks for folder trust or terminal input | Open its session in **Watch**, choose **Take keyboard** and review the request. Choose **Finish typing** when finished. |
@@ -143,38 +143,16 @@ Open the packaged `AgentPane.app` to manage one instance. New installations use
 instance, launch the app executable with `--data-dir /absolute/path`. Verify
 the path before installing or starting the service.
 
-Choose **All projects** for a summary of work across projects. Select a
-project to see its board and queue. Choose **Finish setup** to verify
-a workflow before adding tasks. Use **Back** (⌘[) to return to the previous
-view. On a task page, choose the project name to go directly to its board.
+Choose **All projects** in the project menu to see work across folders. Choose **Tasks**, then select a project to open its board. **Finish setup** opens workflow choices for that project. Use **Back** (⌘[) to return to the previous view. If you need the previous sidebar during the transition, finish editing and choose **Workspace actions** (…) → **Show previous navigation temporarily**.
 
-In the sidebar, open **Settings** to change the appearance. Under **App icon**,
-choose a color to update the Dock and sidebar immediately. The app remembers
-your choice on this Mac. Choose **Flare** to return to the default. Finder
-and the Dock when the app is closed use Flare.
+Open **Settings** (⌘,) → **Appearance** to select the theme, light or dark mode, spacing and app icon. The app remembers these choices on this Mac. Choose **Flare** to return to the default icon. Finder and the Dock when the app is closed use Flare.
 
-Open any card for the full task, including its request, decisions, evidence,
-changes and activity. Choose **Watch** to see the task’s agents. **Finish typing**
-releases a terminal keyboard without sending keystrokes to the provider.
-Choose **Open task** in session details to return. See [Manager and Watch](TASKDECK_MANAGER.md)
-and [Project memory and delivery](TASKDECK_LEDGER_DELIVERY.md).
+Use **Queue** to find decisions and watch work in progress. Open a running task to see its live sessions. Click in a pane to scroll. Select **Take keyboard** to type in one eligible terminal. **Finish typing** (⌘.) releases the keyboard and keeps the session running. See [Manager and Watch](TASKDECK_MANAGER.md) and [Project memory and delivery](TASKDECK_LEDGER_DELIVERY.md).
 
-Select an agent on the timeline to open its session. Elapsed times cover the latest
-observed run from start to the last update or current snapshot. They can
-include idle time. The service keeps a bounded list of sessions. Use **History** in the sidebar for earlier activity. In **Watch → Sessions**, choose **All sessions** to clear the
-project, task and agent filters before checking **Needs you**.
-Choose **Read recorded output** to inspect the transcript. To type in
-a live interactive terminal, choose **Open terminal in Watch**. On supported
-sessions, **Queue guidance** delivers instructions at a safe pause.
-Structured Codex Managers with keyboard support receive questions and
-steering through Watch. Instructions never grant permission.
+The section menu in **Tasks** includes **Sessions and permissions** and **History**. Select a session to see its details or choose **Read recorded output**. Elapsed times can include idle time. The service keeps a bounded list of sessions. For older activity use **History**. Clear session filters with **All sessions** before checking **Needs you**. On supported sessions, **Queue guidance** delivers instructions at a safe pause. Instructions never grant permission.
 
-Click the service status at the bottom of the sidebar or choose
-**Settings → Overview** for service controls and recovery. For tasks, use
-**All projects** to search across projects or check **Needs you** and
-**In progress**. Overview descriptions are limited to
-8,192 characters and the overview response to 8 MiB. Use the sidebar to open
-the full work area. Native service requests and responses are bounded at 1 MiB
+Open **Settings → Service and recovery** to check the service and review recovery options. Overview descriptions are limited to
+8,192 characters and the overview response to 8 MiB. Open the task to see more. Native service requests and responses are bounded at 1 MiB
 and 16 MiB respectively, including framing. If a view fails, refresh and check
 service status. Drain work before replacing a running AgentPane service.
 
@@ -1022,7 +1000,7 @@ reuse old qualification evidence to bypass these checks.
 
 ## Database restore points
 
-This pre-beta build creates schema 2 in an empty workspace. The service checks
+This pre-beta build creates schema 3 in an empty workspace. The service checks
 the instance lock and any interrupted restore before opening the database.
 Use a matching app to inspect earlier data. For an incompatible database,
 review [Start fresh and retained data](#start-fresh-and-retained-data).
@@ -1647,6 +1625,19 @@ the checkout to recover verification. Corrected scope or profile settings need
 current admission and matching proof. Unchanged ordinary resume and authorized
 rework reuse valid bindings without copying an ancestor's active session authority.
 
+## When the first task needs attention
+
+For a separate workspace, [local checks](PROJECT_SETUP.md#choose-your-setup-path)
+can be enough to try the chosen agent or team. The first task uses your
+provider account. Check the role, installed version, settings and last
+session if that role stops. A missing result leaves the outcome uncertain.
+Check the saved request before resending anything. Correct the affected
+choice and repeat its local check when available. An explicit failed safety
+check or a withdrawn version requires a compatible choice or a new review.
+
+If a reviewer stopped without a verdict, open [the review decision](WORKFLOWS.md#replace-a-reviewer).
+A new delivery can cost credits even when the first attempt produced no result.
+
 ## Qualification contract changes
 
 A new functional-v2 profile needs new matching evidence and task-profile
@@ -1749,3 +1740,15 @@ absolute data directory as the app. A group’s options can precede the action.
 Commands that start or resume work can spend provider credits. Check the
 project, task, workspace and command permissions first. Use the app’s setup
 flow for a new project. Role operations require the active role’s credentials.
+
+For a paid Single agent test, review the completed result in `agentpane
+state`. Find the matching admission in `workflow_execution[].admissions`.
+Use its `pending_writer_check` for a repeat check on the same installation,
+or the matching supported writer’s `capabilities[].proof` for a first
+activation. Check that the task’s `workflow.run` names that admission
+and attempt and shows `probe_evidence_recorded`.
+
+`workflow activate-admission` requires `--project`, `--admission`,
+`--probe-task` and `--attempt`. Use the two IDs from the reviewed result.
+If a newer test has finished, review it separately. Never fill in a
+different test ID on a saved approval.

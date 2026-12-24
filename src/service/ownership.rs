@@ -308,16 +308,18 @@ pub(super) fn forms_generation(file: &Value) -> Option<u32> {
     match file.as_object()?.len() {
         2 if file["version"] == 1 => Some(1),
         3 if file["journalGeneration"] == 2 && file["formsVersion"] == 2 => Some(2),
+        3 if file["journalGeneration"] == 3 && file["formsVersion"] == 3 => Some(3),
         _ => None,
     }
 }
 
-fn desktop_forms(file: &Value, key: &str, legacy: bool) -> bool {
+fn desktop_forms(file: &Value, key: &str, generation: u32) -> bool {
+    let legacy = generation == 1;
     let Some(records) = file["records"].as_array() else {
         return false;
     };
     let mut ids = BTreeSet::new();
-    forms_generation(file) == Some(if legacy { 1 } else { 2 })
+    forms_generation(file) == Some(generation)
         && (1..=100).contains(&records.len())
         && records.iter().all(|form| {
             let scope = &form["scope"];
@@ -453,6 +455,9 @@ fn desktop_pending(file: &Value, key: &str, legacy: bool) -> bool {
         ) => body,
         _ => return false,
     };
+    if operation["kind"] == "replace_reviewer" && file["journalGeneration"] != 3 {
+        return false;
+    }
     let payload = serde_json::json!({
         "body": body, "incarnation": file["identity"]["incarnation"], "method": "POST", "path": path
     });
@@ -502,14 +507,14 @@ pub(super) fn desktop_owned(name: &str, bytes: &[u8], key: &str, evidence: &Obse
         return false;
     }
     // Only a sealed v1 folder can own the retired draft and request encodings.
-    let legacy = match evidence.schema {
-        Some(1) if file.get("journalGeneration").is_none() => true,
-        Some(2) if file["journalGeneration"] == 2 => false,
+    let generation = match evidence.schema {
+        Some(1) if file.get("journalGeneration").is_none() => 1,
+        Some(version @ (2 | 3)) if file["journalGeneration"] == version => version,
         _ => return false,
     };
     match name {
-        "forms.json" => desktop_forms(&file, key, legacy),
-        "pending.json" => desktop_pending(&file, key, legacy),
+        "forms.json" => desktop_forms(&file, key, generation),
+        "pending.json" => desktop_pending(&file, key, generation == 1),
         _ => false,
     }
 }
@@ -1055,7 +1060,7 @@ pub(super) fn load(
             && digest == Some(hash(&serde_json::to_vec(&value)?))
             && matches!(
                 (value.version, evidence.schema),
-                (1, Some(1)) | (2, Some(2))
+                (1, Some(1)) | (2, Some(2)) | (3, Some(3))
             )
             && value.evidence == expected
             && evidence.created

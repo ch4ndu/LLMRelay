@@ -158,16 +158,7 @@ fn committed_role_report_replays_receipt_without_duplicate_result_or_audit() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
-/// A stop selected for one retained turn is claimed only if that turn
-/// still owns the session, so it can never reach a newer resumed turn.
-#[test]
-fn single_agent_stop_receipt_never_reaches_a_newer_turn() {
-    let root = std::env::temp_dir().join(format!(
-        "agentpane-single-agent-stop-{}",
-        uuid::Uuid::new_v4()
-    ));
-    std::fs::create_dir_all(&root).unwrap();
-    let store = Store::open(&root.join("state.sqlite3")).unwrap();
+pub(crate) fn seed_single_agent_turn(store: &Store) {
     store.lock().unwrap().execute_batch(r#"
             INSERT INTO projects(id,display_name,repository_path,repository_identity,base_revision,created_at,updated_at)
               VALUES('p','p','/tmp/agentpane-single-agent-stop','single-agent-stop','base','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z');
@@ -199,10 +190,26 @@ fn single_agent_stop_receipt_never_reaches_a_newer_turn() {
                 process_identity_json,created_at,updated_at)
               VALUES('s','g','codex','running','{}','fixture','first-turn',
                 '{"pid":4242,"process_group_id":4242,"native_start_marker":"first","observed_started_at":"2026-01-01T00:00:00Z"}',
-                '2026-01-01T00:00:00Z','2026-01-01T00:00:00Z');
-            INSERT INTO role_results(id,operation_id,session_id,role_generation_id,outcome,summary,evidence_json,metadata_json,created_at)
-              VALUES('question-1','question-1','s','g','needs_input','Which file?','[]','{}','2026-01-01T00:00:01Z');"#,
+                '2026-01-01T00:00:00Z','2026-01-01T00:00:00Z');"#,
         ).unwrap();
+}
+
+/// A stop selected for one retained turn is claimed only if that turn
+/// still owns the session, so it can never reach a newer resumed turn.
+#[test]
+fn single_agent_stop_receipt_never_reaches_a_newer_turn() {
+    let root = std::env::temp_dir().join(format!(
+        "agentpane-single-agent-stop-{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&root).unwrap();
+    let store = Store::open(&root.join("state.sqlite3")).unwrap();
+    seed_single_agent_turn(&store);
+    store.lock().unwrap().execute(
+        "INSERT INTO role_results(id,operation_id,session_id,role_generation_id,outcome,summary,evidence_json,metadata_json,created_at)
+         VALUES('question-1','question-1','s','g','needs_input','Which file?','[]','{}','2026-01-01T00:00:01Z')",
+        [],
+    ).unwrap();
     let eligible = || eligible_single_agent_stop(&store.lock().unwrap(), "a").unwrap();
     let session =
         || -> (String, String, Option<String>) {

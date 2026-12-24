@@ -81,7 +81,7 @@ impl Observation {
         self.version == CLOSE_VERSION
             && self.stopped.is_some()
             && self.seal.is_some()
-            && self.schema.is_some()
+            && matches!(self.schema, Some(1 | 2 | 3))
     }
 
     pub fn owner_exited(&self, live: &[(u32, i32, String)]) -> bool {
@@ -104,11 +104,7 @@ pub(crate) fn preflight(paths: &InstancePaths) -> Result<()> {
     if reset_state::stamp(&paths.database)?.is_some() {
         verify_metadata(&fs::symlink_metadata(&paths.state)?, true, true)?;
         let (version, application) = reset_state::startup_schema(paths)?;
-        ensure!(
-            i64::from(version) == crate::store::CURRENT_SCHEMA_VERSION
-                && i64::from(application) == crate::store::APPLICATION_ID,
-            "unsupported database schema version {version}. This workspace needs a compatible version of AgentPane."
-        );
+        crate::store::require_schema_version(version.into(), application.into())?;
     } else {
         ensure!(
             !paths.instance_file.try_exists()?
@@ -224,7 +220,10 @@ pub(super) fn verify(
                 && host.status == "stopped"
                 && evidence.stopped == Some(hash(&data))
                 && evidence.seal == db.seal
-                && (db.state == "compatible" || db.schema == Some(1))
+                && matches!(
+                    (db.state, db.schema),
+                    ("compatible", Some(3)) | ("incompatible", Some(1 | 2))
+                )
                 && evidence.schema == db.schema,
             "The saved shutdown no longer matches this database. Quit a compatible version first."
         );

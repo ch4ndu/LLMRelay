@@ -3,6 +3,7 @@ import Foundation
 
 struct WorkspaceJournals: Equatable, Sendable {
     let pending, forms: String
+    var retainedGeneration: Int?
 }
 
 enum FolderSelection: String, Decodable, Sendable {
@@ -116,7 +117,8 @@ struct FolderCommand: Sendable {
             guard [.preview, .held].contains(receipt.phase), !receipt.selected,
                   receipt.pending == (journals.pending != "absent"),
                   inventory.journals == journals else { throw DesktopError.changed }
-            if create && receipt.phase == .preview && receipt.actions.keep.available {
+            if create && receipt.phase == .preview &&
+                (receipt.actions.keep.available || receipt.actions.review_delete.available) {
                 guard !receipt.destination_pending, receipt.destination_inventory.database.state == .empty,
                       receipt.destination_inventory.form_count.map({ $0 == 0 }) != false else { throw DesktopError.changed }
             }
@@ -172,20 +174,35 @@ struct FolderReport: Sendable {
 
     var reviewBlock: String? {
         if let block = receipt.actions.review_delete.block { return block }
+        if let block = receipt.destination_inventory.held_reason { return block }
+        if receipt.pending { return "Keep this folder to check the unconfirmed request." }
         return receipt.source_inventory.deletionBlock
     }
 
     var returnBlock: String? {
         if let block = receipt.actions.return.block { return block }
+        if let block = receipt.source_inventory.switchBlock { return block }
         switch receipt.destination_inventory.database.state {
-        case .compatible, .empty: return nil
+        case .compatible, .empty: return receipt.destination_inventory.held_reason
         case .incompatible: return "This data requires a compatible version of AgentPane."
         case .unavailable: return "AgentPane can’t verify this folder. Check the folder and try again."
         }
     }
 
+    private var deletionTarget: FolderInventory {
+        command.create ? receipt.source_inventory : receipt.destination_inventory
+    }
+
+    private var deletionPending: Bool {
+        command.create ? receipt.pending : receipt.destination_pending
+    }
+
     var deleteBlock: String? {
         if let block = receipt.actions.delete.block { return block }
+        if deletionPending { return "Keep this folder to check the unconfirmed request." }
+        guard receipt.source_inventory.journals == journals else {
+            return "Saved requests or drafts changed. Review both folders again."
+        }
         guard let deletion = receipt.deletion, !deletion.complete, deletion.completeListing,
               deletion.targets.total == deletion.remaining.total,
               let confirmation = deletion.confirmation, confirmation != command.reviewToken,
@@ -197,7 +214,7 @@ struct FolderReport: Sendable {
         guard command.action == .reviewDelete || (command.action == .recover && !command.discover) else {
             return "Cancel this review and review these items again to verify both folders."
         }
-        let inventory = command.create ? receipt.source_inventory : receipt.destination_inventory
+        let inventory = deletionTarget
         guard inventory.service_state == .offline, inventory.database.summary?.unresolved != true else {
             return "Some work may still be running. Verify that it stopped before deleting these items."
         }
@@ -208,7 +225,19 @@ struct FolderReport: Sendable {
         if let reason = receipt.actions.retry.block { return reason }
         guard let recovery = receipt.recovery, receipt.unfinished, recovery.phase != .deleteReview,
               command.action == .recover || command.changesState else { return "Check the recorded outcome first." }
+        if recovery.published && (recovery.restart_pending || recovery.login_pending) {
+            let selected = receipt.selected ? receipt.destination_inventory : receipt.source_inventory
+            if !selected.database.canOpen { return "Use a compatible version to reopen this folder." }
+        }
+        if !recovery.published {
+            if let block = receipt.source_inventory.switchBlock { return block }
+            guard receipt.destination_inventory.database.canOpen else {
+                return "Use a compatible version to open the destination folder."
+            }
+        }
         if recovery.cleanup_pending {
+            if deletionPending { return "Keep this folder to check the unconfirmed request." }
+            if deletionTarget.database.retained, let block = deletionTarget.deletionBlock { return block }
             guard recovery.published, let deletion = receipt.deletion, deletion.completeListing,
                   deletion.remaining.bytes != nil, deletion.complete == deletion.remaining.items.isEmpty,
                   deletion.remaining.items.allSatisfy({ $0.path.map(validPath) == true }) else {
@@ -224,11 +253,13 @@ struct FolderReport: Sendable {
                                  token: receipt.confirmation, journals: journals, usualRoot: receipt.default_root)
         switch action {
         case .keep:
-            guard preview, command.action == .keep, receipt.actions.keep.available else { return nil }
+            guard preview, command.action == .keep, receipt.actions.keep.available,
+                  receipt.source_inventory.switchBlock == nil, receipt.destination_inventory.held_reason == nil else { return nil }
         case .returnTo:
             guard preview, command.action == .returnTo, returnBlock == nil else { return nil }
         case .clearPasses:
-            guard preview, command.action == .clearPasses, receipt.actions.clear_passes.available else { return nil }
+            guard preview, command.action == .clearPasses, receipt.actions.clear_passes.available,
+                  receipt.source_inventory.database.canOpen, receipt.source_inventory.held_reason == nil else { return nil }
         case .reviewDelete:
             guard preview, command.action == .keep, reviewBlock == nil else { return nil }
         case .delete, .retry, .cancel:
@@ -298,16 +329,29 @@ final class FolderReviewSession: ObservableObject, Identifiable {
 
     func choose(_ action: FolderAction) {
         guard case .ready(let report) = page, let command = report.followUp(action) else { return }
+        if report.receipt.phase == .preview && command.changesState && !matchesService(report) { return }
         run(command)
     }
 
     func inspect(_ path: String, action: FolderAction) {
         guard case .ready(let report) = page, entry == .folders, !report.receipt.unfinished,
               action == .returnTo || action == .reviewDelete, validPath(path), path != report.receipt.selected_root,
-              report.receipt.known_folders.items.contains(where: { $0.path == path }) else { return }
+              let folder = report.receipt.known_folders.items.first(where: { $0.path == path }),
+              action != .returnTo || folder.state != "incompatible", matchesService(report) else { return }
         entry = .fresh
         run(FolderCommand(action: action, destination: path, journals: report.journals,
                           usualRoot: report.receipt.default_root))
+    }
+
+    private func matchesService(_ report: FolderReport) -> Bool {
+        let inventory = report.receipt.source_inventory
+        guard inventory.service_state == .active else { return true }
+        guard status.online, let boot = status.incarnation, !boot.isEmpty, inventory.boot_id == boot,
+              inventory.generation == status.generation else {
+            page = .failed("The service changed. Close this review and check the connection.")
+            return false
+        }
+        return true
     }
 
     func checkAgain() {
@@ -402,6 +446,14 @@ struct FolderInventory: Decodable, Sendable {
         @ReceiptField var committed_wal_bytes: UInt64?
         @ReceiptField var seal: String?
         @ReceiptField var summary: Summary?
+
+        var canOpen: Bool {
+            (state == .compatible && schema == 3) || (state == .empty && schema == nil)
+        }
+
+        var retained: Bool {
+            state == .incompatible && (schema == 1 || schema == 2)
+        }
     }
 
     struct Summary: Decodable, Sendable {
@@ -428,16 +480,18 @@ struct FolderInventory: Decodable, Sendable {
     @ReceiptField var held_reason: String?
 
     var journals: WorkspaceJournals {
-        WorkspaceJournals(pending: pending_sha256 ?? "absent", forms: forms_sha256 ?? "absent")
+        let pending = pending_sha256 ?? "absent"
+        let forms = forms_sha256 ?? "absent"
+        let retained = database.retained && (pending != "absent" || forms != "absent")
+        return WorkspaceJournals(pending: pending, forms: forms, retainedGeneration: retained ? database.schema : nil)
     }
 
     func valid(pending: Bool) -> Bool {
         guard backups.valid, backup_directories.valid, database.summary?.items.valid != false,
-              database.state != .compatible || database.schema == 2,
-              database.state != .empty || database.schema == nil,
+              database.canOpen || database.retained || (database.state == .unavailable && database.schema == nil),
               instance_sha256.map(validDigest) != false, manifest_sha256.map(validDigest) != false,
               [pending_sha256, forms_sha256].compactMap({ $0 }).allSatisfy({ $0 == "absent" || validDigest($0) }),
-              pending_sha256.map({ ($0 != "absent") == pending }) != false else { return false }
+              (journals.pending != "absent") == pending else { return false }
         if let summary = database.summary {
             guard database.state == .compatible || database.state == .empty, summary.active_tasks <= summary.tasks,
                   summary.draft_tasks <= summary.tasks, summary.queued_tasks <= summary.tasks,
@@ -446,8 +500,20 @@ struct FolderInventory: Decodable, Sendable {
         return true
     }
 
+    var switchBlock: String? {
+        if let held_reason { return held_reason }
+        if service_state == .unknown { return "Check the service status before switching folders." }
+        if database.canOpen { return nil }
+        // The helper independently checks shutdown ownership. An old database is never opened here.
+        guard database.retained, service_state == .offline, !desired_running,
+              generation == nil || manifest_sha256 != nil else {
+            return "Use a compatible version to verify the stopped folder before switching."
+        }
+        return nil
+    }
+
     var deletionBlock: String? {
-        guard identity != nil, bytes != nil, service_state != .unknown, form_count != nil,
+        guard held_reason == nil, identity != nil, bytes != nil, service_state != .unknown, form_count != nil,
               backups.complete, backup_directories.complete else {
             return "AgentPane can’t verify every folder, draft and backup. Keep this data."
         }
@@ -458,9 +524,9 @@ struct FolderInventory: Decodable, Sendable {
             }
         case .incompatible:
             // The helper verifies the ownership record. An installation manifest alone cannot authorize deletion.
-            guard service_state == .offline, held_reason == nil, database.schema == 1,
+            guard switchBlock == nil, journals.pending == "absent",
                   database.identity != nil, database.committed_wal_bytes != nil,
-                  database.seal.map(validDigest) == true, generation == nil || manifest_sha256 != nil else {
+                  database.seal.map(validDigest) == true else {
                 return "Use a compatible version to verify this folder before deletion."
             }
         case .unavailable: return "AgentPane can’t read the database. Keep this folder."
@@ -529,6 +595,7 @@ struct FolderReceipt: Decodable, Sendable {
               selected_root == source || selected_root == destination,
               selection != .usual || selected_root == default_root,
               selected == (selected_root == destination),
+              !selected || destination_inventory.database.canOpen,
               known_folders.valid, known_folders.items.allSatisfy({ $0.path.map(validPath) != false }),
               source_inventory.valid(pending: pending),
               destination_inventory.valid(pending: destination_pending) else { throw DesktopError.invalid }

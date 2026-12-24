@@ -25,6 +25,8 @@ use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 
+pub(crate) mod first_use;
+
 pub const WORKFLOW_ID: &str = "trip-explorer-0.17.0-agentpane-1";
 pub const PACKAGE_VERSION: &str = "0.17.0";
 
@@ -418,9 +420,10 @@ pub(crate) struct TaskProfileAuthority {
     pub project_configuration_hash: String,
     pub adapter_name: String,
     pub adapter_hash: String,
-    pub capability_id: String,
+    pub capability_id: Option<String>,
     pub capability_key: String,
-    pub capability_proof_hash: String,
+    pub capability_proof_hash: Option<String>,
+    pub first_use_id: Option<String>,
     pub activation_id: Option<String>,
     pub source: String,
 }
@@ -553,6 +556,23 @@ pub fn require_project_ready(connection: &Connection, project_id: &str) -> Resul
         {
             bail!("The workflow changed. Review the team in Project setup.")
         }
+        if config["workflow_storage"] == "application"
+            && config["guidance"]
+                .as_array()
+                .is_some_and(|paths| paths.iter().any(|path| path != "AGENTS.md"))
+        {
+            let setup = runtime_fixture_scope(connection, project_id)?.0;
+            let current: bool = connection.query_row(
+                "SELECT EXISTS(SELECT 1 FROM trip_setup_operations so JOIN projects p ON p.id=so.project_id
+                 WHERE so.id=?1 AND p.id=?2 AND so.guidance_base_revision=p.base_revision
+                   AND so.guidance_hash IS NOT NULL AND json_extract(so.proposal_json,'$.guidance')=?3)",
+                params![setup, project_id, config["guidance"].to_string()],
+                |row| row.get(0),
+            )?;
+            if !current {
+                bail!("Review the guides at the registered commit and save a new setup draft.")
+            }
+        }
     }
     let unsupported_tier = config
         .and_then(|value| {
@@ -577,7 +597,11 @@ pub fn require_project_ready(connection: &Connection, project_id: &str) -> Resul
 
 /// A saved team alone is insufficient. Each role needs project-level proof
 /// for this activation. Avoid spawning CLI processes while projecting state.
-pub(crate) fn project_team_ready(db: &Connection, project: &str) -> Result<bool> {
+pub(crate) fn project_team_ready(
+    db: &Connection,
+    project: &str,
+    bundles: &crate::provider_compatibility::BundleSet,
+) -> Result<bool> {
     let has_checks: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM trip_project_state s
           JOIN projects p ON p.id=s.project_id AND p.internal_purpose IS NULL
@@ -605,7 +629,7 @@ pub(crate) fn project_team_ready(db: &Connection, project: &str) -> Result<bool>
         Err(_) => return Ok(false),
     };
     let mut roles = db.prepare(
-        "SELECT DISTINCT c.role
+        "SELECT DISTINCT c.role,c.id,c.config_hash
          FROM trip_project_state s JOIN projects p ON p.id=s.project_id
          JOIN trip_config_revisions r ON r.id=s.active_config_revision_id
          JOIN capabilities c ON c.mode='interactive_pty' AND c.status='supported'
@@ -614,10 +638,6 @@ pub(crate) fn project_team_ready(db: &Connection, project: &str) -> Result<bool>
          WHERE s.project_id=?1 AND c.provider=json_extract(p.settings_json,'$.roles.'||c.role||'.provider')
            AND json_extract(c.proof_json,'$.model')=json_extract(p.settings_json,'$.roles.'||c.role||'.model')
            AND json_extract(c.proof_json,'$.effort')=json_extract(p.settings_json,'$.roles.'||c.role||'.effort')
-           AND c.rowid=(SELECT latest.rowid FROM capabilities latest
-             WHERE latest.provider=c.provider AND latest.role=c.role AND latest.mode=c.mode
-               AND latest.executable_version=c.executable_version
-             ORDER BY latest.checked_at DESC,latest.rowid DESC LIMIT 1)
            AND json_extract(scope.value,'$.project_id')=s.project_id
            AND json_extract(scope.value,'$.setup_operation_id')=?2
            AND json_extract(scope.value,'$.fixture_project_id')=?3
@@ -629,14 +649,94 @@ pub(crate) fn project_team_ready(db: &Connection, project: &str) -> Result<bool>
            AND json_extract(profile.value,'$.project_config_revision_id')=r.id
            AND json_extract(profile.value,'$.project_configuration_hash')=r.configuration_hash",
     )?;
-    let verified = roles
-        .query_map(params![project, setup, fixture, identity], |row| {
-            row.get::<_, String>(0)
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    Ok(APP_ROLES
-        .iter()
-        .all(|role| verified.iter().any(|r| r == role)))
+    let mut verified = Vec::new();
+    let mut rows = roles.query(params![project, setup, fixture, identity])?;
+    while let Some(row) = rows.next()? {
+        let role: String = row.get(0)?;
+        if bundles.catalog().is_some() {
+            let id: String = row.get(1)?;
+            let key: String = row.get(2)?;
+            let Ok(source) = crate::store::require_capability_record_contract_in(db, &id, &key)
+            else {
+                continue;
+            };
+            if source["role"] != role
+                || crate::providers::require_recorded_profile(bundles, &source).is_err()
+            {
+                continue;
+            }
+        }
+        verified.push(role);
+    }
+    for role in crate::provider_compatibility::TRIP_ROLES {
+        if verified.iter().any(|name| name == &role.to_string()) {
+            continue;
+        }
+        let has_local: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM first_use_bindings WHERE project_id=?1 AND role=?2
+               AND task_id IS NULL AND invalidated_at IS NULL)",
+            params![project, role.to_string()],
+            |r| r.get(0),
+        )?;
+        if !has_local {
+            return Ok(false);
+        }
+        let (plan, root) = match project_runtime_profile(db, project, role) {
+            Ok(profile) => profile,
+            Err(error) if error.is::<rusqlite::Error>() => return Err(error),
+            Err(_) => return Ok(false),
+        };
+        let mut keys = db.prepare(
+            "SELECT capability_key FROM first_use_bindings WHERE project_id=?1
+            AND config_revision_id=?2 AND task_id IS NULL AND role=?3 AND invalidated_at IS NULL",
+        )?;
+        let mut ready = false;
+        for key in keys.query_map(
+            params![project, plan.project_config_revision_id, role.to_string()],
+            |r| r.get::<_, String>(0),
+        )? {
+            let key = key?;
+            let check = || -> Result<bool> {
+                let Some(id) = first_use::find(
+                    db,
+                    project,
+                    None,
+                    None,
+                    role,
+                    &plan.project_config_revision_id,
+                    &plan.profile_hash,
+                    &plan.adapter_hash,
+                    &key,
+                )?
+                else {
+                    return Ok(false);
+                };
+                let identity: CapabilityIdentity =
+                    serde_json::from_value(first_use::identity(db, &id, &key)?)?;
+                crate::providers::require_current_capability_identity_with_bundles(
+                    &identity,
+                    Path::new(&root),
+                    bundles,
+                )?;
+                first_use::require_role_selection(&identity, bundles)?;
+                Ok(identity.provider == plan.config.provider
+                    && identity.model == plan.config.model
+                    && identity.effort == plan.config.effort)
+            };
+            match check() {
+                Ok(true) => {
+                    ready = true;
+                    break;
+                }
+                Err(error) if error.is::<rusqlite::Error>() => return Err(error),
+                _ => {}
+            }
+        }
+        if !ready {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 pub fn require_task_profiles_activated(
@@ -886,9 +986,10 @@ pub(crate) fn task_profile_descriptor(
             json_hash(&serde_json::json!({"adapter":adapter_name,"definition":adapter_definition}))?
         },
         adapter_name,
-        capability_id: String::new(),
+        capability_id: None,
         capability_key: String::new(),
-        capability_proof_hash: String::new(),
+        capability_proof_hash: None,
+        first_use_id: None,
         activation_id: None,
         source: source.into(),
     };
@@ -899,6 +1000,7 @@ pub(crate) struct RolePreparationAuthority {
     pub source: String,
     pub adapter_name: String,
     pub exact_runtime_authority: bool,
+    pub first_use: bool,
     pub exact_runtime_reason: Option<String>,
     pub task_profile_activated: bool,
     pub task_profile_reason: Option<String>,
@@ -912,7 +1014,7 @@ pub(crate) fn task_profile_preparation_authority_with_bundles(
     launch: &crate::domain::LaunchConfig,
     bundles: &crate::provider_compatibility::BundleSet,
 ) -> Result<RolePreparationAuthority> {
-    let (descriptor, requested) =
+    let (mut descriptor, requested) =
         task_profile_descriptor(connection, task_id, &role.to_string(), revision)?;
     if launch.role != role
         || launch.provider != requested.provider
@@ -921,45 +1023,40 @@ pub(crate) fn task_profile_preparation_authority_with_bundles(
     {
         bail!("prepared launch differs from the exact task role setting revision")
     }
-    let (capability, key, proof) =
-        match capability_binding(connection, launch, &descriptor, bundles) {
-            Ok(binding) => binding,
-            Err(error) => {
-                return Ok(RolePreparationAuthority {
-                    source: descriptor.source,
-                    adapter_name: descriptor.adapter_name,
-                    exact_runtime_authority: false,
-                    exact_runtime_reason: Some(format!("{error:#}")),
-                    task_profile_activated: false,
-                    task_profile_reason: None,
-                })
-            }
-        };
+    if let Err(error) = bind_profile(connection, launch, &mut descriptor, bundles) {
+        return Ok(RolePreparationAuthority {
+            source: descriptor.source,
+            adapter_name: descriptor.adapter_name,
+            exact_runtime_authority: false,
+            first_use: false,
+            exact_runtime_reason: Some(format!("{error:#}")),
+            task_profile_activated: false,
+            task_profile_reason: None,
+        });
+    }
+    let first_use = descriptor.first_use_id.is_some();
     if descriptor.source == "project_default" {
         return Ok(RolePreparationAuthority {
             source: descriptor.source,
             adapter_name: descriptor.adapter_name,
             exact_runtime_authority: true,
+            first_use,
             exact_runtime_reason: None,
             task_profile_activated: false,
             task_profile_reason: None,
         });
     }
     match require_recorded_task_profile_authority(
-        connection,
-        task_id,
-        &role.to_string(),
-        revision,
+        connection, task_id, &role.to_string(), revision, Some(&descriptor),
     ) {
         Ok(recorded)
-            if recorded.capability_id == capability
-                && recorded.capability_key == key
-                && recorded.capability_proof_hash == proof =>
+            if recorded.same_evidence(&descriptor) =>
         {
             Ok(RolePreparationAuthority {
                 source: descriptor.source,
                 adapter_name: descriptor.adapter_name,
                 exact_runtime_authority: true,
+                first_use,
                 exact_runtime_reason: None,
                 task_profile_activated: true,
                 task_profile_reason: None,
@@ -969,6 +1066,7 @@ pub(crate) fn task_profile_preparation_authority_with_bundles(
             source: descriptor.source,
             adapter_name: descriptor.adapter_name,
             exact_runtime_authority: true,
+            first_use,
             exact_runtime_reason: None,
             task_profile_activated: false,
             task_profile_reason: Some(
@@ -980,6 +1078,7 @@ pub(crate) fn task_profile_preparation_authority_with_bundles(
             source: descriptor.source,
             adapter_name: descriptor.adapter_name,
             exact_runtime_authority: true,
+            first_use,
             exact_runtime_reason: None,
             task_profile_activated: false,
             task_profile_reason: Some(format!("{error:#}")),
@@ -1097,10 +1196,20 @@ fn select_scoped_capability_binding(
     expected: &RuntimeScopeExpectation<'_>,
 ) -> Result<Option<(String, String, String)>> {
     let key = expected.capability_key;
-    let binding:Option<(String,String)>=connection.query_row(
-        "SELECT id,proof_json FROM capabilities current_capability WHERE current_capability.rowid=(SELECT latest_capability.rowid FROM capabilities latest_capability WHERE latest_capability.provider=?1 AND latest_capability.executable_version=?2 AND latest_capability.role=?3 AND latest_capability.mode='interactive_pty' ORDER BY latest_capability.checked_at DESC,latest_capability.rowid DESC LIMIT 1) AND current_capability.config_hash=?4 AND current_capability.status='supported' AND current_capability.proof_json!='{}'",
-        params![config.provider.to_string(),config.executable_version,config.role.to_string(),key],|row|Ok((row.get(0)?,row.get(1)?))
-    ).optional()?;
+    let binding: Option<(String, String)> = connection
+        .query_row(
+            "SELECT id,proof_json FROM capabilities
+         WHERE provider=?1 AND executable_version=?2 AND role=?3 AND mode='interactive_pty'
+           AND config_hash=?4 AND status='supported' AND proof_json!='{}'",
+            params![
+                config.provider.to_string(),
+                config.executable_version,
+                config.role.to_string(),
+                key
+            ],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
     let Some((id, proof_text)) = binding else {
         return Ok(None);
     };
@@ -1130,18 +1239,46 @@ fn select_scoped_capability_binding(
     Ok(Some((id, key.to_owned(), json_hash(&scope)?)))
 }
 
-fn capability_binding(
+impl TaskProfileAuthority {
+    fn revision_binding(&self, db: &Connection) -> Result<String> {
+        if let Some(id) = &self.first_use_id {
+            return json_hash(&(id, self.identity(db)?));
+        }
+        Ok(db.query_row("SELECT json_array(id,status,config_hash,proof_json,checked_at) FROM capabilities WHERE id=?1",
+            params![self.capability_id], |row| row.get(0))?)
+    }
+
+    fn same_evidence(&self, other: &Self) -> bool {
+        self.capability_id == other.capability_id
+            && self.capability_key == other.capability_key
+            && self.capability_proof_hash == other.capability_proof_hash
+            && self.first_use_id == other.first_use_id
+    }
+
+    fn identity(&self, db: &Connection) -> Result<serde_json::Value> {
+        match (&self.capability_id, &self.first_use_id) {
+            (Some(id), None) => {
+                crate::store::require_capability_record_contract_in(db, id, &self.capability_key)
+            }
+            (None, Some(id)) => first_use::identity(db, id, &self.capability_key),
+            _ => bail!("Missing exact role authority"),
+        }
+    }
+}
+
+fn bind_profile(
     connection: &Connection,
     config: &crate::domain::LaunchConfig,
-    descriptor: &TaskProfileAuthority,
+    descriptor: &mut TaskProfileAuthority,
     bundles: &crate::provider_compatibility::BundleSet,
-) -> Result<(String, String, String)> {
+) -> Result<()> {
+    crate::providers::require_production_capability(config)?;
     let (setup_id, fixture_project, fixture_root, fixture_identity, _) =
         runtime_fixture_scope(connection, &descriptor.project_id)?;
     let capability_identity = serde_json::to_value(crate::providers::capability_identity(config)?)?;
     let task_id = (descriptor.source == "task_override").then_some(descriptor.task_id.as_str());
     let settings_revision = task_id.map(|_| descriptor.settings_revision);
-    scoped_capability_binding(
+    let paid = scoped_capability_binding(
         connection,
         config,
         &RuntimeScopeExpectation {
@@ -1163,8 +1300,36 @@ fn capability_binding(
             fixture_root_hash: &sha256(fixture_root.as_bytes()),
         },
         bundles,
-    )?
-    .ok_or_else(|| anyhow!("exact current runtime-scoped ordinary production capability proof is missing or stale; complete runtime verification for this project, setup, fixture, configuration, adapter, profile, and prepared identity"))
+    )?;
+    if let Some((id, key, proof)) = paid {
+        descriptor.capability_id = Some(id);
+        descriptor.capability_key = key;
+        descriptor.capability_proof_hash = Some(proof);
+        return Ok(());
+    }
+    if crate::workflow::task_workspace_mode(connection, &descriptor.task_id)?
+        != crate::domain::WorkspaceMode::IsolatedWorktree
+    {
+        bail!("First use cannot authorize Original folder work")
+    }
+    first_use::require_role_selection(&crate::providers::capability_identity(config)?, bundles)?;
+    descriptor.capability_key = crate::providers::capability_key(config)?;
+    descriptor.first_use_id = first_use::find(
+        connection,
+        &descriptor.project_id,
+        task_id,
+        settings_revision,
+        descriptor.role,
+        &descriptor.project_config_revision_id,
+        &descriptor.profile_hash,
+        &descriptor.adapter_hash,
+        &descriptor.capability_key,
+    )?;
+    if descriptor.first_use_id.is_none() || descriptor.identity(connection)? != capability_identity
+    {
+        bail!("exact current runtime-scoped ordinary production capability proof is missing or stale; check this exact profile locally or complete runtime verification")
+    }
+    Ok(())
 }
 
 pub(crate) fn require_recorded_task_profile_authority(
@@ -1172,26 +1337,59 @@ pub(crate) fn require_recorded_task_profile_authority(
     task_id: &str,
     role: &str,
     revision: i64,
+    prepared: Option<&TaskProfileAuthority>,
 ) -> Result<TaskProfileAuthority> {
     let (mut descriptor, _) = task_profile_descriptor(connection, task_id, role, revision)?;
     if descriptor.source == "project_default" {
         return Ok(descriptor);
     }
-    let binding:Option<(String,String,String,String)>=connection.query_row(
-        "SELECT a.id,a.capability_id,a.capability_key,a.capability_proof_hash FROM trip_task_profile_activations a JOIN capabilities c ON c.id=a.capability_id
+    // Before preparation, validate the last explicit selection without falling back to an older one.
+    let binding: Option<(String,Option<String>,String,Option<String>,Option<String>)> = connection.query_row(
+        "SELECT a.id,a.capability_id,a.capability_key,a.capability_proof_hash,a.first_use_id
+         FROM trip_task_profile_activations a
          WHERE a.task_id=?1 AND a.role=?2 AND a.settings_id=?3 AND a.settings_revision=?4 AND a.profile_hash=?5
            AND a.project_config_revision_id=?6 AND a.project_configuration_hash=?7 AND a.adapter_name=?8 AND a.adapter_hash=?9
-           AND c.rowid=(SELECT latest_capability.rowid FROM capabilities latest_capability WHERE latest_capability.provider=c.provider AND latest_capability.executable_version=c.executable_version AND latest_capability.role=c.role AND latest_capability.mode=c.mode ORDER BY latest_capability.checked_at DESC,latest_capability.rowid DESC LIMIT 1)
-           AND c.status='supported' AND c.config_hash=a.capability_key AND c.proof_json!='{}' ORDER BY a.activated_at DESC LIMIT 1",
-        params![task_id,role,descriptor.settings_id,revision,descriptor.profile_hash,descriptor.project_config_revision_id,descriptor.project_configuration_hash,descriptor.adapter_name,descriptor.adapter_hash],
-        |row|Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?))
+           AND (?10 IS NULL OR (a.capability_key=?10 AND a.capability_id IS ?11
+             AND a.capability_proof_hash IS ?12 AND a.first_use_id IS ?13))
+         ORDER BY a.activated_at DESC,a.rowid DESC LIMIT 1",
+        params![task_id,role,descriptor.settings_id,revision,descriptor.profile_hash,descriptor.project_config_revision_id,
+            descriptor.project_configuration_hash,descriptor.adapter_name,descriptor.adapter_hash,
+            prepared.map(|a| a.capability_key.as_str()), prepared.and_then(|a| a.capability_id.as_deref()),
+            prepared.and_then(|a| a.capability_proof_hash.as_deref()), prepared.and_then(|a| a.first_use_id.as_deref())],
+        |row|Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?))
     ).optional()?;
-    let (activation,capability,key,proof)=binding.ok_or_else(||anyhow!("role {role} setting revision {revision} is pending explicit task-profile activation with exact current capability evidence"))?;
-    crate::store::require_capability_record_contract_in(connection, &capability, &key)?;
+    let (activation,capability,key,proof,local)=binding.ok_or_else(||anyhow!("role {role} setting revision {revision} is pending explicit task-profile activation with exact current capability evidence"))?;
+    if let Some(id) = &capability {
+        let valid: bool = connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM capabilities WHERE id=?1 AND role=?2 AND mode='interactive_pty'
+             AND provider=json_extract(?3,'$.provider') AND config_hash=?4 AND status='supported' AND proof_json!='{}')",
+            params![id,role,descriptor.profile_json.to_string(),key], |row| row.get(0),
+        )?;
+        if !valid {
+            bail!("The task's activated capability is no longer supported")
+        }
+    }
+    if local.is_some()
+        && first_use::find(
+            connection,
+            &descriptor.project_id,
+            Some(task_id),
+            Some(revision),
+            descriptor.role,
+            &descriptor.project_config_revision_id,
+            &descriptor.profile_hash,
+            &descriptor.adapter_hash,
+            &key,
+        )? != local
+    {
+        bail!("The task's local profile activation changed")
+    }
+    descriptor.first_use_id = local;
     descriptor.activation_id = Some(activation);
     descriptor.capability_id = capability;
     descriptor.capability_key = key;
     descriptor.capability_proof_hash = proof;
+    descriptor.identity(connection)?;
     Ok(descriptor)
 }
 
@@ -1212,25 +1410,20 @@ pub(crate) fn current_task_profile_authority_with_bundles(
     {
         bail!("prepared launch differs from the exact task role setting revision")
     }
-    let (capability, key, proof) = capability_binding(connection, launch, &descriptor, bundles)?;
+    bind_profile(connection, launch, &mut descriptor, bundles)?;
     if descriptor.source == "task_override" {
         let recorded = require_recorded_task_profile_authority(
             connection,
             task_id,
             &role.to_string(),
             revision,
+            Some(&descriptor),
         )?;
-        if recorded.capability_id != capability
-            || recorded.capability_key != key
-            || recorded.capability_proof_hash != proof
-        {
+        if !recorded.same_evidence(&descriptor) {
             bail!("task-profile activation does not match the exact current ordinary capability evidence")
         }
         descriptor.activation_id = recorded.activation_id;
     }
-    descriptor.capability_id = capability;
-    descriptor.capability_key = key;
-    descriptor.capability_proof_hash = proof;
     Ok(descriptor)
 }
 
@@ -1295,7 +1488,7 @@ fn persist_attempt_profiles(
     now: &str,
 ) -> Result<()> {
     for authority in profiles {
-        connection.execute("INSERT INTO trip_attempt_profiles(attempt_id,role,settings_revision,activation_id,source,profile_json,profile_hash,project_config_revision_id,project_configuration_hash,adapter_name,adapter_hash,capability_id,capability_key,capability_proof_hash,bound_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)",params![attempt_id,authority.role.to_string(),authority.settings_revision,authority.activation_id,authority.source,authority.profile_json.to_string(),authority.profile_hash,authority.project_config_revision_id,authority.project_configuration_hash,authority.adapter_name,authority.adapter_hash,authority.capability_id,authority.capability_key,authority.capability_proof_hash,now])?;
+        connection.execute("INSERT INTO trip_attempt_profiles(attempt_id,role,settings_revision,activation_id,source,profile_json,profile_hash,project_config_revision_id,project_configuration_hash,adapter_name,adapter_hash,capability_id,capability_key,capability_proof_hash,first_use_id,bound_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)",params![attempt_id,authority.role.to_string(),authority.settings_revision,authority.activation_id,authority.source,authority.profile_json.to_string(),authority.profile_hash,authority.project_config_revision_id,authority.project_configuration_hash,authority.adapter_name,authority.adapter_hash,authority.capability_id,authority.capability_key,authority.capability_proof_hash,authority.first_use_id,now])?;
     }
     Ok(())
 }
@@ -1312,20 +1505,27 @@ pub(crate) fn attempt_launch_identity(
     role: RoleKind,
     revision: i64,
 ) -> Result<Option<CapabilityIdentity>> {
-    let bound: Option<(String, String, i64)> = connection
+    let bound: Option<(Option<String>, String, i64, Option<String>)> = connection
         .query_row(
-            "SELECT capability_id, capability_key, settings_revision FROM trip_attempt_profiles
+            "SELECT capability_id, capability_key, settings_revision, first_use_id FROM trip_attempt_profiles
              WHERE attempt_id=?1 AND role=?2",
             params![attempt_id, role.to_string()],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )
         .optional()?;
-    if let Some((id, key, checked_revision)) = bound {
+    if let Some((id, key, checked_revision, local)) = bound {
         if checked_revision != revision {
             bail!("This role changed. Review the task's team settings and try again.")
         }
-        let identity = crate::store::require_capability_record_contract_in(connection, &id, &key)
-            .map_err(|error| match error.downcast_ref::<rusqlite::Error>() {
+        let identity = match local {
+            Some(local) => first_use::identity(connection, &local, &key),
+            None => crate::store::require_capability_record_contract_in(
+                connection,
+                &id.context(UnverifiedRoleProfile)?,
+                &key,
+            ),
+        }
+        .map_err(|error| match error.downcast_ref::<rusqlite::Error>() {
             Some(rusqlite::Error::QueryReturnedNoRows) | None => {
                 error.context(UnverifiedRoleProfile)
             }
@@ -1358,11 +1558,15 @@ pub(crate) fn require_attempt_profile_launch_with_bundles(
     revision: i64,
     launch: &crate::domain::LaunchConfig,
     bundles: &crate::provider_compatibility::BundleSet,
-) -> Result<()> {
-    let (capability_id,capability_key,proof_hash):(String,String,String)=connection.query_row(
-        "SELECT capability_id,capability_key,capability_proof_hash FROM trip_attempt_profiles WHERE attempt_id=?1 AND role=?2 AND settings_revision=?3",
-        params![attempt_id,role.to_string(),revision],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?))
+) -> Result<Option<String>> {
+    let (capability_id,capability_key,proof_hash,local):(Option<String>,String,Option<String>,Option<String>)=connection.query_row(
+        "SELECT capability_id,capability_key,capability_proof_hash,first_use_id FROM trip_attempt_profiles WHERE attempt_id=?1 AND role=?2 AND settings_revision=?3",
+        params![attempt_id,role.to_string(),revision],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?))
     ).optional()?.ok_or_else(||anyhow!("attempt lacks an effective task-profile binding for this exact role setting revision"))?;
+    // A previously qualified attempt cannot silently fall back to first use.
+    if local.is_none() {
+        crate::store::require_supported_capability_in(connection, launch, bundles)?;
+    }
     let task_id: String = connection.query_row(
         "SELECT task_id FROM attempts WHERE id=?1",
         params![attempt_id],
@@ -1376,10 +1580,12 @@ pub(crate) fn require_attempt_profile_launch_with_bundles(
         authority.capability_key,
         authority.capability_proof_hash,
     );
-    if (capability_id, capability_key, proof_hash) != (current_id, current_key, current_proof) {
+    if local != authority.first_use_id
+        || (capability_id, capability_key, proof_hash) != (current_id, current_key, current_proof)
+    {
         bail!("attempt task-profile capability binding is stale; explicit activation is required before replacement")
     }
-    Ok(())
+    Ok(local)
 }
 
 pub(crate) fn replace_attempt_profile(
@@ -1388,7 +1594,7 @@ pub(crate) fn replace_attempt_profile(
     authority: &TaskProfileAuthority,
     now: &str,
 ) -> Result<()> {
-    let changed=connection.execute("UPDATE trip_attempt_profiles SET settings_revision=?1,activation_id=?2,source=?3,profile_json=?4,profile_hash=?5,project_config_revision_id=?6,project_configuration_hash=?7,adapter_name=?8,adapter_hash=?9,capability_id=?10,capability_key=?11,capability_proof_hash=?12,bound_at=?13 WHERE attempt_id=?14 AND role=?15",params![authority.settings_revision,authority.activation_id,authority.source,authority.profile_json.to_string(),authority.profile_hash,authority.project_config_revision_id,authority.project_configuration_hash,authority.adapter_name,authority.adapter_hash,authority.capability_id,authority.capability_key,authority.capability_proof_hash,now,attempt_id,authority.role.to_string()])?;
+    let changed=connection.execute("UPDATE trip_attempt_profiles SET settings_revision=?1,activation_id=?2,source=?3,profile_json=?4,profile_hash=?5,project_config_revision_id=?6,project_configuration_hash=?7,adapter_name=?8,adapter_hash=?9,capability_id=?10,capability_key=?11,capability_proof_hash=?12,first_use_id=?16,bound_at=?13 WHERE attempt_id=?14 AND role=?15",params![authority.settings_revision,authority.activation_id,authority.source,authority.profile_json.to_string(),authority.profile_hash,authority.project_config_revision_id,authority.project_configuration_hash,authority.adapter_name,authority.adapter_hash,authority.capability_id,authority.capability_key,authority.capability_proof_hash,now,attempt_id,authority.role.to_string(),authority.first_use_id])?;
     if changed != 1 {
         bail!("attempt task-profile binding is unavailable for replacement")
     }
@@ -1401,7 +1607,7 @@ pub(crate) fn replace_attempt_profile(
         .optional()?;
     if let Some(workspace_policy) = workspace_policy {
         let profiles = {
-            let mut statement=connection.prepare("SELECT json_object('role',role,'settings_revision',settings_revision,'source',source,'profile',json(profile_json),'profile_hash',profile_hash,'project_config_revision_id',project_config_revision_id,'project_configuration_hash',project_configuration_hash,'adapter',adapter_name,'adapter_hash',adapter_hash,'capability_id',capability_id,'capability_key',capability_key,'capability_proof_hash',capability_proof_hash) FROM trip_attempt_profiles WHERE attempt_id=?1 ORDER BY role")?;
+            let mut statement=connection.prepare("SELECT json_object('role',role,'settings_revision',settings_revision,'source',source,'profile',json(profile_json),'profile_hash',profile_hash,'project_config_revision_id',project_config_revision_id,'project_configuration_hash',project_configuration_hash,'adapter',adapter_name,'adapter_hash',adapter_hash,'capability_id',capability_id,'capability_key',capability_key,'capability_proof_hash',capability_proof_hash,'first_use_id',first_use_id) FROM trip_attempt_profiles WHERE attempt_id=?1 ORDER BY role")?;
             let rows = statement
                 .query_map(params![attempt_id], |row| row.get::<_, String>(0))?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -1620,53 +1826,18 @@ pub(crate) fn read_only_profile_boundary(
         settings_revision: revision,
     }
     };
-    // The same current-capability rule that ordinary task-profile authority
-    // uses: the activation's capability must still be the newest supported
-    // observation for that executable and role.
-    let activation: Option<(String, String, String, String, String, String)> = connection
-        .query_row(
-            "SELECT a.id,a.profile_hash,a.adapter_hash,a.capability_id,a.capability_key,a.capability_proof_hash
-             FROM trip_task_profile_activations a JOIN capabilities c ON c.id=a.capability_id
-             WHERE a.task_id=?1 AND a.role=?2 AND a.settings_revision=?3 AND a.project_config_revision_id=?4
-               AND c.rowid=(SELECT latest_capability.rowid FROM capabilities latest_capability
-                 WHERE latest_capability.provider=c.provider AND latest_capability.executable_version=c.executable_version
-                   AND latest_capability.role=c.role AND latest_capability.mode=c.mode
-                 ORDER BY latest_capability.checked_at DESC,latest_capability.rowid DESC LIMIT 1)
-               AND c.status='supported' AND c.config_hash=a.capability_key AND c.proof_json!='{}'
-             ORDER BY a.activated_at DESC,a.rowid DESC LIMIT 1",
-            params![task_id, role_name, revision, bound_configuration],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?)),
-        )
-        .optional()?;
-    let Some((activation_id, profile_hash, adapter_hash, capability_id, capability_key, proof)) =
-        activation
-    else {
-        return Ok(verify_again());
+    let authority = match require_recorded_task_profile_authority(
+        connection, &task_id, &role_name, revision, None,
+    ) {
+        Ok(authority)
+            if authority.activation_id.is_some()
+                && authority.project_config_revision_id == bound_configuration =>
+        {
+            authority
+        }
+        Err(error) if error.is::<rusqlite::Error>() => return Err(error),
+        _ => return Ok(verify_again()),
     };
-    if crate::store::require_capability_record_contract_in(
-        connection,
-        &capability_id,
-        &capability_key,
-    )
-    .is_err()
-    {
-        return Ok(verify_again());
-    }
-    let Ok((mut authority, _)) =
-        task_profile_descriptor(connection, &task_id, &role_name, revision)
-    else {
-        return Ok(verify_again());
-    };
-    if authority.profile_hash != profile_hash
-        || authority.adapter_hash != adapter_hash
-        || authority.project_config_revision_id != bound_configuration
-    {
-        return Ok(verify_again());
-    }
-    authority.activation_id = Some(activation_id);
-    authority.capability_id = capability_id;
-    authority.capability_key = capability_key;
-    authority.capability_proof_hash = proof;
     Ok(ReadOnlyProfileBoundary::Ready {
         authority,
         from_revision: bound_revision,
@@ -1678,6 +1849,7 @@ pub(crate) fn read_only_profile_boundary(
 /// whether to wait.
 pub(crate) fn materialize_read_only_profile(
     connection: &Connection,
+    bundles: &crate::provider_compatibility::BundleSet,
     attempt_id: &str,
     role: RoleKind,
     now: &str,
@@ -1688,6 +1860,8 @@ pub(crate) fn materialize_read_only_profile(
         from_revision,
     } = &boundary
     {
+        let identity = authority.identity(connection)?;
+        crate::providers::require_recorded_profile(bundles, &identity)?;
         // The ready workspace's reviewed policy and materialized files must be
         // intact before its profile projection is rewritten, and still intact
         // afterwards; any drift aborts the whole transaction.
@@ -1774,20 +1948,23 @@ pub fn activate_task_profile(
         &runtime.executable,
         &runtime.compatibility_bundles,
     )?;
-    let (capability, key, proof) = capability_binding(
+    bind_profile(
         &connection,
         &launch.config,
-        &authority,
+        &mut authority,
         &runtime.compatibility_bundles,
     )?;
-    authority.capability_id = capability;
-    authority.capability_key = key;
-    authority.capability_proof_hash = proof;
     let now = Utc::now().to_rfc3339();
     let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let id = uuid::Uuid::new_v4().to_string();
-    tx.execute("INSERT OR IGNORE INTO trip_task_profile_activations(id,task_id,role,settings_id,settings_revision,profile_json,profile_hash,project_config_revision_id,project_configuration_hash,adapter_name,adapter_hash,capability_id,capability_key,capability_proof_hash,activated_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)",params![id,task_id,role.to_string(),authority.settings_id,settings_revision,authority.profile_json.to_string(),authority.profile_hash,authority.project_config_revision_id,authority.project_configuration_hash,authority.adapter_name,authority.adapter_hash,authority.capability_id,authority.capability_key,authority.capability_proof_hash,now])?;
-    let activation:String=tx.query_row("SELECT id FROM trip_task_profile_activations WHERE task_id=?1 AND role=?2 AND settings_revision=?3 AND project_config_revision_id=?4 AND adapter_hash=?5 AND capability_id=?6 AND capability_key=?7 AND capability_proof_hash=?8 ORDER BY activated_at DESC LIMIT 1",params![task_id,role.to_string(),settings_revision,authority.project_config_revision_id,authority.adapter_hash,authority.capability_id,authority.capability_key,authority.capability_proof_hash],|row|row.get(0))?;
+    tx.execute("INSERT OR IGNORE INTO trip_task_profile_activations(id,task_id,role,settings_id,settings_revision,profile_json,profile_hash,project_config_revision_id,project_configuration_hash,adapter_name,adapter_hash,capability_id,capability_key,capability_proof_hash,first_use_id,activated_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)",params![id,task_id,role.to_string(),authority.settings_id,settings_revision,authority.profile_json.to_string(),authority.profile_hash,authority.project_config_revision_id,authority.project_configuration_hash,authority.adapter_name,authority.adapter_hash,authority.capability_id,authority.capability_key,authority.capability_proof_hash,authority.first_use_id,now])?;
+    let activation:String=tx.query_row("SELECT id FROM trip_task_profile_activations WHERE task_id=?1 AND role=?2 AND settings_revision=?3 AND project_config_revision_id=?4 AND adapter_hash=?5 AND capability_id IS ?6 AND capability_key=?7 AND capability_proof_hash IS ?8 AND first_use_id IS ?9 ORDER BY activated_at DESC LIMIT 1",params![task_id,role.to_string(),settings_revision,authority.project_config_revision_id,authority.adapter_hash,authority.capability_id,authority.capability_key,authority.capability_proof_hash,authority.first_use_id],|row|row.get(0))?;
+    if activation != id {
+        tx.execute(
+            "UPDATE trip_task_profile_activations SET activated_at=?1 WHERE id=?2",
+            params![now, activation],
+        )?;
+    }
     authority.activation_id = Some(activation.clone());
     let unstarted_attempt: Option<String> = tx
         .query_row(
@@ -1884,6 +2061,13 @@ fn require_attempt_ready_state(
         if !valid {
             bail!("setup permit does not match the exact operation, attempt, fixture identity, and approved action")
         }
+        require_setup_guidance(
+            connection,
+            setup_operation
+                .as_deref()
+                .context("Missing setup operation")?,
+            None,
+        )?;
         return Ok(());
     }
     require_project_ready(connection, &project_id)?;
@@ -2770,9 +2954,7 @@ fn validate_policy_identity(
                         "project_configuration_hash",
                         "adapter",
                         "adapter_hash",
-                        "capability_id",
                         "capability_key",
-                        "capability_proof_hash",
                     ]
                     .iter()
                     .any(|field| {
@@ -2781,6 +2963,25 @@ fn validate_policy_identity(
                             .and_then(serde_json::Value::as_str)
                             .is_none_or(str::is_empty)
                     })
+                    || match profile
+                        .get("first_use_id")
+                        .and_then(serde_json::Value::as_str)
+                    {
+                        Some(id) => {
+                            id.is_empty()
+                                || ["capability_id", "capability_proof_hash"]
+                                    .iter()
+                                    .any(|field| profile.get(*field).is_some_and(|v| !v.is_null()))
+                        }
+                        None => ["capability_id", "capability_proof_hash"]
+                            .iter()
+                            .any(|field| {
+                                profile
+                                    .get(*field)
+                                    .and_then(serde_json::Value::as_str)
+                                    .is_none_or(str::is_empty)
+                            }),
+                    }
                 {
                     bail!("activated-project task profile binding is incomplete")
                 }
@@ -3114,6 +3315,28 @@ pub fn execute_human_with_runtime(
                 *expected_project_version,
                 host_manager,
             )?,
+            TripHumanAction::CheckSetupLocally {
+                setup_operation_id,
+                proposal_hash,
+            } => {
+                first_use::check_setup(store, runtime, &receipt, setup_operation_id, proposal_hash)?
+            }
+            TripHumanAction::CheckRuntimeLocally {
+                project_id,
+                expected_version,
+                role,
+                task_id,
+                settings_revision,
+            } => first_use::check_runtime(
+                store,
+                runtime,
+                &receipt,
+                project_id,
+                *expected_version,
+                *role,
+                task_id.as_deref(),
+                *settings_revision,
+            )?,
             TripHumanAction::AuthorizeSetupProbes {
                 setup_operation_id,
                 proposal_hash,
@@ -3264,6 +3487,7 @@ pub fn execute_human_with_runtime(
                 plan_hash,
             } => authorize_implementation(
                 store,
+                runtime,
                 &receipt,
                 task_id,
                 attempt_id,
@@ -3339,7 +3563,7 @@ fn setup_lookup_error(action: &TripHumanAction, error: anyhow::Error) -> anyhow:
         SaveSetupDraft { .. } | ReviseSetupDraft { .. } => {
             "The selected setup is no longer available for editing. Refresh Project setup and open the current draft."
         }
-        AuthorizeSetupProbes { .. } | FinalizeInstallation { .. } => {
+        CheckSetupLocally { .. } | AuthorizeSetupProbes { .. } | FinalizeInstallation { .. } => {
             "The draft or its team checks are unavailable. Refresh Project setup and review the current checks."
         }
         AuthorizeInstallation { .. } | ApplyInstallation { .. } => {
@@ -3351,7 +3575,8 @@ fn setup_lookup_error(action: &TripHumanAction, error: anyhow::Error) -> anyhow:
         MigrateAttempt { .. } => {
             "The task attempt or its workspace is unavailable for migration. Refresh the task and check the current attempt."
         }
-        PrepareRuntimeAdmission { .. }
+        CheckRuntimeLocally { .. }
+        | PrepareRuntimeAdmission { .. }
         | AuthorizeRuntimeAdmission { .. }
         | PublishRuntimeProof { .. } => {
             "The runtime check or its settings are unavailable. Refresh Project setup and review the current settings."
@@ -4872,9 +5097,12 @@ fn save_setup_draft(
             params![serde_json::to_string(profile)?, json_hash(profile)?, now, setup_id, key],
         )?;
     }
+    let guidance = read_application_guidance(&tx, &project_id, &proposal)?;
     tx.execute(
-        "UPDATE trip_setup_operations SET state='draft',proposal_json=?1,proposal_hash=?2,approved_preimages_hash=?3,updated_at=?4 WHERE id=?5",
-        params![proposal_json.to_string(), proposal_hash, preimages_hash, now, setup_id],
+        "UPDATE trip_setup_operations SET state='draft',proposal_json=?1,proposal_hash=?2,approved_preimages_hash=?3,
+             updated_at=?4,guidance_base_revision=?6,guidance_hash=?7 WHERE id=?5",
+        params![proposal_json.to_string(), proposal_hash, preimages_hash, now, setup_id,
+            guidance.base_revision, guidance.binding_hash],
     )?;
     tx.execute(
         "UPDATE trip_project_state SET reason='Review the team checks in Project setup before starting.',updated_at=?1 WHERE project_id=?2",
@@ -4953,7 +5181,10 @@ fn revise_setup_draft(
     if let Some(result) = lookup_trip_receipt(&tx, receipt)? {
         return Ok(result);
     }
-    require_setup_proof_bindings(&tx, source_setup_id, &proof_bindings)?;
+    // A new review may replace guides whose original commit is no longer current.
+    if setup_proof_bindings(&tx, source_setup_id)? != proof_bindings {
+        bail!("setup proof or profile bindings changed during preparation")
+    }
     let (project_id,project_version,source_state,fixture_project,validation_task,discovery_attempt,inventory):(String,i64,String,String,String,String,String)=tx.query_row(
         "SELECT so.project_id,p.version,so.state,so.fixture_project_id,so.validation_task_id,so.discovery_attempt_id,so.target_inventory_json
          FROM trip_setup_operations so JOIN projects p ON p.id=so.project_id
@@ -4998,10 +5229,11 @@ fn revise_setup_draft(
             params![now, source_setup_id],
         )?;
     }
+    let guidance = read_application_guidance(&tx, &project_id, &proposal)?;
     tx.execute(
-        "INSERT INTO trip_setup_operations(id,project_id,fixture_project_id,validation_task_id,discovery_attempt_id,state,target_inventory_json,proposal_json,proposal_hash,approved_preimages_hash,supersedes_setup_operation_id,created_at,updated_at)
-         VALUES(?1,?2,?3,?4,?5,'draft',?6,?7,?8,?9,?10,?11,?11)",
-        params![new_setup_id,project_id,fixture_project,validation_task,discovery_attempt,inventory,proposal_json.to_string(),proposal_hash,preimages_hash,supersedes,now],
+        "INSERT INTO trip_setup_operations(id,project_id,fixture_project_id,validation_task_id,discovery_attempt_id,state,target_inventory_json,proposal_json,proposal_hash,approved_preimages_hash,supersedes_setup_operation_id,created_at,updated_at,guidance_base_revision,guidance_hash)
+         VALUES(?1,?2,?3,?4,?5,'draft',?6,?7,?8,?9,?10,?11,?11,?12,?13)",
+        params![new_setup_id,project_id,fixture_project,validation_task,discovery_attempt,inventory,proposal_json.to_string(),proposal_hash,preimages_hash,supersedes,now,guidance.base_revision,guidance.binding_hash],
     )?;
     let mut changed_roles = Vec::new();
     let mut selections = vec![(
@@ -5173,11 +5405,26 @@ pub(crate) fn project_role_preparation(
     let verified =
         runtime_probe_plan_binding(connection, project_id, None, &fixture, &plan, launch)?
             .is_some();
+    let first_use = !verified
+        && first_use::find(
+            connection,
+            project_id,
+            None,
+            None,
+            plan.role,
+            &plan.project_config_revision_id,
+            &plan.profile_hash,
+            &plan.adapter_hash,
+            &plan.capability_key,
+        )?
+        .is_some()
+        && first_use::require_role_selection(&identity, bundles).is_ok();
     Ok(RolePreparationAuthority {
         source: plan.source,
         adapter_name: plan.adapter_name,
-        exact_runtime_authority: verified,
-        exact_runtime_reason: (!verified)
+        first_use,
+        exact_runtime_authority: verified || first_use,
+        exact_runtime_reason: (!verified && !first_use)
             .then(|| "Check this role’s access in Project setup.".to_owned()),
         task_profile_activated: false,
         task_profile_reason: None,
@@ -5190,10 +5437,10 @@ fn runtime_source_bindings(
     task: Option<&str>,
 ) -> Result<String> {
     Ok(connection.query_row(
-        "SELECT json_array(p.version,p.repository_path,p.repository_identity,p.settings_json,
+        "SELECT json_array(p.version,p.repository_path,p.repository_identity,p.base_revision,p.settings_json,
           s.readiness,s.setup_operation_id,s.active_config_revision_id,s.manifest_hash,
           r.config_json,r.adapters_json,r.configuration_hash,
-          (SELECT json_group_array(json_array(id,state,fixture_project_id,supersedes_setup_operation_id)) FROM
+          (SELECT json_group_array(json_array(id,state,fixture_project_id,supersedes_setup_operation_id,guidance_base_revision,guidance_hash)) FROM
             (SELECT * FROM trip_setup_operations WHERE project_id=p.id ORDER BY id)),
           (SELECT json_group_array(json_array(id,repository_path,repository_identity,base_revision)) FROM
             (SELECT * FROM projects WHERE id IN (SELECT fixture_project_id FROM trip_setup_operations WHERE project_id=p.id) ORDER BY id)),
@@ -6336,20 +6583,33 @@ fn validate_current_runtime_admission_scope(
     Ok(RuntimeScopeValidation::Current(serde_json::json!({
         "project_id":project_id,
         "task_id":task_id,
-        "entity_version":entity_version,
         "setup_operation_id":setup_id,
         "fixture_project_id":fixture_project,
         "fixture_repository_identity":fixture_identity,
         "fixture_root_hash":sha256(fixture_root.as_bytes()),
-        "cmux_socket_path_hash":cmux_socket_path.map(|path| sha256(path.as_bytes())),
-        "scope_hash":current_scope,
         "profiles":plans.iter().map(|plan|serde_json::json!({
             "role":plan.role,"settings_revision":plan.settings_revision,"source":plan.source,"profile_hash":plan.profile_hash,
             "project_config_revision_id":plan.project_config_revision_id,"project_configuration_hash":plan.project_configuration_hash,
             "adapter":plan.adapter_name,"adapter_hash":plan.adapter_hash,"capability_key":plan.capability_key,
-            "capability_identity":plan.capability_identity_json
+            "capability_identity":plan.capability_identity_json,
+            "cmux_socket_path_hash":cmux_socket_path.filter(|_| plan.config.provider == Provider::Claude)
+                .map(|path| sha256(path.as_bytes()))
         })).collect::<Vec<_>>()
     })))
+}
+
+// The group hash gates publication above. Only the observed role earns evidence.
+fn published_role_scope(mut scope: serde_json::Value, role: RoleKind) -> Result<serde_json::Value> {
+    let profiles = scope["profiles"]
+        .as_array_mut()
+        .context("Missing runtime profiles")?;
+    let name = role.to_string();
+    profiles.retain(|profile| profile["role"] == name);
+    if profiles.len() != 1 {
+        bail!("Expected one checked runtime profile for {role}")
+    }
+    scope["scope_hash"] = json_hash(&scope)?.into();
+    Ok(scope)
 }
 
 pub(crate) fn require_current_runtime_admission_scope(
@@ -6567,7 +6827,10 @@ fn publish_runtime_proof(
     let (publication_scope, bindings) = {
         let connection = store.lock()?;
         match validate_current_runtime_admission_scope(&connection, runtime, admission_id) {
-            Ok(RuntimeScopeValidation::Current(scope)) => (scope, runtime_admission_bindings(&connection, admission_id)?),
+            Ok(RuntimeScopeValidation::Current(scope)) => (
+                published_role_scope(scope, role)?,
+                runtime_admission_bindings(&connection, admission_id)?,
+            ),
             Ok(RuntimeScopeValidation::Drift(reason)) => {
                 drop(connection);
                 mark_runtime_publication_stale(store, receipt, admission_id, role)?;
@@ -6824,7 +7087,7 @@ fn publish_runtime_proof(
     if runtime_admission_bindings(&tx, admission_id)? != bindings {
         bail!("runtime admission scope mismatch during publication")
     }
-    let capability_id:String=tx.query_row("SELECT id FROM capabilities WHERE config_hash=?1 AND role=?2 AND mode='interactive_pty' AND status='supported' AND proof_json!='{}'",params![capability_key,role.to_string()],|row|row.get(0))?;
+    let capability_id = published_capability_id(&tx, &session, role, &capability_key)?;
     if tx.execute("UPDATE trip_runtime_probes SET state='published',capability_id=?1,published_at=?2,updated_at=?2 WHERE admission_id=?3 AND role=?4 AND state='evidence_recorded'",params![capability_id,now,admission_id,role.to_string()])? != 1 { bail!("runtime proof publication state changed") }
     let remaining:i64=tx.query_row("SELECT COUNT(*) FROM trip_runtime_probes WHERE admission_id=?1 AND state NOT IN ('current','published')",params![admission_id],|row|row.get(0))?;
     let admission_state = refresh_runtime_admission_state(&tx, admission_id, &now)?;
@@ -6894,6 +7157,23 @@ fn functional_publication_session(
     }
 }
 
+fn published_capability_id(
+    db: &Connection,
+    session: &str,
+    role: RoleKind,
+    key: &str,
+) -> Result<String> {
+    db.query_row(
+        "SELECT c.id FROM capabilities c JOIN sessions s ON s.id=?1
+         WHERE c.provider=s.provider AND c.executable_version=s.executable_version
+           AND c.role=?2 AND c.mode='interactive_pty' AND c.config_hash=?3
+           AND c.status='supported' AND json_extract(c.proof_json,'$.session_id')=s.id",
+        params![session, role.to_string(), key],
+        |row| row.get(0),
+    )
+    .context("The published proof was withdrawn or superseded")
+}
+
 fn publish_functional_runtime_proof(
     store: &Store,
     runtime: &CapabilityRuntime,
@@ -6906,7 +7186,7 @@ fn publish_functional_runtime_proof(
         let connection = store.lock()?;
         match validate_current_runtime_admission_scope(&connection, runtime, admission_id)? {
             RuntimeScopeValidation::Current(scope) => (
-                scope,
+                published_role_scope(scope, role)?,
                 runtime_admission_bindings(&connection, admission_id)?,
             ),
             RuntimeScopeValidation::Drift(reason) => {
@@ -6959,6 +7239,12 @@ fn publish_functional_runtime_proof(
     let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     if runtime_admission_bindings(&tx, admission_id)? != bindings {
         bail!("runtime admission scope mismatch during publication")
+    }
+    let key = published["config_hash"]
+        .as_str()
+        .context("Missing functional proof key")?;
+    if published_capability_id(&tx, &session, role, key)? != capability {
+        bail!("The functional capability changed during publication")
     }
     if tx.execute("UPDATE trip_runtime_probes SET state='published',capability_id=?1,published_at=?2,updated_at=?2 WHERE admission_id=?3 AND role=?4 AND state='evidence_recorded'",params![capability,now,admission_id,role.to_string()])? != 1 { bail!("runtime proof publication state changed") }
     let state = refresh_runtime_admission_state(&tx, admission_id, &now)?;
@@ -7094,6 +7380,7 @@ fn authorize_probes(
     validate_setup_proposal(&proposal)?;
     let (affected, proof_bindings) = {
         let connection = store.lock()?;
+        require_setup_guidance(&connection, setup_id, None)?;
         let mut roles = Vec::new();
         for role in [
             RoleKind::Manager,
@@ -8333,7 +8620,6 @@ fn adopt_installation(
             "SELECT id FROM trip_setup_operations WHERE project_id=?1 AND proposal_hash=?2 AND state IN ('probing','preflight_complete') ORDER BY created_at DESC LIMIT 1",
             params![project_id,proposal_hash], |row| row.get(0),
         ).optional()?.ok_or_else(||anyhow!("adoption requires the matching project-bound setup draft and approved live profile preflight"))?;
-        require_all_setup_proofs(&connection, &setup_id, runtime)?;
         let preflight = effective_preflight_json(&connection, &setup_id, &proposal, runtime)?
             ["receipts"]
             .to_string();
@@ -8372,6 +8658,7 @@ fn adopt_installation(
     }
     let revision =
         insert_config_revision(&tx, project_id, &proposal, "activated", &now, &preflight)?;
+    first_use::activate(&tx, &setup_id, &revision)?;
     tx.execute(
         "UPDATE trip_config_revisions SET state='superseded' WHERE project_id=?1 AND state='activated' AND id!=?2",
         params![project_id,revision],
@@ -8806,9 +9093,10 @@ fn migrate_attempt(
         expected_task_version + 1
     };
     let profiles = prepare_attempt_profiles(preparation, task_id, Path::new(&workspace), runtime)?;
-    let capability_bindings = profiles.iter().map(|profile| -> Result<String> {
-        Ok(preparation.query_row("SELECT json_array(id,status,config_hash,proof_json,checked_at) FROM capabilities WHERE id=?1", params![profile.capability_id], |row| row.get(0))?)
-    }).collect::<Result<Vec<_>>>()?;
+    let capability_bindings = profiles
+        .iter()
+        .map(|profile| -> Result<String> { profile.revision_binding(preparation) })
+        .collect::<Result<Vec<_>>>()?;
     let source_bindings = runtime_source_bindings(preparation, &project_id, Some(task_id))?;
     let prior_workspace = attempt_workspace_binding(preparation, attempt_id)?;
     let prior_attempt: String = preparation.query_row("SELECT json_array(workflow_version,workflow_hash,upstream_source_hash,overlay_hash,legacy_migration_required,phase,structured_plan_id,plan_hash,plan_approved_at,status) FROM attempts WHERE id=?1", params![attempt_id], |row| row.get(0))?;
@@ -8822,7 +9110,7 @@ fn migrate_attempt(
         bail!("migration bindings changed during policy preparation")
     }
     for (profile, expected) in profiles.iter().zip(&capability_bindings) {
-        let current: String = tx.query_row("SELECT json_array(id,status,config_hash,proof_json,checked_at) FROM capabilities WHERE id=?1", params![profile.capability_id], |row| row.get(0))?;
+        let current = profile.revision_binding(&tx)?;
         if &current != expected {
             bail!("migration capability changed during preparation")
         }
@@ -9154,6 +9442,7 @@ fn extend_review_budget(
 
 fn authorize_implementation(
     store: &Store,
+    runtime: &CapabilityRuntime,
     receipt: &CommandReceipt<'_>,
     task_id: &str,
     attempt_id: &str,
@@ -9175,6 +9464,7 @@ fn authorize_implementation(
     }
     let result = authorize_implementation_in(
         &tx,
+        runtime,
         operation_id,
         task_id,
         attempt_id,
@@ -9189,6 +9479,7 @@ fn authorize_implementation(
 
 pub(crate) fn authorize_implementation_in(
     tx: &rusqlite::Transaction<'_>,
+    runtime: &CapabilityRuntime,
     operation_id: &str,
     task_id: &str,
     attempt_id: &str,
@@ -9210,6 +9501,36 @@ pub(crate) fn authorize_implementation_in(
         .ok_or_else(|| {
             anyhow!("implementation authorization is stale or exact plan approval is missing")
         })?;
+    let workspace: String = tx.query_row(
+        "SELECT path FROM workspaces WHERE attempt_id=?1 AND state='ready'",
+        [attempt_id],
+        |row| row.get(0),
+    )?;
+    for profile in prepare_attempt_profiles(tx, task_id, Path::new(&workspace), runtime)? {
+        let matches: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM trip_attempt_profiles WHERE attempt_id=?1 AND role=?2
+               AND settings_revision=?3 AND profile_hash=?4 AND project_config_revision_id=?5
+               AND adapter_hash=?6 AND capability_key=?7 AND capability_id IS ?8
+               AND capability_proof_hash IS ?9 AND first_use_id IS ?10 AND activation_id IS ?11)",
+            params![
+                attempt_id,
+                profile.role.to_string(),
+                profile.settings_revision,
+                profile.profile_hash,
+                profile.project_config_revision_id,
+                profile.adapter_hash,
+                profile.capability_key,
+                profile.capability_id,
+                profile.capability_proof_hash,
+                profile.first_use_id,
+                profile.activation_id
+            ],
+            |row| row.get(0),
+        )?;
+        if !matches {
+            bail!("The {} profile changed before implementation", profile.role)
+        }
+    }
     tx.execute(
         "UPDATE trip_structured_plans SET implementation_authorized_at=?1 WHERE id=?2 AND implementation_authorized_at IS NULL",
         params![now, plan_id],
@@ -10013,14 +10334,15 @@ pub(crate) fn record_explorer_outcome(
     Ok(())
 }
 
+const MAX_GUIDANCE_PATHS: usize = 64;
+const MAX_GUIDANCE_PATH_BYTES: usize = 4 * 1024;
+
 fn validate_setup_proposal_summary(
     connection: &Connection,
     setup_id: &str,
     evidence: &serde_json::Value,
 ) -> Result<()> {
     const MAX_POLICY_TEXT_BYTES: usize = 64 * 1024;
-    const MAX_GUIDANCE_PATHS: usize = 64;
-    const MAX_GUIDANCE_PATH_BYTES: usize = 4 * 1024;
     const MAX_VERIFICATION_COMMANDS: usize = 64;
     const MAX_COMMAND_BYTES: usize = 8 * 1024;
 
@@ -12708,13 +13030,24 @@ pub fn setup_read(
     if is_secret_like(relative_path) {
         bail!("setup discovery cannot read secret-like paths")
     }
-    let root = PathBuf::from(root).canonicalize()?;
-    let path = contained_path(&root, relative_path, true)?;
-    let metadata = fs::symlink_metadata(&path)?;
-    if !metadata.is_file() || metadata.len() > 256 * 1024 {
+    let mut guidance = {
+        let connection = store.lock()?;
+        require_setup_guidance(&connection, &setup_id, None)?
+    };
+    let bytes = if let Some(bytes) = guidance.files.remove(relative_path) {
+        bytes
+    } else {
+        let root = PathBuf::from(root).canonicalize()?;
+        let path = contained_path(&root, relative_path, true)?;
+        let metadata = fs::symlink_metadata(&path)?;
+        if !metadata.is_file() || metadata.len() > crate::workflow::MAX_GUIDANCE_FILE_BYTES as u64 {
+            bail!("setup read requires a regular file no larger than 256 KiB")
+        }
+        fs::read(&path)?
+    };
+    if bytes.len() > crate::workflow::MAX_GUIDANCE_FILE_BYTES {
         bail!("setup read requires a regular file no larger than 256 KiB")
     }
-    let bytes = fs::read(&path)?;
     let content = String::from_utf8(bytes.clone()).context("setup read requires UTF-8 text")?;
     let hash = sha256(&bytes);
     let now = Utc::now().to_rfc3339();
@@ -12748,6 +13081,7 @@ pub fn setup_context(
     else {
         return crate::store::functional_main_context_in(connection, context);
     };
+    require_setup_guidance(connection, &setup_id, None)?;
     if purpose == "runtime_probe" {
         let resumed: bool = connection.query_row(
             "SELECT EXISTS(
@@ -12939,15 +13273,16 @@ pub(crate) fn functional_main_resume_prompt() -> String {
 
 pub fn setup_launch_prompt(store: &Store, attempt_id: &str, role: RoleKind) -> Result<String> {
     let connection = store.lock()?;
-    let (purpose, action, nonce): (String, String, Option<String>) = connection
+    let (purpose, action, nonce, setup): (String, String, Option<String>, String) = connection
         .query_row(
-            "SELECT purpose,approved_action,nonce FROM trip_setup_permits
+            "SELECT purpose,approved_action,nonce,setup_operation_id FROM trip_setup_permits
          WHERE attempt_id=?1 AND role=?2 AND state='issued' ORDER BY created_at DESC LIMIT 1",
             params![attempt_id, role.to_string()],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )
         .optional()?
         .ok_or_else(|| anyhow!("setup role has no issued typed permit"))?;
+    require_setup_guidance(&connection, &setup, None)?;
     Ok(if purpose == "runtime_probe" {
         let nonce = nonce.ok_or_else(|| anyhow!("ordinary runtime probe nonce is missing"))?;
         let (fixture,workspace,service_sentinel,control_socket,cmux_socket_path,provider):(String,String,String,String,Option<String>,String)=connection.query_row(
@@ -14350,7 +14685,7 @@ fn setup_state_rows(connection: &Connection) -> Result<Vec<serde_json::Value>> {
                     so.proposal_json,so.proposal_hash,so.selected_profiles_hash,
                     so.approved_preimages_hash,so.probe_authorized_at,so.install_authorized_at,
                     so.final_source_set_hash,so.approved_source_set_hash,so.finalized_at,so.supersedes_setup_operation_id,
-                    so.error,so.created_at,so.updated_at,p.repository_path
+                    so.error,so.created_at,so.updated_at,p.repository_path,so.guidance_base_revision
              FROM trip_setup_operations so JOIN projects p ON p.id=so.project_id
              WHERE NOT (so.state IN ('aborted','superseded')
                AND EXISTS(SELECT 1 FROM trip_setup_operations ended JOIN tasks t ON t.id=ended.validation_task_id
@@ -14384,6 +14719,7 @@ fn setup_state_rows(connection: &Connection) -> Result<Vec<serde_json::Value>> {
                     row.get::<_, String>(19)?,
                     row.get::<_, String>(20)?,
                     row.get::<_, String>(21)?,
+                    row.get::<_, Option<String>>(22)?,
                 ))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -14413,6 +14749,7 @@ fn setup_state_rows(connection: &Connection) -> Result<Vec<serde_json::Value>> {
         created_at,
         updated_at,
         repository_path,
+        guidance_base_revision,
     ) in setups
     {
         let profiles = {
@@ -14610,6 +14947,7 @@ fn setup_state_rows(connection: &Connection) -> Result<Vec<serde_json::Value>> {
             "state":state,"target_inventory":serde_json::from_str::<serde_json::Value>(&inventory_json).unwrap_or_default(),
             "proposal":if proposal.as_object().is_some_and(|value|value.is_empty()){serde_json::Value::Null}else{proposal},
             "proposal_hash":proposal_hash,"selected_profiles_hash":selected_profiles_hash,
+            "guidance_base_revision":guidance_base_revision,
             "approved_preimages_hash":approved_preimages_hash,"destination_preview":destination_preview,
             "destination_preview_error":if destination_preview_missing{Some("The exact persisted destination preview is unavailable; save the draft again before approval")}else{None},
             "final_source_set_hash":final_source_set_hash.clone(),"approved_source_set_hash":approved_source_set_hash,
@@ -15436,6 +15774,17 @@ fn validate_setup_proposal(proposal: &SetupProposal) -> Result<()> {
         string_array(&proposal.verification, key)?;
     }
     validate_verification_contracts(&proposal.verification, &proposal.verification_contracts)?;
+    if proposal.application_owned() {
+        let optional = proposal.guidance.iter().filter(|path| *path != "AGENTS.md");
+        if optional.count() > MAX_GUIDANCE_PATHS
+            || proposal
+                .guidance
+                .iter()
+                .any(|path| path.len() > MAX_GUIDANCE_PATH_BYTES)
+        {
+            bail!("Choose at most {MAX_GUIDANCE_PATHS} optional guides with paths of at most 4 KiB each.")
+        }
+    }
     for guidance in &proposal.guidance {
         validate_relative(guidance)?;
     }
@@ -15682,6 +16031,141 @@ fn setup_proposal_preserving_configuration(
         existing.insert(field.clone(), value.clone());
     }
     Ok(serde_json::from_value(configuration)?)
+}
+
+#[derive(Default)]
+struct ReviewedGuidance {
+    base_revision: Option<String>,
+    binding_hash: Option<String>,
+    files: BTreeMap<String, Vec<u8>>,
+}
+
+fn read_application_guidance(
+    db: &Connection,
+    project: &str,
+    proposal: &SetupProposal,
+) -> Result<ReviewedGuidance> {
+    let mut reviewed = ReviewedGuidance::default();
+    if !proposal.application_owned() {
+        return Ok(reviewed);
+    }
+    let (path, identity, base): (String, String, String) = db.query_row(
+        "SELECT repository_path,repository_identity,base_revision FROM projects WHERE id=?1",
+        [project],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )?;
+    let root = Path::new(&path).canonicalize()?;
+    validate_guidance_files(&root, proposal)?;
+    let mut optional = Vec::new();
+    for relative in &proposal.guidance {
+        if relative == "AGENTS.md" {
+            let approved = proposal.agents_file["approved_content"]
+                .as_str()
+                .context("Review the existing AGENTS.md in Project setup.")?;
+            reviewed
+                .files
+                .insert(relative.clone(), approved.as_bytes().to_vec());
+        } else {
+            optional.push(relative.as_str());
+        }
+    }
+    if optional.is_empty() {
+        return Ok(reviewed);
+    }
+    let repository = crate::workspace::inspect_for_registration(&root)?;
+    if repository.identity != identity || repository.head != base {
+        bail!("The registered project changed. Relink it and review the guides again.")
+    }
+    let files = crate::workspace::committed_guides(
+        &repository.common_directory,
+        &base,
+        &optional,
+        crate::workflow::MAX_GUIDANCE_FILE_BYTES,
+    )
+    .context(
+        "Review the selected guides again. Each must be a regular file in the registered commit.",
+    )?;
+    if files.len() != optional.len() {
+        bail!("The registered commit is missing a selected guide.")
+    }
+    let mut hashes = Vec::with_capacity(files.len());
+    for (relative, bytes) in optional.into_iter().zip(files) {
+        let file = contained_path(&root, relative, true)?;
+        let hash = sha256(&bytes);
+        if fs::metadata(&file)?.len() != bytes.len() as u64
+            || hash_file(&file)?.as_deref() != Some(hash.as_str())
+        {
+            bail!("The guide at {relative} differs from the registered commit. Review the guides again.")
+        }
+        hashes.push((relative, hash));
+        reviewed.files.insert(relative.to_owned(), bytes);
+    }
+    reviewed.binding_hash = Some(json_hash(&(project, identity, &base, hashes))?);
+    reviewed.base_revision = Some(base);
+    Ok(reviewed)
+}
+
+fn require_setup_guidance(
+    db: &Connection,
+    setup: &str,
+    active_paths: Option<&[String]>,
+) -> Result<ReviewedGuidance> {
+    let row: Option<(String, String, String, Option<String>, Option<String>, Option<String>)> = db.query_row(
+        "SELECT p.id,p.base_revision,so.proposal_json,so.proposal_hash,so.guidance_base_revision,so.guidance_hash
+         FROM trip_setup_operations so JOIN projects p ON p.id=so.project_id
+         WHERE so.id=?1 AND json_extract(so.proposal_json,'$.workflow_storage')='application'",
+        [setup],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?)),
+    ).optional()?;
+    let Some((project, current, raw, proposal_hash, base, hash)) = row else {
+        if active_paths.is_some() {
+            bail!("Review the project guides in a new setup draft.")
+        }
+        return Ok(ReviewedGuidance::default());
+    };
+    let proposal: SetupProposal = serde_json::from_str(&raw)?;
+    if active_paths.is_some_and(|paths| paths != proposal.guidance.as_slice())
+        || proposal_hash != Some(json_hash(&serde_json::to_value(&proposal)?)?)
+    {
+        bail!("The reviewed setup changed. Review the project guides again.")
+    }
+    if proposal.guidance.iter().any(|path| path != "AGENTS.md")
+        && (base.as_ref() != Some(&current) || hash.is_none())
+    {
+        bail!("Review the guides at the registered commit and save a new setup draft.")
+    }
+    let reviewed = read_application_guidance(db, &project, &proposal)?;
+    if reviewed.base_revision != base || reviewed.binding_hash != hash {
+        bail!("The selected guides need review at the registered commit. Save a new setup draft.")
+    }
+    Ok(reviewed)
+}
+
+fn attempt_guidance(db: &Connection, attempt: &str) -> Result<ReviewedGuidance> {
+    let (setup, project, paths): (Option<String>, String, Option<String>) = db.query_row(
+        "SELECT a.setup_operation_id,t.project_id,json_extract(r.config_json,'$.guidance')
+         FROM attempts a JOIN tasks t ON t.id=a.task_id
+         LEFT JOIN trip_project_state s ON s.project_id=t.project_id
+         LEFT JOIN trip_config_revisions r ON r.id=s.active_config_revision_id
+           AND r.project_id=t.project_id AND json_extract(r.config_json,'$.workflow_storage')='application'
+         WHERE a.id=?1",
+        [attempt],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )?;
+    if let Some(setup) = setup {
+        return require_setup_guidance(db, &setup, None);
+    }
+    let Some(paths) = paths else {
+        return Ok(ReviewedGuidance::default());
+    };
+    let paths: Vec<String> = serde_json::from_str(&paths)?;
+    let setup = runtime_fixture_scope(db, &project)?.0;
+    require_setup_guidance(db, &setup, Some(&paths))
+}
+
+pub(crate) fn require_launch_guidance(db: &Connection, attempt: &str) -> Result<()> {
+    attempt_guidance(db, attempt)?;
+    Ok(())
 }
 
 fn validate_guidance_files(root: &Path, proposal: &SetupProposal) -> Result<()> {
@@ -16290,6 +16774,12 @@ fn setup_proof_bindings(connection: &Connection, setup: &str) -> Result<String> 
     Ok(connection.query_row(
         "SELECT json_array(so.proposal_hash,so.proposal_json,so.fixture_project_id,so.validation_task_id,so.discovery_attempt_id,
           (SELECT json_array(repository_path,repository_identity,base_revision) FROM projects WHERE id=so.fixture_project_id),
+          so.guidance_base_revision,so.guidance_hash,
+          (SELECT json_array(repository_path,repository_identity,base_revision,version) FROM projects WHERE id=so.project_id),
+          (SELECT json_group_array(json_array(b.id,b.capability_key,b.invalidated_at,b.preflight_json,c.status,c.checked_at))
+           FROM first_use_bindings b LEFT JOIN capabilities c ON c.config_hash=b.capability_key
+             AND c.provider=b.provider AND c.executable_version=b.executable_version AND c.role=b.role AND c.mode='interactive_pty'
+           WHERE b.setup_operation_id=so.id AND b.config_revision_id IS NULL),
           (SELECT json_group_array(json_array(role,selection_state,profile_hash,profile_json)) FROM
             (SELECT * FROM trip_setup_profile_selections WHERE setup_operation_id=so.id ORDER BY role)),
           (SELECT json_group_array(json_array(id,role,profile_hash,capability_key,capability_identity_json,adapter_hash,result,evidence_json,model_evidence)) FROM
@@ -16312,10 +16802,23 @@ fn require_setup_proof_bindings(
     if setup_proof_bindings(connection, setup)? != expected {
         bail!("setup proof or profile bindings changed during preparation")
     }
+    require_setup_guidance(connection, setup, None)?;
     Ok(())
 }
 
 fn require_all_setup_proofs(
+    connection: &Connection,
+    setup_id: &str,
+    runtime: &CapabilityRuntime,
+) -> Result<()> {
+    require_setup_guidance(connection, setup_id, None)?;
+    if first_use::setup_checks(connection, setup_id, runtime)?.is_some() {
+        return Ok(());
+    }
+    require_selected_receipts(connection, setup_id, runtime)
+}
+
+fn require_selected_receipts(
     connection: &Connection,
     setup_id: &str,
     runtime: &CapabilityRuntime,
@@ -16353,6 +16856,11 @@ fn effective_preflight_json(
     proposal: &SetupProposal,
     runtime: &CapabilityRuntime,
 ) -> Result<serde_json::Value> {
+    require_setup_guidance(connection, setup_id, None)?;
+    if let Some(checks) = first_use::setup_checks(connection, setup_id, runtime)? {
+        return Ok(checks);
+    }
+    require_selected_receipts(connection, setup_id, runtime)?;
     let mut receipts = Vec::new();
     let manager = proposal
         .host_manager
@@ -16815,15 +17323,10 @@ pub fn materialize_project_policy(
     let frozen_policy: serde_json::Value = serde_json::from_str(&frozen_policy_json)?;
     let borrowed = crate::workspace::policy_mode(&frozen_policy)?
         == crate::domain::WorkspaceMode::MainCheckout;
-    let (root, manifest_hash, guidance, rework_source, migration_guidance): (
-        String,
-        String,
-        String,
-        Option<std::result::Result<ReworkGuidanceSource, String>>,
-        Option<serde_json::Value>,
-    ) = {
+    let (root, manifest_hash, guidance, rework_source, migration_guidance, reviewed) = {
         let connection = store.lock()?;
         require_attempt_ready(&connection, attempt_id, None)?;
+        let reviewed = attempt_guidance(&connection, attempt_id)?;
         let (root, manifest_hash, guidance, active_configuration): (String, String, String, String) = connection.query_row(
             "SELECT p.repository_path,s.manifest_hash,json_extract(r.config_json,'$.guidance'),r.id
              FROM attempts a JOIN tasks t ON t.id=a.task_id JOIN projects p ON p.id=t.project_id
@@ -16866,6 +17369,7 @@ pub fn materialize_project_policy(
             guidance,
             rework_source,
             migration_guidance,
+            reviewed,
         )
     };
     let root = PathBuf::from(root).canonicalize()?;
@@ -16933,9 +17437,17 @@ pub fn materialize_project_policy(
             copied.insert(relative, expected.clone());
             continue;
         }
-        let source = contained_path(&root, &relative, true)
-            .with_context(|| format!("The instructions at {relative} are missing. Restore the approved file in the original folder. AgentPane won’t create it."))?;
-        let bytes = fs::read(&source)?;
+        let bytes = if managed {
+            reviewed
+                .files
+                .get(&relative)
+                .with_context(|| format!("Review the guide at {relative} in Project setup."))?
+                .clone()
+        } else {
+            let source = contained_path(&root, &relative, true)
+                .with_context(|| format!("The instructions at {relative} are missing. Restore the approved file in the original folder. AgentPane won’t create it."))?;
+            fs::read(&source)?
+        };
         let expected = sha256(&bytes);
         let destination = workspace.join(&relative);
         if destination.exists() {
@@ -16989,7 +17501,7 @@ pub fn materialize_project_policy(
         crate::workflow::validate_workspace_checkout(&connection, &task_id, &frozen_policy)?;
     }
     let task_profiles = {
-        let mut statement=connection.prepare("SELECT json_object('role',role,'settings_revision',settings_revision,'source',source,'profile',json(profile_json),'profile_hash',profile_hash,'project_config_revision_id',project_config_revision_id,'project_configuration_hash',project_configuration_hash,'adapter',adapter_name,'adapter_hash',adapter_hash,'capability_id',capability_id,'capability_key',capability_key,'capability_proof_hash',capability_proof_hash) FROM trip_attempt_profiles WHERE attempt_id=?1 ORDER BY role")?;
+        let mut statement=connection.prepare("SELECT json_object('role',role,'settings_revision',settings_revision,'source',source,'profile',json(profile_json),'profile_hash',profile_hash,'project_config_revision_id',project_config_revision_id,'project_configuration_hash',project_configuration_hash,'adapter',adapter_name,'adapter_hash',adapter_hash,'capability_id',capability_id,'capability_key',capability_key,'capability_proof_hash',capability_proof_hash,'first_use_id',first_use_id) FROM trip_attempt_profiles WHERE attempt_id=?1 ORDER BY role")?;
         let rows = statement
             .query_map(params![attempt_id], |row| row.get::<_, String>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -17152,11 +17664,25 @@ pub fn start_baseline_problem(
     let Some((root, base, manifest_hash, guidance, setup_operation_id)) = row else {
         return Ok(None);
     };
-    let guidance = guidance
+    let guidance: Vec<String> = guidance
         .as_deref()
         .map(serde_json::from_str)
         .transpose()?
         .unwrap_or_default();
+    let setup_operation_id =
+        if manifest_hash == crate::workflow_resources::workflow_hash() && !guidance.is_empty() {
+            match runtime_fixture_scope(connection, project_id) {
+                Ok(scope) => Some(scope.0),
+                Err(error) if error.is::<rusqlite::Error>() => return Err(error),
+                Err(_) => {
+                    return Ok(Some(
+                        "Review the project guides and save a new setup draft.".into(),
+                    ))
+                }
+            }
+        } else {
+            setup_operation_id
+        };
     project_baseline_problem(
         connection,
         Path::new(&root),
@@ -17275,11 +17801,25 @@ fn project_baseline_problem(
             false,
         ));
     }
+    let managed = manifest_hash == crate::workflow_resources::workflow_hash();
+    if managed && !guidance.is_empty() {
+        let Some(setup) = setup_operation_id else {
+            return Ok(Some(
+                "Review the project guides and save a new setup draft.".into(),
+            ));
+        };
+        if let Err(error) = require_setup_guidance(connection, setup, Some(&guidance)) {
+            return Ok(Some(format!("{error:#}")));
+        }
+    }
     for relative in guidance {
         validate_relative(&relative)?;
+        if managed && relative != "AGENTS.md" {
+            continue;
+        }
         if let Some(hash) = hash_file(&root.join(&relative))? {
             expected.push((relative, hash, true));
-        } else if manifest_hash == crate::workflow_resources::workflow_hash() {
+        } else if managed {
             return Ok(Some(format!(
                 "The instructions at {relative} are missing. Restore the file before continuing."
             )));
@@ -17352,7 +17892,6 @@ fn activate_configuration(
     let quiescence = verify_project_activation_boundary(store, project_id)?;
     let (proof_bindings, preflight) = {
         let connection = store.lock()?;
-        require_all_setup_proofs(&connection, setup_id, runtime)?;
         let preflight = effective_preflight_json(&connection, setup_id, proposal, runtime)?
             ["receipts"]
             .to_string();
@@ -17377,6 +17916,7 @@ fn activate_configuration(
     require_setup_proof_bindings(&tx, setup_id, &proof_bindings)?;
     let revision =
         insert_config_revision(&tx, project_id, proposal, "activated", &now, &preflight)?;
+    first_use::activate(&tx, setup_id, &revision)?;
     let manager_json:String=tx.query_row(
         "SELECT profile_json FROM trip_setup_profile_selections WHERE setup_operation_id=?1 AND role='manager' AND selection_state='selected'",
         params![setup_id],|row|row.get(0)
@@ -19236,7 +19776,7 @@ mod read_only_profile_boundary_tests {
             ).unwrap();
             connection.execute(
                 "INSERT INTO capabilities(id,provider,executable_version,role,mode,config_hash,status,checked_at,proof_json)
-                 VALUES(?1,'codex','1.0','code_reviewer','read_only',?2,'supported',?3,?4)",
+                 VALUES(?1,'codex','1.0','code_reviewer','interactive_pty',?2,'supported',?3,?4)",
                 params![format!("capability-{revision}"), key, NOW, proof.to_string()],
             ).unwrap();
             if revision == 1 {
@@ -19518,11 +20058,22 @@ mod read_only_profile_boundary_tests {
                  VALUES('superseding','claude',?1,?2,'interactive_pty','different-key','unsupported',?3,'{}')",
                 params![version, role_name, checked_at],
             )?;
-            assert!(read()?.is_empty());
+            let bindings = read()?;
+            assert_eq!(bindings.len(), 1);
+            assert_eq!(bindings[0].capability_key, key);
             store
                 .lock()?
                 .execute("DELETE FROM capabilities WHERE id='superseding'", [])?;
         }
+        store.lock()?.execute(
+            "UPDATE capabilities SET status='unsupported' WHERE id='ordinary-proof'",
+            [],
+        )?;
+        assert!(read()?.is_empty());
+        store.lock()?.execute(
+            "UPDATE capabilities SET status='supported' WHERE id='ordinary-proof'",
+            [],
+        )?;
         for (path, replacement) in [
             ("$.runtime_scope.project_id", "foreign"),
             ("$.runtime_scope.task_id", "t"),
@@ -19828,11 +20379,12 @@ mod read_only_profile_boundary_tests {
     fn stale_evidence_for_the_new_settings_needs_a_person() {
         let (store, _root) = fixture();
         let connection = store.lock().unwrap();
-        connection.execute(
-            "INSERT INTO capabilities(id,provider,executable_version,role,mode,config_hash,status,checked_at,proof_json)
-             VALUES('newer','codex','1.0','code_reviewer','read_only','other-key','supported','2026-01-02T00:00:00Z','{\"proof\":2}')",
-            [],
-        ).unwrap();
+        connection
+            .execute(
+                "UPDATE capabilities SET status='unsupported' WHERE id='capability-2'",
+                [],
+            )
+            .unwrap();
         assert!(matches!(
             read_only_profile_boundary(&connection, "a", RoleKind::CodeReviewer).unwrap(),
             ReadOnlyProfileBoundary::Pending {

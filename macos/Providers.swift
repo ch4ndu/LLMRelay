@@ -95,7 +95,8 @@ enum WriterScope {
         guard Set(revisions).count == revisions.count, row["configurations"].items.allSatisfy(Self.usable),
               row["admissions"].items.allSatisfy({
                   !$0["profile_revision_id"].text.isEmpty && !$0["execution_config_revision_id"].text.isEmpty &&
-                      !$0["updated_at"].text.isEmpty && $0.fields["probe_task_id"] != nil
+                      !$0["updated_at"].text.isEmpty && $0.fields["probe_task_id"] != nil &&
+                      ($0.fields["first_use_id"] == nil || ($0["first_use_id"].present && $0.fields["probe_task_id"] == .null))
               }) else { return nil }
         return row
     }
@@ -287,7 +288,7 @@ func writerTestStatus(_ task: J, project: J, decisions: [J]) -> String {
         return "Test queued. \(start) \(queue.progress.message)."
     case "done":
         return run["stage"] == "probe_evidence_recorded" && !run["attempt_id"].text.isEmpty
-            ? "Check passed. Review access in Project setup."
+            ? "Result recorded. In Project setup, choose this agent and select Review paid tests to review access."
             : "The check ended without a verified result. Review the check in Project setup."
     case "cancelled": return "Check cancelled. Review the check in Project setup."
     default:
@@ -443,7 +444,7 @@ struct InlineSetupTools: View {
                 else if let item, item.version.isEmpty { StudioBadge("Unavailable", .error) }
                 else if let item, item.signedIn, item.localInstallationReady,
                         item.modeIssue("writer", choice: choice) == nil || item.modeIssue("trip", choice: choice) == nil {
-                    StudioBadge("Ready locally", .success)
+                    StudioBadge("Tool found", .success)
                 } else { StudioBadge("Review details", .pending) }
             }
             if let item, !item.version.isEmpty {
@@ -606,26 +607,28 @@ final class ProviderInspections: ObservableObject {
 @MainActor
 private struct ProviderInspection: View {
     @ObservedObject var model: DesktopModel
+    @Environment(\.studio) private var studio
     @EnvironmentObject private var inspections: ProviderInspections
 
     var body: some View {
         HStack(alignment: .center, spacing: 12) {
             VStack(alignment: .leading, spacing: 4) {
                 Text("AI tools on this Mac").font(.title2.bold()).accessibilityAddTraits(.isHeader)
-                facts("Sign in through each tool’s CLI. Local checks send no AI requests.")
+                facts("Sign in through each tool’s CLI. Free local checks send no AI requests.")
             }
             Spacer()
             Button(inspections.checking.count == providerIDs.count ? "Checking…" : "Check all tools") {
                 inspections.checkLocalTools(model: model)
             }.desktopAction(.primary).disabled(model.readOnly || inspections.checking.count == providerIDs.count)
         }
+        facts("Use Project setup to check the exact model, effort and permissions. Eligible roles can start in a separate workspace without a paid test. Real tasks can use credits. Original folder requires separate verification.")
         ForEach(providerIDs, id: \.self) { provider in
             ProviderRow(model: model, provider: provider)
         }
         Divider()
         if inspections.compatibility["expired"].flag || inspections.compatibility["problem"].present {
             Text("Compatibility information needs attention. Open Compatibility updates below.")
-                .foregroundColor(.orange)
+                .foregroundColor(studio.colors.warning)
         }
         StudioDisclosure("Compatibility updates") {
             CompatibilityUpdates(model: model, status: $inspections.compatibility) {
@@ -673,6 +676,11 @@ func inspectSelection(_ selection: J, model: DesktopModel) async throws -> (J, J
 @MainActor
 func inspectWriterProbe(_ profile: J, model: DesktopModel, fullAccess: Bool, main: Bool = false) async throws -> WriterInspection {
     let (installation, check) = try await inspectSelection(profile, model: model)
+    return try await writerInspection(installation, check: check, model: model, fullAccess: fullAccess, main: main)
+}
+
+@MainActor
+func writerInspection(_ installation: J, check: J, model: DesktopModel, fullAccess: Bool, main: Bool) async throws -> WriterInspection {
     let version = installation["executable_version"].text
     let key = installation["writer_installation_key"].text
     let issue = try main ? mainCheckoutIssue(installation, check: check, single: true) : writerProbeIssue(installation, check: check)
@@ -770,7 +778,7 @@ private func versionIssue(_ installation: J, mode: String) throws -> String? {
     let isolated = installation[mode + "_requires_worktree"]
     guard reason.isNull, isolated == true || isolated == false,
           installation[mode + "_supported_versions"].items.contains(.string(version)) else {
-        return "Check for compatibility updates in AI tools, then choose Check again to confirm support for \(version)."
+        return "Check for compatibility updates in AI tools, then choose Check again. If \(version) is still unlisted, ask a maintainer to review it."
     }
     return nil
 }
@@ -919,8 +927,18 @@ private extension ProviderObservation {
 
     func modeStatus(_ mode: String, choice: ModelChoice) -> String {
         if let issue = modeIssue(mode, choice: choice) { return issue }
-        let support = checkedLocally(mode) ? "Checked on this Mac" : "Supported version"
-        return support + (installation[mode + "_requires_worktree"].flag ? " · Separate workspace only" : " · Both workspace options")
+        let support = checkedLocally(mode) ? "Checked on this Mac" : "Listed version"
+        return support + (installation[mode + "_requires_worktree"].flag ? " · Separate workspace only" : " · Original folder needs separate verification")
+    }
+
+    var firstUseSummary: String {
+        var scopes = installation.mapsFirstUse("writer") ? ["Single agent"] : []
+        let roles = setupRoles.filter { installation.mapsFirstUse("trip:" + $0) }
+        scopes.append(contentsOf: roles.map { $0.roleTitle })
+        if scopes.isEmpty {
+            return "No first-use mapping reported. Check for compatibility updates. Unlisted versions need maintainer review."
+        }
+        return "First-use mappings for this installation · " + scopes.joined(separator: ", ")
     }
 
     func features(_ choice: ModelChoice) -> String {
@@ -949,6 +967,7 @@ private extension ProviderObservation {
 @MainActor
 private struct ProviderRow: View {
     @ObservedObject var model: DesktopModel
+    @Environment(\.studio) private var studio
     @EnvironmentObject private var inspections: ProviderInspections
     let provider: String
 
@@ -969,10 +988,10 @@ private struct ProviderRow: View {
                     }
                     if let item {
                         if item.version.isEmpty {
-                            Text(verbatim: item.installationIssue).foregroundColor(.orange)
+                            Text(verbatim: item.installationIssue).foregroundColor(studio.colors.warning)
                         } else {
                             facts("Installed · " + item.version)
-                            if !item.signedIn { Text(verbatim: item.signIn).foregroundColor(.orange) }
+                            if !item.signedIn { Text(verbatim: item.signIn).foregroundColor(studio.colors.warning) }
                             Text(verbatim: item.features(choice))
                         }
                     } else if let previous = inspections.previous[provider] {
@@ -990,7 +1009,7 @@ private struct ProviderRow: View {
                     .help("Checks this Mac without starting a model session.")
             }
             if let error = inspections.failures[provider] {
-                Text(verbatim: error).foregroundColor(.red).fixedSize(horizontal: false, vertical: true)
+                Text(verbatim: error).foregroundColor(studio.colors.bad).fixedSize(horizontal: false, vertical: true)
             }
             if let item {
                 StudioDisclosure("Details · Checked " + item.checked.formatted(date: .abbreviated, time: .shortened)) {
@@ -1002,6 +1021,7 @@ private struct ProviderRow: View {
 }
 
 private struct InstallationFacts: View {
+    @Environment(\.studio) private var studio
     let item: ProviderObservation
     let choice: ModelChoice
 
@@ -1009,7 +1029,7 @@ private struct InstallationFacts: View {
         let installation = item.installation
         VStack(alignment: .leading, spacing: 5) {
             if item.version.isEmpty {
-                Text(verbatim: item.installationIssue).foregroundColor(.orange)
+                Text(verbatim: item.installationIssue).foregroundColor(studio.colors.warning)
                 facts("Last checked " + item.checked.formatted(date: .abbreviated, time: .standard))
             } else {
                 Text(verbatim: "Installed · " + item.version)
@@ -1017,11 +1037,12 @@ private struct InstallationFacts: View {
                 facts("Local settings · \(choice.model.trimmed) · \(choice.effort.trimmed.readable) effort")
                 Text(verbatim: "Single agent · " + item.modeStatus("writer", choice: choice))
                 Text(verbatim: "TRIP · " + item.modeStatus("trip", choice: choice))
+                facts(item.firstUseSummary)
                 if installation["writer_requires_worktree"].flag || installation["trip_requires_worktree"].flag {
                     facts("AgentPane creates and manages a separate workspace from the saved commit. Your local edits stay in the original folder.")
                 }
                 if let issue = managerTerminalIssue(installation), installation["trip_unavailable_reason"].isNull {
-                    Text(verbatim: issue).foregroundColor(.orange)
+                    Text(verbatim: issue).foregroundColor(studio.colors.warning)
                 }
             }
             if item.agy["runtime"] == "interactive_role_tools_observed" {
@@ -1219,6 +1240,10 @@ struct ProjectVerificationHistory: View {
         return VStack(alignment: .leading, spacing: 3) {
             Text(verbatim: title + " · " + admission["state"].text.readable)
             facts(settings + " · " + admission["updated_at"].localTime)
+            if admission["first_use_id"].present {
+                facts("Local check for first use in a separate workspace. Real tasks can use credits.")
+            }
+            if admission["state_reason"].present { facts(admission["state_reason"].text) }
             if admission["state"] == "pending", let writer, let config {
                 let task = writerProbeTask(model.state, project: project, admission: admission,
                                            writer: writer["current_revision"], config: config)
@@ -1234,16 +1259,34 @@ struct ProjectVerificationHistory: View {
             }
             StudioDisclosure("Details") {
                 facts("Agent \(revision)\nConfiguration \(admission["execution_config_revision_id"].text)\nVerification \(admission.id)")
+                if admission["first_use_id"].present { facts("First use " + admission["first_use_id"].text) }
             }
         }
     }
 
     @ViewBuilder private var tripChecks: some View {
         let checks = runtimeChecks
+        let setup = model.state.activeTripSetup(for: model.project)
+        let local = setupRoles.filter { setup.locallyCheckedRole($0) }
         Text("TRIP").font(.headline)
+        if !local.isEmpty {
+            StudioDisclosure("Local checks for first use · \(local.count) roles") {
+                ForEach(local, id: \.self) { role in
+                    let selected = setup.selection(role)
+                    let profile = selected["profile"]
+                    let version = selected["compatibility"]["observed_version"].text
+                    Text(verbatim: role.roleTitle + " · " + modelSummary(profile))
+                    facts("Version at local check · " + version + "\nFirst use " + selected["first_use_id"].text)
+                    if let observed = model.providerInspections.results[profile["provider"].text],
+                       !observed.version.isEmpty && observed.version != version {
+                        Text("The installed version changed. Recheck this role in Project setup.")
+                    }
+                }
+            }
+        }
         if checks == nil {
             Text("Team checks are unavailable. Choose Refresh to try again.")
-        } else if checks?.isEmpty == true {
+        } else if checks?.isEmpty == true && local.isEmpty {
             Text("No team checks yet. Choose TRIP in Project setup to get started.")
         }
         ForEach(checks ?? [], id: \.id) { check in

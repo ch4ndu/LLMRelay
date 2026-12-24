@@ -397,6 +397,7 @@ impl RestartSessionFacts {
 
 pub(crate) fn restart_session_facts(
     connection: &Connection,
+    bundles: &crate::provider_compatibility::BundleSet,
     session_id: Option<&str>,
 ) -> Result<Vec<RestartSessionFacts>> {
     let mut statement = connection.prepare(
@@ -516,8 +517,11 @@ pub(crate) fn restart_session_facts(
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     for facts in &mut rows {
-        facts.current_capability =
-            crate::store::session_capability_is_current_in(connection, &facts.session_id)?;
+        facts.current_capability = crate::store::session_capability_is_current_in(
+            connection,
+            &facts.session_id,
+            Some(bundles),
+        )?;
         if facts.candidate_state.is_some() || facts.considered_for_preparation() {
             use crate::workflow::task_access::restart_allowed_in;
             // A task grant replaces only the project queue check. Revocation
@@ -611,7 +615,7 @@ pub fn prepare_restart_candidates(store: &Store) -> Result<Vec<serde_json::Value
     let now = Utc::now().to_rfc3339();
     let mut connection = store.lock()?;
     let transaction = connection.transaction()?;
-    let rows = restart_session_facts(&transaction, None)?
+    let rows = restart_session_facts(&transaction, &store.compatibility_bundles, None)?
         .into_iter()
         .filter(RestartSessionFacts::considered_for_preparation)
         .collect::<Vec<_>>();
@@ -1853,7 +1857,8 @@ pub(crate) fn observe_session_processes(
 ) -> Result<SessionProcessObservation> {
     let mut facts = {
         let connection = store.lock()?;
-        let mut facts = restart_session_facts(&connection, Some(session))?;
+        let mut facts =
+            restart_session_facts(&connection, &store.compatibility_bundles, Some(session))?;
         attach_recorded_processes(&connection, &mut facts, Some(session))?;
         if let Some(item) = facts.first_mut() {
             item.admission_proof = admission_proof_snapshot(&connection, session)?;
@@ -1880,7 +1885,7 @@ pub(crate) fn restart_preview(
             [],
             |row| row.get::<_, bool>(0),
         )?;
-        let mut facts = restart_session_facts(&transaction, None)?;
+        let mut facts = restart_session_facts(&transaction, &store.compatibility_bundles, None)?;
         attach_recorded_processes(&transaction, &mut facts, None)?;
         for item in &mut facts {
             item.admission_proof = admission_proof_snapshot(&transaction, &item.session_id)?;
@@ -1927,9 +1932,10 @@ pub(crate) fn restart_preview(
 
 pub(crate) fn read_only_restart_decisions(
     connection: &Connection,
+    bundles: &crate::provider_compatibility::BundleSet,
 ) -> Result<Vec<DecisionExplanation>> {
     let now = Utc::now();
-    restart_session_facts(connection, None)?
+    restart_session_facts(connection, bundles, None)?
         .into_iter()
         .filter(|facts| facts.candidate_state.is_some())
         .map(|mut facts| {

@@ -42,7 +42,7 @@ struct AppIconPicker: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             Text("App icon").font(.headline)
-            HStack(spacing: 4) {
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 76), spacing: 6)], spacing: 10) {
                 ForEach(AppIcon.allCases, id: \.self) { icon in
                     if let image = icon.image {
                         Button { selection = icon } label: {
@@ -54,7 +54,7 @@ struct AppIconPicker: View {
                                                 .strokeBorder(Color.accentColor, lineWidth: 2)
                                         }
                                     }
-                                Text(icon.rawValue).font(.caption).lineLimit(1)
+                                Text(icon.rawValue).font(.callout)
                             }
                             .frame(maxWidth: .infinity)
                             .contentShape(Rectangle())
@@ -65,7 +65,7 @@ struct AppIconPicker: View {
                     }
                 }
             }
-            Text("Changes the Dock and sidebar icons. Finder always shows Flare.")
+            Text("Changes the Dock icon. Finder always shows Flare.")
                 .font(.caption).foregroundColor(.secondary)
         }
     }

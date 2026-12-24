@@ -4,7 +4,7 @@
 
 ## Choose a workflow
 
-[Add a Git project](PROJECT_SETUP.md) or select one in the sidebar.
+[Add a Git project](PROJECT_SETUP.md) or select one from the project menu.
 Choose **Finish setup** if the project has no verified workflow yet.
 Set up one agent or a TRIP team. You can add the other later under
 **Project settings → Setup**. When both are ready, choose the workflow
@@ -50,10 +50,7 @@ The service calls a queued task `ready`. A queued verification starts its
 five-minute window when the service reserves that task. Changes to the
 authorized scope require another review.
 
-Open [History](#workflow-and-provider-comparisons)
-or [Automation](#recipes-and-reusable-project-profiles) in the sidebar.
-Open **Watch → Sessions** for agent sessions and **Settings → Diagnostics**
-for [service recovery](OPERATIONS.md#background-service-and-menu-bar).
+Open the **Tasks** section menu for [History](#workflow-and-provider-comparisons), [Templates, schedules and notes](#recipes-and-reusable-project-profiles) and **Sessions and permissions**. Use **Settings → Service and recovery** for [local service controls](OPERATIONS.md#background-service-and-menu-bar).
 
 ## Provider-independent TRIP roles
 
@@ -112,7 +109,7 @@ identifiers remain a storage compatibility detail.
 
 ## Create and run tasks
 
-1. Choose **New task** (⌘N). From Home, pick a project that has finished setup.
+1. Choose **New task** (⌘N). Choose a project that has finished setup in the project menu.
    From a project board, the task starts in that project. Describe the change.
    Use **Title and priority** to edit the suggested title and priority. Add one
    expected result per line. Single agent needs at least one before queueing.
@@ -189,9 +186,9 @@ A new TRIP task includes up to **five plan reviews and five ordinary code
 reviews**. Each stops on approval. The first final review uses a fresh
 verifier. One repair cycle is included if needed. It has its own recheck
 with the original approving code reviewer and a fresh follow-up verifier.
-The recheck must resume the original stopped reviewer conversation.
-Each cycle keeps its own request, verdict, reviewer and charge. A changed
-reviewer or uncertain delivery can hold the next step.
+The normal recheck resumes the original stopped reviewer conversation.
+Each cycle keeps its own request, verdict, reviewer and charge. A technical
+failure can require a [replacement decision](#replace-a-reviewer).
 
 Open **Decisions → TRIP decisions → View saved changes** to compare the
 saved files with their starting version, including after a rejected review.
@@ -238,6 +235,21 @@ report. The stop itself spends no follow-up and cannot authorize a third turn.
 Ordinary reviewers receive evidence tied to their current review request: the frozen manifest, structured plan and approval receipts, lane yields, integration records, and applicable verification evidence. Missing or stale evidence remains explicitly unavailable. Reviewers inspect workspace content read-only against the manifest; a recorded hash alone is not proof of the file contents. Selected checks that await code approval remain pending. The standalone formatting restrictions for submitting a role report do not prohibit separately authorized ordinary review inspection, and do not expand setup or runtime-probe authority.
 
 The exact approved structured plan determines ownership mode. A default single writer has no explicit lane-yield or integration receipt; those records are not applicable. Configured lanes require matching records, and missing or mismatched records remain unavailable. Candidate-writer evidence ties the review request and snapshot to a completed service freeze, its consumed candidate report, and the source generation and session. The completed freeze is a historical record. The reported exit quiescence and writer conflicts are a current evaluation of service records, not a new historical validation receipt or a live process probe. Missing correlation or false or absent recorded quiescence remains unavailable. Manager conformance prose is a submitted assertion accepted under service checks, not native-quiescence evidence.
+
+### Replace a reviewer
+
+If a code reviewer, final verifier or repair reviewer exits without a
+verdict, open **Queue → Needs you → Review in Decisions**. Under **TRIP
+decisions**, choose **Replace reviewer** when offered. Inspect the failed
+request, saved result, previous charges and remaining allowance. Give a
+reason and authorize one independent review only if you want to spend
+another delivery on that same work.
+
+A dedicated repair recheck has a separate allowance. The overall task cap
+still applies. Extending a budget does not send a request. A changed result,
+a live reviewer, an uncertain delivery or a recorded verdict can prevent
+replacement. If a reply is lost, check the saved request before resending.
+The original request ID and contents let the service recognize the retry.
 
 ## Single agent workflow
 
@@ -305,8 +317,9 @@ Single agent is available for supported Codex and Claude writers and for AGY
 1.5.25, 1.5.30, 1.5.31, 1.5.32 or 1.6.0 on macOS with `gemini-4-neon-high`, high effort, and an isolated worktree.
 The [native verification record](provider-qualification-20261011.md) documents
 provider checks and ordinary task execution, including a controlled Claude
-restart and acceptance in AgentPane. Your own profile must still pass its admission
-check before activation; a result from another installation does not activate it.
+restart and acceptance in AgentPane. This installation checks your exact profile
+before activation. For an eligible separate workspace you can start with
+local checks and use the first task to observe delivery.
 Follow [Single agent setup](PROJECT_SETUP.md#single-agent-setup).
 
 ### Research and independent review presets

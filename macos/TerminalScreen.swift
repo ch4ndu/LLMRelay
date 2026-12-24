@@ -75,6 +75,7 @@ struct TerminalScreen {
     private(set) var bracketedPaste = false
     private(set) var applicationCursor = false
     private(set) var hasGap = false
+    private(set) var discardedRows = 0
 
     mutating func resize(columns: Int, rows: Int) {
         let width = min(360, max(10, columns)), height = min(120, max(2, rows))
@@ -215,7 +216,10 @@ struct TerminalScreen {
 
     private mutating func remember(_ line: [Cell]) {
         history.append(line.map(\.text).joined())
-        if history.count > 2_000 { history.removeFirst(100) }
+        if history.count > 2_000 {
+            history.removeFirst(100)
+            discardedRows += 100
+        }
     }
 
     private mutating func scrollUp(from: Int, count: Int) {

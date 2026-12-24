@@ -126,13 +126,10 @@ const FRESH_ROUTE_AUTHORITY: &str = "SELECT EXISTS(
                               AND json_extract(event.detail_json,'$.observed_identity.model')!=''
                               AND json_extract(event.detail_json,'$.observed_identity.effort')!=''
                               AND EXISTS(SELECT 1 FROM capabilities current_capability
-                                WHERE current_capability.rowid=(
-                                  SELECT latest_capability.rowid FROM capabilities latest_capability
-                                  WHERE latest_capability.provider=json_extract(event.detail_json,'$.observed_identity.provider')
-                                    AND latest_capability.executable_version=json_extract(event.detail_json,'$.observed_identity.executable_version')
-                                    AND latest_capability.role=json_extract(event.detail_json,'$.observed_identity.role')
-                                    AND latest_capability.mode=json_extract(event.detail_json,'$.observed_identity.mode')
-                                  ORDER BY latest_capability.checked_at DESC,latest_capability.rowid DESC LIMIT 1)
+                                WHERE current_capability.provider=session.provider
+                                  AND current_capability.executable_version=json_extract(event.detail_json,'$.observed_identity.executable_version')
+                                  AND current_capability.role=generation.role
+                                  AND current_capability.mode='interactive_pty'
                                   AND current_capability.status='supported'
                                   AND current_capability.proof_json!='{}'
                                   AND current_capability.config_hash=json_extract(event.detail_json,'$.observed_capability_key')
@@ -211,6 +208,7 @@ const FRESH_ROUTE_AUTHORITY: &str = "SELECT EXISTS(
 
 pub(crate) fn fresh_route_authorized(
     connection: &Connection,
+    bundles: &crate::provider_compatibility::BundleSet,
     rejection_event_id: &str,
     session_id: &str,
     generation_id: &str,
@@ -273,10 +271,14 @@ pub(crate) fn fresh_route_authorized(
            AND c.executable_version=json_extract(event.detail_json,'$.observed_identity.executable_version')
            AND c.role=json_extract(event.detail_json,'$.observed_identity.role')
            AND c.mode=json_extract(event.detail_json,'$.observed_identity.mode')
-         WHERE event.id=?1 AND c.status='supported' ORDER BY c.checked_at DESC,c.rowid DESC LIMIT 1",
+         WHERE event.id=?1 AND c.status='supported'",
         params![rejection_event_id], |row| Ok((row.get(0)?,row.get(1)?)),
     )?;
-    Ok(crate::store::require_capability_record_contract_in(connection, &capability, &key).is_ok())
+    Ok(
+        crate::store::require_capability_record_contract_in(connection, &capability, &key)
+            .and_then(|identity| crate::providers::require_recorded_profile(bundles, &identity))
+            .is_ok(),
+    )
 }
 
 pub(crate) fn ordinary_control_allowed(
@@ -2224,6 +2226,12 @@ pub(crate) fn execute_authorized(
             crate::trip::require_attempt_ready(&tx, attempt, None)?;
             crate::trip::authorize_implementation_in(
                 &tx,
+                &crate::trip::CapabilityRuntime::from_store(
+                    &app.store,
+                    app.hooks.clone(),
+                    app.paths.role_socket.clone(),
+                    app.executable_path().to_owned(),
+                ),
                 op,
                 task_id,
                 attempt,
@@ -2299,6 +2307,7 @@ pub(crate) fn execute_in(
     }
     if matches!(command,HumanCommand::Progression {action,..}
         if matches!(action.as_str(),"review"|"repair"|"replan"|"waive"))
+        || matches!(command, HumanCommand::ReplaceReviewer { .. })
     {
         store.require_execution_unheld("workflow progression")?;
     }
@@ -2482,8 +2491,16 @@ pub(crate) fn execute_in(
     let now = Utc::now().to_rfc3339();
     let mut publication = None;
     let result = match command {
+        HumanCommand::ReplaceReviewer { .. } => progression::replace_reviewer(
+            &transaction,
+            &store.compatibility_bundles,
+            command,
+            artifacts.context("Use the service to verify the candidate.")?,
+            &now,
+        )?,
         HumanCommand::Progression { .. } => progression::apply(
             &transaction,
+            &store.compatibility_bundles,
             command,
             runtime,
             artifacts,
@@ -2738,7 +2755,12 @@ pub(crate) fn execute_in(
             if *ready {
                 crate::trip::require_project_ready(&transaction, project_id)?;
             }
-            project_setup::require_trip_roles(&transaction, project_id, role_overrides)?;
+            project_setup::require_trip_roles(
+                &transaction,
+                project_id,
+                role_overrides,
+                &store.compatibility_bundles,
+            )?;
             let lifecycle = if *ready { "ready" } else { "backlog" };
             let defaults: serde_json::Value = serde_json::from_str(&project_settings)?;
             let id = insert_task_rows(
@@ -3043,8 +3065,12 @@ pub(crate) fn execute_in(
                     |row| Ok((row.get(0)?, row.get(1)?)),
                 )?;
                 validate_task(&title, &serde_json::from_str::<Vec<String>>(&criteria)?)?;
-                if let Some(problem) = single_agent_selection_problem(&transaction, task_id, false)?
-                {
+                if let Some(problem) = single_agent_selection_problem(
+                    &transaction,
+                    &store.compatibility_bundles,
+                    task_id,
+                    false,
+                )? {
                     bail!("{problem}")
                 }
                 admit_single_agent_ready(
@@ -3485,8 +3511,13 @@ pub(crate) fn execute_in(
                         action == "run_next"
                             && lifecycle == "ready"
                             && attention != "run_next_requested"
-                            && single_agent_selection_problem(&transaction, task_id, true)?
-                                .is_none()
+                            && single_agent_selection_problem(
+                                &transaction,
+                                &store.compatibility_bundles,
+                                task_id,
+                                true,
+                            )?
+                            .is_none()
                     }
                     Some(id) => {
                         action == "continue"
@@ -3585,6 +3616,7 @@ pub(crate) fn execute_in(
                         ) = fresh_resume_rejection_binding(payload)?;
                         let fresh_route_allowed = fresh_route_authorized(
                             &transaction,
+                            &store.compatibility_bundles,
                             &rejection_event_id,
                             &rejected_session_id,
                             &rejected_generation_id,
@@ -3747,12 +3779,16 @@ pub(crate) fn execute_in(
                                 params![verification_id,task_id], |row| Ok((row.get(0)?,row.get(1)?)),
                             ).optional()?;
                             let (capability_id, proof_operation_id) = publication.context("Continue requires the published proof for its exact held Main verification")?;
-                            crate::store::require_capability_record_contract_in(
+                            let source = crate::store::require_capability_record_contract_in(
                                 &transaction,
                                 &capability_id,
                                 verification["capability_key"]
                                     .as_str()
                                     .context("Main qualification has no capability key")?,
+                            )?;
+                            crate::providers::require_recorded_profile(
+                                &store.compatibility_bundles,
+                                &source,
                             )?;
                             main_resume_release = Some(serde_json::json!({
                                 "task_id":task_id,"attempt_id":attempt,"settings_revision":current["settings_revision"],
@@ -4287,6 +4323,7 @@ pub(crate) fn execute_in(
                 if let crate::review::RecheckBinding::Held(reason) =
                     crate::review::final_repair_code_review_binding(
                         &transaction,
+                        Some(&store.compatibility_bundles),
                         attempt_id,
                         Some((request_id.as_str(), true)),
                     )?
@@ -4296,6 +4333,7 @@ pub(crate) fn execute_in(
             }
             let repair_held = progression::prepare_correction(
                 &transaction,
+                &store.compatibility_bundles,
                 attempt_id,
                 review_kind,
                 verdict,
@@ -5657,6 +5695,7 @@ fn role_preparations_for(
                     }).transpose()?
                 };
                 let generic_supported = supported;
+                let first_use = authority.as_ref().is_ok_and(|value| value.first_use);
                 let exact_runtime_authority = authority
                     .as_ref()
                     .is_ok_and(|value| value.exact_runtime_authority);
@@ -5688,8 +5727,10 @@ fn role_preparations_for(
                     "runtime_admission":runtime_admission,
                     "compatibility":prepared.config.compatibility.as_ref().map(|binding|
                         crate::provider_compatibility::matched_explanation(binding, generic_supported)),
-                    "status":if exact_runtime_authority { "supported" } else { "unverified" },
-                    "reason":if exact_runtime_authority {
+                    "status":if first_use { "first_use" } else if exact_runtime_authority { "supported" } else { "unverified" },
+                    "reason":if first_use {
+                        "Local checks complete. The first real task uses the selected agent and may incur charges."
+                    } else if exact_runtime_authority {
                         "Exact current runtime-scoped authority is supported"
                     } else if generic_supported {
                         "The generic prepared tuple is Supported, but exact current scoped authority is missing; it is not a usable replacement until corrected"
@@ -5755,49 +5796,29 @@ fn selected_setup_capability<'a>(
     receipts: &[serde_json::Value],
     capabilities: &'a [serde_json::Value],
 ) -> Option<&'a serde_json::Value> {
-    let exact_receipt = receipts
-        .iter()
-        .filter(|receipt| {
-            receipt.get("role") == selection.get("role")
-                && receipt.get("provider") == selection.pointer("/profile/provider")
-                && receipt.get("profile_hash") == selection.get("profile_hash")
-        })
-        .max_by_key(|receipt| {
-            receipt
-                .get("created_at")
-                .and_then(serde_json::Value::as_str)
-        })?;
-    if exact_receipt
-        .get("result")
-        .and_then(serde_json::Value::as_str)
-        != Some("success")
-    {
+    let mut matching = receipts.iter().filter(|receipt| {
+        receipt.get("role") == selection.get("role")
+            && receipt.get("provider") == selection.pointer("/profile/provider")
+            && receipt.get("profile_hash") == selection.get("profile_hash")
+    });
+    let checked = matching
+        .clone()
+        .filter(|receipt| receipt["result"] == "success")
+        .max_by_key(|receipt| json_text(receipt, "created_at"))?;
+    let key = json_text(checked, "capability_key").filter(|key| !key.is_empty())?;
+    if matching.any(|receipt| {
+        json_text(receipt, "capability_key") == Some(key)
+            && receipt["result"] != "success"
+            && json_text(receipt, "created_at") >= json_text(checked, "created_at")
+    }) {
         return None;
     }
-    let key = exact_receipt.get("capability_key")?;
     capabilities.iter().find(|capability| {
-        capability.get("config_hash") == Some(key)
+        json_text(capability, "config_hash") == Some(key)
             && capability.get("provider") == selection.pointer("/profile/provider")
             && capability.get("role") == selection.get("role")
-            && capabilities
-                .iter()
-                .filter(|other| {
-                    other.get("provider") == capability.get("provider")
-                        && other.get("version") == capability.get("version")
-                        && other.get("role") == capability.get("role")
-                        && other.get("mode") == capability.get("mode")
-                })
-                .all(|other| {
-                    (
-                        other.get("checked_at").and_then(serde_json::Value::as_str),
-                        other.get("rowid").and_then(serde_json::Value::as_i64),
-                    ) <= (
-                        capability
-                            .get("checked_at")
-                            .and_then(serde_json::Value::as_str),
-                        capability.get("rowid").and_then(serde_json::Value::as_i64),
-                    )
-                })
+            && capability["mode"] == "interactive_pty"
+            && capability["status"] == "supported"
     })
 }
 
@@ -6325,7 +6346,7 @@ pub fn state(store: &Store) -> Result<AppStateDto> {
     let projects = {
         let mut statement = connection.prepare("SELECT p.id,p.display_name,p.repository_path,p.repository_identity,p.base_revision,p.queue_paused,p.version,p.settings_json,
             COALESCE((SELECT json_object('readiness',s.readiness,'reason',s.reason,'detected_installation',s.detected_installation,'detected',json(s.detected_json),'setup_operation_id',s.setup_operation_id,'active_config_revision_id',s.active_config_revision_id,'workflow_id',s.workflow_id,'package_version',s.package_version,'upstream_source_hash',s.upstream_source_hash,'overlay_hash',s.overlay_hash,'manifest_hash',s.manifest_hash,'activated_at',s.activated_at,'updated_at',s.updated_at,
-                'configuration',(SELECT json_object('id',r.id,'revision',r.revision,'state',r.state,'configuration_hash',r.configuration_hash,'config',json(r.config_json),'adapters',json(r.adapters_json),'preflight',json_object('status','recorded','receipt_count',json_array_length(r.preflight_json)),'verification',json(r.verification_json),'created_at',r.created_at,'activated_at',r.activated_at) FROM trip_config_revisions r WHERE r.id=s.active_config_revision_id AND r.project_id=p.id)) FROM trip_project_state s WHERE s.project_id=p.id),'{}')
+                'configuration',(SELECT json_object('id',r.id,'revision',r.revision,'state',r.state,'configuration_hash',r.configuration_hash,'config',json(r.config_json),'adapters',json(r.adapters_json),'preflight',json_object('status',CASE WHEN json_extract(r.preflight_json,'$[0].result')='first_use' THEN 'first_use' ELSE 'recorded' END,'receipt_count',CASE WHEN json_extract(r.preflight_json,'$[0].result')='first_use' THEN 0 ELSE json_array_length(r.preflight_json) END),'verification',json(r.verification_json),'created_at',r.created_at,'activated_at',r.activated_at) FROM trip_config_revisions r WHERE r.id=s.active_config_revision_id AND r.project_id=p.id)) FROM trip_project_state s WHERE s.project_id=p.id),'{}')
             FROM projects p WHERE p.internal_purpose IS NULL ORDER BY p.display_name")?;
         let rows = statement
             .query_map([], |row| {
@@ -6492,7 +6513,20 @@ pub fn state(store: &Store) -> Result<AppStateDto> {
                 }
             }
         }
-        task.role_settings = json_rows(&connection, "SELECT json_object('id',rs.id,'role',rs.role,'revision',rs.revision,'config',json(rs.config_json),'effective_generation_id',rs.effective_generation_id,'activation',(SELECT json_object('id',a.id,'source','task_override','profile_hash',a.profile_hash,'project_config_revision_id',a.project_config_revision_id,'project_configuration_hash',a.project_configuration_hash,'adapter',a.adapter_name,'adapter_hash',a.adapter_hash,'capability_id',a.capability_id,'capability_key',a.capability_key,'capability_proof_hash',a.capability_proof_hash,'activated_at',a.activated_at) FROM trip_task_profile_activations a WHERE a.settings_id=rs.id ORDER BY a.activated_at DESC LIMIT 1)) FROM role_settings rs WHERE rs.task_id=?1 ORDER BY rs.role,rs.revision", &id)?;
+        task.role_settings = json_rows(
+            &connection,
+            "SELECT json_object('id',rs.id,'role',rs.role,'revision',rs.revision,
+                'config',json(rs.config_json),'effective_generation_id',rs.effective_generation_id,
+                'activation',json((SELECT json_object('id',a.id,'source','task_override',
+                    'profile_hash',a.profile_hash,'project_config_revision_id',a.project_config_revision_id,
+                    'project_configuration_hash',a.project_configuration_hash,'adapter',a.adapter_name,
+                    'adapter_hash',a.adapter_hash,'capability_id',a.capability_id,'capability_key',a.capability_key,
+                    'capability_proof_hash',a.capability_proof_hash,'first_use_id',a.first_use_id,
+                    'activated_at',a.activated_at) FROM trip_task_profile_activations a
+                    WHERE a.settings_id=rs.id ORDER BY a.activated_at DESC,a.rowid DESC LIMIT 1)))
+             FROM role_settings rs WHERE rs.task_id=?1 ORDER BY rs.role,rs.revision",
+            &id,
+        )?;
         task.reviews = json_rows(&connection, "SELECT json_object('id',r.id,'attempt_id',r.attempt_id,'kind',r.review_kind,'created_at',r.created_at,'updated_at',r.updated_at,'candidate_hash',r.candidate_hash,'delivery_state',r.delivery_state,'verdict',r.verdict,'feedback',r.feedback,'session_id',r.session_id,'role_generation_id',r.role_generation_id,'settings_revision',r.settings_revision,'ambiguity_state',r.ambiguity_state) FROM review_requests r JOIN attempts a ON a.id=r.attempt_id WHERE a.task_id=?1 ORDER BY r.created_at", &id)?;
         task.snapshots = json_rows(&connection, "SELECT json_object('id',s.id,'attempt_id',s.attempt_id,'kind',s.kind,'manifest_hash',s.manifest_hash,'manifest',json(s.manifest_json),'complete',s.complete,'created_at',s.created_at,'original_base',s.original_base,'candidate_head',s.candidate_head,'source_role_generation_id',s.source_role_generation_id,'source_settings_revision',s.source_settings_revision,'workspace_id',s.workspace_id,'workspace_hash',s.workspace_hash) FROM snapshots s JOIN attempts a ON a.id=s.attempt_id WHERE a.task_id=?1 ORDER BY s.created_at", &id)?;
         for snapshot in &mut task.snapshots {
@@ -6517,7 +6551,8 @@ pub fn state(store: &Store) -> Result<AppStateDto> {
         task.review_budgets = json_rows(&connection, "SELECT json_object('id',b.id,'attempt_id',b.attempt_id,'kind',b.review_kind,'initial_allowance',b.initial_allowance,'extension_allowance',b.extension_allowance,'spent',b.spent,'remaining',b.initial_allowance+b.extension_allowance-b.spent,'version',b.version) FROM review_budgets b JOIN attempts a ON a.id=b.attempt_id WHERE a.task_id=?1 ORDER BY b.review_kind", &id)?;
         if let Some(attempt) = task.active_attempt.as_mut() {
             if let Some(key) = attempt["id"].as_str() {
-                let projection = progression::projection(&connection, key)?;
+                let projection =
+                    progression::projection(&connection, key, &store.compatibility_bundles)?;
                 attempt["progression"] = projection;
             }
         }
@@ -6531,6 +6566,29 @@ pub fn state(store: &Store) -> Result<AppStateDto> {
     })];
     let mut capabilities = json_rows_no_param(&connection, "SELECT json_object('id',id,'rowid',rowid,'provider',provider,'version',executable_version,'role',role,'mode',mode,'config_hash',config_hash,'hook_hash',hook_hash,'status',status,'proof',json(proof_json),'gaps',json(gaps_json),'checked_at',checked_at) FROM capabilities ORDER BY provider,role")?;
     for capability in &mut capabilities {
+        if capability["role"] == "single_agent" {
+            if capability["status"] != "supported" {
+                continue;
+            }
+            let identity = if capability["mode"] == "main_checkout" {
+                crate::store::require_capability_record_contract_in(
+                    &connection,
+                    capability["id"].as_str().unwrap_or_default(),
+                    capability["config_hash"].as_str().unwrap_or_default(),
+                )
+            } else {
+                Ok(capability["proof"]["native_identity"].clone())
+            };
+            if identity
+                .and_then(|value| {
+                    crate::providers::require_recorded_profile(&store.compatibility_bundles, &value)
+                })
+                .is_err()
+            {
+                capability["status"] = "unverified".into();
+                continue;
+            }
+        }
         if capability["mode"] == "single_agent_writer" {
             if let Ok(native) = serde_json::from_value::<crate::providers::SingleAgentNativeIdentity>(
                 capability["proof"]["native_identity"].clone(),
@@ -6610,7 +6668,9 @@ pub fn state(store: &Store) -> Result<AppStateDto> {
             Err(error) => error.explanation().clone(),
         };
         if explanation.status != crate::provider_compatibility::CompatibilityStatus::Matched {
-            capability["status"] = serde_json::json!("unverified");
+            if capability["status"] == "supported" {
+                capability["status"] = serde_json::json!("unverified");
+            }
             let gap = serde_json::json!("provider_compatibility_requalification_required");
             if let Some(gaps) = capability["gaps"].as_array_mut() {
                 if !gaps.contains(&gap) {
@@ -6630,6 +6690,9 @@ pub fn state(store: &Store) -> Result<AppStateDto> {
                 capability["id"].as_str().unwrap_or_default(),
                 capability["config_hash"].as_str().unwrap_or_default(),
             )
+            .and_then(|identity| {
+                crate::providers::require_recorded_profile(&store.compatibility_bundles, &identity)
+            })
             .is_err()
         {
             capability["status"] = "unverified".into();
@@ -6698,22 +6761,11 @@ pub fn state(store: &Store) -> Result<AppStateDto> {
             'current_capability_key',(SELECT c.config_hash FROM capabilities c
               WHERE c.provider=s.provider AND c.executable_version=s.executable_version
                 AND c.role=rg.role AND c.mode=CASE WHEN json_type(s.launch_config_json,'$.security_policy.checkout_scope')='object' THEN 'main_checkout' ELSE 'interactive_pty' END
-              ORDER BY c.checked_at DESC,c.rowid DESC LIMIT 1),
+                AND c.config_hash=s.capability_key),
             'current_capability_rowid',(SELECT c.rowid FROM capabilities c
               WHERE c.provider=s.provider AND c.executable_version=s.executable_version
                 AND c.role=rg.role AND c.mode=CASE WHEN json_type(s.launch_config_json,'$.security_policy.checkout_scope')='object' THEN 'main_checkout' ELSE 'interactive_pty' END
-              ORDER BY c.checked_at DESC,c.rowid DESC LIMIT 1),
-            'capability_current',EXISTS(SELECT 1 FROM capabilities current_capability
-              WHERE current_capability.rowid=(
-                SELECT latest_capability.rowid FROM capabilities latest_capability
-                WHERE latest_capability.provider=s.provider
-                  AND latest_capability.executable_version=s.executable_version
-                  AND latest_capability.role=rg.role
-                  AND latest_capability.mode=CASE WHEN json_type(s.launch_config_json,'$.security_policy.checkout_scope')='object' THEN 'main_checkout' ELSE 'interactive_pty' END
-                ORDER BY latest_capability.checked_at DESC,latest_capability.rowid DESC LIMIT 1)
-                AND current_capability.config_hash=s.capability_key
-                AND current_capability.status='supported'
-                AND current_capability.proof_json!='{{}}'),
+                AND c.config_hash=s.capability_key),
             'cmux_surface',json((
                 SELECT json_object(
                     'id',r.id,'task_workspace_id',r.task_workspace_id,
@@ -6784,10 +6836,27 @@ pub fn state(store: &Store) -> Result<AppStateDto> {
         let eligible = session
             .get("id")
             .and_then(serde_json::Value::as_str)
-            .map(|id| crate::store::session_capability_is_current_in(&connection, id))
+            .map(|id| {
+                crate::store::session_capability_is_current_in(
+                    &connection,
+                    id,
+                    Some(&store.compatibility_bundles),
+                )
+            })
             .transpose()?
             .unwrap_or(false);
-        session["capability_current"] = serde_json::json!(eligible && current.is_some());
+        let id = session["id"].as_str().context("Missing session id")?;
+        let local = crate::trip::first_use::session_binding(&connection, id)?;
+        if let Some(binding) = &local {
+            let outcome = crate::trip::first_use::session_outcome(&connection, id)?;
+            session["first_use_id"] = serde_json::json!(binding);
+            session["first_use_outcome"] = serde_json::json!(outcome);
+            if eligible {
+                session["current_capability_key"] = session["capability_key"].clone();
+            }
+        }
+        session["capability_current"] =
+            serde_json::json!(eligible && (current.is_some() || local.is_some()));
         if let Some(session_id) = session
             .get("id")
             .and_then(serde_json::Value::as_str)
@@ -6987,8 +7056,12 @@ pub fn state(store: &Store) -> Result<AppStateDto> {
     }
     let (mut trip_setups, trip_explorer, trip_lanes, trip_checks, trip_task_verification) =
         crate::trip::state_rows(&connection)?;
-    let mut decisions = crate::coordinator::read_only_decisions(&connection)?;
-    decisions.extend(crate::scheduler::read_only_decisions(&connection)?);
+    let mut decisions =
+        crate::coordinator::read_only_decisions(&connection, &store.compatibility_bundles)?;
+    decisions.extend(crate::scheduler::read_only_decisions(
+        &connection,
+        &store.compatibility_bundles,
+    )?);
     let mut start_baselines: std::collections::HashMap<String, Option<String>> =
         std::collections::HashMap::new();
     for task in &tasks {
@@ -7014,6 +7087,7 @@ pub fn state(store: &Store) -> Result<AppStateDto> {
                 .and_then(Option::as_deref);
             decisions.push(backlog_readiness_decision(
                 &connection,
+                &store.compatibility_bundles,
                 task,
                 start_baseline,
             )?);
@@ -7130,7 +7204,8 @@ pub fn state(store: &Store) -> Result<AppStateDto> {
     }
     for task in &mut tasks {
         task.workspace_mode = task_workspace_mode(&connection, &task.id)?;
-        task.workflow = task_workflow_projection(&connection, &task.id)?;
+        task.workflow =
+            task_workflow_projection(&connection, &task.id, &store.compatibility_bundles)?;
         task.task_access = task_access::projection(&connection, store, task)?;
     }
     let mut continuation_actions = continuation_actions(
@@ -7203,6 +7278,10 @@ pub fn state(store: &Store) -> Result<AppStateDto> {
     controls.retain(|control| control["state"] != "finished");
     continuation_actions.extend(migration_actions);
     for setup in &mut trip_setups {
+        let setup_id = setup["setup_operation_id"]
+            .as_str()
+            .context("Missing setup operation")?
+            .to_owned();
         let setup_receipts = setup
             .get("probe_receipts")
             .and_then(serde_json::Value::as_array)
@@ -7227,6 +7306,17 @@ pub fn state(store: &Store) -> Result<AppStateDto> {
                 else {
                     continue;
                 };
+                if let Some((id, explanation)) = crate::trip::first_use::setup_selection(
+                    &connection,
+                    &store.compatibility_bundles,
+                    &setup_id,
+                    selection,
+                )? {
+                    selection["authority"] = serde_json::json!("first_use");
+                    selection["first_use_id"] = serde_json::json!(id);
+                    selection["compatibility"] = explanation;
+                    continue;
+                }
                 let observed = selected_setup_capability(selection, &setup_receipts, &capabilities);
                 // Without an observation the installed version is unknown, so
                 // only a release with no support for the provider at all may be
@@ -7381,6 +7471,7 @@ pub fn state(store: &Store) -> Result<AppStateDto> {
 
 fn backlog_readiness_decision(
     connection: &Connection,
+    bundles: &crate::provider_compatibility::BundleSet,
     task: &TaskDto,
     start_baseline: Option<&str>,
 ) -> Result<DecisionExplanation> {
@@ -7418,7 +7509,7 @@ fn backlog_readiness_decision(
             message,
         };
     let prerequisites = if single_agent {
-        let problem = single_agent_selection_problem(connection, &task.id, false)
+        let problem = single_agent_selection_problem(connection, bundles, &task.id, false)
             .unwrap_or_else(|error| Some(format!("{error:#}")));
         vec![
             prerequisite(
@@ -7795,34 +7886,16 @@ fn observed_resume_capability_is_current_supported(
     else {
         return false;
     };
-    let latest = capabilities
-        .iter()
-        .filter(|capability| {
-            capability.get("provider") == identity.get("provider")
-                && capability.get("version") == identity.get("executable_version")
-                && capability.get("role") == identity.get("role")
-                && capability.get("mode") == identity.get("mode")
-        })
-        .max_by_key(|capability| {
-            (
-                capability
-                    .get("checked_at")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned(),
-                capability
-                    .get("rowid")
-                    .and_then(serde_json::Value::as_i64)
-                    .unwrap_or_default(),
-            )
-        });
-    latest.is_some_and(|capability| {
-        capability.get("status").and_then(serde_json::Value::as_str) == Some("supported")
-            && capability
-                .get("proof")
-                .and_then(serde_json::Value::as_object)
-                .is_some_and(|proof| !proof.is_empty())
+    capabilities.iter().any(|capability| {
+        capability.get("provider") == identity.get("provider")
+            && capability.get("version") == identity.get("executable_version")
+            && capability.get("role") == identity.get("role")
+            && capability.get("mode") == identity.get("mode")
             && capability.get("config_hash") == detail.get("observed_capability_key")
+            && capability["status"] == "supported"
+            && capability["proof"]
+                .as_object()
+                .is_some_and(|proof| !proof.is_empty())
     })
 }
 
@@ -9226,50 +9299,20 @@ fn runtime_probe_attention_is_superseded(
                         return false;
                     }
                     let provider = replacement_probe.pointer("/profile/provider");
-                    capabilities.iter().any(|capability| {
-                        if capability.get("provider") != provider
-                            || capability.get("role") != probe.get("role")
-                            || json_text(capability, "mode") != Some("interactive_pty")
-                            || capability.get("config_hash") != probe.get("capability_key")
-                            || !json_text(capability, "version")
-                                .is_some_and(|value| !value.is_empty())
+                    capabilities.iter().any(|current| {
+                        if current.get("provider") != provider
+                            || current.get("role") != probe.get("role")
+                            || json_text(current, "mode") != Some("interactive_pty")
+                            || current.get("config_hash") != probe.get("capability_key")
+                            || !json_text(current, "version").is_some_and(|value| !value.is_empty())
+                            || current.get("id") != replacement_probe.get("capability_id")
+                            || current["status"] != "supported"
+                            || current["compatibility"]["status"] != "matched"
+                            || json_text(current, "checked_at").is_none_or(str::is_empty)
+                            || current["rowid"].as_i64().is_none_or(|value| value <= 0)
                         {
                             return false;
                         }
-                        let latest = capabilities
-                            .iter()
-                            .filter(|candidate| {
-                                ["provider", "version", "role", "mode"]
-                                    .into_iter()
-                                    .all(|key| candidate.get(key) == capability.get(key))
-                            })
-                            .max_by_key(|candidate| {
-                                (
-                                    json_text(candidate, "checked_at")
-                                        .unwrap_or_default()
-                                        .to_owned(),
-                                    candidate
-                                        .get("rowid")
-                                        .and_then(serde_json::Value::as_i64)
-                                        .unwrap_or_default(),
-                                )
-                            });
-                        let Some(current) = latest.filter(|current| {
-                            json_text(current, "status") == Some("supported")
-                                && current
-                                    .pointer("/compatibility/status")
-                                    .and_then(serde_json::Value::as_str)
-                                    == Some("matched")
-                                && current.get("config_hash") == probe.get("capability_key")
-                                && json_text(current, "checked_at")
-                                    .is_some_and(|value| !value.is_empty())
-                                && current
-                                    .get("rowid")
-                                    .and_then(serde_json::Value::as_i64)
-                                    .is_some_and(|value| value > 0)
-                        }) else {
-                            return false;
-                        };
                         let Some(proof) = current.get("proof").filter(|proof| {
                             ["provider", "version", "role"]
                                 .into_iter()
@@ -10318,15 +10361,8 @@ fn continuation_actions(
                 let runtime_admission = session
                     .get("runtime_admission_id")
                     .and_then(serde_json::Value::as_str);
-                let production_capability_current = session
-                    .get("validation_cell")
-                    .and_then(serde_json::Value::as_str)
-                    .is_none_or(|_| {
-                        session
-                            .get("capability_current")
-                            .and_then(serde_json::Value::as_bool)
-                            == Some(true)
-                    });
+                let production_capability_current = session["capability_current"] == true
+                    || (session["validation_cell"].is_null() && session["first_use_id"].is_null());
                 let resumable = quiescent && native_session && production_capability_current;
                 // Continue releases an ordinary task pause. Direct role resume
                 // is only permitted during a pause for held validation work.
@@ -12690,26 +12726,234 @@ fn validate_preset_profiles(
     Ok(())
 }
 
-fn validated_profile_capability(
+// A recheck of an active writer must leave the approval and its live revision intact.
+fn writer_recheck_revision(
+    db: &Connection,
+    session: &str,
+    replacement: &str,
+) -> Result<Option<(String, String)>> {
+    let active: Option<(String, String, String, String)> = db
+        .query_row(
+            "SELECT c.id,c.checked_at,c.proof_json,a.proof_hash
+         FROM sessions s JOIN capabilities c ON c.provider=s.provider
+           AND c.executable_version=s.executable_version AND c.config_hash=s.capability_key
+           AND c.role='single_agent' AND c.mode='single_agent_writer' AND c.status='supported'
+         JOIN profile_admissions a ON a.id=json_extract(c.proof_json,'$.admission_id')
+           AND a.capability_key=c.config_hash AND a.state='activated' AND a.proof_hash IS NOT NULL
+         WHERE s.id=?1",
+            [session],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .optional()?;
+    let Some((id, checked, proof, hash)) = active else {
+        return Ok(None);
+    };
+    if json_hash(&proof)? != hash {
+        bail!("The active writer proof changed. Review the saved check again.")
+    }
+    let revision = json_hash(&(&id, checked, hash, replacement))?;
+    Ok(Some((id, revision)))
+}
+
+struct PendingWriterRecheck {
+    check: crate::domain::PendingWriterCheckDto,
+    native: crate::providers::SingleAgentNativeIdentity,
+    capability_id: String,
+    capability_key: String,
+    checked_at: String,
+    proof: String,
+}
+
+// Both projection and activation verify the same settlement against the still-active proof.
+fn pending_writer_recheck(
     connection: &Connection,
     bundles: &crate::provider_compatibility::BundleSet,
     admission_id: &str,
     stored_scope: &str,
     profile: &BoundProfileRevision,
-) -> Result<(String, String)> {
+) -> Result<Option<PendingWriterRecheck>> {
+    let pending: Option<String> = connection.query_row(
+        "SELECT pending_proof_revision FROM profile_admissions WHERE id=?1",
+        [admission_id],
+        |row| row.get(0),
+    )?;
+    let Some(expected) = pending else {
+        return Ok(None);
+    };
+    let mut query = connection.prepare(
+        "SELECT e.detail_json,e.created_at,t.id,r.attempt_id,s.id,s.capability_key,s.executable_version,
+                s.capability_identity_json
+         FROM profile_admissions a JOIN tasks t ON t.id=a.probe_task_id AND t.project_id=a.project_id
+         JOIN audit_events e ON e.entity_id=a.id AND e.entity_kind='profile_admission'
+           AND e.actor_kind='service' AND e.event_code='single_agent.probe.settled'
+           AND json_valid(e.detail_json) AND json_extract(e.detail_json,'$.admission_id')=a.id
+           AND json_extract(e.detail_json,'$.probe_task_id')=t.id
+           AND json_extract(e.detail_json,'$.prepared_scope_hash')=a.prepared_scope_hash
+         JOIN attempts run ON run.id=json_extract(e.detail_json,'$.attempt_id')
+           AND run.task_id=t.id AND run.status='done'
+         JOIN workflow_result_bindings r ON r.attempt_id=run.id AND r.state='superseded'
+           AND r.snapshot_id=json_extract(e.detail_json,'$.snapshot_id')
+         JOIN sessions s ON s.id=r.session_id AND s.role_generation_id=r.role_generation_id
+           AND s.id=json_extract(e.detail_json,'$.session_id') AND s.provider=?3
+           AND s.native_session_id=json_extract(e.detail_json,'$.native_session_id')
+         JOIN profile_admissions original ON original.project_id=a.project_id AND original.state='activated'
+           AND original.profile_revision_id=a.profile_revision_id AND original.prepared_scope_hash=a.prepared_scope_hash
+           AND original.execution_config_revision_id=a.execution_config_revision_id
+           AND original.capability_key=s.capability_key AND original.proof_hash IS NOT NULL
+           AND original.policy_hash=a.policy_hash AND original.adapter_hash=a.adapter_hash
+         WHERE a.id=?1 AND a.state='pending' AND a.first_use_id IS NULL AND a.prepared_scope_hash=?2
+           AND a.pending_proof_revision=?4 AND a.policy_hash=?5 AND a.adapter_hash=?6
+           AND t.lifecycle='done' AND s.capability_identity_json IS NOT NULL AND s.executable_version IS NOT NULL
+         LIMIT 2",
+    )?;
+    let mut rows = query.query(params![
+        admission_id,
+        stored_scope,
+        profile.provider.to_string(),
+        expected,
+        profile.policy_hash,
+        profile.adapter_hash,
+    ])?;
+    let row = rows
+        .next()?
+        .context("The replacement writer check is no longer available")?;
+    let proof: String = row.get(0)?;
+    let checked_at = row.get(1)?;
+    let probe_task_id: String = row.get(2)?;
+    let attempt_id: String = row.get(3)?;
+    let session: String = row.get(4)?;
+    let capability_key: String = row.get(5)?;
+    let version: String = row.get(6)?;
+    let identity: String = row.get(7)?;
+    if rows.next()?.is_some()
+        || [admission_id, &probe_task_id, &attempt_id, &version]
+            .iter()
+            .any(|id| id.trim().is_empty())
+    {
+        bail!("The replacement writer check is incomplete or ambiguous.")
+    }
+    let (capability_id, current) = writer_recheck_revision(connection, &session, &proof)?
+        .context("The writer approval changed. Check the profile again.")?;
+    if current != expected {
+        bail!("The writer proof changed before activation. Check the profile again.")
+    }
+    crate::store::require_fresh_qualification(connection, &session, &capability_key)?;
+    let recorded: serde_json::Value = serde_json::from_str(&proof)?;
+    if recorded["native_identity"] != serde_json::from_str::<serde_json::Value>(&identity)? {
+        bail!("The recorded writer check differs from the probe session.")
+    }
+    let native = validated_writer_identity(
+        bundles,
+        profile,
+        stored_scope,
+        &version,
+        &capability_key,
+        &recorded["native_identity"],
+    )?;
+    crate::providers::require_recorded_profile(bundles, &recorded["native_identity"])?;
+    let writer_installation_key =
+        checked_writer_installation_key(connection, &native, &probe_task_id, &attempt_id)?;
+    Ok(Some(PendingWriterRecheck {
+        check: crate::domain::PendingWriterCheckDto {
+            admission_id: admission_id.to_owned(),
+            probe_task_id,
+            attempt_id,
+            version,
+            writer_installation_key,
+        },
+        native,
+        capability_id,
+        capability_key,
+        checked_at,
+        proof,
+    }))
+}
+
+fn checked_writer_installation_key(
+    connection: &Connection,
+    native: &crate::providers::SingleAgentNativeIdentity,
+    probe_task_id: &str,
+    attempt_id: &str,
+) -> Result<String> {
+    let key = crate::store::writer_installation_key(
+        native.provider,
+        &native.executable_version,
+        &native.executable,
+        &native.policy_binding_hash,
+    )
+    .context("Missing writer installation identity")?;
+    if !check_probe(
+        connection,
+        probe_task_id,
+        Some(attempt_id),
+        Some(&key),
+        None,
+    )? {
+        bail!("The writer check no longer matches the approved probe.")
+    }
+    Ok(key)
+}
+
+fn validated_profile_capability(
+    connection: &Transaction<'_>,
+    bundles: &crate::provider_compatibility::BundleSet,
+    admission_id: &str,
+    stored_scope: &str,
+    profile: &BoundProfileRevision,
+    probe_task_id: &str,
+    attempt_id: &str,
+) -> Result<(String, String, serde_json::Value)> {
     if !profile.purpose.is_writer() {
         bail!("Reader and reviewer admission has been retired. Choose a writer profile.")
     }
+    if probe_task_id.trim().is_empty() || attempt_id.trim().is_empty() {
+        bail!("Activation requires the reviewed probe task and attempt.")
+    }
+    let reviewed_check = |task: &str, attempt: &str| -> Result<serde_json::Value> {
+        if task != probe_task_id || attempt != attempt_id {
+            bail!("The writer check changed. Review the completed test again before enabling it.")
+        }
+        Ok(serde_json::json!({"probe_task_id": task, "attempt_id": attempt}))
+    };
+    if let Some(recheck) =
+        pending_writer_recheck(connection, bundles, admission_id, stored_scope, profile)?
+    {
+        let detail = reviewed_check(&recheck.check.probe_task_id, &recheck.check.attempt_id)?;
+        require_installed_writer(bundles, &recheck.native)?;
+        let changed = connection.execute(
+            "UPDATE capabilities SET proof_json=?1,evidence_reference=?2,checked_at=?3,gaps_json='[]'
+             WHERE id=?4 AND status='supported' AND config_hash=?5",
+            params![
+                recheck.proof,
+                format!("single_agent_probe:{}", recheck.check.attempt_id),
+                recheck.checked_at,
+                recheck.capability_id,
+                recheck.capability_key
+            ],
+        )?;
+        if changed != 1 {
+            bail!("The writer approval changed. Check the profile again.")
+        }
+        return Ok((recheck.capability_key, recheck.proof, detail));
+    }
     let evidence: Option<(String, String, String)> = connection
         .query_row(
-            "SELECT executable_version,config_hash,proof_json FROM capabilities
-             WHERE provider=?1 AND role=?2 AND mode=?5 AND status='supported'
-               AND json_extract(proof_json,'$.admission_id')=?3
-               AND json_extract(proof_json,'$.prepared_scope_hash')=?4
-               AND json_extract(proof_json,'$.probe_task_id')=(
+            "SELECT c.executable_version,c.config_hash,c.proof_json FROM capabilities c
+             JOIN sessions s ON s.id=json_extract(c.proof_json,'$.session_id')
+               AND s.provider=c.provider AND s.executable_version=c.executable_version
+               AND s.capability_key=c.config_hash
+               AND s.native_session_id=json_extract(c.proof_json,'$.native_session_id')
+             JOIN attempts run ON run.id=json_extract(c.proof_json,'$.attempt_id')
+               AND run.task_id=json_extract(c.proof_json,'$.probe_task_id') AND run.status='done'
+             JOIN workflow_result_bindings r ON r.attempt_id=run.id AND r.state='superseded'
+               AND r.session_id=s.id AND r.role_generation_id=s.role_generation_id
+               AND r.snapshot_id=json_extract(c.proof_json,'$.snapshot_id')
+             WHERE c.provider=?1 AND c.role=?2 AND c.mode=?5 AND c.status='supported'
+               AND json_extract(c.proof_json,'$.admission_id')=?3
+               AND json_extract(c.proof_json,'$.prepared_scope_hash')=?4
+               AND run.task_id=(
                    SELECT t.id FROM profile_admissions pa JOIN tasks t ON t.id=pa.probe_task_id
-                   WHERE pa.id=?3 AND pa.state='pending' AND t.lifecycle='done')
-             ORDER BY checked_at DESC,rowid DESC LIMIT 1",
+                   WHERE pa.id=?3 AND pa.state='pending' AND t.lifecycle='done')",
             params![
                 profile.provider.to_string(),
                 profile.purpose.slot(),
@@ -12732,15 +12976,44 @@ fn validated_profile_capability(
         )
     };
     let proof_value: serde_json::Value = serde_json::from_str(&proof)?;
+    let detail = reviewed_check(
+        proof_value["probe_task_id"]
+            .as_str()
+            .context("Missing probe task")?,
+        proof_value["attempt_id"]
+            .as_str()
+            .context("Missing probe attempt")?,
+    )?;
+    let native = validated_writer_identity(
+        bundles,
+        profile,
+        stored_scope,
+        &executable_version,
+        &capability_key,
+        &proof_value["native_identity"],
+    )?;
+    checked_writer_installation_key(connection, &native, probe_task_id, attempt_id)?;
+    require_installed_writer(bundles, &native)?;
+    Ok((capability_key, proof, detail))
+}
+
+fn validated_writer_identity(
+    bundles: &crate::provider_compatibility::BundleSet,
+    profile: &BoundProfileRevision,
+    stored_scope: &str,
+    executable_version: &str,
+    capability_key: &str,
+    identity: &serde_json::Value,
+) -> Result<crate::providers::SingleAgentNativeIdentity> {
     let native: crate::providers::SingleAgentNativeIdentity =
-        serde_json::from_value(proof_value["native_identity"].clone())?;
+        serde_json::from_value(identity.clone())?;
     let recomputed = single_agent_capability_key(
         &SingleAgentProfileIdentity {
             provider: profile.provider,
             policy_hash: &profile.policy_hash,
             adapter_hash: &profile.adapter_hash,
             profile_hash: &profile.profile_hash,
-            prepared_scope_hash: &stored_scope,
+            prepared_scope_hash: stored_scope,
         },
         &native,
     )?;
@@ -12750,7 +13023,7 @@ fn validated_profile_capability(
     let binding = bundles
         .resolve_policy(
             profile.provider,
-            &executable_version,
+            executable_version,
             crate::provider_compatibility::ExecutionPolicy::for_purpose(
                 profile.provider,
                 profile.purpose,
@@ -12767,23 +13040,29 @@ fn validated_profile_capability(
     if native.executable.sha256.is_none() {
         bail!("The earlier check did not verify the installed CLI. Return to the draft and choose Prepare and queue.")
     }
+    Ok(native)
+}
+
+fn require_installed_writer(
+    bundles: &crate::provider_compatibility::BundleSet,
+    native: &crate::providers::SingleAgentNativeIdentity,
+) -> Result<()> {
     // Updaters can leave the verified binary intact and switch only the
     // executable symlink. Refuse stale activation before replacing a good one.
     // Synthetic fixtures use the test binary and cannot spawn a provider.
     if !bundles.is_synthetic()
-        && crate::providers::locate_provider_executable(profile.provider)?
+        && crate::providers::locate_provider_executable(native.provider)?
             != native.executable.canonical_path
     {
         bail!("The installed CLI changed. Return to the draft and choose Prepare and queue to check it again.")
     }
     crate::providers::require_unchanged_artifact(
         bundles,
-        profile.provider,
-        &executable_version,
+        native.provider,
+        &native.executable_version,
         &native.executable,
         "writer",
-    )?;
-    Ok((capability_key, proof))
+    )
 }
 
 /// Read-side membership only. The caller supplies the occurrence's immutable root and
@@ -14099,15 +14378,15 @@ fn admit_single_agent_ready(
     {
         bail!("The selected configuration or profile changed after it was chosen; choose the workflow again")
     }
-    let admission: Option<String> = transaction
+    let admission: Option<(String,String,bool)> = transaction
         .query_row(
-            "SELECT prepared_scope_hash FROM profile_admissions
+            "SELECT id,prepared_scope_hash,first_use_id IS NOT NULL FROM profile_admissions
              WHERE profile_revision_id=?1 AND execution_config_revision_id=?2 AND state='activated'",
             params![profile_id, config_id],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)),
         )
         .optional()?;
-    let Some(admitted_scope) = admission else {
+    let Some((admission, admitted_scope, local)) = admission else {
         bail!(
             "The selected agent profile is not admitted for this execution configuration. {}",
             admission_pending_reason(bundles, profile.provider, profile.purpose)
@@ -14121,6 +14400,17 @@ fn admit_single_agent_ready(
         &config_id,
         &config_hash,
     )?;
+    if local
+        && task_workspace_mode(transaction, task_id)?
+            != crate::domain::WorkspaceMode::IsolatedWorktree
+    {
+        bail!(
+            "First use is limited to a separate worktree. Check Original folder access separately."
+        )
+    }
+    if activated_writer_identity(transaction, bundles, &admission)?.is_none() {
+        bail!("The saved writer check is no longer current. Check this agent again.")
+    }
     if scope != admitted_scope {
         bail!("The project changed. Choose Prepare and queue on the draft to check access again.")
     }
@@ -14166,16 +14456,15 @@ pub(crate) fn require_supported_attempt_execution(
 
 pub(crate) fn single_agent_admission_problem(
     connection: &Connection,
+    bundles: &crate::provider_compatibility::BundleSet,
     task_id: &str,
 ) -> Result<Option<String>> {
-    if let Some(problem) = single_agent_selection_problem(connection, task_id, true)? {
-        return Ok(Some(problem));
-    }
-    Ok(None)
+    single_agent_selection_problem(connection, bundles, task_id, true)
 }
 
 fn single_agent_selection_problem(
     connection: &Connection,
+    bundles: &crate::provider_compatibility::BundleSet,
     task_id: &str,
     require_ready: bool,
 ) -> Result<Option<String>> {
@@ -14286,15 +14575,15 @@ fn single_agent_selection_problem(
             }.into(),
         ));
     }
-    let admitted_scope =
+    let admission =
         if require_ready {
-            run_admission(connection, task_id, &profile_id, &config_id)?.map(|(_, scope)| scope)
+            run_admission(connection, task_id, &profile_id, &config_id)?
         } else {
             connection.query_row(
-            "SELECT prepared_scope_hash FROM profile_admissions WHERE profile_revision_id=?1
+            "SELECT id,prepared_scope_hash FROM profile_admissions WHERE profile_revision_id=?1
              AND execution_config_revision_id=?2 AND state='activated'",
             params![profile_id, config_id],
-            |row| row.get::<_, String>(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         ).optional()?
         };
     let scope = admission_scope_hash(
@@ -14305,7 +14594,7 @@ fn single_agent_selection_problem(
         &config_id,
         &config_hash,
     )?;
-    if admitted_scope.as_deref() != Some(scope.as_str()) {
+    if admission.as_ref().map(|(_, saved)| saved) != Some(&scope) {
         return Ok(Some(
             if require_ready {
                 "The agent’s access changed. Review the task and save the workflow to return it to Drafts."
@@ -14314,12 +14603,148 @@ fn single_agent_selection_problem(
             }.into(),
         ));
     }
+    if let Some((id, _)) = admission {
+        if task_workspace_mode(connection, task_id)?
+            != crate::domain::WorkspaceMode::IsolatedWorktree
+            && connection.query_row(
+                "SELECT first_use_id IS NOT NULL FROM profile_admissions WHERE id=?1",
+                [&id],
+                |row| row.get::<_, bool>(0),
+            )?
+        {
+            return Ok(Some(
+                "Check Original folder access separately before using this agent.".into(),
+            ));
+        }
+        if single_agent_probe_admission(connection, task_id)?.as_ref() != Some(&id)
+            && activated_writer_identity(connection, bundles, &id)?.is_none()
+        {
+            return Ok(Some(
+                "The saved writer check is no longer available. Check this agent again.".into(),
+            ));
+        }
+    }
     if require_ready {
         if let Some(problem) = checkout_authorization_problem(connection, task_id)? {
             return Ok(Some(problem));
         }
     }
     Ok(None)
+}
+
+pub(crate) fn activated_writer_identity(
+    db: &Connection,
+    bundles: &crate::provider_compatibility::BundleSet,
+    admission: &str,
+) -> Result<Option<crate::providers::SingleAgentNativeIdentity>> {
+    let local: Option<(String,String)> = db.query_row(
+        "SELECT b.id,b.capability_key FROM profile_admissions a
+         JOIN first_use_bindings b ON b.id=a.first_use_id AND b.capability_key=a.capability_key
+         JOIN agent_profile_revisions r ON r.id=a.profile_revision_id
+         JOIN execution_config_revisions c ON c.id=a.execution_config_revision_id AND c.project_id=a.project_id
+         WHERE a.id=?1 AND a.state='activated' AND a.probe_task_id IS NULL AND b.invalidated_at IS NULL
+           AND b.task_id IS NULL AND b.role='single_agent' AND b.provider=r.provider
+           AND b.project_id=a.project_id AND b.execution_config_revision_id=c.id AND b.configuration_hash=c.content_hash
+           AND b.profile_hash=r.profile_hash AND b.adapter_hash=r.adapter_hash
+           AND r.policy_hash=a.policy_hash AND r.adapter_hash=a.adapter_hash",
+        [admission],|row| Ok((row.get(0)?,row.get(1)?)),
+    ).optional()?;
+    if let Some((id, key)) = local {
+        let raw = match crate::trip::first_use::identity(db, &id, &key) {
+            Ok(raw) => raw,
+            Err(error) if error.is::<rusqlite::Error>() => return Err(error),
+            Err(_) => return Ok(None),
+        };
+        let native: crate::providers::SingleAgentNativeIdentity = serde_json::from_value(raw)?;
+        let binding = bundles.resolve_policy(
+            native.provider,
+            &native.executable_version,
+            crate::provider_compatibility::PolicyMode::SingleAgentWriter,
+        );
+        if !binding.is_ok_and(|b| {
+            b.native_calls_disabled_reason().is_none()
+                && b.effective_hash == native.policy_binding_hash
+                && crate::providers::require_first_use_mapping(
+                    bundles,
+                    native.provider,
+                    &native.executable_version,
+                    b.profile_version(),
+                    &native.executable,
+                    "writer",
+                )
+                .is_ok()
+        }) || crate::providers::require_unchanged_artifact(
+            bundles,
+            native.provider,
+            &native.executable_version,
+            &native.executable,
+            "writer",
+        )
+        .is_err()
+        {
+            return Ok(None);
+        }
+        let (policy,adapter,profile,scope): (String,String,String,String) = db.query_row(
+            "SELECT a.policy_hash,a.adapter_hash,b.profile_hash,a.prepared_scope_hash
+             FROM profile_admissions a JOIN first_use_bindings b ON b.id=a.first_use_id WHERE a.id=?1",
+            [admission],|row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?)),
+        )?;
+        let expected = single_agent_capability_key(
+            &SingleAgentProfileIdentity {
+                provider: native.provider,
+                policy_hash: &policy,
+                adapter_hash: &adapter,
+                profile_hash: &profile,
+                prepared_scope_hash: &scope,
+            },
+            &native,
+        )?;
+        return Ok((expected == key).then_some(native));
+    }
+    let row: Option<(String, String, String, String, String, String, String)> = db.query_row(
+        "SELECT c.config_hash,r.policy_hash,r.adapter_hash,r.profile_hash,a.prepared_scope_hash,
+                a.proof_hash,c.proof_json
+         FROM profile_admissions a JOIN agent_profile_revisions r ON r.id=a.profile_revision_id
+         JOIN capabilities c ON c.config_hash=a.capability_key AND c.provider=r.provider
+           AND c.executable_version=json_extract(c.proof_json,'$.native_identity.executable_version')
+           AND c.provider=json_extract(c.proof_json,'$.native_identity.provider')
+           AND c.role='single_agent' AND c.mode='single_agent_writer' AND c.status='supported'
+         WHERE a.id=?1 AND a.state='activated' AND a.proof_hash IS NOT NULL
+           AND json_extract(c.proof_json,'$.admission_id')=a.id
+           AND json_extract(c.proof_json,'$.prepared_scope_hash')=a.prepared_scope_hash
+           AND r.policy_hash=a.policy_hash AND r.adapter_hash=a.adapter_hash",
+        [admission],
+        |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?,row.get(5)?,row.get(6)?)),
+    ).optional()?;
+    let Some((key, policy, adapter, profile, scope, hash, proof)) = row else {
+        return Ok(None);
+    };
+    if json_hash(&proof)? != hash {
+        return Ok(None);
+    }
+    let mut proof: serde_json::Value = serde_json::from_str(&proof)?;
+    let Ok(native) = serde_json::from_value::<crate::providers::SingleAgentNativeIdentity>(
+        proof["native_identity"].take(),
+    ) else {
+        return Ok(None);
+    };
+    let expected = single_agent_capability_key(
+        &SingleAgentProfileIdentity {
+            provider: native.provider,
+            policy_hash: &policy,
+            adapter_hash: &adapter,
+            profile_hash: &profile,
+            prepared_scope_hash: &scope,
+        },
+        &native,
+    )?;
+    if expected != key
+        || crate::providers::require_recorded_profile(bundles, &serde_json::to_value(&native)?)
+            .is_err()
+    {
+        return Ok(None);
+    }
+    Ok(Some(native))
 }
 
 /// The admission a task's run binds: the activated one, or for the
@@ -14392,14 +14817,16 @@ const SINGLE_AGENT_RESUME_FENCES: &[(&str, &str)] = &[
 /// a fresh conversation.
 pub(crate) fn single_agent_resume_target(
     connection: &Connection,
+    bundles: &crate::provider_compatibility::BundleSet,
     attempt_id: &str,
     mode: Option<SingleAgentResumeMode>,
 ) -> Result<std::result::Result<SingleAgentResumeTarget, String>> {
-    single_agent_resume_target_for_verification(connection, attempt_id, mode, false)
+    single_agent_resume_target_for_verification(connection, bundles, attempt_id, mode, false)
 }
 
 pub(crate) fn single_agent_resume_target_for_verification(
     connection: &Connection,
+    bundles: &crate::provider_compatibility::BundleSet,
     attempt_id: &str,
     mode: Option<SingleAgentResumeMode>,
     verification: bool,
@@ -14426,7 +14853,15 @@ pub(crate) fn single_agent_resume_target_for_verification(
                     COALESCE(json_extract(s.exit_json,'$.process_group_quiescent'),0)=1,s.desired_running=1,
                     COALESCE(s.native_session_id,''),eb.session_contract,eb.policy_hash,
                     eb.policy_hash=rp.policy_hash AND EXISTS(SELECT 1 FROM profile_admissions pa WHERE pa.id=rp.admission_id
-                      AND (pa.state='activated' OR (pa.state='pending' AND pa.probe_task_id=a.task_id)))
+                      AND pa.profile_revision_id=rp.profile_revision_id AND pa.policy_hash=rp.policy_hash
+                      AND pa.first_use_id IS s.first_use_id
+                      AND ((pa.state='activated' AND (pa.first_use_id IS NOT NULL OR EXISTS(
+                        SELECT 1 FROM capabilities c WHERE c.config_hash=pa.capability_key
+                          AND c.provider=s.provider AND c.executable_version=s.executable_version
+                          AND c.role='single_agent' AND c.mode='single_agent_writer' AND c.status='supported'
+                          AND json_extract(c.proof_json,'$.admission_id')=pa.id
+                          AND json_extract(c.proof_json,'$.prepared_scope_hash')=pa.prepared_scope_hash)))
+                        OR (pa.state='pending' AND pa.probe_task_id=a.task_id)))
              FROM attempts a JOIN tasks t ON t.id=a.task_id
              JOIN workflow_run_bindings b ON b.attempt_id=a.id AND b.family='single_agent'
              JOIN execution_bindings eb ON eb.attempt_id=a.id AND eb.actor='single_agent'
@@ -14528,6 +14963,14 @@ pub(crate) fn single_agent_resume_target_for_verification(
     {
         return refuse("The run's compiled policy or profile admission is no longer current; request changes or create a new task");
     }
+    if let Err(error) = crate::trip::first_use::require_session(connection, &session_id, bundles) {
+        if error.is::<rusqlite::Error>() {
+            return Err(error);
+        }
+        return refuse(
+            "First use could not be verified. Review the saved work and check this agent again.",
+        );
+    }
     if generation_status != "exited" || session_status != "exited" || !quiescent {
         return refuse("The writer has not stopped with recorded process-group quiescence");
     }
@@ -14564,9 +15007,10 @@ pub(crate) fn single_agent_resume_target_for_verification(
 
 pub(crate) fn single_agent_stopped_reason(
     connection: &Connection,
+    bundles: &crate::provider_compatibility::BundleSet,
     attempt_id: &str,
 ) -> Result<String> {
-    Ok(match single_agent_resume_target(connection, attempt_id, None)? {
+    Ok(match single_agent_resume_target(connection, bundles, attempt_id, None)? {
         Ok(_) => "The agent stopped without submitting a result. Resume its retained conversation with any guidance, or cancel the task.".into(),
         Err(reason) => format!("The agent stopped without submitting a result and cannot be resumed: {reason}. Cancel the task or create a new one."),
     })
@@ -14927,7 +15371,8 @@ fn start_single_agent_probe(
         params![preset.as_str(), task_id],
     )?;
     transaction.execute(
-        "UPDATE profile_admissions SET probe_task_id=?1,state_reason=?2,updated_at=?3 WHERE id=?4 AND state='pending'",
+        "UPDATE profile_admissions SET probe_task_id=?1,pending_proof_revision=NULL,state_reason=?2,updated_at=?3
+         WHERE id=?4 AND state='pending'",
         params![
             task_id,
             "The agent check is queued. Follow it in Project setup.",
@@ -15076,6 +15521,7 @@ pub(crate) fn settle_single_agent_probe(store: &Store, attempt_id: &str) -> Resu
     {
         bail!("the probe session's recorded identity is inconsistent with its admission")
     }
+    crate::store::require_fresh_qualification(&transaction, &session_id, &key)?;
     let proof = serde_json::json!({
         "admission_id": admission_id,
         "prepared_scope_hash": scope,
@@ -15085,25 +15531,30 @@ pub(crate) fn settle_single_agent_probe(store: &Store, attempt_id: &str) -> Resu
         "session_id": session_id,
         "native_session_id": native_session_id,
         "snapshot_id": snapshot_id,
-    });
-    transaction.execute(
-        "INSERT INTO capabilities(id,provider,executable_version,role,mode,config_hash,status,evidence_reference,gaps_json,checked_at,proof_json)
-         VALUES(?1,?2,?3,?4,?9,?5,'supported',?6,'[]',?7,?8)
-         ON CONFLICT(provider,executable_version,role,mode,config_hash) DO UPDATE SET status='supported',
-           evidence_reference=excluded.evidence_reference,gaps_json='[]',checked_at=excluded.checked_at,
-           proof_json=excluded.proof_json",
-        params![
-            uuid::Uuid::new_v4().to_string(),
-            profile.provider.to_string(),
-            executable_version,
-            profile.purpose.slot(),
-            key,
-            format!("single_agent_probe:{attempt_id}"),
-            now,
-            proof.to_string(),
-            crate::provider_compatibility::ExecutionPolicy::for_purpose(profile.provider,profile.purpose).mode.as_str()
-        ],
-    )?;
+    })
+    .to_string();
+    let pending =
+        writer_recheck_revision(&transaction, &session_id, &proof)?.map(|(_, revision)| revision);
+    if pending.is_none() {
+        transaction.execute(
+            "INSERT INTO capabilities(id,provider,executable_version,role,mode,config_hash,status,evidence_reference,gaps_json,checked_at,proof_json)
+             VALUES(?1,?2,?3,?4,?9,?5,'supported',?6,'[]',?7,?8)
+             ON CONFLICT(provider,executable_version,role,mode,config_hash) DO UPDATE SET status='supported',
+               evidence_reference=excluded.evidence_reference,gaps_json='[]',checked_at=excluded.checked_at,
+               proof_json=excluded.proof_json",
+            params![
+                uuid::Uuid::new_v4().to_string(),
+                profile.provider.to_string(),
+                executable_version,
+                profile.purpose.slot(),
+                key,
+                format!("single_agent_probe:{attempt_id}"),
+                now,
+                proof,
+                crate::provider_compatibility::ExecutionPolicy::for_purpose(profile.provider, profile.purpose).mode.as_str()
+            ],
+        )?;
+    }
     transaction.execute(
         "UPDATE workflow_result_bindings SET state='superseded',state_reason='The probe result became admission evidence',updated_at=?1
          WHERE id=?2 AND state='awaiting_human'",
@@ -15127,11 +15578,13 @@ pub(crate) fn settle_single_agent_probe(store: &Store, attempt_id: &str) -> Resu
         params![now, attempt_id],
     )?;
     transaction.execute(
-        "UPDATE profile_admissions SET state_reason=?1,updated_at=?2 WHERE id=?3 AND state='pending'",
+        "UPDATE profile_admissions SET state_reason=?1,updated_at=?2,pending_proof_revision=?4
+         WHERE id=?3 AND state='pending'",
         params![
             "The agent check finished. Continue in Project setup",
             now,
-            admission_id
+            admission_id,
+            pending
         ],
     )?;
     transaction.execute(
@@ -15141,7 +15594,7 @@ pub(crate) fn settle_single_agent_probe(store: &Store, attempt_id: &str) -> Resu
             uuid::Uuid::new_v4().to_string(),
             uuid::Uuid::new_v4().to_string(),
             admission_id,
-            proof.to_string(),
+            proof,
             now
         ],
     )?;
@@ -15287,12 +15740,13 @@ pub(crate) fn require_single_agent_workspace_recovery_state(
 /// configuration, profile admission and the human check selection.
 pub(crate) fn bind_single_agent_run(
     transaction: &Transaction<'_>,
+    bundles: &crate::provider_compatibility::BundleSet,
     task_id: &str,
     attempt_id: &str,
     scope_hash: &str,
     now: &str,
 ) -> Result<()> {
-    if let Some(problem) = single_agent_admission_problem(transaction, task_id)? {
+    if let Some(problem) = single_agent_admission_problem(transaction, bundles, task_id)? {
         bail!("{problem}")
     }
     let (project_id, definition_id, config_id, profile_id, checks_json, stored_hash): (
@@ -15360,6 +15814,7 @@ pub(crate) fn bind_single_agent_run(
 pub(crate) fn task_workflow_projection(
     connection: &Connection,
     task_id: &str,
+    bundles: &crate::provider_compatibility::BundleSet,
 ) -> Result<Option<crate::domain::TaskWorkflowDto>> {
     use crate::domain::{
         SingleAgentResultDto, SingleAgentRunDto, SingleAgentStage, TaskWorkflowDto,
@@ -15576,6 +16031,7 @@ pub(crate) fn task_workflow_projection(
                 Some((session_id, transcript_epoch, resume_count)) => {
                     let eligibility = single_agent_resume_target(
                         connection,
+                        bundles,
                         &attempt_id,
                         Some(SingleAgentResumeMode::Explicit),
                     )?;
@@ -16058,7 +16514,7 @@ fn workflow_execution_projection(
         let mut admissions = {
             let mut statement = connection.prepare(
                 "SELECT id,profile_revision_id,execution_config_revision_id,state,state_reason,activated_at,updated_at,
-                        probe_task_id,prepared_scope_hash
+                        probe_task_id,prepared_scope_hash,first_use_id
                  FROM profile_admissions WHERE project_id=?1 AND (state='activated'
                    OR id IN (SELECT id FROM profile_admissions WHERE project_id=?1
                        ORDER BY updated_at DESC,state='activated' DESC,rowid DESC LIMIT 50))
@@ -16067,6 +16523,8 @@ fn workflow_execution_projection(
             let rows = statement
                 .query_map(params![project_id], |row| {
                     Ok(ProfileAdmissionDto {
+                        pending_writer_check: None,
+                        first_use_id: row.get(9)?,
                         id: row.get(0)?,
                         profile_revision_id: row.get(1)?,
                         execution_config_revision_id: row.get(2)?,
@@ -16085,6 +16543,7 @@ fn workflow_execution_projection(
             rows
         };
         for admission in &mut admissions {
+            let inputs = single_agent_probe_inputs(connection, bundles, project_id, &admission.id);
             if admission.state == "pending" {
                 if let Some(task_id) = &admission.probe_task_id {
                     admission.probe_binding = probe_binding(connection, task_id, &admission.id)?;
@@ -16093,11 +16552,32 @@ fn workflow_execution_projection(
                         params![task_id],
                         |row| row.get(0),
                     )?;
-                    let run = task_workflow_projection(connection, task_id)?
+                    let run = task_workflow_projection(connection, task_id, bundles)?
                         .and_then(|selection| selection.run);
+                    let settled = run.as_ref().filter(|run| {
+                        run.stage == crate::domain::SingleAgentStage::ProbeEvidenceRecorded
+                    });
+                    if let (Ok(inputs), Some(run)) = (&inputs, settled) {
+                        match pending_writer_recheck(
+                            connection,
+                            bundles,
+                            &admission.id,
+                            &admission.prepared_scope_hash,
+                            &inputs.profile,
+                        ) {
+                            Ok(Some(recheck))
+                                if recheck.check.probe_task_id == *task_id
+                                    && recheck.check.attempt_id == run.attempt_id =>
+                            {
+                                admission.pending_writer_check = Some(recheck.check);
+                            }
+                            Err(error) if error.is::<rusqlite::Error>() => return Err(error),
+                            _ => {}
+                        }
+                    }
                     admission.state_reason = Some(if lifecycle == "cancelled" {
                         "The last check was cancelled. Start another in Project setup."
-                    } else if run.as_ref().is_some_and(|run| run.stage == crate::domain::SingleAgentStage::ProbeEvidenceRecorded) {
+                    } else if settled.is_some() {
                         "The agent check finished. Continue in Project setup."
                     } else if run.as_ref().is_some_and(|run| run.stage == crate::domain::SingleAgentStage::Blocked) {
                         "Open Project setup → History and choose View agent check. Cancel the failed check before retrying."
@@ -16110,17 +16590,15 @@ fn workflow_execution_projection(
                     }.into());
                 }
             }
-            if let Err(blocker) =
-                single_agent_probe_inputs(connection, bundles, project_id, &admission.id)
-            {
+            if let Err(blocker) = inputs {
                 admission.probe_unavailable_reason = Some(format!("{blocker:#}"));
             } else {
                 admission.probe_available = true;
             }
         }
-        let ready_writers = project_setup::ready_writers(connection, project_id)?;
+        let ready_writers = project_setup::ready_writers(connection, project_id, bundles)?;
         projects.push(ProjectExecutionDto {
-            trip_ready: crate::trip::project_team_ready(connection, project_id)?,
+            trip_ready: crate::trip::project_team_ready(connection, project_id, bundles)?,
             single_agent_ready: !ready_writers.is_empty(),
             ready_writers,
             default_preset: preset.parse().map_err(|error: String| anyhow!(error))?,
@@ -16142,6 +16620,14 @@ pub fn execute_workflow_command(
     store: &Store,
     command: &crate::domain::WorkflowCommand,
 ) -> Result<OperationResult> {
+    execute_workflow_command_with_app(store, command, None)
+}
+
+pub(crate) fn execute_workflow_command_with_app(
+    store: &Store,
+    command: &crate::domain::WorkflowCommand,
+    app: Option<&crate::operations::Application>,
+) -> Result<OperationResult> {
     use crate::domain::WorkflowCommand;
     let operation_id = command.operation_id();
     if operation_id.trim().is_empty() || operation_id.len() > 128 {
@@ -16159,6 +16645,7 @@ pub fn execute_workflow_command(
     if matches!(
         command,
         WorkflowCommand::ActivateProfileAdmission { .. }
+            | WorkflowCommand::ActivateFirstUse { .. }
             | WorkflowCommand::ProbeProfileAdmission { .. }
             | WorkflowCommand::AcceptResult { .. }
             | WorkflowCommand::RequestRework { .. }
@@ -16166,6 +16653,17 @@ pub fn execute_workflow_command(
     ) {
         store.require_execution_unheld("Single agent decisions")?;
     }
+    let local_writer = match command {
+        WorkflowCommand::ActivateFirstUse {
+            project_id,
+            admission_id,
+            ..
+        } => Some(
+            app.context("Local first use requires the running service")?
+                .prepare_local_writer(project_id, admission_id)?,
+        ),
+        _ => None,
+    };
     let prepared = match command {
         WorkflowCommand::SaveExecutionConfiguration {
             project_id,
@@ -16627,7 +17125,12 @@ pub fn execute_workflow_command(
             expectation.as_ref(),
             &now,
         )?,
-        WorkflowCommand::ActivateProfileAdmission {
+        WorkflowCommand::ActivateFirstUse {
+            project_id,
+            admission_id,
+            ..
+        }
+        | WorkflowCommand::ActivateProfileAdmission {
             project_id,
             admission_id,
             ..
@@ -16658,17 +17161,64 @@ pub fn execute_workflow_command(
             if scope != stored_scope {
                 bail!("Project or agent settings changed. Check the connection again in Project setup.")
             }
-            // Only a settled probe of this admission counts. Its key covers
-            // the profile, this prepared scope and the native identity the
-            // probe ran with; every later launch recomputes it from the
-            // current installation, so stale proof cannot start a writer.
-            let (capability_key, proof) = validated_profile_capability(
-                &transaction,
-                &store.compatibility_bundles,
-                admission_id,
-                &stored_scope,
-                &profile,
-            )?;
+            let mut activated = result(
+                operation_id,
+                "profile_admission",
+                admission_id.clone(),
+                None,
+                "activated",
+            );
+            let (capability_key, proof_hash, first_use_id) = if let Some(native) = local_writer {
+                let key = single_agent_capability_key(
+                    &SingleAgentProfileIdentity {
+                        provider: profile.provider,
+                        policy_hash: &profile.policy_hash,
+                        adapter_hash: &profile.adapter_hash,
+                        profile_hash: &profile.profile_hash,
+                        prepared_scope_hash: &scope,
+                    },
+                    &native,
+                )?;
+                let id = crate::trip::first_use::record(
+                    &transaction,
+                    &crate::trip::first_use::Scope {
+                        project: project_id,
+                        task: None,
+                        setup: None,
+                        configuration: None,
+                        execution: Some(&config_id),
+                        configuration_hash: &config_hash,
+                        profile: &profile.profile_hash,
+                        adapter: &profile.adapter_hash,
+                        revision: None,
+                    },
+                    "single_agent",
+                    &key,
+                    &serde_json::to_value(&native)?,
+                    &now,
+                )?;
+                (key, None, Some(id))
+            } else {
+                let WorkflowCommand::ActivateProfileAdmission {
+                    probe_task_id,
+                    attempt_id,
+                    ..
+                } = command
+                else {
+                    bail!("Local first use requires a prepared writer.")
+                };
+                let (key, proof, detail) = validated_profile_capability(
+                    &transaction,
+                    &store.compatibility_bundles,
+                    admission_id,
+                    &stored_scope,
+                    &profile,
+                    probe_task_id,
+                    attempt_id,
+                )?;
+                activated.detail = detail;
+                (key, Some(json_hash(&proof)?), None)
+            };
             transaction.execute(
                 "UPDATE profile_admissions SET state='invalidated',state_reason='Replaced by a newer activation',updated_at=?1
                  WHERE profile_revision_id=?2 AND execution_config_revision_id=?3 AND state='activated'",
@@ -16676,19 +17226,26 @@ pub fn execute_workflow_command(
             )?;
             let changed = transaction.execute(
                 "UPDATE profile_admissions SET state='activated',state_reason=NULL,capability_key=?1,proof_hash=?2,
-                   activated_at=?3,updated_at=?3 WHERE id=?4 AND state='pending'",
-                params![capability_key, json_hash(&proof)?, now, admission_id],
+                   activated_at=?3,updated_at=?3,first_use_id=?5,pending_proof_revision=NULL WHERE id=?4 AND state='pending'
+                   AND (?5 IS NULL OR (probe_task_id IS NULL AND EXISTS(
+                     SELECT 1 FROM agent_profiles p WHERE p.project_id=profile_admissions.project_id
+                       AND p.current_revision_id=profile_admissions.profile_revision_id)))",
+                params![capability_key, proof_hash, now, admission_id, first_use_id],
             )?;
             if changed != 1 {
                 bail!("profile admission changed during activation")
             }
-            result(
-                operation_id,
-                "profile_admission",
-                admission_id.clone(),
-                None,
-                "activated",
-            )
+            if let Some(id) = first_use_id {
+                activated_writer_identity(
+                    &transaction,
+                    &store.compatibility_bundles,
+                    admission_id,
+                )?
+                .context("The installation changed during the local writer check")?;
+                activated.detail = serde_json::json!({"authority":"first_use","first_use_id":id,
+                    "capability_key":capability_key,"fresh_call_count":0});
+            }
+            activated
         }
         WorkflowCommand::SetProjectWorkflowDefault {
             project_id,
@@ -16746,7 +17303,12 @@ pub fn execute_workflow_command(
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )?;
             if selection.family.as_str() != family {
-                project_setup::require_selection(&transaction, &project, Some(selection))?;
+                project_setup::require_selection(
+                    &transaction,
+                    &project,
+                    Some(selection),
+                    &store.compatibility_bundles,
+                )?;
                 if selection.family == crate::domain::WorkflowFamily::Trip
                     && selection.trip_team.is_none()
                 {
@@ -16882,7 +17444,12 @@ pub fn execute_workflow_command(
                 ),
             };
             let defaults: serde_json::Value = serde_json::from_str(&settings)?;
-            project_setup::require_selection(&transaction, project_id, selection)?;
+            project_setup::require_selection(
+                &transaction,
+                project_id,
+                selection,
+                &store.compatibility_bundles,
+            )?;
             // An explicit team owns every role. Install it with the workspace
             // selection below, without creating throwaway default revisions.
             let role_defaults = (family == crate::domain::WorkflowFamily::Trip
@@ -18573,8 +19140,8 @@ fn stage_rework_lineage(
             if carry { child.carried_plan_hash } else { None }, carry.then_some(now), if knowledge_changed { None } else { child.accepted_snapshot_id }, child.scope.scope_hash, child.scope.configuration_hash, crate::workflow_resources::WORKFLOW_VERSION, crate::workflow_resources::workflow_hash(), crate::trip::source_hash(), crate::trip::overlay_hash()])?;
     task_access::end_for_child_in(transaction, child.parent_attempt_id)?;
     crate::knowledge::freeze_task_knowledge_in(transaction, &knowledge, &new_attempt)?;
-    transaction.execute("INSERT INTO trip_attempt_profiles(attempt_id,role,settings_revision,activation_id,source,profile_json,profile_hash,project_config_revision_id,project_configuration_hash,adapter_name,adapter_hash,capability_id,capability_key,capability_proof_hash,bound_at)
-        SELECT ?1,role,settings_revision,activation_id,source,profile_json,profile_hash,project_config_revision_id,project_configuration_hash,adapter_name,adapter_hash,capability_id,capability_key,capability_proof_hash,?2 FROM trip_attempt_profiles WHERE attempt_id=?3",
+    transaction.execute("INSERT INTO trip_attempt_profiles(attempt_id,role,settings_revision,activation_id,source,profile_json,profile_hash,project_config_revision_id,project_configuration_hash,adapter_name,adapter_hash,capability_id,capability_key,capability_proof_hash,first_use_id,bound_at)
+        SELECT ?1,role,settings_revision,activation_id,source,profile_json,profile_hash,project_config_revision_id,project_configuration_hash,adapter_name,adapter_hash,capability_id,capability_key,capability_proof_hash,first_use_id,?2 FROM trip_attempt_profiles WHERE attempt_id=?3",
         params![new_attempt, now, child.parent_attempt_id])?;
     progression::seed(transaction, &new_attempt)?;
     transaction.execute("UPDATE tasks SET lifecycle='in_progress',attention='none',version=version+1,description=description,updated_at=?1 WHERE id=?2", params![now, child.task_id])?;

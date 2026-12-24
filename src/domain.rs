@@ -298,6 +298,9 @@ pub enum ProviderCheckPlan {
 pub struct ProviderInstallationDto {
     #[serde(default)]
     pub locally_checked_scopes: Vec<String>,
+    /// Reviewed artifact mappings only. Project, model and permission checks still apply.
+    #[serde(default)]
+    pub first_use_mapping_scopes: Vec<String>,
     pub provider: Provider,
     pub ready: bool,
     pub executable_path: Option<String>,
@@ -887,10 +890,17 @@ pub enum WorkflowCommand {
         project_id: String,
         admission_id: String,
     },
+    ActivateFirstUse {
+        operation_id: String,
+        project_id: String,
+        admission_id: String,
+    },
     ActivateProfileAdmission {
         operation_id: String,
         project_id: String,
         admission_id: String,
+        probe_task_id: String,
+        attempt_id: String,
     },
     VerifyMainCheckout {
         operation_id: String,
@@ -1012,6 +1022,7 @@ impl WorkflowCommand {
             | Self::SaveAgentProfile { operation_id, .. }
             | Self::PrepareProfileAdmission { operation_id, .. }
             | Self::ProbeProfileAdmission { operation_id, .. }
+            | Self::ActivateFirstUse { operation_id, .. }
             | Self::ActivateProfileAdmission { operation_id, .. }
             | Self::VerifyMainCheckout { operation_id, .. }
             | Self::SetProjectWorkflowDefault { operation_id, .. }
@@ -1223,8 +1234,22 @@ pub struct ProbeExpectation {
     pub writer_installation_key: String,
 }
 
+/// A completed replacement awaiting approval. It grants no launch authority.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PendingWriterCheckDto {
+    pub admission_id: String,
+    pub probe_task_id: String,
+    pub attempt_id: String,
+    pub version: String,
+    pub writer_installation_key: String,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ProfileAdmissionDto {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_writer_check: Option<PendingWriterCheckDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_use_id: Option<String>,
     #[serde(default)]
     pub prepared_scope_hash: String,
     #[serde(default)]
@@ -4322,6 +4347,17 @@ pub enum TripHumanAction {
         expected_project_version: i64,
         host_manager: RoleOverride,
     },
+    CheckSetupLocally {
+        setup_operation_id: String,
+        proposal_hash: String,
+    },
+    CheckRuntimeLocally {
+        project_id: String,
+        expected_version: i64,
+        role: RoleKind,
+        task_id: Option<String>,
+        settings_revision: Option<i64>,
+    },
     AuthorizeSetupProbes {
         setup_operation_id: String,
         proposal_hash: String,
@@ -4429,9 +4465,28 @@ fn approved_check_decision() -> String {
     "approved".to_owned()
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewFailure {
+    ReviewerExitedWithoutResult,
+    DeliveryFailed,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum HumanCommand {
+    ReplaceReviewer {
+        operation_id: String,
+        task_id: String,
+        attempt_id: String,
+        expected_version: i64,
+        revision: String,
+        failed_request_id: String,
+        reason: ReviewFailure,
+        handoff_hash: String,
+        consent_hash: String,
+        note: String,
+    },
     Progression {
         operation_id: String,
         task_id: String,
@@ -4968,6 +5023,7 @@ impl HumanCommand {
             | Self::RequestPlanChanges { operation_id, .. }
             | Self::ReviewVerdict { operation_id, .. }
             | Self::Progression { operation_id, .. }
+            | Self::ReplaceReviewer { operation_id, .. }
             | Self::ExtendReviewBudget { operation_id, .. }
             | Self::HumanReview { operation_id, .. }
             | Self::Guidance { operation_id, .. }

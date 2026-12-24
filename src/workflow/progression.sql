@@ -15,13 +15,20 @@ CREATE TABLE IF NOT EXISTS trip_review_limits (
 );
 CREATE TABLE IF NOT EXISTS trip_repair_history AS
     SELECT 0 AS cycle, f.* FROM final_repair_rechecks f WHERE 0;
-CREATE UNIQUE INDEX IF NOT EXISTS repair_cycle ON trip_repair_history(attempt_id,cycle);
+-- A failed delivery and its explicitly authorized replacement share a cycle.
+CREATE UNIQUE INDEX IF NOT EXISTS repair_cycle ON trip_repair_history(attempt_id,cycle,
+    COALESCE(CASE WHEN json_valid(detail_json) THEN json_extract(detail_json,'$.replacement_of') END,''));
 CREATE UNIQUE INDEX IF NOT EXISTS repair_request ON trip_repair_history(review_request_id);
 CREATE UNIQUE INDEX IF NOT EXISTS repair_operation ON trip_repair_history(operation_id);
 CREATE VIEW IF NOT EXISTS trip_repair_cycles AS
     SELECT a.final_repair_round AS cycle,f.* FROM final_repair_rechecks f
     JOIN attempts a ON a.id=f.attempt_id
     UNION ALL SELECT * FROM trip_repair_history;
+CREATE VIEW IF NOT EXISTS trip_counted_repairs AS
+    SELECT f.* FROM trip_repair_cycles f
+    WHERE NOT EXISTS(SELECT 1 FROM review_requests r
+        JOIN trip_repair_cycles successor ON successor.review_request_id=r.id
+        WHERE r.replacement_of=f.review_request_id);
 -- The invocation receipt owns delivery state. Only the first invocation of
 -- a dedicated recheck spends the request itself instead of an extra call.
 CREATE TABLE IF NOT EXISTS trip_review_resumes (

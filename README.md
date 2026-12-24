@@ -20,16 +20,18 @@ under **Privacy & Security**. Stop if macOS reports damage or malware.
 ## Start AgentPane
 
 1. Extract the [ZIP](docs/BUILDING.md#package-contents) or open the disk image and drag **AgentPane.app** to **Applications**. Open the app, check the data folder and choose **Set up and start**.
-2. Open **Projects → Add project** or choose **Add project** on Home. Select an existing local Git repository or paste its full path. Use a repository without submodules. Keep AgentPane and its data folder outside the project.
+2. Open the project menu at the top right and choose **Add project…**. Select an existing local Git repository or paste its full path. Use a repository without submodules. Keep AgentPane and its data folder outside the project.
 3. Choose **Review project…**. Check the name, folder, branch, starting commit and local changes. Confirm **Add project**. This opens the board without using credits.
-4. Choose **Finish setup**. Set up **Single agent** or **TRIP team** for this project. The Tools step checks local versions and sign-in without using model credits. You can skip tools you won’t use. AgentPane asks before sending a paid request. See [Project setup](docs/PROJECT_SETUP.md#choose-your-setup-path) for the steps and how to resume.
-5. When setup finishes, choose **Open board**, then **New task** (⌘N). To add the other workflow later, open **Project settings → Setup**.
+4. Choose **Finish setup**. Set up **Single agent** or **TRIP team** for this project. The Tools step checks local versions and sign-in without using model credits. You can skip tools you won’t use. Eligible agents and teams can start in a separate workspace after local checks. The first real task can use credits. You can also review and approve a separate paid test. See [Project setup](docs/PROJECT_SETUP.md#choose-your-setup-path) for the steps and how to resume.
+5. When setup finishes, choose **Open board**, then **+** (⌘N) in the top right. To add the other workflow later, open **Project settings → Setup**.
 
 ## Find your way around
 
-**Home** lists projects. **Needs you** collects items waiting for you. Open a project to see its **Board** and select a task to see its request, changes and reports. **Watch** shows live work. Use **Back** to return to the same task. If the sidebar is short, scroll it to reach **Saved teams**, **AI tools** and **Settings**.
+Open **Queue** to see work that needs a decision and to watch running tasks. Use the project menu to switch folders or choose **All projects**. Press ⌘F to find a task and ⌘R to refresh. Use **Back** (⌘[) to return.
 
-Under **Settings**, choose **Studio**, **Relay** or **Desk**. Choose **System**, **Light** or **Dark** for each palette. **Compact** fits more on screen, and **Comfortable** gives controls more room. The app icon is a separate choice.
+In **Tasks**, use the section menu for **Board**, **Up next and run limits**, **Drafts and archive**, **Project settings**, **Templates, schedules and notes**, **Decisions**, **Sessions and permissions**, **Done** and **History**. Select a project for the sections that need one. Open **Memory** to review saved knowledge.
+
+Click the gear (⌘,) for **Settings**. **Appearance** has six themes, System, Light and Dark modes, two spacing options and a separate app icon. Open **AI tools** or **Saved teams** to manage your choices. **Service and recovery** shows the local service controls.
 
 ## Choose how you want to work
 
@@ -135,7 +137,7 @@ Earlier TRIP checks covered a different interaction path. [Full interactive Mana
 
 ### Data and command-line tools
 
-This pre-beta build creates a schema 2 database in an empty folder. Without a saved selection the default is `~/Library/Application Support/AgentPane/Instances/Default`. Existing schema 1 data requires a matching app. There is no automatic migration. Review [Start fresh and retained data](docs/OPERATIONS.md#start-fresh-and-retained-data) before switching.
+This pre-beta build creates a schema 3 database in an empty folder. Without a saved selection the default is `~/Library/Application Support/AgentPane/Instances/Default`. Existing schema 1 or 2 data requires a matching app. There is no automatic migration. Review [Start fresh and retained data](docs/OPERATIONS.md#start-fresh-and-retained-data) before switching.
 
 The ZIP includes `bin/agentpane`. The app also includes the same CLI at `AgentPane.app/Contents/Helpers/agentpane`. Add the directory containing the CLI to your PATH or use the full path.
 

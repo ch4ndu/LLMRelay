@@ -576,11 +576,252 @@ fn writer_rejects_drift_on_resume() {
     ] {
         let mut changed = valid.clone();
         *changed.pointer_mut(pointer).unwrap() = other;
-        assert!(
-            validate_thread(&changed, &cwd, Some(&id), false, Channel::Writer).is_err(),
-            "{pointer}"
+        let error = validate_thread(&changed, &cwd, Some(&id), false, Channel::Writer).unwrap_err();
+        assert_eq!(
+            error.is::<CodexPolicyMismatch>(),
+            matches!(
+                pointer,
+                "/model" | "/approvalPolicy" | "/sandbox/writableRoots"
+            ),
+            "{pointer}: {error}"
         );
     }
+}
+
+#[tokio::test]
+async fn correlated_codex_policy_failure_invalidates_only_the_reserved_proof() -> Result<()> {
+    use crate::domain::{RoleKind, RolePeerProvenance};
+    use crate::store::{bind_codex_proof, Store};
+    use rusqlite::params;
+
+    let id = uuid::Uuid::new_v4().to_string();
+    let cwd = PathBuf::from(format!("/instance/artifacts/worktrees/{id}"));
+    let channel = Channel::Worker(RoleKind::Implementer);
+    let mut response = writer_thread(&cwd, &id);
+    response["approvalPolicy"] = "on-request".into();
+    for (request, field) in [
+        ("foreign", "/model"),
+        ("thread", "/sandbox/networkAccess"),
+        ("thread", "/thread/id"),
+        ("thread", "/model"),
+    ] {
+        let mut incomplete = response.clone();
+        if request == "thread" {
+            *incomplete.pointer_mut(field).unwrap() = Value::Null;
+        }
+        let error = replay(&[json!({"id":request,"result":incomplete})])
+            .open_thread(Some(&id), &cwd, false, channel)
+            .await
+            .unwrap_err();
+        assert!(!error.is::<CodexPolicyMismatch>());
+    }
+    let mismatch = replay(&[json!({"id":"thread","result":response})])
+        .open_thread(Some(&id), &cwd, false, channel)
+        .await
+        .unwrap_err()
+        .downcast::<CodexPolicyMismatch>()?;
+    assert!(matches!(mismatch, CodexPolicyMismatch::Approval));
+
+    let store = Store::open(Path::new(":memory:"))?.with_synthetic_compatibility_for_tests("", "");
+    let version = "codex-cli 0.177.4";
+    let launch = json!({"provider":"codex","role":"implementer","model":MODEL,"effort":"high",
+        "executable_version":version,"cwd":cwd,"argv":[providers::CODEX_TRIP_BRIDGE],
+        "security_policy":{"transport":TRIP_TRANSPORT,"instance_root":"/instance"}});
+    let marker = "Mon Dec  7 12:00:00 2026";
+    let process = json!({"pid":45,"process_group_id":44,"native_start_marker":marker,
+        "observed_started_at":"2026-12-07T12:00:00Z"});
+    let mut peer = RolePeerProvenance {
+        peer_pid: 46,
+        peer_process_group_id: 44,
+        peer_start_marker: marker.into(),
+        managed_root_pid: 45,
+        managed_root_start_marker: marker.into(),
+        state: "managed_process_group_untrusted_payload".into(),
+    };
+    {
+        let db = store.lock()?;
+        db.execute_batch(
+            "INSERT INTO projects(id,display_name,repository_path,repository_identity,base_revision,created_at,updated_at)
+               VALUES('p','Project','/project','repo','base','now','now');
+             INSERT INTO tasks(id,project_id,title,lifecycle,created_at,updated_at)
+               VALUES('t','p','Task','in_progress','now','now');
+             INSERT INTO attempts(id,task_id,context_id,phase,base_revision,configuration_revision,status,created_at,updated_at)
+               VALUES('a','t','context','implementation','base',1,'running','now','now');
+             INSERT INTO role_generations(id,attempt_id,role,provider,generation,config_revision,status,authority_generation,created_at,updated_at)
+               VALUES('g','a','implementer','codex',1,1,'running','authority','now','now');",
+        )?;
+        db.execute("INSERT INTO role_credentials(id,role_generation_id,token_hash,permissions_json,created_at)
+            VALUES('credential','g',?1,'[]','now')", [crate::auth::hash_secret("fixture")])?;
+        db.execute("INSERT INTO sessions(id,role_generation_id,provider,status,launch_state,launch_config_json,
+            executable_version,transcript_epoch,process_identity_json,capability_key,created_at,updated_at)
+            VALUES('s','g','codex','running','started',?1,?2,'epoch',?3,'original','now','now')",
+            params![launch.to_string(),version,process.to_string()])?;
+        for key in ["original", "sibling"] {
+            db.execute("INSERT INTO capabilities(id,provider,executable_version,role,mode,config_hash,status,checked_at,proof_json)
+                VALUES(?1,'codex',?2,'implementer','interactive_pty',?1,'supported','initial',?3)",
+                params![key, version, json!({"session_id":"qualification","config_hash":key}).to_string()])?;
+        }
+        bind_codex_proof(&db, "s", "now")?;
+    }
+    let context = store.role_context("fixture")?;
+    assert!(store
+        .record_codex_policy_mismatch(&context, &peer, mismatch)
+        .is_err());
+    peer.peer_pid = 45;
+    store.record_codex_policy_mismatch(&context, &peer, mismatch)?;
+    assert!(store
+        .record_codex_policy_mismatch(&context, &peer, mismatch)
+        .is_err());
+    let db = store.lock()?;
+    let status = |key: &str| {
+        db.query_row(
+            "SELECT status FROM capabilities WHERE id=?1",
+            [key],
+            |row| row.get::<_, String>(0),
+        )
+    };
+    assert_eq!(status("original")?, "unsupported");
+    assert_eq!(status("sibling")?, "supported");
+    db.execute(
+        "UPDATE capabilities SET checked_at='renewed',status='supported' WHERE id='original'",
+        [],
+    )?;
+    drop(db);
+    assert!(store
+        .record_codex_policy_mismatch(&context, &peer, mismatch)
+        .is_err());
+    assert_eq!(
+        store.lock()?.query_row(
+            "SELECT count(*) FROM capabilities WHERE status='supported'",
+            [],
+            |row| row.get::<_, i64>(0),
+        )?,
+        2
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn correlated_codex_writer_mismatch_requires_the_reserved_bridge_and_proof() -> Result<()> {
+    use crate::domain::{ExecutionContext, RolePeerProvenance};
+    use crate::store::{bind_codex_proof, interruption_tests::seed_single_agent_turn, Store};
+    use crate::trip::first_use;
+    use rusqlite::params;
+
+    let id = uuid::Uuid::new_v4().to_string();
+    let cwd = PathBuf::from(format!("/instance/artifacts/worktrees/{id}"));
+    let mut response = writer_thread(&cwd, &id);
+    response["model"] = "different".into();
+    let mismatch = replay(&[json!({"id":"thread","result":response})])
+        .open_thread(Some(&id), &cwd, false, Channel::Writer)
+        .await
+        .unwrap_err()
+        .downcast::<CodexPolicyMismatch>()?;
+    assert!(matches!(mismatch, CodexPolicyMismatch::Model));
+
+    let store = Store::open(Path::new(":memory:"))?.with_synthetic_compatibility_for_tests("", "");
+    seed_single_agent_turn(&store);
+    let policy =
+        crate::provider_compatibility::ExecutionPolicy::single_agent_writer(Provider::Codex)
+            .content_hash();
+    let version = ORIGINAL_BRIDGE_VERSION;
+    let launch = json!({"provider":"codex","actor":"single_agent","model":MODEL,"effort":"high",
+        "executable_version":version,"argv":[providers::CODEX_WRITER_BRIDGE],"execution_policy_hash":policy,
+        "policy_binding":{"effective_hash":"policy"}});
+    let native = json!({"provider":"codex","executable_version":version,"executable":{"sha256":"a".repeat(64)},
+        "security_policy":{"transport":TRANSPORT,"credential":"bridge_only","model":MODEL,"effort":"high"},
+        "hook_revision":TRANSPORT,"policy_binding_hash":"policy"});
+    let proof =
+        json!({"native_identity":native,"admission_id":"admission","prepared_scope_hash":"scope"})
+            .to_string();
+    {
+        let db = store.lock()?;
+        let (definition, hash) = crate::workflow::ensure_single_agent_definition(&db, "now")?;
+        db.execute("UPDATE workflow_run_bindings SET definition_state='available',definition_id=?1,definition_hash=?2",
+            params![definition,hash])?;
+        db.execute("UPDATE workflow_run_profiles SET policy_hash=?1", [&policy])?;
+        db.execute("UPDATE execution_bindings SET policy_hash=?1", [&policy])?;
+        db.execute(
+            "UPDATE agent_profile_revisions SET model=?1,effort='high',policy_hash=?2",
+            params![MODEL, policy],
+        )?;
+        db.execute(
+            "UPDATE profile_admissions SET state='activated',activated_at='now',proof_hash=?2,
+            capability_key='writer',policy_hash=?1",
+            params![policy, crate::store::json_hash(&proof)?],
+        )?;
+        db.execute("INSERT INTO role_credentials(id,role_generation_id,token_hash,permissions_json,created_at)
+            VALUES('credential','g',?1,'[]','now')", [crate::auth::hash_secret("fixture")])?;
+        db.execute("UPDATE sessions SET launch_state='started',launch_config_json=?1,capability_identity_json=?2,
+            executable_version=?3,capability_key='writer'",params![launch.to_string(),native.to_string(),version])?;
+        let scope = first_use::Scope {
+            project: "p",
+            task: None,
+            setup: None,
+            configuration: None,
+            execution: Some("config"),
+            configuration_hash: "config-hash",
+            profile: "profile-hash",
+            adapter: "adapter-hash",
+            revision: None,
+        };
+        for key in ["writer", "sibling"] {
+            first_use::record(&db, &scope, "single_agent", key, &native, "initial")?;
+            db.execute("INSERT INTO capabilities(id,provider,executable_version,role,mode,config_hash,status,checked_at,proof_json)
+                VALUES(?1,'codex',?2,'single_agent','single_agent_writer',?1,'supported','initial',?3)",
+                params![key,version,proof])?;
+        }
+        bind_codex_proof(&db, "s", "now")?;
+    }
+    let ExecutionContext::SingleAgent(context) = store.execution_context("fixture")? else {
+        bail!("Expected the writer credential")
+    };
+    let mut peer = RolePeerProvenance {
+        peer_pid: 4243,
+        peer_process_group_id: 4242,
+        peer_start_marker: "first".into(),
+        managed_root_pid: 4242,
+        managed_root_start_marker: "first".into(),
+        state: "managed_process_group_untrusted_payload".into(),
+    };
+    assert!(store
+        .record_codex_writer_mismatch(&context, &peer, mismatch)
+        .is_err());
+    peer.peer_pid = 4242;
+    store.lock()?.execute(
+        "UPDATE capabilities SET checked_at='new' WHERE id='writer'",
+        [],
+    )?;
+    assert!(store
+        .record_codex_writer_mismatch(&context, &peer, mismatch)
+        .is_err());
+    store.lock()?.execute(
+        "UPDATE capabilities SET checked_at='initial' WHERE id='writer'",
+        [],
+    )?;
+    store.record_codex_writer_mismatch(&context, &peer, mismatch)?;
+    let db = store.lock()?;
+    let status = |key| {
+        db.query_row(
+            "SELECT status FROM capabilities WHERE id=?1",
+            [key],
+            |row| row.get::<_, String>(0),
+        )
+    };
+    assert_eq!(status("writer")?, "unsupported");
+    assert_eq!(status("sibling")?, "supported");
+    let remaining: String = db.query_row(
+        "SELECT group_concat(capability_key) FROM first_use_bindings WHERE invalidated_at IS NULL",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_eq!(remaining, "sibling");
+    assert_eq!(
+        db.query_row("SELECT state FROM profile_admissions", [], |r| r
+            .get::<_, String>(0))?,
+        "invalidated"
+    );
+    Ok(())
 }
 
 #[test]

@@ -8,10 +8,39 @@ func nextRuntimePreparation(_ scope: PreparationScope, model: DesktopModel) asyn
     let owner = scope.projectSetup ? "projects/" + desktopSegment(scope.project.id) : "tasks/" + desktopSegment(scope.task.id)
     let rows = try await model.read("/api/" + owner + "/role-preparations")
     try Task.checkCancellation()
+    guard rows.items.count == RunRole.tripOrder.count,
+          Set(rows.items.map { $0["role"].text }) == Set(RunRole.tripOrder) else { throw DesktopError.stale }
     if let batch = scope.runtimeBatch, !batch.matchesCurrent(rows.items) {
         return .blocked("The checked installation or team changed. Review the installed tools and check the team again.")
     }
-    let step = try taskRuntimeStep(scope, rows: rows.items)
+    var localRoles = Set<String>()
+    let pending = rows.items.filter {
+        $0["status"] == "unverified" && (scope.replacement == nil || $0["role"] == "implementer")
+    }
+    if !scope.main && !scope.paidTests && !pending.isEmpty && scope.runtimeBatch == nil {
+        let profiles = pending.compactMap { row -> J? in
+            guard let chosen = scope.roles[row["role"].text], chosen.complete, chosen == TicketRole(row["config"]) else { return nil }
+            return chosen.config
+        }
+        guard profiles.count == pending.count else { throw DesktopError.stale }
+        let preview = try await RuntimeInspection.inspect(profiles, model: model)
+        let local = RuntimeInspection(preview: preview, fullAccess: scope.fullAccess)
+        for (row, profile) in zip(pending, profiles) {
+            let role = TaskRuntimeRole(row: row)
+            if let reason = local.issue(profile, expectedVersion: role.version.text) {
+                return .blocked(role.name + " · " + reason)
+            }
+            if local.installation(profile).mapsFirstUse("trip:" + role.role) {
+                localRoles.insert(role.role)
+            }
+        }
+        if let agy = profiles.first(where: { $0["provider"] == "agy" }) {
+            let status = try await model.read("/api/providers/agy/installation")
+            try Task.checkCancellation()
+            if let issue = agyProbeIssue(local.installation(agy), status: status) { return .blocked(issue) }
+        }
+    }
+    let step = try taskRuntimeStep(scope, rows: rows.items, localRoles: localRoles)
     guard case .send(let command) = step, !command.body["admission_id"].isNull else { return step }
     let setup = activatedSetup(scope)
     let admission = setup.row("runtime_admissions", command.body["admission_id"].text)
@@ -108,7 +137,8 @@ private struct TaskRuntimeRole {
     var role: String { row["role"].text }
     var name: String { role.roleTitle }
     var custom: Bool { row["task_profile_source"] == "task_override" }
-    var verified: Bool { row["exact_runtime_authority"].flag }
+    var firstUse: Bool { row["status"] == "first_use" && row["exact_runtime_authority"].flag }
+    var supported: Bool { row["status"] == "supported" && row["exact_runtime_authority"].flag }
     var needsActivation: Bool { custom && !row["task_profile_activated"].flag }
     var link: J { row["runtime_admission"] }
     var version: J { row["compatibility"]["observed_version"] }
@@ -117,10 +147,13 @@ private struct TaskRuntimeRole {
 
     func canRefreshPreview(_ replies: [String: J]) -> Bool {
         replies["runtime:prepare:team"] == nil && replies["runtime:prepare:" + role] == nil &&
-            !replies.keys.contains { $0.hasPrefix("runtime:") && !$0.hasPrefix("runtime:prepare:") }
+            !replies.keys.contains { $0.hasPrefix("runtime:") && !$0.hasPrefix("runtime:prepare:") && !$0.hasSuffix(":local") }
     }
 
     func matchesReceipts(_ replies: [String: J]) -> Bool {
+        if let checked = replies[prefix + "local"]?["result"] {
+            guard firstUse, checked["detail"].matches(row, "role", "capability_key") else { return false }
+        }
         if let preview = replies["runtime:prepare:team"] ?? replies["runtime:prepare:" + role] {
             let detail = preview["result"]["detail"]
             guard detail["admission_id"] == link["id"], detail["scope_hash"] == link["scope_hash"] else { return false }
@@ -130,10 +163,10 @@ private struct TaskRuntimeRole {
             guard previous["admission_id"] == link["id"], previous["session_id"] == link["session_id"] else { return false }
         }
         if let result = replies[prefix + "publish"]?["result"] {
-            guard verified, result["entity_id"] == link["id"], result["detail"]["proof"]["config_hash"] == row["capability_key"]
+            guard supported, result["entity_id"] == link["id"], result["detail"]["proof"]["config_hash"] == row["capability_key"]
             else { return false }
         }
-        return replies[activationID] == nil || (verified && !needsActivation)
+        return replies[activationID] == nil || ((supported || firstUse) && !needsActivation)
     }
 
     func hasProof(in state: J) -> Bool {
@@ -162,13 +195,18 @@ private struct TaskRuntimeRole {
             profile["session"].text == (role == "final_verifier" ? "fresh" : "retained")
     }
 
-    func prepare(_ scope: PreparationScope, allDefaults: Bool) -> PreparationStep {
-        var body: J = ["kind": "trip", "action": "prepare_runtime_admission", "project_id": scope.project["id"],
+    func prepare(_ scope: PreparationScope, allDefaults: Bool, local: Bool = false) -> PreparationStep {
+        var body: J = ["kind": "trip", "action": local ? "check_runtime_locally" : "prepare_runtime_admission", "project_id": scope.project["id"],
                        "expected_version": custom ? scope.task["version"] : scope.project["version"]]
         if !allDefaults { body["role"] = row["role"] }
         if custom {
             body["task_id"] = scope.task["id"]
             body["settings_revision"] = row["requested_revision"]
+        }
+        if local {
+            return .send(PreparationCommand(prefix + "local", "Checking \(name) locally", body) { reply in
+                reply["result"]["detail"].matches(row, "role", "capability_key")
+            })
         }
         let key = allDefaults ? "team" : role
         return .send(PreparationCommand("runtime:prepare:" + key, "Checking work access", body, validate: { reply in
@@ -190,7 +228,7 @@ private struct TaskRuntimeRole {
             let result = $0["result"]
             let expected = scope.replacement == nil ? "task_profile_activated" : "replacement_eligible_at_safe_boundary"
             return result["entity_id"] == scope.task["id"] && result["state"].text == expected &&
-                (scope.replacement == nil || result["detail"]["capability_key"] == row["capability_key"]) &&
+                result["detail"]["capability_key"] == row["capability_key"] &&
                 result["detail"]["role"] == row["role"] && result["detail"]["settings_revision"] == row["requested_revision"]
         }))
     }
@@ -199,7 +237,7 @@ private struct TaskRuntimeRole {
 private func runtimeGrant(_ scope: PreparationScope, team: [TaskRuntimeRole]) throws -> PreparationGrant {
     // Keep completed steps in this batch until every paid check and task-only activation is done.
     // The service scope hash includes the project binding, roles, adapters and exact probe identities.
-    let checks = team.filter { !$0.verified || scope.replies[$0.prefix + "publish"] != nil }
+    let checks = team.filter { (!$0.supported && (!$0.firstUse || scope.paidTests)) || scope.replies[$0.prefix + "publish"] != nil }
     let activations = team.filter { $0.needsActivation || scope.replies[$0.activationID] != nil }
     let identities: [J] = team.map { role in
         [role.row["role"], role.row["requested_revision"], role.row["task_profile_source"],
@@ -224,7 +262,12 @@ private func runtimeGrant(_ scope: PreparationScope, team: [TaskRuntimeRole]) th
                      ? "Only the Implementer can edit the separate copy." : "These roles can only read the separate copy.")
         if scope.fullAccess { lines.append(taskAccessNotice(usesClaude: scope.usesClaude)) }
     }
-    if !activations.isEmpty { lines.append("Apply these custom choices to this task only after verification.") }
+    if !activations.isEmpty {
+        lines.append("Apply these exact choices to this task only. This does not start the task.")
+        if activations.contains(where: { $0.firstUse }) {
+            lines.append("Locally checked roles still need evidence on real work. Their first task can use credits.")
+        }
+    }
     let listed = Set((checks + activations).map(\.role))
     let members = team.filter { listed.contains($0.role) }
     let roster = members.map { role in
@@ -239,7 +282,7 @@ private func runtimeGrant(_ scope: PreparationScope, team: [TaskRuntimeRole]) th
     return PreparationGrant("runtime:" + key, title, lines.joined(separator: "\n"), presentation: hint)
 }
 
-func taskRuntimeStep(_ scope: PreparationScope, rows: [J]) throws -> PreparationStep {
+func taskRuntimeStep(_ scope: PreparationScope, rows: [J], localRoles: Set<String> = []) throws -> PreparationStep {
     let task = scope.task, project = scope.project, trip = project["trip"]
     let setup = activatedSetup(scope), configuration = trip["configuration"]
     let validDraft = !task.id.isEmpty && task["project_id"] == project["id"] && task["lifecycle"] == "backlog" &&
@@ -274,15 +317,20 @@ func taskRuntimeStep(_ scope: PreparationScope, rows: [J]) throws -> Preparation
         guard row["qualification_contract"] == "functional-v2", row["compatibility"]["status"] == "matched",
               !role.version.text.isEmpty, !row["capability_key"].text.isEmpty, !row["adapter"].text.isEmpty,
               (!scope.projectSetup && role.custom) || row["task_profile_source"] == "project_default" else {
-            return .blocked("\(role.name) isn’t available. Check sign-in and compatibility in AI tools or choose another model.")
+            let reason = row["exact_runtime_reason"].present ? row["exact_runtime_reason"] : row["reason"]
+            return .blocked("\(role.name) · \(reason.text) Check the tool, version and sign-in in AI tools, or choose another model.")
+        }
+        if role.firstUse && scope.main {
+            return .blocked("\(role.name) · A local check covers separate workspaces only. Choose a separate workspace or review paid tests in Project setup before using Original folder.")
         }
         guard role.custom == (chosen != TicketRole(project["settings"]["roles"][key])),
-              row["status"].text == (role.verified ? "supported" : "unverified"),
-              !role.verified || role.hasProof(in: scope.state),
+              role.firstUse || (role.supported && role.hasProof(in: scope.state)) ||
+                (row["status"] == "unverified" && row["exact_runtime_authority"] == false),
+              row["task_profile_activated"] == true || row["task_profile_activated"] == false,
               role.matchesReceipts(scope.replies) else { throw DesktopError.stale }
         team.append(role)
     }
-    let outstanding = team.filter { !$0.verified }
+    let outstanding = team.filter { !$0.supported && (!$0.firstUse || scope.paidTests) }
     if outstanding.isEmpty && !team.contains(where: { $0.needsActivation }) { return .ready }
     var missing = outstanding.first { $0.link.isNull }
     for role in outstanding where !role.link.isNull {
@@ -319,6 +367,18 @@ func taskRuntimeStep(_ scope: PreparationScope, rows: [J]) throws -> Preparation
                 $0.row["role"] == other["role"] && $0.link.id == group.id
             }
         }) else { throw DesktopError.stale }
+    }
+    let local = outstanding.first { role in
+        localRoles.contains(role.role) && (role.link.isNull || role.link["state"] == "pending_approval" ||
+            role.link["state"].oneOf("ready", "failed", "stale"))
+    }
+    if !scope.main, !scope.paidTests, let local,
+       !outstanding.contains(where: { $0.link["state"].oneOf("authorized", "running", "awaiting_publication") }) {
+        return local.prepare(scope, allDefaults: false, local: true)
+    }
+    if scope.projectSetup && !scope.paidTests, let role = outstanding.first {
+        let reason = role.row["exact_runtime_reason"].text
+        return .blocked("\(role.name) · \(reason.isEmpty ? "Local checks are unavailable." : reason) Review AI tools and the saved check in History. To continue a supported paid test, choose paid tests in Project setup.")
     }
     if let missing {
         let allDefaults = scope.replacement == nil && outstanding.count == team.count &&

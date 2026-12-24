@@ -12,6 +12,22 @@ build locally. [2.1.354](provider-qualification-20261011.md#claude-code-21354-on
 and [2.1.356](provider-qualification-20261011.md#claude-code-21356-on-apple-silicon) have separate evidence.
 Neither local check publishes a signed compatibility update.
 
+## What a local check proves
+
+The service checks the installed files and the rules for your chosen
+provider, version and role. When the rules permit first use, you can finish
+setup for a separate workspace without a paid test. The first real task can
+use credits. A successful result belongs to that run. It does not qualify
+a different CLI, role or policy.
+
+Clearing saved safety passes lets you check a previously successful
+setup again. It keeps recorded failures and signed withdrawals. A fresh
+local check cannot override either one.
+
+For a new CLI build without a matching rule, choose a listed version or wait
+for a reviewed update. The app cannot yet verify the required tool decisions
+and their outcomes on both new and resumed sessions for an unknown build.
+
 ## Where agents can work
 
 **Separate workspace only** means AgentPane has no approved way to use

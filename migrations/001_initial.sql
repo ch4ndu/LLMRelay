@@ -1,4 +1,4 @@
--- AgentPane database schema 2. The service creates it in a single transaction.
+-- AgentPane database schema 3. The service creates it in a single transaction.
 
 -- Projects, tasks and workspaces
 
@@ -430,6 +430,54 @@ CREATE TABLE agent_profile_revisions (
     UNIQUE(profile_id, revision)
 );
 
+-- Local preflight is scoped separately from reusable qualification evidence.
+CREATE TABLE first_use_bindings (
+    id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL REFERENCES projects(id),
+    task_id TEXT REFERENCES tasks(id),
+    setup_operation_id TEXT REFERENCES trip_setup_operations(id),
+    config_revision_id TEXT REFERENCES trip_config_revisions(id),
+    execution_config_revision_id TEXT REFERENCES execution_config_revisions(id),
+    configuration_hash TEXT NOT NULL CHECK(length(configuration_hash)>0),
+    role TEXT NOT NULL CHECK(role IN ('manager','explorer','plan_reviewer','implementer',
+                                      'code_reviewer','final_verifier','single_agent')),
+    provider TEXT NOT NULL CHECK(provider IN ('codex','claude','agy')),
+    executable_version TEXT NOT NULL CHECK(length(executable_version)>0),
+    executable_sha256 TEXT NOT NULL CHECK(length(executable_sha256)=64 AND executable_sha256 NOT GLOB '*[^0-9a-f]*'),
+    signed_mapping_hash TEXT NOT NULL CHECK(length(signed_mapping_hash)>0),
+    capability_key TEXT NOT NULL CHECK(length(capability_key)>0),
+    capability_identity_json TEXT NOT NULL CHECK(json_type(capability_identity_json)='object'),
+    profile_hash TEXT NOT NULL CHECK(length(profile_hash)>0),
+    adapter_hash TEXT NOT NULL CHECK(length(adapter_hash)>0),
+    permission_policy TEXT NOT NULL CHECK(permission_policy=CASE
+        WHEN role IN ('implementer','single_agent') THEN 'workspace_write' ELSE 'read_only' END),
+    workspace_mode TEXT NOT NULL CHECK(workspace_mode='isolated_worktree'),
+    preflight_revision INTEGER NOT NULL CHECK(preflight_revision>0),
+    preflight_json TEXT NOT NULL CHECK(json_type(preflight_json)='object' AND preflight_json!='{}'),
+    observed_at TEXT NOT NULL,
+    invalidated_at TEXT,
+    invalidation_reason TEXT,
+    CHECK((invalidated_at IS NULL)=(invalidation_reason IS NULL)),
+    CHECK((role='single_agent' AND execution_config_revision_id IS NOT NULL
+            AND config_revision_id IS NULL AND setup_operation_id IS NULL)
+       OR (role!='single_agent' AND execution_config_revision_id IS NULL
+            AND (config_revision_id IS NOT NULL OR setup_operation_id IS NOT NULL))),
+    UNIQUE(id,capability_key,execution_config_revision_id,project_id),
+    UNIQUE(id,capability_key,role)
+);
+CREATE INDEX first_use_scope ON first_use_bindings(project_id,role,capability_key)
+    WHERE invalidated_at IS NULL;
+
+CREATE TABLE first_use_observations (
+    binding_id TEXT NOT NULL REFERENCES first_use_bindings(id),
+    session_id TEXT NOT NULL REFERENCES sessions(id),
+    transcript_epoch TEXT NOT NULL,
+    outcome TEXT NOT NULL CHECK(outcome IN ('observed','inconclusive','unsupported')),
+    observation_json TEXT NOT NULL CHECK(json_type(observation_json)='object' AND observation_json!='{}'),
+    observed_at TEXT NOT NULL,
+    PRIMARY KEY(binding_id,session_id,transcript_epoch)
+);
+
 CREATE TABLE profile_admissions (
     id TEXT PRIMARY KEY,
     project_id TEXT NOT NULL REFERENCES projects(id),
@@ -440,7 +488,9 @@ CREATE TABLE profile_admissions (
     session_contract TEXT NOT NULL CHECK(session_contract IN ('retained','fresh')),
     capability_key TEXT,
     proof_hash TEXT,
+    first_use_id TEXT,
     prepared_scope_hash TEXT NOT NULL,
+    pending_proof_revision TEXT CHECK(pending_proof_revision IS NULL OR length(pending_proof_revision)=64),
     -- The disposable task whose run proves this pending admission natively.
     probe_task_id TEXT REFERENCES tasks(id),
     state TEXT NOT NULL CHECK(state IN ('pending','activated','invalidated')),
@@ -448,8 +498,11 @@ CREATE TABLE profile_admissions (
     activated_at TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
-    CHECK(state != 'activated' OR (capability_key IS NOT NULL AND proof_hash IS NOT NULL
-        AND activated_at IS NOT NULL))
+    FOREIGN KEY(first_use_id,capability_key,execution_config_revision_id,project_id)
+        REFERENCES first_use_bindings(id,capability_key,execution_config_revision_id,project_id),
+    CHECK(first_use_id IS NULL OR (proof_hash IS NULL AND capability_key IS NOT NULL)),
+    CHECK(state != 'activated' OR (capability_key IS NOT NULL AND activated_at IS NOT NULL
+        AND (proof_hash IS NOT NULL OR first_use_id IS NOT NULL)))
 );
 CREATE UNIQUE INDEX profile_admissions_one_activated
 ON profile_admissions(profile_revision_id, execution_config_revision_id)
@@ -669,6 +722,10 @@ CREATE TABLE trip_setup_operations (
     target_inventory_json TEXT NOT NULL,
     proposal_json TEXT NOT NULL,
     proposal_hash TEXT,
+    guidance_base_revision TEXT CHECK(guidance_base_revision IS NULL OR
+        (length(guidance_base_revision) IN (40,64) AND guidance_base_revision NOT GLOB '*[^0-9a-f]*')),
+    guidance_hash TEXT CHECK((guidance_hash IS NULL)=(guidance_base_revision IS NULL)
+        AND (guidance_hash IS NULL OR length(guidance_hash)=64)),
     selected_profiles_hash TEXT,
     probe_authorized_at TEXT,
     install_authorized_at TEXT,
@@ -795,12 +852,19 @@ CREATE TABLE trip_task_profile_activations (
     project_configuration_hash TEXT NOT NULL,
     adapter_name TEXT NOT NULL,
     adapter_hash TEXT NOT NULL,
-    capability_id TEXT NOT NULL REFERENCES capabilities(id),
+    capability_id TEXT REFERENCES capabilities(id),
     capability_key TEXT NOT NULL,
-    capability_proof_hash TEXT NOT NULL,
+    capability_proof_hash TEXT,
+    first_use_id TEXT,
     activated_at TEXT NOT NULL,
+    FOREIGN KEY(first_use_id,capability_key,role) REFERENCES first_use_bindings(id,capability_key,role),
+    CHECK((first_use_id IS NULL AND capability_id IS NOT NULL AND capability_proof_hash IS NOT NULL)
+       OR (first_use_id IS NOT NULL AND capability_id IS NULL AND capability_proof_hash IS NULL)),
     UNIQUE(task_id, role, settings_revision, project_config_revision_id, adapter_hash, capability_id, capability_key, capability_proof_hash)
 );
+CREATE UNIQUE INDEX trip_task_profile_first_use
+ON trip_task_profile_activations(task_id,role,settings_revision,project_config_revision_id,adapter_hash,first_use_id)
+WHERE first_use_id IS NOT NULL;
 CREATE INDEX trip_task_profile_revision
 ON trip_task_profile_activations(task_id, role, settings_revision);
 
@@ -816,10 +880,14 @@ CREATE TABLE trip_attempt_profiles (
     project_configuration_hash TEXT NOT NULL,
     adapter_name TEXT NOT NULL,
     adapter_hash TEXT NOT NULL,
-    capability_id TEXT NOT NULL REFERENCES capabilities(id),
+    capability_id TEXT REFERENCES capabilities(id),
     capability_key TEXT NOT NULL,
-    capability_proof_hash TEXT NOT NULL,
+    capability_proof_hash TEXT,
+    first_use_id TEXT,
     bound_at TEXT NOT NULL,
+    FOREIGN KEY(first_use_id,capability_key,role) REFERENCES first_use_bindings(id,capability_key,role),
+    CHECK((first_use_id IS NULL AND capability_id IS NOT NULL AND capability_proof_hash IS NOT NULL)
+       OR (first_use_id IS NOT NULL AND capability_id IS NULL AND capability_proof_hash IS NULL)),
     PRIMARY KEY(attempt_id, role)
 );
 
@@ -1189,8 +1257,25 @@ CREATE TABLE sessions (
     provider_validation_invocation_id TEXT REFERENCES provider_validation_invocations(id),
     schedule_occurrence_id TEXT REFERENCES recipe_schedule_fires(id),
     schedule_authorization_id TEXT REFERENCES recipe_schedule_authorizations(id),
+    first_use_id TEXT REFERENCES first_use_bindings(id),
+    CHECK(first_use_id IS NULL OR (role_generation_id IS NOT NULL AND capability_key IS NOT NULL
+        AND capability_identity_json IS NOT NULL AND validation_cell IS NULL AND setup_permit_id IS NULL)),
     CHECK((role_generation_id IS NOT NULL)+(provider_validation_invocation_id IS NOT NULL)=1)
 );
+CREATE TRIGGER sessions_first_use_insert BEFORE INSERT ON sessions
+WHEN NEW.first_use_id IS NOT NULL AND NOT EXISTS(
+    SELECT 1 FROM first_use_bindings b JOIN role_generations g ON g.id=NEW.role_generation_id
+    JOIN attempts a ON a.id=g.attempt_id JOIN tasks t ON t.id=a.task_id
+    WHERE b.id=NEW.first_use_id AND b.capability_key=NEW.capability_key AND b.role=g.role
+      AND b.provider=NEW.provider AND b.executable_version=NEW.executable_version
+      AND b.project_id=t.project_id AND (b.task_id IS NULL OR (b.task_id=t.id
+        AND json_extract(b.preflight_json,'$.settings_revision')=g.config_revision))
+      AND b.invalidated_at IS NULL)
+BEGIN SELECT RAISE(ABORT,'session first-use binding does not match its generation'); END;
+CREATE TRIGGER sessions_first_use_immutable BEFORE UPDATE OF first_use_id,role_generation_id,capability_key ON sessions
+WHEN OLD.first_use_id IS NOT NEW.first_use_id OR (OLD.first_use_id IS NOT NULL AND
+    (OLD.role_generation_id IS NOT NEW.role_generation_id OR OLD.capability_key IS NOT NEW.capability_key))
+BEGIN SELECT RAISE(ABORT,'session first-use binding is immutable'); END;
 CREATE INDEX sessions_launch_state_idx ON sessions(status,launch_state);
 CREATE INDEX sessions_interrupt_requested_deadline ON sessions(status,interrupt_requested_at)
     WHERE status='interrupt_requested' AND interrupt_requested_at IS NOT NULL;
@@ -1311,6 +1396,7 @@ CREATE TABLE switch_intents (
     expected_task_version INTEGER,
     config_json TEXT NOT NULL DEFAULT '{}',
     authority_fence TEXT,
+    profile_binding_hash TEXT CHECK(profile_binding_hash IS NULL OR length(profile_binding_hash)=64),
     new_generation_id TEXT REFERENCES role_generations(id)
 );
 CREATE INDEX switch_intents_new_generation_idx
@@ -1573,7 +1659,13 @@ CREATE TABLE review_requests (
     resume_count INTEGER NOT NULL DEFAULT 0,
     operation_key TEXT,
     prompt_text TEXT,
-    handoff_json TEXT
+    handoff_json TEXT,
+    review_scope_hash TEXT,
+    replacement_of TEXT UNIQUE REFERENCES review_requests(id),
+    replacement_operation TEXT UNIQUE,
+    CHECK((replacement_of IS NULL)=(replacement_operation IS NULL)),
+    CHECK(replacement_of IS NULL OR (replacement_of!=id AND review_scope_hash IS NOT NULL
+        AND review_kind IN ('code','final')))
 );
 CREATE INDEX reviews_attempt_kind ON review_requests(attempt_id, review_kind, created_at);
 CREATE UNIQUE INDEX one_active_review_request
@@ -2850,6 +2942,34 @@ BEGIN UPDATE state_revision SET revision=revision+1; END;
 CREATE TRIGGER state_revision_agent_profile_revisions_delete AFTER DELETE ON agent_profile_revisions
 BEGIN UPDATE state_revision SET revision = revision + 1; END;
 
+CREATE TRIGGER state_revision_first_use_bindings_insert AFTER INSERT ON first_use_bindings
+BEGIN UPDATE state_revision SET revision=revision+1; END;
+CREATE TRIGGER state_revision_first_use_bindings_update AFTER UPDATE ON first_use_bindings
+WHEN (OLD.id,OLD.project_id,OLD.task_id,OLD.setup_operation_id,OLD.config_revision_id,
+      OLD.execution_config_revision_id,OLD.configuration_hash,OLD.role,OLD.provider,
+      OLD.executable_version,OLD.executable_sha256,OLD.signed_mapping_hash,OLD.capability_key,
+      OLD.capability_identity_json,OLD.profile_hash,OLD.adapter_hash,OLD.permission_policy,
+      OLD.workspace_mode,OLD.preflight_revision,OLD.preflight_json,OLD.observed_at,
+      OLD.invalidated_at,OLD.invalidation_reason)
+IS NOT (NEW.id,NEW.project_id,NEW.task_id,NEW.setup_operation_id,NEW.config_revision_id,
+      NEW.execution_config_revision_id,NEW.configuration_hash,NEW.role,NEW.provider,
+      NEW.executable_version,NEW.executable_sha256,NEW.signed_mapping_hash,NEW.capability_key,
+      NEW.capability_identity_json,NEW.profile_hash,NEW.adapter_hash,NEW.permission_policy,
+      NEW.workspace_mode,NEW.preflight_revision,NEW.preflight_json,NEW.observed_at,
+      NEW.invalidated_at,NEW.invalidation_reason)
+BEGIN UPDATE state_revision SET revision=revision+1; END;
+CREATE TRIGGER state_revision_first_use_bindings_delete AFTER DELETE ON first_use_bindings
+BEGIN UPDATE state_revision SET revision=revision+1; END;
+
+CREATE TRIGGER state_revision_first_use_observations_insert AFTER INSERT ON first_use_observations
+BEGIN UPDATE state_revision SET revision=revision+1; END;
+CREATE TRIGGER state_revision_first_use_observations_update AFTER UPDATE ON first_use_observations
+WHEN (OLD.binding_id,OLD.session_id,OLD.transcript_epoch,OLD.outcome,OLD.observation_json,OLD.observed_at)
+IS NOT (NEW.binding_id,NEW.session_id,NEW.transcript_epoch,NEW.outcome,NEW.observation_json,NEW.observed_at)
+BEGIN UPDATE state_revision SET revision=revision+1; END;
+CREATE TRIGGER state_revision_first_use_observations_delete AFTER DELETE ON first_use_observations
+BEGIN UPDATE state_revision SET revision=revision+1; END;
+
 CREATE TRIGGER state_revision_profile_admissions_insert AFTER INSERT ON profile_admissions
 BEGIN UPDATE state_revision SET revision = revision + 1; END;
 
@@ -2860,6 +2980,8 @@ WHEN OLD.id IS NOT NEW.id OR OLD.project_id IS NOT NEW.project_id
   OR OLD.policy_hash IS NOT NEW.policy_hash OR OLD.adapter_hash IS NOT NEW.adapter_hash
   OR OLD.session_contract IS NOT NEW.session_contract OR OLD.capability_key IS NOT NEW.capability_key
   OR OLD.proof_hash IS NOT NEW.proof_hash OR OLD.prepared_scope_hash IS NOT NEW.prepared_scope_hash
+  OR OLD.first_use_id IS NOT NEW.first_use_id
+  OR OLD.pending_proof_revision IS NOT NEW.pending_proof_revision
   OR OLD.probe_task_id IS NOT NEW.probe_task_id
   OR OLD.state IS NOT NEW.state OR OLD.state_reason IS NOT NEW.state_reason
   OR OLD.activated_at IS NOT NEW.activated_at OR OLD.created_at IS NOT NEW.created_at
@@ -3058,6 +3180,8 @@ WHEN OLD.id IS NOT NEW.id OR OLD.project_id IS NOT NEW.project_id
   OR OLD.discovery_attempt_id IS NOT NEW.discovery_attempt_id
   OR OLD.probe_attempt_id IS NOT NEW.probe_attempt_id OR OLD.state IS NOT NEW.state
   OR OLD.target_inventory_json IS NOT NEW.target_inventory_json
+  OR OLD.guidance_base_revision IS NOT NEW.guidance_base_revision
+  OR OLD.guidance_hash IS NOT NEW.guidance_hash
   OR OLD.proposal_json IS NOT NEW.proposal_json OR OLD.proposal_hash IS NOT NEW.proposal_hash
   OR OLD.selected_profiles_hash IS NOT NEW.selected_profiles_hash
   OR OLD.probe_authorized_at IS NOT NEW.probe_authorized_at
@@ -3161,6 +3285,7 @@ WHEN OLD.id IS NOT NEW.id OR OLD.task_id IS NOT NEW.task_id OR OLD.role IS NOT N
   OR OLD.project_configuration_hash IS NOT NEW.project_configuration_hash
   OR OLD.adapter_name IS NOT NEW.adapter_name OR OLD.adapter_hash IS NOT NEW.adapter_hash
   OR OLD.capability_id IS NOT NEW.capability_id OR OLD.capability_key IS NOT NEW.capability_key
+  OR OLD.first_use_id IS NOT NEW.first_use_id
   OR OLD.capability_proof_hash IS NOT NEW.capability_proof_hash
   OR OLD.activated_at IS NOT NEW.activated_at
 BEGIN UPDATE state_revision SET revision = revision + 1; END;
@@ -3180,6 +3305,7 @@ WHEN OLD.attempt_id IS NOT NEW.attempt_id OR OLD.role IS NOT NEW.role
   OR OLD.project_configuration_hash IS NOT NEW.project_configuration_hash
   OR OLD.adapter_name IS NOT NEW.adapter_name OR OLD.adapter_hash IS NOT NEW.adapter_hash
   OR OLD.capability_id IS NOT NEW.capability_id OR OLD.capability_key IS NOT NEW.capability_key
+  OR OLD.first_use_id IS NOT NEW.first_use_id
   OR OLD.capability_proof_hash IS NOT NEW.capability_proof_hash
   OR OLD.bound_at IS NOT NEW.bound_at
 BEGIN UPDATE state_revision SET revision = revision + 1; END;
@@ -3598,6 +3724,7 @@ WHEN OLD.id IS NOT NEW.id OR OLD.role_generation_id IS NOT NEW.role_generation_i
   OR OLD.lane_id IS NOT NEW.lane_id OR OLD.setup_permit_id IS NOT NEW.setup_permit_id
   OR OLD.interrupt_requested_at IS NOT NEW.interrupt_requested_at
   OR OLD.provider_validation_invocation_id IS NOT NEW.provider_validation_invocation_id
+  OR OLD.first_use_id IS NOT NEW.first_use_id
   OR OLD.schedule_occurrence_id IS NOT NEW.schedule_occurrence_id
   OR OLD.schedule_authorization_id IS NOT NEW.schedule_authorization_id
 BEGIN UPDATE state_revision SET revision=revision+1; END;
@@ -3745,6 +3872,7 @@ WHEN OLD.id IS NOT NEW.id OR OLD.attempt_id IS NOT NEW.attempt_id OR OLD.role IS
   OR OLD.operation_id IS NOT NEW.operation_id
   OR OLD.expected_task_version IS NOT NEW.expected_task_version
   OR OLD.config_json IS NOT NEW.config_json OR OLD.authority_fence IS NOT NEW.authority_fence
+  OR OLD.profile_binding_hash IS NOT NEW.profile_binding_hash
   OR OLD.new_generation_id IS NOT NEW.new_generation_id
 BEGIN UPDATE state_revision SET revision = revision + 1; END;
 
@@ -3911,7 +4039,8 @@ WHEN OLD.id IS NOT NEW.id OR OLD.attempt_id IS NOT NEW.attempt_id
   OR OLD.budget_spent_at IS NOT NEW.budget_spent_at
   OR OLD.ambiguity_state IS NOT NEW.ambiguity_state OR OLD.resume_count IS NOT NEW.resume_count
   OR OLD.operation_key IS NOT NEW.operation_key OR OLD.prompt_text IS NOT NEW.prompt_text
-  OR OLD.handoff_json IS NOT NEW.handoff_json
+  OR OLD.handoff_json IS NOT NEW.handoff_json OR OLD.review_scope_hash IS NOT NEW.review_scope_hash
+  OR OLD.replacement_of IS NOT NEW.replacement_of OR OLD.replacement_operation IS NOT NEW.replacement_operation
 BEGIN UPDATE state_revision SET revision = revision + 1; END;
 
 CREATE TRIGGER state_revision_review_requests_delete AFTER DELETE ON review_requests

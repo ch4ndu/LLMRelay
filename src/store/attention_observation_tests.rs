@@ -110,7 +110,7 @@ impl ObservedSession {
             .unwrap();
     }
 
-    fn enable_report_reminders(&self) {
+    fn configure_report_reminders(&self) {
         {
             let connection = self.store.lock().unwrap();
             connection.execute("INSERT INTO trip_project_state(project_id,readiness,reason,detected_installation,
@@ -132,6 +132,10 @@ impl ObservedSession {
                 UPDATE attempts SET plan_hash='approved-plan',plan_approved_at='2026-01-01T00:00:00Z',legacy_migration_required=0;
                 UPDATE sessions SET launch_state='started';
                 UPDATE role_credentials SET permissions_json='[\"report_hook\",\"report_result\"]';");
+    }
+
+    fn enable_report_reminders(&self) {
+        self.configure_report_reminders();
         self.capacity_hook(
             "Stop",
             serde_json::json!({"background_tasks":[],"session_crons":[]}),
@@ -233,13 +237,24 @@ impl ObservedSession {
     }
 
     fn new(name: &str) -> Self {
+        let session = Self::without_session(name);
+        session.execute(&format!(
+            "INSERT INTO sessions(id,role_generation_id,provider,status,launch_config_json,executable_version,transcript_epoch,
+                 native_session_id,process_identity_json,readiness_state,created_at,updated_at)
+               VALUES('s','g','claude','running','{{}}','fixture','e','native','{PROCESS}','busy',
+                 '2026-01-01T00:00:00Z','2026-01-01T00:00:00Z');"
+        ));
+        session
+    }
+
+    fn without_session(name: &str) -> Self {
         let root = std::env::temp_dir().join(format!(
             "agentpane-attention-{name}-{}",
             uuid::Uuid::new_v4()
         ));
         std::fs::create_dir_all(&root).unwrap();
         let store = empty_store::open(&root.join("state.sqlite3")).unwrap();
-        store.lock().unwrap().execute_batch(&format!(
+        store.lock().unwrap().execute_batch(
                 "INSERT INTO projects(id,display_name,repository_path,repository_identity,base_revision,created_at,updated_at)
                    VALUES('p','p','/tmp/agentpane-attention','attention-fixture','base','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z');
                  INSERT INTO tasks(id,project_id,title,lifecycle,created_at,updated_at)
@@ -249,12 +264,8 @@ impl ObservedSession {
                  INSERT INTO role_generations(id,attempt_id,role,provider,generation,config_revision,status,authority_generation,created_at,updated_at)
                    VALUES('g','a','implementer','claude',1,1,'running','f','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z');
                  INSERT INTO role_settings(id,task_id,role,revision,config_json,effective_generation_id,created_at)
-                   VALUES('rs','t','implementer',1,'{{}}','g','2026-01-01T00:00:00Z');
-                 INSERT INTO sessions(id,role_generation_id,provider,status,launch_config_json,executable_version,transcript_epoch,
-                     native_session_id,process_identity_json,readiness_state,created_at,updated_at)
-                   VALUES('s','g','claude','running','{{}}','fixture','e','native','{PROCESS}','busy',
-                     '2026-01-01T00:00:00Z','2026-01-01T00:00:00Z');"
-            ))
+                   VALUES('rs','t','implementer',1,'{}','g','2026-01-01T00:00:00Z');"
+            )
             .unwrap();
         let base = chrono::DateTime::parse_from_rfc3339("2026-03-01T00:00:00Z")
             .unwrap()
@@ -364,9 +375,9 @@ impl Drop for ObservedSession {
     }
 }
 
-#[test]
-fn agy_release_and_native_acceptance_are_distinct_and_bound_to_the_current_epoch() -> Result<()> {
-    let fixture = ObservedSession::new("agy-native-turn");
+fn agy_turn(
+    fixture: &ObservedSession,
+) -> Result<(crate::domain::HookInvocation, RolePeerProvenance)> {
     let store = &fixture.store;
     let epoch: String = {
         let conn = store.lock()?;
@@ -395,6 +406,400 @@ fn agy_release_and_native_acceptance_are_distinct_and_bound_to_the_current_epoch
         managed_root_start_marker: "root".into(),
         state: "managed_process_group_untrusted_payload".into(),
     };
+    Ok((bound, peer))
+}
+
+#[test]
+fn first_use_claude_reminder_keeps_the_initial_submission_for_delivery() -> Result<()> {
+    use crate::trip::first_use;
+    use serde_json::json;
+
+    for case in [
+        "reminder",
+        "guidance",
+        "unrelated",
+        "unknown",
+        "duplicate",
+        "keyboard",
+        "racing_submit",
+        "failed_submit",
+        "released",
+        "stale",
+        "guidance_lease",
+    ] {
+        let session = ObservedSession::without_session("claude-reminder");
+        let root = session.root.canonicalize()?;
+        let store = &session.store;
+        let version = crate::providers::claude::WRITER_VERSION_351;
+        let compatibility = crate::provider_compatibility::BundleSet::embedded().resolve(
+            Provider::Claude,
+            version,
+            RoleKind::Manager,
+        )?;
+        let hash = json_hash(&"fixture")?;
+        let identity = json!({"provider":"claude","executable_version":version,
+            "executable":{"sha256":hash},"hook_revision":"fixture","compatibility":compatibility});
+        let body = if case == "guidance" {
+            "Please report the current plan."
+        } else {
+            REPORT_REMINDER_PROMPT
+        };
+        let prompt =
+            crate::roles::guidance_submission("claude", Some(&identity.to_string()), body)?;
+        let policy = json!({"kind":"setup_fixture","target_files_copied":false,
+            "workflow_id":crate::trip::WORKFLOW_ID,"upstream_source_hash":crate::trip::source_hash(),
+            "overlay_hash":crate::trip::overlay_hash(),"files":{"fixture":hash}});
+        fs::write(root.join("fixture"), serde_json::to_vec("fixture")?)?;
+        session.execute("UPDATE role_generations SET role='manager';
+            UPDATE role_settings SET role='manager';
+            INSERT INTO trip_setup_operations(id,project_id,state,target_inventory_json,proposal_json,created_at,updated_at)
+              VALUES('setup','p','draft_saved','{}','{}','now','now');");
+        {
+            let db = store.lock()?;
+            let scope = first_use::Scope {
+                project: "p",
+                task: None,
+                setup: Some("setup"),
+                configuration: None,
+                execution: None,
+                configuration_hash: &hash,
+                profile: &hash,
+                adapter: &hash,
+                revision: None,
+            };
+            let binding = first_use::record(&db, &scope, "manager", &hash, &identity, "now")?;
+            db.execute("INSERT INTO workspaces(id,attempt_id,repository_identity,path,base_revision,
+                worktree_head,policy_json,state,created_at,updated_at)
+                VALUES('workspace','a','attention-fixture',?1,'base','base',?2,'ready','now','now')",
+                params![root.to_str(),policy.to_string()])?;
+            db.execute(
+                "INSERT INTO sessions(id,role_generation_id,provider,status,first_use_id,executable_version,
+                    launch_config_json,capability_key,capability_identity_json,transcript_epoch,
+                    process_identity_json,readiness_state,created_at,updated_at)
+                 VALUES(?1,'g','claude','running',?2,?3,?4,?5,?6,'e',?7,'busy',
+                    '2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')",
+                params![
+                    CAPACITY_NATIVE,
+                    binding,
+                    version,
+                    json!({"cwd":root,"provider":"claude","role":"manager","executable_version":version}).to_string(),
+                    hash,
+                    identity.to_string(),
+                    PROCESS
+                ],
+            )?;
+            db.execute("INSERT INTO role_credentials(id,role_generation_id,token_hash,permissions_json,created_at)
+                VALUES('credential','g',?1,'[]','now')", [auth::hash_secret("turn-fixture")])?;
+        }
+        session.configure_report_reminders();
+        session
+            .execute("UPDATE attempts SET phase='planning',plan_hash=NULL,plan_approved_at=NULL");
+        let context = crate::domain::HookInvocation {
+            project_id: "p".into(),
+            attempt_id: "a".into(),
+            role_generation_id: "g".into(),
+            session_id: CAPACITY_NATIVE.into(),
+            credential_id: "credential".into(),
+            transcript_epoch: "e".into(),
+            provider: Provider::Claude,
+        };
+        let hook = |event: &str, mut payload: serde_json::Value| {
+            payload["hook_event_name"] = event.into();
+            payload["session_id"] = CAPACITY_NATIVE.into();
+            payload["cwd"] = json!(root);
+            store.save_invocation_hook_event(
+                &context,
+                &HookEnvelope {
+                    provider: Provider::Claude,
+                    payload,
+                },
+                &RolePeerProvenance {
+                    peer_pid: 4243,
+                    peer_process_group_id: 4242,
+                    peer_start_marker: "peer".into(),
+                    managed_root_pid: 4242,
+                    managed_root_start_marker: "root".into(),
+                    state: "managed_process_group_untrusted_payload".into(),
+                },
+            )
+        };
+        let start = hook("SessionStart", json!({"source":"startup"}))?;
+        let terminal = AttachmentBinding {
+            session_id: context.session_id.clone(),
+            role_generation_id: context.role_generation_id.clone(),
+            transcript_epoch: context.transcript_epoch.clone(),
+            process: serde_json::from_str(PROCESS)?,
+        };
+        let take_keyboard = |owner: &str| {
+            store.acquire_input_lease(
+                CAPACITY_NATIVE,
+                "lease",
+                owner,
+                PROCESS,
+                "g",
+                &(Utc::now() + chrono::Duration::seconds(30)).to_rfc3339(),
+            )
+        };
+        let type_reply = |owner: &str| -> Result<()> {
+            take_keyboard(owner)?;
+            store.write_keyboard_submission(&terminal, "lease", || Ok(()))
+        };
+        if case == "stale" {
+            type_reply("operator")?;
+        }
+        let initial = hook(
+            "UserPromptSubmit",
+            json!({"prompt_id":"plan","prompt":"plan"}),
+        )?;
+        let delivery = || -> Result<Option<String>> {
+            let db = store.lock()?;
+            first_use::delivery_evidence(&db, CAPACITY_NATIVE, "e", "credential", "result")
+        };
+        if matches!(case, "racing_submit" | "failed_submit") {
+            take_keyboard("operator")?;
+            assert!(store
+                .write_keyboard_submission(&terminal, "old-lease", || Ok(()))
+                .is_err());
+            let written = store.write_keyboard_submission(&terminal, "lease", || {
+                assert!(store
+                    .connection
+                    .try_lock()
+                    .expect("PTY write blocked the workflow store")
+                    .is_autocommit());
+                hook(
+                    "UserPromptSubmit",
+                    json!({"prompt_id":"answer","prompt":"go ahead"}),
+                )?;
+                assert!(delivery()?.is_none());
+                if case == "failed_submit" {
+                    bail!("terminal flush failed")
+                }
+                Ok(())
+            });
+            store.release_input_lease(CAPACITY_NATIVE, "lease")?;
+            if case == "failed_submit" {
+                assert_eq!(written.unwrap_err().to_string(), "terminal flush failed");
+                assert!(delivery()?.is_none());
+            } else {
+                written?;
+                let evidence: serde_json::Value = serde_json::from_str(&delivery()?.unwrap())?;
+                assert_eq!(evidence["submit_event"], initial["hook_event_id"]);
+                let db = store.lock()?;
+                let stale =
+                    first_use::delivery_evidence(&db, CAPACITY_NATIVE, "e", "retired", "result")?;
+                assert!(stale.is_none());
+            }
+            continue;
+        }
+        if matches!(case, "keyboard" | "released" | "stale" | "guidance_lease") {
+            match case {
+                "stale" => (),
+                "guidance_lease" => type_reply("guidance:other")?,
+                _ => type_reply("operator")?,
+            }
+            if matches!(case, "released" | "stale") {
+                store.release_input_lease(CAPACITY_NATIVE, "lease")?;
+            } else if case == "keyboard" {
+                store.write_keyboard_submission(&terminal, "lease", || Ok(()))?;
+                let receipts: i64 = session.scalar(
+                    "SELECT COUNT(*) FROM audit_events WHERE event_code='first_use.keyboard_submitted'",
+                );
+                assert_eq!(receipts, 1);
+            }
+            hook(
+                "UserPromptSubmit",
+                json!({"prompt_id":"answer","prompt":"go ahead"}),
+            )?;
+            if matches!(case, "keyboard" | "released") {
+                let evidence: serde_json::Value = serde_json::from_str(&delivery()?.unwrap())?;
+                assert_eq!(evidence["submit_event"], initial["hook_event_id"]);
+                if case == "keyboard" {
+                    assert!(store
+                        .write_keyboard_submission(&terminal, "lease", || bail!(
+                            "terminal write failed"
+                        ))
+                        .is_err());
+                    // Another write cannot confirm the earlier ambiguous submission.
+                    store.write_keyboard_submission(&terminal, "lease", || Ok(()))?;
+                }
+                hook(
+                    "UserPromptSubmit",
+                    json!({"prompt_id":"extra","prompt":"unrelated"}),
+                )?;
+            }
+            assert!(delivery()?.is_none(), "{case}");
+            continue;
+        }
+        if case == "unknown" {
+            type_reply("operator")?;
+            store.release_input_lease(CAPACITY_NATIVE, "lease")?;
+        }
+        hook(
+            "Stop",
+            json!({"prompt_id":"plan","background_tasks":[],"session_crons":[]}),
+        )?;
+        let id = if case == "guidance" {
+            crate::workflow::execute(
+                store,
+                &crate::domain::HumanCommand::Guidance {
+                    operation_id: "guide".into(),
+                    task_id: "t".into(),
+                    role_generation_id: "g".into(),
+                    expected_version: session.scalar("SELECT version FROM tasks WHERE id='t'"),
+                    body: body.into(),
+                },
+            )?;
+            session.scalar::<String>("SELECT id FROM guidance_messages WHERE state='queued'")
+        } else {
+            let selected =
+                crate::workflow::report_reminder_binding(&*store.lock()?, CAPACITY_NATIVE, None)?
+                    .expect("missing Manager report");
+            let reminder = store.reserve_report_reminder(&selected)?.unwrap();
+            reminder["guidance_id"].as_str().unwrap().to_owned()
+        };
+        assert!(
+            store.reserve_guidance_delivery(&id, CAPACITY_NATIVE, "e", None, &prompt, 1)?
+                == GuidanceReservation::Reserved
+        );
+        store.lock()?.execute(
+            "UPDATE guidance_messages SET state='written_awaiting_submit',
+            reason='written_through_verified_input_lease',written_at=?1 WHERE id=?2",
+            params![Utc::now().to_rfc3339(), id],
+        )?;
+        if case == "unknown" {
+            session.execute("UPDATE guidance_messages SET state='delivery_unknown'");
+        }
+        let submitted = if case == "unrelated" {
+            "another prompt"
+        } else {
+            &prompt
+        };
+        let prompt_id = if case == "duplicate" {
+            "plan"
+        } else {
+            "report"
+        };
+        hook(
+            "UserPromptSubmit",
+            json!({"prompt_id":prompt_id,"prompt":submitted}),
+        )?;
+        let evidence = delivery()?;
+        if matches!(case, "reminder" | "guidance") {
+            let report: serde_json::Value = serde_json::from_str(&evidence.unwrap())?;
+            assert_eq!(report["start_event"], start["hook_event_id"]);
+            assert_eq!(report["submit_event"], initial["hook_event_id"]);
+        } else {
+            assert!(evidence.is_none(), "{case}");
+        }
+        if matches!(case, "unrelated" | "unknown") {
+            let hold = |epoch: &str| {
+                let db = store.lock()?;
+                first_use::hold(
+                    &db,
+                    CAPACITY_NATIVE,
+                    epoch,
+                    "inconclusive",
+                    &Utc::now().to_rfc3339(),
+                )
+            };
+            if case == "unknown" {
+                session.execute("UPDATE attempts SET status='cancelled'; UPDATE tasks SET lifecycle='cancelled'");
+                let cancelled = session.revision();
+                hold("e")?;
+                assert_eq!(session.revision(), cancelled);
+                continue;
+            }
+            let before = session.revision();
+            hold("previous")?;
+            assert_eq!(session.revision(), before);
+            hold("e")?;
+            let held = session.revision();
+            assert!(held > before);
+            hold("e")?;
+            assert_eq!(session.revision(), held);
+            assert_eq!(
+                session.scalar::<i64>(
+                    "SELECT COUNT(*) FROM audit_events WHERE event_code='attempt.attention.changed'
+                   AND json_extract(detail_json,'$.reason')='first_use_unconfirmed'"
+                ),
+                1
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn first_use_agy_resume_requires_current_release_and_original_conversation() -> Result<()> {
+    let fixture = ObservedSession::new("agy-resume");
+    let store = &fixture.store;
+    let (mut bound, mut peer) = agy_turn(&fixture)?;
+    let mut payload = serde_json::json!({"hookEventName":"SessionStart","cwd":fixture.root,"modelName":"model",
+        "conversationId":CAPACITY_NATIVE,"invocationNum":0,"lastUserInput":"neutral marker"});
+    store.record_agy_hook(&bound, &peer, &payload, true, None, false, None)?;
+    payload["hookEventName"] = "PreInvocation".into();
+    store.record_agy_hook(
+        &bound,
+        &peer,
+        &payload,
+        true,
+        Some("first task"),
+        true,
+        None,
+    )?;
+    payload["invocationNum"] = 1.into();
+    payload["lastUserInput"] = "first task".into();
+    store.record_agy_hook(&bound, &peer, &payload, true, None, true, None)?;
+    let resumed = PROCESS.replace("4242", "4848");
+    {
+        let db = store.lock()?;
+        db.execute("INSERT INTO workflow_execution_boundaries(id,session_id,role_generation_id,transcript_epoch,
+            process_identity_hash,process_identity_json,kind,observed_at) VALUES('start','s','g','e','initial',?1,'started','now')",
+            [PROCESS])?;
+        db.execute(
+            "UPDATE sessions SET launch_state='started',capability_key='key',resume_count=1,
+            transcript_epoch='next',process_identity_json=?1 WHERE id='s'",
+            [&resumed],
+        )?;
+        db.execute(r#"INSERT INTO resume_invocations(id,session_id,resume_ordinal,transcript_epoch,launch_config_json,
+            capability_key,capability_identity_json,state,process_identity_json,created_at,updated_at,prior_exit_json,
+            prior_transcript_epoch,hook_event_boundary_rowid)
+            VALUES('resume','s',1,'next','{}','key','{}','running',?1,'now','now',
+              '{"process_group_quiescent":true}','e',(SELECT MAX(rowid) FROM hook_events))"#,[&resumed])?;
+    }
+    bound.transcript_epoch = "next".into();
+    peer.peer_process_group_id = 4848;
+    peer.managed_root_pid = 4848;
+    peer.peer_pid = 4848;
+    let delivered = || -> Result<bool> {
+        let db = store.lock()?;
+        Ok(
+            crate::trip::first_use::delivery_evidence(&db, "s", "next", "credential", "result")?
+                .is_some(),
+        )
+    };
+    assert!(!delivered()?);
+    payload["invocationNum"] = 0.into();
+    store.record_agy_hook(&bound, &peer, &payload, true, Some("new task"), true, None)?;
+    assert!(!delivered()?);
+    payload["invocationNum"] = 1.into();
+    payload["lastUserInput"] = "new task".into();
+    store.record_agy_hook(&bound, &peer, &payload, true, None, true, None)?;
+    assert!(delivered()?);
+    fixture.execute("UPDATE hook_events SET peer_process_group_id=4242 WHERE json_extract(payload_json,'$.epoch')='next'");
+    assert!(!delivered()?);
+    fixture.execute("UPDATE hook_events SET peer_process_group_id=4848 WHERE json_extract(payload_json,'$.epoch')='next';
+        UPDATE hook_events SET native_session_id='other' WHERE event_name='SessionStart'");
+    assert!(!delivered()?);
+    Ok(())
+}
+
+#[test]
+fn agy_release_and_native_acceptance_are_distinct_and_bound_to_the_current_epoch() -> Result<()> {
+    let fixture = ObservedSession::new("agy-native-turn");
+    let store = &fixture.store;
+    let (bound, peer) = agy_turn(&fixture)?;
+    let epoch = bound.transcript_epoch.clone();
     let mut payload = serde_json::json!({"hookEventName":"PreInvocation","cwd":fixture.root,"modelName":"model",
         "conversationId":CAPACITY_NATIVE,"invocationNum":0,"lastUserInput":"neutral marker"});
     store.record_agy_hook(

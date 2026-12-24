@@ -219,8 +219,17 @@ struct DesktopShell: View {
     let send: (WorkspaceAction) -> Void
 
     var body: some View {
-        StudioWorkspace(model: model, workspace: workspace, send: send).studioRoot()
+        // The window owns its minimum size. Wrapped page content must not raise its fitting height.
+        GeometryReader { bounds in
+            StudioWorkspace(model: model, workspace: workspace, send: send)
+                .frame(width: bounds.size.width, height: bounds.size.height, alignment: .topLeading)
+        }.studioRoot()
     }
+}
+
+private struct NoticeHeight: PreferenceKey {
+    static let defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = nextValue() }
 }
 
 @MainActor
@@ -229,14 +238,13 @@ private struct StudioWorkspace: View {
     @ObservedObject var workspace: WorkspaceModel
     let send: (WorkspaceAction) -> Void
     @Environment(\.studio) private var studio
-    @AppStorage("workspacePalette") private var palette: StudioPalette = .studio
-    @AppStorage("workspaceSpacing") private var spacing = "comfortable"
-    @State private var settings = false
+    @State private var sidebar = false
     @State private var showProjects = false
     @State private var recoverySheet = false
     @State private var afterDismissal: (WorkspaceAction, ServiceStatus)?
     @State private var offlinePage: DesktopPage?
-    @Environment(\.colorScheme) private var colorScheme
+    @State private var offlineSettings: FocusSettingsSection?
+    @State private var noticeHeight: CGFloat = 0
     @AppStorage("workspaceAppearance") private var appearance = "system"
     @AppStorage("workspaceIcon") private var appIcon: AppIcon = .flare
 
@@ -244,58 +252,18 @@ private struct StudioWorkspace: View {
     private var visiblePage: DesktopPage { offline ? offlinePage ?? model.page : model.page }
 
     var body: some View {
-        HSplitView {
-            navigation.frame(minWidth: 192, idealWidth: 216, maxWidth: 248)
-            VStack(spacing: 0) {
-                if visiblePage == .overview || offline {
-                    HStack {
-                        if !offline, model.returnPage != nil { backButton.padding(.leading, 16) }
-                        WorkspaceHeader(model: workspace, send: send)
-                        if offline { workspaceLinks.padding(.trailing, 16) }
-                    }.disabled(model.busy)
-                    Divider()
-                }
-                workspaceNotices
-                if workspace.notificationsDenied {
-                    HStack {
-                        Text("Notifications are off in macOS. Allow AgentPane alerts, then check Settings.")
-                        Spacer()
-                        Button("Notification settings") { send(.notificationSettings) }
-                    }.padding(10)
-                    Divider()
-                }
-                if let status = workspace.status, status.needsUpdate && status.observed == .running {
-                    notice("This app and the installed service differ. When work is idle, choose Stop service in the AgentPane menu, then Update service.")
-                }
-                if model.readOnly && model.hasOpenWork {
-                    HStack {
-                        Text(model.draftDetached
-                            ? "These edits are from an earlier connection. Copy them before leaving."
-                            : "Your edits are read-only until the workspace refreshes.")
-                        Spacer()
-                        if offlinePage != nil { Button("Show edits") { offlinePage = nil } }
-                        Button("Discard unsaved work…") { model.reviewDiscard() }
-                    }.padding(10)
-                    Divider()
-                }
-                if model.reconnecting {
-                    notice("Reconnecting… You can read your work while AgentPane checks for changes.")
-                } else if let error = model.problem {
-                    notice(error.localizedDescription)
-                }
-                if !model.message.isEmpty {
-                    notice(model.message, dismiss: true)
-                }
-                if let pending = model.pending, !model.busy {
-                    recovery(pending)
-                }
-                if let run = model.preparation, !(run.projectSetup && model.page == .projects && model.projectID == run.projectID) {
-                    TaskPreparationBanner(model: model, run: run)
+        VStack(spacing: 0) {
+            FocusNavigation(model: model, workspace: workspace, offline: offline, showSettings: showSettings,
+                            refresh: { send(.refresh) }, sidebar: $sidebar)
+            Divider()
+            notices
+            HStack(spacing: 0) {
+                if sidebar {
+                    navigation.frame(width: 208)
                     Divider()
                 }
                 pageContent
             }
-            .frame(minWidth: 750, maxWidth: .infinity, maxHeight: .infinity)
         }
         .background(InitialDialogFocus().frame(width: 0, height: 0))
         .disabled(workspace.shutdown != nil)
@@ -306,6 +274,7 @@ private struct StudioWorkspace: View {
         .onChange(of: offline) { disconnected in
             guard !disconnected else { return }
             offlinePage = nil
+            offlineSettings = nil
             if let key = workspace.openSessionsAfterRefresh {
                 workspace.openSessionsAfterRefresh = nil
                 if key == model.identity?.instanceKey {
@@ -313,7 +282,10 @@ private struct StudioWorkspace: View {
                 }
             }
         }
-        .onChange(of: workspace.path) { _ in offlinePage = nil }
+        .onChange(of: workspace.path) { _ in
+            offlinePage = nil
+            offlineSettings = nil
+        }
         .onChange(of: appearance) { _ in applyAppearance() }
         .onChange(of: appIcon) { $0.apply() }
         .sheet(item: Binding(get: { model.confirmation }, set: { if $0 == nil { model.cancelConfirmation() } })) { review in
@@ -329,6 +301,102 @@ private struct StudioWorkspace: View {
         }
         .sheet(item: $workspace.folderReview, onDismiss: presentDeletionReview) { session in
             StartFreshReview(session: session).desktopDialog().interactiveDismissDisabled()
+        }
+    }
+
+    private func showSettings() {
+        if offline {
+            offlinePage = .overview
+            offlineSettings = .general
+        } else {
+            model.openSettings(.general)
+        }
+    }
+
+    private var notices: some View {
+        ScrollView {
+            VStack(spacing: 0) {
+                workspaceNotices
+                connectionNotices
+                requestNotices
+                if let run = model.preparation, !(run.projectSetup && model.page == .projects && model.projectID == run.projectID) {
+                    TaskPreparationBanner(model: model, run: run)
+                    Divider()
+                }
+            }
+            .frame(maxWidth: .infinity)
+            .background(GeometryReader { proxy in
+                Color.clear.preference(key: NoticeHeight.self, value: proxy.size.height)
+            })
+        }
+        .frame(height: min(noticeHeight, 178))
+        .onPreferenceChange(NoticeHeight.self) { noticeHeight = $0 }
+    }
+
+    @ViewBuilder private var connectionNotices: some View {
+        if offline {
+            HStack {
+                WorkspaceHeader(model: workspace, send: send)
+                workspaceLinks.padding(.trailing, 16)
+            }.disabled(model.busy)
+            Divider()
+        }
+        if workspace.notificationsDenied {
+            HStack {
+                Text("Notifications are off in macOS. Allow AgentPane alerts, then check Settings.")
+                Spacer()
+                Button("Notification settings") { send(.notificationSettings) }
+            }.padding(10)
+            Divider()
+        }
+        if let status = workspace.status, status.needsUpdate && status.observed == .running {
+            notice("This app and the installed service differ. When work is idle, choose Stop service in the AgentPane menu, then Update service.")
+        }
+        if model.workspaceIndex.restoreHeld {
+            HStack {
+                Text("Work is on hold after a restore. Review the required checks before restarting.")
+                Spacer()
+                Button("Recovery steps") { openDestination(.diagnostics) }
+            }.padding(10).background(studio.colors.warningFill)
+        }
+        if model.readOnly && model.hasOpenWork {
+            HStack {
+                Text(model.draftDetached
+                    ? "These edits are from an earlier connection. Copy them before leaving."
+                    : "Your edits are read-only until the workspace refreshes.")
+                Spacer()
+                if offlinePage != nil {
+                    Button("Show edits") {
+                        offlinePage = nil
+                        offlineSettings = nil
+                    }
+                }
+                Button("Discard unsaved work…") { model.reviewDiscard() }
+            }.padding(10)
+            Divider()
+        }
+        if model.reconnecting {
+            notice("Reconnecting… You can read your work while AgentPane checks for changes.")
+        } else if let error = model.problem {
+            notice(error.localizedDescription)
+        } else if let problem = workspace.problem {
+            notice(problem.localizedDescription)
+        }
+    }
+
+    @ViewBuilder private var requestNotices: some View {
+        if model.hasOlderJournal {
+            notice(DesktopError.olderJournal.localizedDescription)
+        } else if !offline && (!model.storageAvailable || !model.formsAvailable) {
+            notice("AgentPane can’t verify local requests or drafts. Check storage on this Mac and refresh.")
+        }
+        if !model.message.isEmpty { notice(model.message, dismiss: true) }
+        if let pending = model.pending {
+            if model.busy {
+                notice("Request in progress · " + pending.title)
+            } else {
+                recovery(pending)
+            }
         }
     }
 
@@ -354,7 +422,6 @@ private struct StudioWorkspace: View {
     private func dismissAndSend(_ action: WorkspaceAction) {
         guard case .folders = action, let status = workspace.status else { send(action); return }
         afterDismissal = (action, status)
-        settings = false
         recoverySheet = false
     }
 
@@ -373,23 +440,19 @@ private struct StudioWorkspace: View {
         let overlay = offline && (offlinePage != nil || !keepPage)
         return ZStack {
             VStack(spacing: 0) {
-                if model.page != .overview && !model.state.isNull {
+                if !model.state.isNull && model.queueFocus == nil && ![.overview, .providers, .presets].contains(model.page) {
                     selection
                     Divider()
-                }
-                if !offline && model.page != .diagnostics && model.workspaceIndex.restoreHeld {
-                    HStack {
-                        Text("Work is on hold after a restore. Review the required checks before restarting.")
-                        Spacer()
-                        Button("Recovery steps") { model.navigate(.diagnostics) }
-                    }.padding(10)
                 }
                 if !overlay || keepPage { content.frame(maxWidth: .infinity, maxHeight: .infinity) }
             }
             .disabled(!model.canTypeInTicket || offline).opacity(overlay ? 0 : 1).accessibilityHidden(overlay)
             .allowsHitTesting(!overlay)
             if overlay {
-                if visiblePage == .diagnostics {
+                if let offlineSettings {
+                    FocusSettings(model: model, workspace: workspace, send: send, section: offlineSettings, offline: true,
+                                  choose: { self.offlineSettings = $0 }, recovery: { openDestination(.diagnostics) })
+                } else if visiblePage == .diagnostics {
                     WorkspaceRecovery(model: workspace, desktop: model, send: send)
                 } else {
                     WorkspaceView(model: workspace, desktop: model, send: send, showRecovery: { offlinePage = .diagnostics })
@@ -431,8 +494,8 @@ private struct StudioWorkspace: View {
                     section("Manage")
                     destination(.presets)
                     destination(.providers)
-                    Button { settings = true } label: {
-                        navLabel("Settings", "slider.horizontal.3", selected: settings)
+                    Button(action: showSettings) {
+                        navLabel("Settings", "slider.horizontal.3", selected: visiblePage == .overview)
                     }.buttonStyle(.plain)
                 }.padding(.horizontal, 10).padding(.bottom, 12)
             }
@@ -454,7 +517,6 @@ private struct StudioWorkspace: View {
         }
         .foregroundColor(studio.colors.navText).background(studio.colors.nav)
         .disabled(model.busy)
-        .sheet(isPresented: $settings, onDismiss: finishDismissal) { preferences.desktopDialog() }
     }
 
     @ViewBuilder private var projectSelector: some View {
@@ -517,145 +579,6 @@ private struct StudioWorkspace: View {
         }
     }
 
-    private var preferences: some View {
-        VStack(alignment: .leading, spacing: studio.gap) {
-            HStack {
-                Text("Settings").font(studio.title)
-                Spacer()
-                Button("Done") { settings = false }.desktopAction(.secondary).keyboardShortcut(.cancelAction)
-            }
-            ScrollView {
-                VStack(alignment: .leading, spacing: studio.inset) {
-                    Text("Preferences for this Mac. Change how a project works in Project settings.")
-                        .foregroundColor(studio.muted)
-                    WorkspaceFolderControls(workspace: workspace, desktop: model, send: dismissAndSend).studioCard()
-                    VStack(alignment: .leading, spacing: studio.gap) {
-                        HStack {
-                            Text("Appearance").font(.title2.bold())
-                            Spacer()
-                            Picker("Appearance", selection: $appearance) {
-                                Text("System").tag("system")
-                                Text("Light").tag("light")
-                                Text("Dark").tag("dark")
-                            }.labelsHidden().pickerStyle(.segmented).frame(width: 244)
-                        }
-                        HStack(spacing: 12) {
-                            ForEach(StudioPalette.allCases, id: \.self) { option in
-                                paletteButton(option)
-                            }
-                        }
-                    }.studioCard()
-                    HStack(alignment: .top, spacing: studio.gap) {
-                        preferenceControls.studioCard()
-                        manage.studioCard()
-                    }
-                    AppIconPicker(selection: $appIcon).studioCard()
-                }.padding(2)
-            }
-        }.padding(20).frame(width: 716, height: 450)
-    }
-
-    private func paletteButton(_ option: StudioPalette) -> some View {
-        let colors = option.colors(dark: colorScheme == .dark)
-        let selected = option == palette
-        return Button { palette = option } label: {
-            VStack(alignment: .leading, spacing: 8) {
-                HStack(spacing: 8) {
-                    colors.nav.frame(width: 40)
-                    VStack(spacing: 6) {
-                        HStack {
-                            colors.text.frame(width: 40, height: 4)
-                            Spacer()
-                            colors.accent.frame(width: 32, height: 12).cornerRadius(3)
-                        }
-                        HStack {
-                            colors.soft.cornerRadius(4)
-                            colors.paper.cornerRadius(4).overlay(RoundedRectangle(cornerRadius: 4).stroke(colors.stroke))
-                        }
-                    }.padding(8)
-                }.frame(height: 70).background(colors.canvas).cornerRadius(6)
-                HStack {
-                    Text(option.rawValue).font(.headline)
-                    Spacer()
-                    if selected { Image(systemName: "checkmark").foregroundColor(studio.colors.accent) }
-                }.padding(.horizontal, 4)
-            }.padding(8).overlay(RoundedRectangle(cornerRadius: 10)
-                .stroke(selected ? studio.colors.accent : studio.border, lineWidth: selected ? 2 : 1))
-            .contentShape(Rectangle())
-        }.buttonStyle(.plain).accessibilityAddTraits(selected ? .isSelected : [])
-    }
-
-    private var preferenceControls: some View {
-        VStack(alignment: .leading, spacing: studio.gap) {
-            Text("Spacing").font(.headline)
-            Picker("Spacing", selection: $spacing) {
-                Text("Comfortable").tag("comfortable")
-                Text("Compact").tag("compact")
-            }.labelsHidden().pickerStyle(.segmented)
-            Divider()
-            Label("Notifications", systemImage: "bell").font(.headline)
-            if workspace.notificationsDenied {
-                Text("Allow AgentPane alerts in macOS Notifications.").font(.callout)
-                Button("Notification settings…") { settings = false; send(.notificationSettings) }
-            }
-            if !workspace.notificationsDenied || workspace.notificationsEnabled {
-                Button(workspace.notificationsEnabled ? "Disable notifications" : "Enable notifications…") {
-                    settings = false
-                    send(.notifications)
-                }.desktopAction(.secondary).disabled(workspace.path.isEmpty)
-            }
-        }
-    }
-
-    private var manage: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text("Manage").font(.headline)
-            ForEach([DesktopPage.projects, .providers, .overview, .diagnostics], id: \.self) { page in
-                Button {
-                    settings = false
-                    openDestination(page)
-                } label: {
-                    HStack {
-                        Image(systemName: page.symbol).foregroundColor(studio.colors.accent)
-                            .frame(width: 32, height: 32).background(studio.colors.soft, in: RoundedRectangle(cornerRadius: 9))
-                        Text(page.label).fontWeight(.medium)
-                        Spacer()
-                        Image(systemName: "chevron.right")
-                    }.frame(minHeight: studio.row).contentShape(Rectangle())
-                }.buttonStyle(.plain).disabled(!canOpen(page) || (page == .projects && model.visibleProjectID.isEmpty))
-            }
-            Divider()
-            Text(verbatim: workspace.serviceLabel).font(.headline)
-            Text("Closing this window keeps work running. Stop service leaves the app open. Quit stops both.")
-                .font(.callout).foregroundColor(studio.muted)
-            Text(verbatim: workspace.path).font(.caption).textSelection(.enabled).foregroundColor(studio.muted)
-            if let status = workspace.status {
-                serviceControls(status)
-                    .disabled(workspace.busy || workspace.settingUp || model.confirmation != nil)
-            }
-        }
-    }
-
-    @ViewBuilder private func serviceControls(_ status: ServiceStatus) -> some View {
-        if let warning = status.startWarning, workspace.canSetUpAndStart || workspace.canStart {
-            Text(warning).font(.callout).foregroundColor(.orange)
-        }
-        if workspace.canStop {
-            Button(workspace.stopTitle) { settings = false; send(.stop) }
-        } else if workspace.canSetUpAndStart {
-            Button("Set up and start") { settings = false; send(.setupAndStart) }
-        } else if workspace.canStart {
-            Button("Start service") { settings = false; send(.start) }
-        } else if workspace.canInstall && !workspace.installationHeld {
-            Button(status.installTitle) { settings = false; send(.install) }
-        }
-        if status.installed && !status.pending_installation &&
-            (!workspace.installationHeld || status.login_enabled || status.login_pending != nil) {
-            Button(status.loginActionTitle) { settings = false; send(.login) }
-                .help("Starting at login is optional. Changing it leaves current work alone.")
-        }
-    }
-
     private func section(_ title: String) -> some View {
         Text(title.uppercased()).font(.caption.bold()).tracking(1.3).foregroundColor(studio.colors.navText)
             .padding(.leading, 10).padding(.top, 17).padding(.bottom, 4)
@@ -663,8 +586,8 @@ private struct StudioWorkspace: View {
 
     private var workspaceLinks: some View {
         HStack {
-            Button("Overview") { settings = false; openDestination(.overview) }
-            Button("Diagnostics") { settings = false; openDestination(.diagnostics) }
+            Button("Overview") { openDestination(.overview) }
+            Button("Diagnostics") { openDestination(.diagnostics) }
                 .help("Open recovery steps")
         }
     }
@@ -676,10 +599,13 @@ private struct StudioWorkspace: View {
     private func openDestination(_ page: DesktopPage) {
         guard canOpen(page), !model.busy, workspace.shutdown == nil else { return }
         if offline {
+            offlineSettings = nil
             offlinePage = page
+        } else if page == .overview {
+            model.openSettings(.service)
         } else if page == .sessions && !model.ticketHasEdits {
             showSessions()
-        } else if page != visiblePage {
+        } else if page != visiblePage || (page == .inbox && model.queueFocus != nil) {
             if page == .board { model.filterWorkspace(model.visibleProjectID) }
             else if page == .inbox && model.watchingTask { model.goBack() }
             else if page == .inbox, let ticket = model.selectedTask {
@@ -771,13 +697,6 @@ private struct StudioWorkspace: View {
         }.buttonStyle(.plain).help(project?["repository_path"].text ?? "Show all projects").disabled(offline)
     }
 
-    private var backButton: some View {
-        Button { model.goBack() } label: {
-            Label("Back", systemImage: "arrow.left")
-        }.desktopAction(.navigation).keyboardShortcut("[")
-            .accessibilityLabel(model.backLabel).help(model.backLabel)
-    }
-
     private var selection: some View {
         let project = model.state.row("projects", model.visibleProjectID)
         let inTask = model.page == .inbox || model.watchingTask
@@ -785,6 +704,8 @@ private struct StudioWorkspace: View {
             !inTask && !model.composingTask && model.addProjectRequest == nil
         return VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 12) {
+                TaskSections(model: model)
+                Divider().frame(height: 18)
                 if model.page == .board {
                     if project.isNull { Text(model.ticketFilters.needsAttention ? "Needs you" : "All projects").fontWeight(.semibold) }
                     else {
@@ -793,7 +714,6 @@ private struct StudioWorkspace: View {
                         Text(verbatim: project["display_name"].text).fontWeight(.semibold)
                     }
                 } else {
-                    if model.returnPage != nil { backButton }
                     if !chooseProject && !project.isNull && model.addProjectRequest == nil && !model.composingTask {
                         Button {
                             model.openOverview(.board, revision: model.state["revision"].text, project: project.id)
@@ -829,27 +749,22 @@ private struct StudioWorkspace: View {
                         Image(systemName: "slider.horizontal.3").frame(width: studio.row, height: studio.row).contentShape(Rectangle())
                     }.buttonStyle(.plain).desktopIcon("Project settings")
                 }
-                if !offline && !model.composingTask && model.addProjectRequest == nil {
-                    StudioBadge("Online", .success).fixedSize()
-                    taskAction(project).fixedSize()
+                if model.page == .ledger {
+                    Button("Project and task notes") {
+                        model.openOverview(.automation, revision: model.state["revision"].text, project: model.projectID)
+                    }.disabled(project.isNull)
+                } else if model.page == .automation && !project.isNull {
+                    Button("Memory ledger") {
+                        model.openOverview(.ledger, revision: model.state["revision"].text, project: project.id)
+                    }
+                } else if model.page == .board && !project.isNull && !model.canCreateHere && !project["archived"].flag {
+                    Button("Finish setup") { model.openProjectSetup() }.desktopAction(.secondary)
                 }
             }.frame(minHeight: 32)
             if chooseProject { scopePickers }
         }.lineLimit(1).truncationMode(.middle)
             .padding(.horizontal, 20).padding(.vertical, 10)
             .background(studio.colors.canvas)
-    }
-
-    @ViewBuilder private func taskAction(_ project: J) -> some View {
-        if model.canCreateHere {
-            Button { model.newTicket() } label: { Label("New task", systemImage: "plus") }
-                .keyboardShortcut("n").desktopAction(.primary)
-                .disabled(model.newTicketBlock != nil)
-                .help(model.newTicketBlock ?? "New task (⌘N)")
-        } else if !project.isNull && !project["archived"].flag && model.page != .projects {
-            Button { model.openProjectSetup() } label: { Label("Finish setup", systemImage: "slider.horizontal.3") }
-                .keyboardShortcut("n").desktopAction(.primary)
-        }
     }
 
     private var pageTitle: String {
@@ -885,7 +800,7 @@ private struct StudioWorkspace: View {
         let watching = model.watchingTask
         return ZStack {
             // Keep the same task's tab, scroll view and disclosures mounted behind Watch.
-            if model.page == .inbox || watching, let ticket = model.selectedTask {
+            if (model.page == .inbox && model.queueFocus == nil) || watching, let ticket = model.selectedTask {
                 InboxDetail(model: model, ticket: ticket)
                     .disabled(watching).opacity(watching ? 0 : 1)
                     .accessibilityHidden(watching).allowsHitTesting(!watching)
@@ -896,6 +811,8 @@ private struct StudioWorkspace: View {
 
     @ViewBuilder private var destination: some View {
         switch model.page {
+        case .inbox where model.queueFocus != nil:
+            FocusQueue(model: model)
         case .inbox:
             if model.selectedTask == nil {
                 VStack {
@@ -908,13 +825,14 @@ private struct StudioWorkspace: View {
             if model.workspaceProjectID.isEmpty { AllProjects(model: model) }
             else { ProjectBoard(model: model) }
         case .ledger: ProjectLedgerView(model: model)
-        case .presets: TeamPresetsView(model: model)
-        case .overview: WorkspaceView(model: workspace, desktop: model, send: send)
+        case .overview, .presets, .providers:
+            let section: FocusSettingsSection = model.page == .presets ? .teams : model.page == .providers ? .tools : model.settingsSection
+            FocusSettings(model: model, workspace: workspace, send: send, section: section, offline: false,
+                          choose: model.openSettings, recovery: { recoverySheet = true })
         case .tickets: TicketsView.init(model: model)
         case .decisions: DecisionsView.init(model: model)
         case .sessions: SessionsView.init(model: model)
         case .projects: ProjectsView.init(model: model)
-        case .providers: ProvidersView.init(model: model)
         case .history: HistoryView.init(model: model)
         case .automation: AutomationView.init(model: model)
         case .diagnostics: DiagnosticsView.init(model: model)
@@ -968,6 +886,13 @@ private struct StudioWorkspace: View {
                     CopyRecoveryDetails(model: workspace, pending: record)
                 } else {
                     Button("Check request status") { model.checkRequestStatus() }
+                    if record.request?.kind == "replace_reviewer", record.identity == model.identity,
+                       model.page != .decisions || model.taskID != record.taskID || model.projectID != record.projectID {
+                        Button("Open Decisions") {
+                            model.openOverview(.decisions, revision: model.state["revision"].text,
+                                               project: record.projectID, task: record.taskID)
+                        }
+                    }
                 }
                 if !offline && model.canRecover {
                     Button(recoveryTitle(record.recovery)) {
@@ -1042,7 +967,12 @@ private struct StudioWorkspace: View {
             }.frame(maxHeight: review.presentation == nil ? 300 : 248)
             Divider()
             HStack {
-                Button("Cancel") { model.cancelConfirmation() }.keyboardShortcut(.cancelAction).desktopAction(.secondary)
+                if review.authorizesReviewerReplacement {
+                    Button("Wait") { model.cancelConfirmation() }.keyboardShortcut(.defaultAction)
+                        .onExitCommand { model.cancelConfirmation() }.desktopAction(.secondary)
+                } else {
+                    Button("Cancel") { model.cancelConfirmation() }.keyboardShortcut(.cancelAction).desktopAction(.secondary)
+                }
                 Spacer()
                 Button(review.presentation?.button ?? review.title) {
                     guard model.confirmation?.id == review.id else { return }
