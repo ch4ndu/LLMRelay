@@ -22,7 +22,7 @@ import androidx.compose.ui.unit.dp
 
 @Composable
 internal fun ConversationScreen(state: CompanionState) {
-    if (!state.online || !state.allows(CompanionFeature.CHAT) || state.route.target != CompanionTarget.Project) {
+    if (!state.allows(CompanionFeature.CHAT) || state.route.target != CompanionTarget.Project) {
         Panel("Conversation unavailable") { Text("Reconnect and open a project with Claude conversation access.") }
         return
     }
@@ -32,7 +32,7 @@ internal fun ConversationScreen(state: CompanionState) {
     var review by remember(state.binding, requests, projection) { mutableStateOf<ConversationMode?>(null) }
     var needsRead by remember(state.binding, requests) { mutableStateOf(true) }
     LaunchedEffect(state.binding, requests, needsRead, state.busy) {
-        if (needsRead && !state.busy) {
+        if (needsRead && state.online && !state.busy) {
             needsRead = false
             state.read<ConversationRequest, ConversationData>(CompanionFeature.CHAT, ConversationRequest.Read) {
                 projection = it
@@ -46,7 +46,7 @@ internal fun ConversationScreen(state: CompanionState) {
             Panel("Claude · Text only") {
                 Text("Private to this pairing and project. AgentPane keeps up to six turns in memory. Earlier conversations cannot be recovered.")
                 Caption("No task actions or task history. The Mac restricts file access but does not hide all your files. Leave out secrets.")
-                OutlinedButton(enabled = !state.busy, onClick = {
+                OutlinedButton(enabled = state.online && !state.busy, onClick = {
                     review = null
                     projection = null
                     needsRead = true

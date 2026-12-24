@@ -27,7 +27,7 @@ internal fun EvidenceScreen(state: CompanionState) {
         Text("Open a task to inspect its work.")
         return
     }
-    if (!state.online) {
+    if (!state.current) {
         Text("Reconnect to the Mac to inspect work.")
         return
     }
@@ -36,7 +36,7 @@ internal fun EvidenceScreen(state: CompanionState) {
     val operations = state.operations.filter { it.key.feature == CompanionFeature.FEEDBACK }
     val receipt = operations.lastOrNull { !it.unresolved && it.key.operation !in screen.priorOperations }
     LaunchedEffect(receipt, state.busy, query, screen.waiting) {
-        if (receipt != null && !state.busy && query is EvidenceQuery.Lines && screen.waiting) {
+        if (receipt != null && screen.ready && query is EvidenceQuery.Lines && screen.waiting) {
             screen.waiting = false
             if (receipt.state == Outcome.APPLIED) screen.load(EvidenceQuery.Comments(query.file))
         }
