@@ -1,0 +1,42 @@
+package app.agentpane.mobile
+
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
+
+class ConversationTest {
+    private val epoch = "43ed91db-59a6-429f-805e-60660d35bcfe"
+    private val turn = ConversationTurn("one", "two")
+
+    @Test
+    fun confirmedContinuationUsesReviewedVersionWithoutCopyingHistoryToTheRequest() {
+        val data = ConversationData(ConversationAvailability.READY, epoch, 2, listOf(turn), false)
+        val send = checkNotNull(data.confirmed(ConversationMode.CONTINUE, "three"))
+        val wire = companionBody<ConversationRequest>(CompanionFeature.CHAT, send)
+        assertEquals(
+            requestJson.parseToJsonElement(
+                """{"kind":"send","epoch":"$epoch","revision":2,"mode":"continue","message":"three","consent":true}""",
+            ),
+            wire.payload,
+        )
+        assertTrue(data.canContinue)
+        assertNull(data.confirmed(ConversationMode.NEW, "é".repeat(1025)))
+        assertNull(data.confirmed(ConversationMode.CONTINUE, "\u001b[1m"))
+    }
+
+    @Test
+    fun missingReplyRequiresStartingOverAndUnavailableHostBlocksBothChoices() {
+        val lost = ConversationData(ConversationAvailability.READY, epoch, 3, listOf(turn), true)
+        assertFalse(lost.canContinue)
+        assertNull(lost.confirmed(ConversationMode.CONTINUE, "three"))
+        assertEquals(3, lost.confirmed(ConversationMode.NEW, "three")?.revision)
+        val busy = ConversationData(ConversationAvailability.BUSY, epoch, 2, listOf(turn), false)
+        for (mode in ConversationMode.entries) assertNull(busy.confirmed(mode, "three"))
+        assertFailsWith<IllegalArgumentException> {
+            ConversationData(ConversationAvailability.READY, epoch, 2, listOf(turn), true)
+        }
+    }
+}

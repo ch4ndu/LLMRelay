@@ -59,7 +59,7 @@ pub(super) fn overlap(left: &Path, right: &Path) -> bool {
     left.starts_with(right) || right.starts_with(left)
 }
 
-fn folder_key(path: &Path) -> Result<String> {
+pub(super) fn folder_key(path: &Path) -> Result<String> {
     let meta = fs::symlink_metadata(path)?;
     ensure!(
         path.is_absolute() && meta.is_dir() && path.canonicalize()?.as_os_str() == path.as_os_str(),
@@ -118,7 +118,7 @@ fn repository(path: &Path) -> Result<Option<crate::workspace::RepositoryInfo>> {
     Ok(None)
 }
 
-fn private_folder(home: &Path, id: &str) -> Result<PathBuf> {
+pub(super) fn private_folder(home: &Path, id: &str) -> Result<PathBuf> {
     let base = home.join("AgentPane Chats");
     let mut builder = fs::DirBuilder::new();
     builder.mode(0o700);
@@ -147,7 +147,7 @@ pub(super) struct Launch {
     pub boot: String,
 }
 
-fn policy(
+pub(super) fn policy(
     app: &Application,
     home: &Path,
     folder: &Path,
@@ -268,13 +268,7 @@ pub(super) fn prepare(app: &Application, cmd: &Command, id: &str) -> Result<Laun
         anyhow::bail!("Expected Open")
     };
     let image = eligible(&app.store)?;
-    let home = PathBuf::from(std::env::var_os("HOME").context("Missing CLI home")?);
-    folder_key(&home)?;
-    ensure!(
-        fs::metadata(&home)?.uid() == unsafe { libc::geteuid() }
-            && !home.starts_with(&app.paths.root),
-        "Chat needs a separate, locally owned home folder."
-    );
+    let home = checked_home(app)?;
     let (folder, project) = match (project_id, path) {
         (Some(id), None) => {
             let review = project_review.as_ref().context("Missing project review.")?;
@@ -341,6 +335,17 @@ pub(super) fn prepare(app: &Application, cmd: &Command, id: &str) -> Result<Laun
         policy,
         boot: crate::supervisor::system_boot_identity()?,
     })
+}
+
+pub(super) fn checked_home(app: &Application) -> Result<PathBuf> {
+    let home = PathBuf::from(std::env::var_os("HOME").context("Missing CLI home")?);
+    folder_key(&home)?;
+    ensure!(
+        fs::metadata(&home)?.uid() == unsafe { libc::geteuid() }
+            && !home.starts_with(&app.paths.root),
+        "Chat needs a separate, locally owned home folder."
+    );
+    Ok(home)
 }
 
 impl Launch {

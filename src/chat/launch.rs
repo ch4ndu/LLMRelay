@@ -58,7 +58,7 @@ fn descriptor_bound() -> Result<i32> {
     anyhow::bail!("Protected Chat is available only on macOS.")
 }
 
-fn sandbox(plan: &Launch, pty: bool) -> Result<Command> {
+pub(super) fn sandbox(plan: &Launch, pty: bool) -> Result<Command> {
     let limit = descriptor_bound()?;
     let mut command = Command::new("/usr/bin/sandbox-exec");
     command

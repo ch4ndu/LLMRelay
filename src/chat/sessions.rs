@@ -86,6 +86,9 @@ pub(super) fn hold_interrupted(store: &Store, id: &str) -> Result<()> {
 }
 
 pub(super) fn check_close(app: &Application, id: &str) -> Result<()> {
+    if super::mobile::stopping(app, id)? {
+        return Ok(());
+    }
     let running = app
         .chats
         .workers

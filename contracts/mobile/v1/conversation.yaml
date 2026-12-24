@@ -1,0 +1,61 @@
+version: 1
+path: POST /mobile/v1/companion
+feature: chat
+target: project
+boundary: |
+  Use the companion.yaml envelope with monitor and chat for the selected project.
+  Echo the project versions, epoch and revision from the live read. Each write
+  needs a fresh operation UUID and explicit consent after reviewing all text.
+  The project selects pairing-private memory. No task, project path, command,
+  account, session identifier, history or provider settings are accepted.
+examples:
+  readInput: |
+    {"mode":"read","project":"project","target":{"kind":"project"},"body":{"feature":"chat","payload":{"kind":"read"}}}
+  emptyProjection: |
+    {"project":"project","target":{"kind":"project"},"feature":"chat","projectVersion":1,"version":1,"value":{"availability":"ready","epoch":"00000000-0000-0000-0000-000000000000","revision":0,"turns":[],"interrupted":false}}
+  firstInput: |
+    {"mode":"write","key":{"operation":"b5ae9b17-6a40-4db7-ad58-b617cd39a64e","project":"project","target":{"kind":"project"},"feature":"chat"},"projectVersion":1,"version":1,"body":{"feature":"chat","payload":{"kind":"send","epoch":"00000000-0000-0000-0000-000000000000","revision":0,"mode":"new","message":"one","consent":true}}}
+  pendingReceipt: |
+    {"key":{"operation":"b5ae9b17-6a40-4db7-ad58-b617cd39a64e","project":"project","target":{"kind":"project"},"feature":"chat"},"state":"PENDING"}
+  statusInput: |
+    {"mode":"status","key":{"operation":"b5ae9b17-6a40-4db7-ad58-b617cd39a64e","project":"project","target":{"kind":"project"},"feature":"chat"}}
+  afterApplied: |
+    {"project":"project","target":{"kind":"project"},"feature":"chat","projectVersion":1,"version":1,"value":{"availability":"ready","epoch":"43ed91db-59a6-429f-805e-60660d35bcfe","revision":2,"turns":[{"message":"one","reply":"two"}],"interrupted":false}}
+  continuationPayload: |
+    {"kind":"send","epoch":"43ed91db-59a6-429f-805e-60660d35bcfe","revision":2,"mode":"continue","message":"three","consent":true}
+  interruptedValue: |
+    {"availability":"ready","epoch":"43ed91db-59a6-429f-805e-60660d35bcfe","revision":3,"turns":[{"message":"one","reply":"two"}],"interrupted":true}
+rules: |
+  The nil epoch denotes no conversation. New replaces the reviewed conversation
+  with a fresh host UUID and sends only the new message. Continue sends all
+  complete pairs in order and the message. Stdin is a JSON object with previous
+  (the displayed turns or []) and message. No implicit truncation. Revision is
+  twice the pair count plus one for a missing response. At six pairs or after
+  interruption only new is permitted. Message and reply limits are 2048 and
+  8192 UTF-8 bytes. Reject blank text, control characters other than tab, CR
+  and LF, and bidi embedding, override and isolate controls.
+  Availability ready covers preliminary installation and capacity checks only.
+  Busy means recovery or capacity. Unavailable means service, platform, home,
+  sandbox executable, pin or withdrawal check failed. The worker checks actual
+  protections at launch. No CLI call on read. Status only after a lost response.
+  PENDING reserves one turn per grant and project. APPLIED means a bounded
+  success reply was accepted into memory. REFUSED means no message handed off.
+  UNCERTAIN includes interrupted or invalid output after possible delivery.
+  Never replay. Check the original receipt and refresh. A Mac Chat close,
+  revocation, shutdown or the 120 second worker deadline can stop the child.
+  Leaving the phone screen alone does not cancel a submitted turn.
+privacy: |
+  Only AgentPane memory holds context for the current grant and project.
+  Replacing the pairing invalidates access. A new grant clears previous memory
+  on first use. Service restart loses all turns. The phone stores the operation
+  identity and status. The Mac retains the request hash, receipt metadata,
+  one generic Chat row per conversation and process identity, without messages.
+  There is no recording, terminal attachment, provider resume or task context.
+  Every turn starts a fresh Claude Code 2.1.357 process on Apple silicon macOS.
+  The source pin, withdrawal check and restricted print flags gate this path.
+  No positive signed print qualification or account continuity is established.
+  The current CLI account may change. Costs and provider retention may apply.
+  The existing sandbox denies specific paths, including Library/Keychains,
+  and permits other access by default. Print also denies process forks and
+  writes to the empty private folder. Sign-in and CLI compatibility under these
+  restrictions require a joint trial. No fallback to other tools or accounts.

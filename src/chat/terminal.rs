@@ -25,6 +25,7 @@ pub(super) const KEYBOARD_UNVERIFIED: &str = "Viewing only. AgentPane can’t ve
 
 #[derive(Default)]
 pub(crate) struct Runtime {
+    pub(crate) conversations: Mutex<super::mobile::Conversations>,
     pub(crate) admission: Mutex<()>,
     pub(super) pending_commands: Mutex<HashSet<uuid::Uuid>>,
     pub(super) live: Mutex<HashMap<String, Arc<Live>>>,
