@@ -35,7 +35,12 @@ import platform.posix.*
 import kotlin.time.Clock
 import kotlin.time.Instant
 
-class IosPlatform : MobilePlatform() {
+class IosPlatform(host: IosInboxHost) : MobilePlatform() {
+    internal override val alerts = IosAlerts(host)
+    fun refreshAlerts() = alerts.start()
+    fun stopAlertRefresh() = alerts.stop()
+    fun backgroundRefresh(finished: (Boolean) -> Unit) = alerts.background(finished)
+    fun expireRefresh() = alerts.expire()
     internal override val scanner: Scanner = IosScanner(foreground)
     internal override val storage: SecureStorage = KeychainStorage()
     internal override val transport: PinnedTransport = PinnedTransport(::pinnedClient)

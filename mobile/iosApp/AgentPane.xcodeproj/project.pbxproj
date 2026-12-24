@@ -12,7 +12,7 @@
             knownRegions = (en, Base);
             mainGroup = A00000000000000000000003;
             productRefGroup = A00000000000000000000004;
-            targets = (A00000000000000000000005);
+            targets = (A00000000000000000000005, B00000000000000000000005);
         };
         A00000000000000000000002 = {
             isa = XCConfigurationList;
@@ -22,21 +22,21 @@
         };
         A00000000000000000000003 = {
             isa = PBXGroup;
-            children = (A00000000000000000000008, A00000000000000000000004);
+            children = (A00000000000000000000008, B00000000000000000000001, B00000000000000000000002, A00000000000000000000004);
             sourceTree = "<group>";
         };
         A00000000000000000000004 = {
             isa = PBXGroup;
             name = Products;
-            children = (A00000000000000000000009);
+            children = (A00000000000000000000009, B00000000000000000000003);
             sourceTree = "<group>";
         };
         A00000000000000000000005 = {
             isa = PBXNativeTarget;
             buildConfigurationList = A0000000000000000000000A;
-            buildPhases = (A0000000000000000000000B, A0000000000000000000000C);
+            buildPhases = (A0000000000000000000000B, A0000000000000000000000C, B00000000000000000000004);
             buildRules = ();
-            dependencies = ();
+            dependencies = (B0000000000000000000000A);
             name = AgentPane;
             productName = AgentPane;
             productReference = A00000000000000000000009;
@@ -83,7 +83,7 @@
         A0000000000000000000000C = {
             isa = PBXSourcesBuildPhase;
             buildActionMask = 2147483647;
-            files = (A0000000000000000000000F);
+            files = (A0000000000000000000000F, B0000000000000000000000C, B0000000000000000000000D);
             runOnlyForDeploymentPostprocessing = 0;
         };
         A0000000000000000000000D = {
@@ -117,6 +117,108 @@
             };
         };
         A0000000000000000000000F = { isa = PBXBuildFile; fileRef = A00000000000000000000008; };
+        B00000000000000000000001 = {
+            isa = PBXFileReference;
+            lastKnownFileType = sourcecode.swift;
+            path = AgentPane/BackgroundAlerts.swift;
+            sourceTree = "<group>";
+        };
+        B00000000000000000000002 = {
+            isa = PBXFileReference;
+            lastKnownFileType = sourcecode.swift;
+            path = AttentionWidget/AttentionWidget.swift;
+            sourceTree = "<group>";
+        };
+        B00000000000000000000003 = {
+            isa = PBXFileReference;
+            explicitFileType = "wrapper.app-extension";
+            path = AttentionWidget.appex;
+            sourceTree = BUILT_PRODUCTS_DIR;
+        };
+        B00000000000000000000004 = {
+            isa = PBXCopyFilesBuildPhase;
+            buildActionMask = 2147483647;
+            dstPath = "";
+            dstSubfolderSpec = 13;
+            files = (B0000000000000000000000F);
+            name = "Embed App Extensions";
+            runOnlyForDeploymentPostprocessing = 0;
+        };
+        B00000000000000000000005 = {
+            isa = PBXNativeTarget;
+            buildConfigurationList = B00000000000000000000006;
+            buildPhases = (B00000000000000000000007);
+            buildRules = ();
+            dependencies = ();
+            name = AttentionWidget;
+            productName = AttentionWidget;
+            productReference = B00000000000000000000003;
+            productType = "com.apple.product-type.app-extension";
+        };
+        B00000000000000000000006 = {
+            isa = XCConfigurationList;
+            buildConfigurations = (B00000000000000000000008, B00000000000000000000009);
+            defaultConfigurationIsVisible = 0;
+            defaultConfigurationName = Release;
+        };
+        B00000000000000000000007 = {
+            isa = PBXSourcesBuildPhase;
+            buildActionMask = 2147483647;
+            files = (B0000000000000000000000E);
+            runOnlyForDeploymentPostprocessing = 0;
+        };
+        B00000000000000000000008 = {
+            isa = XCBuildConfiguration;
+            name = Debug;
+            buildSettings = {
+                APPLICATION_EXTENSION_API_ONLY = YES;
+                INFOPLIST_FILE = AttentionWidget/Info.plist;
+                IPHONEOS_DEPLOYMENT_TARGET = 16.0;
+                LD_RUNPATH_SEARCH_PATHS = ("$(inherited)", "@executable_path/Frameworks", "@executable_path/../../Frameworks");
+                PRODUCT_BUNDLE_IDENTIFIER = app.agentpane.mobile.AttentionWidget;
+                PRODUCT_NAME = AttentionWidget;
+                SKIP_INSTALL = YES;
+                SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited) WIDGET_EXTENSION";
+                SWIFT_VERSION = 5.0;
+                TARGETED_DEVICE_FAMILY = 1;
+            };
+        };
+        B00000000000000000000009 = {
+            isa = XCBuildConfiguration;
+            name = Release;
+            buildSettings = {
+                APPLICATION_EXTENSION_API_ONLY = YES;
+                INFOPLIST_FILE = AttentionWidget/Info.plist;
+                IPHONEOS_DEPLOYMENT_TARGET = 16.0;
+                LD_RUNPATH_SEARCH_PATHS = ("$(inherited)", "@executable_path/Frameworks", "@executable_path/../../Frameworks");
+                PRODUCT_BUNDLE_IDENTIFIER = app.agentpane.mobile.AttentionWidget;
+                PRODUCT_NAME = AttentionWidget;
+                SKIP_INSTALL = YES;
+                SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited) WIDGET_EXTENSION";
+                SWIFT_VERSION = 5.0;
+                TARGETED_DEVICE_FAMILY = 1;
+            };
+        };
+        B0000000000000000000000A = {
+            isa = PBXTargetDependency;
+            target = B00000000000000000000005;
+            targetProxy = B0000000000000000000000B;
+        };
+        B0000000000000000000000B = {
+            isa = PBXContainerItemProxy;
+            containerPortal = A00000000000000000000001;
+            proxyType = 1;
+            remoteGlobalIDString = B00000000000000000000005;
+            remoteInfo = AttentionWidget;
+        };
+        B0000000000000000000000C = { isa = PBXBuildFile; fileRef = B00000000000000000000001; };
+        B0000000000000000000000D = { isa = PBXBuildFile; fileRef = B00000000000000000000002; };
+        B0000000000000000000000E = { isa = PBXBuildFile; fileRef = B00000000000000000000002; };
+        B0000000000000000000000F = {
+            isa = PBXBuildFile;
+            fileRef = B00000000000000000000003;
+            settings = { ATTRIBUTES = (RemoveHeadersOnCopy, ); };
+        };
     };
     rootObject = A00000000000000000000001;
 }

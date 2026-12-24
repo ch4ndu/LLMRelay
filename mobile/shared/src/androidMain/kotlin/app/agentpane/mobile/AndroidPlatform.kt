@@ -38,7 +38,8 @@ import okhttp3.Interceptor
 import okhttp3.Protocol
 import okhttp3.Response
 
-class AndroidPlatform(activity: Activity) : MobilePlatform() {
+class AndroidPlatform(activity: Activity, askForAlerts: () -> Unit) : MobilePlatform() {
+    internal override val alerts = AndroidAlerts(activity, askForAlerts)
     internal override val scanner: Scanner = AndroidScanner(activity, foreground)
     internal override val storage: SecureStorage = PhoneStorage(activity.applicationContext)
     internal override val transport: PinnedTransport = LanTransport(activity.applicationContext)

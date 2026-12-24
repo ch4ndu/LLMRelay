@@ -4,7 +4,8 @@ import SwiftUI
 @main
 struct AgentPaneApp: App {
     @Environment(\.scenePhase) private var phase
-    private let platform = IosPlatform()
+    @UIApplicationDelegateAdaptor(BackgroundAlerts.self) private var alerts
+    private var platform: IosPlatform { alerts.platform }
 
     var body: some Scene {
         WindowGroup {
@@ -12,9 +13,10 @@ struct AgentPaneApp: App {
                 .ignoresSafeArea(.keyboard)
                 .privacySensitive()
                 .opacity(phase == .active ? 1 : 0)
-                .onAppear { platform.setForeground(active: phase == .active) }
-                .onChange(of: phase) { state in
-                    platform.setForeground(active: state == .active)
+                .onAppear { alerts.setActive(phase == .active) }
+                .onChange(of: phase) { alerts.setActive($0 == .active) }
+                .onOpenURL { url in
+                    if url.absoluteString == "agentpane://inbox" { platform.openInbox() }
                 }
         }
     }
