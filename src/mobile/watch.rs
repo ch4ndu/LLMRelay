@@ -167,7 +167,7 @@ pub(super) fn output_page(
         after
     };
     let mut decoder = PlainTerminalText::default();
-    let mut line_start = after == 0;
+    let mut line_start = true;
     let mut prefix_gap = false;
     let page = transcript::read_history_page_with_prefix(
         root,
@@ -178,7 +178,14 @@ pub(super) fn output_page(
         |prefix| {
             // A control string can start many frames before the cursor.
             // Retain only decoder state and the last visible line boundary.
+            let mut previous = 0_u64;
             for (frame, _) in prefix {
+                if !frame.gap && previous.checked_add(1) != Some(frame.sequence) {
+                    decoder = PlainTerminalText::after_gap();
+                    line_start = false;
+                    prefix_gap = true;
+                }
+                previous = frame.sequence;
                 if frame.gap || !decoder.push_frame(frame, &mut |c| line_start = c == '\n') {
                     decoder = PlainTerminalText::after_gap();
                     line_start = false;
@@ -195,8 +202,10 @@ pub(super) fn output_page(
                 .all(|f| f.gap || (f.epoch == epoch && f.sequence > after)),
         Failure::Replaced
     );
-    let unknown_start = !line_start || !decoder.at_text_boundary();
-    let (text, omitted) = project_frames(decoder, &page.frames, unknown_start);
+    // Pending formatting and UTF-8 state travel with the decoder. Only
+    // visible text before the cursor can make the first line incomplete.
+    let unknown_start = decoder.take_pending_cr() || !line_start;
+    let (text, omitted) = project_frames(decoder, &page.frames, after, unknown_start);
     let gap = omitted || (prefix_gap && unknown_start) || (recent && after > 0);
     Ok(json!({"text":text,"gap":gap,"after":page.next_sequence,"more":page.has_more}))
 }
@@ -204,16 +213,21 @@ pub(super) fn output_page(
 pub(super) fn project_frames(
     mut decoder: PlainTerminalText,
     frames: &[crate::domain::TranscriptFrame],
+    after: u64,
     unknown_start: bool,
 ) -> (String, bool) {
     let mut omitted = false;
     let mut text = String::new();
-    for (index, chunk) in frames.split(|f| f.gap).enumerate() {
-        if index > 0 {
+    let chunks =
+        frames.chunk_by(|a, b| !a.gap && !b.gap && a.sequence.checked_add(1) == Some(b.sequence));
+    for (index, chunk) in chunks.enumerate() {
+        let discontinuity =
+            index > 0 || chunk[0].gap || after.checked_add(1) != Some(chunk[0].sequence);
+        if discontinuity {
             decoder = PlainTerminalText::after_gap();
             omitted = true;
         }
-        if chunk.is_empty() {
+        if chunk[0].gap {
             continue;
         }
         if chunk.iter().any(|frame| frame.data.len() > 65536) {
@@ -231,8 +245,8 @@ pub(super) fn project_frames(
         omitted |= !decoder.at_text_boundary();
         // Page edges can cut through a private value or an escape sequence.
         let mut lines = decoded.split_terminator('\n');
-        if unknown_start || index > 0 {
-            omitted |= lines.next().is_some();
+        if unknown_start || discontinuity {
+            omitted |= lines.next().is_some_and(|line| !line.is_empty());
         }
         if decoded.to_ascii_lowercase().contains("private key") {
             omitted = true;

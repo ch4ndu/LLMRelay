@@ -25,13 +25,14 @@ fn output_omits_terminal_controls_private_lines_gaps_and_partial_edges() {
     let (text, gap) = watch::project_frames(
         PlainTerminalText::default(),
         std::slice::from_ref(&frame),
+        0,
         true,
     );
     assert_eq!(text, "Building\n");
     assert!(gap);
     let missing = crate::domain::TranscriptFrame { gap: true, ..frame };
     assert_eq!(
-        watch::project_frames(PlainTerminalText::default(), &[missing], false),
+        watch::project_frames(PlainTerminalText::default(), &[missing], 0, false),
         (String::new(), true)
     );
 }
@@ -67,6 +68,24 @@ fn watch_resumes_at_confirmed_newlines_and_hides_split_values() -> Result<()> {
     let osc = sink.sequence()?;
     sink.append(b"hidden-title\x07\nDone\n")?;
     assert_eq!(resume(osc)?["text"], "Done\n");
+    sink.append(b"Ready\r")?;
+    let cr = sink.sequence()?;
+    sink.append(b"\nBuilding\r\n")?;
+    assert_eq!(
+        resume(cr)?,
+        json!({"after":cr+1,"text":"Building\n","gap":false,"more":false})
+    );
+    sink.append(b"Ready\n\x1b[3")?;
+    let formatting = sink.sequence()?;
+    sink.append(b"2mTesting\x1b[0m\n")?;
+    assert_eq!(
+        resume(formatting)?,
+        json!({"after":formatting+1,"text":"Testing\n","gap":false,"more":false})
+    );
+    sink.append(b"password=\x1b[3")?;
+    let private = sink.sequence()?;
+    sink.append(b"2msynthetic-value\x1b[0m\nFinished\n")?;
+    assert_eq!(resume(private)?["text"], "Finished\n");
     drop(sink);
     fs::remove_dir_all(root)?;
     Ok(())
@@ -109,22 +128,71 @@ fn watch_keeps_terminal_state_across_pages_and_recent_window() -> Result<()> {
 
 #[test]
 fn watch_withholds_unknown_control_after_retention_gap_until_terminated() -> Result<()> {
+    let (root, app, role, other) = server_test_application();
+    let directory = &app.paths.transcripts;
+    for (binding, lost, kept) in [
+        (
+            &role,
+            b"\x1b]0;".as_slice(),
+            b"hidden\nstill-hidden\n".as_slice(),
+        ),
+        (
+            &other,
+            b"\x1bP\xc3".as_slice(),
+            b"\x9c\nhidden-title\n".as_slice(),
+        ),
+    ] {
+        let session = &binding.session_id;
+        let epoch = &binding.transcript_epoch;
+        let sink = crate::transcript::TranscriptSink::create(directory, session, epoch)?;
+        sink.append(lost)?;
+        sink.append(kept)?;
+        sink.append(b"title\x1b\\\nBack\n")?;
+        let path = sink.path()?;
+        drop(sink);
+        let bytes = fs::read(&path)?;
+        let retained = bytes.splitn(2, |b| *b == b'\n').nth(1).unwrap();
+        fs::write(path, retained)?;
+        for after in [0, 1, 2] {
+            let page = watch::output_page(directory, session, epoch, after, false)?;
+            assert_eq!(page["text"], "Back\n");
+            assert_eq!(page["gap"], true);
+        }
+    }
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
+fn watch_skips_continuations_across_frames_after_a_missing_frame() -> Result<()> {
     let (root, app, role, _) = server_test_application();
     let directory = &app.paths.transcripts;
     let session = &role.session_id;
     let epoch = &role.transcript_epoch;
     let sink = crate::transcript::TranscriptSink::create(directory, session, epoch)?;
-    sink.append(b"\x1b]0;")?;
-    sink.append(b"hidden\nstill-hidden\n")?;
-    sink.append(b"title\x1b\\\nBack\n")?;
+    sink.append(b"Ready\n")?;
+    sink.append(b"\x1bP\xf0")?;
+    sink.append(b"\x9f\x98")?;
+    sink.append(b"\x9c\nhidden-title\n")?;
+    sink.append(b"\x1b\\\nBack\n")?;
     let path = sink.path()?;
     drop(sink);
     let bytes = fs::read(&path)?;
-    let retained = bytes.splitn(2, |b| *b == b'\n').nth(1).unwrap();
+    let mut records = bytes.split_inclusive(|b| *b == b'\n');
+    let mut retained = records.next().unwrap().to_vec();
+    records.next().unwrap();
+    for record in records {
+        retained.extend_from_slice(record);
+    }
     fs::write(path, retained)?;
-    for after in [0, 2] {
+    for after in 0..=4 {
         let page = watch::output_page(directory, session, epoch, after, false)?;
-        assert_eq!(page["text"], "Back\n");
+        let expected = if after == 0 {
+            "Ready\nBack\n"
+        } else {
+            "Back\n"
+        };
+        assert_eq!(page["text"], expected, "cursor {after}");
         assert_eq!(page["gap"], true);
     }
     fs::remove_dir_all(root)?;

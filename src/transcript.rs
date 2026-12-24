@@ -269,6 +269,7 @@ pub(crate) struct PlainTerminalText {
     state: PlainTextState,
     utf8_pending: Vec<u8>,
     previous_cr: bool,
+    skip_leading_continuations: bool,
 }
 
 impl PlainTerminalText {
@@ -277,8 +278,15 @@ impl PlainTerminalText {
     pub(crate) fn after_gap() -> Self {
         Self {
             state: PlainTextState::String,
+            skip_leading_continuations: true,
             ..Self::default()
         }
+    }
+
+    // Watch omits an unfinished first line. Let a paired LF reach that
+    // filter as an empty line when the preceding CR was on the prior page.
+    pub(crate) fn take_pending_cr(&mut self) -> bool {
+        std::mem::take(&mut self.previous_cr)
     }
 
     pub(crate) fn at_text_boundary(&self) -> bool {
@@ -307,12 +315,26 @@ impl PlainTerminalText {
     }
 
     fn push_bytes(&mut self, bytes: &[u8], out: &mut impl FnMut(char)) {
+        // A lost UTF-8 lead can make a continuation look like C1 ST (0x9c).
+        // The ambiguous run can span several retained frames.
+        let bytes = if self.skip_leading_continuations {
+            let Some(start) = bytes.iter().position(|b| !(0x80..=0xbf).contains(b)) else {
+                return;
+            };
+            self.skip_leading_continuations = false;
+            &bytes[start..]
+        } else {
+            bytes
+        };
         for byte in bytes {
             self.push_byte(*byte, out);
         }
     }
 
     fn push_text(&mut self, text: &str, out: &mut impl FnMut(char)) {
+        if !text.is_empty() {
+            self.skip_leading_continuations = false;
+        }
         self.finish(out);
         for character in text.chars() {
             self.push_character(character, out);
