@@ -16,7 +16,7 @@ internal val replyJson = Json(requestJson) {
     coerceInputValues = true
 }
 
-private fun checkId(value: String) {
+internal fun checkId(value: String) {
     require(value.isNotBlank() && value.encodeToByteArray().size <= 128 && value.none { it.isISOControl() })
 }
 

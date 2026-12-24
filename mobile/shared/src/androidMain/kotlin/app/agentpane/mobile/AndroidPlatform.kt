@@ -44,6 +44,10 @@ class AndroidPlatform(activity: Activity) : MobilePlatform() {
     internal override val transport: PinnedTransport = LanTransport(activity.applicationContext)
 }
 
+internal fun androidBackground(context: Context) = BackgroundReader(
+    PhoneStorage(context.applicationContext), LanTransport(context.applicationContext),
+)
+
 private const val KEY_ALIAS = "app.agentpane.mobile.phone.v1"
 private const val IV_BYTES = 12
 
@@ -132,10 +136,6 @@ private class LeafTrust(private val endpoint: Endpoint) : X509TrustManager {
     }
 }
 
-private val routes = setOf(
-    "/mobile/v1/pair", "/mobile/v1/claim", "/mobile/v1/queue",
-    "/mobile/v1/task", "/mobile/v1/action", "/mobile/v1/status"
-)
 private const val MAX_REPLY = 256L * 1024
 
 private class LanTransport(private val context: Context) : PinnedTransport {
@@ -178,7 +178,7 @@ private class LanTransport(private val context: Context) : PinnedTransport {
         val size = request.body?.contentLength() ?: 0L
         if (!url.isHttps || url.host != endpoint.address || url.port != endpoint.port ||
             url.username.isNotEmpty() || url.password.isNotEmpty() || url.query != null ||
-            url.fragment != null || url.encodedPath !in routes || request.method != "POST" ||
+            url.fragment != null || url.encodedPath !in mobilePaths || request.method != "POST" ||
             size !in 1L..16384L
         ) throw IOException("Invalid mobile request")
         requireLan(endpoint, null)

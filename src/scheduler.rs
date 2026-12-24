@@ -1974,7 +1974,11 @@ impl Scheduler {
         Ok(())
     }
 
-    fn release_claim(&self, plan: &DispatchPlan, reason: &str) -> Result<Option<DispatchPlan>> {
+    pub(crate) fn release_claim(
+        &self,
+        plan: &DispatchPlan,
+        reason: &str,
+    ) -> Result<Option<DispatchPlan>> {
         let mut connection = self.store.lock()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let now = Utc::now().to_rfc3339();
@@ -1995,7 +1999,13 @@ impl Scheduler {
             "SELECT EXISTS(SELECT 1 FROM task_access_grants WHERE attempt_id=?1)
              OR EXISTS(SELECT 1 FROM audit_events e JOIN operation_receipts r ON r.operation_id=e.operation_id
                 WHERE e.entity_kind='attempt' AND e.entity_id=?1 AND e.event_code='workspace.dispatch_intent'
-                  AND r.actor_key='human_control' AND r.operation_kind='human_command'
+                  AND ((r.actor_key='human_control' AND r.operation_kind='human_command')
+                    OR (r.operation_kind='mobile_companion' AND r.actor_key GLOB 'mobile-start:*'
+                      AND r.actor_key=json_extract(r.result_json,'$.detail.mobile.actor')
+                      AND json_extract(r.result_json,'$.detail.mobile.key.feature')='start'
+                      AND json_extract(r.result_json,'$.detail.mobile.key.target.task')=?2
+                      AND json_extract(r.result_json,'$.detail.mobile.marker.kind')='start'
+                      AND json_extract(r.result_json,'$.detail.start_id')=e.operation_id))
                   AND json_extract(r.result_json,'$.entity_id')=?2
                   AND json_extract(r.result_json,'$.state')='start_requested')",
             params![plan.attempt_id, plan.task_id],

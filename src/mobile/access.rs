@@ -19,6 +19,17 @@ pub(crate) enum Feature {
     Monitor,
     Guidance,
     Permission,
+    History,
+    Review,
+    Output,
+    Feedback,
+    Chat,
+    Draft,
+    Start,
+    Schedule,
+    Control,
+    Publish,
+    Merge,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -42,6 +53,10 @@ impl Config {
                 .iter()
                 .all(|id| projects.iter().any(|p| &p.project == id))
             && self.features.contains(&Feature::Monitor)
+            && self
+                .features
+                .iter()
+                .all(|feature| super::companion::AVAILABLE.contains(feature))
             && self.features.iter().collect::<HashSet<_>>().len() == self.features.len()
     }
 }
@@ -55,6 +70,8 @@ enum Admin {
     Approve { confirmed: bool, pending: String },
     Revoke { confirmed: bool, grant: String },
     Disable { confirmed: bool },
+    Deliveries {},
+    CheckOutcome { operation: String },
 }
 
 pub(super) fn identity(app: &Application) -> Identity {
@@ -309,6 +326,7 @@ struct Control {
 pub(crate) struct Runtime {
     control: Mutex<Control>,
     pub(super) access: Mutex<Access>,
+    pub(crate) jobs: super::receipts::Workers,
 }
 
 impl Runtime {
@@ -330,7 +348,8 @@ impl Runtime {
             tokio::task::spawn_blocking(move || {
                 let mut control = runtime.control.lock().unwrap_or_else(|e| e.into_inner());
                 control.started = false;
-                runtime.stop(&mut control)
+                runtime.stop(&mut control)?;
+                runtime.jobs.wait()
             })
             .await,
             Ok(Ok(()))
@@ -355,6 +374,23 @@ impl Runtime {
     // listener with the access lock held or read SQLite under that lock.
     pub(crate) fn admin(&self, app: &Application, body: Value) -> Result<Value> {
         let request: Admin = serde_json::from_value(body)?;
+        let lookup = match &request {
+            Admin::Deliveries {} => Some(None),
+            Admin::CheckOutcome { operation } => {
+                ensure!(super::summary::id(operation), Failure::Invalid);
+                Some(Some(operation.as_str()))
+            }
+            _ => None,
+        };
+        if let Some(operation) = lookup {
+            let started = self.control.lock().map_err(|_| Failure::Blocked)?.started;
+            ensure!(started && !app.is_draining(), Failure::Blocked);
+            let data = match operation {
+                Some(id) => super::receipts::readback(app, id)?,
+                None => super::delivery::readback(app, None)?,
+            };
+            return Ok(json!({"host":identity(app),"deliveries":data}));
+        }
         let mut control = self.control.lock().map_err(|_| Failure::Blocked)?;
         let host = identity(app);
         let mut offer = None;
@@ -421,6 +457,7 @@ impl Runtime {
         let projects = super::summary::projects(&*app.store.lock()?, None)?;
         let interfaces = transport::interfaces();
         let mut status = json!({"host":host,"enabled":false,"projects":projects,
+            "features":super::companion::AVAILABLE,
             "interfaces":interfaces.as_ref().ok().cloned().unwrap_or_default()});
         let mut access = self.access.lock().map_err(|_| Failure::Blocked)?;
         if let Some(enabled) = &mut access.enabled {

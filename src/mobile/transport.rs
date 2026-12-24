@@ -42,7 +42,7 @@ pub(crate) struct Operation {
     pub kind: Kind,
 }
 
-fn operation_uuid<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Uuid, D::Error> {
+pub(super) fn operation_uuid<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Uuid, D::Error> {
     use serde::de::Error;
 
     let value = String::deserialize(input)?;
@@ -759,6 +759,10 @@ fn dispatch(
             ensure!(request.valid_shape(), Failure::Invalid);
             (auth(request.grant)?, Input::Action(request.input))
         }
+        "companion" => {
+            let request = decode(app, bytes)?;
+            (auth(request.grant)?, Input::Companion(request.input))
+        }
         "status" => {
             let request = decode(app, bytes)?;
             (auth(request.grant)?, Input::Status(request.input))
@@ -766,12 +770,18 @@ fn dispatch(
         _ => return Err(Failure::Unsupported.into()),
     };
     drop(access);
-    let applied = matches!(&input, Input::Action(_));
+    let applied = matches!(
+        &input,
+        Input::Action(_) | Input::Companion(super::companion::Input::Write { .. })
+    );
     let value = match input {
         Input::Queue(query) => super::summary::queue(app, &scope, query)?,
         Input::Task(query) => super::summary::detail(app, &scope, query)?,
         Input::Action(action) => app.mobile_action(&scope, &action, peer)?,
         Input::Status(key) => super::actions::status(app, &scope, &key)?,
+        Input::Companion(input) => {
+            super::companion::dispatch(app, &scope, &|| peer.check(), input)?
+        }
     };
     finish_response(value, applied, || {
         peer.check()?;
@@ -799,6 +809,7 @@ enum Input {
     Task(super::summary::Detail),
     Action(Action),
     Status(Operation),
+    Companion(super::companion::Input),
 }
 
 #[cfg(test)]

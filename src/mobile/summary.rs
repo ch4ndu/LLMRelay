@@ -64,7 +64,7 @@ pub(crate) fn private(value: &str) -> bool {
             .any(|s| s.len() >= 32)
 }
 
-fn title(value: String) -> String {
+pub(super) fn title(value: String) -> String {
     if value.len() > 512
         || value.trim().is_empty()
         || value.chars().any(hidden)
@@ -103,7 +103,7 @@ pub(super) fn projects(db: &Connection, selected: Option<&[String]>) -> Result<V
 
 // The latest attempt and task sort order match the native queue. Never
 // substitute an older real attempt for a newer excluded probe.
-const TASKS: &str = "
+pub(super) const TASKS: &str = "
     FROM tasks t JOIN projects p ON p.id=t.project_id
     LEFT JOIN attempts a ON a.id=(SELECT id FROM attempts WHERE task_id=t.id
         ORDER BY created_at DESC,rowid DESC LIMIT 1)
@@ -331,16 +331,7 @@ pub(super) fn queue(app: &Application, scope: &Scope, query: Queue) -> Result<Va
         }
         total = total.checked_add(1).context(Failure::Blocked)?;
     }
-    let features = scope
-        .config
-        .features
-        .iter()
-        .map(|feature| match feature {
-            Feature::Monitor => "monitor".to_owned(),
-            Feature::Guidance => "guidance".to_owned(),
-            Feature::Permission => "permission".to_owned(),
-        })
-        .collect();
+    let features = serde_json::from_value(serde_json::to_value(&scope.config.features)?)?;
     Ok(serde_json::to_value(Page {
         features,
         projects,

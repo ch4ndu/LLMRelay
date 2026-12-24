@@ -69,3 +69,71 @@ impl Application {
         actions::status(self, scope, &action.key).map_err(|_| Failure::Unknown.into())
     }
 }
+
+impl crate::mobile::companion::Call<'_> {
+    pub(crate) fn command(
+        &self,
+        command: crate::domain::HumanCommand,
+        verify: impl Fn(&rusqlite::Transaction<'_>) -> Result<crate::workflow::mobile::Marker>,
+    ) -> Result<Value> {
+        use crate::domain::HumanCommand;
+        let intent = self.write()?;
+        (self.check_peer)()?;
+        drop(self.scope.authorize()?);
+        ensure!(!self.app.is_draining(), Failure::Blocked);
+        if matches!(
+            command,
+            HumanCommand::StartTask { .. }
+                | HumanCommand::Control { .. }
+                | HumanCommand::ResolveRecovery { .. }
+        ) {
+            ensure!(
+                matches!(
+                    self.app.supervisor.reconcile_inventory()?,
+                    crate::supervisor::ProcessInventory::Observed
+                ),
+                Failure::Blocked
+            );
+        }
+        let runtime = crate::trip::CapabilityRuntime::from_store(
+            &self.app.store,
+            self.app.hooks.clone(),
+            self.app.paths.role_socket.clone(),
+            self.app.executable.clone(),
+        );
+        let _intake = if matches!(command, HumanCommand::StartTask { .. }) {
+            let guard = self.app.intake_lock.lock().map_err(|_| Failure::Blocked)?;
+            ensure!(
+                self.app.dispatch_enabled() && !self.app.is_draining(),
+                Failure::Blocked
+            );
+            Some(guard)
+        } else {
+            None
+        };
+        crate::workflow::mobile::execute_companion(self, &command, &verify, &runtime).map_err(
+            |error| {
+                if error.is::<rusqlite::Error>() {
+                    Failure::Unknown.into()
+                } else {
+                    error
+                }
+            },
+        )?;
+        if let HumanCommand::ResolveRecovery {
+            session_id: Some(session),
+            recovery_id,
+            ..
+        } = command
+        {
+            self.app
+                .store
+                .preserve_proven_nondelivery_recovery_detail(&session, &recovery_id)
+                .map_err(|_| Failure::Unknown)?;
+        }
+        intent
+            .existing(self.app, self.scope)
+            .map_err(|_| Failure::Unknown)?
+            .ok_or_else(|| Failure::Unknown.into())
+    }
+}

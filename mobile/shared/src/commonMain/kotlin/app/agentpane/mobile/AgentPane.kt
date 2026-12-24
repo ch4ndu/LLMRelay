@@ -146,9 +146,12 @@ private fun Shell(state: MobileState, pairing: @Composable () -> Unit) {
                 ) {
                     state.error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
                     state.notice?.let { Text(it, color = MaterialTheme.colorScheme.tertiary) }
-                    if (state.unresolved.isNotEmpty() && endpoint != null && state.screen != Screen.MAC) {
+                    if (state.requests.isNotEmpty() && (endpoint == null || state.screen == Screen.MAC)) {
+                        CompanionReminders(state)
+                    }
+                    if ((state.unresolved.isNotEmpty() || state.requests.isNotEmpty()) && endpoint != null && state.screen != Screen.MAC) {
                         TextButton(onClick = { state.show(Screen.MAC) }, enabled = !state.busy) {
-                            Text("Check request status · ${state.unresolved.size}")
+                            Text("Check request status · ${state.unresolved.size + state.requests.size}")
                         }
                     }
                     when {
@@ -159,6 +162,11 @@ private fun Shell(state: MobileState, pairing: @Composable () -> Unit) {
                         }
                         state.screen == Screen.MAC -> {
                             Mac(state, endpoint)
+                            if (state.companionFeatures.isNotEmpty()) {
+                                Panel("Additional permissions") {
+                                    for (feature in state.companionFeatures) Caption(feature.label)
+                                }
+                            }
                             Reminders(state)
                         }
                         snapshot == null -> if (state.busy) Caption("Loading from the Mac…")

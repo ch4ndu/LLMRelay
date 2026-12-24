@@ -143,17 +143,16 @@ private struct MobilePanel: View {
             Divider()
             Text("Phone permissions").font(.headline)
             Label(MobileFeature.monitor.label, systemImage: "checkmark")
-            ForEach([MobileFeature.guidance, .permission], id: \.self) { feature in
+            ForEach(status.available.filter { $0 != .monitor }, id: \.self) { feature in
                 Toggle(feature.label, isOn: membership(feature, in: $features))
-            }
-            if features.contains(.guidance) || features.contains(.permission) {
-                Text("Guidance can use provider credits. Allowing a request can run a command on this Mac.")
-                    .foregroundColor(studio.muted)
+                if features.contains(feature), let warning = feature.warning {
+                    Text(verbatim: warning).foregroundColor(studio.muted)
+                }
             }
             if let network, status.interfaces.contains(network), let port = validPort, !projects.isEmpty {
                 let config = MobileConfig(interface: network.interface, address: network.address, port: port,
                                           projects: projects.sorted(),
-                                          features: MobileFeature.allCases.filter(features.contains).map(\.rawValue))
+                                          features: status.available.filter(features.contains).map(\.rawValue))
                 action(.enable(config), "Enable mobile access", "Start listening on \(network.address) port \(port) with these settings?")
             } else {
                 Text("Choose an address, a valid port and at least one project.").foregroundColor(studio.muted)
@@ -219,6 +218,9 @@ private struct MobilePanel: View {
         }
         ForEach(config.features.compactMap(MobileFeature.init(rawValue:)), id: \.self) { feature in
             Label(feature.label, systemImage: "checkmark")
+            if let warning = feature.warning {
+                Text(verbatim: warning).foregroundColor(studio.muted)
+            }
         }
     }
 

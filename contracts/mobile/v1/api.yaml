@@ -23,7 +23,7 @@ types:
   Offer: "{version:1, host:Identity, address:IPv4, port:1..65535, fingerprint:hex64, offer:Secret, expiresAt:ms}"
   Pending: "{exchange:Secret, comparison:6 decimal digits, expiresAt:ms}"
   Grant: "{grant:Id, credential:Secret, features:[Feature]}"
-  Feature: "monitor | guidance | permission (ignore unknown names)"
+  Feature: "monitor | guidance | permission | history | review | output | feedback | chat | draft | start | schedule | control | publish | merge (ignore unknown names)"
   Reply<T>: "{version:1, host:Identity, grant?:Id, data:T} (grant required for authenticated paths)"
   Failure: "{version:1, host:Identity, grant?:Id, error:Error}"
   Error: "EXPIRED | UNAUTHORIZED | UNSUPPORTED | REPLACED | UNKNOWN | REVOKED | PENDING | INVALID | BLOCKED | BUSY | CONFLICT"
@@ -35,6 +35,7 @@ routes:
   task: "{project:Id, task:Id} -> Detail"
   action: "Action -> Receipt"
   status: "Operation -> Receipt"
+  companion: "See companion.yaml for feature reads, writes and status."
 pairing: |
   Manual transfer and QR are the same Offer JSON (max 2048 bytes). Consume
   offer once. Match comparison on both screens. Only claim with the same
@@ -105,7 +106,8 @@ admin:
     on approval and current grant on revoke. Disable closes all access.
   request: "{kind:status} | {kind:enable, confirmed:true, config:Config} | {kind:enroll, confirmed:true} | {kind:approve, confirmed:true, pending:Id} | {kind:revoke, confirmed:true, grant:Id} | {kind:disable, confirmed:true}"
   Config: "{interface:string, address:IPv4, port:1..65535, projects:[Id], features:[Feature]}"
-  response: "{host:Identity, enabled:boolean, interfaces:[Interface], projects:[Project], config?:Config, offer?:Offer, pending?:Approval, device?:Device, error?:Error}"
+  response: "{host:Identity, enabled:boolean, features?:[Feature], interfaces:[Interface], projects:[Project], config?:Config, offer?:Offer, pending?:Approval, device?:Device, error?:Error}"
+  delivery: "See companion.yaml for native deliveries and checkoutcome readback."
   Interface: "{interface:string, address:IPv4}"
   Approval: "{pending:Id, device:string, comparison:6 decimal digits, expiresAt:ms}"
   Device: "{grant:Id, device:string, lastContact?:ms}"

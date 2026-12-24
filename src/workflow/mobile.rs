@@ -17,7 +17,10 @@ pub(super) struct Context<'a> {
     observe: &'a dyn Fn() -> Result<ProcessSnapshot>,
 }
 
-pub(super) fn receipt_error(context: Option<&Context<'_>>, error: anyhow::Error) -> anyhow::Error {
+pub(super) fn receipt_error(
+    context: Option<&Admission<'_>>,
+    error: anyhow::Error,
+) -> anyhow::Error {
     if context.is_some() && !error.is::<rusqlite::Error>() && !error.is::<serde_json::Error>() {
         Failure::Conflict.into()
     } else {
@@ -226,14 +229,17 @@ pub(crate) fn execute(
         actor: actions::actor(scope, &action.key.project, action.key.kind)?,
     };
     let command = context.command()?;
-    super::execute_transaction(&app.store, &command, None, None, Some(&context)).map_err(|error| {
-        // SQLite errors can include an ambiguous commit outcome.
-        if error.is::<rusqlite::Error>() {
-            Failure::Unknown.into()
-        } else {
-            error
-        }
-    })
+    let admission = Admission::Original(context);
+    super::execute_transaction(&app.store, &command, None, None, Some(&admission)).map_err(
+        |error| {
+            // SQLite errors can include an ambiguous commit outcome.
+            if error.is::<rusqlite::Error>() {
+                Failure::Unknown.into()
+            } else {
+                error
+            }
+        },
+    )
 }
 
 pub(crate) fn input_clear(db: &Connection, session: &str) -> Result<bool> {
@@ -268,4 +274,225 @@ pub(crate) fn progress(
         latest = Some((at, format!("report_{outcome}")));
     }
     Ok(latest)
+}
+
+use crate::mobile::{access::Feature, companion::Call, receipts::Intent};
+use serde::Serialize;
+
+#[derive(Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum Side {
+    Old,
+    New,
+}
+
+// Constructed from host records inside admission, never decoded from the wire.
+#[derive(Serialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub(crate) enum Marker {
+    Checked,
+    Start {
+        scope_hash: String,
+    },
+    Feedback {
+        attempt: String,
+        publication: String,
+        snapshot: String,
+        revision: String,
+        file: String,
+        hunk: String,
+        side: Side,
+        first: u64,
+        last: u64,
+    },
+}
+
+pub(crate) type Verify<'a> = dyn Fn(&Transaction<'_>) -> Result<Marker> + 'a;
+
+pub(super) enum Admission<'a> {
+    Original(Context<'a>),
+    Companion {
+        call: &'a Call<'a>,
+        intent: &'a Intent,
+        verify: &'a Verify<'a>,
+    },
+}
+
+pub(super) struct Binding<'a>(&'a Intent, Marker);
+
+impl Binding<'_> {
+    pub(super) fn bind(&self, result: &mut OperationResult) -> Result<()> {
+        self.0.bind(result, serde_json::to_value(&self.1)?)
+    }
+}
+
+impl Admission<'_> {
+    pub(super) fn actor(&self) -> &str {
+        match self {
+            Self::Original(context) => &context.actor,
+            Self::Companion { intent, .. } => &intent.actor,
+        }
+    }
+
+    pub(super) fn actor_id(&self) -> String {
+        match self {
+            Self::Original(context) => context.actor_id(),
+            Self::Companion { call, .. } => format!("mobile:{}", call.scope.grant),
+        }
+    }
+
+    pub(super) fn kind(&self) -> &'static str {
+        match self {
+            Self::Original(_) => "human_command",
+            Self::Companion { .. } => crate::mobile::receipts::KIND,
+        }
+    }
+
+    pub(super) fn hash(&self) -> Result<String> {
+        match self {
+            Self::Original(context) => crate::store::json_hash(context.action),
+            Self::Companion { intent, .. } => Ok(intent.hash.clone()),
+        }
+    }
+
+    pub(super) fn admit(
+        &self,
+        tx: &Transaction<'_>,
+        command: &HumanCommand,
+    ) -> Result<(RwLockReadGuard<'_, bool>, Option<Binding<'_>>)> {
+        match self {
+            Self::Original(context) => Ok((context.admit(tx, command)?, None)),
+            Self::Companion {
+                call,
+                intent,
+                verify,
+            } => {
+                (call.check_peer)()?;
+                let grant = intent.admit(call.app, call.scope, tx)?;
+                validate(tx, intent, command)?;
+                let marker = verify(tx)?;
+                match (command, &marker) {
+                    (
+                        HumanCommand::AddTaskComment { .. },
+                        Marker::Feedback {
+                            attempt,
+                            publication,
+                            snapshot,
+                            revision,
+                            file,
+                            hunk,
+                            first,
+                            last,
+                            ..
+                        },
+                    ) => ensure!(
+                        *first > 0
+                            && last >= first
+                            && [attempt, publication, snapshot, revision, file, hunk]
+                                .iter()
+                                .all(|id| summary::id(id)),
+                        Failure::Invalid
+                    ),
+                    (
+                        HumanCommand::StartTask {
+                            task_id,
+                            expected_version,
+                            ..
+                        },
+                        Marker::Start { scope_hash },
+                    ) => {
+                        let next = expected_version.checked_add(1).context(Failure::Invalid)?;
+                        ensure!(
+                            call.app.dispatch_enabled()
+                                && *scope_hash
+                                    == super::task_access::start_scope_hash(tx, task_id, next)?,
+                            Failure::Replaced
+                        );
+                    }
+                    (HumanCommand::StartTask { .. } | HumanCommand::AddTaskComment { .. }, _) => {
+                        return Err(Failure::Invalid.into())
+                    }
+                    (_, Marker::Checked) => (),
+                    _ => return Err(Failure::Invalid.into()),
+                }
+                Ok((grant, Some(Binding(intent, marker))))
+            }
+        }
+    }
+}
+
+fn validate(db: &Connection, intent: &Intent, command: &HumanCommand) -> Result<()> {
+    let key = &intent.key;
+    ensure!(command.operation_id() == intent.id, Failure::Invalid);
+    let project = |id: &str| key.target.task().is_none() && id == key.project;
+    let task = |id: &str, version: i64| key.target.task() == Some(id) && version == intent.version;
+    let allowed = match (key.feature, command) {
+        (Feature::Feedback, HumanCommand::AddTaskComment { task_id, body, .. }) =>
+            task(task_id, intent.version) && summary::text(body),
+        (Feature::Draft, HumanCommand::CreateDraftFromRecipe { project_id, .. }) => project(project_id),
+        (Feature::Draft, HumanCommand::UpdateTask { task_id, expected_version, role_overrides, .. }) =>
+            task(task_id, *expected_version) && role_overrides.is_null()
+                && db.query_row("SELECT lifecycle='backlog' FROM tasks WHERE id=?1", [task_id], |r| r.get::<_,bool>(0))?,
+        (Feature::Start, HumanCommand::StartTask { task_id, expected_version, .. }) =>
+            task(task_id, *expected_version) && super::task_workspace_mode(db, task_id)? == crate::domain::WorkspaceMode::IsolatedWorktree,
+        (Feature::Schedule, HumanCommand::UpsertRecipeSchedule { project_id, schedule_id: None, expected_version: None, .. }) =>
+            project(project_id),
+        (Feature::Schedule, HumanCommand::UpsertRecipeSchedule { project_id, schedule_id: Some(schedule_id), expected_version: Some(expected_version), .. }
+            | HumanCommand::PauseRecipeSchedule { project_id, schedule_id, expected_version, .. }
+            | HumanCommand::ResumeRecipeSchedule { project_id, schedule_id, expected_version, .. }) =>
+            project(project_id) && db.query_row("SELECT EXISTS(SELECT 1 FROM recipe_schedules
+                WHERE project_id=?1 AND id=?2 AND version=?3 AND mode='create_draft'
+                AND archived_at IS NULL AND active_authorization_id IS NULL)",
+                params![project_id,schedule_id,expected_version], |r| r.get::<_,bool>(0))?,
+        (Feature::Control, HumanCommand::SetQueuePaused { project_id, expected_version, .. }) =>
+            project(project_id) && *expected_version == intent.project_version,
+        (Feature::Control, HumanCommand::Control { task_id, expected_version, action, payload, .. }) =>
+            task(task_id, *expected_version) && matches!(action.as_str(), "pause_after_role" | "continue")
+            && payload == &json!({}) && db.query_row("SELECT EXISTS(SELECT 1 FROM tasks t JOIN attempts a
+                ON a.id=(SELECT id FROM attempts WHERE task_id=t.id ORDER BY created_at DESC,rowid DESC LIMIT 1)
+                WHERE t.id=?1 AND t.lifecycle='in_progress'
+                AND (?2='pause_after_role' OR (t.attention='paused' AND a.status='held'))
+                AND NOT EXISTS(SELECT 1 FROM recovery_records WHERE attempt_id=a.id AND state='attention_required'))",
+                params![task_id,action], |r| r.get::<_,bool>(0))?,
+        (Feature::Control, HumanCommand::ResolveRecovery { task_id, expected_version, attempt_id, recovery_id,
+            session_id: Some(session), decision, .. }) =>
+            task(task_id, *expected_version) && decision == "confirm_quiescent"
+            && db.query_row("SELECT EXISTS(SELECT 1 FROM recovery_records r JOIN sessions s ON s.id=r.session_id
+                JOIN role_generations g ON g.id=s.role_generation_id AND g.attempt_id=r.attempt_id
+                WHERE r.id=?1 AND r.session_id=?2 AND r.attempt_id=?3 AND s.validation_cell IS NULL
+                AND r.attempt_id=(SELECT id FROM attempts WHERE task_id=?4 ORDER BY created_at DESC,rowid DESC LIMIT 1)
+                AND r.state='attention_required' AND COALESCE(json_extract(r.detail_json,'$.kind'),'prior_boot_process')='prior_boot_process'
+                AND NOT EXISTS(SELECT 1 FROM task_ends WHERE task_id=?4))",
+                params![recovery_id,session,attempt_id,task_id], |r| r.get::<_,bool>(0))?,
+        _ => false,
+    };
+    ensure!(allowed, Failure::Unauthorized);
+    Ok(())
+}
+
+pub(crate) fn execute_companion(
+    call: &Call<'_>,
+    command: &HumanCommand,
+    verify: &Verify<'_>,
+    runtime: &crate::trip::CapabilityRuntime,
+) -> Result<OperationResult> {
+    let intent = call.write()?;
+    // Refuse unrelated subjects before workflow preflight (including process inventory).
+    {
+        let db = call.app.store.lock()?;
+        let _grant = intent.admit(call.app, call.scope, &db)?;
+        validate(&db, intent, command)?;
+    }
+    let admission = Admission::Companion {
+        call,
+        intent,
+        verify,
+    };
+    super::execute_transaction(
+        &call.app.store,
+        command,
+        Some(runtime),
+        Some(&call.app.paths.artifacts),
+        Some(&admission),
+    )
 }

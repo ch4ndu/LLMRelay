@@ -63,7 +63,7 @@ internal fun Receipt.confirmedFor(key: Operation): Boolean {
 
 internal fun PhoneState.reconciled(item: Unresolved, receipt: Receipt): PhoneState? {
     if (!item.belongsTo(pairing) || item !in unresolved || !receipt.confirmedFor(item.key)) return null
-    return PhoneState(pairing, unresolved - item)
+    return copy(unresolved = unresolved - item)
 }
 
 internal fun Receipt.statusLabel(confirmed: Boolean): String = when {
@@ -99,9 +99,9 @@ internal suspend fun dispatchOnce(
     return null
 }
 
-private class Rejected(val failure: Failure) : Exception()
+internal class Rejected(val failure: Failure) : Exception()
 private class StorageFailure : Exception()
-private fun <T : Any> Reply<T>.value(): T = data ?: throw Rejected(error ?: Failure.UNKNOWN)
+internal fun <T : Any> Reply<T>.value(): T = data ?: throw Rejected(error ?: Failure.UNKNOWN)
 
 internal class MobileState(private val platform: MobilePlatform) {
     private var phone by mutableStateOf<PhoneState?>(null)
@@ -113,6 +113,82 @@ internal class MobileState(private val platform: MobilePlatform) {
     private var last by mutableStateOf<Snapshot?>(null)
     private var pendingRead: ReadTicket? = null
     private var connected by mutableStateOf(false)
+    private var route by mutableStateOf<CompanionRoute?>(null)
+    private var companionIndex = 0
+    internal val inboxTap get() = platform.inboxTap
+
+    internal val stored get() = checkNotNull(phone)
+    internal val alerts get() = platform.alerts
+    val requests get() = phone?.requests.orEmpty()
+    val companionFeatures: Set<CompanionFeature>
+        get() = CompanionFeature.supported(snapshot?.page?.features.orEmpty()) intersect
+            CompanionFeature.supported(phone?.pairing?.grant?.features.orEmpty())
+
+    val binding: CompanionBinding?
+        get() {
+            val current = route ?: return null
+            val pair = phone?.pairing ?: return null
+            val data = snapshot ?: return null
+            if (!platform.foreground.value || data.page.projects.none { it.project == current.project }) return null
+            val granted = current.destination.features intersect companionFeatures
+            val allowed = if (online) granted else granted intersect setOf(CompanionFeature.DRAFT)
+            if (allowed.isEmpty()) return null
+            return CompanionBinding(pair.host, pair.grant.grant, pair.endpoint, current, revision, allowed)
+        }
+
+    internal fun localIdea(project: ProjectId): String? {
+        val pair = phone?.pairing ?: return null
+        if (!platform.foreground.value || CompanionFeature.DRAFT !in CompanionFeature.supported(pair.grant.features)) return null
+        return stored.records.singleOrNull { it.kind == RecordKind.IDEA && it.instance == pair.host.instance &&
+            it.project == project && it.grant == pair.grant.grant }?.value
+    }
+
+    internal fun updateRecord(expected: CompanionBinding, kind: RecordKind, value: String?, saved: () -> Unit): Boolean {
+        val pair = phone?.pairing ?: return false
+        if (busy || session == null || !platform.foreground.value || kind.feature !in expected.features ||
+            expected.host != pair.host || expected.grant != pair.grant.grant || expected.endpoint != pair.endpoint ||
+            expected.route != route || expected.epoch != revision || (kind != RecordKind.IDEA && binding != expected)) return false
+        runOnce {
+            val previous = stored
+            val kept = previous.records.filterNot {
+                it.instance == expected.host.instance && it.project == expected.route.project && it.kind == kind
+            }
+            val records = if (value == null) kept else kept + PrivateRecord(
+                kind, expected.host.instance, expected.route.project, expected.grant, value,
+            )
+            require(records.size <= 192 && records.sumOf { it.value.encodeToByteArray().size } <= 256 * 1024)
+            save(previous.copy(records = records))
+            if (platform.foreground.value && expected.epoch == revision) saved()
+        }
+        return true
+    }
+
+    fun open(next: CompanionRoute) {
+        val data = snapshot ?: return
+        val localDraft = next.destination == Destination.DELEGATION && CompanionFeature.DRAFT in companionFeatures
+        if (!platform.foreground.value || (!online && !localDraft) || busy || data.page.projects.none { it.project == next.project } ||
+            companionFeatures.none { it in next.destination.features }) return
+        route = next
+        revision++
+        notice = null
+        error = null
+    }
+
+    fun closeCompanion() {
+        if (busy || route == null) return
+        route = null
+        revision++
+    }
+
+    internal fun perform(expected: CompanionBinding, block: suspend (CompanionClient) -> Unit): Boolean {
+        if (!online || busy || session == null || binding != expected) return false
+        runOnce {
+            withMac { client, _ ->
+                if (binding == expected) block(CompanionClient(client))
+            }
+        }
+        return true
+    }
 
     var screen by mutableStateOf(Screen.QUEUE)
         private set
@@ -175,15 +251,17 @@ internal class MobileState(private val platform: MobilePlatform) {
         enrollment = null
         screen = Screen.QUEUE
         notice = message
-        phone = PhoneState(pair, unresolved)
+        route = null
+        phone = (phone ?: PhoneState()).copy(pairing = pair)
         invalidate()
     }
 
-    private suspend fun save(next: PhoneState) {
+    internal suspend fun save(next: PhoneState, previous: PhoneState = stored) {
         // A lifecycle cancellation must not split a secure write from the next foreground load.
         try {
-            withContext(NonCancellable) { checkNotNull(platform.storage).save(next) }
-            phone = next
+            withContext(NonCancellable) {
+                phone = checkNotNull(platform.storage).replace(previous, next)
+            }
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: Exception) {
@@ -194,7 +272,7 @@ internal class MobileState(private val platform: MobilePlatform) {
 
     private suspend fun load() {
         val stored = try {
-            checkNotNull(platform.storage).load()
+            checkNotNull(platform.storage).snapshot()
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: Exception) {
@@ -206,7 +284,7 @@ internal class MobileState(private val platform: MobilePlatform) {
     internal fun restore(stored: PhoneState) {
         val old = phone?.pairing
         val pair = stored.pairing
-        if (old?.host != pair?.host || old?.grant?.grant != pair?.grant?.grant || old?.endpoint != pair?.endpoint) {
+        if (!old.sameBinding(pair)) {
             reset(pair, null)
         }
         phone = stored
@@ -247,8 +325,10 @@ internal class MobileState(private val platform: MobilePlatform) {
         try {
             block(client, pair)
         } catch (failure: Rejected) {
+            val previous = stored
             val revoked = applyRevocation(pair, failure.failure) ?: throw failure
-            save(revoked)
+            save(revoked, previous)
+            alerts?.clear()
         } finally {
             client.close()
         }
@@ -256,6 +336,7 @@ internal class MobileState(private val platform: MobilePlatform) {
 
     internal fun applyRevocation(pair: Pairing, failure: Failure): PhoneState? {
         if (failure != Failure.REVOKED || pair !== phone?.pairing) return null
+        phone = stored.disconnected()
         reset(null, "The Mac revoked access. Pair again to reconnect.")
         return checkNotNull(phone)
     }
@@ -275,6 +356,50 @@ internal class MobileState(private val platform: MobilePlatform) {
                 lookup(client, key)
             }
             read(client, pair)
+            val pending = requests.filter { it.unresolved && it.belongsTo(pair) &&
+                it.key.feature in companionFeatures && pageHasProject(it.key.project) }
+            if (pending.isNotEmpty()) {
+                val item = pending[companionIndex % pending.size]
+                companionIndex = (companionIndex + 1) % pending.size
+                recordCompanion(item, CompanionClient(client).status(item.key))
+            }
+        }
+    }
+
+    private fun pageHasProject(project: ProjectId) = snapshot?.page?.projects?.any { it.project == project } == true
+
+    internal suspend fun reserve(item: SavedOperation) {
+        require(item.belongsTo(stored.pairing) && requests.none { it.belongsTo(stored.pairing) && it.unresolved })
+        require(requests.size < 128)
+        save(stored.copy(requests = requests + item))
+        notice = "Result unknown. Check request status before trying again."
+    }
+
+    internal suspend fun recordCompanion(item: SavedOperation, receipt: CompanionReceipt) {
+        currentCoroutineContext().ensureActive()
+        if (!platform.foreground.value || !item.belongsTo(stored.pairing) || !item.unresolved ||
+            item !in requests || receipt.key != item.key) return
+        val next = item.copy(state = receipt.state, entity = receipt.entity)
+        if (next != item) save(stored.copy(requests = requests.map { if (it == item) next else it }))
+        notice = next.label()
+    }
+
+    fun check(item: SavedOperation) = runOnce {
+        if (item in requests && item.unresolved && item.belongsTo(stored.pairing)) {
+            withMac { client, _ -> recordCompanion(item, CompanionClient(client).status(item.key)) }
+        }
+    }
+
+    fun reconciledOnMac(item: SavedOperation) = runOnce {
+        if (item in requests && item.state == Outcome.UNCERTAIN && item.belongsTo(stored.pairing)) {
+            save(stored.copy(requests = requests - item))
+            notice = "Removed the local reminder. No request was sent."
+        }
+    }
+
+    fun acknowledge(item: SavedOperation) = runOnce {
+        if (item in requests && (!item.unresolved || !item.belongsTo(stored.pairing))) {
+            save(stored.copy(requests = requests - item))
         }
     }
 
@@ -286,6 +411,7 @@ internal class MobileState(private val platform: MobilePlatform) {
         val page = client.queue(QueueInput(selection.offset, 25, selection.needs)).value()
         val features = Feature.supported(page.features) intersect Feature.supported(pair.grant.features)
         if (last?.features?.any { it !in features } == true ||
+            companionFeatures.any { it !in CompanionFeature.supported(page.features) } ||
             selection.task != null && page.projects.none { it.project == selection.task.project }
         ) {
             throw Rejected(Failure.REPLACED)
@@ -313,6 +439,7 @@ internal class MobileState(private val platform: MobilePlatform) {
 
     fun show(target: Screen, task: TaskInput? = selected.task, offset: Int = selected.offset) {
         if (busy) return
+        closeCompanion()
         val next = when (target) {
             Screen.QUEUE, Screen.NEEDS -> Selection(target == Screen.NEEDS, offset)
             Screen.MAC -> selected.copy(task = null)
@@ -330,13 +457,21 @@ internal class MobileState(private val platform: MobilePlatform) {
         }
     }
 
+    fun renewPairing() = runOnce {
+        val baselines = stored.records.filter { it.kind == RecordKind.BASELINE }
+        save(stored.disconnected().copy(records = baselines))
+        reset(null, "Pair again with the same Mac to review missed activity. Check earlier requests on the Mac.")
+        alerts?.clear()
+    }
+
     fun forget() = runOnce {
-        save(PhoneState(null, unresolved))
+        save(stored.disconnected())
         reset(null, "Forgot the Mac on this phone. Revoke this phone in Mobile access on the Mac.")
+        alerts?.clear()
     }
 
     fun acknowledge(item: Unresolved) = runOnce {
-        save(PhoneState(phone?.pairing, unresolved - item))
+        save(stored.copy(unresolved = unresolved - item))
         notice = "Removed the local reminder. This does not change the request on the Mac."
     }
 
@@ -393,7 +528,7 @@ internal class MobileState(private val platform: MobilePlatform) {
             enrollment = null
             val pair = Pairing(offer.endpoint, offer.host, reply.value())
             notice = "If pairing did not finish, revoke this phone on the Mac and pair again."
-            save(PhoneState(pair, unresolved))
+            save(stored.copy(pairing = pair))
             reset(pair, null)
         } finally {
             client.close()
@@ -441,7 +576,7 @@ internal class MobileState(private val platform: MobilePlatform) {
                 val item = Unresolved(pair.host, pair.grant.grant, action.key)
                 val result = dispatchOnce(
                     item,
-                    persist = { save(PhoneState(pair, unresolved + it)) },
+                    persist = { save(stored.copy(unresolved = unresolved + it)) },
                     stillCurrent = { online && review.epoch == revision },
                     send = {
                         invalidate()
@@ -456,7 +591,7 @@ internal class MobileState(private val platform: MobilePlatform) {
                         val reason = checkNotNull(result.error)
                         val refused = reason in setOf(Failure.REPLACED, Failure.INVALID, Failure.UNSUPPORTED)
                         if (refused && result.grant == pair.grant.grant) {
-                            save(PhoneState(pair, unresolved - item))
+                            save(stored.copy(unresolved = unresolved - item))
                             notice = "Request refused. ${reason.explanation()}"
                         }
                         throw Rejected(reason)

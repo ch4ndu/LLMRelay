@@ -41,6 +41,8 @@ class IosPlatform : MobilePlatform() {
     internal override val transport: PinnedTransport = PinnedTransport(::pinnedClient)
 }
 
+internal fun iosBackground() = BackgroundReader(KeychainStorage(), PinnedTransport(::pinnedClient))
+
 private fun pinnedClient(endpoint: Endpoint): HttpClient {
     val selected = MutableStateFlow<WifiRoute?>(null)
     val trustQueue = dispatch_queue_create("app.agentpane.mobile.trust", null)
@@ -201,8 +203,6 @@ private fun Endpoint.usesNoProxy(): Boolean {
     }
 }
 
-private val mobilePaths = setOf("pair", "claim", "queue", "task", "action", "status")
-    .mapTo(mutableSetOf()) { "/mobile/v1/$it" }
 
 private fun Endpoint.authenticates(trust: SecTrustRef): Boolean {
     val leaf = SecTrustGetCertificateAtIndex(trust, 0) ?: return false

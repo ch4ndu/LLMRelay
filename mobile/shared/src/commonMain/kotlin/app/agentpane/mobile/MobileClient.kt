@@ -11,6 +11,11 @@ import kotlin.time.Clock
 import kotlinx.io.readByteArray
 import kotlinx.serialization.encodeToString
 
+internal val mobilePaths = setOf(
+    "/mobile/v1/pair", "/mobile/v1/claim", "/mobile/v1/queue", "/mobile/v1/task",
+    "/mobile/v1/action", "/mobile/v1/status", "/mobile/v1/companion",
+)
+
 internal fun parseOffer(raw: String, now: Long = Clock.System.now().toEpochMilliseconds()): Offer {
     require(raw.length <= 2048 && raw.encodeToByteArray().size <= 2048)
     return requestJson.decodeFromString<Offer>(raw).also { require(it.expiresAt > now) }
@@ -72,6 +77,14 @@ internal class MobileClient(
     suspend fun status(key: Operation): Reply<Receipt> {
         requireNotNull(grant)
         return post<Operation, Receipt>("status", key).also { require(it.data == null || it.data.key == key) }
+    }
+
+    fun fits(input: CompanionInput) = encode(input).size <= 16 * 1024
+
+    suspend fun companion(input: CompanionInput): Reply<kotlinx.serialization.json.JsonObject> {
+        requireFeature(Feature.MONITOR)
+        require(input.permission() in CompanionFeature.supported(requireNotNull(grant).features))
+        return post("companion", input)
     }
 
     private fun requireFeature(feature: Feature) {

@@ -1,0 +1,130 @@
+package app.agentpane.mobile
+
+import kotlin.uuid.Uuid
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.decodeFromJsonElement
+import kotlinx.serialization.json.encodeToJsonElement
+import kotlinx.serialization.json.jsonObject
+
+internal inline fun <reified T> companionBody(feature: CompanionFeature, payload: T) =
+    CompanionBody(feature, requestJson.encodeToJsonElement(payload).jsonObject)
+
+internal class CompanionClient(private val client: MobileClient) {
+    suspend fun read(project: ProjectId, target: CompanionTarget, body: CompanionBody): Projection<JsonObject> {
+        val response = client.companion(CompanionInput(Mode.READ, project, target, body)).value()
+        val projection = replyJson.decodeFromJsonElement<Projection<JsonObject>>(response)
+        require(projection.project == project && projection.target == target && projection.feature == body.feature)
+        return projection
+    }
+
+    suspend fun status(key: CompanionKey): CompanionReceipt {
+        val response = client.companion(CompanionInput(Mode.STATUS, key = key))
+        if (response.error in setOf(Failure.UNKNOWN, Failure.REPLACED, Failure.BLOCKED, Failure.EXPIRED)) {
+            return CompanionReceipt(key, Outcome.UNCERTAIN)
+        }
+        return receipt(response.value(), key)
+    }
+
+    private fun receipt(value: JsonObject, key: CompanionKey) =
+        replyJson.decodeFromJsonElement<CompanionReceipt>(value).also { require(it.key == key) }
+
+    suspend fun send(
+        input: CompanionInput,
+        persist: suspend () -> Unit,
+        current: () -> Boolean,
+    ): CompanionReceipt? {
+        val key = checkNotNull(input.key)
+        require(input.mode == Mode.WRITE)
+        if (!client.fits(input)) throw Rejected(Failure.INVALID)
+        persist()
+        currentCoroutineContext().ensureActive()
+        if (!current()) return null
+        try {
+            val reply = client.companion(input)
+            if (reply.grant != null && reply.error in setOf(Failure.REPLACED, Failure.INVALID, Failure.UNSUPPORTED)) {
+                return CompanionReceipt(key, Outcome.REFUSED)
+            }
+            if (reply.error == Failure.REVOKED) throw Rejected(Failure.REVOKED)
+            reply.data?.let { return receipt(it, key) }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (revoked: Rejected) {
+            throw revoked
+        } catch (_: Exception) {
+            // A lost or malformed response can follow a successful commit.
+        }
+        currentCoroutineContext().ensureActive()
+        return if (current()) status(key) else null
+    }
+}
+
+// Native background work and recreated activities can own different storage
+// objects. Compare the persisted generation before replacing the entire record.
+private val phoneLock = Mutex()
+
+internal suspend fun SecureStorage.snapshot() = phoneLock.withLock { load() }
+
+internal suspend fun SecureStorage.replace(previous: PhoneState, next: PhoneState): PhoneState =
+    withContext(NonCancellable) {
+        phoneLock.withLock {
+            val stored = load()
+            check(stored.stamp == previous.stamp && stored.pairing.sameBinding(previous.pairing))
+            val updated = next.copy(stamp = Uuid.random().toString())
+            save(updated)
+            updated
+        }
+    }
+
+internal fun Pairing?.sameBinding(other: Pairing?): Boolean {
+    if (this == null || other == null) return this == null && other == null
+    return host == other.host && endpoint == other.endpoint && grant.grant == other.grant.grant &&
+        grant.credential == other.grant.credential && grant.features == other.grant.features
+}
+
+internal class BackgroundReader(private val storage: SecureStorage, private val transport: PinnedTransport) {
+    private fun PhoneState.subscriptions(): List<AlertSubscription> {
+        val pair = pairing ?: return emptyList()
+        if (CompanionFeature.HISTORY !in CompanionFeature.supported(pair.grant.features)) return emptyList()
+        return records.filter {
+            it.kind == RecordKind.ALERTS && it.instance == pair.host.instance && it.grant == pair.grant.grant
+        }.map { AlertSubscription(pair.host, pair.grant.grant, it.project, it.value) }
+    }
+
+    suspend fun subscriptions(): List<AlertSubscription> = storage.snapshot().subscriptions()
+
+    suspend fun history(subscription: AlertSubscription, payload: JsonObject): Projection<JsonObject> {
+        val before = storage.snapshot()
+        val pair = checkNotNull(before.pairing)
+        require(subscription in before.subscriptions())
+        val project = subscription.project
+        val client = MobileClient(transport, pair.endpoint, pair.host, pair.grant)
+        try {
+            val result = CompanionClient(client).read(project, CompanionTarget.Project, CompanionBody(CompanionFeature.HISTORY, payload))
+            currentCoroutineContext().ensureActive()
+            val latest = storage.snapshot()
+            check(before.stamp == latest.stamp && pair.sameBinding(latest.pairing))
+            return result
+        } catch (failure: Rejected) {
+            if (failure.failure == Failure.REVOKED) {
+                withContext(NonCancellable) {
+                    phoneLock.withLock {
+                        val latest = storage.load()
+                        if (pair.sameBinding(latest.pairing)) {
+                            storage.save(latest.disconnected().copy(stamp = Uuid.random().toString()))
+                        }
+                    }
+                }
+            }
+            throw failure
+        } finally {
+            client.close()
+        }
+    }
+}

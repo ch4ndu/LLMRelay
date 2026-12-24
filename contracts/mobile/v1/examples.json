@@ -1,4 +1,12 @@
 {
+  "companionStatus": {
+    "version": 1, "host": {"instance":"mac","boot":"boot-1"}, "grant": "phone",
+    "input": {"mode":"status","key":{"operation":"43ed91db-59a6-429f-805e-60660d35bcfe","project":"project","target":{"kind":"project"},"feature":"chat"}}
+  },
+  "companionPending": {
+    "version": 1, "host": {"instance":"mac","boot":"boot-1"}, "grant": "phone",
+    "data": {"key":{"operation":"43ed91db-59a6-429f-805e-60660d35bcfe","project":"project","target":{"kind":"project"},"feature":"chat"},"state":"PENDING"}
+  },
   "success": {
     "version": 1,
     "host": {"instance": "mac", "boot": "boot-1"},

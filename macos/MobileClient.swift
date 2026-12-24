@@ -2,13 +2,44 @@ import CoreImage
 import Foundation
 
 enum MobileFeature: String, CaseIterable {
-    case monitor, guidance, permission
+    case monitor, guidance, permission, history, review, output, feedback, chat
+    case draft, start, schedule, control, publish, merge
 
     var label: String {
         switch self {
         case .monitor: return "Monitor tasks and teams (required)"
         case .guidance: return "Send guidance to the Manager"
         case .permission: return "Allow or deny individual tool requests"
+        case .history: return "Read decision history and missed activity"
+        case .review: return "Inspect reports, checks and saved changes"
+        case .output: return "Read selected agent output"
+        case .feedback: return "Add comments to reviewed lines"
+        case .chat: return "Send private messages to Claude"
+        case .draft: return "Create and edit task drafts"
+        case .start: return "Start tasks in separate workspaces"
+        case .schedule: return "Manage schedules that create drafts"
+        case .control: return "Pause or resume work and confirm recovery"
+        case .publish: return "Publish branches and open pull requests"
+        case .merge: return "Merge approved pull requests"
+        }
+    }
+
+    var warning: String? {
+        switch self {
+        case .monitor: return nil
+        case .guidance: return "Guidance can use provider credits."
+        case .permission: return "Allowing a request can run a command on this Mac."
+        case .history: return "Past decisions can reveal private project details."
+        case .review: return "Reports and changes can contain private code."
+        case .output: return "Agent output can contain private text."
+        case .feedback: return "Comments stay on the task. They do not instruct an agent."
+        case .chat: return "Claude uses the Mac’s current account and may charge for each turn."
+        case .draft: return "Edits change drafts on this Mac."
+        case .start: return "Starting a task can run code and use provider credits."
+        case .schedule: return "Schedules can create repeated drafts. Each draft needs a separate start."
+        case .control: return "Resuming can run code. Holding the queue leaves active processes running."
+        case .publish: return "Publishing sends code to the project’s GitHub repository."
+        case .merge: return "Merging changes the target branch on GitHub."
         }
     }
 }
@@ -103,6 +134,12 @@ struct MobileTransfer {
 struct MobileStatus: Decodable {
     fileprivate let host: MobileHost
     let enabled: Bool
+    let features: [String]?
+
+    var available: [MobileFeature] {
+        let supported = features ?? ["monitor", "guidance", "permission"]
+        return MobileFeature.allCases.filter { supported.contains($0.rawValue) }
+    }
     let interfaces: [MobileInterface]
     let projects: [MobileProject]
     let config: MobileConfig?

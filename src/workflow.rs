@@ -2285,13 +2285,14 @@ fn execute_transaction(
     command: &HumanCommand,
     runtime: Option<&crate::trip::CapabilityRuntime>,
     artifacts: Option<&std::path::Path>,
-    mobile: Option<&mobile::Context<'_>>,
+    mobile: Option<&mobile::Admission<'_>>,
 ) -> Result<OperationResult> {
     if matches!(command, HumanCommand::StopFailedSession { .. }) {
         bail!("failed-session stop requires the application runtime authority")
     }
-    let actor = mobile.map_or("human_control", |m| m.actor.as_str());
-    let request_hash = mobile.map_or_else(|| json_hash(command), |m| json_hash(m.action))?;
+    let actor = mobile.map_or("human_control", |m| m.actor());
+    let kind = mobile.map_or("human_command", |m| m.kind());
+    let request_hash = mobile.map_or_else(|| json_hash(command), |m| m.hash())?;
     let operation_id = command.operation_id();
     if operation_id.trim().is_empty() {
         bail!("operation_id is required")
@@ -2317,7 +2318,7 @@ fn execute_transaction(
         bail!("Shorten the input or select fewer entries; task knowledge operations are limited to 32 KiB")
     }
     if let Some(recorded) = store
-        .operation_receipt(operation_id, actor, "human_command", &request_hash)
+        .operation_receipt(operation_id, actor, kind, &request_hash)
         .map_err(|error| mobile::receipt_error(mobile, error))?
     {
         return Ok(serde_json::from_value(recorded)?);
@@ -2371,8 +2372,8 @@ fn execute_transaction(
     {
         let connection = store.lock()?;
         if let Some((stored_hash, stored_result)) = connection.query_row(
-            "SELECT request_hash,result_json FROM operation_receipts WHERE operation_id=?1 AND actor_key='human_control' AND operation_kind='human_command'",
-            params![operation_id], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            "SELECT request_hash,result_json FROM operation_receipts WHERE operation_id=?1 AND actor_key=?2 AND operation_kind=?3",
+            params![operation_id, actor, kind], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
         ).optional()? {
             if stored_hash != request_hash { bail!("operation_id was already used for another request") }
             return Ok(serde_json::from_str(&stored_result)?);
@@ -2513,8 +2514,8 @@ fn execute_transaction(
     if let Some((stored_hash, result)) = transaction
         .query_row(
             "SELECT request_hash, result_json FROM operation_receipts
-         WHERE operation_id=?1 AND actor_key=?2 AND operation_kind='human_command'",
-            params![operation_id, actor],
+         WHERE operation_id=?1 AND actor_key=?2 AND operation_kind=?3",
+            params![operation_id, actor, kind],
             |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
         )
         .optional()?
@@ -2527,10 +2528,10 @@ fn execute_transaction(
         }
         return Ok(serde_json::from_str(&result)?);
     }
-    let _grant = mobile.map(|m| m.admit(&transaction, command)).transpose()?;
+    let admission = mobile.map(|m| m.admit(&transaction, command)).transpose()?;
     let now = Utc::now().to_rfc3339();
     let mut publication = None;
-    let result = match command {
+    let mut result = match command {
         HumanCommand::ReplaceReviewer { .. } => progression::replace_reviewer(
             &transaction,
             &store.compatibility_bundles,
@@ -4857,7 +4858,7 @@ fn execute_transaction(
                 Some(expected_version + 1),
                 "guidance_queued",
             );
-            if let Some(context) = mobile {
+            if let Some(mobile::Admission::Original(context)) = mobile {
                 context.bind_guidance(&mut applied, guidance_id);
             }
             applied
@@ -5646,11 +5647,21 @@ fn execute_transaction(
             reason,
         )?,
     };
+    if let Some((_, Some(marker))) = &admission {
+        marker.bind(&mut result)?;
+    }
     transaction.execute("INSERT INTO audit_events(id,operation_id,actor_kind,event_code,entity_kind,entity_id,new_version,detail_json,created_at,actor_id)
         VALUES(?1,?2,'human','human.command.applied',?3,?4,?5,?6,?7,?8)", params![uuid::Uuid::new_v4().to_string(), operation_id,
             result.entity_kind, result.entity_id, result.version, serde_json::to_string(&result)?, now, mobile.map(|m| m.actor_id())])?;
     transaction.execute("INSERT INTO operation_receipts(operation_id,actor_key,operation_kind,request_hash,result_json,created_at)
-        VALUES(?1,?5,'human_command',?2,?3,?4)", params![operation_id, request_hash, serde_json::to_string(&result)?, now, actor])?;
+        VALUES(?1,?5,?6,?2,?3,?4)", params![operation_id, request_hash, serde_json::to_string(&result)?, now, actor, kind])?;
+    if let Some(mobile::Admission::Companion { call, .. }) = mobile {
+        (call.check_peer)()?;
+        anyhow::ensure!(
+            !call.app.is_draining(),
+            crate::mobile::transport::Failure::Blocked
+        );
+    }
     transaction.commit()?;
     if let Some(mut saved) = publication {
         saved.commit();

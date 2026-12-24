@@ -1,0 +1,207 @@
+version: 1
+path: POST /mobile/v1/companion
+boundary: |
+  Use api.yaml Request and Reply including exact instance, boot, grant and bearer.
+  No new feature is enabled at the foundation checkpoint. Integration adds each
+  finished feature to companion::AVAILABLE. The Mac offers these switches only
+  from authenticated native status.features. Monitor is required. Every other
+  switch is independent, opt-in and fixed for this pairing.
+wire:
+  Target: '{kind:"project"} or {kind:"task",task:Id}'
+  Key: '{operation:canonical UUID v4,project:Id,target:Target,feature:Feature}'
+  Body: '{feature:Feature,payload:strict object defined by its lane}'
+  read: '{mode:"read",project:Id,target:Target,body:Body}'
+  projection: '{project:Id,target:Target,feature:Feature,projectVersion:long,version:long,value:object}'
+  write: '{mode:"write",key:Key,projectVersion:long,version:long,body:Body}'
+  status: '{mode:"status",key:Key}'
+  receipt: '{key:Key,state:PENDING|APPLIED|REFUSED|UNCERTAIN,entity?:Id}'
+  rules: |
+    Echo both versions from a live projection. For project targets version equals
+    projectVersion. For task targets version is the task version. Key and body
+    features must match. The lane verifies every additional immutable identity
+    and revision at admission. No optional nulls. Limit requests to 16 KiB and
+    replies to 256 KiB with the envelope. Use examples.json companionStatus and
+    companionPending for the shared round trip. The following two framing
+    examples use the empty unsupported payload at this checkpoint. Each lane
+    defines its real payloads and projections in its own contract.
+  readExample: |
+    {"version":1,"host":{"instance":"mac","boot":"boot-1"},"grant":"phone","input":{"mode":"read","project":"project","target":{"kind":"task","task":"task"},"body":{"feature":"review","payload":{}}}}
+  writeExample: |
+    {"version":1,"host":{"instance":"mac","boot":"boot-1"},"grant":"phone","input":{"mode":"write","key":{"operation":"43ed91db-59a6-429f-805e-60660d35bcfe","project":"project","target":{"kind":"project"},"feature":"chat"},"projectVersion":1,"version":1,"body":{"feature":"chat","payload":{}}}}
+lanes:
+  inbox:
+    features: [history]
+    host: src/mobile/inbox.rs
+    phone: Inbox.kt and InboxState.kt
+    entry: 'InboxScreen(state: CompanionState)'
+    route: INBOX
+  evidence:
+    features: [review, output, feedback]
+    host: src/mobile/evidence.rs
+    phone: Evidence.kt, EvidenceState.kt, Changes.kt, Watch.kt and Feedback.kt
+    entry: 'EvidenceScreen(state: CompanionState)'
+    route: EVIDENCE
+  conversation:
+    features: [chat]
+    host: src/mobile/conversation.rs
+    phone: Conversation.kt and ConversationState.kt
+    entry: 'ConversationScreen(state: CompanionState)'
+    route: CONVERSATION
+  delegation:
+    features: [draft, start, schedule, control]
+    host: src/mobile/delegation.rs
+    phone: Delegation.kt, DelegationState.kt and Supervision.kt
+    entry: 'DelegationScreen(state: CompanionState)'
+    route: DELEGATION
+  delivery:
+    features: [publish, merge]
+    host: src/mobile/delivery.rs
+    phone: Delivery.kt and DeliveryState.kt
+    entry: 'DeliveryScreen(state: CompanionState)'
+    route: DELIVERY
+rust:
+  dispatch: |
+    Replace just your stub. Keep pub(super) Request deriving Deserialize and
+    Serialize, preferably an internally tagged enum with tag="kind" and
+    deny_unknown_fields. Keep pub(super) fn handle(call: &Call<'_>, request: Request)
+    -> anyhow::Result<serde_json::Value>. The shared dispatcher matches on
+    Body, validates the feature grant, project and effective target and routes
+    only to the assigned module. Match (call.feature, request) exhaustively,
+    rejecting mismatched operations, modes and targets. No wire HumanCommand.
+    call.app, scope, project, target.task(), feature and intent are available.
+    Use summary::{id,text,private,title,task_exists,TASKS,EFFECTIVE} as relevant.
+    Keep probes and unrelated sessions out before counts and paging.
+    Declare your children and #[cfg(test)] tests by explicit #[path="...rs"]
+    in your module for sibling files under src/mobile.
+  reads: |
+    Return call.read(|db, project_version, version| Ok(projection)) for a
+    serializable object. The closure owns neither SQLite nor grant locks.
+    Both are held by the caller. Do not relock the store, reauthorize or wait
+    for network I/O inside. For an external read, select exact metadata first,
+    release locks, perform bounded readback, then recheck inside call.read.
+    Errors use transport::Failure. Do not return diagnostics.
+  workflow: |
+    let intent = call.write()?;
+    let operation_id = intent.id.clone();
+    Build a host HumanCommand with this operation_id, the exact call.project
+    or call.target.task() and intent.version. Return call.command(command,
+    |tx| { /* re-resolve reviewed evidence in tx */ Ok(Marker::Checked) }).
+    Marker and Side live in crate::workflow::mobile. The closure runs with
+    grant and immediate transaction held. Do not relock. Return Replaced for
+    stale review. It must be side-effect free. The transaction stores the
+    result, audit, actor and detail.mobile together. The phone sees only the
+    receipt. Read back feature data separately. Allowed human commands follow.
+  feedback: |
+    AddTaskComment only. Verify the review grant as well as feedback before
+    exposing evidence. Return Marker::Feedback { attempt, publication, snapshot,
+    revision, file, hunk, side: Side::Old or Side::New, first, last } from
+    resolved host records. Use opaque IDs, first and last inclusive positive
+    u64. Include a human-readable immutable reference in the passive comment.
+    The audit and receipt use detail.mobile.marker. Never send guidance.
+  delegation: |
+    Project Draft permits CreateDraftFromRecipe. Task Draft permits backlog
+    UpdateTask with role_overrides null. Project Schedule permits
+    UpsertRecipeSchedule, PauseRecipeSchedule and ResumeRecipeSchedule for
+    create_draft only. Project Control permits versioned SetQueuePaused.
+    Task Control permits Control with action pause_after_role or continue
+    (held paused task) and empty object payload, or ResolveRecovery with
+    confirm_quiescent on an exact prior-boot session, subject to live proof.
+    Task Start permits StartTask only. Preview and recompute
+    crate::workflow::task_access::start_scope_hash(db,task,version+1), compare
+    to reviewed hash and return Marker::Start { scope_hash }. All other
+    delegation commands return Marker::Checked after lane checks.
+  jobs: |
+    For chat, publish and merge use call.enqueue(|tx| { /* verify, reserve */
+    Ok(nonsecret_marker) }, move |job| { /* perform once */ Ok(Outcome::Applied) }).
+    Marker is a JSON value up to 8192 bytes. Never include messages or secrets.
+    Preparation runs once in the pending receipt transaction. Recheck exact
+    claims, publication, epoch and repository exclusivity here. No network.
+    Use receipts::{Job,Outcome}. The worker gets job.app, job.scope, job.intent
+    and job.deadline. Before each irreversible handoff use job.handoff(|db|
+    { /* revalidate specific ownership and spawn without waiting */ ... }).
+    Never reacquire store or grant inside. Release both before communicating.
+    Use job.check() between bounded waits. On revocation, drain or deadline
+    stop and reap owned processes. No retained HTTP peer. Three slots maximum,
+    120 s outer deadline. Callback owns process timeouts and cleanup. Return
+    Refused only on proven nondelivery, Uncertain on ambiguity. A worker error
+    or missing worker leaves uncertainty. No automatic retry. One conversation
+    row per epoch, one private process group per turn. Delivery reserves one
+    unresolved intent per repository across grants and restarts in prepare.
+  receipts: |
+    operation_receipts.operation_kind = mobile_companion. Actor is derived
+    from grant, project and feature. intent.id includes that actor and wire
+    UUID. Hash covers key, both versions and full typed body. result_json is
+    OperationResult with detail.mobile.{actor,key,projectVersion,version,marker}.
+    Job states are mobile_pending, mobile_applied, mobile_refused and
+    mobile_uncertain. Use exact actor, kind, id and hash for conditional updates.
+    Pending after interruption requires readback. Phone status only reads.
+    APPLIED confirms the admitted change, never downstream task completion.
+    No replay after lost response. A new grant cannot look up an old key.
+phone: |
+  Shared package app.agentpane.mobile. Each entry above is an internal
+  @Composable fun with one CompanionState argument. Integration owns navigation,
+  top bar, safe areas and route registration. Supply content in a bounded
+  fillMaxSize area with your own scrolling. Integration keys it by state.binding.
+  Use state.route.project and .target (CompanionTarget.Project or .Task(task)),
+  state.binding.host (instance, boot), .grant, .endpoint and .epoch. No credentials.
+  state.allows(CompanionFeature.X), current, online, busy and canWrite are live.
+  state.open(CompanionRoute(Destination.X, project, target)), back(), task(taskId)
+  navigate. A tap grants no action. Bind effects and drafts to binding and
+  selection. Ignore stale callbacks after local selection changes.
+  state.read<Query, Data>(CompanionFeature.X, query) { projection -> ... } delivers
+  Projection<Data> only while current. Use @Serializable object DTOs and the
+  declared sealed base type for tagged payloads. Keep projection for explicit
+  confirmation. state.submit<Query>(projection, change) uses that feature and
+  both versions. Boolean means admitted to the phone owner only. A busy or
+  stale owner returns false. Never automatically resubmit. Read and write
+  operations share foreground ownership. Retry passive reads on refresh.
+  state.operations is scoped to this route and pairing. Show item.label(),
+  item.key.operation, state and optional entity as appropriate. Consume a
+  terminal item with state.acknowledge(item) after handling it. Automatic
+  polling uses only original keys, also available under Mac. Unknown stays
+  unresolved. Read fresh state after confirmed writes.
+  state.record(RecordKind.BASELINE or IDEA or ALERTS) returns encrypted local
+  data for the current project. state.store(kind, valueOrNull) { ... } updates
+  through the guarded phone store. Limit each to 16 KiB. IDEA can be saved
+  offline for a previously confirmed project. Only BASELINE can cross a
+  renewed grant on the same instance and project, by explicit choice with
+  includeEarlierBaseline=true. MobileState.renewPairing() preserves those
+  markers. Forget and verified revocation clear records.
+native: |
+  AndroidPlatform.kt supplies androidBackground(context). IosPlatform.kt
+  supplies iosBackground(). No Activity, scanner or weaker storage required.
+  BackgroundReader.subscriptions() returns AlertSubscription(host,grant,
+  project,settings) for stored ALERTS records. Inbox and alerts agree on a
+  settings schema and a strict history count payload in inbox.yaml. Call
+  history(subscription, payloadJsonObject) for a fresh Projection<JsonObject>.
+  Check settings again before presentation. Handle Rejected(REVOKED) by
+  clearing native caches. An unreadable store can defer refresh until unlock.
+  Override MobilePlatform.alerts: NotificationBridge in the platform files.
+  state.alerts?.enable() requests permission and schedules refresh. clear()
+  cancels work and clears caches. Native taps call platform.openInbox().
+  Integration consumes inboxTap only after a new live read. No tap actions.
+  Widgets may share count and timestamp only. Default iPhone launcher needs
+  no App Group. Provisioned sharing is opt-in. No credentials in widgets.
+  Both native transports use mobilePaths. Route lane extends Endpoint and
+  authenticated enrollment last. Preserve binding equality and pinned clients.
+desktop: |
+  Native /desktop/mobile only. Delivery lane replaces delivery::readback(app:
+  &Application, operation: Option<&str>) -> anyhow::Result<Value>. None lists
+  local records. Some(intent.id) checks that exact saved outcome by bounded
+  readback only. Request {"kind":"deliveries"} or {"kind":"checkoutcome",
+  "operation":"mobile-..."} returns {host:Identity,deliveries:<value>} even
+  when phone access is disabled. No enable, send, push or merge. Integration
+  embeds MobileDelivery(client: NativeClient, current: () -> Bool) from
+  macos/MobileDelivery.swift in Mobile access. Validate native frame and host.
+fixtures: |
+  Rust crate::server::web_operation_tests::server_test_application() returns
+  (root, app, manager, other) with project, task and attempt IDs matching those
+  literal names, versions 1. Remove root after use. crate::mobile::tests::scope()
+  includes only the three original grants. Add only the feature under test.
+  tests::effective and tests::live seed role state and synthetic snapshots.
+  companion_tests::intent(&scope, feature, target)? and call(&app,&scope,&intent)
+  construct a write. For full envelope tests call companion::dispatch(&app,
+  &scope,&|| Ok(()),serde_json::from_value(input)?) without a real peer.
+  Kotlin commonTest uses synthetic MobilePlatform, PhoneState, restore,
+  beginRead and acceptRead. Android host ProtocolTest owns examples.json.
+  No network, live CLI, repository action, device or new harness.

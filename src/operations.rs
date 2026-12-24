@@ -848,13 +848,15 @@ impl Application {
         };
         let checks = self.checks.active_status()?;
         let chats = crate::chat::active(&*self.store.lock()?)?;
+        let mobile_jobs = self.mobile.jobs.count()?;
         let quiescent = observed
+            && mobile_jobs == 0
             && active.is_empty()
             && checks.is_empty()
             && chats == 0
             && crate::chat::workers_quiet(self)?;
         Ok(
-            serde_json::json!({"draining":self.draining.load(Ordering::SeqCst),"new_dispatch":self.dispatch_enabled(),"active":active,"active_checks":checks,"active_chats":chats,"process_inventory":inventory,"quiescent":quiescent}),
+            serde_json::json!({"draining":self.draining.load(Ordering::SeqCst),"new_dispatch":self.dispatch_enabled(),"active":active,"active_checks":checks,"active_chats":chats,"active_mobile_jobs":mobile_jobs,"process_inventory":inventory,"quiescent":quiescent}),
         )
     }
 

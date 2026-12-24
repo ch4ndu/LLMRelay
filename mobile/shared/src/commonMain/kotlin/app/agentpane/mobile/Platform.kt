@@ -12,7 +12,16 @@ internal class Pairing(val endpoint: Endpoint, val host: Identity, val grant: Gr
 internal data class Unresolved(val host: Identity, val grant: GrantId, val key: Operation)
 
 @Serializable
-internal class PhoneState(val pairing: Pairing? = null, val unresolved: List<Unresolved> = emptyList())
+internal data class PhoneState(
+    val pairing: Pairing? = null,
+    val unresolved: List<Unresolved> = emptyList(),
+    val requests: List<SavedOperation> = emptyList(),
+    val records: List<PrivateRecord> = emptyList(),
+    val stamp: String = "",
+) {
+    fun disconnected() = copy(pairing = null, records = emptyList())
+    override fun toString() = "PhoneState([private])"
+}
 
 internal interface SecureStorage {
     // A failed read must not be interpreted as a new installation.
@@ -43,6 +52,13 @@ abstract class MobilePlatform {
 
     fun setForeground(active: Boolean) {
         this.active.value = active
+    }
+
+    internal open val alerts: NotificationBridge? get() = null
+    internal val inboxTap = MutableStateFlow(false)
+
+    fun openInbox() {
+        inboxTap.value = true
     }
 
     internal open val scanner: Scanner? get() = null

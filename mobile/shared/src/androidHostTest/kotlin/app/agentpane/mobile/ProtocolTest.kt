@@ -21,6 +21,34 @@ class ProtocolTest {
     }
 
     @Test
+    fun stalePhoneOwnerCannotOverwriteAnotherOwnersReceipt() = runBlocking {
+        var saved = PhoneState()
+        val storage = object : SecureStorage {
+            override suspend fun load() = saved
+            override suspend fun save(state: PhoneState) { saved = state }
+        }
+        val old = storage.snapshot()
+        val example = requestJson.decodeFromJsonElement<Request<CompanionInput>>(examples.getValue("companionStatus"))
+        val item = SavedOperation(example.host, checkNotNull(example.grant), checkNotNull(example.input.key))
+        storage.replace(old, old.copy(requests = listOf(item)))
+        assertFailsWith<IllegalStateException> { storage.replace(old, PhoneState()) }
+        assertEquals(item, saved.requests.single())
+    }
+
+    @Test
+    fun companionStatusMatchesPendingReceiptAndUsesOnlyThePinnedRoute() {
+        val example = examples.getValue("companionStatus")
+        val request = requestJson.decodeFromJsonElement<Request<CompanionInput>>(example)
+        assertEquals(example, requestJson.encodeToJsonElement(request))
+        val reply = replyJson.decodeFromJsonElement<Reply<CompanionReceipt>>(examples.getValue("companionPending"))
+        assertTrue(reply.matchesScope(request.host, request.grant))
+        assertEquals(request.input.key, reply.data?.key)
+        assertEquals(Outcome.PENDING, reply.data?.state)
+        assertEquals(setOf("pair", "claim", "queue", "task", "action", "status", "companion")
+            .map { "/mobile/v1/$it" }.toSet(), mobilePaths)
+    }
+
+    @Test
     fun scopedPageAndFailures() {
         val reply = replyJson.decodeFromJsonElement<Reply<Page>>(examples.getValue("success"))
         assertEquals(Identity("mac", "boot-1"), reply.host)

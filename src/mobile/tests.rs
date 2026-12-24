@@ -25,7 +25,7 @@ pub(super) fn scope() -> Scope {
     }
 }
 
-fn live(binding: &AttachmentBinding) -> Result<ProcessSnapshot> {
+pub(super) fn live(binding: &AttachmentBinding) -> Result<ProcessSnapshot> {
     Ok(ProcessSnapshot::Read(vec![LiveInvocation {
         session_id: binding.session_id.clone(),
         owner: SessionOwner::RoleGeneration(binding.role_generation_id.clone()),
@@ -34,7 +34,7 @@ fn live(binding: &AttachmentBinding) -> Result<ProcessSnapshot> {
     }]))
 }
 
-fn effective(app: &Application, binding: &AttachmentBinding) -> Result<()> {
+pub(super) fn effective(app: &Application, binding: &AttachmentBinding) -> Result<()> {
     app.store.lock()?.execute(
         "UPDATE sessions SET launch_state='started' WHERE id=?1",
         [&binding.session_id],
