@@ -1,0 +1,275 @@
+use super::*;
+use crate::mobile::{
+    access::failure,
+    companion::{dispatch, Target},
+    companion_tests::{call, intent},
+    tests::{effective, live, scope},
+};
+use crate::server::web_operation_tests::server_test_application;
+use crate::snapshot::{SnapshotEntry, SnapshotManifest};
+use sha2::{Digest, Sha256};
+use std::{fs, os::unix::fs::PermissionsExt};
+use uuid::Uuid;
+
+#[test]
+fn output_omits_terminal_controls_private_lines_gaps_and_partial_edges() {
+    let frame = crate::domain::TranscriptFrame {
+        epoch: "epoch".into(),
+        sequence: 1,
+        captured_at: "now".into(),
+        encoding: "utf8".into(),
+        data: "partial\n\u{1b}[32mBuilding\u{1b}[0m\n/Users/example/file\nunfinished".into(),
+        gap: false,
+    };
+    let (text, gap) = watch::project_frames(std::slice::from_ref(&frame), true);
+    assert_eq!(text, "Building\n");
+    assert!(gap);
+    let missing = crate::domain::TranscriptFrame { gap: true, ..frame };
+    assert_eq!(
+        watch::project_frames(&[missing], false),
+        (String::new(), true)
+    );
+}
+
+#[test]
+fn only_the_effective_live_role_can_be_selected() -> Result<()> {
+    let (root, app, manager, other) = server_test_application();
+    effective(&app, &manager)?;
+    let db = app.store.lock()?;
+    assert_eq!(watch::active(&db, "task", &live(&manager)?)?.len(), 1);
+    assert!(watch::active(&db, "task", &live(&other)?)?.is_empty());
+    assert!(watch::active(&db, "other", &live(&manager)?)?.is_empty());
+    db.execute("UPDATE sessions SET transcript_epoch='changed'", [])?;
+    assert!(watch::active(&db, "task", &live(&manager)?)?.is_empty());
+    drop(db);
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
+fn review_filters_private_content_and_rejects_unrelated_tasks() -> Result<()> {
+    let (root, app, role, _) = server_test_application();
+    let mut scope = scope();
+    scope.config.features.push(Feature::Review);
+    let db = app.store.lock()?;
+    db.execute("INSERT INTO role_results(id,operation_id,session_id,role_generation_id,outcome,summary,evidence_json,metadata_json,created_at)
+        VALUES('report','op',?1,?2,'blocked',?3,'[]','{}','2026-01-01T00:00:00Z')",
+        params![role.session_id,role.role_generation_id,"Waiting\n/Users/example/test\nsecret=hidden\n<script>"])?;
+    db.execute(
+        "UPDATE tasks SET acceptance_criteria_json='[\"Review changes\"]'",
+        [],
+    )?;
+    let document = Uuid::new_v4().to_string();
+    let body = b"Saved report\nhttps://example.invalid/image\n";
+    let digest = hex::encode(Sha256::digest(body));
+    db.execute("INSERT INTO task_report_documents(id,project_id,task_id,result_id,epoch,path,relative,sha256,content)
+        VALUES(?1,'project','task','report',?2,'/private/example.md','example.md',?3,?4)",
+        params![document,role.transcript_epoch,digest,body.as_slice()])?;
+    db.execute("INSERT INTO check_runs(id,attempt_id,candidate_hash,executable,arguments_json,cwd,status,created_at,suite_name,exit_code)
+        VALUES('run','attempt','old','hidden','[]','hidden','finished','now','Test',0)",[])?;
+    drop(db);
+    let read = |project: &str, kind: &str| {
+        dispatch(
+            &app,
+            &scope,
+            &|| Ok(()),
+            serde_json::from_value(json!({
+                "mode":"read","target":{"kind":"task","task":"task"},"project":project,
+                "body":{"feature":"review","payload":{"kind":kind,"offset":0}}
+            }))?,
+        )
+    };
+    let data = read("project", "reports")?;
+    assert_eq!(
+        data["value"]["items"][0]["text"],
+        "Waiting\n[Content hidden]\n[Content hidden]\n[Content hidden]"
+    );
+    assert_eq!(data["value"]["items"][0]["name"], "example.md");
+    assert!(!data.to_string().contains("/private/"));
+    let open = |digest: &str| {
+        dispatch(
+            &app,
+            &scope,
+            &|| Ok(()),
+            serde_json::from_value(json!({
+                "mode":"read","target":{"kind":"task","task":"task"},"project":"project",
+                "body":{"feature":"review","payload":{"kind":"document","id":document,"digest":digest,"offset":0}}
+            }))?,
+        )
+    };
+    let saved = open(&digest)?;
+    assert_eq!(saved["value"]["items"][0]["text"], "Saved report");
+    assert_eq!(saved["value"]["items"][1]["text"], HIDDEN);
+    assert_eq!(
+        failure(open(&"0".repeat(64)).unwrap_err()),
+        Failure::Replaced
+    );
+    assert_eq!(
+        failure(read("other", "reports").unwrap_err()),
+        Failure::Unauthorized
+    );
+    let checks = read("project", "checks")?;
+    assert_eq!(checks["value"]["items"][0]["text"], "Review changes");
+    assert_eq!(checks["value"]["items"][1]["stale"], true);
+    assert!(!visible_path(".env") && !visible_path("keys/id_rsa") && !visible_path("../file"));
+    assert!(
+        serde_json::from_value::<Request>(json!({"kind":"lines","path":"file","offset":0}))
+            .is_err()
+    );
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
+fn feedback_stays_on_one_publication_even_when_the_snapshot_is_reused() -> Result<()> {
+    let (root, app, ..) = server_test_application();
+    let mut scope = scope();
+    scope
+        .config
+        .features
+        .extend([Feature::Review, Feature::Feedback]);
+    let baseline = Uuid::new_v4().to_string();
+    let snapshot = Uuid::new_v4().to_string();
+    let db = app.store.lock()?;
+    db.execute_batch("INSERT INTO task_workflow_selections(task_id,family,selection_revision,selection_hash,admission_state,created_at,updated_at,workspace_mode)
+        VALUES('task','trip',1,'selection','draft','now','now','main_checkout');")?;
+    db.execute("INSERT INTO workspaces(id,attempt_id,repository_identity,path,base_revision,worktree_head,policy_json,state,created_at,updated_at)
+        VALUES('w','attempt','server-boundary-project','unused','base','base',?1,'ready','now','now')",
+        [json!({"workspace_mode":"main_checkout","baseline_snapshot_id":baseline}).to_string()])?;
+    let dir = app.paths.artifacts.join("snapshots").join(&snapshot);
+    fs::create_dir_all(&dir)?;
+    let mut manifest = SnapshotManifest {
+        schema: 2,
+        original_base: "base".into(),
+        snapshot_base: "base".into(),
+        candidate_head: "base".into(),
+        repository_identity: "server-boundary-project".into(),
+        entries: vec![],
+        total_bytes: 0,
+        baseline_snapshot_id: None,
+        task_changed_paths: vec![],
+    };
+    let save = |manifest: &SnapshotManifest, id: &str, kind: &str| -> Result<()> {
+        db.execute("INSERT INTO snapshots(id,attempt_id,kind,snapshot_base,manifest_hash,manifest_json,complete,created_at,original_base,candidate_head,workspace_id,workspace_hash)
+            VALUES(?1,'attempt',?2,'base',?3,?4,1,'now','base','base','w',?3)",
+            params![id,kind,json_hash(manifest)?,serde_json::to_string(manifest)?])?;
+        Ok(())
+    };
+    save(&manifest, &baseline, "baseline")?;
+    manifest.baseline_snapshot_id = Some(baseline);
+    for (name, bytes) in [("answer", "one\ntwo\n"), ("binary", "a\0b"), ("large", "")] {
+        let path = dir.join(name);
+        fs::write(&path, bytes)?;
+        let size = if name == "large" {
+            524289
+        } else {
+            bytes.len() as u64
+        };
+        manifest.entries.push(SnapshotEntry {
+            path: name.into(),
+            kind: "file".into(),
+            hash: Some(hex::encode(Sha256::digest(bytes.as_bytes()))),
+            mode: fs::metadata(path)?.permissions().mode(),
+            bytes: size,
+            deleted: false,
+            symlink_target: None,
+        });
+        manifest.total_bytes += size;
+        manifest.task_changed_paths.push(name.into());
+    }
+    save(&manifest, &snapshot, "candidate")?;
+    db.execute(
+        "UPDATE attempts SET candidate_hash=?1",
+        [json_hash(&manifest)?],
+    )?;
+    db.execute("INSERT INTO freeze_intents(id,attempt_id,kind,state,result_snapshot_id,created_at,updated_at)
+        VALUES('first','attempt','candidate','complete',?1,'now','now')",[&snapshot])?;
+    drop(db);
+    let read = |feature: &str, payload: Value| {
+        dispatch(
+            &app,
+            &scope,
+            &|| Ok(()),
+            serde_json::from_value(json!({
+                "mode":"read","target":{"kind":"task","task":"task"},"project":"project","body":{"feature":feature,"payload":payload}
+            }))?,
+        )
+    };
+    let files = || {
+        read(
+            "review",
+            json!({"kind":"files","revision":"","prior":"","search":"","offset":0}),
+        )
+    };
+    let listing = files()?;
+    let entries = &listing["value"]["items"];
+    assert_eq!(entries[1]["preview"], "binary");
+    assert_eq!(entries[2]["preview"], "too_large");
+    let file = &entries[0]["file"];
+    let mut feedback_only = scope.clone();
+    feedback_only
+        .config
+        .features
+        .retain(|f| *f != Feature::Review);
+    let denied = dispatch(
+        &app,
+        &feedback_only,
+        &|| Ok(()),
+        serde_json::from_value(json!({
+            "mode":"read","target":{"kind":"task","task":"task"},"project":"project",
+            "body":{"feature":"feedback","payload":{"kind":"lines","file":file,"offset":0}}
+        }))?,
+    );
+    assert_eq!(failure(denied.unwrap_err()), Failure::Unauthorized);
+    let lines = read("feedback", json!({"kind":"lines","file":file,"offset":0}))?;
+    assert_eq!(lines["value"]["lines"][1]["right"], "two");
+    let write = |last: u64| {
+        let intent = intent(
+            &scope,
+            Feature::Feedback,
+            Target::Task {
+                task: "task".into(),
+            },
+        )?;
+        handle(
+            &call(&app, &scope, &intent),
+            Request::Comment {
+                file: serde_json::from_value(file.clone())?,
+                range: LineRange {
+                    side: LineSide::New,
+                    first: 1,
+                    last,
+                    hunk: "1".into(),
+                },
+                text: "Review both lines".into(),
+            },
+        )
+    };
+    assert_eq!(failure(write(3).unwrap_err()), Failure::Replaced);
+    assert_eq!(write(2)?["state"], "APPLIED");
+    let history = |file: &Value| {
+        read(
+            "feedback",
+            json!({"kind":"comments","file":file,"offset":0}),
+        )
+    };
+    assert_eq!(
+        history(file)?["value"]["items"][0]["text"],
+        "Review both lines"
+    );
+    app.store.lock()?.execute("INSERT INTO freeze_intents(id,attempt_id,kind,state,result_snapshot_id,created_at,updated_at)
+        VALUES('second','attempt','candidate','complete',?1,'now','now')",[&snapshot])?;
+    assert_eq!(failure(write(2).unwrap_err()), Failure::Replaced);
+    let next = files()?;
+    assert_eq!(
+        history(&next["value"]["items"][0]["file"])?["value"]["items"],
+        json!([])
+    );
+    let body: String =
+        app.store
+            .lock()?
+            .query_row("SELECT body FROM task_comments", [], |row| row.get(0))?;
+    assert!(body.contains("answer · New lines 1–2"));
+    fs::remove_dir_all(root)?;
+    Ok(())
+}

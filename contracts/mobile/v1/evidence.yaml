@@ -1,0 +1,85 @@
+version: 1
+route: POST /mobile/v1/companion
+scope: |
+  Use companion.yaml envelopes. Only task targets are supported. Monitor,
+  the requested feature and the current effective project/task are required.
+  Feedback reads and writes also require review. Output is independent.
+  All payload fields shown are required. Unknown payload fields are rejected.
+  All offsets are nonnegative integers. Replies below describe projection.value.
+reads:
+  review:
+    reports: '{"kind":"reports","offset":0}'
+    document: '{"kind":"document","id":"bd014143-78e0-43a4-bfc6-e672b1675682","digest":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","offset":0}'
+    checks: '{"kind":"checks","offset":0}'
+    files: '{"kind":"files","revision":"","prior":"","search":"","offset":0}'
+    lines: '{"kind":"lines","file":{"revision":"<revision>","prior":"","index":0,"id":"<file>"},"offset":0}'
+  feedback:
+    lines: Same request as review.lines. Retain this projection for confirmation.
+    comments: '{"kind":"comments","file":{"revision":"<revision>","prior":"","index":0,"id":"<file>"},"offset":0}'
+  output:
+    roles: '{"kind":"roles"}'
+    watch: '{"kind":"watch","role":"<role>","after":0,"recent":true}'
+write:
+  feedback: |
+    Use the feedback lines projection and both versions in a new companion
+    write with a fresh operation UUID. Only the passive task comment is saved.
+    Echo the complete file object. Use an inclusive, visible, single-side range
+    of 1 to 100 lines in the same hunk. Text is nonempty, up to 2048 UTF-8 bytes,
+    subject to content restrictions. Uncertain delivery permits status only.
+  payload: '{"kind":"comment","file":{"revision":"<revision>","prior":"","index":0,"id":"<file>"},"range":{"hunk":"1","side":"new","first":2,"last":4},"text":"Please review these lines."}'
+projections:
+  common: |
+    Paged lists have items, offset and more. Increment offset by 16 when more.
+    Times (at) are UTC milliseconds. Optional fields can be absent or null.
+    Missing or unreadable content can return notice missing, unavailable,
+    invalid, stale, restricted or too_large. A replaced identity requires
+    reopening the latest task or comparison. Read errors never imply empty data.
+  reports: |
+    Latest attempt, most recent first. Each row has label (role), status
+    (reported outcome), text (redacted summary excerpt), at, stale, partial
+    and optional evidence (up to three redacted evidence excerpts).
+    Each attachment adds name and, when permitted, bytes, id and digest.
+    The document request echoes this id and digest. Only saved documents are
+    resolved. Document replies include name, stale and items of plain text
+    lines (text). HTML is metadata only. No live references or rendering.
+  checks: |
+    waived indicates an exact checks gate waiver. Items have label, status,
+    stale, text (criterion or coverage), check (boolean), and optional
+    selection revision, required, code (exit status) and at. The latest
+    selected run must match candidate, revision and coverage. Unselected
+    runs are historical. Reported acceptance is separate from verified checks.
+  files: |
+    Start with empty revision and prior. Search is a case-insensitive literal
+    file-name substring of at most 256 UTF-8 bytes. Echo revision when paging.
+    To change comparison start at zero with empty revision and the returned
+    previous snapshot ID as prior, or empty prior for baseline. Reply includes
+    revision, prior, previous if eligible, hidden and stale. Items have name,
+    status, preview, before and bytes (old and new byte counts), permissions
+    (true for changed permission bits), optional setup
+    and file {revision,prior,index,id}. File identity covers immutable publication,
+    snapshot and comparison metadata. Echo the entire file unchanged.
+  lines: |
+    name, preview (text, binary, too_large, line_limit or restricted), stale,
+    offset, total, more, optional previousChange and nextChange row offsets,
+    and lines [{hunk,old,new,left,right,changed}]. Rows start at offset zero.
+    Old and new are one-based numbers or null for absent sides. Left and right
+    are redacted text or null. Context belongs to one display hunk. Stale,
+    non-text and hidden lines cannot receive comments.
+  comments: |
+    name and items [{text,at,range}] for the matching task, publication,
+    revision and file only. range has hunk, side (old or new), first and last.
+  roles: |
+    items [{id,label,status,at}] for effective live roles. Label is the role,
+    status the provider. The opaque id binds the attempt, generation, session,
+    process and transcript epoch. Both output reads include optional progress
+    and at, and activity [{label,count,at}] for confirmed task activity.
+  watch: |
+    name, text, gap, after and more. Use recent=true with after=0 for the
+    recent window. Use recent=false with zero to browse from retention start,
+    or echo the returned after sequence for the next excerpt. Gap includes
+    filtered content, missing frames and omitted partial lines. No raw frames.
+    Pause stops foreground updates only. A role replacement invalidates the id.
+examples:
+  read: '{"mode":"read","project":"project","target":{"kind":"task","task":"task"},"body":{"feature":"review","payload":{"kind":"checks","offset":0}}}'
+  projection: '{"project":"project","target":{"kind":"task","task":"task"},"feature":"review","projectVersion":1,"version":1,"value":{"waived":false,"items":[],"offset":0,"more":false}}'
+  write: '{"mode":"write","key":{"operation":"43ed91db-59a6-429f-805e-60660d35bcfe","project":"project","target":{"kind":"task","task":"task"},"feature":"feedback"},"projectVersion":1,"version":1,"body":{"feature":"feedback","payload":{"kind":"comment","file":{"revision":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","prior":"","index":0,"id":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},"range":{"hunk":"1","side":"old","first":1,"last":1},"text":"Review this line."}}}'
