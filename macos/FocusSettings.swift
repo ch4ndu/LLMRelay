@@ -3,6 +3,7 @@ import SwiftUI
 enum FocusSettingsSection: String, CaseIterable {
     case general = "General", appearance = "Appearance", notifications = "Notifications"
     case chats = "Chat and recordings"
+    case mobile = "Mobile access"
     case service = "Service and recovery", tools = "AI tools", teams = "Saved teams"
 
     var page: DesktopPage {
@@ -69,6 +70,8 @@ struct FocusSettings: View {
 
     @ViewBuilder private var page: some View {
         switch section {
+        case .mobile:
+            MobileSettings(model: model, workspace: workspace, offline: offline)
         case .chats:
             if !offline && !model.state["chat"].isNull {
                 ChatSettings(model: model)

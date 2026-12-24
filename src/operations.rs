@@ -28,6 +28,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 mod context_delivery;
+mod mobile;
 
 #[derive(Debug)]
 pub(crate) struct CheckedOperationRefused {
@@ -74,6 +75,7 @@ pub struct Application {
     pub store: Store,
     pub supervisor: Supervisor,
     pub(crate) chats: Arc<crate::chat::Runtime>,
+    pub(crate) mobile: Arc<crate::mobile::Runtime>,
     pub hooks: HookAssets,
     pub diagnostics: DiagnosticSink,
     pub scheduler: Scheduler,
@@ -296,6 +298,7 @@ impl Application {
             intake_lock: Arc::new(Mutex::new(())),
             rework_lock: Arc::new(Mutex::new(())),
             permission_boot_id,
+            mobile: Arc::default(),
             permission_notify: Arc::new(tokio::sync::Notify::new()),
             blocking_operations: Arc::new(tokio::sync::Semaphore::new(MAX_BLOCKING_OPERATIONS)),
             cmux_host_ancestry,
@@ -5036,6 +5039,7 @@ impl Application {
             }
         }
         if let Some(intent) = switch_intent {
+            self.cancel_switched_mobile_guidance(intent)?;
             self.store
                 .mark_switch_dispatched(intent, &context.role_generation_id)?;
         }

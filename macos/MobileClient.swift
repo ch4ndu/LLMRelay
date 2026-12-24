@@ -1,0 +1,193 @@
+import CoreImage
+import Foundation
+
+enum MobileFeature: String, CaseIterable {
+    case monitor, guidance, permission
+
+    var label: String {
+        switch self {
+        case .monitor: return "Monitor tasks and teams (required)"
+        case .guidance: return "Send guidance to the Manager"
+        case .permission: return "Allow or deny individual tool requests"
+        }
+    }
+}
+
+struct MobileInterface: Decodable, Hashable {
+    let interface, address: String
+
+    var isPrivateLAN: Bool {
+        let octets = address.split(separator: ".", omittingEmptySubsequences: false).compactMap { UInt8($0) }
+        guard octets.count == 4, octets.map({ String($0) }).joined(separator: ".") == address,
+              validLabel(interface) else { return false }
+        return octets[0] == 10 || (octets[0] == 172 && (16...31).contains(octets[1]))
+            || (octets[0] == 192 && octets[1] == 168)
+    }
+}
+
+private func validLabel(_ text: String, limit: Int = 128) -> Bool {
+    !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && text.utf8.count <= limit
+        && text.rangeOfCharacter(from: .controlCharacters) == nil
+}
+
+struct MobileConfig: Decodable, Equatable {
+    let interface, address: String
+    let port: UInt16
+    let projects: [String]
+    let features: [String]
+
+    var network: MobileInterface { MobileInterface(interface: interface, address: address) }
+
+    var valid: Bool {
+        network.isPrivateLAN && port > 0 && (1...64).contains(projects.count)
+            && Set(projects).count == projects.count && projects.allSatisfy { validLabel($0) }
+            && features.contains(MobileFeature.monitor.rawValue) && Set(features).count == features.count
+    }
+
+    var supported: Bool { features.allSatisfy { MobileFeature(rawValue: $0) != nil } }
+}
+
+struct MobileApproval: Decodable, Equatable {
+    let pending, device, comparison: String
+    let expiresAt: Int64
+
+    var expiry: Date { Date(timeIntervalSince1970: Double(expiresAt) / 1000) }
+}
+
+struct MobileDevice: Decodable, Equatable {
+    let grant, device: String
+    let lastContact: Int64?
+}
+
+struct MobileProject: Decodable, Equatable {
+    let project, title: String
+}
+
+private struct MobileHost: Codable, Equatable {
+    let instance, boot: String
+}
+
+private struct MobileOffer: Codable {
+    let version: Int
+    let host: MobileHost
+    let address: String
+    let port: UInt16
+    let fingerprint, offer: String
+    let expiresAt: Int64
+
+    func transfer(for config: MobileConfig, expected: MobileHost) throws -> MobileTransfer {
+        func hex64(_ value: String) -> Bool {
+            value.utf8.count == 64 && value.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
+        }
+        guard version == 1, host == expected, address == config.address, port == config.port,
+              hex64(fingerprint), hex64(offer) else { throw DesktopError.invalid }
+        let expiry = Date(timeIntervalSince1970: Double(expiresAt) / 1000)
+        guard expiry > Date() else { throw DesktopError.stale }
+        // Encode only the phone contract. Never copy extra desktop response fields into the QR.
+        let data = try JSONEncoder().encode(self)
+        guard data.count <= 2048 else { throw DesktopError.tooLarge }
+        let filter = CIFilter(name: "CIQRCodeGenerator", parameters: [
+            "inputMessage": data, "inputCorrectionLevel": "L"
+        ])
+        let image = filter?.outputImage.flatMap { CIContext().createCGImage($0, from: $0.extent) }
+        return MobileTransfer(json: String(decoding: data, as: UTF8.self), image: image, expiry: expiry)
+    }
+}
+
+struct MobileTransfer {
+    let json: String
+    let image: CGImage?
+    let expiry: Date
+}
+
+struct MobileStatus: Decodable {
+    fileprivate let host: MobileHost
+    let enabled: Bool
+    let interfaces: [MobileInterface]
+    let projects: [MobileProject]
+    let config: MobileConfig?
+    let pending: MobileApproval?
+    let device: MobileDevice?
+    let error: String?
+    fileprivate var offer: MobileOffer?
+
+    fileprivate func validate(_ expected: MobileHost) throws {
+        guard host == expected else { throw DesktopError.changed }
+        guard enabled == (config != nil), config?.valid != false,
+              Set(interfaces).count == interfaces.count, interfaces.allSatisfy(\.isPrivateLAN),
+              Set(projects.map(\.project)).count == projects.count,
+              projects.allSatisfy({ validLabel($0.project) && validLabel($0.title, limit: 512) }),
+              [pending != nil, device != nil, offer != nil].filter({ $0 }).count <= (enabled ? 1 : 0)
+        else { throw DesktopError.invalid }
+        if let pending {
+            guard validLabel(pending.pending), validLabel(pending.device, limit: 64),
+                  pending.comparison.utf8.count == 6, pending.comparison.utf8.allSatisfy({ (48...57).contains($0) }),
+                  pending.expiresAt > 0 else { throw DesktopError.invalid }
+        }
+        if let device {
+            guard validLabel(device.grant), validLabel(device.device, limit: 64),
+                  (device.lastContact ?? 0) >= 0 else { throw DesktopError.invalid }
+        }
+    }
+}
+
+enum MobileRequest: Equatable {
+    case status, enable(MobileConfig), enroll, approve(MobileApproval), revoke(String), disable
+
+    fileprivate func payload() throws -> J {
+        switch self {
+        case .status: return ["kind": "status"]
+        case .enable(let config):
+            guard config.valid, config.supported else { throw DesktopError.invalid }
+            return ["kind": "enable", "confirmed": true, "config": [
+                "interface": .string(config.interface), "address": .string(config.address),
+                "port": .int(Int64(config.port)), "projects": .array(config.projects.map(J.string)),
+                "features": .array(config.features.map(J.string))
+            ]]
+        case .enroll: return ["kind": "enroll", "confirmed": true]
+        case .approve(let approval):
+            guard validLabel(approval.pending), approval.expiry > Date() else { throw DesktopError.stale }
+            return ["kind": "approve", "confirmed": true, "pending": .string(approval.pending)]
+        case .revoke(let grant):
+            guard validLabel(grant) else { throw DesktopError.invalid }
+            return ["kind": "revoke", "confirmed": true, "grant": .string(grant)]
+        case .disable: return ["kind": "disable", "confirmed": true]
+        }
+    }
+}
+
+extension NativeClient {
+    // Use the bound desktop transport without admitting enrollment to generic sends or saved requests.
+    func mobile(_ request: MobileRequest) async throws -> (MobileStatus, MobileTransfer?) {
+        guard validLabel(identity.instanceKey), validLabel(identity.incarnation) else { throw DesktopError.changed }
+        let envelope: J = ["incarnation": .string(identity.incarnation), "method": "POST",
+                           "path": "/desktop/mobile", "body": try request.payload()]
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.withoutEscapingSlashes, .sortedKeys]
+        let data = try encoder.encode(envelope)
+        guard data.count <= 16 * 1024 else { throw DesktopError.tooLarge }
+        try Task.checkCancellation()
+        let response = try await exchange(data, 10)
+        try Task.checkCancellation()
+        guard response.count <= 256 * 1024 + (response.last == 10 ? 1 : 0) else { throw DesktopError.tooLarge }
+        let decoder = JSONDecoder()
+        let frame = try decoder.decode(J.self, from: response)
+        guard frame["instance_key"].text == identity.instanceKey, frame["incarnation"].text == identity.incarnation
+        else { throw DesktopError.changed }
+        if frame["status"] == 404 { throw DesktopError.unsupported }
+        let body = frame["body"]
+        guard frame["status"] == 200, !body.fields.values.contains(.null),
+              body["device"].fields["lastContact"] != .null,
+              body.fields["credential"] == nil, body.fields["exchange"] == nil else { throw DesktopError.invalid }
+        var status = try decoder.decode(MobileStatus.self, from: encoder.encode(body))
+        let expected = MobileHost(instance: identity.instanceKey, boot: identity.incarnation)
+        try status.validate(expected)
+        var transfer: MobileTransfer?
+        if let offer = status.offer {
+            guard request == .enroll, status.error == nil, let config = status.config else { throw DesktopError.invalid }
+            transfer = try offer.transfer(for: config, expected: expected)
+            status.offer = nil
+        }
+        return (status, transfer)
+    }
+}

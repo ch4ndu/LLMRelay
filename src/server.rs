@@ -611,6 +611,7 @@ pub(crate) async fn serve_locked(
     let (failure_tx, mut failure_rx) = watch::channel(None::<String>);
     let control_app = app.clone();
     let control_instance = serde_json::to_value(&record)?;
+    app.mobile.start();
     let control_tx = shutdown_tx.clone();
     let control_failure = failure_tx.clone();
     let control_task = tokio::spawn(async move {
@@ -790,6 +791,7 @@ pub(crate) async fn serve_locked(
 
     backup_cancelled.store(true, AtomicOrdering::SeqCst);
     let _ = shutdown_tx.send(true);
+    app.mobile.shutdown().await;
     let automatic_error = if let Some(task) = automatic {
         task.await
             .err()

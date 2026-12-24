@@ -1,0 +1,483 @@
+package app.agentpane.mobile
+
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import kotlin.time.Clock
+import kotlin.time.TimeMark
+import kotlin.time.TimeSource
+import kotlin.uuid.Uuid
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+internal enum class Screen(val title: String) {
+    QUEUE("Queue"), TEAM("Task and team"), NEEDS("Needs you"), MAC("Mac"),
+    GUIDE("Manager guidance"), TOOLS("Task permissions")
+}
+
+internal data class Selection(val needs: Boolean = false, val offset: Int = 0, val task: TaskInput? = null)
+
+internal data class ReadTicket(val selection: Selection, val epoch: Long) {
+    fun accepts(selection: Selection, epoch: Long, active: Boolean) =
+        active && this.selection == selection && this.epoch == epoch
+}
+
+internal data class Snapshot(
+    val selection: Selection,
+    val page: Page,
+    val detail: Detail?,
+    val features: Set<Feature>,
+    val received: TimeMark = TimeSource.Monotonic.markNow(),
+) {
+    fun current(selection: Selection) = this.selection == selection && received.elapsedNow().inWholeSeconds < 10
+}
+
+internal fun Unresolved.belongsTo(pair: Pairing?) = pair != null && pair.host == host && pair.grant.grant == grant
+
+internal fun Receipt.confirmedFor(key: Operation): Boolean {
+    if (this.key != key || reason == Reason.UNKNOWN) return false
+    if (reason == Reason.REPLACED) {
+        return when (key.kind) {
+            Kind.DECIDE -> state == Delivery.REFUSED
+            Kind.GUIDE, Kind.REPLY, Kind.EDIT, Kind.CANCEL -> state == Delivery.CANCELLED
+        }
+    }
+    return when (state) {
+        Delivery.REFUSED -> true
+        Delivery.DELIVERED -> key.kind == Kind.DECIDE
+        Delivery.CANCELLED -> key.kind != Kind.DECIDE
+        Delivery.QUEUED, Delivery.WRITTEN, Delivery.SUBMITTED, Delivery.ACKNOWLEDGED ->
+            key.kind != Kind.DECIDE && key.kind != Kind.CANCEL && guidance != null
+        Delivery.RECORDED, Delivery.UNKNOWN, Delivery.UNCERTAIN -> false
+    }
+}
+
+internal fun PhoneState.reconciled(item: Unresolved, receipt: Receipt): PhoneState? {
+    if (!item.belongsTo(pairing) || item !in unresolved || !receipt.confirmedFor(item.key)) return null
+    return PhoneState(pairing, unresolved - item)
+}
+
+internal fun Receipt.statusLabel(confirmed: Boolean): String = when {
+    confirmed || state == Delivery.UNCERTAIN -> state.label(reason)
+    key.kind == Kind.DECIDE && state == Delivery.RECORDED -> state.label(reason)
+    else -> Delivery.UNKNOWN.label(reason)
+}
+
+internal fun nowMillis() = Clock.System.now().toEpochMilliseconds()
+
+internal suspend fun dispatchOnce(
+    item: Unresolved,
+    persist: suspend (Unresolved) -> Unit,
+    stillCurrent: () -> Boolean,
+    send: suspend () -> Reply<Receipt>,
+    lookup: suspend (Unresolved) -> Unit,
+): Reply<Receipt>? {
+    persist(item)
+    currentCoroutineContext().ensureActive()
+    if (!stillCurrent()) return null
+    val result = try {
+        send()
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (_: Exception) {
+        currentCoroutineContext().ensureActive()
+        null
+    }
+    // A final peer check can fail even after the Mac has committed the action.
+    if (result != null && result.error != Failure.UNKNOWN && result.error != Failure.BLOCKED) return result
+    currentCoroutineContext().ensureActive()
+    lookup(item)
+    return null
+}
+
+private class Rejected(val failure: Failure) : Exception()
+private class StorageFailure : Exception()
+private fun <T : Any> Reply<T>.value(): T = data ?: throw Rejected(error ?: Failure.UNKNOWN)
+
+internal class MobileState(private val platform: MobilePlatform) {
+    private var phone by mutableStateOf<PhoneState?>(null)
+    private var session: CoroutineScope? = null
+    private var enrollment by mutableStateOf<Pair<Offer, Pending>?>(null)
+    private var statusIndex = 0
+    private var revision by mutableStateOf(0L)
+    private var selected by mutableStateOf(Selection())
+    private var last by mutableStateOf<Snapshot?>(null)
+    private var pendingRead: ReadTicket? = null
+    private var connected by mutableStateOf(false)
+
+    var screen by mutableStateOf(Screen.QUEUE)
+        private set
+    var busy by mutableStateOf(false)
+        private set
+    var error by mutableStateOf<String?>(null)
+        private set
+    var notice by mutableStateOf<String?>(null)
+        private set
+    var now by mutableStateOf(nowMillis())
+        private set
+
+    val ready get() = phone != null
+    val endpoint get() = phone?.pairing?.endpoint
+    val pending get() = enrollment?.second?.comparison
+    val pendingAddress get() = enrollment?.first?.address
+    val unresolved get() = phone?.unresolved.orEmpty()
+    val snapshot get() = last?.takeIf { it.selection == selected }
+    val online get() = platform.foreground.value && connected && snapshot?.current(selected) == true
+    val epoch get() = revision
+    val listScreen get() = if (selected.needs) Screen.NEEDS else Screen.QUEUE
+    val offset get() = selected.offset
+    val hasTask get() = selected.task != null
+    val canAct get() = online && !busy && unresolved.none {
+        it.belongsTo(phone?.pairing) && it.key.project == selected.task?.project && it.key.task == selected.task?.task
+    }
+
+    suspend fun observe() {
+        platform.foreground.collectLatest { active ->
+            if (!active) return@collectLatest
+            try {
+                coroutineScope {
+                    session = this
+                    runOnce {
+                        load()
+                        update()
+                    }
+                    while (true) {
+                        delay(5_000)
+                        now = nowMillis()
+                        if (ready && (endpoint != null || pending != null)) refresh()
+                    }
+                }
+            } finally {
+                session = null
+                invalidate()
+            }
+        }
+    }
+
+    internal fun invalidate() {
+        pendingRead = null
+        connected = false
+        revision++
+    }
+
+    private fun reset(pair: Pairing?, message: String?) {
+        selected = Selection()
+        last = null
+        enrollment = null
+        screen = Screen.QUEUE
+        notice = message
+        phone = PhoneState(pair, unresolved)
+        invalidate()
+    }
+
+    private suspend fun save(next: PhoneState) {
+        // A lifecycle cancellation must not split a secure write from the next foreground load.
+        try {
+            withContext(NonCancellable) { checkNotNull(platform.storage).save(next) }
+            phone = next
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            throw StorageFailure()
+        }
+        currentCoroutineContext().ensureActive()
+    }
+
+    private suspend fun load() {
+        val stored = try {
+            checkNotNull(platform.storage).load()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            throw StorageFailure()
+        }
+        restore(stored)
+    }
+
+    internal fun restore(stored: PhoneState) {
+        val old = phone?.pairing
+        val pair = stored.pairing
+        if (old?.host != pair?.host || old?.grant?.grant != pair?.grant?.grant || old?.endpoint != pair?.endpoint) {
+            reset(pair, null)
+        }
+        phone = stored
+    }
+
+    private fun runOnce(block: suspend () -> Unit) {
+        val scope = session ?: return
+        if (busy || !platform.foreground.value) return
+        busy = true
+        error = null
+        scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            try {
+                block()
+            } catch (_: StorageFailure) {
+                invalidate()
+                last = null
+                phone = null
+                error = "Secure storage is unavailable. Unlock your phone and try again. Check the Mac for pending requests."
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Rejected) {
+                invalidate()
+                if (failure.failure in setOf(Failure.UNAUTHORIZED, Failure.REPLACED, Failure.BLOCKED)) last = null
+                error = failure.failure.explanation()
+            } catch (_: Exception) {
+                currentCoroutineContext().ensureActive()
+                invalidate()
+                error = "Could not verify the Mac. Check Wi-Fi and local network access. Keep the Mac awake and refresh."
+            } finally {
+                busy = false
+            }
+        }
+    }
+
+    private suspend fun withMac(block: suspend (MobileClient, Pairing) -> Unit) {
+        val pair = phone?.pairing ?: return
+        val client = MobileClient(checkNotNull(platform.transport), pair.endpoint, pair.host, pair.grant)
+        try {
+            block(client, pair)
+        } catch (failure: Rejected) {
+            val revoked = applyRevocation(pair, failure.failure) ?: throw failure
+            save(revoked)
+        } finally {
+            client.close()
+        }
+    }
+
+    internal fun applyRevocation(pair: Pairing, failure: Failure): PhoneState? {
+        if (failure != Failure.REVOKED || pair !== phone?.pairing) return null
+        reset(null, "The Mac revoked access. Pair again to reconnect.")
+        return checkNotNull(phone)
+    }
+
+    fun refresh() = runOnce {
+        if (!ready) load()
+        update()
+    }
+
+    private suspend fun update() {
+        enrollment?.let { (offer, exchange) -> claim(offer, exchange) }
+        withMac { client, pair ->
+            val keys = unresolved.filter { it.belongsTo(pair) }
+            if (keys.isNotEmpty()) {
+                val key = keys[statusIndex % keys.size]
+                statusIndex = (statusIndex + 1) % keys.size
+                lookup(client, key)
+            }
+            read(client, pair)
+        }
+    }
+
+    internal fun beginRead() = ReadTicket(selected, revision).also { pendingRead = it }
+
+    private suspend fun read(client: MobileClient, pair: Pairing) {
+        val ticket = beginRead()
+        val selection = ticket.selection
+        val page = client.queue(QueueInput(selection.offset, 25, selection.needs)).value()
+        val features = Feature.supported(page.features) intersect Feature.supported(pair.grant.features)
+        if (last?.features?.any { it !in features } == true ||
+            selection.task != null && page.projects.none { it.project == selection.task.project }
+        ) {
+            throw Rejected(Failure.REPLACED)
+        }
+        require(Feature.MONITOR in features)
+        val detail = selection.task?.let { task ->
+            client.task(task).value().also {
+                require(Feature.PERMISSION in features || it.permissions.isEmpty())
+                require(Feature.GUIDANCE in features || (it.manager == null && it.guidance.isEmpty()))
+            }
+        }
+        currentCoroutineContext().ensureActive()
+        acceptRead(ticket, Snapshot(selection, page, detail, features))
+    }
+
+    internal fun acceptRead(ticket: ReadTicket, result: Snapshot) {
+        if (ticket !== pendingRead) return
+        pendingRead = null
+        if (!ticket.accepts(selected, revision, platform.foreground.value) || result.selection != selected) return
+        if (connected && last?.current(selected) == false) invalidate()
+        last = result
+        connected = true
+        now = nowMillis()
+    }
+
+    fun show(target: Screen, task: TaskInput? = selected.task, offset: Int = selected.offset) {
+        if (busy) return
+        val next = when (target) {
+            Screen.QUEUE, Screen.NEEDS -> Selection(target == Screen.NEEDS, offset)
+            Screen.MAC -> selected.copy(task = null)
+            Screen.TEAM -> if (task == null) Selection() else selected.copy(task = task)
+            Screen.GUIDE, Screen.TOOLS -> selected.copy(task = task)
+        }
+        screen = target
+        if (next.task != selected.task) {
+            notice = null
+        }
+        if (next != selected || !online) {
+            selected = next
+            invalidate()
+            refresh()
+        }
+    }
+
+    fun forget() = runOnce {
+        save(PhoneState(null, unresolved))
+        reset(null, "Forgot the Mac on this phone. Revoke this phone in Mobile access on the Mac.")
+    }
+
+    fun acknowledge(item: Unresolved) = runOnce {
+        save(PhoneState(phone?.pairing, unresolved - item))
+        notice = "Removed the local reminder. This does not change the request on the Mac."
+    }
+
+    fun canCheck(item: Unresolved) = item in unresolved && item.belongsTo(phone?.pairing)
+
+    fun check(item: Unresolved) = runOnce {
+        if (canCheck(item)) withMac { client, pair ->
+            lookup(client, item)
+            read(client, pair)
+        }
+    }
+
+    fun pair(raw: String) = runOnce {
+        if (!ready || endpoint != null || pending != null) return@runOnce
+        notice = null
+        val offer = try {
+            parseOffer(raw)
+        } catch (_: IllegalArgumentException) {
+            error = "Invalid or expired code. Get a new code from Mobile access on your Mac."
+            return@runOnce
+        }
+        val client = MobileClient(checkNotNull(platform.transport), offer.endpoint, offer.host)
+        try {
+            enrollment = offer to client.pair(offer, "AgentPane phone").value()
+        } finally {
+            client.close()
+        }
+    }
+
+    fun cancelPairing() {
+        if (!busy) {
+            enrollment = null
+            notice = "Pairing cancelled. Discard the request on your Mac."
+            error = null
+        }
+    }
+
+    private suspend fun claim(offer: Offer, exchange: Pending) {
+        if (exchange.expiresAt <= nowMillis()) {
+            enrollment = null
+            throw Rejected(Failure.EXPIRED)
+        }
+        val client = MobileClient(checkNotNull(platform.transport), offer.endpoint, offer.host)
+        try {
+            // Only an explicit pending response permits another claim.
+            val reply = try {
+                client.claim(exchange)
+            } catch (failure: Exception) {
+                enrollment = null
+                notice = "Approval is uncertain. Check Mobile access on your Mac before pairing again."
+                throw failure
+            }
+            if (reply.error == Failure.PENDING) return
+            enrollment = null
+            val pair = Pairing(offer.endpoint, offer.host, reply.value())
+            notice = "If pairing did not finish, revoke this phone on the Mac and pair again."
+            save(PhoneState(pair, unresolved))
+            reset(pair, null)
+        } finally {
+            client.close()
+        }
+    }
+
+    private suspend fun record(item: Unresolved, receipt: Receipt) {
+        require(receipt.key == item.key)
+        val reconciled = phone?.reconciled(item, receipt)
+        val status = receipt.statusLabel(confirmed = reconciled != null)
+        // A later edit keeps the guidance ID. Only the operation receipt describes this submission.
+        notice = "Last request check · ${item.key.kind.label()} · $status · Task ${item.key.task.value}"
+        if (reconciled != null) save(reconciled)
+    }
+
+    private suspend fun lookup(client: MobileClient, item: Unresolved) {
+        if (!canCheck(item)) return
+        applyStatus(item, client.status(item.key))
+    }
+
+    internal suspend fun applyStatus(item: Unresolved, result: Reply<Receipt>) {
+        if (!canCheck(item) || !result.matchesScope(item.host, item.grant)) return
+        require(result.data == null || result.data.key == item.key)
+        if (result.error in setOf(Failure.UNKNOWN, Failure.REPLACED, Failure.EXPIRED, Failure.BLOCKED)) {
+            notice = "Original request unconfirmed. Check it on your Mac before trying again."
+        } else record(item, result.value())
+    }
+
+    fun submit(review: Review) {
+        if (!canAct || review.epoch != revision) return
+        runOnce {
+            withMac { client, pair ->
+                read(client, pair)
+                val fresh = snapshot
+                val change = fresh?.takeIf { online && review.epoch == revision }?.let(review::revalidate)
+                if (change == null) {
+                    notice = "The task changed. Review it again on your Mac or phone."
+                    return@withMac
+                }
+                val action = review.action(change, Uuid.random().toString())
+                if (!client.fits(action)) {
+                    error = "The message is too large to send. Shorten it and try again."
+                    return@withMac
+                }
+                val item = Unresolved(pair.host, pair.grant.grant, action.key)
+                val result = dispatchOnce(
+                    item,
+                    persist = { save(PhoneState(pair, unresolved + it)) },
+                    stillCurrent = { online && review.epoch == revision },
+                    send = {
+                        invalidate()
+                        notice = "Result unknown. Check request status before trying again."
+                        client.action(action)
+                    },
+                    lookup = { lookup(client, it) },
+                )
+                when {
+                    result == null -> Unit
+                    result.error != null -> {
+                        val reason = checkNotNull(result.error)
+                        val refused = reason in setOf(Failure.REPLACED, Failure.INVALID, Failure.UNSUPPORTED)
+                        if (refused && result.grant == pair.grant.grant) {
+                            save(PhoneState(pair, unresolved - item))
+                            notice = "Request refused. ${reason.explanation()}"
+                        }
+                        throw Rejected(reason)
+                    }
+                    else -> record(item, result.value())
+                }
+                read(client, pair)
+            }
+        }
+    }
+}
+
+private fun Failure.explanation() = when (this) {
+    Failure.EXPIRED -> "Pairing expired. Get a new code on the Mac."
+    Failure.UNAUTHORIZED, Failure.REVOKED -> "Access unavailable. Check Mobile access on the Mac and pair again."
+    Failure.UNSUPPORTED -> "This Mac does not support this request. Check Mobile access and app versions."
+    Failure.REPLACED -> "This task or request changed. Refresh and review it again."
+    Failure.BLOCKED -> "The Mac cannot safely handle this request here. Open the task on your Mac."
+    Failure.BUSY -> "The Mac is busy. Refresh to check the latest status."
+    Failure.CONFLICT -> "The request does not match the Mac’s record. Check it on the Mac."
+    Failure.INVALID -> "The Mac could not use this request. Check your input and refresh."
+    Failure.PENDING -> "Waiting for approval on your Mac."
+    Failure.UNKNOWN -> "The Mac could not confirm the result. Refresh and check the task on the Mac."
+}

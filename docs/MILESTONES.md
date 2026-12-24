@@ -16,6 +16,12 @@ original-folder task cannot admit a second original writer.
   notification coverage and explaining a missing or changed approval
   before an overnight run. Never treat a quiet terminal as authorization.
 
+## Mobile companion
+
+Start with LAN monitoring, Manager guidance and individual tool decisions.
+See the [mobile rollout](MOBILE_MILESTONES.md) for device checks and later
+features. Tailscale follows the local workflow.
+
 ## Studio workspace
 
 The native workspace uses one layout for project setup, the task board,

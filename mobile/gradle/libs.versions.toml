@@ -1,0 +1,26 @@
+[versions]
+agp = "9.2.1"
+kotlin = "2.4.21"
+compose = "1.12.1"
+ktor = "3.6.3"
+
+[libraries]
+activity = { module = "androidx.activity:activity-compose", version = "1.12.4" }
+scanner = { module = "com.google.android.gms:play-services-code-scanner", version = "16.1.0" }
+serialization = { module = "org.jetbrains.kotlinx:kotlinx-serialization-json", version = "1.10.0" }
+coroutines = { module = "org.jetbrains.kotlinx:kotlinx-coroutines-core", version = "1.10.2" }
+ktor-core = { module = "io.ktor:ktor-client-core", version.ref = "ktor" }
+ktor-okhttp = { module = "io.ktor:ktor-client-okhttp", version.ref = "ktor" }
+ktor-darwin = { module = "io.ktor:ktor-client-darwin", version.ref = "ktor" }
+foundation = { module = "org.jetbrains.compose.foundation:foundation", version.ref = "compose" }
+ui = { module = "org.jetbrains.compose.ui:ui", version.ref = "compose" }
+runtime = { module = "org.jetbrains.compose.runtime:runtime", version.ref = "compose" }
+material3 = { module = "org.jetbrains.compose.material3:material3", version = "1.9.0" }
+
+[plugins]
+android-app = { id = "com.android.application", version.ref = "agp" }
+android-library = { id = "com.android.kotlin.multiplatform.library", version.ref = "agp" }
+multiplatform = { id = "org.jetbrains.kotlin.multiplatform", version.ref = "kotlin" }
+serialization = { id = "org.jetbrains.kotlin.plugin.serialization", version.ref = "kotlin" }
+compose = { id = "org.jetbrains.compose", version.ref = "compose" }
+compiler = { id = "org.jetbrains.kotlin.plugin.compose", version.ref = "kotlin" }

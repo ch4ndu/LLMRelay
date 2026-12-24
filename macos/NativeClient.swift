@@ -3210,6 +3210,10 @@ final class DesktopModel: ObservableObject {
     @Published var ticketFilters = TicketFilters()
     var managedDataDirectory: String?
     weak var chatKeyboard: ChatTerminal?
+    var mobileClient: NativeClient? {
+        guard !readOnly, problem == nil, !state.isNull else { return nil }
+        return client
+    }
     @Published var chatTarget: ChatTarget? {
         willSet { if newValue != chatTarget { chatKeyboard?.handBack() } }
     }

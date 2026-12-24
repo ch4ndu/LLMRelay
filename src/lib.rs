@@ -15,6 +15,7 @@ pub mod export;
 pub mod import;
 pub mod knowledge;
 mod ledger;
+mod mobile;
 pub mod model_catalog;
 pub mod operations;
 pub mod permissions;

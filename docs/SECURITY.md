@@ -221,7 +221,14 @@ While a request is pending, the app blocks unrelated changes.
 When the service confirms safe separation, the app can retain the original
 request and receipt in a private `retained-<id>.json` file in the same folder.
 
-The Mac app uses native service requests. The service exposes no TCP listener, page renderer, bootstrap token or browser sign-in endpoint.
+The Mac app uses native service requests. By default the service opens no
+TCP listener. Mobile access can open a separate HTTPS listener on a chosen
+private LAN address. It provides no browser sign-in or desktop command
+proxy. Confirm the phone on the Mac after matching the pairing digits.
+Treat the QR and manual code as secrets. Restrict projects and grant only
+the actions needed. Revoke lost phones immediately. Disabling access or
+restarting the service invalidates the pairing.
+
 Notification activation revalidates the immutable episode against current
 service state and the saved target fingerprint. It grants navigation only.
 

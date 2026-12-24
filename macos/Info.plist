@@ -12,4 +12,5 @@
   <key>LSMinimumSystemVersion</key><string>12.0</string>
   <key>LSUIElement</key><false/>
   <key>NSHighResolutionCapable</key><true/>
+  <key>NSLocalNetworkUsageDescription</key><string>Mobile access lets your paired phone reach this Mac on your local network to check selected projects and use the permissions you choose.</string>
 </dict></plist>

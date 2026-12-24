@@ -1,0 +1,116 @@
+version: 1
+encoding: |
+  UTF-8 application/json. Objects below use name:type, ? for omitted optional
+  fields, [] for arrays. No nulls, duplicate keys, extra request fields or
+  unknown request alternatives. Ignore additional response fields. IDs are
+  opaque nonblank strings (1..128 UTF-8 bytes, no controls), times Unix ms,
+  counters nonnegative signed 64-bit. Secrets are 32 random bytes as 64
+  lowercase hex digits. Never log bodies, headers, QR or secrets.
+transport: |
+  POST only, no query, redirects, proxies, cookies, caching or automatic retry.
+  HTTPS to canonical private IPv4 literal and port from Offer. Check direct
+  destination, exact SHA-256 of leaf DER, IP SAN and validity before any HTTP.
+  Limit body to 16 KiB request and 256 KiB response. Reject oversized content.
+  All paths below relative to /mobile/v1/. All requests except pair and claim
+  require Authorization Bearer <credential>. Identity must match the grant.
+  Always echo server instance and boot. Reject wrong identity, version,
+  grant or response shape before applying results. Never retry an action.
+  200 Reply<T> for success, 4xx/5xx Failure otherwise. Unknown errors, states
+  or missing features disable related writes. REVOKED only for a verified
+  revoked grant. UNAUTHORIZED alone does not establish revocation.
+types:
+  Identity: "{instance:Id, boot:Id}"
+  Offer: "{version:1, host:Identity, address:IPv4, port:1..65535, fingerprint:hex64, offer:Secret, expiresAt:ms}"
+  Pending: "{exchange:Secret, comparison:6 decimal digits, expiresAt:ms}"
+  Grant: "{grant:Id, credential:Secret, features:[Feature]}"
+  Feature: "monitor | guidance | permission (ignore unknown names)"
+  Reply<T>: "{version:1, host:Identity, grant?:Id, data:T} (grant required for authenticated paths)"
+  Failure: "{version:1, host:Identity, grant?:Id, error:Error}"
+  Error: "EXPIRED | UNAUTHORIZED | UNSUPPORTED | REPLACED | UNKNOWN | REVOKED | PENDING | INVALID | BLOCKED | BUSY | CONFLICT"
+  Request<T>: "{version:1, host:Identity, grant?:Id, input:T} (grant required for authenticated paths)"
+routes:
+  pair: "{offer:Secret, device:string} -> Pending"
+  claim: "{exchange:Secret} -> Grant"
+  queue: "{offset:int, limit:1..50, needsOnly:boolean} -> Page"
+  task: "{project:Id, task:Id} -> Detail"
+  action: "Action -> Receipt"
+  status: "Operation -> Receipt"
+pairing: |
+  Manual transfer and QR are the same Offer JSON (max 2048 bytes). Consume
+  offer once. Match comparison on both screens. Only claim with the same
+  exchange can obtain the credential once after explicit Mac approval.
+  PENDING permits polling claim until expiry. Revoke, disable or restart
+  invalidate enrollment. Device label max 64 bytes. Grant features are the
+  intersection with supported capabilities. Require monitor for reads.
+reads:
+  Page: "{features:[Feature], projects:[Project], total:int, needsCount:int, offset:int, tasks:[Task]}"
+  Project: "{project:Id, title:string}"
+  Task: "{project:Id, task:Id, title:string, phase:string, updatedAt:ms, attempt?:Id, progress?:string, wait?:Wait, slots:int}"
+  Wait: "QUESTION | PERMISSION | WATCH | BLOCKED | UNKNOWN"
+  Detail: "{summary:Task, team:[Member], manager?:Recipient, question?:Id, questionText?:string, guidance:[Message], permissions:[Permission]}"
+  Member: "{role:string, provider:string, phase:string, updatedAt:ms}"
+  Recipient: "{attempt:Id, generation:long, session:Id, taskVersion:long}"
+  Message: "{guidance:Id, revision:long, text:string, state:State, updatedAt:ms, editable:boolean, reason?:Reason}"
+  Permission: "{target:Tool, provider:string, role:string, command:string, workspace:string, createdAt:ms}"
+  Tool: "{attempt:Id, generation:long, session:Id, request:Id, requestBoot:Id, revision:long}"
+  restrictions: |
+    Scope before paging and counts. total counts matching rows, needsCount
+    counts all scoped waits. Max 64 projects, 64 members, 50 recent mobile
+    messages and 32 actionable permissions per detail. Fail closed on overflow
+    of actionable data. Titles max 512 bytes, plain labels max 128, command
+    max 8192, workspace max 1024. No prompts, raw reports or other paths.
+    Workspace shows the human-readable mode and relative root only. Never
+    expose an absolute path.
+    Only expose exact command and workspace for authorized actionable detail.
+    Without guidance access omit manager, question and questionText and
+    return empty guidance. Omit manager unless eligible. Return question
+    and questionText together only for a verified current Manager question
+    recognized as a standalone question. Free-form summaries require review
+    on the Mac. Reply requires the exact question ID.
+    Filter guidance by the exact authenticated device grant before limiting.
+    Message.text is the user's own text at the returned revision.
+    Both texts must be nonblank and at most 8192 UTF-8 bytes each. If required
+    text is unavailable or exceeds limits, return BLOCKED. Never truncate.
+    Unknown waits are non-actionable. Never infer progress from slots.
+actions:
+  Operation: "{operation:canonical UUID v4, project:Id, task:Id, kind:Kind}"
+  Kind: "guide | reply | edit | cancel | decide"
+  Action: "{key:Operation, change:Change} (key.kind must equal change.kind)"
+  guide: "{kind:guide, recipient:Recipient, text:string}"
+  reply: "{kind:reply, recipient:Recipient, question:Id, text:string}"
+  edit: "{kind:edit, recipient:Recipient, guidance:Id, revision:long, text:string}"
+  cancel: "{kind:cancel, recipient:Recipient, guidance:Id, revision:long}"
+  decide: "{kind:decide, target:Tool, decision:ALLOW_ONCE | DENY}"
+  Receipt: "{key:Operation, state:State, guidance?:Id, reason?:Reason}"
+  State: "QUEUED | WRITTEN | SUBMITTED | ACKNOWLEDGED | UNCERTAIN | CANCELLED | RECORDED | DELIVERED | REFUSED | UNKNOWN"
+  Reason: "WATCH | ENDED | REPLACED | DISCONNECTED | HELD | UNKNOWN"
+  restrictions: |
+    Nonblank text max 8192 UTF-8 bytes, subject to stricter desktop limits.
+    Echo the reviewed Recipient including required nonnegative signed 64-bit
+    taskVersion for guide, reply, edit and cancel. Include it in the action
+    hash and recheck it in the write transaction. Reject stale versions as
+    REPLACED. Require a new review before submitting a changed action.
+    Require guidance or permission feature respectively. Persist key with
+    original host and grant before sending. Scope receipt to grant and key,
+    compare canonical action hash including question. Conflict on mismatch.
+    Status never writes. Unknown or missed receipt stays uncertain. Never
+    replay under another boot or grant. Only acknowledged means acknowledged.
+admin:
+  path: POST /desktop/mobile
+  boundary: |
+    Authenticated local native desktop only. Require existing binding,
+    current instance and boot, unattached human peer. No LAN dispatch.
+    Payloads below inside existing native framing. No persistence of secrets.
+    Require confirmed:true on every mutation. Verify current pending id
+    on approval and current grant on revoke. Disable closes all access.
+  request: "{kind:status} | {kind:enable, confirmed:true, config:Config} | {kind:enroll, confirmed:true} | {kind:approve, confirmed:true, pending:Id} | {kind:revoke, confirmed:true, grant:Id} | {kind:disable, confirmed:true}"
+  Config: "{interface:string, address:IPv4, port:1..65535, projects:[Id], features:[Feature]}"
+  response: "{host:Identity, enabled:boolean, interfaces:[Interface], projects:[Project], config?:Config, offer?:Offer, pending?:Approval, device?:Device, error?:Error}"
+  Interface: "{interface:string, address:IPv4}"
+  Approval: "{pending:Id, device:string, comparison:6 decimal digits, expiresAt:ms}"
+  Device: "{grant:Id, device:string, lastContact?:ms}"
+  rules: |
+    Offer only on enroll response. Require explicit directly attached
+    private interface and nonempty project selection. Default monitor only.
+    Change config by disabling first. One pending enrollment or device at
+    a time. Never expose exchange or credential to the desktop client.

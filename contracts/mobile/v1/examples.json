@@ -1,0 +1,59 @@
+{
+  "success": {
+    "version": 1,
+    "host": {"instance": "mac", "boot": "boot-1"},
+    "grant": "phone",
+    "data": {
+      "features": ["monitor", "future"],
+      "projects": [{"project": "p1", "title": "Garden"}],
+      "total": 1, "needsCount": 1, "offset": 0,
+      "tasks": [{"project": "p1", "task": "t1", "title": "Water plants", "phase": "running", "updatedAt": 1000, "slots": 2, "wait": "FUTURE"}],
+      "additional": true
+    }
+  },
+  "expired": {"version":1,"host":{"instance":"mac","boot":"boot-1"},"error":"EXPIRED"},
+  "unauthorized": {"version":1,"host":{"instance":"mac","boot":"boot-1"},"error":"UNAUTHORIZED"},
+  "unsupported": {"version":1,"host":{"instance":"mac","boot":"boot-1"},"error":"UNSUPPORTED"},
+  "replaced": {"version":1,"host":{"instance":"mac","boot":"boot-1"},"grant":"phone","error":"REPLACED"},
+  "unknown": {"version":1,"host":{"instance":"mac","boot":"boot-1"},"grant":"phone","error":"UNKNOWN"},
+  "detail": {
+    "version": 1,
+    "host": {"instance":"mac","boot":"boot-1"},
+    "grant": "phone",
+    "data": {
+      "summary": {"project":"p1","task":"t1","title":"Water plants","phase":"running","updatedAt":1000,"slots":2,"attempt":"a1","wait":"QUESTION"},
+      "team": [],
+      "manager": {"attempt":"a1","generation":2,"session":"s1","taskVersion":7},
+      "question": "q1",
+      "questionText": "Should I continue?",
+      "guidance": [{"guidance":"g1","revision":1,"text":"Start with roses","state":"ACKNOWLEDGED","updatedAt":900,"editable":false}],
+      "permissions": []
+    }
+  },
+  "decide": {
+    "version": 1, "host": {"instance":"mac","boot":"boot-1"}, "grant": "phone",
+    "input": {
+      "key": {"operation":"78fc5651-9633-4dee-9da0-4448849c3284","project":"p1","task":"t1","kind":"decide"},
+      "change": {
+        "kind":"decide", "decision":"ALLOW_ONCE",
+        "target":{"attempt":"a1","generation":2,"session":"s1","request":"r1","requestBoot":"boot-1","revision":3}
+      }
+    }
+  },
+  "recorded": {
+    "version": 1, "host": {"instance":"mac","boot":"boot-1"}, "grant": "phone",
+    "data": {
+      "key": {"operation":"78fc5651-9633-4dee-9da0-4448849c3284","project":"p1","task":"t1","kind":"decide"},
+      "state": "RECORDED"
+    }
+  },
+  "action": {
+    "version": 1,
+    "host": {"instance":"mac","boot":"boot-1"},
+    "grant": "phone",
+    "input": {
+      "key": {"operation":"bb34e32d-a710-4d51-8114-643ebc5806a3","project":"p1","task":"t1","kind":"reply"},
+      "change": {"kind":"reply","recipient":{"attempt":"a1","generation":2,"session":"s1","taskVersion":7},"question":"q1","text":"Continue"}
+    }
+  }
+}

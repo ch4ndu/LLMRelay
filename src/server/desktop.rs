@@ -18,6 +18,7 @@ use serde::{de::DeserializeOwned, Serialize};
 use serde_json::{json, Value};
 
 mod inspection;
+mod mobile;
 pub(crate) use inspection::working_changes;
 
 pub(crate) fn authenticated(
@@ -26,6 +27,9 @@ pub(crate) fn authenticated(
     request: DesktopRequest,
     peer: crate::control::DesktopPeer<'_>,
 ) -> Response {
+    if request.path == "/desktop/mobile" && request.method == "POST" {
+        return mobile::admin(app, peer, request);
+    }
     if request.path == "/api/state" && request.method == "GET" && request.body.is_null() {
         return read_result(
             crate::workflow::state_with_chat(&app.store, Some(crate::chat::available(app))).map(

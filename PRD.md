@@ -157,6 +157,14 @@ recommendation or accept the saved result with exceptions recorded. I can
 start a fresh plan. A skipped or failed check stays visible. Waiving advice
 does not grant access to files or turn a failed check into a pass.
 
+### Check in from my phone
+
+I can opt in on an awake Mac, pair one Android phone or iPhone on the
+same private network and see only selected projects. I can separately
+allow Manager guidance and one-time tool decisions. I can see when a
+request still needs the Mac, when an answer is uncertain and when it is
+safe to act. I can revoke the phone or turn off access from the Mac.
+
 ## 6. Recover without guessing
 
 After a restart, lost connection, provider limit or interrupted action, I
