@@ -19,8 +19,9 @@ original-folder task cannot admit a second original writer.
 ## Mobile companion
 
 Start with LAN monitoring, Manager guidance and individual tool decisions.
-See the [mobile rollout](MOBILE_MILESTONES.md) for device checks and later
-features. Tailscale follows the local workflow.
+The [mobile rollout](MOBILE_MILESTONES.md) covers activity, review, Chat,
+delegation, delivery and optional Tailscale access. Joint phone and Mac
+trials remain open.
 
 ## Studio workspace
 

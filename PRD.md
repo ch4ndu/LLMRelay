@@ -165,6 +165,18 @@ allow Manager guidance and one-time tool decisions. I can see when a
 request still needs the Mac, when an answer is uncertain and when it is
 safe to act. I can revoke the phone or turn off access from the Mac.
 
+With the relevant grants I can catch up since my last review, opt into
+private alerts, use a widget and inspect saved work and agent output.
+I can comment on a reviewed line or have a separate conversation without
+directing a running task. I can save an idea offline, create and start a
+task separately, schedule drafts and pause eligible work.
+
+For eligible accepted results I review the destination and changes before
+each step. Creating a branch, committing, opening a pull request and merging
+an approved pull request each require my confirmation. An uncertain result
+stays visible until checked. I can explicitly switch to a configured
+Tailscale connection without expanding my permissions.
+
 ## 6. Recover without guessing
 
 After a restart, lost connection, provider limit or interrupted action, I

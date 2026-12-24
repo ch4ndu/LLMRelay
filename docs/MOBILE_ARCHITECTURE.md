@@ -1,14 +1,15 @@
-# AgentPane Mobile on a private LAN
+# AgentPane Mobile
 
 The Rust service on the Mac owns tasks, provider sessions and decisions.
-The companion is a foreground client. See [setup](../mobile/README.md)
+The phone acts in the foreground. Background checks read attention counts.
+See [setup](../mobile/README.md)
 and the [v1 contract](../contracts/mobile/v1/api.yaml).
 
 ## Enable and pair
 
 The native Mac settings panel uses the bound desktop exchange for
 `POST /desktop/mobile`. This is a local administrative route. The separate
-HTTPS listener exposes six mobile operations only. It starts disabled.
+HTTPS listener exposes the mobile API only. It starts disabled.
 Choose a directly connected private IPv4 address, port and projects.
 Monitoring is required. Guidance and individual decisions are opt-in.
 
@@ -28,7 +29,9 @@ Verify route changes on hardware before relying on this boundary.
 The Mac holds the verifier in memory. The phone keeps pairing state and
 unresolved operation identities in Keystore-backed encrypted storage on
 Android or the device Keychain on iPhone. The phone does not persist a
-task feed or outgoing message bodies. Keep private data out of titles and
+task feed or outgoing messages for automatic delivery. Saved ideas,
+review markers and alert preferences use protected phone storage.
+Keep private data out of titles and
 commands. Anyone who can use an unlocked paired phone can exercise its grant.
 
 ## Review and act
@@ -63,6 +66,22 @@ audit trail. When the response is lost the phone checks the original
 receipt. A missing receipt stays uncertain. After a service restart or
 new pairing, reconcile unresolved requests on the Mac. Do not resubmit
 on the assumption that the earlier request failed.
+
+## Companion operations
+
+The [companion contract](../contracts/mobile/v1/companion.yaml) binds each
+read or action to a project, feature and target. The Mac owns permission
+checks and current versions. Compose discards bindings on route or pairing
+changes. Background callbacks request navigation after a fresh Queue read.
+
+| Contract | State and limits |
+| --- | --- |
+| [Inbox](../contracts/mobile/v1/inbox.yaml) | Review markers cover up to 150 tasks per Mac instance and project. Renewed grants require explicit comparison. A partial comparison leaves gaps visible. |
+| [Evidence](../contracts/mobile/v1/evidence.yaml) | Review uses saved material. Output has its own grant. Line feedback references the exact saved version. |
+| [Conversation](../contracts/mobile/v1/conversation.yaml) | The Mac retains bounded context in memory per grant and project. Each turn launches a restricted print process. No provider session resume. |
+| [Delegation](../contracts/mobile/v1/delegation.yaml) | Recheck the configuration and workspace on start. A schedule creates drafts. Automatic starts and explicit starts have different controls. |
+| [Delivery](../contracts/mobile/v1/delivery.yaml) | Reserve the repository for each pending change. A restart preserves the reservation. The Mac can query the recorded operation with phone access disabled. |
+| [Routes](../contracts/mobile/v1/routes.yaml) | The optional listener shares the original pin, grant and limits. Switching addresses preserves unresolved operation IDs. |
 
 ## Qualification
 

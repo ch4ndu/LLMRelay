@@ -83,6 +83,12 @@ and the code it points to before editing.
 
 ## Focused audit
 
+For companion work, follow the [feature envelope](../contracts/mobile/v1/companion.yaml)
+and the affected feature contract beside it. Trace the grant from Mac
+settings through host admission to the visible phone action. Include a
+changed route or pairing in stale-state checks. A widget or notification
+can request fresh navigation only.
+
 1. Trace every changed action through the state owner, actual consumer and
    visible result. Check duplicate taps, cancellation, retry, stale responses
    and lifecycle transitions where relevant. Verify platform bindings and

@@ -223,11 +223,27 @@ request and receipt in a private `retained-<id>.json` file in the same folder.
 
 The Mac app uses native service requests. By default the service opens no
 TCP listener. Mobile access can open a separate HTTPS listener on a chosen
-private LAN address. It provides no browser sign-in or desktop command
+private LAN address and optionally a second listener for one configured
+Tailscale peer. It provides no browser sign-in or desktop command
 proxy. Confirm the phone on the Mac after matching the pairing digits.
 Treat the QR and manual code as secrets. Restrict projects and grant only
 the actions needed. Revoke lost phones immediately. Disabling access or
 restarting the service invalidates the pairing.
+
+Check the VPN addresses on both devices. A tunnel interface and address
+alone cannot authenticate a VPN provider. Both routes require the same
+certificate pin and device grant. The phone never switches automatically.
+The iPhone checks the selected route at connection and authentication time
+but cannot bind the underlying URLSession socket.
+
+Review, output and history can expose sensitive project data. Review is
+also required for comments, publication and merge. Keep alert previews off
+on shared screens. Widget counts may remain visible until the OS refreshes.
+Chat sends the reviewed text to the current Mac CLI account and may incur
+costs. Publication and merge use the Mac's GitHub CLI authority. Check
+the destination and identity for each action. Revocation cannot retract
+requests already handed off. Use **Check outcome** on the Mac after an
+uncertain delivery. Never repeat a remote change to test whether it ran.
 
 Notification activation revalidates the immutable episode against current
 service state and the saved target fingerprint. It grants navigation only.

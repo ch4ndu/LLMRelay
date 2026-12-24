@@ -56,6 +56,69 @@ service separately using the [repository instructions](../docs/BUILDING.md).
 - If an answer is uncertain, check its status and the Mac before doing
   anything again. A recorded decision does not prove the tool ran.
 
+## Choose what to share
+
+Enable only the features you need in **Mobile access**. Stop access to
+change permissions and pair again. From **Queue** or **Needs you**, choose
+a project feature and select the project if prompted. Open a task for
+task-specific actions.
+
+- **Inbox** requires history. Use **Mark reviewed** after catching up.
+  To compare after renewal, use **Pair again** on the phone, keep the
+  markers and explicitly compare after reconnecting. Gaps indicate an
+  incomplete comparison. Enable alerts per project and set quiet hours.
+  Previews can reveal counts. OS scheduling, lock state and connectivity
+  can delay alerts. Open the app for a current reading.
+- **Inspect work** lets you review saved reports, checks and diffs.
+  Search or switch views to inspect a large change. Line feedback needs
+  both review and comment access. Comments stay with the saved work.
+  Output is separate and can contain secrets despite filtering.
+- **Conversation** uses the Mac's current Claude Code account. Review
+  the full text before sending. Continuing sends previous turns again.
+  Start over after six exchanges or an interruption. The supported build
+  is Claude Code 2.1.357 on Apple silicon. The executable must match
+  the pinned build. Local restrictions can prevent sign-in or execution.
+  Account changes, provider costs and loss of history are possible.
+- **Manage work** can save an idea on the phone without sending it.
+  Reconnect to create a draft with a saved configuration. Starting an
+  eligible task requires a separate review and confirmation. Schedules
+  create drafts and begin paused. Pausing automatic starts leaves running
+  work and explicit starts alone. A task pause waits for a role boundary.
+  Use the Mac for unsupported recovery or missing usage details.
+- **Delivery** requires review plus the relevant publish or merge grant.
+  On the Mac, use a standard checkout with a matching GitHub origin and
+  an authenticated GitHub CLI. Select a normally accepted, independently
+  verified isolated TRIP result. The original checkout and default branch
+  must still match its base. Only small text results qualify, up to 16
+  changed files and 32 KiB of before and after content. Check the account,
+  destination, checks and changes before each remote action. Create the
+  branch, publish one accepted commit and open the pull request separately.
+  Review on GitHub. Merge requires approval, a clean PR with green checks
+  and a separate confirmation. The target can still move after the final
+  check. After an uncertain result use **Check outcome** on the Mac.
+  If the result cannot be confirmed, the repository stays blocked.
+
+### Widgets
+
+Add the widget through the phone's widget picker. Counts expire after
+30 minutes. The default iPhone widget opens the app. To share counts,
+provision the same App Group for both targets, set `INBOX_APP_GROUP`
+to its identifier and set `CODE_SIGN_ENTITLEMENTS` to
+`AgentPane/AgentPane.entitlements` and
+`AttentionWidget/AttentionWidget.entitlements` respectively. Sign both
+targets. Tapping an alert or widget requests a fresh inbox read.
+
+### Optional Tailscale access
+
+After the local trial, connect both devices to Tailscale and allow the
+phone to reach the Mac on the chosen port. Check the two IPv4 addresses in
+Tailscale. Stop mobile access, keep a LAN interface selected and choose the
+Mac's tunnel address. Enter the phone's tunnel address. Enable access and
+verify both listeners before pairing. Choose Tailscale before requesting
+pairing or on the phone's **Mac** screen. There is no automatic fallback.
+For direct iPhone Wi-Fi, disconnect the IPv4 VPN. If a listener disappears,
+stop and enable access again and repeat pairing.
+
 ## Disconnect or recover
 
 After Wi-Fi loss, reconnect to the same network and refresh. If the Mac
@@ -67,5 +130,26 @@ Revoke the phone from Mac settings if it is lost. Disable access to stop
 listening or change the selected projects and permissions. Forgetting a
 Mac on the phone only clears local data. Revoke access on the Mac as well.
 
-See [architecture](../docs/MOBILE_ARCHITECTURE.md) for data limits and
-[rollout](../docs/MOBILE_MILESTONES.md) for later features.
+## Joint trial on Android and iPhone
+
+Use a test project on an awake Mac. Repeat the [pairing and recovery
+checks](../docs/MOBILE_ARCHITECTURE.md#qualification) on each phone.
+Start with monitoring and confirm actions are absent. Then test each
+grant separately and verify the result on the Mac.
+
+1. Send guidance, switch Managers and race a one-time decision from the
+   Mac. Check pending outcomes across loss of Wi-Fi and a service restart.
+2. Mark activity reviewed, generate a new wait and check quiet hours,
+   denied alerts, widget expiry and opening the correct project after unlock.
+3. Inspect a long diff on a narrow and wide display, comment on a line
+   and check that replacing the result invalidates the old confirmation.
+4. With provider spending authorized, try a new conversation, continue
+   and interrupt it. Verify no task received the conversation.
+5. Save an offline idea, reconnect, draft, start and pause an eligible
+   task. Confirm a schedule creates only a draft.
+6. Only on an authorized disposable repository, check each delivery step
+   and confirm that an unapproved PR or changed head blocks merge.
+7. Switch to Tailscale while a receipt is pending. Verify that a wrong
+   peer fails, the request never repeats and revocation ends both routes.
+
+See the [rollout](../docs/MOBILE_MILESTONES.md) for the milestone order.
