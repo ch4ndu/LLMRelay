@@ -1,0 +1,52 @@
+version: 1
+route: POST /mobile/v1/companion
+target: task
+permissions: |
+  Monitor and Review plus Publish for branch, commit and pull. Monitor and
+  Review plus Merge for merge. Preview with the feature to be confirmed.
+  Each change needs its own explicit confirmation and operation UUID.
+  Never send a path, URL, command, repository, branch or file content.
+read: |
+  {"mode":"read","project":"project","target":{"kind":"task","task":"task"},"body":{"feature":"publish","payload":{"kind":"preview"}}}
+projection: |
+  {"project":"project","target":{"kind":"task","task":"task"},"feature":"publish","projectVersion":1,"version":7,"value":{"repo":"team/sample","account":"developer","branch":"agentpane/0123456789ab-00000000-0000-4000-8000-000000000001","target":"main","base":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","currentBase":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","tree":"cccccccccccccccccccccccccccccccccccccccc","snapshot":"00000000-0000-4000-8000-000000000001","hash":"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd","head":"","title":"Apply accepted result 0123456789ab-00000000-0000-4000-8000-000000000001","reviews":["Code · Approved","Final · Approved"],"checks":["Unit tests"],"changes":[{"path":"file","before":"old","after":"new"}],"step":"branch","source":"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee","proof":"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff","available":true,"ready":true}}
+write: |
+  {"mode":"write","key":{"operation":"43ed91db-59a6-429f-805e-60660d35bcfe","project":"project","target":{"kind":"task","task":"task"},"feature":"publish"},"projectVersion":1,"version":7,"body":{"feature":"publish","payload":{"kind":"confirm","step":"branch","source":"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee","proof":"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"}}}
+steps:
+  branch: Create a new reference at the verified base without force.
+  commit: Use the recorded branch and expected base for one accepted commit.
+  pull: Open one same-repository pull request. Never merge on creation.
+  merge: Merge only that pull request with the expected reviewed head.
+pullProjection: |
+  Only step merge includes pull, for example
+  {"url":"https://github.com/team/sample/pull/8","state":"OPEN","green":true,"approved":true,"clean":true,"conflicts":"NO"}
+  State is OPEN, CLOSED or MERGED. Conflicts is YES, NO or UNKNOWN.
+  Head is empty before branch creation. Missing file sides are JSON null
+  in the projection. Empty strings are existing empty files.
+scope: |
+  Latest normally accepted isolated TRIP result, no waivers, original HEAD
+  and default branch at base, verified saved manifest, final review and
+  current required checks. A canonical github.com origin and matching push
+  destination are mandatory. Standard checkout only, SHA-1 object IDs,
+  up to 256 entries and 4 MiB saved content. Up to 16 nonprivate ordinary
+  ASCII file changes, complete before and after images within 32 KiB.
+  No links, submodules, mode changes or changed hidden paths. Unsupported
+  results block the entire preview. Merge needs WRITE, an approved clean
+  open PR, complete green rollup (1–50 contexts) and no auto-merge.
+  Re-read the exact task and remote projection before sending. Bind proof
+  to grant, host boot, project, task, account, repository and delivery step.
+  GitHub checks expected head on commit and merge. A base change after
+  the final read cannot be atomically excluded by the merge API.
+recovery: |
+  Use companion.yaml status only. Each pending receipt reserves the
+  repository across grants and service restarts. No automatic retry.
+  The Mac lists up to 160 entries with unresolved first. At most 128 can
+  be outstanding. Check outcome asks only about the saved operation.
+  An absent remote result after possible handoff remains unresolved.
+desktopList: |
+  {"kind":"deliveries"}
+desktopRead: |
+  {"kind":"checkoutcome","operation":"mobile-eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"}
+desktopReply: |
+  {"host":{"instance":"mac","boot":"boot-1"},"deliveries":[{"operation":"mobile-eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee","request":"43ed91db-59a6-429f-805e-60660d35bcfe","repo":"team/sample","branch":"agentpane/0123456789ab-00000000-0000-4000-8000-000000000001","step":"branch","state":"unknown"}]}
+desktopStates: [pending, unknown, applied, refused]
