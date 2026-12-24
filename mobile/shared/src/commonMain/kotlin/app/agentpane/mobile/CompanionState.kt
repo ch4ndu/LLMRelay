@@ -47,10 +47,13 @@ internal class CompanionState(private val owner: MobileState, val binding: Compa
 
     fun load(body: CompanionBody, accept: (Projection<kotlinx.serialization.json.JsonObject>) -> Unit): Boolean {
         if (!allows(body.feature)) return false
-        return owner.perform(binding) { client ->
+        return owner.perform(binding) { client, received ->
             val result = client.read(route.project, route.target, body)
             currentCoroutineContext().ensureActive()
-            if (current) accept(result)
+            if (online) {
+                accept(result)
+                received()
+            }
         }
     }
 
@@ -64,12 +67,15 @@ internal class CompanionState(private val owner: MobileState, val binding: Compa
         val item = SavedOperation(binding.host, binding.grant, key)
         val input = CompanionInput(Mode.WRITE, body = body, key = key,
             projectVersion = review.projectVersion, version = review.version)
-        return owner.perform(binding) { client ->
+        return owner.perform(binding) { client, received ->
             val receipt = client.send(input, {
                 owner.reserve(item)
                 review.submitted = true
             }, { current && online })
-            if (current && receipt != null) owner.recordCompanion(item, receipt)
+            if (current && receipt != null) {
+                if (receipt.state == Outcome.APPLIED || receipt.state == Outcome.PENDING) received()
+                owner.recordCompanion(item, receipt)
+            }
         }
     }
 

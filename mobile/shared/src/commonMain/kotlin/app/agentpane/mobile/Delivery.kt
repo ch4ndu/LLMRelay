@@ -32,7 +32,7 @@ internal fun DeliveryScreen(state: CompanionState) {
     }
     val requests = state.operations.filter { it.key.feature in features }
     var feature by remember(state.binding) { mutableStateOf(features.first()) }
-    var review by remember(state.binding, state.online) { mutableStateOf<Projection<DeliveryReview>?>(null) }
+    var review by remember(state.binding) { mutableStateOf<Projection<DeliveryReview>?>(null) }
     var attempted by remember(state.binding) { mutableStateOf(false) }
     var confirm by remember(state.binding, review) { mutableStateOf(false) }
     fun refresh() {
@@ -67,7 +67,7 @@ internal fun DeliveryScreen(state: CompanionState) {
                 if (CompanionFeature.MERGE in features) {
                     Caption("Phone merge requires exactly WRITE access on GitHub. Accounts with MAINTAIN or ADMIN cannot merge from the phone.")
                 }
-                if (!state.online) Text("Reconnect to the Mac to check this task.")
+                if (!state.online && !state.busy) Text("Reconnect to the Mac to check this task.")
                 features.forEach { choice ->
                     OutlinedButton(enabled = state.online && !state.busy, onClick = {
                         if (choice != feature) {

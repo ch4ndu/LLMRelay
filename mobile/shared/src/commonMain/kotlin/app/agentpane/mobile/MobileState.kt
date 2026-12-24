@@ -33,6 +33,10 @@ internal data class ReadTicket(val selection: Selection, val epoch: Long) {
         active && this.selection == selection && this.epoch == epoch
 }
 
+private fun TimeMark.recent() = elapsedNow().inWholeSeconds < 10
+
+private data class CompanionResponse(val binding: CompanionBinding, val received: TimeMark)
+
 internal data class Snapshot(
     val selection: Selection,
     val page: Page,
@@ -40,7 +44,7 @@ internal data class Snapshot(
     val features: Set<Feature>,
     val received: TimeMark = TimeSource.Monotonic.markNow(),
 ) {
-    fun current(selection: Selection) = this.selection == selection && received.elapsedNow().inWholeSeconds < 10
+    fun current(selection: Selection) = this.selection == selection && received.recent()
 }
 
 internal fun Unresolved.belongsTo(pair: Pairing?) = pair != null && pair.host == host && pair.grant.grant == grant
@@ -123,6 +127,7 @@ internal class MobileState(private val platform: MobilePlatform) {
     private var connected by mutableStateOf(false)
     private var route by mutableStateOf<CompanionRoute?>(null)
     private var companionIndex = 0
+    private var response by mutableStateOf<CompanionResponse?>(null)
     internal val inboxTap get() = platform.inboxTap
     var choosing by mutableStateOf<Destination?>(null)
         private set
@@ -137,11 +142,27 @@ internal class MobileState(private val platform: MobilePlatform) {
         get() = CompanionFeature.supported(snapshot?.page?.features.orEmpty()) intersect
             CompanionFeature.supported(phone?.pairing?.grant?.features.orEmpty())
 
+    // A scoped reply can keep this screen alive during refresh. Only the queue grants fresh actions.
+    private fun continuingBinding(page: Page?): CompanionBinding? {
+        val reply = response ?: return null
+        val expected = reply.binding
+        val pair = phone?.pairing ?: return null
+        if (!ready || !connected || !reply.received.recent() || expected.epoch != revision ||
+            expected.route != route || expected.host != pair.host || expected.grant != pair.grant.grant ||
+            expected.endpoint != pair.endpoint || page == null ||
+            Feature.MONITOR !in Feature.supported(page.features) ||
+            page.projects.none { it.project == expected.route.project }) return null
+        val granted = CompanionFeature.supported(page.features) intersect CompanionFeature.supported(pair.grant.features)
+        val allowed = expected.route.destination.permissionsFor(expected.route.target, granted, true)
+        return expected.takeIf { allowed == it.features }
+    }
+
     val binding: CompanionBinding?
         get() {
             val current = route ?: return null
             val pair = phone?.pairing ?: return null
             if (!ready) return null
+            if (!online) continuingBinding(snapshot?.page)?.let { return it }
             val allowed = permissions(current)
             if (allowed.isEmpty()) return null
             return CompanionBinding(pair.host, pair.grant.grant, pair.endpoint, current, revision, allowed)
@@ -277,12 +298,15 @@ internal class MobileState(private val platform: MobilePlatform) {
         }
     }
 
-    internal fun perform(expected: CompanionBinding, block: suspend (CompanionClient) -> Unit): Boolean {
+    internal fun perform(
+        expected: CompanionBinding,
+        block: suspend (CompanionClient, () -> Unit) -> Unit,
+    ): Boolean {
         if (!online || busy || session == null || binding != expected) return false
         runOnce {
             withMac { client, pair ->
-                performWithRefresh(expected, { read(client, pair) }) {
-                    block(CompanionClient(client))
+                performWithRefresh(expected, { read(client, pair) }) { received ->
+                    block(CompanionClient(client), received)
                 }
             }
         }
@@ -292,16 +316,19 @@ internal class MobileState(private val platform: MobilePlatform) {
     internal suspend fun performWithRefresh(
         expected: CompanionBinding,
         refreshQueue: suspend () -> Unit,
-        request: suspend () -> Unit,
+        timeSource: TimeSource = TimeSource.Monotonic,
+        request: suspend (() -> Unit) -> Unit,
     ) {
         // Polling skips busy intervals. Keep the normal expiry boundary on both sides of the request.
-        var completed = false
+        var requestReturned = false
         try {
             refreshQueue()
             currentCoroutineContext().ensureActive()
             if (!online || binding != expected) return
-            request()
-            completed = true
+            request {
+                if (online && binding == expected) response = CompanionResponse(expected, timeSource.markNow())
+            }
+            requestReturned = true
             currentCoroutineContext().ensureActive()
             if (ready && revision == expected.epoch) refreshQueue()
         } catch (cancelled: CancellationException) {
@@ -311,12 +338,14 @@ internal class MobileState(private val platform: MobilePlatform) {
             // Recreating an initial-load screen on the next poll would repeat the failed request.
             route = null
             parent = null
-            if (!completed || failure is StorageFailure ||
+            if (!requestReturned || failure is StorageFailure ||
                 (failure is Rejected && failure.failure == Failure.REVOKED)) throw failure
             // A failed follow-up read says nothing about the operation's recorded outcome.
             invalidate()
             last = null
             error = "Could not refresh the task list. Refresh to check the latest activity."
+        } finally {
+            response = null
         }
     }
 
@@ -382,6 +411,7 @@ internal class MobileState(private val platform: MobilePlatform) {
 
     internal fun invalidate() {
         pendingRead = null
+        response = null
         connected = false
         revision++
     }
@@ -626,7 +656,7 @@ internal class MobileState(private val platform: MobilePlatform) {
         if (ticket !== pendingRead || pendingWindow != platform.window) return
         pendingRead = null
         if (!ticket.accepts(selected, revision, platform.foreground.value) || result.selection != selected) return
-        if (connected && last?.current(selected) == false) invalidate()
+        if (connected && last?.current(selected) == false && continuingBinding(result.page) == null) invalidate()
         if (!connected && route != null) revision++
         readWindow = pendingWindow
         last = result

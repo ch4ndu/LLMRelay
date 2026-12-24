@@ -91,7 +91,8 @@ task-specific actions.
   verified isolated TRIP result. The original checkout and default branch
   must still match its base. The saved manifest must cover the base and
   fit within 256 entries and 4 MiB. Only small text results qualify, up to
-  16 changed files and 32 KiB of before and after content. Check the account,
+  16 changed files and 32 KiB of encoded changes including paths, before
+  and after content and JSON overhead. Check the account,
   destination, checks and changes before each remote action. Create the
   branch, publish one accepted commit and open the pull request separately.
   Review on GitHub. Phone merge requires exactly the GitHub `WRITE` role,

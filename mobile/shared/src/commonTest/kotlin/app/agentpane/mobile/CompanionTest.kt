@@ -6,6 +6,7 @@ import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.TestTimeSource
 import kotlinx.coroutines.CoroutineScope
@@ -32,7 +33,7 @@ class CompanionTest {
         val platform = object : MobilePlatform() {}
         platform.setForeground(true)
         val owner = MobileState(platform)
-        val features = listOf("monitor", "draft")
+        val features = listOf("monitor", "draft", "schedule")
         val grant = Grant(pair.grant.grant, pair.grant.credential, features)
         owner.restore(PhoneState(Pairing(pair.endpoint, host, grant)))
         val page = Page(features, listOf(Project(project, "Shared")), 0, 0, 0, emptyList())
@@ -47,26 +48,61 @@ class CompanionTest {
         var result: Projection<String>? = null
         clock += 4.seconds
         CoroutineScope(Dispatchers.Unconfined).async {
-            owner.performWithRefresh(editor.binding, { poll() }) {
+            var reads = 0
+            owner.performWithRefresh(editor.binding, {
+                if (++reads == 2) {
+                    clock += 2100.milliseconds
+                    // Read the Compose key during task detail loading, 10.1 seconds after preflight.
+                    assertFalse(owner.online)
+                    assertFalse(editor.canWrite)
+                    assertEquals(editor.binding, owner.binding)
+                    assertEquals("Preview", result?.takeIf { it.binding == owner.binding }?.value)
+                    assertEquals("Still typing", editor.idea)
+                    clock += 200.milliseconds
+                }
+                poll()
+            }, clock) { received ->
                 clock += 8.seconds
                 assertTrue(editor.online)
                 result = Projection(project, editor.route.target, CompanionFeature.DRAFT, 1, 1, "Preview", editor.binding)
+                received()
             }
-            // Polls at 5 and 10 seconds were skipped while busy.
-            clock += 3.seconds
+            assertEquals(2, reads)
+            assertTrue(editor.canWrite)
+            clock += 700.milliseconds
             poll()
             assertEquals(editor.binding, owner.binding)
             assertEquals("Preview", result?.takeIf { it.binding == owner.binding }?.value)
             assertEquals("Still typing", editor.idea)
 
+            // A normal return without a validated response does not bridge an expired queue.
+            reads = 0
             owner.performWithRefresh(editor.binding, {
-                clock += 10.seconds
+                if (++reads == 2) {
+                    clock += 2.seconds
+                    assertFalse(editor.current)
+                }
                 poll()
-            }) { error("An expired review must not send") }
+            }, clock) { clock += 8.seconds }
             assertFalse(editor.current)
             assertFalse(editor.canWrite)
             assertNull(result?.takeIf { it.binding == owner.binding })
             assertEquals("", editor.idea)
+
+            val expired = checkNotNull(owner.binding)
+            reads = 0
+            owner.performWithRefresh(expired, {
+                if (++reads == 2) clock += 10.seconds
+                poll()
+            }, clock) { received -> received() }
+            assertFalse(expired == owner.binding)
+
+            val fresh = checkNotNull(owner.binding)
+            owner.performWithRefresh(fresh, {
+                clock += 10.seconds
+                poll()
+            }, clock) { error("An expired review must not send") }
+            assertFalse(fresh == owner.binding)
         }.getCompleted()
     }
 
