@@ -13,7 +13,7 @@ use std::io::{ErrorKind, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::{fs::MetadataExt, process::CommandExt};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{ChildStdin, Command, Stdio};
 use std::time::{Duration, Instant};
 
 #[path = "delivery_admin.rs"]
@@ -69,15 +69,17 @@ fn nonblocking(pipe: &impl AsRawFd) -> Result<()> {
     Ok(())
 }
 
-// Pump both pipes without detached reader threads. The caller holds the
-// grant only through spawning, never during CLI or network waits.
+type CompleteInput<'a> = &'a mut dyn FnMut(ChildStdin) -> Result<()>;
+
+// A truncated JSON object cannot authorize a mutation, even on early EOF.
+// Only the final byte and close require the grant and the store lock.
 fn bounded(
     mut cmd: Command,
     input: &[u8],
     limit: usize,
     deadline: Instant,
     check: &dyn Fn() -> Result<()>,
-    launch: impl FnOnce(&mut Command) -> Result<Child>,
+    complete: Option<CompleteInput<'_>>,
 ) -> Result<Vec<u8>> {
     ensure!(
         input.len() <= 4 * 1024 * 1024 && Instant::now() < deadline,
@@ -88,7 +90,13 @@ fn bounded(
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .process_group(0);
-    let mut child = launch(&mut cmd)?;
+    let input = if complete.is_some() {
+        input.strip_suffix(b"}").context(Failure::Invalid)?
+    } else {
+        input
+    };
+    let mut complete = complete;
+    let mut child = cmd.spawn()?;
     let result = (|| -> Result<Vec<u8>> {
         let mut writer = child.stdin.take();
         let mut reader = child.stdout.take().context(Failure::Blocked)?;
@@ -101,7 +109,11 @@ fn bounded(
             check()?;
             ensure!(Instant::now() < deadline, Failure::Blocked);
             if remaining.is_empty() {
-                writer.take();
+                if let Some(pipe) = writer.take() {
+                    if let Some(finish) = complete.take() {
+                        finish(pipe)?;
+                    }
+                }
             }
             if let Some(w) = writer.as_mut() {
                 match w.write(remaining) {
@@ -113,7 +125,10 @@ fn bounded(
             match reader.read(&mut buffer) {
                 Ok(0) => {
                     if let Some(status) = child.try_wait()? {
-                        ensure!(status.success() && remaining.is_empty(), Failure::Blocked);
+                        ensure!(
+                            status.success() && remaining.is_empty() && complete.is_none(),
+                            Failure::Blocked
+                        );
                         return Ok(output);
                     }
                 }
@@ -174,7 +189,7 @@ fn github(
     variables: Value,
     deadline: Instant,
     check: &dyn Fn() -> Result<()>,
-    launch: impl FnOnce(&mut Command) -> Result<Child>,
+    complete: Option<CompleteInput<'_>>,
 ) -> Result<Value> {
     let input = serde_json::to_vec(&json!({"query":query,"variables":variables}))?;
     let home = std::env::var_os("HOME").context(Failure::Blocked)?;
@@ -202,7 +217,7 @@ fn github(
             "--input",
             "-",
         ]);
-    let bytes = bounded(cmd, &input, 196608, deadline, check, launch)?;
+    let bytes = bounded(cmd, &input, 196608, deadline, check, complete)?;
     let mut frame: Value = serde_json::from_slice(&bytes)?;
     ensure!(
         frame.get("errors").is_none() && frame["data"].is_object(),
@@ -246,7 +261,7 @@ fn inspect(
         json!({"owner":owner,"name":name,"branch":branch,"qualified":format!("refs/heads/{branch}")}),
         deadline,
         check,
-        |cmd| Ok(cmd.spawn()?),
+        None,
     )?;
     let r = &data["repository"];
     ensure!(
@@ -530,7 +545,8 @@ fn projection(saved: &Source, view: &Review, feature: Feature, available: bool) 
             };
             let outcome = match item["verdict"].as_str() {
                 Some("approved") => "Approved",
-                Some("changes_requested") => "Changes requested",
+                Some("request_changes" | "changes_requested") => "Changes requested",
+                Some("needs_rework") => "Needs rework",
                 Some("rejected") => "Rejected",
                 _ => "No confirmed verdict",
             };
@@ -631,6 +647,28 @@ fn current(db: &Connection, project: &str, task: &str, expected: &str) -> Result
     Ok(())
 }
 
+fn complete_mutation(job: &Job, plan: &Plan, mut pipe: impl Write, sent: &mut bool) -> Result<()> {
+    let key = &job.intent.key;
+    job.handoff(move |db| {
+        current(
+            db,
+            &key.project,
+            key.target.task().context(Failure::Invalid)?,
+            &plan.source,
+        )?;
+        admin::record_launch(db, job, plan)?;
+        ensure!(
+            !job.app.is_draining() && Instant::now() < job.deadline,
+            Failure::Blocked
+        );
+        // One nonblocking write. A full pipe leaves the request incomplete.
+        ensure!(pipe.write(b"}")? == 1, Failure::Blocked);
+        *sent = true;
+        drop(pipe);
+        Ok(())
+    })
+}
+
 fn run(job: &Job, saved: &Source, step: Step, proof: &str, repo: &str) -> Result<Outcome> {
     let key = &job.intent.key;
     let task = key.target.task().context(Failure::Invalid)?;
@@ -651,16 +689,14 @@ fn run(job: &Job, saved: &Source, step: Step, proof: &str, repo: &str) -> Result
             Failure::Replaced
         );
         let (query, input) = plan.mutation(&view.remote["repository"], &view.content);
-        let reply = github(query, json!({"input":input}), job.deadline, &check, |cmd| {
-            job.handoff(|db| {
-                current(db, &key.project, task, &plan.source)?;
-                admin::record_launch(db, job, plan)?;
-                let child = cmd.spawn()?;
-                sent = true;
-                Ok(child)
-            })
-        });
-        // Even an error after launch may have changed the repository.
+        let reply = github(
+            query,
+            json!({"input":input}),
+            job.deadline,
+            &check,
+            Some(&mut |pipe| complete_mutation(job, plan, pipe, &mut sent)),
+        );
+        // Even an error after handoff may have changed the repository.
         if !sent {
             reply?;
         }

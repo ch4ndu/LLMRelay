@@ -88,6 +88,40 @@ class CompanionTest {
     }
 
     @Test
+    fun coldOfflineCaptureUsesOnlyPreviouslySharedDraftProjects() {
+        val features = listOf("monitor", "draft", "control")
+        val grant = Grant(pair.grant.grant, pair.grant.credential, features)
+        val phone = PhoneState(Pairing(pair.endpoint, host, grant))
+        val page = Page(features, listOf(Project(project, "Private title")), 0, 0, 0, emptyList())
+        val encoded = requestJson.encodeToString(phone.withDraftProjects(page))
+        assertFalse(encoded.contains("Private title"))
+        val restored = requestJson.decodeFromString<PhoneState>(encoded)
+        val platform = object : MobilePlatform() {}
+        platform.setForeground(true)
+        val owner = MobileState(platform)
+        owner.restore(restored)
+        assertNull(owner.snapshot)
+        assertEquals(listOf(project), owner.savedIdeas)
+        owner.open(CompanionRoute(Destination.DELEGATION, ProjectId("other")))
+        assertNull(owner.binding)
+        owner.open(CompanionRoute(Destination.DELEGATION, project))
+        val editor = CompanionState(owner, checkNotNull(owner.binding))
+        assertEquals(setOf(CompanionFeature.DRAFT), editor.binding.features)
+        editor.idea = "Offline only"
+        assertFalse(editor.canWrite)
+        assertTrue(owner.stored.records.isEmpty())
+        assertTrue(owner.requests.isEmpty())
+        assertNull(restored.disconnected().drafts)
+        assertTrue(restored.withDraftProjects(page.copy(projects = emptyList())).offlineProjects().isEmpty())
+        assertTrue(restored.withDraftProjects(page.copy(features = names)).offlineProjects().isEmpty())
+        val replacement = Grant(GrantId("other"), grant.credential, features)
+        owner.restore(restored.copy(pairing = Pairing(pair.endpoint, host, replacement)))
+        assertTrue(owner.savedIdeas.isEmpty())
+        assertFalse(editor.current)
+        assertEquals("", editor.idea)
+    }
+
+    @Test
     fun savedIdeaWorksOfflineButTheEditorCannotSubmitAfterReconnect() {
         val platform = object : MobilePlatform() {}
         platform.setForeground(true)

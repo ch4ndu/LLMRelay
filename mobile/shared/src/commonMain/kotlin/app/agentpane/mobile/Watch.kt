@@ -10,17 +10,17 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.delay
-import kotlin.time.Duration.Companion.seconds
 
 @Composable
 internal fun Watch(screen: EvidenceState, query: EvidenceQuery, page: EvidencePage) {
-    if (query is EvidenceQuery.Watch && !screen.paused && !screen.updating && page.notice == null && !page.more) {
-        LaunchedEffect(screen, query, page, screen.ready) {
-            while (screen.ready && !screen.paused && screen.query == query) {
-                delay(6.seconds)
-                if (screen.ready && !screen.paused && screen.query == query) {
-                    screen.load(query.copy(after = page.after, recent = false), follow = true)
-                }
+    if (query is EvidenceQuery.Watch && screen.follows(query.role, page.after)) {
+        LaunchedEffect(screen, query.role, page.after) {
+            followWatch(
+                active = { screen.follows(query.role, page.after) },
+                ready = { screen.ready && !screen.updating },
+                wait = { delay(it) },
+            ) {
+                screen.load(query.copy(after = page.after, recent = false), follow = true)
             }
         }
     }

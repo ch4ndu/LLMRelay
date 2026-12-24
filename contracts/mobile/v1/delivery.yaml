@@ -30,16 +30,23 @@ scope: |
   destination are mandatory. Standard checkout only, SHA-1 object IDs,
   up to 256 entries and 4 MiB saved content. Up to 16 nonprivate ordinary
   ASCII file changes, complete before and after images within 32 KiB.
+  Reject the entire change set if mobile review hides a changed path or
+  any line on either side, including a deletion. Preserve eligible bytes.
+  Use the latest run per required check. Require current inputs, coverage,
+  revision and candidate with no later candidate freeze or superseding result.
   No links, submodules, mode changes or changed hidden paths. Unsupported
   results block the entire preview. Merge needs WRITE, an approved clean
   open PR, complete green rollup (1–50 contexts) and no auto-merge.
   Re-read the exact task and remote projection before sending. Bind proof
   to grant, host boot, project, task, account, repository and delivery step.
+  Revalidate the grant, versions, source and pending receipt at the final
+  input byte. Persist the handoff before completing and closing stdin.
   GitHub checks expected head on commit and merge. A base change after
   the final read cannot be atomically excluded by the merge API.
 recovery: |
   Use companion.yaml status only. Each pending receipt reserves the
   repository across grants and service restarts. No automatic retry.
+  Worker creation failure returns REFUSED only after durable recording.
   The Mac lists up to 160 entries with unresolved first. At most 128 can
   be outstanding. Check outcome asks only about the saved operation.
   An absent remote result after possible handoff remains unresolved.

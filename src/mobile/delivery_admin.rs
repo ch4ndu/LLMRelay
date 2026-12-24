@@ -149,8 +149,8 @@ pub(super) fn settle(app: &Application, operation: &str, plan: &Plan, r: &Value)
 fn reconcile(app: &Application, operation: &str) -> Result<()> {
     let saved = record(&*app.store.lock()?, operation)?;
     let Some(raw) = saved.marker.get("plan") else {
-        // A previous boot cannot launch anymore. No saved handoff means
-        // that the only path to spawning the mutation was never entered.
+        // The previous boot cannot complete stdin. Without a durable plan
+        // it could not have sent a complete mutation.
         ensure!(
             saved.marker["boot"]
                 .as_str()

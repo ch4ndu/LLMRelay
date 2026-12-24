@@ -1,6 +1,7 @@
 package app.agentpane.mobile
 
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import kotlin.time.Clock
@@ -141,13 +142,25 @@ internal class MobileState(private val platform: MobilePlatform) {
         }
 
     val savedIdeas: List<ProjectId>
-        get() = if (snapshot != null || online) emptyList() else phone?.records.orEmpty()
-            .filter { it.kind == RecordKind.IDEA && localIdea(it.project) != null }
-            .map { it.project }.distinct()
+        get() = if (snapshot == null && platform.foreground.value) phone?.offlineProjects().orEmpty() else emptyList()
+
+    // Only the local text survives a new binding. Reviews and write authority never do.
+    private val ideaBuffers = mutableStateMapOf<ProjectId, String>()
+
+    internal fun idea(expected: CompanionBinding): String {
+        if (binding != expected || CompanionFeature.DRAFT !in expected.features) return ""
+        return ideaBuffers[expected.route.project] ?: localIdea(expected.route.project).orEmpty()
+    }
+
+    internal fun editIdea(expected: CompanionBinding, text: String) {
+        if (binding == expected && CompanionFeature.DRAFT in expected.features) {
+            ideaBuffers[expected.route.project] = text
+        }
+    }
 
     private fun permissions(next: CompanionRoute): Set<CompanionFeature> {
         if (snapshot == null && next.destination == Destination.DELEGATION &&
-            next.target == CompanionTarget.Project && localIdea(next.project) != null) {
+            next.target == CompanionTarget.Project && next.project in savedIdeas) {
             return setOf(CompanionFeature.DRAFT)
         }
         if (!pageHasProject(next.project)) return emptySet()
@@ -304,6 +317,11 @@ internal class MobileState(private val platform: MobilePlatform) {
     }
 
     suspend fun observe() {
+        // Cancel in-flight work and reload even when offline editing has paused polling.
+        backgroundRevocations.collectLatest { observeForeground() }
+    }
+
+    private suspend fun observeForeground() {
         platform.foreground.collectLatest { active ->
             if (!active) return@collectLatest
             try {
@@ -316,7 +334,7 @@ internal class MobileState(private val platform: MobilePlatform) {
                     while (true) {
                         delay(5_000)
                         now = nowMillis()
-                        // Recreating the offline editor on every failed poll loses unsaved typing.
+                        // Leave local saves available until the user chooses Reconnect.
                         val editingOffline = !connected && binding?.features?.contains(CompanionFeature.DRAFT) == true
                         if (ready && !editingOffline && (endpoint != null || pending != null)) refresh()
                     }
@@ -335,6 +353,7 @@ internal class MobileState(private val platform: MobilePlatform) {
     }
 
     private fun reset(pair: Pairing?, message: String?) {
+        if (pair == null || !pair.sameGrant(phone?.pairing)) ideaBuffers.clear()
         selected = Selection()
         last = null
         enrollment = null
@@ -393,6 +412,7 @@ internal class MobileState(private val platform: MobilePlatform) {
             } catch (_: StorageFailure) {
                 invalidate()
                 last = null
+                ideaBuffers.clear()
                 phone = null
                 error = "Secure storage is unavailable. Unlock your phone and try again. Check the Mac for pending requests."
             } catch (cancelled: CancellationException) {
@@ -417,10 +437,20 @@ internal class MobileState(private val platform: MobilePlatform) {
         try {
             block(client, pair)
         } catch (failure: Rejected) {
-            val previous = stored
-            val revoked = applyRevocation(pair, failure.failure) ?: throw failure
-            save(revoked, previous)
-            alerts?.clear()
+            val current = phone?.pairing ?: throw failure
+            if (!pair.sameGrant(current)) throw failure
+            applyRevocation(current, failure.failure) ?: throw failure
+            try {
+                val revoked = checkNotNull(platform.storage).revoke(pair, background = false)
+                if (revoked != null) {
+                    phone = revoked
+                    alerts?.clear()
+                } else load()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                throw StorageFailure()
+            }
         } finally {
             client.close()
         }
@@ -501,6 +531,12 @@ internal class MobileState(private val platform: MobilePlatform) {
         val ticket = beginRead()
         val selection = ticket.selection
         val page = client.queue(QueueInput(selection.offset, 25, selection.needs)).value()
+        currentCoroutineContext().ensureActive()
+        if (pendingRead !== ticket || !ticket.accepts(selected, revision, platform.foreground.value) ||
+            pair !== stored.pairing) return
+        val next = stored.withDraftProjects(page)
+        if (next != stored) save(next)
+        for (project in ideaBuffers.keys - next.offlineProjects().toSet()) ideaBuffers.remove(project)
         val features = Feature.supported(page.features) intersect Feature.supported(pair.grant.features)
         if (last?.features?.any { it !in features } == true ||
             companionFeatures.any { it !in CompanionFeature.supported(page.features) } ||

@@ -202,6 +202,8 @@ internal data class AlertSubscription(
     val grant: GrantId,
     val project: ProjectId,
     val settings: String,
+    val endpoint: Endpoint,
+    val stamp: String,
 ) {
     override fun toString() = "AlertSubscription([private])"
 }

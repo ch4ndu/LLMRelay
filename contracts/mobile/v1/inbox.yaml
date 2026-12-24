@@ -80,18 +80,29 @@ alerts:
     callback to another binding. Return to Alerts and enable again if needed.
   sampleKotlin: |
     // Inside serialized native work, using androidBackground(context) or iosBackground().
+    val expected = reader.subscriptions()
+    val subscription = expected.singleOrNull() ?: return // Single-project example
     val settings = inboxSettings(subscription.settings) ?: return
     val result = reader.inboxCount(subscription)
     val checked = nowMillis()
     val permission = bridge.permission()
-    if (subscription !in reader.subscriptions()) return
-    val next = result.presentation(settings, permission, localMinute, seen)
-    // Post next.message only if non-null. Commit next.seen only after a
-    // successful post or a silent check. Recheck subscription before publishing.
-    val widget = inboxWidgetCount(result.count, checked, nowMillis())
+    reader.publishIfCurrent(expected) {
+        val next = result.presentation(settings, permission, localMinute, seen)
+        // Post next.message only if non-null. Commit next.seen only after a
+        // successful post or a silent check.
+        val widget = inboxWidgetCount(result.count, checked, nowMillis())
+    }
+  admission: |
+    Compare the full subscription list including endpoint and secure storage
+    generation under the same lock as pairing and route changes. Keep network
+    reads and permission queries outside this lock. Admit notifications, episode
+    updates and aggregate widget writes only while current. Keep episode cache
+    keys stable across routes to avoid duplicate alerts.
   failures: |
     inboxCount calls BackgroundReader.history(subscription, inboxCountPayload()).
-    Handle Rejected(REVOKED) with clear(). Never substitute an old grant or
+    On REVOKED disconnect the matching instance, boot, grant and credential
+    even after a route change. Reload active foreground state and reset native
+    caches only if no subscriptions remain. Never substitute an old grant or
     lower storage protection. Defer while locked. On a failed read show unavailable
     or an unexpired last confirmed widget with its timestamp. Do not advance seen
     or last checked. Preserve coroutine cancellation. Delivery is best effort.

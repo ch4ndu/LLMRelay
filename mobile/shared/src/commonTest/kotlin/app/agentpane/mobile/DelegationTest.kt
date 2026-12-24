@@ -39,6 +39,44 @@ class DelegationTest {
     }
 
     @Test
+    fun unsavedIdeaSurvivesDisconnectAndReconnectOnlyForTheSameGrant() {
+        val project = ProjectId("project")
+        val features = listOf("monitor", "draft")
+        val pair = Pairing(
+            Endpoint("10.1.2.3", 8443, "a".repeat(64)), Identity("mac", "boot"),
+            Grant(GrantId("phone"), Secret("b".repeat(64)), features),
+        )
+        val platform = object : MobilePlatform() {}
+        platform.setForeground(true)
+        val owner = MobileState(platform)
+        val page = Page(features, listOf(Project(project, "Project")), 0, 0, 0, emptyList())
+        fun connect() = owner.acceptRead(owner.beginRead(), Snapshot(Selection(), page, null, Feature.supported(features)))
+        fun editor() = DelegationState(CompanionState(owner, checkNotNull(owner.binding)))
+        owner.restore(PhoneState(pair).withDraftProjects(page))
+        connect()
+        owner.open(CompanionRoute(Destination.DELEGATION, project))
+        val live = editor()
+        live.idea = "Typing"
+        owner.invalidate()
+        val offline = editor()
+        live.idea = "Stale callback"
+        assertEquals("Typing", offline.idea)
+        assertFalse(offline.state.canWrite)
+        offline.idea = "Finished offline"
+        connect()
+        assertFalse(offline.state.current)
+        assertEquals("Finished offline", editor().idea)
+        assertEquals("", editor().savedIdea)
+        assertTrue(owner.requests.isEmpty())
+
+        val grant = Grant(GrantId("replacement"), pair.grant.credential, features)
+        owner.restore(PhoneState(Pairing(pair.endpoint, pair.host, grant)))
+        connect()
+        owner.open(CompanionRoute(Destination.DELEGATION, project))
+        assertEquals("", editor().idea)
+    }
+
+    @Test
     fun schedulesSendWholeUtcSecondsAndNeverExecutionAuthority() {
         val anchor = checkNotNull(scheduleAnchor("2027-01-01T00:00:00Z"))
         assertEquals(1798761600000L, anchor)

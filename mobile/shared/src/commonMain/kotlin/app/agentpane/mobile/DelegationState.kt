@@ -232,9 +232,10 @@ internal class DelegationState(val state: CompanionState) {
         private set
     var confirmation by mutableStateOf<WorkConfirmation?>(null)
         private set
-    var idea by mutableStateOf(state.record(RecordKind.IDEA).orEmpty())
-    var savedIdea by mutableStateOf(idea)
-        private set
+    var idea: String
+        get() = state.idea
+        set(value) { state.idea = value }
+    val savedIdea get() = state.record(RecordKind.IDEA).orEmpty()
     private var previousOperations: Set<String>? = null
     private val schedules = mutableMapOf<SavedRecipe, ScheduleForm>()
     var draft: DraftForm? = null
@@ -244,7 +245,7 @@ internal class DelegationState(val state: CompanionState) {
 
     fun saveIdea() {
         val text = idea
-        state.store(RecordKind.IDEA, text.ifEmpty { null }) { savedIdea = text }
+        state.store(RecordKind.IDEA, text.ifEmpty { null })
     }
 
     fun load(next: WorkPage, start: Int = 0) {

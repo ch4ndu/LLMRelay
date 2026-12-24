@@ -188,7 +188,7 @@ private fun Shell(state: MobileState, pairing: @Composable () -> Unit) {
                                 OutlinedButton(
                                     enabled = !state.busy,
                                     onClick = { state.open(CompanionRoute(Destination.DELEGATION, project)) },
-                                ) { Text("Edit saved idea · ${project.value}") }
+                                ) { Text("Save an idea offline · ${project.value}") }
                             }
                         }
                         picker != null -> ProjectChoice(state, snapshot, picker)
@@ -285,7 +285,8 @@ private fun CompanionContent(state: MobileState) {
         return
     }
     val project = binding.route.project
-    val projectTitle = state.snapshot?.page?.projects?.singleOrNull { it.project == project }?.title ?: "Saved on this phone"
+    val projectTitle = state.snapshot?.page?.projects?.singleOrNull { it.project == project }?.title
+        ?: "Offline project · ${project.value}"
     val task = binding.route.target as? CompanionTarget.Task
     val title = state.snapshot?.detail?.summary?.takeIf { it.task == task?.task && it.project == project }?.title
     Text(

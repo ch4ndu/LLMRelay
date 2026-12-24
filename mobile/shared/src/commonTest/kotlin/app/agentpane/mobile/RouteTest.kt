@@ -41,6 +41,40 @@ class RouteTest {
     }
 
     @Test
+    fun completedHistoryCannotPublishAfterRouteSwitchButRevocationFollowsTheGrant() {
+        val host = Identity("mac", "boot")
+        val grant = Grant(GrantId("phone"), Secret("a".repeat(64)), listOf("monitor", "history"))
+        val pair = Pairing(lan, host, grant)
+        val alert = PrivateRecord(RecordKind.ALERTS, host.instance, ProjectId("project"), grant.grant, "settings")
+        val phone = PhoneState(pair, records = listOf(alert))
+        val completed = phone.subscriptions()
+        assertEquals(lan, completed.single().endpoint)
+        val switched = checkNotNull(phone.selectRoute(lan, ConnectionRoute.TAILSCALE))
+        var posts = 0
+        assertFalse(switched.presentAlerts(completed) { posts++ })
+        assertFalse(phone.copy(stamp = "new").presentAlerts(completed) { posts++ })
+        assertTrue(switched.presentAlerts(switched.subscriptions()) { posts++ })
+        assertEquals(1, posts)
+
+        val replacement = Grant(grant.grant, Secret("c".repeat(64)), grant.features)
+        assertNull(switched.revokedBy(Pairing(lan, host, replacement)))
+        assertNull(switched.revokedBy(Pairing(lan, host.copy(boot = "next"), grant)))
+        val revoked = checkNotNull(switched.revokedBy(pair))
+        assertNull(revoked.pairing)
+        assertTrue(revoked.records.isEmpty())
+        val platform = object : MobilePlatform() {}
+        platform.setForeground(true)
+        val owner = MobileState(platform)
+        owner.restore(switched)
+        val pending = owner.beginRead()
+        owner.restore(revoked)
+        val page = Page(grant.features, emptyList(), 0, 0, 0, emptyList())
+        owner.acceptRead(pending, Snapshot(Selection(), page, null, Feature.supported(grant.features)))
+        assertNull(owner.endpoint)
+        assertNull(owner.snapshot)
+    }
+
+    @Test
     fun switchingPreservesPendingIdsAndAlertsButFencesOldReadsAndBindings() {
         val host = Identity("mac", "boot")
         val project = ProjectId("project")

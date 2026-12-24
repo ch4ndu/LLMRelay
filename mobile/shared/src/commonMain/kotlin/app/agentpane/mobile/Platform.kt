@@ -12,14 +12,49 @@ internal class Pairing(val endpoint: Endpoint, val host: Identity, val grant: Gr
 internal data class Unresolved(val host: Identity, val grant: GrantId, val key: Operation)
 
 @Serializable
+internal data class DraftScope(val host: Identity, val grant: GrantId, val projects: List<ProjectId>) {
+    init { require(projects.size <= 64) }
+    override fun toString() = "DraftScope([private])"
+}
+
+private fun List<String>.allowsIdeas() =
+    Feature.MONITOR in Feature.supported(this) && CompanionFeature.DRAFT in CompanionFeature.supported(this)
+
+@Serializable
 internal data class PhoneState(
     val pairing: Pairing? = null,
     val unresolved: List<Unresolved> = emptyList(),
     val requests: List<SavedOperation> = emptyList(),
     val records: List<PrivateRecord> = emptyList(),
     val stamp: String = "",
+    val drafts: DraftScope? = null,
 ) {
-    fun disconnected() = copy(pairing = null, records = emptyList())
+    fun disconnected() = copy(pairing = null, records = emptyList(), drafts = null)
+
+    fun offlineProjects(): List<ProjectId> {
+        val pair = pairing ?: return emptyList()
+        if (!pair.grant.features.allowsIdeas()) return emptyList()
+        val scope = drafts
+        if (scope != null) {
+            return if (scope.host == pair.host && scope.grant == pair.grant.grant) scope.projects else emptyList()
+        }
+        // Earlier installations recorded authorization only with a saved idea.
+        return records.filter {
+            it.kind == RecordKind.IDEA && it.instance == pair.host.instance && it.grant == pair.grant.grant
+        }.map { it.project }.distinct()
+    }
+
+    fun withDraftProjects(page: Page): PhoneState {
+        val pair = checkNotNull(pairing)
+        val projects = if (page.features.allowsIdeas() && pair.grant.features.allowsIdeas()) {
+            page.projects.map { it.project }.distinct()
+        } else emptyList()
+        val scope = if (projects.isEmpty()) null else DraftScope(pair.host, pair.grant.grant, projects)
+        return copy(drafts = scope, records = records.filter {
+            it.kind != RecordKind.IDEA || (it.instance == pair.host.instance &&
+                it.grant == pair.grant.grant && it.project in projects)
+        })
+    }
 
     fun selectRoute(expected: Endpoint, route: ConnectionRoute): PhoneState? {
         val pair = pairing ?: return null

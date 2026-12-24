@@ -201,7 +201,7 @@ fn sensitive(value: &str) -> bool {
         || value.contains(['\u{200b}', '\u{200e}', '\u{200f}', '\u{feff}'])
 }
 
-fn visible_path(path: &str) -> bool {
+pub(super) fn visible_path(path: &str) -> bool {
     path.len() <= 384
         && summary::text(path)
         && !path.contains(['\n', ':', '%'])
@@ -221,6 +221,10 @@ fn visible_path(path: &str) -> bool {
 }
 
 const HIDDEN: &str = "[Content hidden]";
+pub(super) fn visible_image(text: &str) -> bool {
+    !sensitive(text) && text.lines().all(|line| plain(line) != HIDDEN)
+}
+
 fn plain(line: &str) -> String {
     let line = line.trim_end_matches('\r').replace('\t', "    ");
     if line.len() > 1024
@@ -376,6 +380,70 @@ fn document(call: &Call<'_>, task: &str, id: String, digest: String, offset: u32
     })
 }
 
+const CHECK_EVIDENCE: &str = "WITH current_result AS (
+            SELECT * FROM workflow_result_bindings WHERE attempt_id=?1 ORDER BY created_at DESC,rowid DESC LIMIT 1
+         ), selected AS (
+            SELECT c.id,c.check_key,s.revision,s.required,c.acceptance_rows_json,c.enabled
+            FROM trip_selected_checks s JOIN attempts a ON s.attempt_id=a.id AND s.revision=a.selected_checks_revision
+            JOIN tasks t ON t.id=a.task_id JOIN trip_verification_checks c ON c.id=s.check_id AND c.project_id=t.project_id
+            WHERE s.attempt_id=?1 AND t.id=?2 AND NOT EXISTS(SELECT 1 FROM workflow_run_bindings WHERE attempt_id=?1 AND family='single_agent')
+            UNION ALL
+            SELECT c.id,c.check_key,s.revision,1,c.acceptance_rows_json,1 FROM workflow_check_selections s
+            JOIN workflow_run_bindings b ON b.attempt_id=s.attempt_id AND b.family='single_agent'
+            JOIN execution_verification_checks c ON c.id=s.check_id AND c.execution_config_revision_id=b.execution_config_revision_id
+            WHERE s.attempt_id=?1 AND s.revision=COALESCE((SELECT selected_check_revision FROM current_result),
+              (SELECT MAX(revision) FROM workflow_check_selections WHERE attempt_id=?1))
+         ), latest_run AS (
+            SELECT s.id,s.check_key,s.acceptance_rows_json,r.id run_id,
+              s.enabled,r.status run_status,
+              COALESCE(s.enabled=1 AND r.status='finished' AND r.exit_code=0 AND r.freshness_state='current'
+                AND r.finished_at IS NOT NULL AND length(trim(r.inputs_hash))>0,0) passed,
+              r.exit_code,r.id IS NOT NULL AND (r.candidate_hash IS NOT ?3 OR r.selected_check_revision IS NOT s.revision
+              OR r.freshness_state IN ('stale','invalidated') OR r.acceptance_coverage_json IS NOT s.acceptance_rows_json
+              OR EXISTS(SELECT 1 FROM freeze_intents f WHERE f.attempt_id=?1 AND f.kind='candidate'
+                AND f.state='complete' AND julianday(f.updated_at)>julianday(r.created_at))
+              OR EXISTS(SELECT 1 FROM current_result b WHERE b.state IN ('superseded','changes_requested','review_changes_requested')
+                OR julianday(b.created_at)>julianday(r.created_at))) stale,
+              s.revision,s.required,r.finished_at
+            FROM selected s LEFT JOIN check_runs r ON r.rowid=(SELECT rowid FROM check_runs
+              WHERE attempt_id=?1 AND check_id=s.id ORDER BY rowid DESC LIMIT 1)
+         ), checked AS (
+            SELECT *, CASE WHEN enabled=0 THEN 'Disabled' WHEN run_id IS NULL THEN 'Not run'
+              WHEN passed THEN 'Passed' WHEN run_status='finished' AND exit_code!=0 THEN 'Failed'
+              WHEN run_status IN ('finished','Passed') THEN 'Unconfirmed' ELSE run_status END status
+            FROM latest_run
+         )";
+
+pub(super) fn required_checks(
+    db: &Connection,
+    attempt: &str,
+    task: &str,
+    hash: &str,
+) -> Result<Vec<(String, String)>> {
+    let mut statement = db.prepare(&format!("{CHECK_EVIDENCE}
+        SELECT run_id,check_key,passed AND stale=0 FROM checked WHERE required=1 ORDER BY id LIMIT 33"))?;
+    let mut rows = statement.query(params![attempt, task, hash])?;
+    let mut checks = Vec::new();
+    while let Some(row) = rows.next()? {
+        ensure!(
+            row.get::<_, bool>(2)? && checks.len() < 32,
+            Failure::Blocked
+        );
+        checks.push((row.get(0)?, plain(&row.get::<_, String>(1)?)));
+    }
+    let count: usize = db.query_row(
+        "SELECT count(*) FROM trip_selected_checks s JOIN attempts a ON a.id=s.attempt_id
+         WHERE a.id=?1 AND s.revision=a.selected_checks_revision AND s.required=1",
+        [attempt],
+        |r| r.get(0),
+    )?;
+    ensure!(
+        !checks.is_empty() && checks.len() == count,
+        Failure::Blocked
+    );
+    Ok(checks)
+}
+
 fn checks(db: &Connection, task: &str, offset: u32) -> Result<Value> {
     let attempt = latest(db, task)?;
     let hash: Option<String> = db
@@ -391,21 +459,8 @@ fn checks(db: &Connection, task: &str, offset: u32) -> Result<Value> {
         _ => false,
     };
     // A successful older run is never a substitute for the latest selection.
-    let mut statement = db.prepare(
-        "WITH current_result AS (
-            SELECT * FROM workflow_result_bindings WHERE attempt_id=?1 ORDER BY created_at DESC,rowid DESC LIMIT 1
-         ), selected AS (
-            SELECT c.id,c.check_key,s.revision,s.required,c.acceptance_rows_json,c.enabled
-            FROM trip_selected_checks s JOIN attempts a ON s.attempt_id=a.id AND s.revision=a.selected_checks_revision
-            JOIN tasks t ON t.id=a.task_id JOIN trip_verification_checks c ON c.id=s.check_id AND c.project_id=t.project_id
-            WHERE s.attempt_id=?1 AND NOT EXISTS(SELECT 1 FROM workflow_run_bindings WHERE attempt_id=?1 AND family='single_agent')
-            UNION ALL
-            SELECT c.id,c.check_key,s.revision,1,c.acceptance_rows_json,1 FROM workflow_check_selections s
-            JOIN workflow_run_bindings b ON b.attempt_id=s.attempt_id AND b.family='single_agent'
-            JOIN execution_verification_checks c ON c.id=s.check_id AND c.execution_config_revision_id=b.execution_config_revision_id
-            WHERE s.attempt_id=?1 AND s.revision=COALESCE((SELECT selected_check_revision FROM current_result),
-              (SELECT MAX(revision) FROM workflow_check_selections WHERE attempt_id=?1))
-         ), evidence AS (
+    let mut statement = db.prepare(&format!(
+        "{CHECK_EVIDENCE}, evidence AS (
             SELECT 0 section,j.key ordinal,'Requirement '||(j.key+1) label,j.value description,
              CASE WHEN json_extract(rr.metadata_json,'$.acceptance_rows['||j.key||'].criterion')=j.value
                AND json_extract(rr.metadata_json,'$.acceptance_rows['||j.key||'].status')='met' THEN 'Reported met'
@@ -416,27 +471,14 @@ fn checks(db: &Connection, task: &str, offset: u32) -> Result<Value> {
             LEFT JOIN role_results rr ON rr.id=b.role_result_id AND rr.role_generation_id=b.role_generation_id AND rr.session_id=b.session_id
             WHERE t.id=?2
             UNION ALL
-            SELECT 1,s.id,s.check_key,s.acceptance_rows_json,
-              CASE WHEN s.enabled=0 THEN 'Disabled' WHEN r.id IS NULL THEN 'Not run'
-              WHEN r.status='finished' AND r.exit_code=0 AND r.freshness_state='current'
-                AND r.finished_at IS NOT NULL AND r.inputs_hash IS NOT NULL THEN 'Passed'
-              WHEN r.status='finished' AND r.exit_code!=0 THEN 'Failed'
-              WHEN r.status='finished' THEN 'Unconfirmed' ELSE r.status END,
-              r.exit_code,r.id IS NOT NULL AND (r.candidate_hash IS NOT ?3 OR r.selected_check_revision IS NOT s.revision
-              OR r.freshness_state IN ('stale','invalidated') OR r.acceptance_coverage_json!=s.acceptance_rows_json
-              OR EXISTS(SELECT 1 FROM freeze_intents f WHERE f.attempt_id=?1 AND f.kind='candidate'
-                AND f.state='complete' AND julianday(f.updated_at)>julianday(r.created_at))
-              OR EXISTS(SELECT 1 FROM current_result b WHERE b.state IN ('superseded','changes_requested')
-                OR julianday(b.created_at)>julianday(r.created_at))),
-              s.revision,s.required,r.finished_at
-            FROM selected s LEFT JOIN check_runs r ON r.rowid=(SELECT rowid FROM check_runs
-              WHERE attempt_id=?1 AND check_id=s.id ORDER BY rowid DESC LIMIT 1)
+            SELECT 1,id,check_key,acceptance_rows_json,status,exit_code,stale,revision,required,finished_at
+            FROM checked
             UNION ALL
             SELECT 2,-r.rowid,r.suite_name,r.acceptance_coverage_json,r.status,r.exit_code,1,
               r.selected_check_revision,NULL,r.finished_at FROM check_runs r WHERE r.attempt_id=?1
               AND NOT EXISTS(SELECT 1 FROM selected s WHERE s.id=r.check_id)
          ) SELECT label,description,status,code,stale,revision,required,finished,section FROM evidence
-           ORDER BY section,ordinal LIMIT ?4 OFFSET ?5")?;
+           ORDER BY section,ordinal LIMIT ?4 OFFSET ?5"))?;
     let mut rows = statement.query(params![attempt, task, hash, PAGE + 1, offset])?;
     let mut items = Vec::new();
     while let Some(row) = rows.next()? {

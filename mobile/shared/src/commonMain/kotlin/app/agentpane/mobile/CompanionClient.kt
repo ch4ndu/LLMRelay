@@ -5,6 +5,8 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -68,6 +70,25 @@ internal class CompanionClient(private val client: MobileClient) {
 // Native background work and recreated activities can own different storage
 // objects. Compare the persisted generation before replacing the entire record.
 private val phoneLock = Mutex()
+private val revocations = MutableStateFlow(0L)
+internal val backgroundRevocations = revocations.asStateFlow()
+
+internal fun Pairing.sameGrant(other: Pairing?) =
+    other != null && host == other.host && grant.grant == other.grant.grant &&
+        grant.credential == other.grant.credential
+
+internal fun PhoneState.revokedBy(pair: Pairing): PhoneState? =
+    if (pair.sameGrant(pairing)) disconnected().copy(stamp = Uuid.random().toString()) else null
+
+internal suspend fun SecureStorage.revoke(pair: Pairing, background: Boolean): PhoneState? =
+    withContext(NonCancellable) {
+        phoneLock.withLock {
+            val revoked = load().revokedBy(pair) ?: return@withLock null
+            save(revoked)
+            if (background) revocations.value++
+            revoked
+        }
+    }
 
 internal suspend fun SecureStorage.snapshot() = phoneLock.withLock { load() }
 
@@ -84,18 +105,33 @@ internal suspend fun SecureStorage.replace(previous: PhoneState, next: PhoneStat
 
 internal fun Pairing?.sameBinding(other: Pairing?): Boolean {
     if (this == null || other == null) return this == null && other == null
-    return host == other.host && endpoint == other.endpoint && grant.grant == other.grant.grant &&
-        grant.credential == other.grant.credential && grant.features == other.grant.features
+    return sameGrant(other) && endpoint == other.endpoint && grant.features == other.grant.features
+}
+
+internal fun PhoneState.subscriptions(): List<AlertSubscription> {
+    val pair = pairing ?: return emptyList()
+    if (Feature.MONITOR !in Feature.supported(pair.grant.features) ||
+        CompanionFeature.HISTORY !in CompanionFeature.supported(pair.grant.features)) return emptyList()
+    return records.filter {
+        it.kind == RecordKind.ALERTS && it.instance == pair.host.instance && it.grant == pair.grant.grant
+    }.map { AlertSubscription(pair.host, pair.grant.grant, it.project, it.value, pair.endpoint, stamp) }
+}
+
+internal inline fun PhoneState.presentAlerts(expected: List<AlertSubscription>, present: () -> Unit): Boolean {
+    if (subscriptions() != expected) return false
+    present()
+    return true
 }
 
 internal class BackgroundReader(private val storage: SecureStorage, private val transport: PinnedTransport) {
-    private fun PhoneState.subscriptions(): List<AlertSubscription> {
-        val pair = pairing ?: return emptyList()
-        if (CompanionFeature.HISTORY !in CompanionFeature.supported(pair.grant.features)) return emptyList()
-        return records.filter {
-            it.kind == RecordKind.ALERTS && it.instance == pair.host.instance && it.grant == pair.grant.grant
-        }.map { AlertSubscription(pair.host, pair.grant.grant, it.project, it.value) }
-    }
+    // Only local presentation and episode bookkeeping may run under the storage lock.
+    suspend fun publishIfCurrent(expected: List<AlertSubscription>, publish: suspend () -> Unit): Boolean =
+        phoneLock.withLock {
+            storage.load().presentAlerts(expected) {
+                currentCoroutineContext().ensureActive()
+                publish()
+            }
+        }
 
     suspend fun subscriptions(): List<AlertSubscription> = storage.snapshot().subscriptions()
 
@@ -113,14 +149,7 @@ internal class BackgroundReader(private val storage: SecureStorage, private val 
             return result
         } catch (failure: Rejected) {
             if (failure.failure == Failure.REVOKED) {
-                withContext(NonCancellable) {
-                    phoneLock.withLock {
-                        val latest = storage.load()
-                        if (pair.sameBinding(latest.pairing)) {
-                            storage.save(latest.disconnected().copy(stamp = Uuid.random().toString()))
-                        }
-                    }
-                }
+                storage.revoke(pair, background = true)
             }
             throw failure
         } finally {

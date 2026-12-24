@@ -277,14 +277,14 @@ impl Job {
         launch(&db)
     }
 
-    fn finish(&self, outcome: Outcome) -> Result<()> {
+    fn finish(&self, outcome: Outcome) -> Result<usize> {
         let state = match outcome {
             Outcome::Applied => "mobile_applied",
             Outcome::Refused => "mobile_refused",
             Outcome::Uncertain => "mobile_uncertain",
         };
         // Revocation stops further launches, never the recording of an outcome.
-        self.app.store.lock()?.execute(
+        let updated = self.app.store.lock()?.execute(
             "UPDATE operation_receipts SET result_json=json_set(result_json,'$.state',?5)
              WHERE operation_id=?1 AND actor_key=?2 AND operation_kind=?3 AND request_hash=?4
              AND json_extract(result_json,'$.state')='mobile_pending'",
@@ -296,7 +296,7 @@ impl Job {
                 state
             ],
         )?;
-        Ok(())
+        Ok(updated)
     }
 }
 
@@ -305,6 +305,20 @@ impl Call<'_> {
         &self,
         prepare: impl FnOnce(&Transaction<'_>) -> Result<Value>,
         run: impl FnOnce(&Job) -> Result<Outcome> + Send + 'static,
+    ) -> Result<Value> {
+        self.enqueue_with(prepare, run, |work| {
+            std::thread::Builder::new()
+                .name("mobile-job".into())
+                .spawn(work)
+                .map(drop)
+        })
+    }
+
+    pub(super) fn enqueue_with(
+        &self,
+        prepare: impl FnOnce(&Transaction<'_>) -> Result<Value>,
+        run: impl FnOnce(&Job) -> Result<Outcome> + Send + 'static,
+        spawn: impl FnOnce(Box<dyn FnOnce() + Send>) -> std::io::Result<()>,
     ) -> Result<Value> {
         let intent = self.write()?;
         ensure!(
@@ -343,26 +357,31 @@ impl Call<'_> {
             ensure!(!self.app.is_draining(), Failure::Blocked);
             tx.commit().map_err(|_| Failure::Unknown)?;
         }
-        let job = Job {
+        let job = Arc::new(Job {
             app: self.app.clone(),
             scope: self.scope.clone(),
             intent: intent.clone(),
             deadline: Instant::now() + Duration::from_secs(120),
-        };
-        std::thread::Builder::new()
-            .name("mobile-job".into())
-            .spawn(move || {
-                let _slot = slot;
-                let outcome = if job.check().is_err() {
-                    Outcome::Refused
-                } else {
-                    run(&job).unwrap_or(Outcome::Uncertain)
-                };
-                if job.finish(outcome).is_err() {
-                    tracing::warn!("Mobile job outcome could not be recorded");
-                }
-            })
-            .map_err(|_| Failure::Unknown)?;
+        });
+        let worker = job.clone();
+        let launch = spawn(Box::new(move || {
+            let _slot = slot;
+            let outcome = if worker.check().is_err() {
+                Outcome::Refused
+            } else {
+                run(&worker).unwrap_or(Outcome::Uncertain)
+            };
+            if worker.finish(outcome).is_err() {
+                tracing::warn!("Mobile job outcome could not be recorded");
+            }
+        }));
+        if launch.is_err() {
+            // The thread never started. Report refusal only after the exact
+            // pending receipt has been durably transitioned.
+            let changed = job.finish(Outcome::Refused).map_err(|_| Failure::Unknown)?;
+            ensure!(changed == 1, Failure::Unknown);
+            return Ok(json!({"key":intent.key,"state":"REFUSED"}));
+        }
         Ok(json!({"key":intent.key,"state":"PENDING"}))
     }
 }

@@ -3,6 +3,8 @@ package app.agentpane.mobile
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import kotlin.time.Duration
+import kotlin.time.Duration.Companion.seconds
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
@@ -75,6 +77,18 @@ internal data class EvidencePage(
     val activity: List<EvidenceActivity> = emptyList(),
 )
 
+internal inline fun followWatch(
+    active: () -> Boolean,
+    ready: () -> Boolean,
+    wait: (Duration) -> Unit,
+    read: () -> Unit,
+) {
+    while (active()) {
+        wait(6.seconds)
+        if (active() && ready()) read()
+    }
+}
+
 internal class EvidenceState(val owner: CompanionState) {
     val review get() = owner.allows(CompanionFeature.REVIEW)
     val feedback get() = review && owner.allows(CompanionFeature.FEEDBACK)
@@ -101,6 +115,13 @@ internal class EvidenceState(val owner: CompanionState) {
     var draft by mutableStateOf("")
     var confirming by mutableStateOf(false)
     private var serial = 0L
+
+    fun follows(role: String, after: Long): Boolean {
+        val watch = query as? EvidenceQuery.Watch ?: return false
+        val page = result?.value ?: return false
+        return output && !paused && watch.role == role && page.after == after &&
+            !page.more && page.notice == null
+    }
 
     fun pause() {
         paused = !paused

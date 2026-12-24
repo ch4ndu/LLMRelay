@@ -1,4 +1,5 @@
 use super::{bounded, oid, summary, Failure};
+use crate::mobile::evidence;
 use crate::{operations::Application, snapshot::comparison, workspace};
 use anyhow::{ensure, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -71,22 +72,7 @@ pub(super) fn source(db: &Connection, project: &str, task: &str) -> Result<Sourc
         oid(&saved.base) && uuid::Uuid::parse_str(&saved.snapshot)?.to_string() == saved.snapshot,
         Failure::Blocked
     );
-    let mut checks = db.prepare(
-        "SELECT (SELECT cr.id FROM check_runs cr WHERE cr.attempt_id=a.id AND cr.candidate_hash=a.candidate_hash
-           AND cr.check_id=s.check_id AND cr.selected_check_revision=s.revision
-           ORDER BY cr.rowid DESC LIMIT 1)
-         FROM trip_selected_checks s JOIN attempts a ON s.attempt_id=a.id
-         WHERE a.id=?1 AND s.required=1 AND s.revision=a.selected_checks_revision ORDER BY s.check_id LIMIT 33")?;
-    for row in checks.query_map([&saved.attempt], |r| r.get::<_, String>(0))? {
-        let run = row.context(Failure::Blocked)?;
-        let name:String=db.query_row(
-            "SELECT v.check_key FROM check_runs cr JOIN trip_verification_checks v ON v.id=cr.check_id
-             WHERE cr.id=?1 AND v.project_id=?2 AND cr.status='finished' AND cr.exit_code=0
-               AND cr.freshness_state='current' AND cr.finished_at IS NOT NULL",
-            params![run,project], |r|r.get(0)).context(Failure::Blocked)?;
-        saved.checks.push((run, summary::title(name)));
-    }
-    ensure!((1..=32).contains(&saved.checks.len()), Failure::Blocked);
+    saved.checks = evidence::required_checks(db, &saved.attempt, task, &saved.hash)?;
     let mut history=db.prepare(
         "SELECT r.id,r.review_kind,r.verdict,r.candidate_hash,r.delivery_state,
          (SELECT MIN(rr.id) FROM role_results rr JOIN role_generations g ON g.id=rr.role_generation_id
@@ -161,9 +147,7 @@ impl Local<'_> {
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .args(args);
-        bounded(cmd, input, limit, self.deadline, self.check, |c| {
-            Ok(c.spawn()?)
-        })
+        bounded(cmd, input, limit, self.deadline, self.check, None)
     }
 
     fn line(&self, args: &[&str], input: &[u8]) -> Result<String> {
@@ -333,27 +317,24 @@ pub(super) struct Content {
 }
 
 impl Content {
-    fn add(&mut self, path: &str, before: Option<Vec<u8>>, after: Option<Vec<u8>>) -> Result<()> {
+    pub(super) fn add(
+        &mut self,
+        path: &str,
+        before: Option<Vec<u8>>,
+        after: Option<Vec<u8>>,
+    ) -> Result<()> {
         ensure!(
             self.changes.len() < 16
-                && !summary::private(path)
+                && evidence::visible_path(path)
                 && path.split('/').all(|p| !p.starts_with('.')
                     && p.bytes()
-                        .all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c)))
-                && !["pem", "key", "p12", "env", "keystore"].contains(
-                    &path
-                        .rsplit('.')
-                        .next()
-                        .unwrap_or("")
-                        .to_ascii_lowercase()
-                        .as_str()
-                ),
+                        .all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c))),
             Failure::Blocked
         );
         let plain = |bytes: Vec<u8>| -> Result<String> {
             let text = String::from_utf8(bytes)?;
             ensure!(
-                !summary::private(&text)
+                evidence::visible_image(&text)
                     && text
                         .chars()
                         .all(|c| matches!(c, '\n' | '\t') || c.is_ascii_graphic() || c == ' '),

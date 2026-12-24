@@ -26,8 +26,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
-import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
@@ -184,34 +182,38 @@ private class AndroidInbox(private val context: Context) {
     }
 
     private suspend fun reconcile(reader: BackgroundReader): Boolean {
-        val subscriptions = reader.subscriptions().filter { inboxSettings(it.settings) != null }
+        val expected = reader.subscriptions()
+        val subscriptions = expected.filter { inboxSettings(it.settings) != null }
         if (subscriptions.isEmpty()) {
-            clear()
-            return true
+            return reader.publishIfCurrent(expected) { clear() }
         }
         channel()
         val keys = subscriptions.associateBy { subscription ->
             val id = with(subscription) { listOf(this.host.instance, this.host.boot, grant.value, project.value, settings) }
             MessageDigest.getInstance("SHA-256").digest(id.joinToString("\u0000").encodeToByteArray()).toHexString()
         }
-        val previous = cache.all.keys
-        if (previous != keys.keys) {
-            host.widget(null, 0)
-            val edit = cache.edit()
-            for (key in previous - keys.keys) {
-                notifications.cancel(key, REFRESH)
-                edit.remove(key)
+        var scheduled = false
+        val prepared = reader.publishIfCurrent(expected) {
+            val previous = cache.all.keys
+            if (previous != keys.keys) {
+                host.widget(null, 0)
+                val edit = cache.edit()
+                for (key in previous - keys.keys) {
+                    notifications.cancel(key, REFRESH)
+                    edit.remove(key)
+                }
+                for (key in keys.keys - previous) edit.putStringSet(key, emptySet())
+                check(edit.commit())
             }
-            for (key in keys.keys - previous) edit.putStringSet(key, emptySet())
-            check(edit.commit())
+            scheduled = scheduler.getPendingJob(REFRESH) != null || scheduler.schedule(
+                JobInfo.Builder(REFRESH, ComponentName(context, InboxRefreshService::class.java))
+                    .setPeriodic(15.minutes.inWholeMilliseconds)
+                    .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY)
+                    .setPersisted(true)
+                    .build()
+            ) == JobScheduler.RESULT_SUCCESS
         }
-        val scheduled = scheduler.getPendingJob(REFRESH) != null || scheduler.schedule(
-            JobInfo.Builder(REFRESH, ComponentName(context, InboxRefreshService::class.java))
-                .setPeriodic(15.minutes.inWholeMilliseconds)
-                .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY)
-                .setPersisted(true)
-                .build()
-        ) == JobScheduler.RESULT_SUCCESS
+        if (!prepared) return false
 
         var total = 0
         var oldest = Long.MAX_VALUE
@@ -223,7 +225,9 @@ private class AndroidInbox(private val context: Context) {
                 throw cancelled
             } catch (failure: Exception) {
                 if (failure is Rejected && failure.failure == Failure.REVOKED) {
-                    clear()
+                    withContext(NonCancellable) {
+                        reader.publishIfCurrent(emptyList()) { clear() }
+                    }
                     return false
                 }
                 complete = false
@@ -231,32 +235,34 @@ private class AndroidInbox(private val context: Context) {
             }
             oldest = minOf(oldest, nowMillis())
             total += result.count
-            if (subscription !in reader.subscriptions()) return false
-            currentCoroutineContext().ensureActive()
-            val time = LocalTime.now()
-            val seen = cache.getStringSet(key, emptySet()).orEmpty()
-            val next = result.presentation(
-                inboxSettings(subscription.settings), permission(), time.hour * 60 + time.minute, seen,
-            )
-            if (next.message != null) {
-                val notification = Notification.Builder(context, CHANNEL)
-                    .setSmallIcon(android.R.drawable.ic_dialog_info)
-                    .setContentTitle("AgentPane")
-                    .setContentText(next.message)
-                    .setContentIntent(host.inboxIntent())
-                    .setVisibility(Notification.VISIBILITY_PRIVATE)
-                    .setAutoCancel(true)
-                    .setTimeoutAfter(INBOX_WIDGET_TTL_MS)
-                    .build()
-                notifications.notify(key, REFRESH, notification)
-            } else if (result.count == 0 || !seen.all { it in next.seen }) {
-                notifications.cancel(key, REFRESH)
+            val access = permission()
+            val admitted = reader.publishIfCurrent(expected) {
+                val time = LocalTime.now()
+                val seen = cache.getStringSet(key, emptySet()).orEmpty()
+                val next = result.presentation(
+                    inboxSettings(subscription.settings), access, time.hour * 60 + time.minute, seen,
+                )
+                if (next.message != null) {
+                    val notification = Notification.Builder(context, CHANNEL)
+                        .setSmallIcon(android.R.drawable.ic_dialog_info)
+                        .setContentTitle("AgentPane")
+                        .setContentText(next.message)
+                        .setContentIntent(host.inboxIntent())
+                        .setVisibility(Notification.VISIBILITY_PRIVATE)
+                        .setAutoCancel(true)
+                        .setTimeoutAfter(INBOX_WIDGET_TTL_MS)
+                        .build()
+                    notifications.notify(key, REFRESH, notification)
+                } else if (result.count == 0 || !seen.all { it in next.seen }) {
+                    notifications.cancel(key, REFRESH)
+                }
+                check(cache.edit().putStringSet(key, next.seen).commit())
             }
-            check(cache.edit().putStringSet(key, next.seen).commit())
+            if (!admitted) return false
         }
-        if (complete && subscriptions == reader.subscriptions().filter { inboxSettings(it.settings) != null }) {
+        if (!complete) return false
+        return reader.publishIfCurrent(expected) {
             host.widget(inboxWidgetCount(total, oldest, nowMillis()), oldest)
-        }
-        return complete && scheduled
+        } && scheduled
     }
 }

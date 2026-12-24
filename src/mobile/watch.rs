@@ -2,6 +2,8 @@ use super::*;
 use crate::domain::SessionOwner;
 use crate::supervisor::ProcessSnapshot;
 use crate::{store, transcript, workflow};
+use base64::{engine::general_purpose::STANDARD, Engine as _};
+use std::path::Path;
 
 #[derive(PartialEq)]
 pub(super) struct Role {
@@ -143,24 +145,14 @@ pub(super) fn excerpt(
     } else {
         after
     };
-    let page = transcript::read_history_page(root, &role.session, &role.epoch, after, 16 * 1024);
-    let mut data = json!({"name":role.name,"after":after});
-    if let Ok(page) = page {
-        ensure!(
-            page.next_epoch.as_deref() == Some(role.epoch.as_str())
-                && page
-                    .frames
-                    .iter()
-                    .all(|frame| frame.gap || frame.epoch == role.epoch),
-            Failure::Replaced
-        );
-        let (text, omitted) = project_frames(&page.frames, after > 0);
-        data["text"] = json!(text);
-        data["gap"] = json!(omitted || (recent && after > 0));
-        data["more"] = json!(page.has_more);
-        data["after"] = json!(page.next_sequence);
-    } else {
-        data["notice"] = json!("unavailable");
+    let mut data = match output_page(root, &role.session, &role.epoch, after) {
+        Ok(page) => page,
+        Err(error) if error.is::<Failure>() => return Err(error),
+        Err(_) => json!({"notice":"unavailable","after":after}),
+    };
+    data["name"] = json!(role.name);
+    if recent && after > 0 {
+        data["gap"] = json!(true);
     }
     let live = call.app.supervisor.process_snapshot()?;
     call.read(|db, _, _| {
@@ -170,9 +162,59 @@ pub(super) fn excerpt(
     })
 }
 
+pub(super) fn output_page(root: &Path, session: &str, epoch: &str, after: u64) -> Result<Value> {
+    // Include the cursor frame in the same retained scan. It supplies boundary
+    // evidence only and must never be returned as fresh output.
+    let read = |cursor| transcript::read_history_page(root, session, epoch, cursor, 16 * 1024);
+    let mut page = read(after.saturating_sub(1))?;
+    let mut boundary = after == 0;
+    if after > 0 {
+        if page
+            .frames
+            .first()
+            .is_some_and(|f| !f.gap && f.epoch == epoch && f.sequence == after)
+        {
+            let previous = page.frames.remove(0);
+            boundary = ends_line(&previous);
+            if page.has_more && page.next_sequence == after {
+                // A large cursor frame can take the entire page.
+                page = read(after)?;
+            }
+        } else {
+            page = read(after)?;
+        }
+    }
+    ensure!(
+        page.next_epoch.as_deref() == Some(epoch)
+            && page
+                .frames
+                .iter()
+                .all(|f| f.gap || (f.epoch == epoch && f.sequence > after)),
+        Failure::Replaced
+    );
+    let (text, omitted) = project_frames(&page.frames, !boundary);
+    Ok(json!({"text":text,"gap":omitted,"after":page.next_sequence,"more":page.has_more}))
+}
+
+fn ends_line(frame: &crate::domain::TranscriptFrame) -> bool {
+    if frame.data.len() > 65536 {
+        return false;
+    }
+    // The terminal decoder also renders bare carriage returns as newlines.
+    // Require a real LF as well so a redraw cannot authorize a partial value.
+    let lf = match frame.encoding.as_str() {
+        "utf8" => frame.data.ends_with('\n'),
+        "base64" => STANDARD
+            .decode(&frame.data)
+            .is_ok_and(|bytes| bytes.ends_with(b"\n")),
+        _ => false,
+    };
+    lf && transcript::recorded_history_text(std::slice::from_ref(frame)).ends_with('\n')
+}
+
 pub(super) fn project_frames(
     frames: &[crate::domain::TranscriptFrame],
-    resumed: bool,
+    unknown_start: bool,
 ) -> (String, bool) {
     let gap = frames.iter().any(|f| f.gap);
     let mut omitted = gap;
@@ -188,7 +230,7 @@ pub(super) fn project_frames(
         let decoded = transcript::recorded_history_text(chunk);
         // Page edges can cut through a private value or an escape sequence.
         let mut lines = decoded.split_terminator('\n');
-        if resumed || gap {
+        if unknown_start || gap {
             omitted |= lines.next().is_some();
         }
         if decoded.to_ascii_lowercase().contains("private key") {

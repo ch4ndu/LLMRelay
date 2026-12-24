@@ -13,8 +13,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
-import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
@@ -123,14 +121,18 @@ internal class IosAlerts(private val host: IosInboxHost) : InboxNotifications {
     }
 
     private suspend fun reconcile(reader: BackgroundReader): Boolean {
-        val subscriptions = reader.subscriptions().filter { inboxSettings(it.settings) != null }
+        val expected = reader.subscriptions()
+        val subscriptions = expected.filter { inboxSettings(it.settings) != null }
         if (subscriptions.isEmpty()) {
-            host.resetInbox()
-            return true
+            return reader.publishIfCurrent(expected) { host.resetInbox() }
         }
         val keys = subscriptions.associateBy { it.cacheKey() }
-        val scheduled = host.schedule()
-        check(host.reconcile(keys.keys.toList()))
+        var scheduled = false
+        val prepared = reader.publishIfCurrent(expected) {
+            scheduled = host.schedule()
+            check(host.reconcile(keys.keys.toList()))
+        }
+        if (!prepared) return false
         var total = 0
         var oldest = Long.MAX_VALUE
         var complete = true
@@ -141,7 +143,9 @@ internal class IosAlerts(private val host: IosInboxHost) : InboxNotifications {
                 throw cancelled
             } catch (failure: Exception) {
                 if (failure is Rejected && failure.failure == Failure.REVOKED) {
-                    host.resetInbox()
+                    withContext(NonCancellable) {
+                        reader.publishIfCurrent(emptyList()) { host.resetInbox() }
+                    }
                     return false
                 }
                 complete = false
@@ -151,30 +155,31 @@ internal class IosAlerts(private val host: IosInboxHost) : InboxNotifications {
             total += result.count
             val seen = checkNotNull(host.episodes(key)).toSet()
             val access = permission()
-            if (subscription !in reader.subscriptions()) return false
-            currentCoroutineContext().ensureActive()
-            val time = NSCalendar.currentCalendar.components(NSCalendarUnitHour or NSCalendarUnitMinute, NSDate())
-            val next = result.presentation(
-                inboxSettings(subscription.settings), access, time.hour.toInt() * 60 + time.minute.toInt(), seen,
-            )
-            if (next.message != null) {
-                // Finish an admitted notification before releasing the lock to revocation.
-                val posted = suspendCoroutine<Boolean> { continuation ->
-                    host.post(key, next.message) { continuation.resume(it) }
+            val admitted = reader.publishIfCurrent(expected) {
+                val time = NSCalendar.currentCalendar.components(NSCalendarUnitHour or NSCalendarUnitMinute, NSDate())
+                val next = result.presentation(
+                    inboxSettings(subscription.settings), access, time.hour.toInt() * 60 + time.minute.toInt(), seen,
+                )
+                if (next.message != null) {
+                    // Finish an admitted notification before releasing the lock to revocation.
+                    val posted = suspendCoroutine<Boolean> { continuation ->
+                        host.post(key, next.message) { continuation.resume(it) }
+                    }
+                    if (!posted) {
+                        complete = false
+                        return@publishIfCurrent
+                    }
+                } else if (result.count == 0 || !seen.all { it in next.seen }) {
+                    host.removeAlert(key)
                 }
-                if (!posted) {
-                    complete = false
-                    continue
-                }
-            } else if (result.count == 0 || !seen.all { it in next.seen }) {
-                host.removeAlert(key)
+                check(host.saveEpisodes(key, next.seen.toList()))
             }
-            check(host.saveEpisodes(key, next.seen.toList()))
+            if (!admitted) return false
         }
-        if (complete && subscriptions == reader.subscriptions().filter { inboxSettings(it.settings) != null }) {
+        if (!complete) return false
+        return reader.publishIfCurrent(expected) {
             val count = inboxWidgetCount(total, oldest, nowMillis())
             host.updateWidget(count ?: -1, oldest)
-        }
-        return complete && scheduled
+        } && scheduled
     }
 }

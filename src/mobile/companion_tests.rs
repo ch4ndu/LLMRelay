@@ -276,3 +276,35 @@ fn feedback_marker_and_comment_share_the_commit_fence() -> Result<()> {
     std::fs::remove_dir_all(root)?;
     Ok(())
 }
+
+#[test]
+fn failed_worker_creation_refuses_the_original_operation() -> Result<()> {
+    let (root, app, ..) = server_test_application();
+    let mut scope = super::tests::scope();
+    scope.config.features.push(Feature::Chat);
+    let write = intent(&scope, Feature::Chat, Target::Project {})?;
+    let result = call(&app, &scope, &write).enqueue_with(
+        |_| Ok(json!({})),
+        |_| panic!("worker must not run"),
+        |_| Err(std::io::Error::other("thread unavailable")),
+    )?;
+    assert_eq!(result["state"], "REFUSED");
+    assert_eq!(write.existing(&app, &scope)?, Some(result));
+    assert_eq!(app.mobile.jobs.count()?, 0);
+    app.store.lock()?.execute_batch(
+        "CREATE TEMP TRIGGER reject_finish BEFORE UPDATE ON operation_receipts
+         BEGIN SELECT RAISE(ABORT,'receipt unavailable'); END;",
+    )?;
+    let next = intent(&scope, Feature::Chat, Target::Project {})?;
+    let error = call(&app, &scope, &next)
+        .enqueue_with(
+            |_| Ok(json!({})),
+            |_| panic!("worker must not run"),
+            |_| Err(std::io::Error::other("thread unavailable")),
+        )
+        .unwrap_err();
+    assert_eq!(failure(error), Failure::Unknown);
+    assert_eq!(next.existing(&app, &scope)?.unwrap()["state"], "UNCERTAIN");
+    std::fs::remove_dir_all(root)?;
+    Ok(())
+}

@@ -14,6 +14,9 @@ internal fun SavedOperation.label(): String = when (state) {
 
 internal class CompanionState(private val owner: MobileState, val binding: CompanionBinding) {
     val route get() = binding.route
+    var idea: String
+        get() = owner.idea(binding)
+        set(value) = owner.editIdea(binding, value)
     val current get() = owner.binding == binding
     val busy get() = owner.busy
     val alerts get() = owner.alerts.takeIf { current && allows(CompanionFeature.HISTORY) }

@@ -32,6 +32,38 @@ fn output_omits_terminal_controls_private_lines_gaps_and_partial_edges() {
 }
 
 #[test]
+fn watch_resumes_at_confirmed_newlines_and_hides_split_values() -> Result<()> {
+    let (root, app, role, _) = server_test_application();
+    let directory = &app.paths.transcripts;
+    let session = &role.session_id;
+    let epoch = &role.transcript_epoch;
+    let sink = crate::transcript::TranscriptSink::create(directory, session, epoch)?;
+    let resume = |after| watch::output_page(directory, session, epoch, after);
+    sink.append(b"Starting\n")?;
+    let cursor = sink.sequence()?;
+    sink.append(b"Building\n")?;
+    assert_eq!(
+        resume(cursor)?,
+        json!({"after":cursor+1,"text":"Building\n","gap":false,"more":false})
+    );
+    sink.append(b"Testing\n")?;
+    assert_eq!(
+        resume(cursor + 1)?,
+        json!({"after":cursor+2,"text":"Testing\n","gap":false,"more":false})
+    );
+    sink.append(b"password=")?;
+    let split = sink.sequence()?;
+    sink.append(b"synthetic-value\nFinished\n")?;
+    assert_eq!(
+        resume(split)?,
+        json!({"after":split+1,"text":"Finished\n","gap":true,"more":false})
+    );
+    drop(sink);
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
 fn only_the_effective_live_role_can_be_selected() -> Result<()> {
     let (root, app, manager, other) = server_test_application();
     effective(&app, &manager)?;
