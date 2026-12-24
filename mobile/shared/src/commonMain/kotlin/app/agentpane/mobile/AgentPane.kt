@@ -2,6 +2,7 @@ package app.agentpane.mobile
 
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
@@ -14,6 +15,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -36,6 +38,7 @@ import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
@@ -101,23 +104,29 @@ private fun Shell(state: MobileState, pairing: @Composable () -> Unit) {
     val endpoint = state.endpoint
     val snapshot = state.snapshot
     val detail = snapshot?.detail
+    val tapped by state.inboxTap.collectAsState()
+    LaunchedEffect(tapped, state.ready, state.busy) {
+        if (tapped && state.ready && !state.busy) state.followInboxTap()
+    }
+    val destination = state.destination
+    val picker = state.choosing
     Column(Modifier.fillMaxSize().safeDrawingPadding()) {
         Row(
             Modifier.fillMaxWidth().padding(horizontal = 12.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            if (state.hasTask) {
-                TextButton(enabled = !state.busy, onClick = {
-                    state.show(if (state.screen == Screen.TEAM) state.listScreen else Screen.TEAM)
-                }) { Text("Back") }
+            if (state.hasTask || destination != null || picker != null) {
+                TextButton(enabled = !state.busy, onClick = state::back) { Text("Back") }
             }
             Text(
-                if (endpoint == null) "AgentPane" else state.screen.title,
+                if (endpoint == null) "AgentPane" else destination?.title ?: picker?.title ?: state.screen.title,
                 modifier = Modifier.weight(1f).semantics { heading() },
                 style = MaterialTheme.typography.titleMedium,
             )
-            TextButton(enabled = !state.busy, onClick = state::refresh) {
-                Text(if (state.busy) "Checking…" else "Refresh")
+            if (destination == null || !state.online || state.busy) {
+                TextButton(enabled = !state.busy, onClick = state::refresh) {
+                    Text(if (state.busy) "Checking…" else if (destination != null) "Reconnect" else "Refresh")
+                }
             }
         }
         if (endpoint != null) {
@@ -134,21 +143,22 @@ private fun Shell(state: MobileState, pairing: @Composable () -> Unit) {
             )
         }
         HorizontalDivider()
-        PullToRefreshBox(
+        if (destination != null && endpoint != null) {
+            Column(Modifier.weight(1f).fillMaxWidth().padding(horizontal = 12.dp)) {
+                CompanionContent(state)
+            }
+        } else PullToRefreshBox(
             isRefreshing = state.busy,
             onRefresh = state::refresh,
             modifier = Modifier.weight(1f).fillMaxWidth(),
         ) {
-            key(state.screen, state.offset, state.hasTask) {
+            key(endpoint, state.screen, state.offset, snapshot?.selection?.task, picker) {
                 Column(
                     Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
                     state.error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
                     state.notice?.let { Text(it, color = MaterialTheme.colorScheme.tertiary) }
-                    if (state.requests.isNotEmpty() && (endpoint == null || state.screen == Screen.MAC)) {
-                        CompanionReminders(state)
-                    }
                     if ((state.unresolved.isNotEmpty() || state.requests.isNotEmpty()) && endpoint != null && state.screen != Screen.MAC) {
                         TextButton(onClick = { state.show(Screen.MAC) }, enabled = !state.busy) {
                             Text("Check request status · ${state.unresolved.size + state.requests.size}")
@@ -159,30 +169,156 @@ private fun Shell(state: MobileState, pairing: @Composable () -> Unit) {
                         endpoint == null -> {
                             pairing()
                             Reminders(state)
+                            CompanionReminders(state)
                         }
                         state.screen == Screen.MAC -> {
                             Mac(state, endpoint)
+                            Renewal(state)
                             if (state.companionFeatures.isNotEmpty()) {
                                 Panel("Additional permissions") {
                                     for (feature in state.companionFeatures) Caption(feature.label)
                                 }
                             }
                             Reminders(state)
+                            CompanionReminders(state)
                         }
-                        snapshot == null -> if (state.busy) Caption("Loading from the Mac…")
+                        snapshot == null -> {
+                            Caption(if (state.busy) "Loading from the Mac…" else "Refresh to check access on the Mac.")
+                            for (project in state.savedIdeas) {
+                                OutlinedButton(
+                                    enabled = !state.busy,
+                                    onClick = { state.open(CompanionRoute(Destination.DELEGATION, project)) },
+                                ) { Text("Edit saved idea · ${project.value}") }
+                            }
+                        }
+                        picker != null -> ProjectChoice(state, snapshot, picker)
                         !state.hasTask -> {
                             if (state.screen == Screen.TEAM) Section("Select a task to see its team")
+                            CompanionLinks(state, snapshot, null)
                             Queue(state, snapshot)
                         }
                         detail == null -> Text("Task unavailable. Return to the queue and refresh.")
                         state.screen == Screen.GUIDE -> Guidance(state, snapshot, detail)
                         state.screen == Screen.TOOLS -> Permissions(state, snapshot, detail)
-                        else -> Team(state, snapshot, detail)
+                        else -> {
+                            CompanionLinks(state, snapshot, detail.summary)
+                            Team(state, snapshot, detail)
+                        }
                     }
                 }
             }
         }
         if (endpoint != null) Navigation(state)
+    }
+}
+
+@Composable
+private fun CompanionLinks(state: MobileState, snapshot: Snapshot, task: Task?) {
+    val target = task?.let { CompanionTarget.Task(it.task) } ?: CompanionTarget.Project
+    val choices = Destination.entries.filter {
+        it.permissionsFor(target, state.companionFeatures, true).isNotEmpty()
+    }
+    if (snapshot.page.projects.isEmpty()) {
+        Caption("No shared projects. Check Mobile access on the Mac.")
+        return
+    }
+    if (choices.isEmpty()) {
+        Caption(if (task == null) "For Inbox, conversation or project work, choose permissions in Mobile access on the Mac."
+            else "For reports, agent output or task actions, choose permissions in Mobile access on the Mac.")
+        return
+    }
+    val epoch = state.epoch
+    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        for (destination in choices) {
+            val available = destination.permissionsFor(target, state.companionFeatures, state.online).isNotEmpty()
+            OutlinedButton(
+                enabled = available && !state.busy,
+                modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                onClick = {
+                    if (state.epoch == epoch) {
+                        if (task == null) state.chooseProject(destination)
+                        else state.open(CompanionRoute(destination, task.project, target))
+                    }
+                },
+            ) {
+                Text(if (!state.online && available) "Save an idea offline" else destination.title)
+            }
+        }
+    }
+}
+
+@Composable
+private fun ProjectChoice(state: MobileState, snapshot: Snapshot, destination: Destination) {
+    Section("Choose a project")
+    val epoch = state.epoch
+    val available = destination.permissionsFor(CompanionTarget.Project, state.companionFeatures, state.online).isNotEmpty()
+    if (!available) Caption("Reconnect and check this permission in Mobile access on the Mac.")
+    for (project in snapshot.page.projects) {
+        OutlinedButton(
+            enabled = !state.busy && available,
+            modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+            onClick = {
+                if (state.epoch == epoch) state.open(CompanionRoute(destination, project.project))
+            },
+        ) {
+            Column {
+                Text(project.title)
+                Caption(project.project.value)
+            }
+        }
+    }
+}
+
+@Composable
+private fun CompanionContent(state: MobileState) {
+    val binding = state.binding
+    val pending = state.requests.firstOrNull { it.belongsTo(state.stored.pairing) && it.unresolved }
+    if (pending != null) {
+        TextButton(onClick = { state.show(Screen.MAC) }, enabled = !state.busy) {
+            Text(if (pending.state == Outcome.PENDING) "Pending · Check request status" else "Outcome unknown · Check request status")
+        }
+    }
+    state.error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+    if (pending == null) state.notice?.let { Caption(it) }
+    if (binding == null) {
+        Caption(if (state.busy) "Checking access…" else "Reconnect or go back and select a shared project again.")
+        return
+    }
+    val project = binding.route.project
+    val projectTitle = state.snapshot?.page?.projects?.singleOrNull { it.project == project }?.title ?: "Saved on this phone"
+    val task = binding.route.target as? CompanionTarget.Task
+    val title = state.snapshot?.detail?.summary?.takeIf { it.task == task?.task && it.project == project }?.title
+    Text(
+        if (task == null) projectTitle else "$projectTitle · ${title ?: task.task.value}",
+        style = MaterialTheme.typography.labelLarge,
+        maxLines = 2,
+        overflow = TextOverflow.Ellipsis,
+        modifier = Modifier.padding(bottom = 8.dp),
+    )
+    key(binding) {
+        val session = remember(binding) { CompanionState(state, binding) }
+        Box(Modifier.fillMaxSize()) {
+            when (binding.route.destination) {
+                Destination.INBOX -> InboxScreen(session)
+                Destination.EVIDENCE -> EvidenceScreen(session)
+                Destination.CONVERSATION -> ConversationScreen(session)
+                Destination.DELEGATION -> DelegationScreen(session)
+                Destination.DELIVERY -> DeliveryScreen(session)
+            }
+        }
+    }
+}
+
+@Composable
+private fun Renewal(state: MobileState) {
+    if (state.stored.records.none { it.kind == RecordKind.BASELINE }) return
+    var confirm by remember(state.endpoint) { mutableStateOf(false) }
+    Panel("Pair again after a restart") {
+        Caption("Keep reviewed activity markers for the same Mac and project. This removes the current pairing, saved ideas and alert settings. Check earlier requests on the Mac.")
+        if (confirm) {
+            OutlinedButton(enabled = !state.busy, onClick = state::renewPairing) { Text("Remove pairing and keep markers") }
+            TextButton(onClick = { confirm = false }) { Text("Cancel") }
+        } else TextButton(enabled = !state.busy, onClick = { confirm = true }) { Text("Pair again") }
     }
 }
 

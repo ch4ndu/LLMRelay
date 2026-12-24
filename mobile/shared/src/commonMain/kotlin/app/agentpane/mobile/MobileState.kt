@@ -117,6 +117,11 @@ internal class MobileState(private val platform: MobilePlatform) {
     private var route by mutableStateOf<CompanionRoute?>(null)
     private var companionIndex = 0
     internal val inboxTap get() = platform.inboxTap
+    var choosing by mutableStateOf<Destination?>(null)
+        private set
+    val destination get() = route?.destination
+    private var parent: CompanionRoute? = null
+    private var fromInbox: CompanionRoute? = null
 
     internal val stored get() = checkNotNull(phone)
     internal val alerts get() = platform.alerts
@@ -129,13 +134,25 @@ internal class MobileState(private val platform: MobilePlatform) {
         get() {
             val current = route ?: return null
             val pair = phone?.pairing ?: return null
-            val data = snapshot ?: return null
-            if (!platform.foreground.value || data.page.projects.none { it.project == current.project }) return null
-            val granted = current.destination.features intersect companionFeatures
-            val allowed = if (online) granted else granted intersect setOf(CompanionFeature.DRAFT)
+            if (!platform.foreground.value) return null
+            val allowed = permissions(current)
             if (allowed.isEmpty()) return null
             return CompanionBinding(pair.host, pair.grant.grant, pair.endpoint, current, revision, allowed)
         }
+
+    val savedIdeas: List<ProjectId>
+        get() = if (snapshot != null || online) emptyList() else phone?.records.orEmpty()
+            .filter { it.kind == RecordKind.IDEA && localIdea(it.project) != null }
+            .map { it.project }.distinct()
+
+    private fun permissions(next: CompanionRoute): Set<CompanionFeature> {
+        if (snapshot == null && next.destination == Destination.DELEGATION &&
+            next.target == CompanionTarget.Project && localIdea(next.project) != null) {
+            return setOf(CompanionFeature.DRAFT)
+        }
+        if (!pageHasProject(next.project)) return emptySet()
+        return next.destination.permissionsFor(next.target, companionFeatures, online)
+    }
 
     internal fun localIdea(project: ProjectId): String? {
         val pair = phone?.pairing ?: return null
@@ -148,7 +165,7 @@ internal class MobileState(private val platform: MobilePlatform) {
         val pair = phone?.pairing ?: return false
         if (busy || session == null || !platform.foreground.value || kind.feature !in expected.features ||
             expected.host != pair.host || expected.grant != pair.grant.grant || expected.endpoint != pair.endpoint ||
-            expected.route != route || expected.epoch != revision || (kind != RecordKind.IDEA && binding != expected)) return false
+            binding != expected) return false
         runOnce {
             val previous = stored
             val kept = previous.records.filterNot {
@@ -164,11 +181,35 @@ internal class MobileState(private val platform: MobilePlatform) {
         return true
     }
 
+    fun chooseProject(destination: Destination) {
+        if (busy || !platform.foreground.value) return
+        selectProject(destination)
+    }
+
+    private fun selectProject(destination: Destination) {
+        val projects = snapshot?.page?.projects.orEmpty()
+        if (projects.isEmpty() || destination.permissionsFor(CompanionTarget.Project, companionFeatures, online).isEmpty()) {
+            notice = "No shared project has this permission. Check Mobile access on the Mac."
+            return
+        }
+        val project = projects.singleOrNull()
+        if (project == null) {
+            choosing = destination
+            revision++
+        } else enter(CompanionRoute(destination, project.project))
+    }
+
     fun open(next: CompanionRoute) {
-        val data = snapshot ?: return
-        val localDraft = next.destination == Destination.DELEGATION && CompanionFeature.DRAFT in companionFeatures
-        if (!platform.foreground.value || (!online && !localDraft) || busy || data.page.projects.none { it.project == next.project } ||
-            companionFeatures.none { it in next.destination.features }) return
+        if (!busy) enter(next)
+    }
+
+    private fun enter(next: CompanionRoute) {
+        if (!platform.foreground.value || permissions(next).isEmpty()) {
+            notice = "This action is unavailable. Check the connection and permissions in Mobile access on the Mac."
+            return
+        }
+        parent = route?.takeUnless { it == next }
+        choosing = null
         route = next
         revision++
         notice = null
@@ -176,16 +217,61 @@ internal class MobileState(private val platform: MobilePlatform) {
     }
 
     fun closeCompanion() {
-        if (busy || route == null) return
-        route = null
+        if (busy || (route == null && choosing == null)) return
+        route = parent
+        parent = null
+        choosing = null
         revision++
+    }
+
+    fun back() {
+        if (busy) return
+        when {
+            route != null || choosing != null -> closeCompanion()
+            screen != Screen.TEAM -> show(Screen.TEAM)
+            else -> {
+                val inbox = fromInbox
+                show(listScreen)
+                if (inbox != null) route = inbox
+            }
+        }
+    }
+
+    fun followInboxTap() = runOnce {
+        if (!inboxTap.compareAndSet(true, false)) return@runOnce
+        if (endpoint == null) {
+            notice = "Pair with a Mac to open the live inbox."
+            return@runOnce
+        }
+        route = null
+        parent = null
+        choosing = null
+        fromInbox = null
+        selected = Selection(needs = true)
+        screen = Screen.NEEDS
+        last = null
+        notice = null
+        invalidate()
+        withMac { client, pair ->
+            read(client, pair)
+            if (online && pair === stored.pairing) selectProject(Destination.INBOX)
+        }
     }
 
     internal fun perform(expected: CompanionBinding, block: suspend (CompanionClient) -> Unit): Boolean {
         if (!online || busy || session == null || binding != expected) return false
         runOnce {
             withMac { client, _ ->
-                if (binding == expected) block(CompanionClient(client))
+                if (binding == expected) {
+                    try {
+                        block(CompanionClient(client))
+                    } catch (failure: Rejected) {
+                        // Do not repeat a rejected initial read on every queue refresh.
+                        route = null
+                        parent = null
+                        throw failure
+                    }
+                }
             }
         }
         return true
@@ -230,7 +316,9 @@ internal class MobileState(private val platform: MobilePlatform) {
                     while (true) {
                         delay(5_000)
                         now = nowMillis()
-                        if (ready && (endpoint != null || pending != null)) refresh()
+                        // Recreating the offline editor on every failed poll loses unsaved typing.
+                        val editingOffline = !connected && binding?.features?.contains(CompanionFeature.DRAFT) == true
+                        if (ready && !editingOffline && (endpoint != null || pending != null)) refresh()
                     }
                 }
             } finally {
@@ -253,6 +341,9 @@ internal class MobileState(private val platform: MobilePlatform) {
         screen = Screen.QUEUE
         notice = message
         route = null
+        parent = null
+        choosing = null
+        fromInbox = null
         phone = (phone ?: PhoneState()).copy(pairing = pair)
         invalidate()
     }
@@ -433,6 +524,7 @@ internal class MobileState(private val platform: MobilePlatform) {
         pendingRead = null
         if (!ticket.accepts(selected, revision, platform.foreground.value) || result.selection != selected) return
         if (connected && last?.current(selected) == false) invalidate()
+        if (!connected && route != null) revision++
         last = result
         connected = true
         now = nowMillis()
@@ -440,6 +532,12 @@ internal class MobileState(private val platform: MobilePlatform) {
 
     fun show(target: Screen, task: TaskInput? = selected.task, offset: Int = selected.offset) {
         if (busy) return
+        if (target == Screen.TEAM && task != selected.task) {
+            fromInbox = route?.takeIf { it.destination == Destination.INBOX }
+        } else if (target == Screen.MAC || target == Screen.QUEUE || target == Screen.NEEDS) {
+            fromInbox = null
+        }
+        parent = null
         closeCompanion()
         val next = when (target) {
             Screen.QUEUE, Screen.NEEDS -> Selection(target == Screen.NEEDS, offset)

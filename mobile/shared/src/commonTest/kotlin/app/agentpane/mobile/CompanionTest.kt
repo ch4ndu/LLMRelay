@@ -41,6 +41,75 @@ class CompanionTest {
     }
 
     @Test
+    fun routesRequireTheirExactTargetAndReviewPrerequisites() {
+        val task = CompanionTarget.Task(TaskId("task"))
+        val review = CompanionFeature.REVIEW
+        val output = CompanionFeature.OUTPUT
+        val feedback = CompanionFeature.FEEDBACK
+        val evidence = Destination.EVIDENCE
+        assertEquals(setOf(output), evidence.permissionsFor(task, setOf(output, feedback), true))
+        assertEquals(setOf(review, feedback), evidence.permissionsFor(task, setOf(review, feedback), true))
+        val delivery = Destination.DELIVERY
+        assertTrue(delivery.permissionsFor(task, setOf(review), true).isEmpty())
+        for (permission in listOf(CompanionFeature.PUBLISH, CompanionFeature.MERGE)) {
+            val valid = setOf(review, permission)
+            assertTrue(delivery.permissionsFor(task, setOf(permission), true).isEmpty())
+            assertTrue(delivery.permissionsFor(CompanionTarget.Project, valid, true).isEmpty())
+            assertEquals(valid, delivery.permissionsFor(task, valid, true))
+        }
+        val all = CompanionFeature.entries.toSet()
+        assertEquals(setOf(CompanionFeature.DRAFT), Destination.DELEGATION.permissionsFor(task, all, false))
+        assertFalse(CompanionFeature.START in Destination.DELEGATION.permissionsFor(CompanionTarget.Project, all, true))
+        assertFalse(CompanionFeature.SCHEDULE in Destination.DELEGATION.permissionsFor(task, all, true))
+    }
+
+    @Test
+    fun projectPickerWorksWithoutTasksAndDoesNotCarryAccessAcrossProjects() {
+        val platform = object : MobilePlatform() {}
+        platform.setForeground(true)
+        val owner = MobileState(platform)
+        owner.restore(PhoneState(pair))
+        val other = ProjectId("second")
+        val page = Page(names, listOf(Project(project, "One"), Project(other, "Two")), 0, 0, 0, emptyList())
+        owner.acceptRead(owner.beginRead(), Snapshot(Selection(), page, null, Feature.supported(names)))
+        owner.chooseProject(Destination.INBOX)
+        assertEquals(Destination.INBOX, owner.choosing)
+        owner.open(CompanionRoute(Destination.INBOX, ProjectId("hidden")))
+        assertNull(owner.binding)
+        owner.open(CompanionRoute(Destination.INBOX, other))
+        val selected = checkNotNull(owner.binding)
+        assertEquals(other, selected.route.project)
+        owner.closeCompanion()
+        assertFalse(CompanionState(owner, selected).current)
+        val single = page.copy(projects = page.projects.take(1))
+        owner.acceptRead(owner.beginRead(), Snapshot(Selection(), single, null, Feature.supported(names)))
+        owner.chooseProject(Destination.INBOX)
+        assertEquals(project, owner.binding?.route?.project)
+    }
+
+    @Test
+    fun savedIdeaWorksOfflineButTheEditorCannotSubmitAfterReconnect() {
+        val platform = object : MobilePlatform() {}
+        platform.setForeground(true)
+        val owner = MobileState(platform)
+        val grants = listOf("monitor", "draft", "control")
+        val phone = Pairing(pair.endpoint, host, Grant(pair.grant.grant, pair.grant.credential, grants))
+        val idea = PrivateRecord(RecordKind.IDEA, host.instance, project, phone.grant.grant, "Local idea")
+        owner.restore(PhoneState(phone, records = listOf(idea)))
+        assertEquals(listOf(project), owner.savedIdeas)
+        owner.open(CompanionRoute(Destination.DELEGATION, project))
+        val editor = CompanionState(owner, checkNotNull(owner.binding))
+        assertEquals("Local idea", editor.record(RecordKind.IDEA))
+        assertFalse(editor.canWrite)
+        assertFalse(editor.allows(CompanionFeature.CONTROL))
+        val page = Page(grants, listOf(Project(project, "One")), 0, 0, 0, emptyList())
+        owner.acceptRead(owner.beginRead(), Snapshot(Selection(), page, null, Feature.supported(grants)))
+        assertFalse(editor.current)
+        assertFalse(editor.canWrite)
+        assertTrue(CompanionFeature.CONTROL in checkNotNull(owner.binding).features)
+    }
+
+    @Test
     fun revocationPurgesPrivateRecordsAndKeepsOnlyOriginalRequestIdentity() {
         val legacy = requestJson.decodeFromString<PhoneState>("{}")
         assertTrue(legacy.requests.isEmpty() && legacy.records.isEmpty())

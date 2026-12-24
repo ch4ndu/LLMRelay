@@ -92,6 +92,7 @@ private struct MobilePanel: View {
             Divider()
             Text("Keep this Mac awake. Use the same private network or an approved Tailscale connection. Closing the window keeps access on. Restarting the service ends access and requires a new pairing.")
                 .font(.callout).foregroundColor(studio.muted)
+            MobileDelivery(client: client, current: current)
         }
         .onChange(of: network) { _ in review = nil }
         .onChange(of: port) { _ in review = nil }
@@ -150,7 +151,22 @@ private struct MobilePanel: View {
             Text("Phone permissions").font(.headline)
             Label(MobileFeature.monitor.label, systemImage: "checkmark")
             ForEach(status.available.filter { $0 != .monitor }, id: \.self) { feature in
-                Toggle(feature.label, isOn: membership(feature, in: $features))
+                Toggle(feature.label, isOn: Binding(
+                    get: { features.contains(feature) },
+                    set: { selected in
+                        if selected { features.insert(feature) }
+                        else {
+                            features.remove(feature)
+                            if feature == .review { features = features.filter { !$0.requiresReview } }
+                        }
+                        review = nil
+                    }
+                ))
+                .disabled(feature.requiresReview && !features.contains(.review))
+                if feature == .review {
+                    Text("Line comments, publishing and merging each require access to reports, checks and saved changes. Turning this off clears those three permissions.")
+                        .foregroundColor(studio.muted)
+                }
                 if features.contains(feature), let warning = feature.warning {
                     Text(verbatim: warning).foregroundColor(studio.muted)
                 }

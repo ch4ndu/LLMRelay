@@ -32,6 +32,14 @@ pub(crate) enum Feature {
     Merge,
 }
 
+impl Feature {
+    fn permitted(self, features: &[Feature]) -> bool {
+        features.contains(&self)
+            && (!matches!(self, Self::Feedback | Self::Publish | Self::Merge)
+                || features.contains(&Self::Review))
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Config {
@@ -60,10 +68,9 @@ impl Config {
                 .iter()
                 .all(|id| projects.iter().any(|p| &p.project == id))
             && self.features.contains(&Feature::Monitor)
-            && self
-                .features
-                .iter()
-                .all(|feature| super::companion::AVAILABLE.contains(feature))
+            && self.features.iter().all(|feature| {
+                super::companion::AVAILABLE.contains(feature) && feature.permitted(&self.features)
+            })
             && self.features.iter().collect::<HashSet<_>>().len() == self.features.len()
     }
 }
@@ -162,7 +169,8 @@ impl Scope {
     }
 
     pub fn allows(&self, project: &str, feature: Feature) -> bool {
-        self.config.projects.iter().any(|p| p == project) && self.config.features.contains(&feature)
+        self.config.projects.iter().any(|p| p == project)
+            && feature.permitted(&self.config.features)
     }
 }
 

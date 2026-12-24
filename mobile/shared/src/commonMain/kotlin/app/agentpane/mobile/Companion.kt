@@ -48,6 +48,24 @@ internal enum class Destination(val title: String, vararg permissions: Companion
     DELIVERY("Delivery", CompanionFeature.PUBLISH, CompanionFeature.MERGE);
 
     val features = permissions.toSet()
+
+    fun permissionsFor(target: CompanionTarget, granted: Set<CompanionFeature>, online: Boolean): Set<CompanionFeature> {
+        val task = target is CompanionTarget.Task
+        val available = features intersect granted
+        if (!online) return available intersect setOf(CompanionFeature.DRAFT)
+        return when (this) {
+            INBOX, CONVERSATION -> if (task) emptySet() else available
+            EVIDENCE -> when {
+                !task -> emptySet()
+                CompanionFeature.REVIEW in available -> available
+                else -> available intersect setOf(CompanionFeature.OUTPUT)
+            }
+            DELEGATION -> available - if (task) CompanionFeature.SCHEDULE else CompanionFeature.START
+            DELIVERY -> if (task && CompanionFeature.REVIEW in granted && available.isNotEmpty()) {
+                available + CompanionFeature.REVIEW
+            } else emptySet()
+        }
+    }
 }
 
 internal data class CompanionRoute(
@@ -195,10 +213,12 @@ internal interface NotificationBridge {
 
 @Composable
 internal fun CompanionReminders(state: MobileState) {
-    for (item in state.requests) {
+    for (item in state.requests.sortedByDescending { it.unresolved }) {
         val same = item.belongsTo(state.stored.pairing)
         Panel(if (same) "Phone request · ${item.key.feature.label}" else "Earlier pairing") {
             Caption(item.label())
+            Caption("Request ${item.key.operation}")
+            if (same) Caption("Project ${item.key.project.value}")
             if (!same) Caption("Check the original request on the Mac. Removing this reminder does not change it.")
             if (same && item.unresolved) {
                 OutlinedButton(enabled = !state.busy, onClick = { state.check(item) }) {

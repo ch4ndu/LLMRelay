@@ -9,9 +9,22 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use uuid::Uuid;
 
-// Enable only after both the native grant and its phone consumer are wired.
-pub(super) const AVAILABLE: &[Feature] =
-    &[Feature::Monitor, Feature::Guidance, Feature::Permission];
+pub(super) const AVAILABLE: &[Feature] = &[
+    Feature::Monitor,
+    Feature::Guidance,
+    Feature::Permission,
+    Feature::History,
+    Feature::Review,
+    Feature::Output,
+    Feature::Feedback,
+    Feature::Chat,
+    Feature::Draft,
+    Feature::Start,
+    Feature::Schedule,
+    Feature::Control,
+    Feature::Publish,
+    Feature::Merge,
+];
 
 #[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "lowercase", deny_unknown_fields)]

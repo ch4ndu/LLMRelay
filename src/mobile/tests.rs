@@ -64,11 +64,48 @@ fn recipient(binding: &AttachmentBinding, version: i64) -> Value {
 }
 
 #[test]
+fn review_is_required_for_comments_and_github_but_not_for_output() {
+    let mut phone = scope();
+    phone.config.features = vec![Feature::Monitor, Feature::Output];
+    assert!(phone.allows("project", Feature::Output));
+    for feature in [Feature::Feedback, Feature::Publish, Feature::Merge] {
+        phone.config.features.push(feature);
+        assert!(!phone.allows("project", feature));
+        phone.config.features.push(Feature::Review);
+        assert!(phone.allows("project", feature));
+        assert!(!phone.allows("hidden", feature));
+        phone.config.features.truncate(2);
+    }
+}
+
+#[test]
 fn mobile_is_off_and_unavailable_to_generic_desktop_dispatch() -> Result<()> {
     let (root, app, _, _) = server_test_application();
     app.mobile.start();
     let status = app.mobile.admin(&app, json!({"kind":"status"}))?;
     assert_eq!(status["enabled"], false);
+    assert_eq!(
+        status["features"],
+        json!([
+            "monitor",
+            "guidance",
+            "permission",
+            "history",
+            "review",
+            "output",
+            "feedback",
+            "chat",
+            "draft",
+            "start",
+            "schedule",
+            "control",
+            "publish",
+            "merge"
+        ])
+    );
+    let list = app.mobile.admin(&app, json!({"kind":"deliveries"}))?;
+    assert_eq!(list["host"], status["host"]);
+    assert_eq!(list["deliveries"], json!([]));
     assert!(status.get("offer").is_none());
     let result = crate::server::desktop::dispatch(
         &app,

@@ -24,6 +24,8 @@ enum MobileFeature: String, CaseIterable {
         }
     }
 
+    var requiresReview: Bool { self == .feedback || self == .publish || self == .merge }
+
     var warning: String? {
         switch self {
         case .monitor: return nil
@@ -38,7 +40,7 @@ enum MobileFeature: String, CaseIterable {
         case .start: return "Starting a task can run code and use provider credits."
         case .schedule: return "Schedules can create repeated drafts. Each draft needs a separate start."
         case .control: return "Resuming can run code. Holding the queue leaves active processes running."
-        case .publish: return "Publishing sends code to the project’s GitHub repository."
+        case .publish: return "The Mac uses its GitHub CLI account to publish code to github.com. Confirm each branch, commit and pull request separately."
         case .merge: return "Merging changes the target branch on GitHub."
         }
     }
@@ -97,7 +99,12 @@ struct MobileConfig: Decodable, Equatable {
             && features.contains(MobileFeature.monitor.rawValue) && Set(features).count == features.count
     }
 
-    var supported: Bool { features.allSatisfy { MobileFeature(rawValue: $0) != nil } }
+    var supported: Bool {
+        features.allSatisfy { name in
+            guard let feature = MobileFeature(rawValue: name) else { return false }
+            return !feature.requiresReview || features.contains(MobileFeature.review.rawValue)
+        }
+    }
 }
 
 struct MobileApproval: Decodable, Equatable {

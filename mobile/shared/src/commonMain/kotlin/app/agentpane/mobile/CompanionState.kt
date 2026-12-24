@@ -27,7 +27,9 @@ internal class CompanionState(private val owner: MobileState, val binding: Compa
 
     fun allows(feature: CompanionFeature) = current && feature in binding.features
     fun back() { if (current) owner.closeCompanion() }
-    fun open(next: CompanionRoute) { if (current) owner.open(next) }
+    fun open(next: CompanionRoute) {
+        if (current && next.project == route.project) owner.open(next)
+    }
     fun task(task: TaskId) { if (current) owner.show(Screen.TEAM, TaskInput(route.project, task)) }
     fun acknowledge(item: SavedOperation) { if (item in operations) owner.acknowledge(item) }
 
