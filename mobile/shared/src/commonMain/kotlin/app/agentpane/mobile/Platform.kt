@@ -88,11 +88,21 @@ internal fun interface PinnedTransport {
     fun open(endpoint: Endpoint): HttpClient
 }
 
+internal class Activation
+internal data class AccessWindow(val activation: Activation?, val revocation: Long)
+
 abstract class MobilePlatform {
+    private val current = MutableStateFlow<Activation?>(null)
+    internal val activation: StateFlow<Activation?> = current
+    internal open val revocations: StateFlow<Long> get() = backgroundRevocations
+    internal val window get() = AccessWindow(current.value, revocations.value)
+
     private val active = MutableStateFlow(false)
     internal val foreground: StateFlow<Boolean> = active
 
     fun setForeground(active: Boolean) {
+        if (this.active.value == active) return
+        current.value = if (active) Activation() else null
         this.active.value = active
     }
 

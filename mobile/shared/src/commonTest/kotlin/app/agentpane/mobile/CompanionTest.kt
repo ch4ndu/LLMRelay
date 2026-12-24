@@ -6,6 +6,7 @@ import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.serialization.encodeToString
 
 class CompanionTest {
@@ -38,6 +39,89 @@ class CompanionTest {
         assertFalse(state.current)
         owner.restore(PhoneState(Pairing(pair.endpoint, host.copy(boot = "second"), pair.grant)))
         assertNull(owner.binding)
+    }
+
+    @Test
+    fun activationRequiresItsOwnStorageReadBeforeRestoringAnUnsentIdea() {
+        val platform = object : MobilePlatform() {}
+        val owner = MobileState(platform)
+        val grant = Grant(pair.grant.grant, pair.grant.credential, listOf("monitor", "draft"))
+        val idea = PrivateRecord(RecordKind.IDEA, host.instance, project, grant.grant, "Saved")
+        val phone = PhoneState(Pairing(pair.endpoint, host, grant), records = listOf(idea))
+        platform.setForeground(true)
+        val first = platform.window
+        assertFalse(owner.ready)
+        assertFalse(owner.canRetryStorage)
+        assertTrue(owner.restore(phone, first))
+        owner.open(CompanionRoute(Destination.DELEGATION, project))
+        val old = CompanionState(owner, checkNotNull(owner.binding))
+        old.idea = "Unsent"
+
+        // Both lifecycle changes can precede the observer's cancellation callback.
+        platform.setForeground(false)
+        platform.setForeground(true)
+        val resumed = platform.window
+        assertFalse(owner.ready)
+        assertNull(owner.endpoint)
+        assertNull(owner.binding)
+        assertEquals("", old.idea)
+        old.idea = "Stale callback"
+        assertFalse(owner.restore(phone, first))
+        owner.storageFailed(first)
+        assertFalse(owner.canRetryStorage)
+
+        owner.storageFailed(resumed)
+        assertTrue(owner.canRetryStorage)
+        assertNull(owner.localIdea(project))
+        assertTrue(owner.savedIdeas.isEmpty())
+        assertTrue(owner.restore(phone, resumed))
+        assertFalse(owner.canRetryStorage)
+        assertFalse(old.current)
+        val restored = CompanionState(owner, checkNotNull(owner.binding))
+        assertEquals("Unsent", restored.idea)
+        assertFalse(restored.canWrite)
+
+        platform.setForeground(false)
+        val revoked = checkNotNull(phone.revokedBy(checkNotNull(phone.pairing)))
+        platform.setForeground(true)
+        assertEquals("", restored.idea)
+        assertFalse(owner.restore(phone, resumed))
+        assertTrue(owner.restore(revoked, platform.window))
+        assertNull(owner.binding)
+        assertNull(owner.localIdea(project))
+        assertTrue(owner.savedIdeas.isEmpty())
+    }
+
+    @Test
+    fun backgroundRevocationClosesContentBeforeTheForegroundReload() {
+        val platform = object : MobilePlatform() {
+            override val revocations = MutableStateFlow(0L)
+        }
+        platform.setForeground(true)
+        val owner = MobileState(platform)
+        val phone = PhoneState(pair)
+        val initial = platform.window
+        owner.restore(phone)
+        val page = Page(names, listOf(Project(project, "Private")), 0, 0, 0, emptyList())
+        val snapshot = Snapshot(Selection(), page, null, Feature.supported(names))
+        owner.acceptRead(owner.beginRead(), snapshot)
+        owner.open(CompanionRoute(Destination.INBOX, project))
+        val session = CompanionState(owner, checkNotNull(owner.binding))
+        val pending = owner.beginRead()
+
+        platform.revocations.value++
+        assertFalse(owner.ready)
+        assertFalse(owner.canAct)
+        assertNull(owner.snapshot)
+        assertFalse(session.current)
+        assertFalse(owner.restore(phone, initial))
+        owner.acceptRead(pending, snapshot)
+        assertNull(owner.snapshot)
+        assertTrue(owner.restore(phone.disconnected(), platform.window))
+        assertTrue(owner.ready)
+        assertNull(owner.binding)
+        assertNull(owner.endpoint)
+        assertNull(owner.snapshot)
     }
 
     @Test

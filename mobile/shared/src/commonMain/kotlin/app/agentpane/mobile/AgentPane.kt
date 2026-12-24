@@ -61,7 +61,9 @@ private val night = darkColorScheme(
 @Composable
 fun AgentPane(platform: MobilePlatform) {
     val state = remember(platform) { MobileState(platform) }
-    val active by platform.foreground.collectAsState()
+    val activation by platform.activation.collectAsState()
+    val revocation by platform.revocations.collectAsState()
+    val window = AccessWindow(activation, revocation)
     val scope = rememberCoroutineScope()
     // Native scanners can temporarily background the app. Keep only their transient result here.
     var scanning by remember(platform) { mutableStateOf(false) }
@@ -69,12 +71,22 @@ fun AgentPane(platform: MobilePlatform) {
     LaunchedEffect(state) { state.observe() }
     MaterialTheme(colorScheme = if (isSystemInDarkTheme()) night else day) {
         Surface(Modifier.fillMaxSize()) {
-            if (active) {
-                Shell(state) {
+            if (activation != null && window == platform.window) key(window) {
+                if (!state.ready) {
+                    Column(Modifier.safeDrawingPadding().padding(16.dp)) {
+                        if (state.canRetryStorage) {
+                            Text("Secure storage is unavailable. Unlock your phone and try again.")
+                            Text("Check the Mac for pending requests.")
+                            OutlinedButton(onClick = state::retryStorage) { Text("Try again") }
+                        } else {
+                            Text("Opening secure storage…")
+                        }
+                    }
+                } else Shell(state) {
                     val scanner = platform.scanner
                     val start: (() -> Unit)? = if (scanner == null) null else {
                         {
-                            if (!scanning) {
+                            if (!scanning && state.ready && window == platform.window) {
                                 scanning = true
                                 scan = null
                                 scope.launch {
@@ -165,7 +177,6 @@ private fun Shell(state: MobileState, pairing: @Composable () -> Unit) {
                         }
                     }
                     when {
-                        !state.ready -> if (state.busy) Caption("Opening secure storage…")
                         endpoint == null -> {
                             pairing()
                             Reminders(state)
