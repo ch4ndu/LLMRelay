@@ -52,7 +52,7 @@ struct QueueLimits: Equatable {
         let starts = value["starts"].number.map(String.init) ?? "?"
         let failures = value["consecutive_failures"].number.map(String.init) ?? "?"
         let active = value["active_tasks"].number.map(String.init) ?? "?"
-        return "\(starts) of \(limits.starts) automatic starts · \(failures) of \(limits.failures) failures in a row · \(active) of \(limits.concurrency) running"
+        return "\(starts) of \(limits.starts) automatic starts · \(failures) of \(limits.failures) failures in a row · \(active) active · Automatic task limit \(limits.concurrency)"
     }
 
     func effect(previous: J, reset: Bool) -> String {
@@ -70,7 +70,7 @@ struct QueueLimits: Equatable {
         let checks = holdChecks ? "Hold new AgentPane checks, including approved checks." : "Approved AgentPane checks can run."
         return """
         \(pickup) \(clear ? "Start both counts at zero." : "Keep both counts.")
-        \(starts) automatic starts · \(failures) consecutive failures · \(concurrency) active at once
+        \(starts) automatic starts · \(failures) consecutive failures · Automatic task limit \(concurrency)
         \(checks)
         """
     }
@@ -117,11 +117,11 @@ struct QueueLimitEditor: View {
                                 .foregroundColor(studio.muted)
                         }
                         Divider()
-                        Picker("Tasks allowed at once", selection: $draft.concurrency) {
+                        Picker("Automatic task limit", selection: $draft.concurrency) {
                             Text("1").tag(Int64(1))
                             Text("2").tag(Int64(2))
                         }.pickerStyle(.segmented).frame(width: 280)
-                        Text("This includes tasks you start yourself. Tasks in the original folder run one at a time. Service limits still apply.")
+                        Text("This limit controls automatic starts. A task you start yourself still needs an app place and a project place. Change those limits in Settings → Task limits.")
                         Divider()
                         Toggle("Pause automatic starts", isOn: $draft.paused)
                         Toggle("Pause new builds and tests run by AgentPane", isOn: $draft.holdChecks)

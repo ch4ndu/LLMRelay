@@ -172,7 +172,7 @@ func writerPreparation(_ scope: PreparationScope, firstUse: Bool = false,
     let inspection = try await inspect(writer)
     if let issue = inspection.issue { return .blocked(issue) }
     guard J.string(inspection.version).present, J.string(inspection.installationKey).present else {
-        return .blocked("AgentPane couldn’t identify this installation. Check it in Tools and try again.")
+        return .blocked("AgentPane couldn’t identify this installation. Check it in Settings → AI tools and try again.")
     }
     return test.checked(action, inspection: inspection)
 }
@@ -352,7 +352,7 @@ private struct WriterTest {
             }
             guard admission["probe_available"].flag, admission.fields["probe_unavailable_reason"] == J.null else {
                 let reason = admission["probe_unavailable_reason"].text
-                return .stop(.blocked(reason.isEmpty ? "Check this agent in Tools before trying again." : reason))
+                return .stop(.blocked(reason.isEmpty ? "Check this agent in Settings → AI tools before trying again." : reason))
             }
             return .queue
         }
@@ -363,11 +363,16 @@ private struct WriterTest {
         switch task["lifecycle"].text {
         case "ready":
             let queue = TicketQueueState(task: task, project: scope.project, decisions: scope.state["decisions"].items)
-            if task["attention"] == "run_next_requested" { return .stop(.wait("Preparing the agent test…")) }
+            if task["attention"] == "run_next_requested" {
+                return .stop(.wait(scope.state.taskWait(task) ?? "Preparing the agent test…"))
+            }
             if queue.canPrepare && run.isNull {
                 return control("run_next", "Preparing the agent test")
             }
-            if queue.eligibleForChecks || queue.decision["reason_code"] == "scheduler.repository_claim_active" {
+            if queue.decision["reason_code"] == "scheduler.repository_claim_active" {
+                return .stop(.wait(queue.progress.message))
+            }
+            if queue.eligibleForChecks {
                 return .stop(.wait("Waiting for the agent test to start…"))
             }
             return .stop(.blocked("Agent check paused. " + queue.progress.message + "\nOpen Project setup → History and choose View agent check."))

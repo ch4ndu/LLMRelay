@@ -114,7 +114,7 @@ impl Scope {
         let (workspace, inspected_base) = match source {
             WorkspaceSource::Review(Some(review)) => (review.scope()?, Some(review.base.clone())),
             WorkspaceSource::Review(None) | WorkspaceSource::PendingStart => {
-                crate::workspace::reservation::scope(db, task)?
+                crate::workspace::reservation::scope(db, task, manual_start)?
             }
         };
         // Pending Start compares stored inputs. The scheduler checks the live branch
@@ -228,6 +228,9 @@ pub(super) fn reviewed_start_hash(db: &Connection, task: &str, scope: &Scope) ->
         [task],
         |row| row.get(0),
     )?;
+    if let Some(parent) = crate::workspace::branch::returned_parent(db, task)? {
+        return json_hash(&("start_task", &scope.hash, reviewed, parent));
+    }
     json_hash(&("start_task", &scope.hash, reviewed))
 }
 

@@ -712,6 +712,14 @@ fn parent_stamp(metadata: &fs::Metadata) -> (Identity, i64, i64) {
 }
 
 fn unlink(entry: &Entry, deadline: Instant) -> Result<(Identity, i64, i64)> {
+    unlink_reviewed(entry, deadline, None)
+}
+
+pub(super) fn unlink_reviewed(
+    entry: &Entry,
+    deadline: Instant,
+    reviewed: Option<&ownership::ReviewedEntry>,
+) -> Result<(Identity, i64, i64)> {
     let path = &entry.path;
     let parent = path.parent().context("Missing cleanup directory.")?;
     let directory = OpenOptions::new()
@@ -741,6 +749,7 @@ fn unlink(entry: &Entry, deadline: Instant) -> Result<(Identity, i64, i64)> {
             && Identity::from(&fs::symlink_metadata(parent)?) == entry.parent,
         "The reviewed path changed before cleanup."
     );
+    let _pin = reviewed.map(ownership::ReviewedEntry::pin).transpose()?;
     // SAFETY: a pinned parent descriptor and a single NUL-terminated name
     // stay valid across this call. Directories must already be empty.
     if unsafe { libc::unlinkat(directory.as_raw_fd(), name.as_ptr(), flags) } != 0 {

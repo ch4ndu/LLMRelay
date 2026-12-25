@@ -77,9 +77,9 @@ changes. Background callbacks request navigation after a fresh Queue read.
 | Contract | State and limits |
 | --- | --- |
 | [Inbox](../contracts/mobile/v1/inbox.yaml) | Review markers cover up to 150 tasks per Mac instance and project. Renewed grants require explicit comparison. A partial comparison leaves gaps visible. |
-| [Evidence](../contracts/mobile/v1/evidence.yaml) | Review uses saved material. Output has its own grant. Line feedback references the exact saved version. |
+| [Evidence](../contracts/mobile/v1/evidence.yaml) | Line feedback references the exact saved version. The Mac withholds comparisons and line feedback for tasks that started with selected edits. Output has its own grant. |
 | [Conversation](../contracts/mobile/v1/conversation.yaml) | The Mac retains bounded context in memory per grant and project. Each turn launches a restricted print process. No provider session resume. |
-| [Delegation](../contracts/mobile/v1/delegation.yaml) | Recheck the configuration and workspace on start. A schedule creates drafts. Automatic starts and explicit starts have different controls. |
+| [Delegation](../contracts/mobile/v1/delegation.yaml) | Recheck the configuration and branch on start. Show occupied places and the project task limit. The Mac also enforces the app limit and separate controls for automatic starts. |
 | [Delivery](../contracts/mobile/v1/delivery.yaml) | Reserve the repository for each pending change. A restart preserves the reservation. The Mac can query the recorded operation with phone access disabled. |
 | [Routes](../contracts/mobile/v1/routes.yaml) | The optional listener shares the original pin, grant and limits. Switching addresses preserves unresolved operation IDs. |
 
@@ -89,13 +89,21 @@ The phone sends the review ID, action and proof to the Mac. The Rust host
 checks the grant and the current revision, then uses Git and the Mac’s
 signed-in GitHub CLI. The phone never needs a GitHub credential. SwiftUI
 and the companion share the host’s task branch, accepted snapshot, commit
-history, destination checks, operation journal and recovery.
+history, destination checks, operation journal and recovery. Starting
+returned drafts and approving selected staged or working edits remain
+Mac actions. The host excludes tasks with selected edits from phone
+publication and merge.
 
 The host applies [additional limits](../contracts/mobile/v1/delivery.yaml)
 to remote approvals, including checks on the Mac’s GitHub account.
 Each approval authorizes one action. Pushing stops at the reviewed commits.
 Opening the pull request, updating it after rework and merging it each
 require a new review.
+
+An unresolved phone receipt holds competing publication, cleanup of the
+local repository's task copies and new backups. Live GitHub reads run
+outside the journal lock. Before acting, the host checks the receipt,
+source and current history again.
 
 After a lost reply, the Mac can check the original request without
 sending it again. An unrelated advance on the target branch can still

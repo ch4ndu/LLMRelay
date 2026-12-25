@@ -11,10 +11,10 @@ pub(super) const ENTRY_LIMIT: usize = 2048;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Entry {
+pub(crate) struct Entry {
     pub path: PathBuf,
-    pub identity: Identity,
-    pub parent: Identity,
+    pub(super) identity: Identity,
+    pub(super) parent: Identity,
     pub directory: bool,
     pub bytes: u64,
     pub digest: Option<String>,
@@ -318,6 +318,7 @@ pub(super) fn forms_generation(file: &Value) -> Option<u32> {
         3 if file["journalGeneration"] == 3 && file["formsVersion"] == 3 => Some(3),
         3 if file["journalGeneration"] == 4 && file["formsVersion"] == 4 => Some(4),
         3 if file["journalGeneration"] == 5 && file["formsVersion"] == 5 => Some(5),
+        3 if file["journalGeneration"] == 6 && file["formsVersion"] == 6 => Some(6),
         _ => None,
     }
 }
@@ -353,7 +354,7 @@ fn desktop_forms(file: &Value, key: &str, generation: u32) -> bool {
                 && scope
                     .as_object()
                     .is_some_and(|o| o.len() == 10 + usize::from(o.contains_key("taskVersion")))
-                && if generation == 5
+                && if matches!(generation, 5 | 6)
                     && kind == "ticket"
                     && form["fields"].get("startingBranch").is_some()
                 {
@@ -372,7 +373,7 @@ fn desktop_forms(file: &Value, key: &str, generation: u32) -> bool {
 fn desktop_chat_command(generation: Option<u64>, body: &Value) -> bool {
     match generation {
         Some(4) if body["kind"] == "open" => {}
-        Some(4 | 5) => return crate::chat::valid_command(body),
+        Some(4..=6) => return crate::chat::valid_command(body),
         _ => return false,
     }
     // Inspect the original v4 fields. A keyboard choice never grants text consent.
@@ -522,9 +523,17 @@ fn desktop_pending(file: &Value, key: &str, legacy: bool) -> bool {
         ) => body,
         _ => return false,
     };
+    let branch_generation = matches!(file["journalGeneration"].as_u64(), Some(5 | 6));
+    if (operation.get("edits").is_some()
+        && (file["journalGeneration"] != 6 || operation["kind"] != "approve_workspace_setup"))
+        || (operation.get("allow_input").is_some()
+            && (file["journalGeneration"] != 6 || path != "/api/delivery/command"))
+    {
+        return false;
+    }
     if operation["kind"] == "set_delivery_repository"
         && (path != "/api/command"
-            || file["journalGeneration"] != 5
+            || !branch_generation
             || operation["project_id"] != file["projectID"]
             || operation["expected_version"].as_i64().is_none_or(|v| v < 0)
             || !operation["repository"]
@@ -536,7 +545,7 @@ fn desktop_pending(file: &Value, key: &str, legacy: bool) -> bool {
     }
     if operation["kind"] == "set_starting_branch"
         && (path != "/api/command"
-            || file["journalGeneration"] != 5
+            || !branch_generation
             || operation["project_id"] != file["projectID"]
             || operation["expected_version"].as_i64().is_none_or(|v| v < 0)
             || !operation["branch"]
@@ -547,7 +556,7 @@ fn desktop_pending(file: &Value, key: &str, legacy: bool) -> bool {
         return false;
     }
     if operation.get("starting_branch").is_some()
-        && (file["journalGeneration"] != 5
+        && (!branch_generation
             || !matches!(
                 operation["kind"].as_str(),
                 Some("create_task" | "convert_idea" | "approve_workspace_setup")
@@ -563,21 +572,23 @@ fn desktop_pending(file: &Value, key: &str, legacy: bool) -> bool {
         Some("save_ideas" | "delete_idea" | "convert_idea")
     ) && (path != "/api/operation"
         || kind != "workflow"
-        || !matches!(file["journalGeneration"].as_u64(), Some(4 | 5))
+        || !matches!(file["journalGeneration"].as_u64(), Some(4..=6))
         || uuid(&operation["operation_id"]).is_none()
         || serde_json::from_value::<crate::domain::WorkflowCommand>(operation.clone()).is_err())
     {
         return false;
     }
     if (operation["kind"] == "replace_reviewer"
-        && !matches!(file["journalGeneration"].as_u64(), Some(3..=5)))
+        && !matches!(file["journalGeneration"].as_u64(), Some(3..=6)))
         || (path == "/api/delivery/command"
-            && (file["journalGeneration"] != 5 || !crate::delivery::valid_command(operation)))
+            && (!branch_generation || !crate::delivery::valid_command(operation)))
         || (operation["kind"] == "approve_workspace_setup"
-            && (file["journalGeneration"] != 5
-                || !crate::workspace::setup::valid_approval(operation)))
+            && (!branch_generation || !crate::workspace::setup::valid_approval(operation)))
         || (operation["kind"] == "resume_review_commit"
-            && (file["journalGeneration"] != 5 || !crate::delivery::round::valid_resume(operation)))
+            && (!branch_generation || !crate::delivery::round::valid_resume(operation)))
+        || (operation["kind"] == "cleanup_workspace"
+            && (file["journalGeneration"] != 6
+                || !crate::workspace::cleanup::valid_command(operation)))
         || (operation.get("allow_commit_hooks").is_some()
             && operation["kind"] != "approve_workspace_setup")
         || (matches!(
@@ -586,13 +597,14 @@ fn desktop_pending(file: &Value, key: &str, legacy: bool) -> bool {
                 "start_task"
                     | "approve_workspace_setup"
                     | "resume_review_commit"
+                    | "cleanup_workspace"
                     | "withdraw_start"
                     | "end_task"
                     | "retry_end_task"
                     | "redirect_dependency"
             )
         ) && (path != "/api/command"
-            || !matches!(file["journalGeneration"].as_u64(), Some(4 | 5))
+            || !matches!(file["journalGeneration"].as_u64(), Some(4..=6))
             || serde_json::from_value::<crate::domain::HumanCommand>(operation.clone()).is_err()
             || operation["task_id"] != file["taskID"]
             || !operation["task_id"]
@@ -655,7 +667,7 @@ pub(super) fn desktop_owned(name: &str, bytes: &[u8], key: &str, evidence: &Obse
     // Only a sealed v1 folder can own the retired draft and request encodings.
     let generation = match evidence.schema {
         Some(1) if file.get("journalGeneration").is_none() => 1,
-        Some(version @ 2..=5) if file["journalGeneration"] == version => version,
+        Some(version @ 2..=6) if file["journalGeneration"] == version => version,
         _ => return false,
     };
     match name {
@@ -684,24 +696,217 @@ pub(super) fn incomplete_inventory(error: &anyhow::Error) -> bool {
 }
 
 fn collect(root: &Path, deadline: Instant, entries: &mut Vec<Entry>) -> Result<()> {
+    collect_entries(root, deadline, entries, ENTRY_LIMIT)
+}
+
+fn collect_entries(
+    root: &Path,
+    deadline: Instant,
+    entries: &mut Vec<Entry>,
+    limit: usize,
+) -> Result<()> {
     let mut pending = vec![root.to_owned()];
     while let Some(path) = pending.pop() {
-        ensure!(entries.len() < ENTRY_LIMIT, InventoryLimit);
+        ensure!(entries.len() < limit, InventoryLimit);
         ensure!(Instant::now() < deadline, "Ownership review timed out.");
         let entry = Entry::inspect(&path, false, deadline)?;
         if entry.directory {
             for child in fs::read_dir(path)? {
                 let child = child?;
-                ensure!(
-                    entries.len() + pending.len() + 1 < ENTRY_LIMIT,
-                    InventoryLimit
-                );
+                ensure!(entries.len() + pending.len() + 1 < limit, InventoryLimit);
                 pending.push(child.path());
             }
         }
         entries.push(entry);
     }
     Ok(())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ReviewedEntry {
+    pub entry: Entry,
+    pub mode: u32,
+    changed: Option<(i64, i64)>,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("Close the file or directory and review the task copy again.")]
+struct BusyPin;
+
+// Only pin can return BusyPin, before unlinkat. Never retry a filesystem effect.
+fn retry_busy_pin(
+    deadline: Instant,
+    mut result: Result<()>,
+    mut recheck: impl FnMut(Instant) -> Result<()>,
+) -> Result<()> {
+    let until = deadline.min(Instant::now() + Duration::from_millis(4));
+    for _ in 0..2 {
+        if !matches!(&result, Err(error) if error.is::<BusyPin>())
+            || Instant::now() + Duration::from_millis(1) >= until
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+        if Instant::now() >= until {
+            break;
+        }
+        result = recheck(until);
+    }
+    result
+}
+
+impl ReviewedEntry {
+    fn check_review_use(&self, deadline: Instant) -> Result<()> {
+        #[cfg(all(target_os = "macos", target_pointer_width = "64"))]
+        if self.entry.directory {
+            // Child vnodes keep nonempty directories busy for FSIOC_FD_ONLY_OPEN_ONCE.
+            let nonempty = fs::read_dir(&self.entry.path)?
+                .next()
+                .transpose()?
+                .is_some();
+            if nonempty {
+                unsafe extern "C" {
+                    fn proc_listpidspath(
+                        kind: u32,
+                        info: u32,
+                        path: *const libc::c_char,
+                        flags: u32,
+                        buffer: *mut libc::c_void,
+                        size: libc::c_int,
+                    ) -> libc::c_int;
+                }
+                const PROC_UID_ONLY: u32 = 4;
+                let path = std::ffi::CString::new(self.entry.path.as_os_str().as_encoded_bytes())?;
+                let mut slot: libc::c_int = 0;
+                // SAFETY: the terminated path and one writable slot live through this call.
+                let used = unsafe {
+                    proc_listpidspath(
+                        PROC_UID_ONLY,
+                        libc::geteuid(),
+                        path.as_ptr(),
+                        0,
+                        (&mut slot as *mut libc::c_int).cast(),
+                        std::mem::size_of_val(&slot) as libc::c_int,
+                    )
+                };
+                let meta = fs::symlink_metadata(&self.entry.path)?;
+                ensure!(
+                    used == 0
+                        && meta.is_dir()
+                        && self.entry.identity == Identity::from(&meta)
+                        && self.mode == meta.mode(),
+                    "Close the directory and review the task copy again."
+                );
+                return Ok(());
+            }
+        }
+        retry_busy_pin(deadline, self.pin().map(drop), |until| {
+            ensure!(
+                Entry::inspect(&self.entry.path, true, until)? == self.entry,
+                "The reviewed workspace entry changed."
+            );
+            drop(self.pin()?);
+            ensure!(Instant::now() < until, "Ownership review timed out.");
+            Ok(())
+        })
+    }
+
+    pub(super) fn pin(&self) -> Result<File> {
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+            .open(&self.entry.path)?;
+        let meta = file.metadata()?;
+        ensure!(
+            self.entry.identity == Identity::from(&meta)
+                && self.mode == meta.mode()
+                && self.changed == (!meta.is_dir()).then(|| (meta.ctime(), meta.ctime_nsec()))
+                && (meta.is_dir() || (meta.nlink() == 1 && meta.len() == self.entry.bytes)),
+            "The reviewed workspace entry changed."
+        );
+        #[cfg(all(target_os = "macos", target_pointer_width = "64"))]
+        {
+            unsafe extern "C" {
+                fn ffsctl(
+                    fd: libc::c_int,
+                    request: libc::c_ulong,
+                    data: *mut libc::c_void,
+                    options: u32,
+                ) -> libc::c_int;
+            }
+            // Darwin FSIOC_FD_ONLY_OPEN_ONCE checks use at this instant only.
+            let mut data = 0_u32;
+            let status = unsafe {
+                ffsctl(
+                    file.as_raw_fd(),
+                    0xc0044115,
+                    (&mut data as *mut u32).cast(),
+                    0,
+                )
+            };
+            if status == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EBUSY) {
+                return Err(BusyPin.into());
+            }
+            ensure!(
+                status == 0,
+                "Close the file or directory and review the task copy again."
+            );
+            Ok(file)
+        }
+        #[cfg(not(all(target_os = "macos", target_pointer_width = "64")))]
+        bail!("Cannot verify exclusive file use on this system.")
+    }
+
+    pub(crate) fn unlink(&self, deadline: Instant) -> Result<()> {
+        let unlink = |until| removal::unlink_reviewed(&self.entry, until, Some(self)).map(|_| ());
+        retry_busy_pin(deadline, unlink(deadline), unlink)
+    }
+
+    pub(crate) fn check_parent(&self) -> Result<()> {
+        let parent = self
+            .entry
+            .path
+            .parent()
+            .context("Missing workspace parent.")?;
+        ensure!(
+            parent.canonicalize()? == parent
+                && Identity::from(&fs::symlink_metadata(parent)?) == self.entry.parent,
+            "The workspace parent changed."
+        );
+        Ok(())
+    }
+}
+
+pub(crate) fn freeze_tree(
+    root: &Path,
+    deadline: Instant,
+    check_use: bool,
+) -> Result<Vec<ReviewedEntry>> {
+    let mut entries = Vec::new();
+    collect_entries(root, deadline, &mut entries, 32_768)?;
+    let device = fs::symlink_metadata(root)?.dev();
+    entries.sort_unstable_by(|a, b| b.path.cmp(&a.path));
+    entries
+        .into_iter()
+        .map(|old| {
+            let meta = fs::symlink_metadata(&old.path)?;
+            let entry = Entry::inspect(&old.path, true, deadline)?;
+            ensure!(
+                meta.dev() == device && old.same_file(&entry) && old.bytes == entry.bytes,
+                "The task copy changed during review."
+            );
+            let reviewed = ReviewedEntry {
+                entry,
+                mode: meta.mode(),
+                changed: (!meta.is_dir()).then(|| (meta.ctime(), meta.ctime_nsec())),
+            };
+            if check_use {
+                reviewed.check_review_use(deadline)?;
+            }
+            Ok(reviewed)
+        })
+        .collect()
 }
 
 impl Created {
@@ -747,20 +952,22 @@ impl Created {
                         .strip_prefix(admin)?
                         .to_str()
                         .context("Invalid Git path.")?;
+                    // Git 2.50 can create an empty refs directory. Every child is checked separately.
                     ensure!(
-                        matches!(
-                            name,
-                            "" | "HEAD"
-                                | "index"
-                                | "ORIG_HEAD"
-                                | "commondir"
-                                | "gitdir"
-                                | "logs"
-                                | "logs/HEAD"
-                                | "agentpane-owner"
-                                | "agentpane-attached"
-                                | "agentpane-transfer"
-                        ),
+                        (name == "refs" && entry.directory)
+                            || matches!(
+                                name,
+                                "" | "HEAD"
+                                    | "index"
+                                    | "ORIG_HEAD"
+                                    | "commondir"
+                                    | "gitdir"
+                                    | "logs"
+                                    | "logs/HEAD"
+                                    | "agentpane-owner"
+                                    | "agentpane-attached"
+                                    | "agentpane-transfer"
+                            ),
                         "Unknown Git registration file."
                     );
                 }
@@ -778,6 +985,8 @@ struct Registry {
     database: Option<Identity>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     initialized_folder: Option<Identity>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    task_owners: std::collections::BTreeMap<PathBuf, String>,
     items: Vec<Created>,
 }
 
@@ -830,6 +1039,7 @@ pub(super) fn initialize_target(
             root: paths.root.clone(),
             database: Some(database),
             initialized_folder: Some(folder),
+            task_owners: Default::default(),
             items: Vec::new(),
         },
     )?;
@@ -953,9 +1163,241 @@ pub(super) fn worktree_origin(
     })
 }
 
+fn task_observation(home: &Path, paths: &InstancePaths) -> Result<Option<Observation>> {
+    let observed = shutdown::observation(home, paths)?;
+    ensure!(
+        observed.is_some()
+            || (!paths.instance_file.try_exists()?
+                && !shutdown::record(home, paths, "created.json")?.try_exists()?),
+        "The recorded workspace owner is missing. Keep the task copy."
+    );
+    Ok(observed)
+}
+
+pub(crate) fn restored_database(
+    paths: &InstancePaths,
+    previous: Option<(u64, u64)>,
+    staged: (u64, u64),
+) -> Result<()> {
+    if !cfg!(target_os = "macos") {
+        return Ok(());
+    }
+    let (home, _, _) = owner_identity()?;
+    let Some(mut observation) = task_observation(&home, paths)? else {
+        return Ok(());
+    };
+    let metadata = fs::symlink_metadata(&paths.database)?;
+    let installed = Identity::from(&metadata);
+    ensure!(
+        staged == (metadata.dev(), metadata.ino())
+            && observation.folder == Identity::from(&fs::symlink_metadata(&paths.root)?),
+        "The restored database or instance folder changed."
+    );
+    let prior = previous.map(|(device, inode)| Identity::restored(device, inode));
+    let mut recorded = registry(&home, paths)?;
+    ensure!(
+        (Some(observation.database) == prior || observation.database == installed)
+            && (recorded.database == prior
+                || recorded.database == Some(installed)
+                || (recorded.database.is_none()
+                    && recorded.items.is_empty()
+                    && recorded.task_owners.is_empty())),
+        "Check the prior instance ownership before releasing restore."
+    );
+    if recorded.database.is_some() && recorded.database != Some(installed) {
+        recorded.database = Some(installed);
+        recorded.initialized_folder = None;
+        shutdown::save(
+            &home,
+            &shutdown::record(&home, paths, "created.json")?,
+            &recorded,
+        )?;
+    }
+    if observation.database != installed {
+        observation.database = installed;
+        observation.created = false;
+        observation.stopped = None;
+        observation.seal = None;
+        observation.schema = None;
+        observation.ownership_sha256 = None;
+        shutdown::save(
+            &home,
+            &shutdown::record(&home, paths, "host.json")?,
+            &observation,
+        )?;
+    }
+    Ok(())
+}
+
+pub(crate) fn retained_generation(paths: &InstancePaths, path: &Path, proof: &str) -> Result<()> {
+    if cfg!(target_os = "macos") {
+        let (home, _, _) = owner_identity()?;
+        if let Some(observation) = task_observation(&home, paths)? {
+            let recorded = registry(&home, paths)?;
+            ensure!(
+                recorded.database == Some(observation.database)
+                    && observation.database
+                        == Identity::from(&fs::symlink_metadata(&paths.database)?)
+                    && observation.folder == Identity::from(&fs::symlink_metadata(&paths.root)?)
+                    && recorded
+                        .task_owners
+                        .get(path)
+                        .is_some_and(|saved| saved == proof),
+                "The recorded task generation is unavailable."
+            );
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn retirement_directory(paths: &InstancePaths) -> Result<PathBuf> {
+    if cfg!(target_os = "macos") {
+        let (home, _, _) = owner_identity()?;
+        if task_observation(&home, paths)?.is_some() {
+            return shutdown::record(&home, paths, "workspace-retirements");
+        }
+    }
+    Ok(paths.root.join("workspace-retirements"))
+}
+
+pub(crate) fn verify_task_origin(
+    paths: &InstancePaths,
+    repository: &crate::workspace::RepositoryInfo,
+    path: &Path,
+    proof: &str,
+) -> Result<()> {
+    let origin = worktree_origin(repository, path)?;
+    origin.validate(paths)?;
+    if cfg!(target_os = "macos") {
+        let (home, _, _) = owner_identity()?;
+        if let Some(observation) = task_observation(&home, paths)? {
+            let recorded = registry(&home, paths)?;
+            ensure!(
+                recorded.database == Some(observation.database)
+                    && observation.database
+                        == Identity::from(&fs::symlink_metadata(&paths.database)?)
+                    && observation.folder == Identity::from(&fs::symlink_metadata(&paths.root)?),
+                "The workspace owner changed."
+            );
+            ensure!(
+                recorded
+                    .task_owners
+                    .get(path)
+                    .is_some_and(|saved| saved == proof),
+                "The saved task workspace generation changed."
+            );
+            let created = recorded
+                .items
+                .iter()
+                .find(|item| item.origin == origin)
+                .context("Keep this task copy. Its creation record is missing.")?;
+            check_registration(created, &origin)?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn task_inventory(
+    root: &Path,
+    known: &BTreeSet<String>,
+    private: &BTreeSet<String>,
+) -> Result<crate::workspace::cleanup::Inventory> {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut entries = Vec::new();
+    // A fresh review can exceed the sealed reset record. Never persist this list.
+    collect_entries(root, deadline, &mut entries, 32_768)?;
+    entries.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+    let mut inventory = crate::workspace::cleanup::Inventory::default();
+    let mut digest = Sha256::new();
+    let device = fs::symlink_metadata(root)?.dev();
+    for entry in entries {
+        let relative = entry
+            .path
+            .strip_prefix(root)?
+            .to_str()
+            .context("Invalid workspace name.")?;
+        if relative.is_empty() || relative == ".git" {
+            continue;
+        }
+        ensure!(
+            !relative.split('/').any(|s| s.eq_ignore_ascii_case(".git")),
+            "Keep this copy. It contains another Git registration."
+        );
+        let metadata = fs::symlink_metadata(&entry.path)?;
+        ensure!(
+            metadata.dev() == device && Identity::from(&metadata) == entry.identity,
+            "The task copy changed during review."
+        );
+        if entry.directory {
+            let prefix = format!("{relative}/");
+            if !known
+                .range(prefix.clone()..)
+                .next()
+                .is_some_and(|name| name.starts_with(&prefix))
+            {
+                inventory.extra_directories += 1;
+            }
+        } else {
+            let (count, bytes) = if known.contains(relative) || private.contains(relative) {
+                (&mut inventory.known_files, &mut inventory.known_bytes)
+            } else {
+                (&mut inventory.extra_files, &mut inventory.extra_bytes)
+            };
+            *count += 1;
+            *bytes = bytes
+                .checked_add(entry.bytes)
+                .context("Workspace size overflow.")?;
+        }
+        let current = Entry::inspect(&entry.path, true, deadline)?;
+        ensure!(
+            entry.same_file(&current) && entry.bytes == current.bytes,
+            "The task copy changed during review."
+        );
+        digest.update(serde_json::to_vec(&(current, metadata.mode()))?);
+    }
+    inventory.fingerprint = hex::encode(digest.finalize());
+    Ok(inventory)
+}
+
+fn check_registration(item: &Created, origin: &Origin) -> Result<()> {
+    let Origin::Worktree { path, admin, .. } = origin else {
+        bail!("Expected a task worktree.");
+    };
+    let deadline = Instant::now() + Duration::from_secs(2);
+    for path in [
+        path.clone(),
+        admin.clone(),
+        path.join(".git"),
+        admin.join("gitdir"),
+        admin.join("commondir"),
+    ] {
+        let current = Entry::inspect(&path, false, deadline)?;
+        ensure!(
+            item.entries.iter().any(|e| e.same_file(&current)),
+            "The task worktree was replaced."
+        );
+    }
+    let refs = admin.join("refs");
+    if let Some(saved) = item.entries.iter().find(|entry| entry.path == refs) {
+        let current = Entry::inspect(&refs, false, deadline)?;
+        ensure!(
+            current.directory && saved.same_file(&current) && fs::read_dir(&refs)?.next().is_none(),
+            "The Git registration changed. Keep the task copy and check recovery."
+        );
+    } else {
+        ensure!(
+            matches!(fs::symlink_metadata(&refs), Err(error) if error.kind() == std::io::ErrorKind::NotFound),
+            "The Git registration changed. Keep the task copy and check recovery."
+        );
+    }
+    Ok(())
+}
+
 pub(crate) fn record_branch(
     repository: &crate::workspace::RepositoryInfo,
     path: &Path,
+    proof: &str,
+    fresh: bool,
 ) -> Result<()> {
     if !cfg!(target_os = "macos") {
         return Ok(());
@@ -966,32 +1408,41 @@ pub(crate) fn record_branch(
     }
     let (home, _, _) = owner_identity()?;
     let paths = InstancePaths::for_workspace_review(root)?;
-    let Some(observation) = shutdown::observation(&home, &paths)? else {
+    let Some(observation) = task_observation(&home, &paths)? else {
         return Ok(());
     };
     let _lock = reset::lock_existing(&shutdown::record(&home, &paths, "created.lock")?, true)?;
     let mut registry = registry(&home, &paths)?;
+    let item = registry
+        .items
+        .iter_mut()
+        .find(|i| i.origin.path() == path)
+        .context("AgentPane could not confirm the Git registration. Keep the task copy and check recovery.")?;
     ensure!(
         registry.database == Some(observation.database)
             && Identity::from(&fs::symlink_metadata(&paths.database)?) == observation.database
             && Identity::from(&fs::symlink_metadata(&paths.root)?) == observation.folder,
         "The workspace owner changed."
     );
-    let item = registry
-        .items
-        .iter_mut()
-        .find(|i| i.origin.path() == path)
-        .context("The task worktree has no creation record.")?;
     let origin = worktree_origin(repository, path)?;
     origin.validate(&paths)?;
-    // A HEAD transition does not grant cleanup rights over newly created user files.
-    for dir in origin.roots() {
-        let id = Identity::from(&fs::symlink_metadata(dir)?);
+    check_registration(item, &origin)?;
+    if fresh {
         ensure!(
-            item.entries
-                .iter()
-                .any(|e| e.path == dir && e.directory && e.identity == id),
-            "The task worktree was replaced."
+            item.origin == origin
+                && registry
+                    .task_owners
+                    .insert(path.to_owned(), proof.to_owned())
+                    .is_none(),
+            "Keep the existing task workspace. Its generation cannot be reused."
+        );
+    } else {
+        ensure!(
+            registry
+                .task_owners
+                .get(path)
+                .is_some_and(|saved| saved == proof),
+            "The task worktree has no matching generation."
         );
     }
     item.origin = origin;
@@ -1000,6 +1451,7 @@ pub(crate) fn record_branch(
         &shutdown::record(&home, &paths, "created.json")?,
         &registry,
     )
+    .context("Could not save the Git registration. Keep the task copy and check recovery.")
 }
 
 pub(crate) fn remember_worktree(repository: &crate::workspace::RepositoryInfo, path: &Path) {
@@ -1165,7 +1617,7 @@ pub(super) fn capture(
     let db = Database::inspect(paths, deadline);
     let summary = db.summary.as_ref().context("No compatible inventory.")?;
     ensure!(
-        !summary.unresolved && !summary.check_hold && !summary.external_hold,
+        !summary.unresolved && !summary.parked && !summary.check_hold && !summary.external_hold,
         "Resolve pending work before deletion."
     );
     ensure!(
@@ -1258,7 +1710,12 @@ pub(super) fn load(
             && digest == Some(hash(&serde_json::to_vec(&value)?))
             && matches!(
                 (value.version, evidence.schema),
-                (1, Some(1)) | (2, Some(2)) | (3, Some(3)) | (4, Some(4)) | (5, Some(5))
+                (1, Some(1))
+                    | (2, Some(2))
+                    | (3, Some(3))
+                    | (4, Some(4))
+                    | (5, Some(5))
+                    | (6, Some(6))
             )
             && value.evidence == expected
             && evidence.created

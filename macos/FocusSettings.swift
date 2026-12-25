@@ -2,7 +2,7 @@ import SwiftUI
 
 enum FocusSettingsSection: String, CaseIterable {
     case general = "General", appearance = "Appearance", notifications = "Notifications"
-    case chats = "Chat and recordings"
+    case chats = "Chat and recordings", storage = "Storage", capacity = "Task limits"
     case mobile = "Mobile access"
     case service = "Service and recovery", tools = "AI tools", teams = "Saved teams"
 
@@ -72,6 +72,23 @@ struct FocusSettings: View {
         switch section {
         case .mobile:
             MobileSettings(model: model, workspace: workspace, offline: offline)
+        case .capacity:
+            if offline { Text("Reconnect to review task limits.") }
+            else {
+                let blocked = workspace.busy || workspace.shutdown != nil || workspace.folderReview != nil ||
+                    workspace.pendingDeletionReview != nil
+                VStack(alignment: .leading) {
+                    if blocked { Text("Finish the current workspace operation or review before changing limits.").padding(.horizontal) }
+                    CapacitySettings(model: model).disabled(blocked)
+                }
+            }
+        case .storage:
+            if offline { Text("Reconnect to review task workspaces.") }
+            else {
+                WorkspaceStorage(model: model)
+                    .disabled(workspace.busy || workspace.shutdown != nil || workspace.folderReview != nil ||
+                              workspace.pendingDeletionReview != nil)
+            }
         case .chats:
             if !offline && !model.state["chat"].isNull {
                 ChatSettings(model: model)

@@ -20,7 +20,6 @@ pub(super) fn write(db: &Connection, r: &Record) -> Result<()> {
                 && old.registration == r.registration
                 && old.branch == r.branch
                 && old.target_branch == r.target_branch
-                && old.base == r.base
                 && old.actor == r.actor
                 && old.actor_id == r.actor_id
                 && old.visibility == r.visibility
@@ -35,10 +34,13 @@ pub(super) fn write(db: &Connection, r: &Record) -> Result<()> {
                 && old.preview == r.preview
                 && old.request == r.request
                 && old.repository == r.repository
+                && old.repository_identity == r.repository_identity
                 && old.generation == r.generation
                 && old.repo_node == r.repo_node
                 && old.repo_id == r.repo_id
                 && old.head == r.head
+                && old.base == r.base
+                && old.selected_input == r.selected_input
                 && old.target_head == r.target_head
                 && old.progress.len() < r.progress.len()
                 && r.progress.starts_with(&old.progress),
@@ -182,4 +184,123 @@ pub(super) fn verified(app: &Application) -> Result<Vec<Record>> {
         );
     }
     Ok(entries)
+}
+
+pub(crate) fn cleanup_binding(
+    db: &Connection,
+    paths: &InstancePaths,
+    task: &str,
+) -> Result<(String, bool)> {
+    Application::require_mobile_settled(db, Some(task))?;
+    let binding = cleanup_history(db, paths, task)?;
+    if binding.1 {
+        let snapshot: String = db.query_row(
+            "SELECT a.accepted_snapshot_id FROM attempts a
+            JOIN task_branch_owners o ON o.attempt_id=a.id AND o.state='owned' WHERE a.task_id=?1",
+            [task],
+            |r| r.get(0),
+        )?;
+        ensure!(
+            dependencies::recorded(db, &snapshot)?,
+            "Verify the accepted merge before cleanup."
+        );
+    }
+    Ok(binding)
+}
+
+fn unpublished(history: &[&Record]) -> Result<bool> {
+    let mut records = history.iter().copied();
+    while let Some(record) = records.next() {
+        if record.proven_unpublished() {
+            continue;
+        }
+        // Only the very next operation for this task can resolve a stopped create hook.
+        let Some(refresh) = records.next() else {
+            return Ok(false);
+        };
+        if !refresh.recovers_create(record)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+pub(crate) fn cleanup_history(
+    db: &Connection,
+    paths: &InstancePaths,
+    task: &str,
+) -> Result<(String, bool)> {
+    let entries = journal::entries(paths)?;
+    let mut history = Vec::new();
+    for record in entries.iter().filter(|r| r.target.task_id == task) {
+        ensure!(db.query_row("SELECT EXISTS(SELECT 1 FROM operation_receipts WHERE operation_id=?1
+            AND actor_key=?2 AND operation_kind='pull_request_v5' AND request_hash=?3 AND result_json=?4)",
+            params![record.id, task, record.request, serde_json::to_string(record)?],
+            |r| r.get::<_, bool>(0))?, "Reconcile delivery history before cleanup.");
+        history.push(record);
+    }
+    ensure!(
+        db.query_row(
+            "SELECT count(*) FROM operation_receipts WHERE actor_key=?1
+        AND operation_kind='pull_request_v5'",
+            [task],
+            |r| r.get::<_, usize>(0)
+        )? == history.len(),
+        "Restore the publication journal before cleanup."
+    );
+    let merged = match history.last() {
+        None => false,
+        Some(last)
+            if history.iter().all(|record| {
+                record.target == last.target
+                    && record.generation == last.generation
+                    && record.head == last.head
+                    && record.registration == last.registration
+                    && record.repo_id == last.repo_id
+                    && record.repo_node == last.repo_node
+                    && record.target_branch == last.target_branch
+            }) && unpublished(&history)? =>
+        {
+            false
+        }
+        Some(r) if r.state == "closed" => false,
+        Some(r) if r.state == "merged" && r.integration.is_some() => true,
+        _ => bail!("Resolve the pull request and refresh delivery before cleanup."),
+    };
+    Ok((json_hash(&history)?, merged))
+}
+
+pub(crate) fn restore_history(db: &Connection, paths: &InstancePaths) -> Result<()> {
+    ensure!(
+        crate::workflow::start::restore_held(db)?,
+        "Restore hold required."
+    );
+    for record in journal::entries(paths)? {
+        write(db, &record)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn release_integrated_claims(db: &Connection, paths: &InstancePaths) -> Result<()> {
+    for record in journal::entries(paths)?
+        .iter()
+        .filter(|r| r.integration.is_some())
+    {
+        let changed = db.execute(
+            "UPDATE claims SET state='complete',updated_at=?1
+            WHERE task_id=?2 AND attempt_id=?3 AND state='running'
+            AND EXISTS(SELECT 1 FROM restored_parked_claims WHERE claim_id=claims.id)",
+            params![
+                chrono::Utc::now().to_rfc3339(),
+                record.target.task_id,
+                record.target.attempt_id
+            ],
+        )?;
+        ensure!(
+            changed == 0
+                || (changed == 1 && dependencies::recorded(db, &record.target.snapshot_id)?),
+            "Keep the restored claim until the exact accepted merge is verified."
+        );
+    }
+    Ok(())
 }

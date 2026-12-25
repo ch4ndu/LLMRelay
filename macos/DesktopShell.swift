@@ -932,6 +932,10 @@ private struct StudioWorkspace: View {
                 Text("Inspect the operation in Changes. Check request status before removing this record. It cannot be resent.")
             } else if record.request?.kind == "set_delivery_repository" {
                 Text("Check request status. Inspect the saved pull request repository in Projects before removing this record.")
+            } else if record.request?.setsCapacity == true {
+                Text("Check request status and review Task limits in Settings. The saved request cannot be resent.")
+            } else if record.request?.cleansWorkspace == true {
+                Text("Check request status and inspect task storage before removing this record. Cleanup cannot be resent.")
             } else if record.request?.resumesReviewCommit == true {
                 Text(checked ? "Workspace checked. Inspect Local review commits before removing this record. The request is still unconfirmed." :
                      "Check request status, then inspect Local review commits on the task. A local commit alone doesn’t confirm this request.")
@@ -970,7 +974,8 @@ private struct StudioWorkspace: View {
                 if !offline && model.storageAvailable {
                     Button("Remove saved request…") {
                         model.reviewRemoval()
-                    }.disabled(!checked && (record.request?.resumesReviewCommit == true ||
+                    }.disabled(!checked && (record.request?.setsCapacity == true || record.request?.cleansWorkspace == true ||
+                        record.request?.resumesReviewCommit == true ||
                         record.deliveryInspectionTarget != nil || record.request?.kind == "set_delivery_repository"))
                 }
             }.controlSize(.small)

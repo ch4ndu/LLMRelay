@@ -51,8 +51,9 @@ privacy: |
   identity and status. The Mac retains the request hash, receipt metadata,
   one generic Chat row per conversation and process identity, without messages.
   There is no recording, terminal attachment, provider resume or task context.
-  Every turn starts a fresh Claude Code 2.1.357 process on Apple silicon macOS.
-  The source pin, withdrawal check and restricted print flags gate this path.
+  Every turn starts a fresh Claude Code process on Apple silicon macOS.
+  The Mac checks the executable against its pinned 2.1.357 and 2.1.358
+  builds and the signed policy. Restricted print flags apply to each turn.
   No positive signed print qualification or account continuity is established.
   The current CLI account may change. Costs and provider retention may apply.
   The existing sandbox denies specific paths, including Library/Keychains,

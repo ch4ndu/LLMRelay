@@ -125,8 +125,12 @@ struct QueuePreview {
         case "scheduler.repository_claim_active":
             guard let owner = byID[evidence["task_id"].text] else { return nil }
             let title = owner["title"].text
+            if blocker["message"].present { return blocker["message"].text }
+            if state.parkedTask(owner) {
+                return "“\(title)” keeps its workspace without using a task place. Review the folder conflict before starting."
+            }
             if acceptedLocally(owner) {
-                return "“\(title)” was accepted locally and still holds its slot until ended, discarded or confirmed merged."
+                return "“\(title)” still reserves a workspace. Check the repository and delivery status."
             }
             if task["workspace_mode"] == "isolated_worktree" && task["workflow"]["allow_parallel"].flag {
                 return "Waiting for “\(title)” before starting in parallel."
@@ -136,17 +140,18 @@ struct QueuePreview {
                 : "Waiting for “\(title)” in a separate workspace to finish."
         case "scheduler.global_capacity_full", "scheduler.project_capacity_full":
             // A slot can open while another task still owns the original folder.
-            let owners = evidence["claims"].items.compactMap { byID[$0["task_id"].text] }
+            if blocker["message"].present { return blocker["message"].text }
+            let owners = evidence["claims"].items.compactMap { byID[$0["task_id"].text] }.filter { !state.parkedTask($0) }
             guard !owners.isEmpty else { return nil }
             let limit = code == "scheduler.project_capacity_full"
-                ? "This project has reached its task limit." : "All task slots are in use."
+                ? "This project has reached its task limit." : "All app task places are in use."
             if task["workspace_mode"] == "main_checkout",
                let owner = owners.first(where: { $0["workspace_mode"] == "main_checkout" }) {
                 let review = owner["lifecycle"] == "awaiting_review" ? " It is ready for review." : ""
                 return "\(limit) “\(owner["title"].text)” still holds the original folder.\(review)"
             }
             if let owner = owners.first(where: acceptedLocally) {
-                return "\(limit) “\(owner["title"].text)” still holds a slot after local acceptance."
+                return "\(limit) Check the remaining activity for “\(owner["title"].text)”."
             }
             let names = owners.map { "“\($0["title"].text)”" }.joined(separator: " and ")
             return "\(limit) \(names) \(owners.count == 1 ? "is" : "are") active in this project."
@@ -171,7 +176,7 @@ struct QueuePreview {
         if rows.contains(where: { $0.plan.fields["task_branch"] != nil }) { lines.append(localReviewNotice) }
         for row in rows where row.task.isolatedTask && !row.agentCheck {
             let name = row.plan["branch"].present ? row.plan["branch"].text : "Unconfirmed"
-            lines.append("• \(row.task["title"].text) · Starting branch · \(name)")
+            lines.append("• \(row.task["title"].text) · \(row.task.taskConcurrency) · Starting branch · \(name)")
         }
         let exceptions = rows.filter { !$0.prepareOnly }.compactMap { row in
             row.exception.map { "• \(row.task["title"].text) · \($0)" }
@@ -275,14 +280,32 @@ private struct QueueSheet: View {
                             let manual = project["queue_paused"].flag
                             Text(manual ? "Manual · You choose when to start" : "Automatic · Ready tasks can start on their own")
                                 .font(.headline)
-                            Text("Original folder tasks need Automatic starts and wait for other tasks to finish. The order can change as checks pass and slots open up.")
+                            Text("Original folder tasks need Automatic starts and an idle project. A separate workspace may join later when Run alone is off and there is room.")
+                            Text(verbatim: "App · " + model.state.taskLimitRow(.null).placeUsage)
+                            let row = model.state.taskLimitRow(project["id"])
+                            let version = model.state["capacity"]["version"]
+                            Text(verbatim: "Project · " + row.placeUsage)
+                            let origin = model.binding
+                            let issue = model.capacityBlock ?? (model.state.capacityScope(project["id"]) == nil
+                                ? "Refresh to verify the current project." : nil)
+                            if let issue { Text(verbatim: issue) }
+                            TaskLimitMenu(current: row["limit"], scope: project["display_name"].text) { next in
+                                close {
+                                    guard origin == model.binding, model.project == project else {
+                                        model.showError(DesktopError.stale.localizedDescription)
+                                        return
+                                    }
+                                    model.reviewCapacity(project["id"], version: version, limit: next)
+                                }
+                            }.disabled(issue != nil || model.busy || model.confirmation != nil)
+                            Text("Run limits control automatic work separately. Settings → Task limits shows app, project and provider usage.")
                             Text(QueueLimits.status(preview.limits)).fontWeight(.semibold)
                             if limits?.enabled == true {
                                 Text(QueueLimits.counts(preview.limits)).monospacedDigit()
                             } else if limits == nil {
                                 Text("Refresh or check for a service update to manage run limits.").foregroundColor(studio.colors.warning)
                             }
-                            Text("Start requests, approved agent checks and tasks with Full access can use credits even in Manual mode. Start uses a slot without counting toward automatic starts. Prepare only pauses before agent work.")
+                            Text("Start requests, approved agent checks and tasks with Full access can use credits even in Manual mode. Start needs app and project places and does not count toward automatic starts. Prepare only pauses before agent work.")
                                 .font(.callout).foregroundColor(studio.muted)
                             Text(providerPromptNotice).font(.callout).foregroundColor(studio.muted)
                         }.studioCard()
@@ -302,7 +325,7 @@ private struct QueueSheet: View {
                 Divider()
                 done
             }
-        }.padding(studio.inset).frame(width: 630, height: 530, alignment: .topLeading)
+        }.padding(studio.inset).frame(width: 630, height: 460, alignment: .topLeading)
     }
 
     private var done: some View {
@@ -322,6 +345,7 @@ private struct QueueSheet: View {
             VStack(alignment: .leading, spacing: 3) {
                 Text(verbatim: number + entry.task["title"].text).font(.headline)
                 Text(verbatim: badges.joined(separator: " · ")).font(.callout).foregroundColor(studio.muted)
+                Text(verbatim: entry.task.taskConcurrency).font(.callout)
                 Text(verbatim: entry.reason).font(.callout)
                 if !entry.plan.isNull {
                     Text(verbatim: entry.plan.workspaceRunSummary).font(.callout).textSelection(.enabled)
@@ -363,7 +387,7 @@ private struct QueueSheet: View {
             if let used = capacity["occupied_global"].number, let total = capacity["global_processes"].number {
                 Text("\(used) of \(total) service process slots in use across all projects.")
                 StudioDisclosure("Service capacity by provider") {
-                    ProviderCapacityRows(capacity: capacity)
+                    ProviderCapacityRows(state: model.state)
                 }
             } else { Text("Service capacity unknown.") }
             ForEach(preview.warnings, id: \.id) { warning in

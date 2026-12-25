@@ -249,6 +249,7 @@ impl Approval {
 
     fn command(&self, operation_id: String) -> Command {
         Command {
+            allow_input: None,
             kind: "pull_request".into(),
             operation_id,
             target: self.target.clone(),
@@ -310,8 +311,10 @@ pub(crate) fn preview(
         target_ok(&target) && policy.allowed(),
         "Review unavailable."
     );
-    let _lock = acquire(&app.paths.artifacts)?;
-    let history = reconcile::verified(app)?;
+    let history = {
+        let _lock = acquire(&app.paths.artifacts)?;
+        reconcile::verified(app)?
+    };
     ensure!(
         !pull::latest(&history, &target.task_id).is_some_and(Record::pending),
         Pending
@@ -361,6 +364,7 @@ pub(super) fn prepare(
     let body = view["body"].as_str().context("Missing description.")?;
     ensure!(
         policy.allowed()
+            && local.input.is_none()
             && local.trip
             && local.hook.is_none()
             && local.base == remote.target
@@ -509,6 +513,12 @@ pub(crate) struct Reservation {
 
 pub(crate) fn reserve(app: &Application, approval: Approval, id: Uuid) -> Result<Reservation> {
     let lock = acquire(&app.paths.artifacts)?;
+    ensure!(
+        app.delivery_runner
+            .lock()
+            .is_ok_and(|active| active.is_none()),
+        Pending
+    );
     let history = reconcile::verified(app)?;
     available(&history, &approval)?;
     let link = approval.link(id)?;
@@ -542,8 +552,9 @@ impl Reservation {
     }
 
     pub fn execute(self, app: &Application, worker: &dyn Worker) -> Result<Outcome> {
+        // The committed receipt now excludes competing work during live review.
+        drop(self.lock);
         let execution = Execution {
-            _lock: self.lock,
             approval: &self.approval,
             link: &self.link,
             worker,
@@ -555,6 +566,11 @@ impl Reservation {
 
 impl Approval {
     fn check_source(&self, db: &Connection, policy: &dyn Policy) -> Result<()> {
+        workspace::cleanup::require_live(db, &self.target.task_id)?;
+        ensure!(
+            workspace::reservation::input(db, &self.target.task_id)?.is_none(),
+            "Review selected input on the Mac."
+        );
         let evidence = policy.evidence(db, &self.target)?;
         ensure!(json_hash(&evidence)? == self.evidence && db.query_row(
             "SELECT EXISTS(SELECT 1 FROM task_branch_owners o
@@ -568,8 +584,6 @@ impl Approval {
 }
 
 pub(super) struct Execution<'a> {
-    // Keep the reservation exclusive across enqueue, launch and outcome recording.
-    _lock: DeliveryLock,
     approval: &'a Approval,
     link: &'a Link,
     pub worker: &'a dyn Worker,
@@ -605,6 +619,12 @@ impl Execution<'_> {
         Ok(())
     }
 
+    pub fn admit(&self, db: &Connection) -> Result<()> {
+        self.worker
+            .available(db, &self.link.repository, Some(self.link))?;
+        self.approval.check_source(db, self.worker)
+    }
+
     pub fn launch(
         &self,
         app: &Application,
@@ -624,9 +644,8 @@ impl Execution<'_> {
             "The reviewed destination changed."
         );
         self.worker.handoff(&mut |db| {
-            self.worker
-                .available(db, &self.link.repository, Some(self.link))?;
-            self.approval.check_source(db, self.worker)?;
+            journal::require_available(db, &review.local.repo.identity, &self.link.target.task_id)?;
+            self.admit(db)?;
             ensure!(
                 !stop.load(std::sync::atomic::Ordering::Acquire)
                     && !app.is_draining()
@@ -691,7 +710,8 @@ impl Link {
             &r.visibility,
             &r.text_hash,
         ))?;
-        Ok(r.target == self.target
+        Ok(r.selected_input.is_none()
+            && r.target == self.target
             && r.branch == self.branch
             && r.head == self.head
             && r.repository == self.repository.name
@@ -756,6 +776,10 @@ impl Link {
         if record.pending()
             && self.outcome(record)? == Outcome::Unknown
             && self.matches(next, true)?
+            && record
+                .repository_identity
+                .as_ref()
+                .is_none_or(|id| next.repository_identity.as_ref() == Some(id))
             && record.pr_id.is_none_or(|id| {
                 next.pr_id == Some(id)
                     && record.number == next.number

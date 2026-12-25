@@ -154,7 +154,7 @@ final class TerminalSocket: @unchecked Sendable {
     }
 
     private func negotiate(_ identity: DesktopIdentity, kind: J, features: [J]) throws {
-        let generation: J = 5
+        let generation: J = 6
         let hello = try exchange(["kind": "hello", "generation": generation, "client_kind": kind,
                                   "required_features": .array(features)])
         let info = hello["descriptor"]

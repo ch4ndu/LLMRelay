@@ -2,6 +2,39 @@ use super::reset::{Selection, Switch};
 use super::*;
 use serde_json::json;
 
+pub(crate) fn assert_retained_review(
+    app: &crate::operations::Application,
+    parked: bool,
+) -> Result<()> {
+    let boot = crate::supervisor::system_boot_identity()?;
+    let shutdown = shutdown::check_children(&app.store, &[], &boot);
+    if parked {
+        shutdown?;
+    } else {
+        assert!(shutdown.is_err());
+    }
+    let db = app.store.lock()?;
+    let summary =
+        inventory::read_summary(&db, &app.paths, Instant::now() + Duration::from_secs(10))?;
+    assert_eq!(summary.needs_shutdown(), !parked);
+    assert_eq!(summary.parked, parked);
+    if parked {
+        assert!(!summary.check_hold && !summary.external_hold);
+        assert!(summary.managed.is_empty());
+        assert!(summary
+            .items
+            .items
+            .iter()
+            .any(|item| item.kind == "workspace"
+                && item
+                    .title
+                    .as_deref()
+                    .is_some_and(|title| title.contains("PR #")
+                        && title.starts_with(&crate::workspace::branch::task_name("task")))));
+    }
+    Ok(())
+}
+
 fn folders() -> Result<(PathBuf, InstancePaths, PathBuf)> {
     let home = std::env::temp_dir().join(format!("agentpane-switch-{}", uuid::Uuid::new_v4()));
     fs::create_dir(&home)?;
@@ -11,6 +44,29 @@ fn folders() -> Result<(PathBuf, InstancePaths, PathBuf)> {
     create_owned_directories(&home, &paths.state)?;
     let next = instances.join(uuid::Uuid::new_v4().to_string());
     Ok((home, paths, next))
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+fn workspace_cleanup_holds_an_open_file_at_review_and_unlink() -> Result<()> {
+    let (home, paths, _) = folders()?;
+    let path = paths.state.join("draft");
+    fs::write(&path, b"reviewed")?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let reviewed = ownership::freeze_tree(&paths.state, deadline, true)?;
+    let folder = File::open(&paths.state)?;
+    assert!(ownership::freeze_tree(&paths.state, deadline, true).is_err());
+    drop(folder);
+    ownership::freeze_tree(&paths.state, deadline, true)?;
+    let reader = File::open(&path)?;
+    assert!(ownership::freeze_tree(&paths.state, deadline, true).is_err());
+    assert!(reviewed[0].unlink(deadline).is_err());
+    assert_eq!(fs::read(&path)?, b"reviewed");
+    drop(reader);
+    reviewed[0].unlink(deadline)?;
+    assert!(!path.try_exists()?);
+    fs::remove_dir_all(home)?;
+    Ok(())
 }
 
 #[test]
@@ -188,8 +244,8 @@ fn workspace_switch_active_preview_reads_committed_wal_without_changing_the_host
     assert_eq!(inventory["active_chats"], 1);
     assert!(!inventory.to_string().contains("private chat title"));
     assert_eq!(
-        updated["source_inventory"]["database"]["summary"]["unapplied_results"],
-        0
+        inventory["unapplied_results"], 1,
+        "Apply is not a verified merge"
     );
     assert_ne!(updated["confirmation"], preview["confirmation"]);
     drop(store);
@@ -198,10 +254,11 @@ fn workspace_switch_active_preview_reads_committed_wal_without_changing_the_host
     fs::write(&wal, &before.1)?;
     assert!(!shm.try_exists()?);
     let offline = switch_workspace_in(&home, &paths, &next, true, None)?;
-    assert_eq!(
-        offline["source_inventory"]["database"]["summary"]["unapplied_results"],
-        1
-    );
+    let restored = &offline["source_inventory"]["database"]["summary"];
+    assert_eq!(restored["unapplied_results"], 1);
+    assert_eq!(restored["chats"], 0);
+    assert_eq!(restored["saved_ideas"], 0);
+    assert_eq!(restored["tasks"], 4);
     assert!(!shm.try_exists()?);
     assert_eq!(fs::read(&wal)?, before.1);
     fs::remove_dir_all(home)?;
@@ -504,6 +561,11 @@ fn workspace_switch_sealed_v3_allows_keep_and_reviewed_delete_but_no_reopen() ->
 #[test]
 fn workspace_switch_sealed_v4_allows_keep_and_reviewed_delete_but_no_reopen() -> Result<()> {
     sealed_offline_workspace(4)
+}
+
+#[test]
+fn workspace_switch_sealed_v5_allows_keep_and_reviewed_delete_but_no_reopen() -> Result<()> {
+    sealed_offline_workspace(5)
 }
 
 fn sealed_offline_workspace(version: u8) -> Result<()> {
@@ -810,7 +872,7 @@ fn workspace_switch_foreign_writer_holds_empty_target_until_complete() -> Result
         |confirm: Option<&str>| switch_workspace_in(&home, &current, &paths.root, false, confirm);
     let file = shutdown::directory(&home).join("default.json");
     let mut record: serde_json::Value = serde_json::from_slice(&fs::read(&file)?)?;
-    assert_eq!(record["version"], 5);
+    assert_eq!(record["version"], 6);
     assert_eq!(selected["version"], 1);
     assert!(record.get("required_close_version").is_none());
     record["phase"] = json!("restarting");
@@ -818,7 +880,7 @@ fn workspace_switch_foreign_writer_holds_empty_target_until_complete() -> Result
     crate::config::atomic_write_mode(&file, &serde_json::to_vec(&record)?, Some(0o600))?;
     assert!(run(Action::Recover, None, None).is_err());
     record["required_close_version"] = json!(shutdown::CLOSE_VERSION);
-    for foreign in [1, 2, 3, 4, 6] {
+    for foreign in [1, 2, 3, 4, 5, 7] {
         record["version"] = json!(foreign);
         crate::config::atomic_write_mode(&file, &serde_json::to_vec(&record)?, Some(0o600))?;
         assert!(run(Action::Recover, None, None).is_err());
@@ -848,7 +910,7 @@ fn workspace_switch_foreign_writer_holds_empty_target_until_complete() -> Result
         .as_object_mut()
         .unwrap()
         .remove("required_close_version");
-    for prior in [1, 2, 3, 4] {
+    for prior in [1, 2, 3, 4, 5] {
         record["version"] = json!(prior);
         crate::config::atomic_write_mode(&file, &serde_json::to_vec(&record)?, Some(0o600))?;
         assert!(run(Action::Retry, Some(id), selected["confirmation"].as_str()).is_err());
@@ -1016,7 +1078,7 @@ fn workspace_switch_fresh_delete_needs_distinct_consent_and_keeps_foreign_conten
     let menu = reset::journal_directory(&home, &paths);
     create_owned_directories(&home, &menu)?;
     let identity = json!({"instanceKey":paths.root_key(),"incarnation":"fixture"});
-    let forms = serde_json::to_vec(&json!({"journalGeneration":5,"formsVersion":5,"records":[{
+    let forms = serde_json::to_vec(&json!({"journalGeneration":6,"formsVersion":6,"records":[{
         "id":uuid::Uuid::new_v4(), "stamp":uuid::Uuid::new_v4(),
         "scope":{"identity":identity,"kind":"ticket","projectID":"p","repository":"repo",
             "path":"/fixture","baseRevision":"base","projectVersion":1,"taskID":"",
@@ -1028,7 +1090,7 @@ fn workspace_switch_fresh_delete_needs_distinct_consent_and_keeps_foreign_conten
     let payload = serde_json::to_vec(&json!({"body":request["body"],"incarnation":"fixture",
         "method":"POST","path":request["path"]}))?;
     let pending = serde_json::to_vec(&json!({
-        "journalGeneration":5,
+        "journalGeneration":6,
         "mutationID":uuid::Uuid::new_v4(),"identity":identity,"revision":"1","projectID":"p","taskID":"",
         "operationID":"op","title":"create","detail":"","request":request,
         "requestHash":base64::engine::general_purpose::STANDARD.encode(Sha256::digest(payload))
@@ -1048,7 +1110,7 @@ fn workspace_switch_fresh_delete_needs_distinct_consent_and_keeps_foreign_conten
         let mut value: serde_json::Value = serde_json::from_slice(bytes)?;
         let mut legacy = proof.clone();
         legacy.schema = Some(1);
-        for generation in [2, 3, 4] {
+        for generation in [2, 3, 4, 5] {
             let mut prior = proof.clone();
             prior.schema = Some(generation);
             let mut older = value.clone();
@@ -1148,10 +1210,10 @@ fn workspace_switch_fresh_delete_needs_distinct_consent_and_keeps_foreign_conten
                     .as_object_mut()
                     .unwrap()
                     .extend(consent.as_object().unwrap().clone());
-                for generation in [2, 3, 4, 5] {
+                for generation in [2, 3, 4, 5, 6] {
                     assert_eq!(
                         owns_pending(&mut candidate, generation)?,
-                        owner == Some(generation),
+                        owner == Some(generation) || (generation == 6 && owner == Some(5)),
                         "Chat Open {consent} in generation {generation}"
                     );
                 }
@@ -1192,10 +1254,10 @@ fn workspace_switch_fresh_delete_needs_distinct_consent_and_keeps_foreign_conten
                 _ => {}
             }
         }
-        for generation in [2, 3, 4, 5] {
+        for generation in [2, 3, 4, 5, 6] {
             assert_eq!(
                 owns_pending(&mut journal, generation)?,
-                generation == 5
+                matches!(generation, 5 | 6)
                     || (generation == 4 && kind != "approve_workspace_setup")
                     || (kind == "replace_reviewer" && generation == 3)
             );
@@ -1301,11 +1363,11 @@ fn workspace_switch_journal_cleanup_resumes_only_its_own_unlink() -> Result<()> 
     let pending = menu.join("pending.json");
     let forms = menu.join("forms.json");
     let receipt = serde_json::to_vec(&json!({
-        "journalGeneration":5,
+        "journalGeneration":6,
         "mutationID":uuid::Uuid::new_v4(), "identity":{"instanceKey":paths.root_key(),"incarnation":"first"},
         "revision":"1", "projectID":"p", "taskID":"", "operationID":"inspect", "title":"Saved", "detail":""
     }))?;
-    let foreign = serde_json::to_vec(&json!({"journalGeneration":5,"formsVersion":5,"records":[{
+    let foreign = serde_json::to_vec(&json!({"journalGeneration":6,"formsVersion":6,"records":[{
         "id":uuid::Uuid::new_v4(), "stamp":uuid::Uuid::new_v4(),
         "scope":{"identity":{"instanceKey":"0".repeat(64),"incarnation":"second"},
             "kind":"ticket","projectID":"p","repository":"repo","path":"/fixture","baseRevision":"",
@@ -1868,8 +1930,8 @@ fn workspace_switch_unhealthy_exit_and_missing_ownership_have_distinct_holds() -
     let verified = shutdown::verify(&home, &paths, &db, None, false)?;
     assert_eq!(verified, proof);
     let mut saved = ownership::load(&home, &paths, &verified)?;
-    assert_eq!(saved.version, 5);
-    assert_eq!(saved.evidence.schema, Some(5));
+    assert_eq!(saved.version, 6);
+    assert_eq!(saved.evidence.schema, Some(6));
     let file = shutdown::record(&home, &paths, "ownership.json")?;
     let mut damaged: serde_json::Value = serde_json::from_slice(&fs::read(&file)?)?;
     saved.version = 1;

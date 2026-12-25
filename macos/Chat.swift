@@ -9,7 +9,7 @@ extension DesktopModel {
         if !typing && !terminalOwner.isEmpty { return "Disconnect the terminal first." }
         if workspaceIndex.restoreHeld { return "Review the restore hold in Diagnostics first." }
         if editingIdeaID != nil || ticketHasEdits || ChangesWindow.editing != nil || addProjectRequest != nil ||
-            folderReview != nil || workspaceSetup != nil || preparation != nil || preparingCreation != nil {
+            workspaceSetup != nil || preparation != nil || preparingCreation != nil {
             return "Finish open edits or preparation first."
         }
         return nil
@@ -155,6 +155,9 @@ struct ChatView: View {
     }
 }
 
+private let verifiedChatMode = "Verified with Claude Code 2.1.357 and Claude Code 2.1.358 · claude-opus-5-6 · High effort"
+private let chatProjectWarning = "Claude Code may still reach task files and shared Git data. Close any chat that uses this project before you publish, update or merge a pull request."
+
 @MainActor
 private struct NewChat: View {
     @ObservedObject var model: DesktopModel
@@ -191,7 +194,7 @@ private struct NewChat: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
                 Text("New chat").font(studio.title).accessibilityAddTraits(.isHeader)
-                Text("Requires Claude Code 2.1.357 · claude-opus-5-6 · High effort").font(.headline)
+                Text(verifiedChatMode).font(.headline)
                 TextField("Chat title", text: $title).textFieldStyle(.roundedBorder)
                 Text("Starting folder").font(.headline)
                 HStack {
@@ -205,7 +208,7 @@ private struct NewChat: View {
                 Text("Claude Code uses its normal Mac sign-in. If needed, sign in through the Claude CLI. Opening sends no message. Each Send may use paid credits or quota.")
                 Text("This conversation has no tools, shell, hooks or slash commands. AgentPane supplies no task or folder instructions. Include any instructions you want Claude to follow in your message.")
                 Toggle("Open a text-only chat with Claude", isOn: $textOnly)
-                ChatWarning("Claude Code may still reach task files and shared Git data. Close the chat before applying or undoing a result. Active Original folders and related folders stay reserved.")
+                ChatWarning(chatProjectWarning + " Active Original folders and related folders stay reserved.")
                 Toggle("Allow this chat if task files may be reachable", isOn: $allowLimited)
                 ChatQuota(model: model, row: nil)
                 Text("This chat uses no task slot. Claude’s session ends when you close the chat. AgentPane records output only. Replies can repeat your words or contain private information.")
@@ -255,8 +258,8 @@ private struct NewChat: View {
         let recording = chat["full"].flag ? "Recording is stopped at the shared limit." :
             "Save terminal output up to \(chatBytes(chat["per_chat_bytes"])). Older output can be replaced."
         let place = usesProject ? project["display_name"].text + "\n" + location : location
-        let detail = [name, place, "Claude Code 2.1.357 · claude-opus-5-6 · High effort",
-                      "Text only, with no tools, hooks or slash commands. Claude Code may still reach task files and shared Git data.",
+        let detail = [name, place, verifiedChatMode,
+                      "Text only, with no tools, hooks or slash commands. " + chatProjectWarning,
                       "Claude uses its normal Mac sign-in. Opening sends no message. Send may use paid credits or quota.",
                       recording, "Replies can contain private text. Closing ends the conversation."]
         model.submitChat(body, title: "Open chat", detail: detail.joined(separator: "\n\n"))
@@ -281,7 +284,7 @@ private struct ChatDetail: View {
         let live = row["state"] == "open"
         let blocked = model.chatBlock() != nil
         if row["limited"].flag && row["state"] != "closed" {
-            ChatWarning("Claude Code may still reach task files and shared Git data. Close this chat before applying or undoing a result.")
+            ChatWarning(chatProjectWarning)
         }
         if live && !saved && model.state["chat"]["full"].flag {
             ChatWarning("The shared limit stopped recording. Live output continues with a gap in the recording.")
@@ -299,7 +302,7 @@ private struct ChatDetail: View {
                         }.desktopAction(.destructive).disabled(blocked)
                     }
                 }
-                Text(verbatim: "Claude · claude-opus-5-6 · High effort · " + row["folder"].text)
+                Text(verbatim: (live ? verifiedChatMode : "Claude · claude-opus-5-6 · High effort") + " · " + row["folder"].text)
                     .font(.callout).textSelection(.enabled)
                 if row["reason"].present { Text(verbatim: row["reason"].text).textSelection(.enabled) }
                 if row["state"] == "held" { ChatWarning("Claude may still be running. The folder stays reserved. Review the hold, then retry close.") }

@@ -138,8 +138,9 @@ the remaining checks. Older direct-access runs may require
 
 The service checks the repository and approved guidance at queue time and
 pickup. A folder or commit change can stop both. Review the registered folder
-in **Project settings** before trying again. Separate workspaces exclude
-uncommitted changes. Original-folder edits are already on disk.
+in **Project settings** before trying again. Separate workspaces start with committed files. You can
+[select unfinished edits](PROJECT_SETUP.md#workspace-setup) during setup.
+Original-folder edits are already on disk.
 
 **Saved on this Mac** means private recovery is available. Find unfinished
 ideas in **Tasks → Ideas** and earlier forms on the board. If the app
@@ -149,9 +150,11 @@ request status after a timeout before trying again.
 Tasks using the original folder wait in queue order, even while the first
 task is awaiting your decision. In **Automatic** mode, the next
 eligible task can start when the folder is free. Choose **Open earlier task**
-to see what is holding the queue. Concurrent work requires separate
-workspaces and available capacity. Select **Allow this task to run alongside
-another task** for the additional task.
+to see what is holding the queue. An additional task needs a separate
+workspace, permission to run alongside the first and available capacity.
+For a new separate task, review **Run alone**. Turn it on to wait until
+the project is idle and prevent other tasks in that project from starting
+while it runs. Earlier choices stay as saved.
 An original-folder start waits until the project is idle, even when only
 a separate workspace remains busy. Further parallel work can extend the wait.
 
@@ -163,9 +166,33 @@ Selecting a location alone does not approve access or start the task.
 
 ### Service rules for parallel work and review
 
+In **Settings → Task limits**, set how many tasks may run across the app
+and in each project. Both limits start at two and can range from one to
+four. Lowering a limit affects the next start. Current work continues.
+Manual starts and repairs also need a free place at both levels. Project
+**Run limits** can restrict automatic starts further.
+
+A separate task waiting for review, a PR decision or merge frees its place
+once AgentPane has confirmed that its processes have stopped. Its branch
+and worktrees stay reserved. Requesting changes queues a repair on the
+same task branch. The repair needs a free place before it can resume.
+A chat uses no task place. An open chat can still prevent work on a
+shared folder. See [Chat](OPERATIONS.md#chats-and-recordings).
+
 Within one task, the approved structured plan must declare the exact ownership of parallel implementer lanes. The service waits for the manager to admit those reviewed lanes with current source and shared-file hashes; it does not fall back to a default writer while admission is pending. The service captures missing-file, file, and directory identities at admission and rechecks them before initial dispatch; managers do not need hash utilities or broader shell permissions. Admitted lanes run through the same profile, permission, process-capacity, dependency, and ownership gates as other work. All writers must yield before integration, review, or checks, and there is one build owner. A lane's role generation remains independent of another lane's generation. Coupled work uses one writer.
 
-Same-provider concurrency is limited to two occupied invocations, and no more than one of them may be a persistent manager so a worker or reviewer slot remains available. An unused launch permit is released and audited when preflight fails before session reservation; startup also releases abandoned unused permits. Pending launch reservations and idle, stopping, or unknown sessions still occupy capacity; a task whose manager cannot be admitted remains visibly queued for capacity while eligible work on another provider can continue.
+The app allows up to four sessions in total. Each provider starts with a
+limit of two sessions, including up to one Manager. In **Task limits**,
+choose **Change Codex limits…**, **Change Claude Code limits…** or
+**Change AGY limits…**. Choose one to four sessions and a Manager limit
+below that number. **Workers only** blocks new Managers. To raise a
+Manager limit, allow at least one more session than the number of
+Managers. The app also keeps the final session available for a worker
+when a Manager needs it.
+Reserved starts and idle, stopping or unconfirmed sessions count. A failed
+preflight releases an unused reservation. After a restart, AgentPane
+reconciles outstanding reservations. Eligible projects take turns when
+there is room.
 
 A typical TRIP task follows this sequence.
 
@@ -283,9 +310,15 @@ Choose **Push update to this PR** to publish that revision. Review the current P
 before you choose **Approve and merge**. See
 [delivery limits and recovery](TASKDECK_LEDGER_DELIVERY.md#delivering-a-result).
 
-Choose **Save project copy…** outside your projects and AgentPane data to get a new
-folder with the saved project under `Files` and a `Changes.json` record of the
-starting commit and removals. When the original Git history is unavailable,
+Choose a new folder outside Git projects and AgentPane’s data folder.
+
+- If you [included unfinished edits](PROJECT_SETUP.md#include-unfinished-edits),
+  **Save changed files…** saves the agent’s changes against the input
+  commit. Keep the originals. You need them to rebuild the whole project.
+- Otherwise, **Save project copy…** saves the accepted project.
+
+The folder contains `Files` and a `Changes.json` record of the starting
+commit and removals. When the original Git history is unavailable,
 the record lists unverified absences separately and leaves the comparison
 and removal list unset. The copy includes binary files, executable
 permissions and safe relative links. It excludes Git history. If a link or
@@ -374,8 +407,9 @@ changes → Apply run limits**. These controls stay in effect across restarts.
   Reaching result review or passing an agent check breaks the streak.
   Once the limit stops the queue, review the cause and reset the counts,
   raise the limit or disable the controls to resume.
-- Allow one or two tasks at a time. Existing folder and service limits
-  still apply. Lowering this setting leaves running work alone.
+- Allow one or two automatic tasks at a time. This can further restrict
+  [Task limits](#service-rules-for-parallel-work-and-review). Lowering
+  either setting leaves running work alone.
 - **Pause automatic starts** stops new automatic reservations.
   **Pause new builds and tests run by AgentPane** also holds approved checks.
   Running commands continue. Agents can still use their permitted tools.
@@ -855,7 +889,14 @@ compare results or withdraw a finding. See [Manage project memory](TASKDECK_LEDG
 
 ## Project knowledge with explicit provenance
 
-Choose **Draft project note** on an eligible lesson, or select lessons
+In **Memory → Notes**, select a note, open the version you want to change
+and choose **Edit as new draft**. **Save note draft…** keeps the current
+approved version in use. Review the new version and its sources. Choose
+**Replace approved version** when you want it to take effect. Until then
+the draft stays separate.
+
+In **Memory → Lessons**, use **Repeated lessons** to find suggestions.
+Choose **Draft project note** on an eligible lesson or select lessons
 and choose **Compare → Draft guide**. Check each source and write your own
 statement. A guide needs eligible support from at least two tasks. Document
 when to use it, prerequisites, steps, checks and when to stop. Save the

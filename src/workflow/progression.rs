@@ -904,6 +904,33 @@ pub(crate) fn checked_source(
             bail!("The original checkout moved. Refresh the task.")
         }
     }
+    let input = crate::workspace::reservation::input(db, task)?;
+    if let Some(input) = &input {
+        let id = policy["baseline_snapshot_id"]
+            .as_str()
+            .context("Missing selected input baseline.")?;
+        let baseline = crate::workspace::overlay::baseline(db, task, id, &input.commit)?;
+        let root = artifacts.join("snapshots");
+        if uuid::Uuid::parse_str(id)?.to_string() != id || root.canonicalize()? != root {
+            bail!("Unsafe selected input baseline location.")
+        }
+        crate::snapshot::verify_saved(
+            &baseline,
+            &crate::store::json_hash(&baseline)?,
+            &root.join(id),
+            None,
+        )?;
+        crate::snapshot::verify_tree_coverage(&baseline, &project.root)?;
+        if main
+            || input.commit != manifest.original_base
+            || crate::snapshot::clean_candidate_commit(&project, &baseline)?.as_ref()
+                != Some(&input.commit)
+            || crate::snapshot::task_changed_paths(&baseline, &manifest)?
+                != manifest.task_changed_paths
+        {
+            bail!("The selected input baseline or changed paths no longer match.")
+        }
+    }
     if manifest.repository_identity != live.identity
         || project.identity != live.identity
         || v["workspace_identity"] != live.identity
@@ -917,7 +944,11 @@ pub(crate) fn checked_source(
         || (main
             && (live.root != project.root
                 || crate::workspace::checkout_identity(&live)? != policy["checkout_identity"]))
-        || (!main && (live.root == project.root || !manifest.task_changed_paths.is_empty()))
+        || (!main
+            && (live.root == project.root
+                || (input.is_none()
+                    && (!manifest.task_changed_paths.is_empty()
+                        || manifest.baseline_snapshot_id.is_some()))))
         || json!(manifest.baseline_snapshot_id) != policy["baseline_snapshot_id"]
     {
         bail!("The checkout or original base changed. Review a new snapshot.")
@@ -1176,6 +1207,7 @@ fn advance(
     now: &str,
 ) -> Result<()> {
     let attempt = v["attempt_id"].as_str().context("Missing attempt")?;
+    crate::scheduler::run_controls::reacquire(tx, attempt)?;
     let plan = &v["plan"];
     let review = &v["latest_review"];
     let hash = v["candidate"]["manifest_hash"].as_str();
@@ -1369,6 +1401,7 @@ pub(super) fn replace_reviewer(
     {
         bail!("The failed request or its handoff changed. Review the current replacement.")
     }
+    crate::scheduler::run_controls::reacquire(tx, attempt_id)?;
     checked_source(tx, &view, artifacts, false)?;
     let request_id = crate::review::replacement::reserve(tx, &offer, operation_id, now)?;
     bump_task(tx, task_id, *expected_version, now)?;
@@ -1574,6 +1607,7 @@ pub(super) fn apply(
         }
         "fresh_plan" => {
             crate::operations::require_schedule_member_effects_quiescent_in(tx, attempt_id)?;
+            crate::workspace::branch::require_fresh_plan(tx, attempt_id)?;
             task_access::end_for_child_in(tx, attempt_id)?;
             tx.execute(
                 "UPDATE attempts SET status='cancelled',updated_at=?1 WHERE id=?2",

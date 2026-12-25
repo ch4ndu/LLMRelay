@@ -22,6 +22,7 @@ const TEXT_LIMIT: u64 = 512 * 1024;
 pub(crate) mod delivery;
 pub(crate) use delivery::{lesson_delivery, lesson_file_matches, lesson_root_id};
 mod patch;
+pub(crate) use patch::append_hunk;
 #[cfg(test)]
 mod tests;
 
@@ -49,7 +50,8 @@ macro_rules! inventory_sql {
            CASE WHEN a.parent_attempt_id IS NULL AND COALESCE(run.family,'trip')='trip'
                      AND json_extract(w.policy_json,'$.kind')='activated_project'
                      AND b.id IS NULL THEN w.policy_json END,
-           p.repository_path, w.policy_json, w.id, a.candidate_hash
+           p.repository_path, w.policy_json, w.id, a.candidate_hash,
+           CASE WHEN sel.workspace_mode='main_checkout' THEN b.id END AS original_checkout
     FROM tasks t JOIN projects p ON p.id=t.project_id
     JOIN attempts a ON a.task_id=t.id
     JOIN workspaces w ON w.attempt_id=a.id AND w.repository_identity=p.repository_identity
@@ -78,15 +80,25 @@ macro_rules! inventory_sql {
           AND a.accepted_snapshot_id=s.id AND w.base_revision=a.base_revision
           AND COALESCE(sel.workspace_mode,'isolated_worktree')='isolated_worktree'
           AND (sel.family IS NULL OR sel.family=COALESCE(run.family,'trip'))
-          AND COALESCE(run.family,'trip') IN ('trip','single_agent')))"
+          AND COALESCE(run.family,'trip') IN ('trip','single_agent')))
+      AND COALESCE(sel.workspace_mode,'isolated_worktree')=COALESCE(json_extract(w.policy_json,'$.workspace_mode'),'isolated_worktree')
+      AND ((sel.workspace_mode='main_checkout' AND b.id IS NOT NULL)
+           OR (COALESCE(sel.workspace_mode,'isolated_worktree')='isolated_worktree'
+               AND ((json_extract(w.policy_json,'$.baseline_snapshot_id') IS NULL
+                     AND NOT EXISTS(SELECT 1 FROM task_workspace_plans plan WHERE plan.task_id=t.id
+                         AND json_extract(plan.review_json,'$.input') IS NOT NULL))
+                 OR (b.id IS NOT NULL AND b.id=json_extract(s.manifest_json,'$.baseline_snapshot_id')
+                     AND b.original_base=a.base_revision AND b.candidate_head=a.base_revision
+                     AND b.snapshot_base=a.base_revision AND b.workspace_hash=b.manifest_hash
+                     AND EXISTS(SELECT 1 FROM task_workspace_plans plan
+                         JOIN task_branch_owners o ON o.task_id=plan.task_id AND o.parent IS NULL
+                         WHERE plan.task_id=t.id AND o.attempt_id=b.attempt_id AND o.workspace_id=b.workspace_id
+                           AND plan.reserved_base=a.base_revision
+                           AND json_extract(plan.review_json,'$.input.commit')=a.base_revision)))))"
     };
     () => {
         concat!(inventory_sql!(bound),"
       AND a.id=(SELECT id FROM attempts WHERE task_id=t.id ORDER BY created_at DESC,rowid DESC LIMIT 1)
-      AND COALESCE(sel.workspace_mode,'isolated_worktree')=COALESCE(json_extract(w.policy_json,'$.workspace_mode'),'isolated_worktree')
-      AND ((sel.workspace_mode='main_checkout' AND b.id IS NOT NULL)
-           OR (COALESCE(sel.workspace_mode,'isolated_worktree')='isolated_worktree'
-               AND json_extract(w.policy_json,'$.baseline_snapshot_id') IS NULL))
       AND CASE WHEN run.family='single_agent' THEN
           s.kind='candidate' AND (a.accepted_snapshot_id IS NULL OR a.accepted_snapshot_id=s.id)
           AND s.id=(SELECT r.snapshot_id FROM workflow_result_bindings r
@@ -193,7 +205,7 @@ fn lesson_row<T>(
     );
     if accepted {
         // Serving a reference must not fetch the two inventory payloads.
-        sql = format!("SELECT repository_identity,baseline_id FROM ({sql})");
+        sql = format!("SELECT repository_identity,original_checkout FROM ({sql})");
     }
     Ok(db
         .query_row(
@@ -510,23 +522,33 @@ pub(crate) fn read(store: &Store, artifacts: &Path, request: Request, view: View
         (view == View::Comparison).then(comparison_sql)
     };
     let sql = comparison.as_deref().unwrap_or(CURRENT);
-    let (raw, repository, base, original, policy, workspace_id, active_hash, workspace_policy) =
-        store.lock()?.query_row(sql, args, |row| {
-            let original = match row.get::<_, Option<String>>(3)? {
-                Some(id) => Some((id, row.get::<_, String>(4)?, row.get::<_, String>(5)?)),
-                None => None,
-            };
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                original,
-                row.get::<_, Option<String>>(6)?,
-                row.get::<_, String>(9)?,
-                row.get::<_, Option<String>>(10)?,
-                row.get::<_, String>(8)?,
-            ))
-        })?;
+    let (
+        raw,
+        repository,
+        base,
+        original,
+        policy,
+        workspace_id,
+        active_hash,
+        workspace_policy,
+        original_checkout,
+    ) = store.lock()?.query_row(sql, args, |row| {
+        let original = match row.get::<_, Option<String>>(3)? {
+            Some(id) => Some((id, row.get::<_, String>(4)?, row.get::<_, String>(5)?)),
+            None => None,
+        };
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+            original,
+            row.get::<_, Option<String>>(6)?,
+            row.get::<_, String>(9)?,
+            row.get::<_, Option<String>>(10)?,
+            row.get::<_, String>(8)?,
+            row.get::<_, Option<String>>("original_checkout")?,
+        ))
+    })?;
     let candidate = manifest(
         &request.snapshot_id,
         &raw,
@@ -538,7 +560,8 @@ pub(crate) fn read(store: &Store, artifacts: &Path, request: Request, view: View
     if !export {
         response["index"] = json!(request.index);
     }
-    response["baseline"] = json!(original.as_ref().map_or(&base, |(id, _, _)| id));
+    // Isolated input snapshots supply frozen bytes. The public baseline is their commit.
+    response["baseline"] = json!(original_checkout.as_ref().unwrap_or(&base));
     let previous = match &view {
         View::SinceReview(id) => {
             let review = previous_review(&*store.lock()?, &request, &repository, true)?
@@ -604,11 +627,26 @@ pub(crate) fn read(store: &Store, artifacts: &Path, request: Request, view: View
             request.index,
         ))?;
     } else if view == View::AcceptedFiles {
-        ensure!(
-            original.is_none() && candidate.baseline_snapshot_id.is_none(),
-            "Not isolated"
-        );
-        accepted_files(artifacts, &candidate, &request, &mut response)?;
+        if let Some((id, hash, raw)) = &original {
+            ensure!(
+                candidate.baseline_snapshot_id.as_ref() == Some(id),
+                "Incorrect selected input."
+            );
+            let baseline = manifest(id, raw, hash, &repository)?;
+            ensure!(
+                super::task_changed_paths(&baseline, &candidate)? == candidate.task_changed_paths,
+                "Incorrect selected input changes."
+            );
+            let mut delta = candidate.clone();
+            delta
+                .entries
+                .retain(|e| candidate.task_changed_paths.binary_search(&e.path).is_ok());
+            delta.total_bytes = delta.entries.iter().map(|e| e.bytes).sum();
+            accepted_files(artifacts, &delta, &request, &mut response)?;
+        } else {
+            ensure!(candidate.baseline_snapshot_id.is_none(), "Missing baseline");
+            accepted_files(artifacts, &candidate, &request, &mut response)?;
+        }
     } else if let Some((id, hash, raw)) = &original {
         ensure!(
             candidate.baseline_snapshot_id.as_deref() == Some(id.as_str()),
@@ -648,6 +686,7 @@ pub(crate) fn read(store: &Store, artifacts: &Path, request: Request, view: View
                     && row.get::<_, String>(1)? == repository
                     && row.get::<_, String>(2)? == base
                     && baseline == original
+                    && row.get::<_, Option<String>>("original_checkout")? == original_checkout
                     && row.get::<_, Option<String>>(6)? == policy
                     && row.get::<_, String>(8)? == workspace_policy
                     && row.get::<_, String>(9)? == workspace_id

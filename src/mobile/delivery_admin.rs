@@ -15,28 +15,43 @@ pub(super) fn available(
     task: &str,
     except: Option<&str>,
 ) -> Result<()> {
+    ensure!(
+        uncontested_count(db, Some(repo), Some(task), except)? < 128,
+        Failure::Busy
+    );
+    Ok(())
+}
+
+fn uncontested_count(
+    db: &Connection,
+    repo: Option<&Repository>,
+    task: Option<&str>,
+    except: Option<&str>,
+) -> Result<usize> {
     // Older receipts have only the name until launch, then the GraphQL node.
     let (count, conflicts): (usize, bool) = db.query_row(
         "WITH outstanding AS (
           SELECT json_extract(result_json,'$.detail.mobile.marker') m,
+                 json_extract(result_json,'$.detail.mobile.key.project') project,
                  json_extract(result_json,'$.detail.mobile.key.target.task') task
           FROM operation_receipts WHERE operation_kind=?1 AND operation_id IS NOT ?2
             AND json_extract(result_json,'$.detail.mobile.key.feature') IN ('publish','merge')
             AND json_extract(result_json,'$.state') NOT IN ('mobile_applied','mobile_refused')
         )
-        SELECT count(*),count(*) FILTER (WHERE task=?3
+        SELECT count(*),count(*) FILTER (WHERE ?3 IS NULL OR task=?3
+           OR project IN (SELECT p.id FROM projects p JOIN projects owner ON owner.repository_identity=p.repository_identity
+                          JOIN tasks t ON t.project_id=owner.id WHERE t.id=?3)
            OR json_extract(m,'$.repo')=?4 COLLATE NOCASE
            OR json_extract(m,'$.plan.repo')=?4 COLLATE NOCASE
            OR json_extract(m,'$.plan.repository')=?5
            OR json_extract(m,'$.link.repository.name')=?4 COLLATE NOCASE
            OR json_extract(m,'$.link.repository.node')=?5
            OR json_extract(m,'$.link.repository.id')=?6)>0 FROM outstanding",
-        params![KIND, except, task, repo.name, repo.node, repo.id],
+        params![KIND, except, task, repo.map(|r| &r.name), repo.map(|r| &r.node), repo.map(|r| r.id)],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
     ensure!(!conflicts, service::Pending);
-    ensure!(count < 128, Failure::Busy);
-    Ok(())
+    Ok(count)
 }
 
 pub(super) fn marker(intent: &Intent, boot: &str, link: &Link) -> Result<Value> {
@@ -110,7 +125,23 @@ pub(super) fn pending(db: &Connection, job: &Job, link: &Link) -> Result<()> {
 }
 
 impl Application {
-    // The caller holds the delivery lock. Only inspect the receipt here, never run recovery.
+    pub(crate) fn require_mobile_settled(db: &Connection, task: Option<&str>) -> Result<()> {
+        uncontested_count(db, None, task, None)
+            .context("Check the outstanding publication in Mobile access first.")?;
+        Ok(())
+    }
+
+    pub(crate) fn require_mobile_destination(
+        db: &Connection,
+        repo: &Repository,
+        task: &str,
+    ) -> Result<()> {
+        uncontested_count(db, Some(repo), Some(task), None)
+            .context("Check the outstanding publication in Mobile access first.")?;
+        Ok(())
+    }
+
+    // Preview and refresh inspect the receipt without running recovery.
     pub(crate) fn pending_delivery_link(&self, task: &str, prior: &str) -> Result<Option<Link>> {
         let db = self.store.lock()?;
         let mut query = db.prepare(

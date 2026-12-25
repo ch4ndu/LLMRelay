@@ -336,6 +336,7 @@ struct HistoryView: View {
             historyText(task["title"].text).font(studio.title).accessibilityAddTraits(.isHeader)
             HistoryNote(projectName(task) + "  ·  " + outcomeLabel(task) + (task["archived"].flag ? "  ·  Archived" : ""))
             DeliveryStatus(model: model, task: task)
+            TaskPlaces(state: model.state, task: task)
             if task.isolatedTask && !model.state.agentCheckTaskIDs.contains(task.id) {
                 let plan = model.state.workspacePlan(for: task)
                 Text(verbatim: plan.isNull ? "Starting branch and commits unconfirmed." : plan.workspaceRunSummary)
@@ -345,6 +346,8 @@ struct HistoryView: View {
             }
             if model.state.taskEnd(for: task)?.phase == .ended {
                 EndTaskControls(model: model, task: task, project: model.state.row("projects", task["project_id"].text))
+            } else {
+                TaskCleanup(model: model, task: task)
             }
             if tab == .tasks {
                 HStack {

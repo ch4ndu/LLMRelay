@@ -23,8 +23,13 @@ pub(crate) fn valid_approval(value: &Value) -> bool {
     value.as_object().is_some_and(|body| {
         body.len()
             == 7 + usize::from(body.contains_key("starting_branch"))
+                + usize::from(body.contains_key("edits"))
                 + usize::from(body.get("allow_commit_hooks").is_some_and(|v| v == true))
     }) && value.get("allow_commit_hooks").is_none_or(|v| v == true)
+        && value.get("edits").is_none_or(|v| {
+            serde_json::from_value::<Vec<crate::domain::WorkspaceEdit>>(v.clone())
+                .is_ok_and(|edits| super::overlay::valid(&edits))
+        })
         && value["review_key"]
             .as_str()
             .is_some_and(|key| key.len() == 64 && key.bytes().all(|byte| byte.is_ascii_hexdigit()))
@@ -836,6 +841,36 @@ pub(crate) struct Exclusions {
 }
 
 impl Exclusions {
+    fn add_private(&mut self, bytes: Vec<u8>) -> Result<()> {
+        let text = String::from_utf8(bytes)?;
+        for line in text.lines() {
+            let value = line
+                .split_once('=')
+                .map_or(line, |(_, value)| value)
+                .trim()
+                .trim_matches(['"', '\'']);
+            if !value.is_empty() {
+                self.contents.push(value.to_owned());
+            }
+        }
+        if !text.is_empty() {
+            self.contents.push(text);
+        }
+        self.contents.sort_unstable_by_key(String::len);
+        Ok(())
+    }
+
+    pub(super) fn for_edits(repo: &RepositoryInfo, copies: &[CopyInput]) -> Result<Self> {
+        let mut result = Self::default();
+        for file in copies {
+            let (actual, bytes) = read_input(&repo.root, &file.path)?;
+            ensure!(actual == *file, "Private setup changed. Review again.");
+            result.paths.insert(file.path.clone());
+            result.add_private(bytes)?;
+        }
+        Ok(result)
+    }
+
     pub(crate) fn check_file(&self, path: &str, bytes: &[u8]) -> Result<()> {
         // Literal defaults can also appear in the approved script itself.
         if path == "setup.sh"
@@ -942,20 +977,7 @@ fn reviewed_exclusions(
             );
             result.script = review.inputs.get(SCRIPT_INPUT).cloned();
         }
-        let text = String::from_utf8(bytes)?;
-        for line in text.lines() {
-            let value = line
-                .split_once('=')
-                .map_or(line, |(_, value)| value)
-                .trim()
-                .trim_matches(['"', '\'']);
-            if !value.is_empty() {
-                result.contents.push(value.to_owned());
-            }
-        }
-        if !text.is_empty() {
-            result.contents.push(text);
-        }
+        result.add_private(bytes)?;
     }
     result
         .contents

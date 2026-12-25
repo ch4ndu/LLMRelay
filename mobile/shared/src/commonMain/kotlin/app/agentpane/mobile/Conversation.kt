@@ -58,7 +58,7 @@ internal fun ConversationScreen(state: CompanionState) {
                 Text(request.label())
                 Caption(request.key.operation)
                 when (request.state) {
-                    Outcome.REFUSED -> Caption("Check Claude 2.1.357, sign-in and Chat limits on the Mac.")
+                    Outcome.REFUSED -> Caption("On the Mac, check your Claude Code sign-in and review limits in Settings → Chat and recordings.")
                     Outcome.UNCERTAIN -> Caption("Claude may have received the message. Check request status under Mac. Do not send it again.")
                     Outcome.PENDING -> Caption("The Mac is checking this turn. Closing this screen does not stop it.")
                     Outcome.APPLIED -> Caption("Claude replied. Only the current conversation is available.")
@@ -91,7 +91,7 @@ internal fun ConversationScreen(state: CompanionState) {
         }
         item("compose") {
             when (data.availability) {
-                ConversationAvailability.UNAVAILABLE -> Text("Check Claude Code 2.1.357 and its withdrawal list on the Mac. This needs an Apple silicon Mac with sandbox protection. Refresh after recovery.")
+                ConversationAvailability.UNAVAILABLE -> Text("Chat needs an Apple silicon Mac with sandbox protection. On the Mac, check that Chat supports your Claude Code build and the current signed policy allows it. Then tap Refresh conversation.")
                 ConversationAvailability.BUSY -> Text("Chat is full or the Mac is recovering. Check Chat on the Mac and refresh.")
                 ConversationAvailability.READY -> if (mode == null) {
                     MessageDraft(draft, data.canContinue, state.canWrite, { draft = it }, { review = it })

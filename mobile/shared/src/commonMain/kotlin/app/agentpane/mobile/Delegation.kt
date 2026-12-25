@@ -176,7 +176,7 @@ private fun LocalIdea(work: DelegationState) {
 internal fun Capacity(value: WorkCapacity) {
     Panel(value.project) {
         Text("Automatic queue ${if (value.paused) "paused" else "enabled"}")
-        Caption("${value.active} active or reserved here · project limit ${value.limit}. Other work can use the two shared places.")
+        Caption("${value.active} in use here · project limit ${value.limit}. All projects share the app limit.")
         if (value.automaticHeld) Text("Run limits or a separate hold block automatic starts.")
         if (value.checksHeld) Text("New checks are on hold.")
         Caption("Estimated cost and remaining budget unknown.")

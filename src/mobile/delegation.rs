@@ -303,18 +303,15 @@ fn update(call: &Call<'_>, task: &str, title: String, description: String) -> Re
 
 fn capacity(db: &Connection, project: &str) -> Result<Value> {
     let controls = crate::scheduler::run_controls::load(db, project)?;
-    let active: i64 = db.query_row(&format!(
-        "SELECT count(*) {} AND EXISTS(SELECT 1 FROM claims c WHERE c.task_id=t.id
-            AND c.attempt_id=a.id AND c.state IN ('reserved','launching','running','unknown','stopping'))",
-        summary::TASKS), params![json!([project]).to_string(),Option::<String>::None], |r| r.get(0))?;
-    let (title, paused): (String, bool) = db.query_row(
-        "SELECT display_name,queue_paused FROM projects WHERE id=?1",
+    let (title, paused, limit): (String, bool, i64) = db.query_row(
+        "SELECT p.display_name,p.queue_paused,coalesce(pc.task_limit,2)
+         FROM projects p LEFT JOIN project_capacity pc ON pc.project_id=p.id WHERE p.id=?1",
         [project],
-        |r| Ok((r.get(0)?, r.get(1)?)),
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     )?;
     Ok(
-        json!({"project":summary::title(title),"paused":paused,"active":active,
-        "limit":if controls.settings.enabled {controls.settings.concurrency_limit} else {2},
+        json!({"project":summary::title(title),"paused":paused,"active":controls.active_tasks,
+        "limit":limit,
         "automaticHeld":controls.stop_reason.is_some(),"checksHeld":controls.settings.enabled && controls.settings.hold_checks}),
     )
 }

@@ -8,11 +8,19 @@ final class DeliveryDraft: ObservableObject {
     @Published var title: String? { didSet { invalidate("Refresh to review the edited title.") } }
     @Published var body: String? { didSet { invalidate("Refresh to review the edited description.") } }
     @Published var method: String? { didSet { invalidate("Refresh to review the selected merge method.") } }
-    @Published var feedback = ""
+    @Published var feedback = "" { didSet { allowInput = false } }
+    @Published var allowInput = false
     private var origin: DesktopBinding?
     private var requestID = UUID()
 
     var hasTextEdits: Bool { title != nil || body != nil }
+
+    private func acceptsDestination(_ response: J) -> Bool {
+        guard hasTextEdits || method != nil || !feedback.isEmpty else { return true }
+        return response.matches(preview, "repository", "branch", "base", "head") &&
+            (preview["pr_number"].isNull || response["pr_number"] == preview["pr_number"]) &&
+            response["target_branch"].sameBranch(preview["target_branch"])
+    }
 
     var textDiffers: Bool {
         if let title, !title.utf8.elementsEqual(preview["title"].text.utf8) { return true }
@@ -41,6 +49,7 @@ final class DeliveryDraft: ObservableObject {
     }
 
     func invalidate(_ reason: String) {
+        allowInput = false
         requestID = UUID()
         reading = false
         origin = nil
@@ -57,7 +66,8 @@ final class DeliveryDraft: ObservableObject {
         if latest["state"] == "merged" {
             invalidate("Merge confirmed. Check History for the recorded result.")
         } else if latest["state"] == "rework" {
-            invalidate("Open the task to review the requested work. The PR stays unchanged until you approve an update.")
+            let reason = latest["reason"].present ? latest["reason"].text : "Check the task for repair status."
+            invalidate(reason + " The PR stays unchanged until you approve an update.")
         } else {
             invalidate(stopping ? "Stop requested. Refresh to check what finished. Published changes remain." :
                        "Request recorded. Refresh the pull request to review the latest GitHub status.")
@@ -86,6 +96,11 @@ final class DeliveryDraft: ObservableObject {
                       target.canInspectDelivery(model), !model.busy, model.confirmation == nil else { return }
                 let plan = model.state.workspacePlan(for: model.task)
                 guard response.excludesPrivateInputs(of: plan) else { throw DesktopError.invalid }
+                guard acceptsDestination(response) else {
+                    let reason = response["reason"].present ? response["reason"].text + "\n" : ""
+                    invalidate(reason + "Couldn’t match the destination and revision to your edits. Copy any text you want to keep before clearing the draft and refreshing.")
+                    return
+                }
                 preview = response
                 if textDiffers && !response["pr_number"].isNull {
                     invalidate("The linked PR has different text. Your edits are retained below. Discard them and refresh before approving.")
@@ -119,10 +134,14 @@ struct DeliveryReview {
     let id = UUID()
 
     var command: J {
-        ["kind": "pull_request", "operation_id": .string(id.uuidString.lowercased()),
+        var value: J = ["kind": "pull_request", "operation_id": .string(id.uuidString.lowercased()),
          "target": preview["target"], "action": .string(action.rawValue), "preview": preview["preview"],
          "title": preview["title"], "body": preview["body"], "method": preview["method"],
          "prior": preview["operation_id"], "feedback": action == .rework ? .string(draft.feedback) : .null]
+        if action.publishesInput && !preview["selected_input"].isNull && draft.allowInput {
+            value["allow_input"] = true
+        }
+        return value
     }
 
     func matches(_ body: J, model: DesktopModel) -> Bool {
@@ -135,13 +154,18 @@ struct DeliveryReview {
         let plan = model.state.workspacePlan(for: model.task)
         let summary = model.state.delivery(for: preview["target"])
         if summary["operation_id"].present && summary["operation_id"] != preview["operation_id"] { return false }
-        if action.handlesExistingOperation { return true }
+        if action == .cancel { return preview.matchesDeliveryRecord(summary) }
+        if action == .refresh { return true }
+        guard !summary["state"].oneOf("pushing", "creating", "updating", "merging", "queued", "merged", "rework",
+                                      "interrupted", "conflict")
+        else { return false }
         if action == .merge || action == .rework {
             guard summary["commit"] == preview["head"], summary["operation_id"] == preview["operation_id"],
-                  !summary["state"].oneOf("merged", "closed", "queued", "merging", "rework") else { return false }
+                  summary["state"] != "closed" else { return false }
         }
-        guard !model.workspaceIndex.restoreHeld, comparison.verified, preview["branch"] == plan["task_branch"],
-              preview["target_branch"].sameBranch(plan["branch"]), preview["base"] == plan["reserved_base"],
+        guard !model.workspaceIndex.restoreHeld, comparison.verified, preview.matchesSelectedInput(plan),
+              preview["branch"] == plan["task_branch"],
+              preview["target_branch"].sameBranch(plan["branch"]),
               preview["head"].validWorkspaceCommit, preview["head"] == plan["task_head"] else { return false }
         return summary["commit"].isNull || summary["commit"] == preview["head"]
     }
@@ -150,6 +174,12 @@ struct DeliveryReview {
         var lines = [comparison.target.title, action.effect, preview.destinationDescription,
                      "Snapshot · " + preview["target"]["snapshot_id"].text,
                      "Title · " + preview["title"].text, preview["body"].text]
+        lines += preview.inputHistoryLines
+        if command["allow_input"].flag {
+            lines.append(action == .update
+                ? "You authorize keeping the listed input in this PR. Only the new commits below will be pushed."
+                : "You authorize including this input commit and each listed version, including content later changed or removed.")
+        }
         if action == .cancel { lines.append("Stopping operation · " + preview["operation_id"].text) }
         if action == .merge || action == .rework {
             lines.append(comparison.target.single ? "Single agent · Human acceptance" : "TRIP · Reviewed revision")
@@ -236,7 +266,12 @@ struct ReviewDelivery: View {
     @ObservedObject var comparison: SavedComparison
     @ObservedObject var draft: DeliveryDraft
     @Environment(\.studio) private var studio
+    @Environment(\.controlActiveState) private var windowState
     private var preview: J { draft.preview }
+    private var inputAction: DeliveryAction? {
+        guard !preview["selected_input"].isNull else { return nil }
+        return preview["actions"].items.compactMap { DeliveryAction(rawValue: $0.text) }.first { $0.publishesInput }
+    }
     private var locked: Bool { model.busy || model.confirmation != nil || draft.reading || !model.terminalOwner.isEmpty }
 
     var body: some View {
@@ -250,7 +285,20 @@ struct ReviewDelivery: View {
                 Text(comparison.target.single ? "Single agent · Human acceptance and recorded checks" : "TRIP · Acceptance alone does not authorize publication.")
                 Text("Review uses your GitHub CLI sign-in. Pushing shares every listed commit, including earlier versions and deleted files. Public repositories are visible to everyone. CI may run. Merge needs separate approval.")
                 Text("Large transfers can take several minutes. An interruption after you send a request can leave the outcome unconfirmed. Checking the outcome won’t resend the request.")
+                TaskPlaces(state: model.state, task: model.task)
+                let plan = model.state.workspacePlan(for: model.task)
+                if !plan["edits"].items.isEmpty {
+                    Text(verbatim: plan.editSummary).textSelection(.enabled)
+                    Text("If the versions differ, review and commit them to the target through your normal workflow. Refresh this review after the remote target changes.")
+                }
+                let record = model.state.delivery(for: comparison.target.deliveryRequest)
+                if !record.isNull && (!draft.current(model) || !preview.matchesDeliveryRecord(record)) {
+                    Text("Last recorded for this result").font(.headline)
+                    Text(verbatim: record.deliveryStatusLines.joined(separator: "\n")).textSelection(.enabled)
+                }
                 if !preview.isNull {
+                    Text(draft.current(model) ? "Pull request preview" : "Earlier preview · Refresh before approving")
+                        .font(.headline)
                     Text(verbatim: preview.deliveryStatusLines.joined(separator: "\n")).font(.headline)
                     Text(verbatim: preview.destinationDescription).textSelection(.enabled)
                     if draft.current(model), let url = URL(string: preview["pr_url"].text), preview["pr_url"].present {
@@ -263,7 +311,7 @@ struct ReviewDelivery: View {
                     } else if preview["state"].oneOf("failed", "interrupted", "conflict") {
                         Text("Check the current PR and branch before taking another action. Refreshing does not repeat the request.")
                     } else if preview["state"] == "blocked" {
-                        Text("Check Project settings → Repository → Pull request repository and your GitHub CLI sign-in. Check Local review commits for missing verification.")
+                        Text("Resolve the hold above, then refresh the workspace and pull request.")
                     }
                     if preview["state"] == "merged" {
                         Text("Your checkout is unchanged. Before starting dependent tasks, make sure their starting branch contains these changes.")
@@ -273,6 +321,14 @@ struct ReviewDelivery: View {
                 if draft.method != nil {
                     Button("Clear method and refresh") {
                         draft.method = nil
+                        draft.review(model, comparison: comparison)
+                    }.disabled(locked)
+                }
+                if !draft.feedback.isEmpty && !draft.current(model) {
+                    Text("Retained feedback").font(.headline)
+                    Text(verbatim: draft.feedback).textSelection(.enabled)
+                    Button("Discard feedback and refresh") {
+                        draft.feedback = ""
                         draft.review(model, comparison: comparison)
                     }.disabled(locked)
                 }
@@ -294,11 +350,33 @@ struct ReviewDelivery: View {
                     if case .array = preview["files"] {
                         Text("Changes against target · \(preview["files"].items.count)").font(.headline)
                         inventory(preview["files"].items)
-                        Text("Outgoing commits · \(preview["commits"].items.count)").font(.headline)
+                        let history = inputAction == .update ? "New commits to push" :
+                            (inputAction == .open ? "Already pushed commits" : "Outgoing commits")
+                        Text(verbatim: history + " · " + String(preview["commits"].items.count)).font(.headline)
                         ForEach(preview["commits"].items, id: \.commitID) { commit in
+                            if commit["commit"] == preview["selected_input"]["commit"] {
+                                Text("Selected starting input · Separate from agent changes").font(.headline)
+                            }
                             Text(verbatim: commit["subject"].text).font(.headline)
                             Text(verbatim: commit["parent"].text + " → " + commit["commit"].text).textSelection(.enabled)
                             inventory(commit["files"].items)
+                        }
+                    }
+                    if !preview["selected_input"].isNull {
+                        if inputAction == .update {
+                            Text("Retained input · Already published in this PR. Only the new commits above will be pushed.").font(.headline)
+                        }
+                        Text(verbatim: preview.inputHistoryLines.joined(separator: "\n")).textSelection(.enabled)
+                        if let inputAction {
+                            let verified = draft.current(model) && comparison.verified && preview.inputHistoryShown(for: inputAction) &&
+                                preview.matchesSelectedInput(plan) && preview["target_branch"].sameBranch(plan["branch"]) &&
+                                preview["branch"] == plan["task_branch"] && preview["head"] == plan["task_head"]
+                            let consent = inputAction == .update
+                                ? "I authorize keeping the listed input commit and versions in this PR, including content later removed."
+                                : "I authorize including the listed input commit and versions in this PR, including content later removed."
+                            Toggle(consent, isOn: $draft.allowInput)
+                                .disabled(!verified || locked || model.deliveryBlock != nil || model.workspaceIndex.restoreHeld)
+                            if !verified { Text("Verify the saved comparison and refresh the complete outgoing history before sharing this input.") }
                         }
                     }
                     if draft.current(model) { actions }
@@ -308,6 +386,9 @@ struct ReviewDelivery: View {
         }
         .onAppear { comparison.load(model) }
         .onDisappear { draft.invalidate("Refresh to check the current pull request.") }
+        .onChange(of: windowState) { state in
+            if state != .key && !model.busy && model.confirmation == nil { draft.allowInput = false }
+        }
         .onChange(of: model.binding) { _ in
             if !draft.current(model) && draft.issue.isEmpty { draft.invalidate("The workspace changed. Refresh before approving.") }
         }
@@ -389,7 +470,9 @@ struct ReviewDelivery: View {
                             Text(verbatim: feedbackIssue).font(.callout).foregroundColor(studio.colors.warning)
                         }
                     }
-                    if !available && !locked && !comparison.loading && feedbackIssue == nil {
+                    if action.publishesInput && !preview["selected_input"].isNull && !draft.allowInput {
+                        Text("Review the selected input above and authorize its inclusion in this PR.")
+                    } else if !available && !locked && !comparison.loading && feedbackIssue == nil {
                         Text("Check the saved comparison, task branch and latest request status. Refresh the workspace and pull request before approving.")
                             .foregroundColor(studio.colors.warning)
                     }

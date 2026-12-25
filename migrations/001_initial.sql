@@ -1,4 +1,4 @@
--- AgentPane database schema 5. The service creates it in a single transaction.
+-- AgentPane database schema 6. The service creates it in a single transaction.
 
 -- Projects, tasks and workspaces
 
@@ -103,9 +103,10 @@ CREATE TABLE claims (
     process_identity_json TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
-    separate_workspace TEXT REFERENCES workspaces(id)
+    separate_workspace TEXT REFERENCES workspaces(id),
+    parked_generation TEXT
 );
-CREATE UNIQUE INDEX one_primary_claim_per_repository ON claims(repository_identity)
+CREATE INDEX one_primary_claim_per_repository ON claims(repository_identity)
 WHERE separate_workspace IS NULL AND state IN ('reserved','launching','running','unknown','stopping');
 CREATE UNIQUE INDEX one_claim_per_separate_workspace ON claims(separate_workspace)
 WHERE separate_workspace IS NOT NULL AND state IN ('reserved','launching','running','unknown','stopping');
@@ -209,6 +210,39 @@ CREATE TABLE local_review_rounds (
     CHECK ((snapshot_id IS NULL) = (candidate_hash IS NULL))
 );
 CREATE INDEX local_review_attempt ON local_review_rounds(attempt_id);
+
+CREATE TABLE cleanup_baselines (
+    attempt_id TEXT PRIMARY KEY REFERENCES attempts(id),
+    snapshot_id TEXT NOT NULL REFERENCES snapshots(id),
+    fingerprint TEXT NOT NULL,
+    entries_json TEXT NOT NULL CHECK(json_valid(entries_json))
+);
+CREATE TABLE restored_parked_claims (
+    claim_id TEXT PRIMARY KEY REFERENCES claims(id),
+    evidence TEXT NOT NULL
+);
+
+CREATE TABLE workspace_cleanup (
+    task_id TEXT PRIMARY KEY REFERENCES tasks(id),
+    state TEXT NOT NULL CHECK(state IN ('workspace_retained','cleanup_held','workspace_cleaned','result_discarded')),
+    reason TEXT NOT NULL,
+    remaining_count INTEGER NOT NULL,
+    bytes INTEGER,
+    intent TEXT
+);
+CREATE TRIGGER keep_retirement BEFORE UPDATE ON workspace_cleanup
+WHEN OLD.state IN ('workspace_cleaned','result_discarded')
+BEGIN SELECT RAISE(ABORT,'workspace retirement is final'); END;
+CREATE TRIGGER retired_attempt BEFORE INSERT ON attempts
+WHEN EXISTS(SELECT 1 FROM workspace_cleanup WHERE task_id=NEW.task_id AND intent IS NOT NULL)
+BEGIN SELECT RAISE(ABORT,'workspace retirement has started'); END;
+CREATE TRIGGER retired_claim BEFORE INSERT ON claims
+WHEN EXISTS(SELECT 1 FROM workspace_cleanup WHERE task_id=NEW.task_id AND intent IS NOT NULL)
+BEGIN SELECT RAISE(ABORT,'workspace retirement has started'); END;
+CREATE TRIGGER retired_task BEFORE UPDATE OF lifecycle ON tasks
+WHEN NEW.lifecycle NOT IN ('done','cancelled')
+ AND EXISTS(SELECT 1 FROM workspace_cleanup WHERE task_id=NEW.id AND intent IS NOT NULL)
+BEGIN SELECT RAISE(ABORT,'workspace retirement has started'); END;
 
 CREATE VIEW sealed_local_candidates AS
 SELECT DISTINCT r.attempt_id,r.candidate_hash,r.snapshot_id
@@ -2527,12 +2561,37 @@ CREATE UNIQUE INDEX one_pending_checkout_delivery ON operation_receipts(actor_ke
 WHERE operation_kind='taskdeck_delivery_pending';
 
 CREATE VIEW pending_publications AS
-SELECT actor_key AS task_id, json_extract(result_json,'$.target.project_id') AS project_id
+SELECT actor_key AS task_id, json_extract(result_json,'$.target.project_id') AS project_id,
+       json_extract(result_json,'$.repository_identity') AS repository_identity
 FROM operation_receipts r
 WHERE operation_kind='pull_request_v5'
   AND json_extract(result_json,'$.state') IN ('pushing','updating','creating','interrupted','merging','queued')
   AND NOT EXISTS(SELECT 1 FROM operation_receipts newer
-    WHERE newer.operation_kind='pull_request_v5' AND newer.actor_key=r.actor_key AND newer.rowid>r.rowid);
+    WHERE newer.operation_kind='pull_request_v5' AND newer.actor_key=r.actor_key
+      AND json_extract(newer.result_json,'$.sequence')>json_extract(r.result_json,'$.sequence'));
+
+CREATE VIEW delivery_holds AS
+SELECT coalesce(h.repository_identity,p.repository_identity) AS repository_identity,h.project_id,h.task_id
+FROM pending_publications h LEFT JOIN projects p ON p.id=h.project_id
+UNION ALL
+SELECT actor_key,json_extract(result_json,'$.target.project_id'),NULL
+FROM operation_receipts WHERE operation_kind='taskdeck_delivery_pending';
+
+CREATE VIEW delivery_blocked_attempts AS
+SELECT a.id AS attempt_id FROM attempts a JOIN tasks t ON t.id=a.task_id
+JOIN projects p ON p.id=t.project_id JOIN delivery_holds h
+ ON h.repository_identity=p.repository_identity OR h.task_id=t.id OR h.repository_identity IS NULL;
+
+CREATE VIEW checkout_mutations AS
+SELECT attempt_id FROM freeze_intents WHERE kind='candidate' AND state IN ('reserved','capturing','recovery_required')
+UNION ALL SELECT parent_attempt_id FROM rework_intents WHERE state IN ('materializing','recovery_required')
+UNION ALL SELECT new_attempt_id FROM rework_intents WHERE state IN ('materializing','recovery_required')
+UNION ALL SELECT w.attempt_id FROM workspace_setup_runs s JOIN workspaces w ON w.id=s.workspace_id
+ WHERE s.state='preparing'
+UNION ALL SELECT a.id FROM workspace_cleanup c JOIN attempts a ON a.task_id=c.task_id WHERE c.intent IS NOT NULL;
+
+CREATE VIEW blocked_checkout_actors AS
+SELECT attempt_id FROM delivery_blocked_attempts UNION ALL SELECT attempt_id FROM checkout_mutations;
 
 CREATE TRIGGER pending_publication_end BEFORE INSERT ON task_ends
 WHEN EXISTS(SELECT 1 FROM pending_publications WHERE task_id=NEW.task_id)
@@ -2700,12 +2759,12 @@ CREATE TRIGGER chat_delivery BEFORE INSERT ON operation_receipts
 WHEN NEW.operation_kind='taskdeck_delivery_pending'
  AND EXISTS(SELECT 1 FROM chat_project_leases WHERE repository_identity=NEW.actor_key
     OR project_id=json_extract(NEW.result_json,'$.target.project_id'))
-BEGIN SELECT RAISE(ABORT,'Close the chat in this folder before applying or undoing changes.'); END;
+BEGIN SELECT RAISE(ABORT,'Close the chat in this folder before publication or merge.'); END;
 CREATE TRIGGER chat_delivery_update BEFORE UPDATE OF actor_key,operation_kind,result_json ON operation_receipts
 WHEN NEW.operation_kind='taskdeck_delivery_pending'
  AND EXISTS(SELECT 1 FROM chat_project_leases WHERE repository_identity=NEW.actor_key
     OR project_id=json_extract(NEW.result_json,'$.target.project_id'))
-BEGIN SELECT RAISE(ABORT,'Close the chat in this folder before applying or undoing changes.'); END;
+BEGIN SELECT RAISE(ABORT,'Close the chat in this folder before publication or merge.'); END;
 CREATE TRIGGER chat_project_insert BEFORE INSERT ON projects
 WHEN EXISTS(SELECT 1 FROM chats c WHERE c.state!='closed' AND
  (c.repository_identity=NEW.repository_identity OR instr(c.folder||'/',NEW.repository_path||'/')=1
@@ -2738,7 +2797,7 @@ WHEN NEW.state IN ('reserved','launching','running','stopping','unknown')
  AND EXISTS(SELECT 1 FROM chat_blocked_attempts WHERE attempt_id=NEW.attempt_id)
 BEGIN SELECT RAISE(ABORT,'Close the chat before starting work in the Original folder.'); END;
 CREATE TRIGGER chat_readmit BEFORE UPDATE OF state,attempt_id ON claims
-WHEN NEW.state IN ('reserved','launching','running','unknown','stopping') AND (OLD.state!=NEW.state OR OLD.attempt_id!=NEW.attempt_id)
+WHEN NEW.state IN ('reserved','launching','running','stopping') AND (OLD.state!=NEW.state OR OLD.attempt_id!=NEW.attempt_id)
  AND EXISTS(SELECT 1 FROM chat_blocked_attempts WHERE attempt_id=NEW.attempt_id)
 BEGIN SELECT RAISE(ABORT,'Close the chat before continuing work in the Original folder.'); END;
 CREATE TRIGGER chat_launch BEFORE INSERT ON launch_permits
@@ -2752,6 +2811,51 @@ CREATE TRIGGER chat_resume BEFORE INSERT ON resume_invocations
 WHEN EXISTS(SELECT 1 FROM sessions s JOIN role_generations g ON g.id=s.role_generation_id
             JOIN chat_blocked_attempts b ON b.attempt_id=g.attempt_id WHERE s.id=NEW.session_id)
 BEGIN SELECT RAISE(ABORT,'Close the chat before resuming in the Original folder.'); END;
+CREATE TRIGGER delivery_surface BEFORE INSERT ON cmux_task_workspaces
+WHEN NEW.state IN ('opening','open') AND EXISTS(SELECT 1 FROM tasks t JOIN projects p ON p.id=t.project_id
+ JOIN delivery_holds h ON h.repository_identity=p.repository_identity OR h.repository_identity IS NULL WHERE t.id=NEW.task_id)
+BEGIN SELECT RAISE(ABORT,'Resolve the pending publication or merge before opening a terminal.'); END;
+CREATE TRIGGER delivery_launch BEFORE INSERT ON launch_permits
+WHEN NEW.state='issued' AND EXISTS(SELECT 1 FROM blocked_checkout_actors WHERE attempt_id=NEW.attempt_id)
+BEGIN SELECT RAISE(ABORT,'Resolve the pending publication or workspace operation before launching.'); END;
+CREATE TRIGGER delivery_session BEFORE INSERT ON sessions
+WHEN NEW.status NOT IN ('exited','launch_failed')
+ AND EXISTS(SELECT 1 FROM role_generations g JOIN blocked_checkout_actors b ON b.attempt_id=g.attempt_id
+ WHERE g.id=NEW.role_generation_id)
+BEGIN SELECT RAISE(ABORT,'Resolve the pending publication or workspace operation before launching.'); END;
+CREATE TRIGGER delivery_restart BEFORE UPDATE OF status,desired_running,transcript_epoch ON sessions
+WHEN ((NEW.status IN ('launch_reserved','running') AND NEW.status!=OLD.status)
+ OR NEW.desired_running>OLD.desired_running OR NEW.transcript_epoch IS NOT OLD.transcript_epoch)
+ AND EXISTS(SELECT 1 FROM role_generations g JOIN blocked_checkout_actors b ON b.attempt_id=g.attempt_id
+ WHERE g.id=NEW.role_generation_id)
+BEGIN SELECT RAISE(ABORT,'Resolve the pending publication or workspace operation before restarting.'); END;
+CREATE TRIGGER delivery_resume BEFORE INSERT ON resume_invocations
+WHEN EXISTS(SELECT 1 FROM sessions s JOIN role_generations g ON g.id=s.role_generation_id
+ JOIN blocked_checkout_actors b ON b.attempt_id=g.attempt_id WHERE s.id=NEW.session_id)
+BEGIN SELECT RAISE(ABORT,'Resolve the pending publication or workspace operation before resuming.'); END;
+CREATE TRIGGER delivery_check BEFORE INSERT ON check_runs
+WHEN NEW.status IN ('launch_reserved','running')
+ AND EXISTS(SELECT 1 FROM blocked_checkout_actors WHERE attempt_id=NEW.attempt_id)
+BEGIN SELECT RAISE(ABORT,'Resolve the pending publication or workspace operation before checking.'); END;
+CREATE TRIGGER delivery_check_restart BEFORE UPDATE OF status ON check_runs
+WHEN NEW.status IN ('launch_reserved','running') AND OLD.status!=NEW.status
+ AND EXISTS(SELECT 1 FROM blocked_checkout_actors WHERE attempt_id=NEW.attempt_id)
+BEGIN SELECT RAISE(ABORT,'Resolve the pending publication or workspace operation before checking.'); END;
+CREATE TRIGGER delivery_rework BEFORE INSERT ON rework_intents
+WHEN EXISTS(SELECT 1 FROM delivery_blocked_attempts WHERE attempt_id=NEW.parent_attempt_id)
+BEGIN SELECT RAISE(ABORT,'Resolve the pending publication or merge before requesting changes.'); END;
+CREATE TRIGGER delivery_materialize BEFORE UPDATE OF state ON rework_intents
+WHEN NEW.state='materializing' AND OLD.state!=NEW.state
+ AND EXISTS(SELECT 1 FROM delivery_blocked_attempts WHERE attempt_id=NEW.parent_attempt_id)
+BEGIN SELECT RAISE(ABORT,'Resolve the pending publication or merge before preparing changes.'); END;
+CREATE TRIGGER delivery_setup BEFORE INSERT ON workspace_setup_runs
+WHEN EXISTS(SELECT 1 FROM workspaces w JOIN delivery_blocked_attempts b ON b.attempt_id=w.attempt_id
+ WHERE w.id=NEW.workspace_id)
+BEGIN SELECT RAISE(ABORT,'Resolve the pending publication or merge before setup.'); END;
+CREATE TRIGGER delivery_freeze BEFORE INSERT ON freeze_intents
+WHEN EXISTS(SELECT 1 FROM delivery_blocked_attempts WHERE attempt_id=NEW.attempt_id)
+BEGIN SELECT RAISE(ABORT,'Resolve the pending publication or merge before review.'); END;
+
 CREATE TRIGGER chat_check BEFORE INSERT ON check_runs
 WHEN EXISTS(SELECT 1 FROM chat_blocked_attempts WHERE attempt_id=NEW.attempt_id)
 BEGIN SELECT RAISE(ABORT,'Close the chat before checking the Original folder.'); END;
@@ -2976,6 +3080,74 @@ BEGIN UPDATE state_revision SET revision = revision + 1; END;
 CREATE TRIGGER state_revision_workspace_setup_insert AFTER INSERT ON workspace_setup_runs
 BEGIN UPDATE state_revision SET revision=revision+1; END;
 CREATE TRIGGER state_revision_workspace_setup_update AFTER UPDATE ON workspace_setup_runs
+WHEN (OLD.workspace_id,OLD.state,OLD.inventory_json)
+  IS NOT (NEW.workspace_id,NEW.state,NEW.inventory_json)
+BEGIN UPDATE state_revision SET revision=revision+1; END;
+CREATE TRIGGER state_revision_workspace_setup_delete AFTER DELETE ON workspace_setup_runs
+BEGIN UPDATE state_revision SET revision=revision+1; END;
+
+CREATE TRIGGER state_revision_project_starting_branches_insert AFTER INSERT ON project_starting_branches
+BEGIN UPDATE state_revision SET revision=revision+1; END;
+CREATE TRIGGER state_revision_project_starting_branches_update AFTER UPDATE ON project_starting_branches
+WHEN (OLD.project_id,OLD.version,OLD.branch,OLD.checkout_json)
+  IS NOT (NEW.project_id,NEW.version,NEW.branch,NEW.checkout_json)
+BEGIN UPDATE state_revision SET revision=revision+1; END;
+CREATE TRIGGER state_revision_project_starting_branches_delete AFTER DELETE ON project_starting_branches
+BEGIN UPDATE state_revision SET revision=revision+1; END;
+
+CREATE TRIGGER state_revision_task_starting_branches_insert AFTER INSERT ON task_starting_branches
+BEGIN UPDATE state_revision SET revision=revision+1; END;
+CREATE TRIGGER state_revision_task_starting_branches_update AFTER UPDATE ON task_starting_branches
+WHEN (OLD.task_id,OLD.branch,OLD.selected_tip) IS NOT (NEW.task_id,NEW.branch,NEW.selected_tip)
+BEGIN UPDATE state_revision SET revision=revision+1; END;
+CREATE TRIGGER state_revision_task_starting_branches_delete AFTER DELETE ON task_starting_branches
+BEGIN UPDATE state_revision SET revision=revision+1; END;
+
+CREATE TRIGGER state_revision_task_workspace_plans_insert AFTER INSERT ON task_workspace_plans
+BEGIN UPDATE state_revision SET revision=revision+1; END;
+CREATE TRIGGER state_revision_task_workspace_plans_update AFTER UPDATE ON task_workspace_plans
+WHEN (OLD.task_id,OLD.branch,OLD.reviewed_base,OLD.review_json,OLD.explicit_review,OLD.reserved_base)
+  IS NOT (NEW.task_id,NEW.branch,NEW.reviewed_base,NEW.review_json,NEW.explicit_review,NEW.reserved_base)
+BEGIN UPDATE state_revision SET revision=revision+1; END;
+CREATE TRIGGER state_revision_task_workspace_plans_delete AFTER DELETE ON task_workspace_plans
+BEGIN UPDATE state_revision SET revision=revision+1; END;
+
+CREATE TRIGGER state_revision_task_branch_owners_insert AFTER INSERT ON task_branch_owners
+BEGIN UPDATE state_revision SET revision=revision+1; END;
+CREATE TRIGGER state_revision_task_branch_owners_update AFTER UPDATE ON task_branch_owners
+WHEN (OLD.attempt_id,OLD.task_id,OLD.workspace_id,OLD.parent,OLD.branch,OLD.head,OLD.generation,OLD.state)
+  IS NOT (NEW.attempt_id,NEW.task_id,NEW.workspace_id,NEW.parent,NEW.branch,NEW.head,NEW.generation,NEW.state)
+BEGIN UPDATE state_revision SET revision=revision+1; END;
+CREATE TRIGGER state_revision_task_branch_owners_delete AFTER DELETE ON task_branch_owners
+BEGIN UPDATE state_revision SET revision=revision+1; END;
+
+CREATE TRIGGER state_revision_local_review_rounds_insert AFTER INSERT ON local_review_rounds
+BEGIN UPDATE state_revision SET revision=revision+1; END;
+CREATE TRIGGER state_revision_local_review_rounds_update AFTER UPDATE ON local_review_rounds
+WHEN (OLD.freeze_id,OLD.attempt_id,OLD.draft_id,OLD.draft_json,OLD.parent,OLD.proof,OLD.snapshot_id,
+      OLD.candidate_hash,OLD.commit_oid,OLD.tree,OLD.subject,OLD.changed,OLD.resume_id,OLD.resume_version)
+  IS NOT (NEW.freeze_id,NEW.attempt_id,NEW.draft_id,NEW.draft_json,NEW.parent,NEW.proof,NEW.snapshot_id,
+          NEW.candidate_hash,NEW.commit_oid,NEW.tree,NEW.subject,NEW.changed,NEW.resume_id,NEW.resume_version)
+BEGIN UPDATE state_revision SET revision=revision+1; END;
+CREATE TRIGGER state_revision_local_review_rounds_delete AFTER DELETE ON local_review_rounds
+BEGIN UPDATE state_revision SET revision=revision+1; END;
+
+-- Both generations and the baseline fingerprint contribute to parked claim proof.
+CREATE TRIGGER state_revision_delivery_workspaces_insert AFTER INSERT ON delivery_workspaces
+BEGIN UPDATE state_revision SET revision=revision+1; END;
+CREATE TRIGGER state_revision_delivery_workspaces_update AFTER UPDATE ON delivery_workspaces
+WHEN (OLD.workspace_id,OLD.generation) IS NOT (NEW.workspace_id,NEW.generation)
+BEGIN UPDATE state_revision SET revision=revision+1; END;
+CREATE TRIGGER state_revision_delivery_workspaces_delete AFTER DELETE ON delivery_workspaces
+BEGIN UPDATE state_revision SET revision=revision+1; END;
+
+CREATE TRIGGER state_revision_cleanup_baselines_insert AFTER INSERT ON cleanup_baselines
+BEGIN UPDATE state_revision SET revision=revision+1; END;
+CREATE TRIGGER state_revision_cleanup_baselines_update AFTER UPDATE ON cleanup_baselines
+WHEN (OLD.attempt_id,OLD.snapshot_id,OLD.fingerprint)
+  IS NOT (NEW.attempt_id,NEW.snapshot_id,NEW.fingerprint)
+BEGIN UPDATE state_revision SET revision=revision+1; END;
+CREATE TRIGGER state_revision_cleanup_baselines_delete AFTER DELETE ON cleanup_baselines
 BEGIN UPDATE state_revision SET revision=revision+1; END;
 
 -- A task edit cannot turn an outstanding one-task Start into automatic queue authority.
@@ -3063,16 +3235,194 @@ BEGIN UPDATE state_revision SET revision = revision + 1; END;
 CREATE TRIGGER state_revision_claims_delete AFTER DELETE ON claims
 BEGIN UPDATE state_revision SET revision = revision + 1; END;
 
-CREATE TRIGGER claims_task_admission BEFORE INSERT ON claims
-WHEN NEW.state IN ('reserved','launching','running','unknown','stopping')
- AND (SELECT COUNT(*) FROM claims WHERE state IN ('reserved','launching','running','unknown','stopping'))>=2
-BEGIN SELECT RAISE(ABORT,'global active-work limit reached'); END;
+CREATE TABLE task_capacity (
+    singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+    version INTEGER NOT NULL,
+    global_limit INTEGER NOT NULL CHECK(global_limit IN (1,2,3,4))
+);
+INSERT INTO task_capacity VALUES(1,1,2);
+CREATE TABLE project_capacity (
+    project_id TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
+    task_limit INTEGER NOT NULL CHECK(task_limit IN (1,2,3,4))
+);
 
-CREATE TRIGGER claims_task_readmission BEFORE UPDATE OF state ON claims
-WHEN NEW.state IN ('reserved','launching','running','unknown','stopping')
- AND OLD.state NOT IN ('reserved','launching','running','unknown','stopping')
- AND (SELECT COUNT(*) FROM claims WHERE state IN ('reserved','launching','running','unknown','stopping'))>=2
-BEGIN SELECT RAISE(ABORT,'global active-work limit reached'); END;
+CREATE TABLE provider_capacity (
+    provider TEXT PRIMARY KEY NOT NULL CHECK(provider IN ('codex','claude','agy')),
+    session_limit INTEGER NOT NULL CHECK(session_limit IN (1,2,3,4)),
+    manager_limit INTEGER NOT NULL CHECK(manager_limit IN (0,1,2,3) AND manager_limit<session_limit)
+);
+INSERT INTO provider_capacity VALUES ('codex',2,1),('claude',2,1),('agy',2,1);
+
+CREATE VIEW occupied_sessions AS
+SELECT s.id AS session_id,NULL AS permit_id,s.provider,g.role,g.attempt_id
+FROM sessions s LEFT JOIN role_generations g ON g.id=s.role_generation_id
+WHERE s.status IN ('launch_reserved','running','interrupt_requested','recovery_required')
+UNION ALL
+SELECT NULL,l.id,json_extract(CASE WHEN l.switch_intent_id IS NULL THEN r.config_json
+                                  ELSE i.config_json END,'$.provider'),l.role,l.attempt_id
+FROM launch_permits l JOIN attempts a ON a.id=l.attempt_id
+LEFT JOIN role_settings r ON r.task_id=a.task_id AND r.role=l.role AND r.revision=l.settings_revision
+LEFT JOIN switch_intents i ON i.id=l.switch_intent_id
+WHERE l.state='issued';
+
+-- Only the host records a generation after verifying settled process evidence.
+CREATE VIEW parkable_claims AS
+SELECT c.id,c.task_id,c.attempt_id,o.generation,
+       json_array(o.generation,d.generation,o.head,s.snapshot_id,s.candidate_hash) AS proof
+FROM claims c
+JOIN tasks t ON t.id=c.task_id JOIN projects p ON p.id=t.project_id
+JOIN attempts a ON a.id=c.attempt_id AND a.task_id=t.id
+JOIN task_branch_owners o ON o.attempt_id=a.id AND o.task_id=t.id AND o.state='owned'
+JOIN workspaces w ON w.id=o.workspace_id AND w.attempt_id=a.id AND w.state='ready'
+JOIN delivery_workspaces d ON d.workspace_id=w.id
+JOIN sealed_local_candidates s ON s.attempt_id=a.id AND s.candidate_hash=a.candidate_hash
+WHERE c.state='running' AND w.repository_identity=c.repository_identity AND p.repository_identity=w.repository_identity
+ AND w.path!=p.repository_path AND json_extract(CASE WHEN json_valid(w.policy_json) THEN w.policy_json END,'$.workspace_ownership')='owned_worktree'
+ AND length(d.generation)=64 AND length(o.generation)>0 AND length(s.candidate_hash)=64
+ AND json_extract(CASE WHEN json_valid(w.policy_json) THEN w.policy_json END,'$.workspace_mode')='isolated_worktree'
+ AND EXISTS(SELECT 1 FROM role_generations g WHERE g.attempt_id=a.id)
+ AND (c.separate_workspace IS NULL OR c.separate_workspace=w.id)
+ AND ((t.lifecycle='awaiting_review' AND a.status='running' AND a.phase IN ('awaiting_human','awaiting_human_review')) OR
+      (t.lifecycle='in_progress' AND a.status='rework_staging' AND c.parked_generation IS NOT NULL
+       AND EXISTS(SELECT 1 FROM rework_intents i JOIN attempts child ON child.id=i.new_attempt_id
+         WHERE i.parent_attempt_id=a.id AND i.state IN ('reserved','paused')
+           AND child.task_id=t.id AND ((i.state='reserved' AND child.status='materialization_pending')
+             OR (i.state='paused' AND child.status='held')))) OR
+      (t.lifecycle='done' AND a.status='done' AND a.human_acceptance_at IS NOT NULL AND EXISTS(
+        SELECT 1 FROM snapshots v WHERE v.id=a.accepted_snapshot_id AND v.complete=1 AND v.attempt_id=a.id
+          AND v.workspace_id=w.id AND v.candidate_head=o.head AND v.manifest_hash=s.candidate_hash)))
+ AND NOT EXISTS(SELECT 1 FROM task_ends WHERE task_id=t.id)
+ AND NOT EXISTS(SELECT 1 FROM cmux_task_workspaces WHERE task_id=t.id AND state IN ('opening','open','unknown'))
+ AND NOT EXISTS(SELECT 1 FROM recovery_records WHERE attempt_id=a.id AND state='attention_required')
+ AND NOT EXISTS(SELECT 1 FROM launch_permits WHERE attempt_id=a.id AND state='issued')
+ AND NOT EXISTS(SELECT 1 FROM review_requests WHERE attempt_id=a.id
+     AND delivery_state IN ('reserved','launching','delivered','ambiguous'))
+ AND NOT EXISTS(SELECT 1 FROM freeze_intents WHERE attempt_id=a.id
+     AND state IN ('reserved','capturing','recovery_required'))
+ AND NOT EXISTS(SELECT 1 FROM workspace_setup_runs WHERE workspace_id=w.id AND state='preparing')
+ AND NOT EXISTS(SELECT 1 FROM role_generations g WHERE g.attempt_id=a.id AND
+    (g.status NOT IN ('exited','launch_failed','replaced','revoked') OR NOT EXISTS(
+      SELECT 1 FROM sessions x WHERE x.role_generation_id=g.id)))
+ AND NOT EXISTS(SELECT 1 FROM sessions x JOIN role_generations g ON g.id=x.role_generation_id
+    WHERE g.attempt_id=a.id AND (x.desired_running!=0 OR x.status NOT IN ('exited','launch_failed')
+      OR NOT json_valid(x.exit_json)
+      OR coalesce(json_extract(CASE WHEN json_valid(x.exit_json) THEN x.exit_json END,'$.capture_incomplete'),0)!=0
+      OR coalesce(json_extract(CASE WHEN json_valid(x.exit_json) THEN x.exit_json END,'$.descendants_remained_after_kill'),0)!=0
+      OR (x.status='launch_failed' AND (x.launch_state!='failed' OR x.process_identity_json IS NOT NULL
+        OR json_extract(CASE WHEN json_valid(x.exit_json) THEN x.exit_json END,'$.delivery') IS NOT 'proven_nondelivery'))
+      OR (x.status='exited' AND (x.capture_state!='complete' OR x.capture_error IS NOT NULL
+        OR json_extract(CASE WHEN json_valid(x.exit_json) THEN x.exit_json END,'$.process_group_quiescent') IS NOT 1
+        OR x.launch_state!='finished' OR x.recovery_anchor_json IS NULL OR x.process_identity_json IS NULL
+        OR NOT EXISTS(SELECT 1 FROM session_processes sp WHERE sp.session_id=x.id)))
+      OR EXISTS(SELECT 1 FROM resume_invocations i WHERE i.session_id=x.id AND i.state NOT IN ('exited','proven_nondelivery'))))
+ AND NOT EXISTS(SELECT 1 FROM check_runs WHERE attempt_id=a.id AND
+    (finished_at IS NULL OR status IN ('launch_reserved','running','launch_ambiguous','recovery_required')
+     OR (launch_state!='proven_nondelivery' AND (launch_state!='finished' OR recovery_anchor_json IS NULL
+       OR json_extract(CASE WHEN json_valid(evidence_json) THEN evidence_json END,'$.capture_incomplete') IS NOT 0
+       OR json_extract(CASE WHEN json_valid(evidence_json) THEN evidence_json END,'$.descendants_remained_after_kill') IS NOT 0
+       OR json_extract(CASE WHEN json_valid(evidence_json) THEN evidence_json END,'$.observed_stop.members_quiet') IS NOT 1
+       OR NOT EXISTS(SELECT 1 FROM check_processes cp WHERE cp.check_id=check_runs.id)))));
+
+CREATE VIEW parked_claims AS
+SELECT p.* FROM parkable_claims p JOIN claims c ON c.id=p.id AND c.parked_generation=p.proof;
+CREATE VIEW occupied_claims AS
+SELECT c.* FROM claims c WHERE c.state IN ('reserved','launching','running','unknown','stopping')
+ AND NOT EXISTS(SELECT 1 FROM parked_claims p WHERE p.id=c.id);
+
+CREATE VIEW task_place_waits AS
+SELECT t.id AS task_id,CASE
+ WHEN (SELECT count(*) FROM occupied_claims)>=limits.global_limit THEN 'global active-work limit reached'
+ WHEN (SELECT count(*) FROM occupied_claims c JOIN tasks other ON other.id=c.task_id
+       WHERE other.project_id=t.project_id)>=coalesce(pc.task_limit,2) THEN 'project active-work limit reached'
+ WHEN EXISTS(SELECT 1 FROM occupied_claims c LEFT JOIN workspaces w ON w.attempt_id=c.attempt_id
+       WHERE c.repository_identity=p.repository_identity AND
+        (coalesce(s.allow_parallel,0)=0 OR c.state!='running' OR w.state IS NOT 'ready'
+         OR w.repository_identity IS NOT p.repository_identity
+         OR (c.separate_workspace IS NULL AND w.path!=p.repository_path)))
+      THEN 'Wait for Run alone or active repository work to finish.'
+ WHEN s.workspace_mode='main_checkout' AND EXISTS(SELECT 1 FROM claims c
+       WHERE c.repository_identity=p.repository_identity AND c.state='running')
+      THEN 'A retained workspace still owns this repository.'
+ END AS reason
+FROM tasks t JOIN projects p ON p.id=t.project_id CROSS JOIN task_capacity limits
+LEFT JOIN project_capacity pc ON pc.project_id=t.project_id
+LEFT JOIN task_workflow_selections s ON s.task_id=t.id;
+
+CREATE TRIGGER claims_task_admission BEFORE INSERT ON claims
+BEGIN
+ SELECT RAISE(ABORT,'new claims need admission') WHERE NEW.parked_generation IS NOT NULL;
+ SELECT RAISE(ABORT,'global active-work limit reached') WHERE NEW.state IN ('reserved','launching','running','unknown','stopping')
+ AND (SELECT count(*) FROM occupied_claims)>=(SELECT global_limit FROM task_capacity);
+ SELECT RAISE(ABORT,'project capacity or Run alone conflict') WHERE NEW.state IN ('reserved','launching','running','unknown','stopping')
+ AND EXISTS(SELECT 1 FROM task_place_waits WHERE task_id=NEW.task_id AND reason IS NOT NULL);
+END;
+
+CREATE TRIGGER claims_task_readmission BEFORE UPDATE OF state,parked_generation,attempt_id ON claims
+WHEN NEW.state IN ('reserved','launching','running','stopping')
+ AND (OLD.state NOT IN ('reserved','launching','running','unknown','stopping')
+      OR (OLD.parked_generation IS NOT NULL AND (NEW.parked_generation IS NULL OR NEW.attempt_id!=OLD.attempt_id
+          OR NEW.state!=OLD.state) AND EXISTS(SELECT 1 FROM parked_claims WHERE id=OLD.id)))
+BEGIN
+ SELECT RAISE(ABORT,'Resolve the pending publication or merge first.')
+ WHERE NEW.state!='stopping' AND EXISTS(SELECT 1 FROM delivery_holds
+   WHERE repository_identity=NEW.repository_identity OR repository_identity IS NULL);
+ SELECT RAISE(ABORT,'global active-work limit reached')
+ WHERE (SELECT count(*) FROM occupied_claims)>=(SELECT global_limit FROM task_capacity);
+ SELECT RAISE(ABORT,'a separate workspace is still active')
+ WHERE NEW.separate_workspace IS NULL AND EXISTS(
+    SELECT 1 FROM occupied_claims WHERE repository_identity=NEW.repository_identity);
+ SELECT RAISE(ABORT,'project capacity or Run alone conflict')
+ WHERE EXISTS(SELECT 1 FROM task_place_waits WHERE task_id=NEW.task_id AND reason IS NOT NULL);
+END;
+
+CREATE TRIGGER park_verified_generation BEFORE UPDATE OF parked_generation ON claims
+WHEN NEW.parked_generation IS NOT NULL AND NOT EXISTS(
+ SELECT 1 FROM parkable_claims WHERE id=OLD.id AND proof=NEW.parked_generation)
+BEGIN SELECT RAISE(ABORT,'workspace cannot park'); END;
+CREATE TRIGGER clear_task_parking AFTER UPDATE OF state ON claims
+WHEN NEW.state!='running' AND NEW.parked_generation IS NOT NULL
+BEGIN UPDATE claims SET parked_generation=NULL WHERE id=NEW.id; END;
+CREATE TRIGGER place_revision AFTER UPDATE OF parked_generation ON claims
+WHEN OLD.parked_generation IS NOT NEW.parked_generation
+BEGIN UPDATE state_revision SET revision=revision+1; END;
+
+-- Reacquire in the same transaction, before a new actor can invalidate exit evidence.
+CREATE TRIGGER place_launch BEFORE INSERT ON launch_permits WHEN NEW.state='issued'
+BEGIN UPDATE claims SET parked_generation=NULL WHERE attempt_id=NEW.attempt_id AND parked_generation IS NOT NULL; END;
+CREATE TRIGGER place_review BEFORE INSERT ON review_requests WHEN NEW.delivery_state='reserved'
+BEGIN UPDATE claims SET parked_generation=NULL WHERE attempt_id=NEW.attempt_id AND parked_generation IS NOT NULL; END;
+CREATE TRIGGER place_new_session BEFORE INSERT ON sessions WHEN NEW.status IN ('launch_reserved','running')
+BEGIN
+ UPDATE claims SET parked_generation=NULL WHERE parked_generation IS NOT NULL AND attempt_id IN
+ (SELECT attempt_id FROM role_generations WHERE id=NEW.role_generation_id);
+END;
+CREATE TRIGGER place_role BEFORE INSERT ON role_generations
+WHEN NEW.status IN ('launch_reserved','running')
+BEGIN UPDATE claims SET parked_generation=NULL WHERE attempt_id=NEW.attempt_id AND parked_generation IS NOT NULL; END;
+CREATE TRIGGER place_replacement BEFORE UPDATE OF status ON role_generations
+WHEN NEW.status IN ('launch_reserved','running') AND OLD.status!=NEW.status
+BEGIN UPDATE claims SET parked_generation=NULL WHERE attempt_id=NEW.attempt_id AND parked_generation IS NOT NULL; END;
+CREATE TRIGGER place_resume BEFORE INSERT ON resume_invocations
+BEGIN
+ UPDATE claims SET parked_generation=NULL WHERE parked_generation IS NOT NULL AND attempt_id IN
+ (SELECT g.attempt_id FROM role_generations g JOIN sessions s ON s.role_generation_id=g.id WHERE s.id=NEW.session_id);
+END;
+CREATE TRIGGER place_session BEFORE UPDATE OF status,desired_running,transcript_epoch ON sessions
+WHEN (NEW.status IN ('launch_reserved','running') AND NEW.status!=OLD.status)
+ OR NEW.desired_running>OLD.desired_running OR NEW.transcript_epoch IS NOT OLD.transcript_epoch
+BEGIN
+ UPDATE claims SET parked_generation=NULL WHERE parked_generation IS NOT NULL AND attempt_id IN
+ (SELECT attempt_id FROM role_generations WHERE id=NEW.role_generation_id);
+END;
+CREATE TRIGGER place_check BEFORE INSERT ON check_runs WHEN NEW.status IN ('launch_reserved','running')
+BEGIN UPDATE claims SET parked_generation=NULL WHERE attempt_id=NEW.attempt_id AND parked_generation IS NOT NULL; END;
+CREATE TRIGGER place_check_restart BEFORE UPDATE OF status ON check_runs
+WHEN NEW.status IN ('launch_reserved','running') AND OLD.status!=NEW.status
+BEGIN UPDATE claims SET parked_generation=NULL WHERE attempt_id=NEW.attempt_id AND parked_generation IS NOT NULL; END;
+CREATE TRIGGER place_continue BEFORE UPDATE OF lifecycle ON tasks
+WHEN OLD.lifecycle IN ('awaiting_review','done') AND NEW.lifecycle='in_progress'
+ AND NOT EXISTS(SELECT 1 FROM attempts WHERE task_id=NEW.id AND status='materialization_pending')
+BEGIN UPDATE claims SET parked_generation=NULL WHERE task_id=NEW.id AND parked_generation IS NOT NULL; END;
 
 CREATE TRIGGER state_revision_claims_update AFTER UPDATE ON claims
 WHEN (OLD.id,OLD.task_id,OLD.attempt_id,OLD.repository_identity,
@@ -3114,8 +3464,15 @@ END;
 
 CREATE TRIGGER primary_workspace_admission BEFORE INSERT ON claims
 WHEN NEW.separate_workspace IS NULL AND NEW.state IN ('reserved','launching','running','unknown','stopping')
-AND EXISTS (SELECT 1 FROM claims WHERE repository_identity=NEW.repository_identity
-            AND separate_workspace IS NOT NULL AND state IN ('reserved','launching','running','unknown','stopping'))
+AND (EXISTS (SELECT 1 FROM occupied_claims WHERE repository_identity=NEW.repository_identity)
+ OR EXISTS(SELECT 1 FROM claims c JOIN parked_claims parked ON parked.id=c.id
+   WHERE c.repository_identity=NEW.repository_identity AND (c.task_id=NEW.task_id OR NOT EXISTS(
+     SELECT 1 FROM workspaces w JOIN task_branch_owners o ON o.workspace_id=w.id
+     JOIN tasks t ON t.id=o.task_id JOIN projects p ON p.id=t.project_id
+     WHERE w.attempt_id=NEW.attempt_id AND o.attempt_id=w.attempt_id AND t.id=NEW.task_id
+       AND w.repository_identity=NEW.repository_identity AND w.state='reserved' AND o.state='reserved'
+       AND w.path!=p.repository_path AND w.path!=(SELECT path FROM workspaces WHERE attempt_id=c.attempt_id)
+       AND json_extract(w.policy_json,'$.workspace_ownership')='owned_worktree'))))
 BEGIN SELECT RAISE(ABORT,'a separate workspace is still active'); END;
 
 -- The reservation stays on the task's selected commit. Only the new worktree starts
@@ -3135,7 +3492,7 @@ JOIN workspaces parent ON parent.attempt_id=previous.id AND parent.state='ready'
 JOIN workspaces w ON w.attempt_id=a.id
 JOIN snapshots source ON source.id=ri.snapshot_id AND source.attempt_id=previous.id
 LEFT JOIN task_workspace_plans plan ON plan.task_id=t.id
-WHERE previous.status='rework_staging' AND a.status='materialization_pending'
+WHERE previous.status='rework_staging' AND a.status='materialization_pending' AND c.parked_generation IS NULL
   AND c.repository_identity=p.repository_identity AND parent.repository_identity=c.repository_identity
   AND w.repository_identity=c.repository_identity AND (c.separate_workspace IS NULL OR c.separate_workspace=parent.id)
   AND parent.base_revision=previous.base_revision AND a.base_revision=previous.base_revision
@@ -3188,21 +3545,21 @@ WHEN ((NEW.separate_workspace IS NOT NULL OR OLD.separate_workspace IS NOT NULL)
                                    WHERE other.path=w.path AND c.state IN ('reserved','launching','running','unknown','stopping'))
                ))))
   OR (OLD.state NOT IN ('reserved','launching','running','unknown','stopping')
-      AND NEW.state IN ('reserved','launching','running','unknown','stopping')
+      AND NEW.state IN ('reserved','launching','running','stopping')
       AND (NEW.separate_workspace IS NOT NULL OR EXISTS (
-          SELECT 1 FROM claims WHERE repository_identity=NEW.repository_identity
+          SELECT 1 FROM occupied_claims WHERE repository_identity=NEW.repository_identity
           AND separate_workspace IS NOT NULL AND state IN ('reserved','launching','running','unknown','stopping'))))
 BEGIN SELECT RAISE(ABORT,'workspace reservations cannot be reassigned'); END;
 
 CREATE TRIGGER delivery_claim BEFORE INSERT ON claims
-WHEN NEW.state IN ('reserved','launching','running','unknown','stopping')
- AND EXISTS(SELECT 1 FROM operation_receipts WHERE actor_key=NEW.repository_identity AND operation_kind='taskdeck_delivery_pending')
-BEGIN SELECT RAISE(ABORT,'finish applying or undoing the saved result first'); END;
+WHEN NEW.state IN ('reserved','launching','running')
+ AND EXISTS(SELECT 1 FROM delivery_holds WHERE repository_identity=NEW.repository_identity OR repository_identity IS NULL)
+BEGIN SELECT RAISE(ABORT,'Resolve the pending publication or merge first.'); END;
 
-CREATE TRIGGER delivery_claim_resume BEFORE UPDATE OF state,repository_identity ON claims
-WHEN NEW.state IN ('reserved','launching','running','unknown','stopping')
- AND EXISTS(SELECT 1 FROM operation_receipts WHERE actor_key=NEW.repository_identity AND operation_kind='taskdeck_delivery_pending')
-BEGIN SELECT RAISE(ABORT,'finish applying or undoing the saved result first'); END;
+CREATE TRIGGER delivery_claim_resume BEFORE UPDATE OF state,repository_identity,attempt_id ON claims
+WHEN NEW.state IN ('reserved','launching','running')
+ AND EXISTS(SELECT 1 FROM delivery_holds WHERE repository_identity=NEW.repository_identity OR repository_identity IS NULL)
+BEGIN SELECT RAISE(ABORT,'Resolve the pending publication or merge first.'); END;
 
 CREATE TRIGGER state_revision_workspaces_insert AFTER INSERT ON workspaces
 BEGIN UPDATE state_revision SET revision = revision + 1; END;

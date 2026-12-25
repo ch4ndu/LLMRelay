@@ -49,6 +49,114 @@ pub(crate) fn observed_hooks(repo: &RepositoryInfo) -> Result<BTreeMap<String, S
 const HOLD:&str="The local review commit cannot be verified. Keep this worktree and check its recovery details.";
 const MARKER: &str = "agentpane-review";
 const SUBJECT: &str = "Record task changes for review";
+pub(super) const INPUT_SUBJECT: &str = "Record selected edits for task input";
+
+// Approval predicts the object in a private index. Only a reserved attempt can import it.
+pub(crate) fn input_commit(
+    repo: &RepositoryInfo,
+    storage: &Path,
+    policy: &str,
+    selection: &workspace::overlay::Selection,
+    time: i64,
+    approved: Option<&workspace::overlay::Input>,
+    recheck: impl Fn() -> Result<()>,
+) -> Result<workspace::overlay::Input> {
+    use std::os::unix::fs::DirBuilderExt;
+    let git = git::Git::inspect(repo, storage, None)?;
+    ensure!(Policy::inspect(&git)?.key()? == policy && git.hooks.is_empty(),
+        "Selected input needs unchanged Git settings and no local commit hooks. Use a committed start instead.");
+    let root = storage.join(format!("input-{}", Uuid::new_v4()));
+    ensure!(
+        storage.canonicalize()? == storage && !storage.starts_with(&repo.root),
+        "Check private input storage."
+    );
+    fs::DirBuilder::new().mode(0o700).create(&root)?;
+    let _scratch = Scratch(root.clone());
+    let paths = selection
+        .versions
+        .iter()
+        .map(|v| v.edit.path.as_str())
+        .collect::<Vec<_>>();
+    ensure!(
+        !paths.is_empty() && paths.len() == selection.contents.len(),
+        "Missing selected versions."
+    );
+    git.base(repo, &root, &paths, &setup::Exclusions::default(), false)?;
+    for (v, bytes) in selection.versions.iter().zip(&selection.contents) {
+        let path = &v.edit.path;
+        if let Some(mode) = &v.mode {
+            ensure!(
+                matches!(mode.as_str(), "100644" | "100755") && digest(bytes) == v.digest,
+                "The selected version changed."
+            );
+            let hash = git::output(
+                git.private_git(&root)?
+                    .args(["hash-object", "-w", "--stdin"]),
+                storage,
+                bytes,
+                128,
+            )?;
+            let blob = std::str::from_utf8(&hash)?.trim_end();
+            ensure!(oid(blob), "Unknown input blob.");
+            git.run(
+                &root,
+                &["update-index", "--add", "--cacheinfo", mode, blob, path],
+            )?;
+        } else {
+            git.run(&root, &["update-index", "--force-remove", "--", path])?;
+        }
+    }
+    let tree = git.tree(&root)?;
+    let rows = git.run(&root, &["ls-tree", "-rltz", &tree, "--"])?;
+    reservation::tree_inventory(&rows, &BTreeSet::new())?;
+    let changed = git.run(
+        &root,
+        &[
+            "diff-tree",
+            "-r",
+            "-z",
+            "--no-renames",
+            "--name-only",
+            "--no-commit-id",
+            &repo.head,
+            &tree,
+            "--",
+        ],
+    )?;
+    let mut remaining = paths.iter().copied().collect::<BTreeSet<_>>();
+    ensure!(
+        remaining.len() == paths.len()
+            && std::str::from_utf8(&changed)?
+                .split_terminator('\0')
+                .all(|path| remaining.remove(path))
+            && remaining.is_empty(),
+        "Review the exact selected paths. No other files can be included."
+    );
+    let commit = git.expected_commit(&root, &tree, &repo.head, INPUT_SUBJECT, time)?;
+    let input = workspace::overlay::Input {
+        parent: repo.head.clone(),
+        commit,
+        tree,
+        time,
+        files: selection.versions.clone(),
+    };
+    if let Some(expected) = approved {
+        ensure!(
+            expected == &input,
+            "The reviewed input changed. Review the workspace again."
+        );
+        recheck()?;
+        ensure!(
+            git.commit(&root, &input.tree, &repo.head, INPUT_SUBJECT, time)? == input.commit,
+            "The local input commit differs from approval."
+        );
+        let _write = snapshot::comparison::delivery::repository_lock(&repo.common_directory)?;
+        recheck()?;
+        git.import(&root, repo, &input.tree, &input.commit)?;
+        git.verify_local(repo, &root, &input.commit, &input.tree, &repo.head)?;
+    }
+    Ok(input)
+}
 
 #[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 enum Phase {
@@ -228,6 +336,7 @@ impl Record {
         let owner = {
             let reader = store.independent_reader()?;
             let db = reader.lock()?;
+            super::require_local_write(&db, &self.attempt)?;
             ensure!(db.query_row("SELECT EXISTS(SELECT 1 FROM local_review_rounds r
                 JOIN freeze_intents f ON f.id=r.freeze_id AND f.state='capturing'
                 JOIN attempts a ON a.id=f.attempt_id AND a.id=r.attempt_id
@@ -609,6 +718,8 @@ impl Record {
         if self.commit != self.parent {
             git.verify_commit(root, &self.commit, &self.tree, &self.parent, &self.subject)?;
         }
+        let _write = snapshot::comparison::delivery::repository_lock(&owner.repo.common_directory)?;
+        super::require_local_write(&*reader.lock()?, &self.attempt)?;
         if matches!(self.phase, Phase::Created | Phase::Importing) {
             let (live, _) = self.guard(store, manifest, scratch)?;
             ensure!(live.head == self.parent, HOLD);
@@ -932,6 +1043,7 @@ pub(crate) fn complete(
           AND o.state='owned' AND o.head=s.candidate_head AND o.head=local_review_rounds.commit_oid
           AND s.manifest_hash=?2 AND s.workspace_hash=?2)",
         params![snapshot,hash,freeze,attempt])?==1,HOLD);
+    workspace::cleanup::remember_candidate(db, attempt, snapshot, &admin_for(db, attempt)?)?;
     Ok(Some(record.index_matches_base))
 }
 
@@ -1277,6 +1389,19 @@ pub(crate) fn read(store: &Store, artifacts: &Path, input: Query) -> Result<Valu
     view["base"] = json!(base);
     let has_rounds = !rounds.is_empty();
     view["rounds"] = Value::Array(rounds);
+    if let Some(reason) = db
+        .query_row(
+            "SELECT reason FROM workspace_cleanup WHERE task_id=?1 AND intent IS NOT NULL",
+            [task],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?
+    {
+        view["head"] = json!(head);
+        view["state"] = json!("local");
+        view["reason"] = json!(reason);
+        return Ok(view);
+    }
     let pending_record = match pending(&db, task, version) {
         Ok(record) => record,
         Err(_) => {

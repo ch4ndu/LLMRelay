@@ -16,7 +16,7 @@ struct ProjectInspection {
     var summary: String {
         let revision = (branch ?? "No branch selected") + " · " + commit.prefix(10)
         switch dirty {
-        case .bool(true): return revision + " · Local edits stay out of the copy."
+        case .bool(true): return revision + " · Local edits stay out unless selected in Workspace setup."
         case .bool(false): return revision + " · No local changes."
         default: return revision + " · Local edits weren’t checked."
         }

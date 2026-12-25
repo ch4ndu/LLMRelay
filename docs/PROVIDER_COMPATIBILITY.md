@@ -14,12 +14,12 @@ Neither local check publishes a signed compatibility update.
 
 ## Separate chat on macOS
 
-Chat supports the verified build of Claude Code 2.1.357 with Opus 5.6
-High on Apple silicon Macs. The CLI handles sign-in. AgentPane checks the live
+Chat supports the verified Apple silicon builds of Claude Code 2.1.357
+and 2.1.358 with Opus 5.6 High. AgentPane matches each build to its
+own executable digest. The CLI handles sign-in. AgentPane checks the live
 conversation, then validates the model and empty tool list on each
-turn. It ignores account details. A different build needs its own
-[check](FOCUS_QUEUE_EXECUTION.md#findings-from-the-disposable-checks).
-Task roles have separate requirements.
+turn. It ignores account details. Each new build needs a separate
+Chat check. Task roles have their own requirements.
 
 Codex 0.180.0 and Antigravity 1.6.3 could redraw a terminal. The checks
 didn't establish the same restrictions for child processes. Those

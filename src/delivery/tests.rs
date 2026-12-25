@@ -46,6 +46,17 @@ fn constrained_delivery_requires_fresh_explicit_steps() -> Result<()> {
 }
 
 #[test]
+fn selected_versions_require_remote_equivalence_and_explicit_publication() -> Result<()> {
+    accepted_delivery("input")
+}
+
+#[test]
+fn cleanup_discard_and_merged_history_survive_restore() -> Result<()> {
+    accepted_delivery("discard")?;
+    accepted_delivery("cleanup")
+}
+
+#[test]
 fn local_review_stops_on_hook_edits() -> Result<()> {
     accepted_delivery("round-hook")
 }
@@ -56,7 +67,9 @@ fn required_signing_holds_before_task_setup() -> Result<()> {
 }
 
 fn accepted_delivery(case: &str) -> Result<()> {
-    let named = matches!(case, "round" | "round-hook" | "portable");
+    let cleanup = matches!(case, "discard" | "cleanup");
+    let selected = case == "input";
+    let named = cleanup || selected || matches!(case, "round" | "round-hook" | "portable");
     let with_hook = matches!(case, "hook" | "round-hook");
     let temp = std::env::temp_dir().join(format!("agentpane-b1-{}", Uuid::new_v4()));
     fs::create_dir(&temp)?;
@@ -72,7 +85,7 @@ fn accepted_delivery(case: &str) -> Result<()> {
         std::env::current_exe()?,
     )?;
     let store = &app.store;
-    let before_task = if case == "round" {
+    let before_task = if case == "round" || selected {
         let backup = crate::database::backup(&paths, Some(&temp.join("backups")))?;
         Some(PathBuf::from(
             backup["backup"].as_str().context("Missing backup")?,
@@ -117,7 +130,7 @@ wait "$!"
         reference.display()
     );
     fs::write(source.join("verify.sh"), &script)?;
-    if case == "round" {
+    if case == "round" || cleanup || selected {
         fs::write(source.join("existing.bin"), vec![0xff; 524_305])?;
     }
     git(&source, &["add", "."])?;
@@ -146,7 +159,7 @@ wait "$!"
     )?;
     let registration = workspace::branch::registration_input(&repo)?;
     workspace::branch::register(&*store.lock()?, "project", registration)?;
-    if matches!(case, "round" | "portable") {
+    if matches!(case, "round" | "portable") || cleanup || selected {
         let bare = paths.artifacts.join("publication-fixture.git");
         ensure!(
             workspace::workspace_git_command(&temp)?
@@ -187,14 +200,39 @@ wait "$!"
             [],
         )?;
     }
-    let setup_request = reservation::Request {
+    let edits = if selected {
+        use crate::domain::{EditSource, WorkspaceEdit};
+        fs::write(&staged, "selected index\n")?;
+        fs::write(
+            source.join("large-unselected.bin"),
+            vec![0; 9 * 1024 * 1024],
+        )?;
+        git(&source, &["add", "unrelated.txt", "large-unselected.bin"])?;
+        fs::write(&staged, "unselected working\n")?;
+        fs::write(source.join("shared.txt"), "first preview\n")?;
+        fs::write(source.join("omitted.txt"), "not shared\n")?;
+        vec![
+            WorkspaceEdit {
+                path: "unrelated.txt".into(),
+                source: EditSource::Index,
+            },
+            WorkspaceEdit {
+                path: "shared.txt".into(),
+                source: EditSource::Working,
+            },
+        ]
+    } else {
+        vec![]
+    };
+    let setup_request = || reservation::Request {
+        edits: edits.clone(),
         starting_branch: None,
         task_id: "task".into(),
         expected_version: 1,
         files: vec!["setup.local".into()],
         commands: vec!["./setup.sh".into()],
     };
-    let preview = reservation::preview(store, setup_request)?;
+    let mut preview = reservation::preview(store, setup_request())?;
     if case == "signing"
         || (with_hook
             && super::git::Git::inspect(&repo, &temp, None)?
@@ -219,34 +257,115 @@ wait "$!"
         return Ok(());
     }
     assert_eq!(preview["eligible"], true, "{preview}");
-    workflow::execute(
-        store,
-        &HumanCommand::ApproveWorkspaceSetup {
-            allow_commit_hooks: !preview["commit_hooks"].as_array().unwrap().is_empty(),
-            starting_branch: None,
-            operation_id: "approve-private-input".into(),
-            task_id: "task".into(),
-            expected_version: 1,
-            review_key: preview["review_key"].as_str().unwrap().into(),
-            files: vec!["setup.local".into()],
-            commands: vec!["./setup.sh".into()],
-        },
-    )?;
+    let approve = |preview: &Value| HumanCommand::ApproveWorkspaceSetup {
+        edits: edits.clone(),
+        allow_commit_hooks: !preview["commit_hooks"].as_array().unwrap().is_empty(),
+        starting_branch: None,
+        operation_id: "approve-private-input".into(),
+        task_id: "task".into(),
+        expected_version: 1,
+        review_key: preview["review_key"].as_str().unwrap().into(),
+        files: vec!["setup.local".into()],
+        commands: vec!["./setup.sh".into()],
+    };
+    if selected {
+        let mut omitted = setup_request();
+        omitted.edits.clear();
+        let committed = reservation::preview(store, omitted)?;
+        assert_eq!(committed["eligible"], true);
+        assert_ne!(committed["review_key"], preview["review_key"]);
+        assert!(!committed.to_string().contains("selected index"));
+        assert!(!committed.to_string().contains("first preview"));
+        let mut alternate = setup_request();
+        alternate.edits[0].source = crate::domain::EditSource::Working;
+        let working = reservation::preview(store, alternate)?;
+        let choice = |response: &Value, source: &str| {
+            response["edit_choices"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|v| v["path"] == "unrelated.txt" && v["source"] == source)
+                .unwrap()
+                .clone()
+        };
+        for source in ["index", "working"] {
+            let discovery = choice(&committed, source);
+            assert_eq!(discovery.as_object().unwrap().len(), 10);
+            assert_eq!(discovery["eligible"], true);
+            assert_eq!(discovery.get("digest"), Some(&Value::Null));
+            assert_eq!(
+                discovery["detail"],
+                "Select this version to preview the change."
+            );
+            let key = discovery["version_key"].as_str().unwrap();
+            assert_eq!(key.len(), 64);
+            assert!(key
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
+            let staged = choice(&preview, source);
+            let alternate = choice(&working, source);
+            assert_eq!(staged["version_key"], key);
+            assert_eq!(alternate["version_key"], key);
+            assert_eq!(alternate["digest"], staged["digest"]);
+        }
+        assert!(choice(&working, "working")["detail"]
+            .as_str()
+            .unwrap()
+            .contains("-committed\n+unselected working\n"));
+        fs::write(source.join("shared.txt"), "later edit\n")?;
+        assert!(workflow::execute(store, &approve(&preview)).is_err());
+        fs::write(source.join("shared.txt"), "selected working\n")?;
+        let current = reservation::preview(store, setup_request())?;
+        assert_ne!(current["review_key"], preview["review_key"]);
+        preview = current;
+    }
+    workflow::execute(store, &approve(&preview))?;
     let task_root = paths.artifacts.join("worktrees/attempt");
+    let task_base;
     {
         let mut db = store.lock()?;
         let tx = db.transaction()?;
         reservation::queue(&tx, "task")?;
-        reservation::reserve(&tx, "task", &repo.head)?;
+        if selected {
+            let choices = preview["edit_choices"].as_array().unwrap();
+            assert!(choices.iter().any(|v| v["path"] == "unrelated.txt"
+                && v["source"] == "index"
+                && v["detail"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("-committed\n+selected index\n"))));
+            assert!(!preview.to_string().contains("unselected working"));
+            assert!(!preview.to_string().contains("private-b1-value"));
+            for (version, content) in [
+                ("index", "selected index\n"),
+                ("working", "unselected working\n"),
+            ] {
+                assert!(choices.iter().any(|v| v["path"] == "unrelated.txt"
+                    && v["source"] == version
+                    && v["eligible"] == true
+                    && v["digest"] == digest(content.as_bytes())));
+            }
+            for version in ["index", "working"] {
+                assert!(choices.iter().any(|v| v["path"] == "large-unselected.bin"
+                    && v["source"] == version
+                    && v["bytes"] == 9 * 1024 * 1024
+                    && v["eligible"] == true
+                    && v.get("digest") == Some(&Value::Null)
+                    && v["detail"] == "Select this version to preview the change."));
+            }
+            git(&source, &["branch", "-m", "other"])?;
+            assert!(reservation::reserve(&tx, "task", &repo.head).is_err());
+            git(&source, &["branch", "-m", "main"])?;
+        }
+        task_base = reservation::reserve(&tx, "task", &repo.head)?;
         tx.execute(
             "INSERT INTO attempts(id,task_id,context_id,phase,base_revision,configuration_revision,
             status,selected_checks_revision,created_at,updated_at)
             VALUES('attempt','task','context','checks',?1,1,'workspace_reserved',1,'now','now')",
-            [&repo.head],
+            [&task_base],
         )?;
         tx.execute("INSERT INTO workspaces(id,attempt_id,repository_identity,path,base_revision,worktree_head,
             policy_json,state,created_at,updated_at) VALUES('workspace','attempt',?1,?2,?3,?3,'{}','reserved','now','now')",
-            params![repo.identity,task_root.to_str(),repo.head])?;
+            params![repo.identity,task_root.to_str(),task_base])?;
         tx.execute("INSERT INTO claims(id,task_id,attempt_id,repository_identity,state,created_at,updated_at)
             VALUES('claim','task','attempt',?1,'reserved','now','now')", [&repo.identity])?;
         tx.execute_batch("UPDATE tasks SET lifecycle='in_progress' WHERE id='task';
@@ -261,10 +380,25 @@ wait "$!"
         }
         tx.commit()?;
     }
-    workspace::create_detached_worktree(&repo, &task_root, &repo.head)?;
+    if selected {
+        let original_index = fs::read(&index)?;
+        reservation::materialize_input(&*store.independent_reader()?.lock()?, "attempt")?;
+        assert_eq!(fs::read(&index)?, original_index);
+        assert_eq!(
+            git(&source, &["log", "-1", "--format=%B", &task_base])?,
+            round::INPUT_SUBJECT
+        );
+        assert_eq!(
+            git(&source, &["rev-parse", &format!("{task_base}^")])?,
+            repo.head
+        );
+    } else {
+        assert_eq!(task_base, repo.head);
+    }
+    workspace::create_detached_worktree(&repo, &task_root, &task_base)?;
     let task_ref = format!("refs/heads/{}", workspace::branch::task_name("task"));
     let loose = repo.common_directory.join(&task_ref);
-    if case == "round" {
+    if case == "round" || cleanup {
         workspace::branch::INTERRUPT_AFTER.set("update-ref");
         let interrupted = workspace::branch::stage(store, "attempt", true).unwrap_err();
         assert!(interrupted.to_string().contains("Interrupted branch setup"));
@@ -276,6 +410,18 @@ wait "$!"
         workspace::branch::stage(store, "attempt", true)?;
     }
     setup::prepare(store, "attempt")?;
+    if selected {
+        assert_eq!(
+            fs::read_to_string(task_root.join("unrelated.txt"))?,
+            "selected index\n"
+        );
+        assert_eq!(
+            fs::read_to_string(task_root.join("shared.txt"))?,
+            "selected working\n"
+        );
+        assert!(!task_root.join("omitted.txt").exists());
+        assert!(!task_root.join("large-unselected.bin").exists());
+    }
     fs::write(
         task_root.join("answer.txt"),
         base.replace("original", "task"),
@@ -335,7 +481,7 @@ wait "$!"
         }
         if case == "portable" {
             app.reviews.freeze("attempt", "candidate")?;
-            publish_accepted(&app, &source, &workspace::head(&task_root)?, true)?;
+            publish_accepted(&app, &source, &workspace::head(&task_root)?, case)?;
             drop(app);
             fs::remove_dir_all(temp)?;
             return Ok(());
@@ -363,7 +509,7 @@ wait "$!"
             .unwrap()
             .iter()
             .any(|s| s == "Creating local commit object"));
-        assert_eq!(workspace::head(&task_root)?, repo.head);
+        assert_eq!(workspace::head(&task_root)?, task_base);
         assert!(round::unfinished(&*store.lock()?, "attempt")?);
         assert!(app
             .reviews
@@ -397,7 +543,7 @@ wait "$!"
         assert_eq!(paused["state"], "held");
         assert!(paused["action"].is_null() && paused["preview"].is_null());
         assert!(app.execute_human_command(&resume(&first)).is_err());
-        assert_eq!(workspace::head(&task_root)?, repo.head);
+        assert_eq!(workspace::head(&task_root)?, task_base);
         fs::write(task_root.join("nested/new.txt"), "late edit\n")?;
         store.lock()?.execute(
             "UPDATE attempts SET status='running' WHERE id='attempt'",
@@ -431,7 +577,7 @@ wait "$!"
             git(&task_root, &["log", "-1", "--format=%B"])?,
             "Record task changes for review"
         );
-        assert_eq!(git(&task_root, &["rev-parse", "HEAD^"])?, repo.head);
+        assert_eq!(git(&task_root, &["rev-parse", "HEAD^"])?, task_base);
         git(&source, &["pack-refs", "--all", "--prune"])?;
         assert!(!loose.try_exists()?);
         assert_eq!(git(&source, &["rev-parse", &task_ref])?, head);
@@ -439,7 +585,7 @@ wait "$!"
         assert_eq!(second.as_object().unwrap().len(), 12);
         assert_eq!(second["state"], "retry", "{second}");
         assert_eq!(second["action"], "retry");
-        assert_eq!(second["head"], repo.head);
+        assert_eq!(second["head"], task_base);
         assert_eq!(second["rounds"], json!([]));
         assert!(second["preview"].is_string());
         assert_ne!(second["preview"], first["preview"]);
@@ -482,7 +628,20 @@ wait "$!"
             FROM audit_events WHERE event_code='candidate.index.compared' AND json_extract(detail_json,'$.attempt_id')='attempt'",
             [],|r|r.get::<_,bool>(0))?);
         assert_eq!(result["rounds"][0]["commit"], head);
-        assert_eq!(result["rounds"][0]["parent"], repo.head);
+        assert_eq!(result["rounds"][0]["parent"], task_base);
+        if selected {
+            let raw:String = recovered.store.lock()?.query_row(
+                "SELECT s.manifest_json FROM snapshots s JOIN local_review_rounds r ON r.snapshot_id=s.id
+                 WHERE r.attempt_id='attempt' AND r.commit_oid=?1",[&head],|r|r.get(0))?;
+            let saved: crate::snapshot::SnapshotManifest = serde_json::from_str(&raw)?;
+            assert_eq!(saved.original_base, task_base);
+            assert!(saved.baseline_snapshot_id.is_some());
+            assert!(saved
+                .task_changed_paths
+                .iter()
+                .any(|p| p == "unrelated.txt"));
+            assert!(!saved.task_changed_paths.iter().any(|p| p == "shared.txt"));
+        }
         let blob = |spec: &str| -> Result<Vec<u8>> {
             let out = workspace::workspace_git_command(&task_root)?
                 .args(["show", spec])
@@ -495,7 +654,13 @@ wait "$!"
         assert!(blob(":existing.bin")? == replacement);
         assert!(fs::read(task_root.join("existing.bin"))? == replacement);
         assert_eq!(blob("HEAD:nested/new.txt")?, b"new file\n");
-        assert_eq!(git(&task_root, &["status", "--porcelain"])?, "");
+        assert_eq!(
+            git(
+                &task_root,
+                &["--no-optional-locks", "status", "--porcelain"]
+            )?,
+            ""
+        );
         assert!(
             git(&task_root, &["ls-tree", "HEAD", "--", "answer.txt"])?.starts_with("100755 blob ")
         );
@@ -544,9 +709,167 @@ wait "$!"
         fs::remove_file(packed_lock)?;
         registered()?;
         round::live(&recovered.store, "attempt")?;
-        let before_merge = publish_accepted(&recovered, &source, &head, false)?;
+        let before_merge = publish_accepted(&recovered, &source, &head, case)?;
         assert_eq!(workspace::head(&source)?, repo.head);
         assert_eq!(fs::read(&index)?, primary);
+        if cleanup {
+            use workspace::cleanup::{preview, Query};
+            let discard = case == "discard";
+            let recovered = if discard {
+                drop(recovered);
+                crate::database::restore(&paths, &before_merge)?;
+                crate::database::release_hold(&paths)?;
+                let restored = reopen()?;
+                let places = crate::scheduler::run_controls::capacity(&*restored.store.lock()?)?;
+                assert_eq!(places["active"], 0);
+                assert_eq!(
+                    places["parked"],
+                    json!([{"task_id":"task","attempt_id":"attempt"}])
+                );
+                restored
+            } else {
+                recovered
+            };
+            let version = recovered.store.lock()?.query_row(
+                "SELECT version FROM tasks WHERE id='task'",
+                [],
+                |r| r.get(0),
+            )?;
+            let query = || {
+                preview(
+                    &recovered,
+                    Query {
+                        task_id: "task".into(),
+                        expected_version: version,
+                    },
+                )
+            };
+            if !discard {
+                fs::write(task_root.join("user-note"), "keep until confirmed")?;
+                workspace::cleanup::automatic(&recovered)?;
+                assert_eq!(
+                    fs::read_to_string(task_root.join("user-note"))?,
+                    "keep until confirmed"
+                );
+            }
+            let view = query()?;
+            if discard {
+                assert!(view["workspaces"][0]["unexpected"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|reason| reason
+                        .as_str()
+                        .is_some_and(|s| s.contains("last verified review"))));
+            } else {
+                assert!(view["workspaces"][0]["unexpected"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|name| name == "user-note"));
+            }
+            let action = if discard { "discard" } else { "delete" };
+            assert_eq!(view["actions"], json!([action]), "{view}");
+            assert!(!view.to_string().contains("private-b1-value"));
+            let mut command = HumanCommand::CleanupWorkspace {
+                operation_id: Uuid::new_v4().to_string(),
+                task_id: "task".into(),
+                expected_version: version,
+                action: (if discard { "delete" } else { "discard" }).into(),
+                review_key: view["review_key"].as_str().unwrap().into(),
+            };
+            assert_eq!(
+                recovered.execute_human_command(&command)?.state,
+                "cleanup_held"
+            );
+            assert!(task_root.is_dir());
+            if let HumanCommand::CleanupWorkspace {
+                operation_id,
+                action: choice,
+                ..
+            } = &mut command
+            {
+                *operation_id = Uuid::new_v4().to_string();
+                *choice = action.to_owned();
+            }
+            if !discard {
+                workspace::branch::INTERRUPT_AFTER.set("workspace-root");
+                assert_eq!(
+                    recovered.execute_human_command(&command)?.state,
+                    "cleanup_held"
+                );
+                assert!(!task_root.try_exists()? && admin.is_dir());
+                workspace::cleanup::startup(&recovered.store, &paths)?;
+                fs::create_dir(&task_root)?;
+                fs::write(task_root.join("mine"), "user copy")?;
+                assert!(query()?["review_key"].is_null());
+                assert_eq!(
+                    recovered.execute_human_command(&command)?.state,
+                    "cleanup_held"
+                );
+                assert_eq!(fs::read_to_string(task_root.join("mine"))?, "user copy");
+                fs::rename(&task_root, temp.join("saved-user-copy"))?;
+                let again = query()?;
+                assert_eq!(again["actions"], json!(["retry"]), "{again}");
+                command = HumanCommand::CleanupWorkspace {
+                    operation_id: Uuid::new_v4().to_string(),
+                    task_id: "task".into(),
+                    expected_version: version,
+                    action: "retry".into(),
+                    review_key: again["review_key"].as_str().unwrap().into(),
+                };
+            }
+            let result = recovered.execute_human_command(&command)?;
+            assert_eq!(
+                result.state,
+                if discard {
+                    "result_discarded"
+                } else {
+                    "workspace_cleaned"
+                }
+            );
+            assert!(!task_root.try_exists()? && !admin.try_exists()?);
+            assert_eq!(git(&source, &["rev-parse", &task_ref])?, head);
+            drop(recovered);
+            crate::database::restore(&paths, &before_merge)?;
+            crate::database::release_hold(&paths)?;
+            let restored = reopen()?;
+            assert_eq!(
+                restored.execute_human_command(&command)?.state,
+                result.state
+            );
+            let db = restored.store.lock()?;
+            assert!(!db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM claims WHERE state='running')",
+                [],
+                |r| r.get::<_, bool>(0)
+            )?);
+            if discard {
+                assert!(journal::entries(&paths)?.is_empty());
+                assert!(summaries(&db)?.is_empty());
+            } else {
+                let merged = journal::entries(&paths)?.pop().unwrap();
+                fs::create_dir(&task_root)?;
+                fs::write(task_root.join("mine"), "unrelated")?;
+                assert_eq!(
+                    dependencies::lesson(&db, &merged.target)?,
+                    Some(Some(merged.id.clone()))
+                );
+                assert!(dependencies::verified(
+                    &db,
+                    &repo,
+                    &merged.target.snapshot_id,
+                    &merged.target.candidate_hash,
+                    &merged.integration.unwrap().commit
+                )?
+                .is_some());
+                assert_eq!(fs::read_to_string(task_root.join("mine"))?, "unrelated");
+            }
+            drop(db);
+            drop(restored);
+            fs::remove_dir_all(temp)?;
+            return Ok(());
+        }
         fs::write(task_root.join("nested/new.txt"), "staged only\n")?;
         git(&task_root, &["add", "nested/new.txt"])?;
         fs::write(task_root.join("nested/new.txt"), "new file\n")?;
@@ -638,12 +961,7 @@ wait "$!"
     Ok(())
 }
 
-fn publish_accepted(
-    app: &Application,
-    source: &Path,
-    head: &str,
-    portable: bool,
-) -> Result<PathBuf> {
+fn publish_accepted(app: &Application, source: &Path, head: &str, case: &str) -> Result<PathBuf> {
     let bare = app.paths.artifacts.join("publication-fixture.git");
     let branch = workspace::branch::task_name("task");
     let remote_head = || {
@@ -684,7 +1002,7 @@ fn publish_accepted(
     };
     let accepted = app.reviews.freeze("attempt", "accepted")?;
     assert_ne!(accepted["snapshot_id"], candidate_id);
-    {
+    let accept = || -> Result<()> {
         let mut connection = app.store.admission_connection()?;
         let db = connection.transaction()?;
         let owner = workspace::branch::prepare_acceptance(&db, "attempt")?;
@@ -699,6 +1017,82 @@ fn publish_accepted(
         )?;
         workspace::branch::accept(&db, "attempt", "now", owner)?;
         db.commit()?;
+        Ok(())
+    };
+    if case == "discard" {
+        // A sealed candidate may lack a deletion inventory even after all actors exit.
+        assert_eq!(
+            app.store.lock()?.execute(
+                "DELETE FROM cleanup_baselines WHERE attempt_id='attempt'",
+                []
+            )?,
+            1
+        );
+        app.store.lock()?.execute(
+            "UPDATE tasks SET lifecycle='awaiting_review' WHERE id='task'",
+            [],
+        )?;
+    } else {
+        accept()?;
+    }
+    let prove_exit = || -> Result<()> {
+        let db = app.store.lock()?;
+        assert!(crate::workflow::end::cleanup_evidence(&db, "task").is_err());
+        assert_eq!(crate::scheduler::run_controls::capacity(&db)?["active"], 1);
+        db.execute(r#"INSERT INTO sessions(id,role_generation_id,provider,status,launch_state,
+            launch_config_json,executable_version,transcript_epoch,exit_json,created_at,updated_at)
+            VALUES('manager-session','manager','codex','exited','finished','{}','fixture','manager-epoch',
+                '{"process_group_quiescent":true}','now','now')"#, [])?;
+        let boot = crate::supervisor::system_boot_identity()?;
+        let anchor = json!({"pid":429496729,"process_group_id":429496729,
+            "native_start_marker":"observed","boot_identity":boot});
+        db.execute(
+            "UPDATE sessions SET capture_state='complete',recovery_root_pid=429496729,
+            recovery_process_group_id=429496729,recovery_anchor_json=?1,launch_boot_identity=?2,
+            process_identity_json=json_set(?1,'$.observed_started_at','2026-01-01T00:00:00Z')",
+            params![anchor.to_string(), boot],
+        )?;
+        db.execute("INSERT INTO session_processes SELECT id,429496729,'observed',429496729,1,'now' FROM sessions",[])?;
+        let evidence = json!({"capture_incomplete":false,"descendants_remained_after_kill":false,
+            "tracked_processes":1,"process_group_id":429496729,
+            "observed_stop":{"pid":429496729,"check_id":"run","native_start_marker":"observed",
+                "members_quiet":true,"reaped":true},
+            "capture_settlement":{"source":"retained_output_eof","check_id":"run","stdout_eof":true,
+                "stderr_eof":true,"launch_boot_identity":boot,"observed_at":"2026-01-01T00:00:00Z"}});
+        db.execute(
+            "UPDATE check_runs SET recovery_root_pid=429496729,recovery_process_group_id=429496729,
+            recovery_anchor_json=?1,launch_boot_identity=?2,evidence_json=?3 WHERE id='run'",
+            params![anchor.to_string(), boot, evidence.to_string()],
+        )?;
+        db.execute("INSERT INTO check_processes(check_id,pid,native_start_marker,process_group_id,parent_pid,last_seen_at)
+            VALUES('run',429496729,'observed',429496729,1,'now')",[])?;
+        crate::workflow::end::cleanup_evidence(&db, "task")?;
+        drop(db);
+        crate::scheduler::run_controls::refresh_places(&app.store)?;
+        let capacity = crate::scheduler::run_controls::capacity(&*app.store.lock()?)?;
+        assert_eq!(capacity["active"], 0);
+        assert_eq!(
+            capacity["parked"],
+            json!([{"task_id":"task","attempt_id":"attempt"}])
+        );
+        if case == "discard" {
+            accept()?;
+            let db = app.store.lock()?;
+            let identity: String = db.query_row(
+                "SELECT repository_identity FROM claims WHERE id='claim'",
+                [],
+                |r| r.get(0),
+            )?;
+            journal::require_available(&db, &identity, "task")?;
+            assert_eq!(
+                crate::scheduler::run_controls::capacity(&db)?["parked"],
+                capacity["parked"]
+            );
+        }
+        Ok(())
+    };
+    if matches!(case, "cleanup" | "discard") {
+        prove_exit()?;
     }
     let local = summaries(&*app.store.lock()?)?;
     assert_eq!(local[0]["state"], "local");
@@ -708,6 +1102,13 @@ fn publish_accepted(
             .as_str()
             .context("Missing accepted backup")?,
     );
+    if case == "discard" {
+        return Ok(before_merge);
+    }
+    if matches!(case, "round" | "input" | "portable") {
+        // Keep the backup's unresolved actors, then prove exit before publishing.
+        prove_exit()?;
+    }
     {
         let repository_query = json!({"project_id":"project"});
         let read = || request(app, "/api/delivery/repositories", repository_query.clone());
@@ -762,8 +1163,8 @@ fn publish_accepted(
     assert_eq!(target["candidate_hash"], accepted["manifest_hash"]);
     assert!(target.get("index").is_none());
     let selected: Request = serde_json::from_value(target.clone())?;
-    let guard = Guard(app, true);
-    if portable {
+    let guard = Guard::new(app, true);
+    if case == "portable" {
         use service::{Action::*, Capability, Outcome};
         let sample: Value =
             serde_json::from_str(include_str!("../../contracts/mobile/v1/examples.json"))?;
@@ -790,6 +1191,7 @@ fn publish_accepted(
             .is_err());
         let mut identified_open = None;
         for (action, permit) in [
+            (Push, false),
             (Push, true),
             (Open, false),
             (Open, true),
@@ -818,8 +1220,54 @@ fn publish_accepted(
             assert_eq!(review["bodies"].as_array().unwrap().len(), 2);
             let stale = approval.clone();
             let reservation = service::reserve(app, approval, Uuid::new_v4())?;
+            if action == Push && !permit {
+                let mut db = app.store.lock()?;
+                let tx = db.transaction()?;
+                tx.execute("INSERT INTO workspace_cleanup VALUES('task','cleanup_held','pending',1,NULL,'intent')", [])?;
+                assert!(reservation.admission()(&tx, &guard).is_err());
+                tx.rollback()?;
+            }
             let link = reservation.admission()(&*app.store.lock()?, &guard)?;
-            assert!(acquire(&app.paths.artifacts).is_err());
+            if action == Push && !permit {
+                let check = app.record_uncertain_delivery(&link)?;
+                assert!(app.require_delivery_available("task").is_err());
+                let backup =
+                    crate::database::backup(&app.paths, Some(&source.with_file_name("backups")));
+                assert!(backup.unwrap_err().to_string().contains("Mobile access"));
+                assert!(
+                    reconcile::cleanup_binding(&*app.store.lock()?, &app.paths, "task").is_err()
+                );
+                let denied = Guard::new(app, false);
+                assert_eq!(reservation.execute(app, &denied)?, Outcome::Refused);
+                assert_eq!(denied.handoffs.get(), 1);
+                assert!(crate::snapshot::comparison::delivery::RELEASE_ON_CONTENTION
+                    .take()
+                    .is_none());
+                assert_eq!(service::recover(app, &link, true)?, Outcome::Refused);
+                assert!(remote_head()?.is_empty());
+                assert!(journal::entries(&app.paths)?
+                    .last()
+                    .unwrap()
+                    .proven_unpublished());
+                assert!(
+                    reconcile::cleanup_binding(&*app.store.lock()?, &app.paths, "task").is_err()
+                );
+                assert_eq!(check()?[0]["state"], "refused");
+                assert!(!reconcile::cleanup_binding(&*app.store.lock()?, &app.paths, "task")?.1);
+                assert!(service::reserve(app, stale, Uuid::new_v4()).is_err());
+
+                // A Mac save during the next phone inventory must succeed and invalidate that review.
+                let mut competing = journal::entries(&app.paths)?.pop().unwrap();
+                competing.prior = Some(competing.id.clone());
+                competing.id = Uuid::new_v4().to_string();
+                competing.request = json_hash(&competing.id)?;
+                competing.sequence += 1;
+                competing.progress.clear();
+                guard.during_inventory.set(Some(competing));
+                let stale = service::preview(app, selected.clone(), capability, &guard)?;
+                assert!(service::reserve(app, stale, Uuid::new_v4()).is_err());
+                continue;
+            }
             let expected = if permit {
                 Outcome::Applied
             } else {
@@ -922,12 +1370,10 @@ fn publish_accepted(
                         marker["pull"] = json!([pending.pr_id, pending.number, pending.pr_node]);
                     }
                     let linked: service::Link = serde_json::from_value(marker)?;
-                    let readback = (action != "merge")
-                        .then(|| app.record_uncertain_delivery(&linked))
-                        .transpose()?;
+                    let readback = app.record_uncertain_delivery(&linked)?;
                     assert_eq!(service::recover(app, &linked, true)?, Outcome::Unknown);
                     assert!(reconcile::require_settled(&app.paths).is_err());
-                    if readback.is_some() {
+                    {
                         edited["state"] = json!("closed");
                         fs::write(bare.join("fixture-pr.json"), serde_json::to_vec(&edited)?)?;
                         let held = preview()?;
@@ -940,9 +1386,14 @@ fn publish_accepted(
                     let mut next = journal::entries(&app.paths)?.pop().unwrap();
                     assert_eq!(next.state, "closed");
                     assert_eq!(service::recover(app, &linked, true)?, outcome);
-                    if let Some(readback) = readback {
-                        assert_eq!(readback()?[0]["state"], "applied");
-                    }
+                    assert_eq!(
+                        readback()?[0]["state"],
+                        if action == "merge" {
+                            "refused"
+                        } else {
+                            "applied"
+                        }
+                    );
                     reconcile::require_settled(&app.paths)?;
                     next.published = Some(base.clone());
                     assert_eq!(linked.refresh_outcome(&pending, &next)?, Outcome::Unknown);
@@ -952,7 +1403,10 @@ fn publish_accepted(
                 }
                 fs::write(bare.join("fixture-pr.json"), &saved_pr)?;
             } else {
-                assert_eq!(reservation.execute(app, &Guard(app, permit))?, expected);
+                assert_eq!(
+                    reservation.execute(app, &Guard::new(app, permit))?,
+                    expected
+                );
             }
             reconcile::startup(&app.store, &app.paths)?;
             assert_eq!(service::recover(app, &link, true)?, expected);
@@ -983,6 +1437,33 @@ fn publish_accepted(
         return Ok(before_merge);
     }
     assert!(service::preview(app, selected, service::Capability::Publish, &guard).is_err());
+    if case == "input" {
+        use crate::snapshot::comparison::{self, View};
+        let input = git(source, &["rev-parse", &format!("{head}^")])?;
+        let mut query: Request = serde_json::from_value(target.clone())?;
+        query.project_id = None;
+        let list = comparison::read(
+            &app.store,
+            &app.paths.artifacts,
+            query.clone(),
+            View::Comparison,
+        )?;
+        assert_eq!(list["baseline"], input);
+        let files = list["files"].as_array().context("Missing worker changes")?;
+        assert!(!files.iter().any(|file| file["path"] == "shared.txt"));
+        let deleted = files
+            .iter()
+            .find(|file| file["path"] == "unrelated.txt")
+            .context("Missing deletion of selected input")?;
+        assert_eq!(deleted["status"], "deleted");
+        query.index = Some(serde_json::from_value(deleted["index"].clone())?);
+        let detail = comparison::read(&app.store, &app.paths.artifacts, query, View::Comparison)?;
+        assert_eq!(detail["baseline"], input);
+        assert_eq!(
+            detail["content"],
+            json!({"kind":"text","before":"selected index\n","after":""})
+        );
+    }
     let read_query = json!({"target":target,"title":"Reviewed change","body":"Ready for review","method":null,"live":true});
     let preview_path = "/api/delivery/preview";
     let command_path = "/api/delivery/command";
@@ -1008,27 +1489,99 @@ fn publish_accepted(
     let drift = request(app, preview_path, read_query.clone())?;
     fs::write(&stored, original)?;
     assert_eq!(drift["state"], "blocked");
+    if case == "input" {
+        let missing = request(app, preview_path, read_query.clone())?;
+        assert_eq!(missing["state"], "blocked");
+        assert!(missing["reason"]
+            .as_str()
+            .unwrap()
+            .contains("remote target"));
+        assert!(remote_head()?.is_empty());
+        let parent = git(&bare, &["rev-parse", "main"])?;
+        git(&bare, &["read-tree", &parent])?;
+        let file = bare.join("independent");
+        for (path, text) in [
+            ("unrelated.txt", "selected index\n"),
+            ("shared.txt", "selected working\n"),
+        ] {
+            fs::write(&file, text)?;
+            let blob = git(&bare, &["hash-object", "-w", file.to_str().unwrap()])?;
+            git(
+                &bare,
+                &[
+                    "update-index",
+                    "--add",
+                    "--cacheinfo",
+                    "100644",
+                    &blob,
+                    path,
+                ],
+            )?;
+        }
+        let tree = git(&bare, &["write-tree"])?;
+        let subject = "Commit the selected versions independently";
+        valid_message(subject)?;
+        let equivalent = git(&bare, &["commit-tree", &tree, "-p", &parent, "-m", subject])?;
+        assert_eq!(
+            git(&bare, &["log", "-1", "--format=%B", &equivalent])?,
+            subject
+        );
+        git(
+            &bare,
+            &["update-ref", "refs/heads/main", &equivalent, &parent],
+        )?;
+    }
     let raw_preview = request(app, preview_path, read_query.clone())?;
     if raw_preview["state"] == "blocked" {
         pull::preview(app, &serde_json::from_value(read_query.clone())?)
             .context("Inspect synthetic accepted publication preview")?;
     }
     assert_eq!(raw_preview["actions"], json!(["create"]), "{raw_preview}");
-    assert_eq!(raw_preview["commits"][0]["commit"], head);
-    assert_eq!(raw_preview["commits"][0]["files"], raw_preview["files"]);
+    let worker = usize::from(case == "input");
+    assert_eq!(raw_preview["commits"][worker]["commit"], head);
+    assert_eq!(
+        raw_preview["commits"][worker]["files"],
+        raw_preview["files"]
+    );
+    if case == "input" {
+        let input = &raw_preview["selected_input"];
+        assert_eq!(raw_preview["commits"][0]["commit"], input["commit"]);
+        assert_eq!(input["files"].as_array().unwrap().len(), 2);
+        let delta = raw_preview["files"].as_array().unwrap();
+        assert!(!delta.iter().any(|f| f["path"] == "shared.txt"));
+        assert!(delta
+            .iter()
+            .any(|f| f["path"] == "unrelated.txt" && f["status"] == "deleted"));
+    }
     assert!(raw_preview["files"].as_array().unwrap().iter().any(|file| {
         file["path"] == "existing.bin"
             && file["binary"] == true
             && file["bytes"] == crate::snapshot::FILE_LIMIT
     }));
     assert!(!raw_preview.to_string().contains("private-b1-value"));
-    let command = json!({"kind":"pull_request","operation_id":Uuid::new_v4().to_string(),"target":target,
+    let mut command = json!({"kind":"pull_request","operation_id":Uuid::new_v4().to_string(),"target":target,
         "action":"create","preview":raw_preview["preview"],"title":read_query["title"],"body":read_query["body"],
         "method":raw_preview["method"],"prior":null,"feedback":null});
+    if case == "input" {
+        assert!(request(app, command_path, command.clone()).is_err());
+        assert!(remote_head()?.is_empty() && journal::entries(&app.paths)?.is_empty());
+        command["allow_input"] = json!(true);
+    }
     let mut changed = command.clone();
     changed["title"] = json!("Different text");
     assert!(request(app, command_path, changed).is_err());
     assert!(remote_head()?.is_empty() && !bare.join("fixture-pr.json").exists());
+    if case == "cleanup" {
+        let db = app.store.lock()?;
+        db.execute("UPDATE claims SET state='unknown' WHERE id='claim'", [])?;
+        drop(db);
+        assert!(request(app, command_path, command.clone()).is_err());
+        assert!(remote_head()?.is_empty() && journal::entries(&app.paths)?.is_empty());
+        app.store
+            .lock()?
+            .execute("UPDATE claims SET state='running' WHERE id='claim'", [])?;
+        crate::scheduler::run_controls::refresh_places(&app.store)?;
+    }
     let receipt = request(app, command_path, command.clone())?;
     assert_eq!(receipt["result"]["state"], "recorded");
     assert_eq!(receipt["result"]["operation_id"], command["operation_id"]);
@@ -1044,6 +1597,17 @@ fn publish_accepted(
     assert_eq!(after_live["title"], command["title"]);
     assert_eq!(after_live["body"], command["body"]);
     assert_eq!(after_live["actions"], json!(["merge", "rework"]));
+    if case == "cleanup" {
+        crate::service::reset_tests::assert_retained_review(app, true)?;
+        app.store
+            .lock()?
+            .execute("UPDATE claims SET state='unknown' WHERE id='claim'", [])?;
+        crate::service::reset_tests::assert_retained_review(app, false)?;
+        app.store
+            .lock()?
+            .execute("UPDATE claims SET state='running' WHERE id='claim'", [])?;
+        crate::scheduler::run_controls::refresh_places(&app.store)?;
+    }
     {
         let mut rework = journal::entries(&app.paths)?.pop().unwrap();
         rework.id = Uuid::new_v4().to_string();
@@ -1053,6 +1617,65 @@ fn publish_accepted(
         let target: Request = serde_json::from_value(target.clone())?;
         assert!(dependencies::lesson(&tx, &target)?.is_none());
         let feedback = "Keep the new file and revise the answer.";
+        if case == "cleanup" {
+            let identity = rework.repository_identity.as_deref().unwrap();
+            journal::require_available(&tx, identity, "task")?;
+            tx.execute_batch("SAVEPOINT conflicting_work")?;
+            tx.execute(
+                "UPDATE workspace_setup_runs SET state='preparing' WHERE workspace_id='workspace'",
+                [],
+            )?;
+            assert!(journal::require_available(&tx, identity, "task").is_err());
+            tx.execute_batch("ROLLBACK TO conflicting_work")?;
+            tx.execute("INSERT INTO chats(id,epoch,title,folder,folder_key,repository_identity,boot,state,reason)
+                VALUES('chat','epoch','Task','/alias','folder',?1,'boot','held','Check chat')", [identity])?;
+            assert!(journal::require_available(&tx, identity, "task").is_err());
+            tx.execute_batch("ROLLBACK TO conflicting_work; RELEASE conflicting_work")?;
+            tx.execute_batch("SAVEPOINT pending_merge")?;
+            let mut pending = rework.clone();
+            pending.id = Uuid::new_v4().to_string();
+            pending.sequence += 1;
+            pending.action = "merge".into();
+            pending.state = "merging".into();
+            reconcile::write(&tx, &pending)?;
+            assert!(crate::scheduler::run_controls::reacquire(&tx, "attempt").is_err());
+            assert!(workspace::branch::before_materialization(&tx, "attempt").is_err());
+            assert!(tx
+                .execute(
+                    "UPDATE check_runs SET status='launch_reserved' WHERE id='run'",
+                    []
+                )
+                .is_err());
+            assert!(tx
+                .execute(
+                    "INSERT INTO freeze_intents(id,attempt_id,kind,state,created_at,updated_at)
+                VALUES('competing','attempt','candidate','reserved','now','now')",
+                    []
+                )
+                .unwrap_err()
+                .to_string()
+                .contains("pending publication"));
+            assert!(tx.execute("INSERT OR REPLACE INTO workspace_setup_runs VALUES('workspace','preparing','{}')", [])
+                .unwrap_err().to_string().contains("pending publication"));
+            assert!(workflow::publication_rework(
+                &app.store, &tx, &target, &rework.id, "request", feedback
+            )
+            .is_err());
+            tx.execute_batch("ROLLBACK TO pending_merge; RELEASE pending_merge")?;
+            for id in ["busy-one", "busy-two"] {
+                tx.execute("INSERT INTO projects(id,display_name,repository_path,repository_identity,base_revision,created_at,updated_at)
+                    VALUES(?1,?1,'/synthetic/'||?1,?1,'base','now','now')", [id])?;
+                tx.execute(
+                    "INSERT INTO tasks(id,project_id,title,lifecycle,created_at,updated_at)
+                    VALUES(?1,?1,?1,'in_progress','now','now')",
+                    [id],
+                )?;
+                tx.execute("INSERT INTO attempts(id,task_id,context_id,phase,base_revision,configuration_revision,status,created_at,updated_at)
+                    VALUES(?1,?1,?1,'implementation','base',1,'running','now','now')",[id])?;
+                tx.execute("INSERT INTO claims(id,task_id,attempt_id,repository_identity,state,created_at,updated_at)
+                    VALUES(?1,?1,?1,?1,'running','now','now')",[id])?;
+            }
+        }
         workflow::publication_rework(&app.store, &tx, &target, &rework.id, "request", feedback)?;
         assert!(reconcile::staged_rework(&tx, &rework)?);
         assert!(tx.query_row("SELECT EXISTS(SELECT 1 FROM rework_intents i JOIN attempts a ON a.id=i.new_attempt_id
@@ -1060,6 +1683,25 @@ fn publish_accepted(
             WHERE i.parent_attempt_id='attempt' AND i.snapshot_id=?1 AND i.feedback=?2 AND i.state='paused'
             AND a.status='held' AND t.attention='paused' AND c.state='running')",
             params![target.snapshot_id,feedback],|row|row.get::<_,bool>(0))?);
+        if case == "cleanup" {
+            use crate::scheduler::run_controls::{capacity, reacquire, wait_reason};
+            assert!(wait_reason(&tx, "task")?.unwrap().contains("global"));
+            assert!(tx
+                .execute(
+                    "UPDATE sessions SET status='launch_reserved' WHERE id='session'",
+                    []
+                )
+                .unwrap_err()
+                .to_string()
+                .contains("global active-work limit"));
+            assert!(reacquire(&tx, "attempt").is_err());
+            assert_eq!(capacity(&tx)?["parked"][0]["attempt_id"], "attempt");
+            tx.execute("UPDATE claims SET state='released' WHERE id='busy-one'", [])?;
+            assert!(wait_reason(&tx, "task")?.is_none());
+            reacquire(&tx, "attempt")?;
+            assert_eq!(capacity(&tx)?["active"], 2);
+            assert_eq!(capacity(&tx)?["parked"], json!([]));
+        }
         tx.rollback()?;
         assert!(!reconcile::staged_rework(&db, &rework)?);
     }
@@ -1291,13 +1933,34 @@ fn containment_refuses_partial_full_and_relocated_reverts() -> Result<()> {
     Ok(())
 }
 
-struct Guard<'a>(&'a Application, bool);
+struct Guard<'a> {
+    app: &'a Application,
+    permit: bool,
+    during_inventory: std::cell::Cell<Option<journal::Record>>,
+    handoffs: std::cell::Cell<usize>,
+}
+
+impl<'a> Guard<'a> {
+    fn new(app: &'a Application, permit: bool) -> Self {
+        Self {
+            app,
+            permit,
+            during_inventory: Default::default(),
+            handoffs: Default::default(),
+        }
+    }
+}
 
 impl service::Policy for Guard<'_> {
     fn allowed(&self) -> bool {
         true
     }
     fn visible_path(&self, _: &str) -> bool {
+        if let Some(mut record) = self.during_inventory.take() {
+            record
+                .save(self.app, "failed", "Stopped before sending.")
+                .unwrap();
+        }
         true
     }
     fn visible_image(&self, s: &str) -> bool {
@@ -1325,8 +1988,34 @@ impl service::Worker for Guard<'_> {
     }
 
     fn handoff(&self, launch: &mut dyn FnMut(&Connection) -> Result<()>) -> Result<()> {
-        assert!(acquire(&self.0.paths.artifacts).is_err());
-        ensure!(self.1, "Revoked.");
-        launch(&*self.0.store.lock()?)
+        let journal_lock = acquire(&self.app.paths.artifacts)?;
+        let entries = journal::entries(&self.app.paths)?;
+        let intent = entries.last().context("Missing launch intent.")?;
+        assert!(intent.pending());
+        assert_eq!(
+            self.app
+                .delivery_runner
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .view["operation_id"],
+            intent.id
+        );
+        let common = intent
+            .repository_identity
+            .as_deref()
+            .and_then(|s| s.strip_prefix("git:"))
+            .unwrap();
+        assert!(crate::snapshot::comparison::delivery::repository_lock(Path::new(common)).is_err());
+        self.handoffs.set(self.handoffs.get() + 1);
+        if !self.permit && intent.state == "pushing" {
+            assert!(acquire(&self.app.paths.artifacts).is_err());
+            crate::snapshot::comparison::delivery::RELEASE_ON_CONTENTION.set(Some(journal_lock));
+            bail!("Revoked.");
+        }
+        drop(journal_lock);
+        ensure!(self.permit, "Revoked.");
+        launch(&*self.app.store.lock()?)
     }
 }

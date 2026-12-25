@@ -27,6 +27,10 @@ service separately using the [repository instructions](../docs/BUILDING.md).
 
 ## Connect
 
+This Mac build uses schema 6. If your data is from an older schema,
+choose **Start fresh…** and **Keep old data** on the Mac to use a new
+empty folder before pairing. See [retained data](../docs/OPERATIONS.md#start-fresh-and-retained-data).
+
 1. On the Mac, open **Settings → Mobile access**. Select a private network
    interface, an available port and the projects the phone may see. Start
    with monitoring only. Enable guidance or permission decisions separately
@@ -72,19 +76,25 @@ task-specific actions.
 - **Inspect work** lets you review saved reports, checks and diffs.
   Search or switch views to inspect a large change. Line feedback needs
   both review and comment access. Comments stay with the saved work.
+  For tasks started with selected staged or working edits, review the
+  diff on the Mac. Phone diffs and line comments are unavailable for them.
   Output is separate and can contain secrets despite filtering.
 - **Conversation** uses the Mac's current Claude Code account. Review
   the full text before sending. Continuing sends previous turns again.
-  Start over after six exchanges or an interruption. The supported build
-  is Claude Code 2.1.357 on Apple silicon. The executable must match
-  the pinned build. Local restrictions can prevent sign-in or execution.
+  Start over after six exchanges or an interruption. On Apple silicon,
+  the Mac checks the executable against the pinned Claude Code 2.1.357
+  and 2.1.358 builds and the current signed policy. Local restrictions
+  can prevent sign-in or execution.
   Account changes, provider costs and loss of history are possible.
 - **Manage work** can save an idea on the phone without sending it.
   Reconnect to create a draft with a saved configuration. Before you
   select **Queue task**, check the starting branch, current commit and
   task branch. If the branch moves before confirmation, review it again.
   After queuing, the branch can advance until the Mac reserves the worktree.
-  Use the Mac for setup, original-folder tasks and Full access. Schedules
+  Use the Mac for returned drafts, selected edits, setup, original-folder
+  tasks and Full access. The phone shows places in use in this project
+  and its limit. Other projects share the app limit. Change both limits
+  on the Mac in **Settings → Task limits**. Schedules
   create drafts and begin paused. Pausing automatic starts leaves running
   work and explicit starts alone. A task pause waits for a role boundary.
   Use the Mac for recovery or missing usage details.
@@ -101,7 +111,9 @@ On the Mac, sign in to the GitHub CLI and select the repository for
 delivery. In **Mobile access**, enable **Inspect reports, checks and
 saved changes** plus **Push commits and open or update pull requests** or
 **Merge approved pull requests**. Open **Delivery** on a normally
-accepted, verified TRIP task in a separate worktree.
+accepted, verified TRIP task in a separate worktree. If you selected
+staged or working edits when starting the task, review and publish that
+work on the Mac.
 
 1. Choose **Check publication**. Verify the GitHub account, repository
    visibility, task branch, target and checks. Read the combined diff and
@@ -131,7 +143,8 @@ changes, counting identical file contents once.
 If an outcome is uncertain, check the original request. Refresh GitHub in
 the Mac delivery view with **Refresh pull request** and **Check PR outcome**
 when available. Then use **Mobile access → Check outcome**.
-The phone cannot publish to the same repository while a change is unresolved.
+Until the Mac resolves the request, it holds further publication and
+worktree cleanup for that repository. Backups also wait for the result.
 Older branch and commit operations still support outcome checks. Finish
 those publications on the Mac.
 

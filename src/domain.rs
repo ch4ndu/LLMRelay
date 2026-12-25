@@ -4344,6 +4344,20 @@ pub struct TaskEndDto {
     pub draft_id: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EditSource {
+    Index,
+    Working,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkspaceEdit {
+    pub path: String,
+    pub source: EditSource,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct WorkspacePlan {
     pub task_id: String,
@@ -4353,6 +4367,14 @@ pub struct WorkspacePlan {
     pub task_head: Option<String>,
     pub reviewed_base: String,
     pub reserved_base: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fresh_plan_parent: Option<String>,
+    #[serde(default)]
+    pub edits: Vec<WorkspaceEdit>,
+    #[serde(default)]
+    pub edits_status: String,
+    #[serde(default)]
+    pub commit_required: bool,
     pub files: Vec<String>,
     pub commands: Vec<String>,
     pub can_review: bool,
@@ -4373,6 +4395,9 @@ pub struct AppStateDto {
     pub ideas: Vec<IdeaDto>,
     pub start_requests: Vec<StartRequestDto>,
     pub workspace_plans: Vec<WorkspacePlan>,
+    #[serde(default)]
+    pub workspace_cleanup: Vec<serde_json::Value>,
+    pub capacity: serde_json::Value,
     #[serde(default)]
     pub deliveries: Vec<serde_json::Value>,
     pub task_end: Vec<TaskEndDto>,
@@ -4883,6 +4908,8 @@ pub enum HumanCommand {
     },
     ApproveWorkspaceSetup {
         operation_id: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        edits: Vec<WorkspaceEdit>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         allow_commit_hooks: bool,
         #[serde(
@@ -4896,6 +4923,13 @@ pub enum HumanCommand {
         review_key: String,
         files: Vec<String>,
         commands: Vec<String>,
+    },
+    CleanupWorkspace {
+        operation_id: String,
+        task_id: String,
+        expected_version: i64,
+        review_key: String,
+        action: String,
     },
     ResumeReviewCommit {
         operation_id: String,
@@ -4920,6 +4954,20 @@ pub enum HumanCommand {
         expected_version: i64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         checkout_authorization: Option<CheckoutAuthorizationInput>,
+    },
+    SetCapacity {
+        operation_id: String,
+        expected_version: i64,
+        #[serde(deserialize_with = "Option::deserialize")]
+        project_id: Option<String>,
+        limit: i64,
+    },
+    SetProviderCapacity {
+        operation_id: String,
+        expected_version: i64,
+        provider: Provider,
+        limit: i64,
+        manager_limit: i64,
     },
     SetQueuePaused {
         operation_id: String,
@@ -5241,9 +5289,12 @@ impl HumanCommand {
             | Self::SetStartingBranch { operation_id, .. }
             | Self::ApproveWorkspaceSetup { operation_id, .. }
             | Self::ResumeReviewCommit { operation_id, .. }
+            | Self::CleanupWorkspace { operation_id, .. }
             | Self::WithdrawStart { operation_id, .. }
             | Self::MakeReady { operation_id, .. }
             | Self::SetQueuePaused { operation_id, .. }
+            | Self::SetCapacity { operation_id, .. }
+            | Self::SetProviderCapacity { operation_id, .. }
             | Self::SetRunControls { operation_id, .. }
             | Self::AddDependency { operation_id, .. }
             | Self::RemoveDependency { operation_id, .. }

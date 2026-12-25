@@ -1,6 +1,208 @@
 use crate::domain::{DecisionOwner, RunControlSettings, RunControls, RunStopReason};
 use anyhow::{ensure, Result};
 use rusqlite::{params, Connection, Transaction};
+use serde_json::{json, Value};
+
+fn advance_capacity(tx: &Transaction<'_>, operation: &str, version: i64, limit: i64) -> Result<()> {
+    ensure!(
+        version > 0
+            && version < i64::MAX
+            && (1..=4).contains(&limit)
+            && !operation.trim().is_empty()
+            && operation.len() <= 128
+            && !operation.chars().any(char::is_control),
+        "Refresh capacity and choose a limit from 1 to 4."
+    );
+    ensure!(
+        !crate::workflow::start::restore_held(tx)?,
+        "Finish restore recovery first."
+    );
+    ensure!(
+        tx.execute(
+            "UPDATE task_capacity SET version=version+1 WHERE singleton=1 AND version=?1",
+            [version]
+        )? == 1,
+        "Capacity changed. Refresh and review the limits."
+    );
+    tx.execute("UPDATE state_revision SET revision=revision+1", [])?;
+    Ok(())
+}
+
+pub(crate) fn save_provider_capacity(
+    tx: &Transaction<'_>,
+    operation: &str,
+    version: i64,
+    provider: crate::domain::Provider,
+    limit: i64,
+    manager_limit: i64,
+) -> Result<crate::domain::OperationResult> {
+    ensure!(
+        (0..limit).contains(&manager_limit),
+        "Choose zero Managers for workers only, or leave at least one provider place for a worker."
+    );
+    advance_capacity(tx, operation, version, limit)?;
+    let id = provider.to_string();
+    ensure!(
+        tx.execute(
+            "UPDATE provider_capacity SET session_limit=?2,manager_limit=?3 WHERE provider=?1",
+            params![id, limit, manager_limit]
+        )? == 1,
+        "Refresh the selected provider."
+    );
+    Ok(crate::domain::OperationResult {
+        operation_id: operation.into(),
+        entity_kind: "provider_capacity".into(),
+        entity_id: id,
+        version: Some(version + 1),
+        state: "saved".into(),
+        detail: json!({"provider":provider,"limit":limit,"manager_limit":manager_limit}),
+    })
+}
+
+pub(crate) fn save_capacity(
+    tx: &Transaction<'_>,
+    operation: &str,
+    version: i64,
+    project: Option<&str>,
+    limit: i64,
+) -> Result<crate::domain::OperationResult> {
+    advance_capacity(tx, operation, version, limit)?;
+    if let Some(id) = project {
+        ensure!(id != "global" && !id.trim().is_empty() && id.len() <= 256
+            && tx.query_row("SELECT EXISTS(SELECT 1 FROM projects WHERE id=?1 AND internal_purpose IS NULL)",
+                [id], |r|r.get::<_,bool>(0))?, "Refresh the selected project.");
+        tx.execute(
+            "INSERT INTO project_capacity(project_id,task_limit) VALUES(?1,?2)
+            ON CONFLICT(project_id) DO UPDATE SET task_limit=excluded.task_limit",
+            params![id, limit],
+        )?;
+    } else {
+        tx.execute(
+            "UPDATE task_capacity SET global_limit=?1 WHERE singleton=1",
+            [limit],
+        )?;
+    }
+    Ok(crate::domain::OperationResult {
+        operation_id: operation.into(),
+        entity_kind: "capacity".into(),
+        entity_id: project.unwrap_or("global").into(),
+        version: Some(version + 1),
+        state: "saved".into(),
+        detail: json!({"project_id":project,"limit":limit}),
+    })
+}
+
+pub(crate) fn capacity(db: &Connection) -> Result<Value> {
+    let (version, limit, active): (i64, i64, i64) = db.query_row(
+        "SELECT version,global_limit,(SELECT count(*) FROM occupied_claims) FROM task_capacity",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+    let projects = db
+        .prepare(
+            "SELECT p.id,coalesce(pc.task_limit,2),count(c.id)
+        FROM projects p LEFT JOIN project_capacity pc ON pc.project_id=p.id
+        LEFT JOIN tasks t ON t.project_id=p.id LEFT JOIN occupied_claims c ON c.task_id=t.id
+        WHERE p.internal_purpose IS NULL GROUP BY p.id ORDER BY p.id",
+        )?
+        .query_map([], |r| {
+            Ok(json!({"project_id":r.get::<_,String>(0)?,
+            "limit":r.get::<_,i64>(1)?,"active":r.get::<_,i64>(2)?}))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let parked = db
+        .prepare("SELECT task_id,attempt_id FROM parked_claims ORDER BY task_id")?
+        .query_map([], |r| {
+            Ok(json!({"task_id":r.get::<_,String>(0)?,"attempt_id":r.get::<_,String>(1)?}))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut providers = Vec::new();
+    for provider in ["codex", "claude", "agy"] {
+        let counts = crate::store::session_counts(db, provider, None, None)?;
+        providers.push(
+            json!({"provider":provider,"limit":counts.limit,"manager_limit":counts.manager_limit,
+            "active":counts.active,"managers":counts.managers}),
+        );
+    }
+    Ok(
+        json!({"version":version,"global_limit":limit,"active":active,"maximum":4,
+        "projects":projects,"parked":parked,"providers":providers}),
+    )
+}
+
+pub(crate) fn refresh_places(store: &crate::store::Store) -> Result<()> {
+    let mut db = store.lock()?;
+    let tx = db.transaction()?;
+    if !crate::workflow::start::restore_held(&tx)? {
+        settle_places(&tx)?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+pub(crate) fn settle_places(db: &Connection) -> Result<()> {
+    ensure!(
+        !db.is_autocommit(),
+        "Task settlement requires an admission transaction."
+    );
+    let candidates = db
+        .prepare(
+            "SELECT p.id,p.task_id,p.attempt_id,p.proof FROM parkable_claims p
+        JOIN claims c ON c.id=p.id WHERE c.parked_generation IS NULL",
+        )?
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut verified = Vec::new();
+    for (id, task, attempt, generation) in candidates {
+        if let Err(error) =
+            crate::operations::require_schedule_member_effects_quiescent_in(db, &attempt)
+                .and_then(|()| crate::workflow::end::cleanup_evidence(db, &task))
+        {
+            if error.is::<rusqlite::Error>() {
+                return Err(error);
+            }
+            continue;
+        }
+        verified.push((id, attempt, generation));
+    }
+    for (id, attempt, generation) in verified {
+        db.execute(
+            "UPDATE claims SET parked_generation=?2 WHERE id=?1 AND attempt_id=?3
+            AND parked_generation IS NULL AND state='running'",
+            params![id, generation, attempt],
+        )?;
+    }
+    Ok(())
+}
+
+pub(crate) fn wait_reason(db: &Connection, task: &str) -> Result<Option<String>> {
+    Ok(db.query_row(
+        "SELECT CASE WHEN EXISTS(SELECT 1 FROM tasks t JOIN projects p ON p.id=t.project_id
+          JOIN delivery_holds h ON h.repository_identity=p.repository_identity OR h.repository_identity IS NULL
+          WHERE t.id=?1) THEN 'Resolve the pending publication or merge first.'
+        WHEN EXISTS(SELECT 1 FROM occupied_claims WHERE task_id=?1)
+        THEN NULL ELSE reason END FROM task_place_waits WHERE task_id=?1",
+        [task],
+        |r| r.get(0),
+    )?)
+}
+
+pub(crate) fn reacquire(tx: &Transaction<'_>, attempt: &str) -> Result<()> {
+    crate::delivery::require_local_write(tx, attempt)?;
+    tx.execute(
+        "UPDATE claims SET parked_generation=NULL WHERE attempt_id=?1
+        AND state='running' AND parked_generation IS NOT NULL",
+        [attempt],
+    )?;
+    Ok(())
+}
 
 /// Diagnostics can open a schema-1 workspace before its first writable
 /// startup. Empty connection-local views project controls as off without
@@ -28,8 +230,8 @@ pub(crate) fn load(db: &Connection, project: &str) -> rusqlite::Result<RunContro
         "SELECT c.project_id IS NOT NULL,c.started_at,c.paused,c.start_limit,c.failure_limit,
                 c.concurrency_limit,c.hold_checks,c.consecutive_failures,
                 (SELECT count(*) FROM automatic_task_starts WHERE project_id=p.id),
-                (SELECT count(*) FROM claims WHERE repository_identity=p.repository_identity
-                   AND state IN ('reserved','launching','running','unknown','stopping'))
+                (SELECT count(*) FROM occupied_claims claim JOIN tasks t ON t.id=claim.task_id
+                   WHERE t.project_id=p.id)
            FROM projects p LEFT JOIN project_run_controls c ON c.project_id=p.id
           WHERE p.id=?1",
     )?
@@ -153,7 +355,7 @@ pub(super) fn hold(
             return Some((code, DecisionOwner::Human));
         }
     }
-    (controls.active_tasks >= controls.settings.concurrency_limit)
+    (automatic && controls.active_tasks >= controls.settings.concurrency_limit)
         .then_some(("scheduler.project_capacity_full", DecisionOwner::Service))
 }
 

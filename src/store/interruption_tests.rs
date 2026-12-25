@@ -744,29 +744,7 @@ fn restorepoint_refuses_an_incompatible_manifest_before_replacing_live_data() {
 #[test]
 fn borrowed_checkout_baseline_requires_claim_and_preserves_start_identity() {
     let paths = restorepoint_paths();
-    let checkout = paths.root.join("checkout");
-    std::fs::create_dir_all(&checkout).unwrap();
-    for args in [
-        vec!["init"],
-        vec![
-            "-c",
-            "user.name=Fixture",
-            "-c",
-            "user.email=fixture@example.invalid",
-            "commit",
-            "--allow-empty",
-            "-m",
-            "fixture",
-        ],
-    ] {
-        assert!(std::process::Command::new("git")
-            .arg("-C")
-            .arg(&checkout)
-            .args(args)
-            .status()
-            .unwrap()
-            .success());
-    }
+    let checkout = crate::server::web_operation_tests::server_test_repository(&paths.root, 0).root;
     std::fs::write(checkout.join("preexisting.txt"), b"user bytes\n").unwrap();
     let repository = crate::workspace::inspect(&checkout).unwrap();
     let store = Store::open(&paths.database).unwrap();
@@ -1084,8 +1062,19 @@ fn borrowed_checkout_baseline_requires_claim_and_preserves_start_identity() {
     .unwrap();
     {
         let connection = store.lock().unwrap();
-        connection.execute("INSERT INTO snapshots(id,attempt_id,kind,snapshot_base,manifest_hash,manifest_json,complete,created_at,workspace_id,candidate_head)
-                VALUES(?1,'a','accepted',?2,?3,?4,1,'2026-01-01T00:00:00Z','w',?2)",params![candidate_id,candidate.candidate_head,candidate_hash,serde_json::to_string(&candidate).unwrap()]).unwrap();
+        connection.execute(
+            "INSERT INTO snapshots(id,attempt_id,kind,snapshot_base,manifest_hash,manifest_json,
+                complete,created_at,workspace_id,workspace_hash,original_base,candidate_head)
+             VALUES(?1,'a','accepted',?2,?3,?4,1,'2026-01-01T00:00:00Z','w',?3,?5,?6)",
+            params![
+                candidate_id,
+                candidate.snapshot_base,
+                candidate_hash,
+                serde_json::to_string(&candidate).unwrap(),
+                candidate.original_base,
+                candidate.candidate_head
+            ],
+        ).unwrap();
         connection.execute("UPDATE attempts SET status='running',phase='awaiting_human',candidate_hash=?1,accepted_snapshot_id=?2 WHERE id='a'",params![candidate_hash,candidate_id]).unwrap();
         connection.execute_batch("UPDATE claims SET state='running' WHERE id='claim'; UPDATE workspaces SET state='ready' WHERE id='w'; UPDATE tasks SET lifecycle='awaiting_review',attention='none' WHERE id='t';").unwrap();
     }

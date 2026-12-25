@@ -1,4 +1,4 @@
-use super::protection::{Launch, EFFORT, MODEL, VERSION};
+use super::protection::{verified_version, Launch, EFFORT, MODEL};
 use crate::operations::Application;
 use anyhow::{ensure, Context, Result};
 use std::fs::File;
@@ -122,6 +122,12 @@ fn require_opening(app: &Application, id: &str, plan: &Launch) -> Result<()> {
     plan.check_lease(&db, id)
 }
 
+pub(super) fn matches_version(digest: Option<&str>, output: &[u8]) -> bool {
+    digest
+        .and_then(verified_version)
+        .is_some_and(|version| output.strip_suffix(b"\n").unwrap_or(output) == version.as_bytes())
+}
+
 pub(super) fn spawn(app: &Application, plan: &Launch, id: &str) -> Result<(Child, File)> {
     plan.revalidate(app)?;
     require_opening(app, id, plan)?;
@@ -131,7 +137,7 @@ pub(super) fn spawn(app: &Application, plan: &Launch, id: &str) -> Result<(Child
         Duration::from_secs(10),
     )?;
     ensure!(
-        status.success() && std::str::from_utf8(&output)?.trim() == VERSION,
+        status.success() && matches_version(plan.image.sha256.as_deref(), &output),
         "Installed Claude version changed."
     );
     let mut command = sandbox(plan, true)?;

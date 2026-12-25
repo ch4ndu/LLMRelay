@@ -49,6 +49,9 @@ projections:
     selected run must match candidate, revision and coverage. Unselected
     runs are historical. Reported acceptance is separate from verified checks.
   files: |
+    Review task diffs on the Mac if the starting point includes selected
+    staged or working edits. The host withholds the comparison and line
+    feedback on the phone, including requests with a saved file reference.
     Start with empty revision and prior. Search is a case-insensitive literal
     file-name substring of at most 256 UTF-8 bytes. Echo revision when paging.
     To change comparison start at zero with empty revision and the returned

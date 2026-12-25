@@ -93,6 +93,7 @@ struct QueueFilters: Equatable {
 extension WorkspaceTicket {
     var runSummary: String {
         let attempt = task["active_attempt"]
+        if task["lifecycle"] == "done" && lane == .queued { return "Repair pending" }
         if task["lifecycle"] == "done" { return "Finished" }
         if !attempt.id.isEmpty { return "Attempted" }
         if task.fields["active_attempt"] == J.null && task["lifecycle"].oneOf("backlog", "ready", "cancelled", "ended") {
@@ -201,9 +202,16 @@ extension DesktopModel {
                 group = ticket.task["progress"]["waiting_reason"].present ? .waiting : .running
             }
             var summary = group == .done && !ticket.timestamp.isEmpty ? ticket.status + " · " + ticket.timestamp : ticket.status
+            if group == .waiting, let reason = state.taskWait(ticket.task) { summary = reason }
             if group == .waiting, ticket.task.isolatedTask {
                 let plan = state.workspacePlan(for: ticket.task)
-                if plan["needs_review"].flag { summary = "Review workspace changes · " + summary }
+                if ticket.task["lifecycle"].oneOf("backlog", "ready") && plan["reserved_base"].present {
+                    if let issue = state.workspaceRunIssue(for: ticket.task) {
+                        summary = issue + " · " + summary
+                    } else {
+                        summary = "Fresh plan · " + summary
+                    }
+                } else if plan["needs_review"].flag { summary = "Review workspace changes · " + summary }
                 if plan["branch"].present { summary += " · Starting branch · " + plan["branch"].text }
             }
             entries.append(QueueEntry(identity: identity, group: group, focus: .task(ticket.id),
@@ -508,6 +516,8 @@ private struct QueueDetail: View {
     @ViewBuilder private func taskDetail(_ ticket: WorkspaceTicket) -> some View {
         if row.group == .waiting || ticket.task["lifecycle"] == "ready" {
             WorkspacePlanSummary(model: model, task: ticket.task)
+        } else {
+            TaskPlaces(state: model.state, task: ticket.task)
         }
         switch row.focus {
         case .request(let id, let target):
@@ -579,7 +589,10 @@ private struct QueueDetail: View {
             Text("Live output is unavailable. Open Sessions to check recorded activity.")
         }
         Divider()
-        Text(verbatim: ticket.runSummary + " · " + ticket.location).foregroundColor(studio.muted)
+        let plan = model.state.workspacePlan(for: ticket.task)
+        let run = ticket.task["lifecycle"].oneOf("backlog", "ready") && plan["reserved_base"].present
+            ? "Previous run in History" : ticket.runSummary
+        Text(verbatim: run + " · " + ticket.location).foregroundColor(studio.muted)
         HStack {
             if row.group == .needsYou {
                 Button("Open task") { open(.inbox) }.desktopAction(.navigation)

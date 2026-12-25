@@ -43,9 +43,10 @@ steps:
   open: Merge the reviewed head into the displayed target using the merge method.
 scope: |
   Use the host's current accepted isolated TRIP result, normal approval,
-  current final evidence and required checks. No waiver, fork, pre-push hook
-  or moved target. Publish requires WRITE, MAINTAIN or ADMIN. Merge requires
-  WRITE, an approved clean open pull request with no queue or auto-merge and
+  current final evidence and required checks. Tasks with selected staged
+  or working edits require Mac review and delivery. No waiver, fork,
+  pre-push hook or moved target. Publish requires WRITE, MAINTAIN or ADMIN.
+  Merge requires WRITE, an approved clean open pull request with no queue or auto-merge and
   a complete successful rollup of 1–50 contexts.
   Keep the saved manifest within 256 entries and 4 MiB. Inspect all outgoing
   commits including later reversions, plus the effective change. The combined
@@ -59,8 +60,10 @@ scope: |
   access. A target change after the final check cannot be excluded atomically.
 recovery: |
   The host links a mobile receipt to an exact delivery journal operation.
-  A recorded request alone never proves delivery. Pending work reserves its
-  repository for phone actions and its task for desktop mutations. Use the
+  A recorded request alone never proves delivery. Pending work blocks
+  competing publication on the Mac and phone for that repository or
+  GitHub destination. It also blocks cleanup for the local repository
+  and prevents a new backup until resolved. Use the
   Mac delivery view to refresh GitHub when needed. Then use Check outcome
   in Mobile access. Neither lookup resends a mutation. Only a verified
   result or proven absence of handoff clears an unresolved request.

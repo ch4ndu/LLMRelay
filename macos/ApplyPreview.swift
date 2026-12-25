@@ -4,6 +4,7 @@ enum DeliveryAction: String, CaseIterable {
     case create, open, update, merge, refresh, cancel, rework
 
     var handlesExistingOperation: Bool { self == .cancel || self == .refresh }
+    var publishesInput: Bool { self == .create || self == .open || self == .update }
 
     var title: String {
         switch self {
@@ -49,16 +50,21 @@ extension J {
         }
     }
 
-    private func deliveryText(_ limit: Int, multiline: Bool = false) -> Bool {
+    private func deliveryText(_ limit: Int, multiline: Bool = false, prText: Bool = false) -> Bool {
         guard isString, text.utf8.count <= limit, !sensitivePermissionText(text) else { return false }
-        let forbidden = multiline ? CharacterSet.controlCharacters.subtracting(CharacterSet(charactersIn: "\r\n\t")) : .controlCharacters
-        return text.rangeOfCharacter(from: forbidden) == nil &&
-            !text.unicodeScalars.contains(where: { $0.properties.isBidiControl })
+        if !prText {
+            let forbidden = multiline ? CharacterSet.controlCharacters.subtracting(CharacterSet(charactersIn: "\r\n\t")) : .controlCharacters
+            guard text.rangeOfCharacter(from: forbidden) == nil else { return false }
+        }
+        return text.unicodeScalars.allSatisfy { scalar in
+            !scalar.properties.isBidiControl && (scalar.properties.generalCategory != .control ||
+                (multiline && (scalar == "\t" || scalar == "\n" || scalar == "\r")))
+        }
     }
 
     private var githubLogin: Bool {
         (1...39).contains(text.utf8.count) && !text.hasPrefix("-") && !text.hasSuffix("-") &&
-            !text.contains("--") && !sensitivePermissionText(text) &&
+            !sensitivePermissionText(text) &&
             text.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-") }
     }
 
@@ -88,10 +94,10 @@ extension J {
                            options: .regularExpression) == nil
     }
 
-    var validPRTitle: Bool { present && deliveryText(256) && publicationText }
-    var validPRBody: Bool { deliveryText(32768, multiline: true) && publicationText }
+    var validPRTitle: Bool { present && deliveryText(256, prText: true) && publicationText }
+    var validPRBody: Bool { deliveryText(32768, multiline: true, prText: true) && publicationText }
     static let prFeedbackLimit = 4096
-    var validPRFeedback: Bool { deliveryText(Self.prFeedbackLimit, multiline: true) && present && publicationText }
+    var validPRFeedback: Bool { deliveryText(Self.prFeedbackLimit, multiline: true, prText: true) && present && publicationText }
 
     var validDeliveryQuery: Bool {
         guard fields.count == 5, self["target"].deliveryTargetValid, case .bool = self["live"] else { return false }
@@ -101,7 +107,10 @@ extension J {
     }
 
     var validDeliveryCommand: Bool {
-        guard fields.count == 10, self["kind"] == "pull_request", self["operation_id"].deliveryUUID,
+        guard fields.count == (fields["allow_input"] == nil ? 10 : 11),
+              fields["allow_input"] == nil || self["allow_input"] == false ||
+                (self["allow_input"] == true && DeliveryAction(rawValue: self["action"].text)?.publishesInput == true),
+              self["kind"] == "pull_request", self["operation_id"].deliveryUUID,
               self["target"].deliveryTargetValid, self["preview"].validWorkspaceKey,
               self["title"].validPRTitle, self["body"].validPRBody,
               fields["method"] == J.null || self["method"].mergeMethod,
@@ -197,6 +206,57 @@ extension J {
         return previous == nil || previous == self["head"]
     }
 
+    private var validSelectedInput: Bool {
+        let input = self["selected_input"]
+        if input.isNull { return true }
+        guard input.fields.count == 3, input["commit"].validWorkspaceCommit, input["parent"].validWorkspaceCommit,
+              input["commit"] != input["parent"], input["commit"].text.count == input["parent"].text.count,
+              case .array(let files) = input["files"], !files.isEmpty,
+              J.array(files.map(\.editIdentity)).validEditSelection,
+              files.allSatisfy({ $0.fields.count == 6 && $0.validEditEvidence }) else { return false }
+        return files.reduce(Int64(0)) { $0 + ($1["bytes"].number ?? 0) } <= J.snapshotByteLimit
+    }
+
+    func matchesSelectedInput(_ plan: J) -> Bool {
+        let input = self["selected_input"]
+        if plan["edits"].items.isEmpty { return input.isNull && self["base"] == plan["reserved_base"] }
+        guard !input.isNull, validSelectedInput, input["parent"] == plan["reviewed_base"],
+              self["base"] == input["parent"], input["commit"] == plan["reserved_base"], self["target_head"].validWorkspaceCommit,
+              plan.excludesSetupCopies(input["files"].items) else { return false }
+        let selection: J = ["edits": .array(input["files"].items.map(\.editIdentity))]
+        return plan.sameEdits(selection)
+    }
+
+    func inputHistoryShown(for action: DeliveryAction) -> Bool {
+        let input = self["selected_input"]
+        let commits = self["commits"].items
+        guard action.publishesInput, !input.isNull, validSelectedInput, self["base"] == input["parent"],
+              validOutgoingHistory, let first = commits.first, permitsAction(action.rawValue) else { return false }
+        if action == .update {
+            return validPRLink && first["parent"] == self["pr_head"] && self["pr_head"] != input["parent"] &&
+                !commits.contains { $0["commit"] == input["commit"] || $0["commit"] == input["parent"] }
+        }
+        guard first.matches(input, "commit", "parent") else { return false }
+        let files = first["files"].items
+        return files.count == input["files"].items.count && input["files"].items.allSatisfy { version in
+            files.contains { file in
+                guard file["path"].text.utf8.elementsEqual(version["path"].text.utf8),
+                      file["status"] == version["status"], file.fields["new_mode"] == version.fields["mode"],
+                      let size = file["bytes"].number, let selected = version["bytes"].number,
+                      size >= selected else { return false }
+                if version["mode"].isNull { return file.fields["hash"] == J.null && selected == 0 }
+                return file["hash"] == version["digest"]
+            }
+        }
+    }
+
+    var inputHistoryLines: [String] {
+        let input = self["selected_input"]
+        guard !input.isNull else { return [] }
+        return ["Selected input commit · " + input["commit"].text, "Source parent · " + input["parent"].text,
+                "Reviewed remote target · " + self["target_head"].text] + input["files"].items.map(\.editEvidence)
+    }
+
     func matchesDeliveryPreview(_ query: J) -> Bool {
         guard query.validDeliveryQuery, self["target"].sameDeliveryTarget(query["target"]),
               case .array(let actions) = self["actions"], actions.count <= DeliveryAction.allCases.count,
@@ -210,7 +270,8 @@ extension J {
                     "base", "head", "target_branch", "target_head", "remote_head", "pr_number", "pr_url", "pr_head",
                     "title", "body", "method", "methods", "files", "commits", "checks", "reviews", "hooks", "progress",
                     "operation_id", "merged_commit"]
-        guard Set(fields.keys) == Set(keys), deliveryStatusValid,
+        guard Set(fields.keys) == Set(keys + (fields["selected_input"] == nil ? [] : ["selected_input"])),
+              validSelectedInput, deliveryStatusValid,
               self["preview"].isNull ? actions.isEmpty : self["preview"].validWorkspaceKey,
               self["repository"].isNull || self["repository"].validRepository,
               self["actor"].isNull || self["actor"].githubLogin,
@@ -245,16 +306,17 @@ extension J {
               !self["state"].oneOf("merged", "closed", "conflict", "blocked", "queued", "interrupted", "pushing", "creating", "updating", "merging")
         else { return false }
         let first = self["commits"].items.first
+        let source = self["selected_input"].isNull ? self["base"] : self["selected_input"]["parent"]
         switch action {
         case "create":
             return self["state"].oneOf("local", "ready", "failed") && self["pr_number"].isNull &&
-                self["remote_head"].isNull && first?["parent"] == self["base"]
+                self["remote_head"].isNull && first?["parent"] == source
         case "open":
             return self["operation_id"].deliveryUUID && self["pr_number"].isNull && self["remote_head"] == self["head"]
         case "update":
             return !self["pr_number"].isNull && self["pr_head"].present && self["remote_head"] == self["pr_head"] &&
                 self["head"] != self["pr_head"] && (first?["parent"] == self["pr_head"] ||
-                    (first?["parent"] == self["base"] && self["commits"].items.contains { $0["commit"] == self["pr_head"] }))
+                    (first?["parent"] == source && self["commits"].items.contains { $0["commit"] == self["pr_head"] }))
         case "merge", "rework":
             guard self["state"].oneOf("ready", "open"), self["operation_id"].deliveryUUID,
                   validPRLink, !self["pr_number"].isNull,
@@ -268,12 +330,15 @@ extension J {
     }
 
     func excludesPrivateInputs(of plan: J) -> Bool {
-        plan.excludesSetupCopies(self["files"].items) &&
+        plan.excludesSetupCopies(self["files"].items) && plan.excludesSetupCopies(self["selected_input"]["files"].items) &&
             self["commits"].items.allSatisfy { plan.excludesSetupCopies($0["files"].items) }
     }
 
     func permitsDelivery(_ command: J) -> Bool {
-        command.validDeliveryCommand && self["actions"].items.contains(command["action"]) &&
+        guard let action = DeliveryAction(rawValue: command["action"].text) else { return false }
+        let needsInput = !self["selected_input"].isNull && action.publishesInput
+        return command.validDeliveryCommand && command["allow_input"].flag == needsInput &&
+            (!needsInput || inputHistoryShown(for: action)) && self["actions"].items.contains(command["action"]) &&
             self["target"].sameDeliveryTarget(command["target"]) && matches(command, "preview", "method") &&
             self["operation_id"] == command["prior"] && permitsAction(command["action"].text) &&
             ["title", "body"].allSatisfy { self[$0].text.utf8.elementsEqual(command[$0].text.utf8) }

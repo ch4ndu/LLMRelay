@@ -65,6 +65,11 @@ fn publication_rejects_ambiguous_destinations_and_checkout_requests() {
         "target":{"project_id":"p","task_id":"t","attempt_id":"a","snapshot_id":"s","candidate_hash":"a".repeat(64)},
         "preview":"b".repeat(64),"action":"create","title":"Title","body":"Body","method":null,"prior":null,"feedback":null});
     assert!(valid_command(&body));
+    assert!(valid_text("Review 👩‍💻", "First\r\nSecond", None));
+    for mark in ['\u{061c}', '\u{200e}', '\u{200f}', '\u{202e}', '\u{2069}'] {
+        assert!(!valid_text(&format!("Review{mark}"), "", None));
+        assert!(!valid_text("Review", &mark.to_string(), None));
+    }
     body["action"] = json!("apply");
     assert!(!valid_command(&body));
     body["action"] = json!("update");
@@ -350,6 +355,14 @@ fn publication_requires_remote_base_exact_leases_and_independent_pr_confirmation
     );
     let first = commit("first")?;
     let repo = workspace::inspect_for_registration(&source)?;
+    {
+        use crate::snapshot::comparison::delivery::repository_lock;
+        let held = repository_lock(&repo.common_directory)?;
+        assert!(repository_lock(&repo.common_directory.join(".")).is_err());
+        let _independent = repository_lock(&bare)?;
+        drop(held);
+        let _reacquired = repository_lock(&repo.common_directory)?;
+    }
     let root = dir.join("private");
     journal::directory(&root)?;
     journal::directory(&dir.join("home"))?;
@@ -443,6 +456,7 @@ fn publication_requires_remote_base_exact_leases_and_independent_pr_confirmation
     client.import(&repo, &base, &first)?;
     assert_eq!(pull::decision(None, &initial, &first).2, Some("create"));
     let mut record = Record {
+        selected_input: None,
         instance: String::new(),
         sequence: 0,
         id: Uuid::new_v4().to_string(),
@@ -461,6 +475,7 @@ fn publication_requires_remote_base_exact_leases_and_independent_pr_confirmation
         registration: "project".into(),
         generation: Uuid::new_v4().to_string(),
         repository: client.repository.clone(),
+        repository_identity: Some(repo.identity.clone()),
         repo_id: 7,
         repo_node: "repo7".into(),
         pr_node: None,
@@ -476,6 +491,8 @@ fn publication_requires_remote_base_exact_leases_and_independent_pr_confirmation
         visibility: "private".into(),
         text_hash: json_hash(&("Title", "Body"))?,
         published: None,
+        unpublished_target: None,
+        recovered_create: None,
         hook_session: None,
         number: None,
         pr_id: None,
@@ -491,7 +508,8 @@ fn publication_requires_remote_base_exact_leases_and_independent_pr_confirmation
         Store::open(&paths.database)?,
         std::env::current_exe()?,
     )?;
-    let create = Command {
+    let mut create = Command {
+        allow_input: None,
         kind: "pull_request".into(),
         operation_id: record.id.clone(),
         target: record.target.clone(),
@@ -545,19 +563,65 @@ fn publication_requires_remote_base_exact_leases_and_independent_pr_confirmation
         pull::decision(Some(&record), &initial, &first).2,
         Some("refresh")
     );
-    let interrupted = record.clone();
+    let mut interrupted = record.clone();
+    let boot = crate::supervisor::system_boot_identity()?;
+    interrupted.hook_session = Some((boot.clone(), None));
+    assert!(interrupted.require_stopped_hook().is_err());
+    let (platform, _) = boot.rsplit_once(':').context("Missing boot identity")?;
+    interrupted.hook_session = Some((format!("{platform}:{}", Uuid::new_v4()), None));
+    interrupted.save(&app, "interrupted", "Pre-push hook outcome unconfirmed.")?;
+    reconcile::startup(&app.store, &paths)?;
+    assert!(reconcile::cleanup_binding(&*app.store.lock()?, &paths, "task").is_err());
+
+    let mut refresh = record.clone();
+    let mut command: Command = serde_json::from_value(body.clone())?;
+    command.operation_id = Uuid::new_v4().to_string();
+    command.action = "refresh".into();
+    command.prior = Some(interrupted.id.clone());
+    refresh.id = command.operation_id.clone();
+    refresh.action = command.action.clone();
+    refresh.prior = command.prior.clone();
+    refresh.sequence = 1;
+    refresh.request = json_hash(&command)?;
+    refresh.state = "failed".into();
+    assert!(!refresh.recovers_create(&interrupted)?);
+    let observed = client.observe("main", &branch)?;
+    refresh.confirm_stopped_create(&interrupted, &observed)?;
+    refresh.save(&app, "failed", "Interrupted pre-push check cleared.")?;
+    app.store.lock()?.execute(
+        "DELETE FROM operation_receipts WHERE operation_id=?1",
+        [&refresh.id],
+    )?;
+    assert!(reconcile::cleanup_binding(&*app.store.lock()?, &paths, "task").is_err());
+    reconcile::startup(&app.store, &paths)?;
+    assert!(!reconcile::cleanup_binding(&*app.store.lock()?, &paths, "task")?.1);
+    let mut different = interrupted.clone();
+    different.hook_session = Some((boot, None));
+    assert!(!refresh.recovers_create(&different)?);
+
+    create.operation_id = Uuid::new_v4().to_string();
+    create.prior = Some(refresh.id.clone());
+    body = serde_json::to_value(&create)?;
+    record.id = create.operation_id.clone();
+    record.prior = create.prior.clone();
+    record.sequence = 2;
+    record.request = json_hash(&create)?;
     record.state = "failed".into();
+    assert!(!record.proven_unpublished());
     assert_eq!(
         pull::decision(Some(&record), &initial, &first).2,
         Some("create")
     );
+    record.failed_push(&app, &initial, "Push did not start.")?;
+    assert!(!reconcile::cleanup_history(&*app.store.lock()?, &paths, "task")?.1);
     record.save(&app, "pushing", "Push outcome unconfirmed.")?;
+    assert!(reconcile::cleanup_history(&*app.store.lock()?, &paths, "task").is_err());
     let folder = paths.root.join("pull-requests");
     for bytes in [b"{".to_vec(), serde_json::to_vec(&record)?] {
         let tmp = folder.join(format!(".{}.{}.tmp", record.id, Uuid::new_v4()));
         crate::config::atomic_write_mode(&tmp, &bytes, Some(0o600))?;
         reconcile::startup(&app.store, &paths)?;
-        assert_eq!(journal::entries(&paths)?.len(), 1);
+        assert_eq!(journal::entries(&paths)?.len(), 3);
     }
     assert!(matches!(
         client.push(&branch, &first, None, || true, None)?,
@@ -570,7 +634,12 @@ fn publication_requires_remote_base_exact_leases_and_independent_pr_confirmation
     reconcile::startup(&app.store, &paths)?;
     assert!(reconcile::require_settled(&paths).is_err());
     let restored = reconcile::history(&app.store, &paths)?;
-    assert_eq!(restored.len(), 1);
+    assert_eq!(restored.len(), 3);
+    {
+        let db = app.store.lock()?;
+        assert!(journal::require_available(&db, &repo.identity, "other").is_err());
+        journal::require_available(&db, "git:/independent", "other")?;
+    }
     let reply = request(&app, path, body.clone())?;
     assert_eq!(
         reply,
@@ -599,6 +668,9 @@ fn publication_requires_remote_base_exact_leases_and_independent_pr_confirmation
     assert_eq!(pushed.target, advanced);
     let mut advanced_before_push = initial.clone();
     advanced_before_push.target.clone_from(&advanced);
+    refresh.target_head.clone_from(&advanced);
+    refresh.confirm_stopped_create(&interrupted, &advanced_before_push)?;
+    assert!(!refresh.recovers_create(&interrupted)?);
     assert_eq!(
         pull::decision(Some(&interrupted), &advanced_before_push, &first).2,
         Some("refresh")
@@ -613,11 +685,12 @@ fn publication_requires_remote_base_exact_leases_and_independent_pr_confirmation
     assert_eq!(pushed.head.as_ref(), Some(&first));
     assert_eq!(pull::decision(None, &pushed, &first).2, None);
     assert_eq!(
-        pull::decision(restored.first(), &pushed, &first).2,
+        pull::decision(restored.last(), &pushed, &first).2,
         Some("refresh")
     );
     record.published = Some(first.clone());
     record.save(&app, "pushed", "Confirmed task branch.")?;
+    journal::require_available(&*app.store.lock()?, &repo.identity, "other")?;
     reconcile::require_settled(&paths)?;
     assert_eq!(
         pull::decision(Some(&record), &pushed, &first).2,
@@ -669,8 +742,22 @@ fn publication_requires_remote_base_exact_leases_and_independent_pr_confirmation
     assert!(pull::confirmed_closed(&record, &closed));
     closed.head = None;
     assert!(pull::confirmed_closed(&record, &closed));
+    let sibling = workspace::branch::task_name("sibling");
+    pull::require_destination(
+        std::slice::from_ref(&record),
+        "sibling",
+        &pushed,
+        &sibling,
+        "main",
+    )?;
     for pending in ["merging", "queued"] {
         record.state = pending.into();
+        let history = std::slice::from_ref(&record);
+        assert!(pull::require_destination(history, "sibling", &pushed, &sibling, "main").is_err());
+        pull::require_destination(history, "sibling", &pushed, &sibling, "release")?;
+        assert!(
+            pull::require_destination(history, "sibling", &pushed, &branch, "release").is_err()
+        );
         assert_eq!(pull::decision(Some(&record), &pushed, &first).2, None);
     }
     record.state = "failed".into();
@@ -698,7 +785,7 @@ fn publication_requires_remote_base_exact_leases_and_independent_pr_confirmation
     pushed.pr.as_mut().unwrap().open = true;
     record.prior = Some(record.id.clone());
     record.id = Uuid::new_v4().to_string();
-    record.sequence = 1;
+    record.sequence += 1;
     record.action = "update".into();
     record.state = "interrupted".into();
     record.head = second.clone();
@@ -757,7 +844,7 @@ fn publication_requires_remote_base_exact_leases_and_independent_pr_confirmation
     pushed.head = Some(first.clone());
     assert_eq!(pull::decision(Some(&record), &pushed, &second).2, None);
     pushed.head = Some(second.clone());
-    assert_eq!(reconcile::history(&app.store, &paths)?.len(), 2);
+    assert_eq!(reconcile::history(&app.store, &paths)?.len(), 4);
     record.published = Some(second.clone());
     record.save(&app, "open", "Confirmed the updated pull request.")?;
     reconcile::require_settled(&paths)?;
@@ -799,25 +886,36 @@ fn publication_requires_remote_base_exact_leases_and_independent_pr_confirmation
     let rebase = rewrite(&second, &one)?;
     pushed.head = None;
     pushed.pr.as_mut().unwrap().open = false;
-    assert!(merge::prove_history(&client, &rounds, &pushed, None).is_err());
+    assert!(merge::prove_history(&client, &base, &rounds, &pushed, None).is_err());
     for (method, result) in [("squash", squash), ("rebase", rebase)] {
         client.import(&repo, &base, &result)?;
         pushed.target = result.clone();
         pushed.pr.as_mut().unwrap().merged = Some(result.clone());
-        let proof = merge::prove_history(&client, &rounds, &pushed, None)?;
+        let proof = merge::prove_history(&client, &base, &rounds, &pushed, None)?;
         assert_eq!(proof.method, method);
         assert_eq!(proof.commit, result);
-        assert!(merge::prove_history(&client, &rounds, &pushed, Some((&first, method))).is_err());
-        assert!(merge::prove_history(&client, &rounds, &pushed, Some((&base, method))).is_ok());
+        assert!(
+            merge::prove_history(&client, &base, &rounds, &pushed, Some((&first, method))).is_err()
+        );
+        assert!(
+            merge::prove_history(&client, &base, &rounds, &pushed, Some((&base, method))).is_ok()
+        );
     }
     pushed.target = one.clone();
     let pr = pushed.pr.as_mut().unwrap();
     pr.head = first.clone();
     pr.merged = Some(one);
-    let ambiguous = merge::prove_history(&client, &rounds[..1], &pushed, None)
+    let ambiguous = merge::prove_history(&client, &base, &rounds[..1], &pushed, None)
         .err()
         .unwrap();
     assert!(safe_reason(&ambiguous).contains("squashed or rebased"));
-    assert!(merge::prove_history(&client, &rounds[..1], &pushed, Some((&base, "rebase"))).is_ok());
+    assert!(merge::prove_history(
+        &client,
+        &base,
+        &rounds[..1],
+        &pushed,
+        Some((&base, "rebase"))
+    )
+    .is_ok());
     Ok(())
 }

@@ -541,25 +541,73 @@ fn accepted_trip_feedback_uses_the_sealed_parent_and_the_accepted_copy() -> Resu
             task: "task".into(),
         },
     )?;
-    let receipt = handle(
-        &call(&app, &scope, &write),
-        Request::Comment {
-            file: serde_json::from_value(file.clone())?,
-            range: LineRange {
-                side: LineSide::Old,
-                first: 1,
-                last: 1,
-                hunk: "1".into(),
+    let submit = || {
+        handle(
+            &call(&app, &scope, &write),
+            Request::Comment {
+                file: serde_json::from_value(file.clone())?,
+                range: LineRange {
+                    side: LineSide::Old,
+                    first: 1,
+                    last: 1,
+                    hunk: "1".into(),
+                },
+                text: "Keep this line".into(),
             },
-            text: "Keep this line".into(),
-        },
-    )?;
+        )
+    };
+    let receipt = submit()?;
     assert_eq!(receipt["state"], "APPLIED");
     let history = read(
         "feedback",
         json!({"kind":"comments","file":file,"offset":0}),
     )?;
     assert_eq!(history["value"]["items"][0]["text"], "Keep this line");
+    let detail = comparison::detail(
+        &call(&app, &scope, &write),
+        "task",
+        &serde_json::from_value(file.clone())?,
+    )?;
+    let blocked = |error: anyhow::Error| {
+        assert_eq!(error.downcast_ref::<Failure>(), Some(&Failure::Blocked));
+    };
+    for source in ["index", "working"] {
+        let parent = "a".repeat(40);
+        let plan = json!({"branch":"main","base":parent,"checkout":{},"policy":"policy",
+            "inputs":{},"copies":[],"commands":[],"input":{"parent":parent,"commit":"b".repeat(40),
+            "tree":"c".repeat(40),"time":1,"files":[{"path":"answer","source":source,
+            "status":"modified","mode":"100644","bytes":4,"digest":hex::encode(Sha256::digest(b"old\n")),"identity":"saved"}]}});
+        {
+            let db = app.store.lock()?;
+            db.execute("INSERT INTO task_workspace_plans(task_id,branch,reviewed_base,review_json,explicit_review,reserved_base)
+                VALUES('task','main',?1,?2,1,?3)", params![parent,plan.to_string(),"b".repeat(40)])?;
+            assert!(crate::workspace::reservation::input(&db, "task")?.is_some());
+            blocked(detail.verify(&db, "task").unwrap_err());
+        }
+        for previous in ["", prior.as_str()] {
+            blocked(
+                read(
+                    "review",
+                    json!({"kind":"files","revision":"","prior":previous,"search":"","offset":0}),
+                )
+                .unwrap_err(),
+            );
+        }
+        for feature in ["review", "feedback"] {
+            blocked(read(feature, json!({"kind":"lines","file":file,"offset":0})).unwrap_err());
+        }
+        blocked(
+            read(
+                "feedback",
+                json!({"kind":"comments","file":file,"offset":0}),
+            )
+            .unwrap_err(),
+        );
+        blocked(submit().unwrap_err());
+        app.store
+            .lock()?
+            .execute("DELETE FROM task_workspace_plans WHERE task_id='task'", [])?;
+    }
     app.store.lock()?.execute(
         "UPDATE freeze_intents SET state='abandoned' WHERE id='first'",
         [],

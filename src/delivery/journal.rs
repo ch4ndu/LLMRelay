@@ -21,6 +21,8 @@ pub(super) struct Record {
     pub registration: String,
     pub generation: String,
     pub repository: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repository_identity: Option<String>,
     pub repo_id: u64,
     pub repo_node: String,
     pub pr_node: Option<String>,
@@ -29,6 +31,8 @@ pub(super) struct Record {
     pub branch: String,
     pub target_branch: String,
     pub base: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_input: Option<workspace::overlay::Input>,
     pub target_head: String,
     pub head: String,
     pub actor: String,
@@ -36,6 +40,10 @@ pub(super) struct Record {
     pub visibility: String,
     pub text_hash: String,
     pub published: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unpublished_target: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovered_create: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hook_session: Option<(String, Option<i32>)>,
     pub number: Option<u64>,
@@ -116,8 +124,12 @@ pub(super) fn entries(paths: &InstancePaths) -> Result<Vec<Record>> {
                 && valid_repository(&r.repository)
                 && oid(&r.head)
                 && oid(&r.base)
+                && r.selected_input
+                    .as_ref()
+                    .is_none_or(|input| input.valid() && input.commit == r.base)
                 && oid(&r.target_head)
                 && r.published.as_deref().is_none_or(oid)
+                && (r.unpublished_target.is_none() || r.proven_unpublished())
                 && r.branch == workspace::branch::task_name(&r.target.task_id)
                 && workspace::branch::valid(&r.target_branch)
                 && r.number.is_some() == r.pr_id.is_some()
@@ -157,6 +169,39 @@ pub(super) fn entries(paths: &InstancePaths) -> Result<Vec<Record>> {
     Ok(records)
 }
 
+pub(super) fn require_available(db: &Connection, repository: &str, task: &str) -> Result<()> {
+    let conflict: bool = db.query_row(
+        "WITH related AS (SELECT a.id FROM attempts a JOIN tasks t ON t.id=a.task_id
+          JOIN projects p ON p.id=t.project_id WHERE p.repository_identity=?1)
+         SELECT EXISTS(SELECT 1 FROM delivery_holds WHERE (repository_identity=?1 OR repository_identity IS NULL)
+                   AND task_id IS NOT ?2)
+         OR EXISTS(SELECT 1 FROM chat_project_leases WHERE repository_identity=?1)
+         OR EXISTS(SELECT 1 FROM chats WHERE repository_identity=?1 AND state!='closed')
+         OR EXISTS(SELECT 1 FROM occupied_claims WHERE repository_identity=?1)
+         OR EXISTS(SELECT 1 FROM trip_setup_operations s JOIN projects p ON p.id=s.project_id
+                   WHERE p.repository_identity=?1 AND s.state IN ('applying','recovery_required'))
+         OR EXISTS(SELECT 1 FROM cmux_task_workspaces m JOIN tasks t ON t.id=m.task_id JOIN projects p ON p.id=t.project_id
+                   WHERE p.repository_identity=?1 AND m.state IN ('opening','open','unknown'))
+         OR EXISTS(SELECT 1 FROM workspace_setup_runs s JOIN workspaces w ON w.id=s.workspace_id
+                   WHERE w.repository_identity=?1 AND s.state='preparing')
+         OR EXISTS(SELECT 1 FROM workspace_cleanup c JOIN tasks t ON t.id=c.task_id JOIN projects p ON p.id=t.project_id
+                   WHERE p.repository_identity=?1 AND c.intent IS NOT NULL AND c.remaining_count>0)
+         OR EXISTS(SELECT 1 FROM check_runs WHERE attempt_id IN related
+                   AND status IN ('launch_reserved','running','launch_ambiguous','recovery_required'))
+         OR EXISTS(SELECT 1 FROM launch_permits WHERE attempt_id IN related AND state='issued')
+         OR EXISTS(SELECT 1 FROM permission_requests WHERE attempt_id IN related
+                   AND (state='pending' OR delivery_state IN ('reserved','unknown')))
+         OR EXISTS(SELECT 1 FROM freeze_intents WHERE attempt_id IN related AND state IN ('reserved','capturing','recovery_required'))
+         OR EXISTS(SELECT 1 FROM rework_intents WHERE parent_attempt_id IN related AND state IN ('materializing','recovery_required'))
+         OR EXISTS(SELECT 1 FROM sessions s JOIN role_generations g ON g.id=s.role_generation_id
+                   WHERE g.attempt_id IN related AND (s.status NOT IN ('exited','launch_failed')
+                     OR EXISTS(SELECT 1 FROM resume_invocations i WHERE i.session_id=s.id
+                       AND i.state NOT IN ('exited','proven_nondelivery'))))",
+        params![repository, task], |row| row.get(0))?;
+    ensure!(!conflict, "Finish conflicting repository work, close the chat or resolve pending delivery before publishing.");
+    Ok(())
+}
+
 impl Record {
     // A restored database may precede several durable journal writes.
     pub fn can_advance_to(&self, next: &Self) -> bool {
@@ -184,6 +229,126 @@ impl Record {
         }
     }
 
+    fn no_publication(&self) -> bool {
+        self.published.is_none()
+            && self.number.is_none()
+            && self.pr_id.is_none()
+            && self.pr_node.is_none()
+            && self.integration.is_none()
+    }
+
+    pub fn proven_unpublished(&self) -> bool {
+        self.state == "failed"
+            && self.action == "create"
+            && self.unpublished_target.as_ref() == Some(&self.target_head)
+            && self.recovered_create.is_none()
+            && self.no_publication()
+            && self.hook_session.is_none()
+    }
+
+    fn recovery_key(&self, prior: &Record) -> Result<Option<String>> {
+        if prior.state != "interrupted"
+            || prior.action != "create"
+            || prior.hook_session.is_none()
+            || prior.recovered_create.is_some()
+            || !prior.no_publication()
+            || self.action != "refresh"
+            || self.prior.as_ref() != Some(&prior.id)
+            || self.hook_session.is_some()
+            || !self.no_publication()
+            || self.target != prior.target
+            || self.registration != prior.registration
+            || self.generation != prior.generation
+            || self.repository != prior.repository
+            || self.repository_identity.is_none()
+            || self.repository_identity != prior.repository_identity
+            || self.repo_id != prior.repo_id
+            || self.repo_node != prior.repo_node
+            || self.branch != prior.branch
+            || self.target_branch != prior.target_branch
+            || self.target_head != prior.target_head
+            || self.base != prior.base
+            || self.selected_input != prior.selected_input
+            || self.head != prior.head
+            || self.actor != prior.actor
+            || self.actor_id != prior.actor_id
+            || self.visibility != prior.visibility
+        {
+            return Ok(None);
+        }
+        Ok(Some(json_hash(&(
+            prior,
+            &self.id,
+            &self.request,
+            &self.preview,
+        ))?))
+    }
+
+    pub fn recovers_create(&self, prior: &Record) -> Result<bool> {
+        Ok(self.state == "failed"
+            && self.recovered_create.is_some()
+            && self.recovered_create == self.recovery_key(prior)?)
+    }
+
+    pub fn require_stopped_hook(&self) -> Result<()> {
+        let (boot, session) = self
+            .hook_session
+            .as_ref()
+            .context("Cannot confirm the interrupted pre-push check stopped.")?;
+        let current = crate::supervisor::system_boot_identity()?;
+        ensure!(
+            crate::supervisor::boot_identity_proves_reboot(boot, &current)
+                || (boot == &current
+                    && match session {
+                        Some(id) => runners::session_stopped(*id)?,
+                        None => false,
+                    }),
+            "Cannot confirm the interrupted pre-push check stopped. Restart the Mac and refresh."
+        );
+        Ok(())
+    }
+
+    pub fn confirm_stopped_create(
+        &mut self,
+        prior: &Record,
+        remote: &github::Remote,
+    ) -> Result<()> {
+        self.recovered_create = None;
+        prior.require_stopped_hook()?;
+        if remote.repo_id == self.repo_id
+            && remote.node == self.repo_node
+            && remote.actor == self.actor
+            && remote.actor_id == self.actor_id
+            && remote.visibility == self.visibility
+            && remote.target == self.target_head
+            && remote.head.is_none()
+            && remote.pr.is_none()
+        {
+            self.recovered_create = self.recovery_key(prior)?;
+        }
+        Ok(())
+    }
+
+    pub fn failed_push(
+        &mut self,
+        app: &Application,
+        remote: &github::Remote,
+        reason: &str,
+    ) -> Result<()> {
+        if self.action == "create" {
+            ensure!(
+                remote.repo_id == self.repo_id
+                    && remote.node == self.repo_node
+                    && remote.target == self.target_head
+                    && remote.head.is_none()
+                    && remote.pr.is_none(),
+                "Check the publication destination before continuing."
+            );
+            self.unpublished_target = Some(remote.target.clone());
+        }
+        self.save(app, "failed", reason)
+    }
+
     pub fn pending(&self) -> bool {
         matches!(
             self.state.as_str(),
@@ -205,10 +370,15 @@ impl Record {
             self.instance == key && operation(&self.id),
             "Publication storage changed."
         );
+        if state != "failed" {
+            self.unpublished_target = None;
+            self.recovered_create = None;
+        }
         self.reason = reason.into();
         self.progress.push(reason.into());
         ensure!(
-            (state == "merged") == self.integration.is_some()
+            (self.unpublished_target.is_none() || self.proven_unpublished())
+                && (state == "merged") == self.integration.is_some()
                 && self
                     .integration
                     .as_ref()
@@ -222,9 +392,30 @@ impl Record {
         Ok(())
     }
     pub fn save(&mut self, app: &Application, state: &str, reason: &str) -> Result<()> {
+        // Only a recorded intent can need an outcome after another reader took the lock.
+        let _journal = if self.pending() {
+            crate::snapshot::comparison::delivery::acquire_for_outcome(&app.paths.artifacts)?
+        } else {
+            acquire(&app.paths.artifacts)?
+        };
+        let mut db = app.store.admission_connection()?;
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if self.state.is_empty()
+            || self.action == "refresh"
+            || matches!(
+                state,
+                "interrupted" | "pushing" | "updating" | "creating" | "merging"
+            )
+        {
+            require_available(
+                &tx,
+                self.repository_identity
+                    .as_deref()
+                    .context("Check the publication repository.")?,
+                &self.target.task_id,
+            )?;
+        }
         self.persist(&app.paths, state, reason)?;
-        let mut db = app.store.lock()?;
-        let tx = db.transaction()?;
         super::reconcile::write(&tx, self)?;
         tx.commit()?;
         Ok(())

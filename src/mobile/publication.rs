@@ -1,7 +1,10 @@
 use super::{oid, Failure};
 use crate::{
-    delivery::service::Evidence, mobile::evidence, snapshot::comparison::Request, store::json_hash,
-    workspace::branch,
+    delivery::service::Evidence,
+    mobile::evidence,
+    snapshot::comparison::Request,
+    store::json_hash,
+    workspace::{branch, cleanup, reservation},
 };
 use anyhow::{ensure, Context, Result};
 use rusqlite::{params, Connection};
@@ -24,6 +27,8 @@ pub(super) struct Source {
 }
 
 pub(super) fn source(db: &Connection, project: &str, task: &str) -> Result<Source> {
+    cleanup::require_live(db, task)?;
+    ensure!(reservation::input(db, task)?.is_none(), Failure::Blocked);
     // Normal TRIP handoff only. Exception decisions and Main copies have different proofs.
     let mut saved = db.query_row(
         "SELECT a.id,s.id,s.manifest_hash,a.base_revision,o.head,p.repository_identity,
@@ -56,8 +61,7 @@ pub(super) fn source(db: &Connection, project: &str, task: &str) -> Result<Sourc
            AND NOT EXISTS(SELECT 1 FROM workflow_run_bindings WHERE attempt_id=a.id AND family!='trip')
            AND NOT EXISTS(SELECT 1 FROM trip_progression_decisions WHERE attempt_id=a.id AND action IN ('accept','waive'))
            AND NOT EXISTS(SELECT 1 FROM implementation_lanes WHERE attempt_id=a.id AND required=1 AND state!='yielded')
-           AND NOT EXISTS(SELECT 1 FROM claims WHERE repository_identity=p.repository_identity
-                AND id!=cl.id AND state IN ('reserved','launching','running','unknown','stopping'))
+           AND NOT EXISTS(SELECT 1 FROM occupied_claims WHERE repository_identity=p.repository_identity AND id!=cl.id)
            AND NOT EXISTS(SELECT 1 FROM recovery_records WHERE (attempt_id=a.id OR id='database-restore-hold')
                 AND state='attention_required')
            AND NOT EXISTS(SELECT 1 FROM check_runs WHERE attempt_id=a.id

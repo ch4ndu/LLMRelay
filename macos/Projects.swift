@@ -665,7 +665,7 @@ struct ProjectsView: View {
                             Button("Check folder again") { inspectionAttempt += 1 }
                         } else if let inspection = checked?.inspection {
                             Label(inspection.summary, systemImage: "checkmark.circle").font(.headline)
-                            Text("Copies use committed files. Local edits stay in this folder.")
+                            Text("Copies start from committed files. Include local edits only by selecting versions in Workspace setup.")
                         }
                         Text("Project name").font(.headline)
                         TextField("Project name", text: $name)
@@ -712,7 +712,7 @@ struct ProjectsView: View {
         let label = name.trimmed
         context.send(["kind": "register_project", "display_name": .string(label), "path": .string(canonical),
                       "expected_commit": .string(inspection.commit), "expected_identity": .string(inspection.identity)],
-                     "Add project", "\(label)\n\(canonical)\n\(inspection.summary)\n\nRegister this commit. Copies use committed files. Local edits stay in this folder. You’ll decide when queued tasks start. Adding this project won’t run an agent or edit files.",
+                     "Add project", "\(label)\n\(canonical)\n\(inspection.summary)\n\nRegister this commit. Copies use committed files by default. You’ll decide when queued tasks start. Adding this project won’t run an agent or edit files.",
                      validate: { reply in
             let result = reply["result"]
             return result["entity_kind"] == "project" && result["state"] == "created" && result["version"] == 1 &&

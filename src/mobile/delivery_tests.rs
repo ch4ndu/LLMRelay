@@ -20,14 +20,12 @@ impl Application {
         &self,
         link: &Link,
     ) -> Result<impl Fn() -> Result<Value> + '_> {
+        let feature = permission(link.action);
         let mut grant = scope();
-        grant
-            .config
-            .features
-            .extend([Feature::Publish, Feature::Review]);
+        grant.config.features.extend([feature, Feature::Review]);
         let mut write = intent(
             &grant,
-            Feature::Publish,
+            feature,
             Target::Task {
                 task: link.target.task_id.clone(),
             },
@@ -207,6 +205,7 @@ fn latest_run_and_identical_refreeze_block_preview_and_confirmation() -> Result<
     let saved = accepted(&db)?;
     assert_eq!(saved.evidence()?.checks, vec!["Unit tests"]);
     for change in [
+        "INSERT INTO workspace_cleanup VALUES('task','cleanup_held','pending',1,NULL,'intent')",
         "UPDATE task_branch_owners SET head=lower(hex(zeroblob(20)))",
         "UPDATE claims SET state='complete'",
         "UPDATE role_results SET consumed_at=NULL",
@@ -295,6 +294,35 @@ fn exact_receipt_guards_handoff_and_lost_reply_replays_without_a_review() -> Res
     )?;
     assert_eq!(replay(&grant)?["state"], "PENDING");
     app.require_delivery_available("elsewhere")?;
+    {
+        let db = app.store.lock()?;
+        db.execute(
+            "INSERT INTO tasks(id,project_id,title,lifecycle,created_at,updated_at)
+            VALUES('sibling','project','Other','backlog','now','now')",
+            [],
+        )?;
+        db.execute_batch("INSERT INTO projects(id,display_name,repository_path,repository_identity,base_revision,created_at,updated_at)
+            VALUES('other','Other','/tmp/other','other-repo','base','now','now');
+            INSERT INTO tasks(id,project_id,title,lifecycle,created_at,updated_at)
+            VALUES('unrelated','other','Other','backlog','now','now')")?;
+        let changed = Repository {
+            name: "different/destination".into(),
+            node: "other-node".into(),
+            id: 99,
+        };
+        assert!(admin::available(&db, &changed, "sibling", None)
+            .unwrap_err()
+            .is::<service::Pending>());
+        assert!(admin::available(&db, &changed, "sibling", Some("another-operation")).is_err());
+        admin::available(&db, &changed, "unrelated", None)?;
+        admin::available(&db, &push()?.repository, "task", Some(&write.id))?;
+        assert!(Application::require_mobile_settled(&db, None).is_err());
+        assert!(
+            Application::require_mobile_destination(&db, &push()?.repository, "sibling").is_err()
+        );
+        assert!(crate::delivery::reconcile::cleanup_binding(&db, &app.paths, "sibling").is_err());
+    }
+    assert!(app.require_delivery_available("sibling").is_err());
     assert!(app.require_delivery_available("task").is_err());
     let mut replacement = grant.clone();
     replacement.grant = Uuid::new_v4().to_string();
@@ -384,6 +412,10 @@ fn old_missing_plan_proves_nondelivery_only_for_guarded_input_after_restart() ->
     assert!(readback(&app, Some(&write.id)).is_err());
     assert!(app.require_delivery_available("task").is_err());
     assert_eq!(write.existing(&app, &grant)?.unwrap()["state"], "UNCERTAIN");
+    assert!(
+        crate::delivery::reconcile::cleanup_binding(&*app.store.lock()?, &app.paths, "task")
+            .is_err()
+    );
     let repo = push()?.repository;
     assert!(admin::available(&*app.store.lock()?, &repo, "other", None).is_err());
     app.store.lock()?.execute(
@@ -393,6 +425,9 @@ fn old_missing_plan_proves_nondelivery_only_for_guarded_input_after_restart() ->
     )?;
     assert_eq!(readback(&app, Some(&write.id))?[0]["state"], "refused");
     app.require_delivery_available("task")?;
+    assert!(
+        !crate::delivery::reconcile::cleanup_binding(&*app.store.lock()?, &app.paths, "task")?.1
+    );
     std::fs::remove_dir_all(root)?;
     Ok(())
 }

@@ -592,7 +592,9 @@ private struct LessonBrowser: View {
                             Text(scope == .recurring ? "Repeated lessons" : "Lessons")
                                 .font(studio.title).accessibilityAddTraits(.isHeader)
                             if scope == .list || scope == .recurring {
-                                Text("Agents can reuse verified lessons. Choose a task and check sharing to see what was sent.")
+                                Text(scope == .recurring
+                                     ? "Choose Draft project note on a verified source. For a guide, select sources from at least two independent tasks, then choose Compare → Draft guide."
+                                     : "Open Repeated lessons for note and guide suggestions. Choose a task and check sharing to see what was sent.")
                                     .font(.callout).foregroundColor(studio.muted)
                             }
                             response
@@ -868,11 +870,12 @@ private struct LessonBrowser: View {
     @ViewBuilder private var batchActions: some View {
         let support = Set(rows.filter { $0["exposure"] == "none" }.map { $0["task_id"].text })
         Text("Compare selected sources").font(.headline)
+        Text("Draft guide links the selected sources for review. You write the steps, save a draft and approve it separately.")
         Text("\(support.count) tasks may count as independent evidence. Check that at least two support the same steps before drafting a guide.")
             .font(.callout).foregroundColor(studio.muted)
         HStack {
             Button("Draft guide") { model.openLessonDraft(projectID: project, sources: rows, guide: true) }
-                .desktopAction(.primary).disabled(support.count < 2)
+                .desktopAction(.primary).disabled(support.count < 2 || model.busy || model.readOnly || model.pending != nil)
             Button("Stop using selected lessons…") { stop(rows) }.desktopAction(.destructive).disabled(model.busy)
         }
     }
@@ -906,8 +909,11 @@ private struct LessonBrowser: View {
                         .accessibilityAddTraits(chosen ? .isSelected : [])
                     Button("Draft project note") {
                         model.openLessonDraft(projectID: project, sources: [item], guide: false)
-                    }.desktopAction(.primary)
+                    }.desktopAction(.primary).disabled(model.busy || model.readOnly || model.pending != nil)
+                        .accessibilityLabel("Draft project note from " + taskName(item["task_id"].text))
                 }
+                Text("Review the linked source in a new draft. Nothing is approved or attached automatically.")
+                    .font(.callout).foregroundColor(studio.muted)
             }
             HStack {
                 Button("Compare same file") {

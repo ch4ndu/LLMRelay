@@ -308,7 +308,10 @@ struct DecisionContext {
         }
     }
     var workspace: String {
-        if !main { return "Separate workspace" }
+        if !main {
+            let inputs = state.workspacePlan(for: task).editSummary
+            return inputs.isEmpty ? "Separate workspace" : "Separate workspace\n" + inputs
+        }
         let scope = task["workflow"]["checkout_scope"]
         let root = scope["task_id"] == task["id"] && scope["project_id"] == project["id"] &&
             scope["workspace_mode"] == "main_checkout" ? scope["checkout_root"].text : ""
@@ -1048,6 +1051,7 @@ private struct TaskDecisions: View {
                             facts("Request " + id)
                         }
                         status.studioCard()
+                        TaskPlaces(state: context.state, task: task)
                         LocalReviewCommits(model: context.model, task: task)
                         EndTaskControls(model: context.model, task: context.task, project: context.project)
                         if context.state.endBlocksWork(context.task) {
@@ -1167,7 +1171,7 @@ private struct TaskDecisions: View {
             } else if context.needsTeamSetup {
                 Text(verbatim: context.setupHint + " Your draft is saved.")
             } else if context.queuedWriterTest {
-                Text(verbatim: writerTestStatus(task, project: context.project, decisions: context.decisions))
+                Text(verbatim: writerTestStatus(task, project: context.project, state: context.state))
             } else if context.run["probe_admission_id"].filled && context.run["stage"] == "waiting_to_start" {
                 Text("Continue this agent check in Project setup.")
             } else if !checksFirst && !decisionFirst && progress["waiting_reason"].filled {
@@ -2153,6 +2157,8 @@ private struct ResultActions: View {
         let attempt = context.attempt
         let request: J
         var effect = rework ? "Start another run for this task. This can use provider credits." : acceptanceSummary
+        let inputs = context.state.workspacePlan(for: context.task).editSummary
+        if !inputs.isEmpty { effect += "\nReview covers agent changes from this input only.\n" + inputs }
         if context.single {
             var command: J = ["kind": rework ? "request_rework" : "accept_result", "task_id": context.task["id"],
                 "attempt_id": context.run["attempt_id"], "expected_version": context.version,
@@ -4017,6 +4023,9 @@ private struct ProgressionPanel: View {
         case "replan":
             return "Start a linked run with the saved files. Only unused allowances carry over. Additional rounds apply to plan review. Approvals do not carry over."
         case "fresh_plan":
+            if isolated {
+                return "Return to Drafts and keep the task branch at the reserved commit. The new run won’t copy files or inherit approvals from this run. History and charges remain. Review task knowledge and remaining allowances, then choose Queue task separately."
+            }
             return "End this run without copying files. History and charges remain. Choose Queue task separately to start again."
         case "refresh":
             return "Save the current Main files as a new candidate. Inspect the new revision before deciding. Files stay in place."

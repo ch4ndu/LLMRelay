@@ -98,8 +98,11 @@ fn merged(db: &Connection, snapshot: &str) -> Result<Option<journal::Record>> {
         [snapshot],|r|r.get(0)).optional()?;
     let Some(raw) = raw else { return Ok(None) };
     let r: journal::Record = serde_json::from_str(&raw)?;
+    workspace::cleanup::require_merge_history(db, &r.target.task_id, &r.generation)?;
     ensure!(
-        r.integration.as_ref().is_some_and(|i| i.valid(&r)) && journal::matches_saved(db, &r)?,
+        r.integration.as_ref().is_some_and(|i| i.valid(&r))
+            && journal::matches_saved(db, &r)?
+            && r.selected_input == workspace::reservation::input(db, &r.target.task_id)?,
         "Restore the independent merge record before using this result."
     );
     Ok(Some(r))

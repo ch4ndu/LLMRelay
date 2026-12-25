@@ -345,6 +345,7 @@ struct EndTaskControls: View {
     let project: J
 
     var body: some View {
+        TaskCleanup(model: model, task: task)
         if let end = model.state.taskEnd(for: task), !model.state.agentCheckTaskIDs.contains(task.id) {
             VStack(alignment: .leading, spacing: 8) {
                 if end.phase != .available {
@@ -370,7 +371,7 @@ struct EndTaskControls: View {
                 if end.phase == .ended {
                     if !end.row["reason"].present {
                         Text("History is available. Ending this task did not publish or merge changes.")
-                        if let count = end.row["workspace_count"].number, count > 0 {
+                        if model.state.cleanupSummary(task).isNull, let count = end.row["workspace_count"].number, count > 0 {
                             Text("Workspaces kept for inspection · \(count)")
                         }
                     }

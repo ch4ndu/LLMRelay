@@ -68,9 +68,12 @@ rules: |
   taskBranch together. Display all three source fields. Send only the scope
   unchanged. The Mac rechecks setup, dispatch and the reviewed source before
   queuing. A changed tip needs a fresh review. After confirmation the branch
-  can advance until worktree reservation. Use the Mac for setup, hooks,
-  original-folder work and Full access. Capacity counts visible project
-  claims. Other projects can consume places. Approval rules still apply.
+  can advance until worktree reservation if it retains the confirmed commit.
+  Use the Mac for returned drafts, selected edits, setup, hooks,
+  original-folder work and Full access. The capacity.active field counts
+  occupied places in this project, excluding parked tasks. The capacity.limit field is the
+  project task limit. Other projects share the app limit. Automatic start
+  controls and approval rules still apply independently.
   Queue returns capacity, tasks, more and impact. Omitted impact disables the
   switch during restore or when more than 100 affected tasks prevent full
   review. Echo impact to bind the affected set. The switch governs automatic

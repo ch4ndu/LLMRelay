@@ -27,6 +27,11 @@ fn current(db: &Connection, task: &str, prior: &str) -> Result<Option<Publicatio
         prior.is_empty() || uuid::Uuid::parse_str(prior).is_ok(),
         Failure::Invalid
     );
+    // The old side of a deletion can contain selected local edits. Main also has a baseline.
+    ensure!(
+        crate::workspace::reservation::input(db, task)?.is_none(),
+        Failure::Blocked
+    );
     // TRIP may copy a sealed candidate into a different accepted snapshot.
     // Single agent accepts the candidate itself. Neither changes the original base.
     let sql = "WITH source AS (

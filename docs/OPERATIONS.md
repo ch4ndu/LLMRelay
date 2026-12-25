@@ -497,6 +497,32 @@ When the task ends, open an unstarted dependent and choose **Review dependencies
 Use **Release dependency…** or **Redirect to…** to change a direct link. Indirect links remain. For a task that has already
 started, use **End task… → Start over** and edit the new draft.
 
+### Review workspace cleanup
+
+1. Open **Settings → Storage**. Choose **Check size** to see the current total
+   and a breakdown by workspace. If a size is unavailable, check the hold
+   and refresh. This check gives no permission to delete anything. Choose
+   **Open task history**. In **Activity**, choose **Review workspace
+   cleanup…**.
+2. Check the path for each attempt. An earlier attempt may have its own
+   workspace. Any copies you saved elsewhere still take up disk space.
+   Save what you need before continuing.
+3. After ending a task, choose **Delete task workspaces…** to remove its
+   copies. For an accepted, unmerged result, **Discard accepted result…**
+   permanently ends the option to publish it. Dependent tasks stay blocked.
+   A pending PR or uncertain outcome can prevent these actions.
+4. Check what stays and what will be lost. If AgentPane lists unexpected
+   files, review them separately. Confirm with the named button. Return
+   does not authorize deletion.
+
+A verified merge can trigger cleanup once the worktree matches the saved
+result and the processes have stopped. The original project, commits,
+branch, reports, decisions, PR links and any published work stay in place.
+Close editors and shells using a listed folder before cleanup. If the
+review changes or a file is in use, check what remains. After a lost reply,
+use **Check request status**. Choose **Retry cleanup…** only after reviewing
+the remaining items. A database restore cannot bring deleted files back.
+
 ## Continue with another agent
 
 In **Watch → Progress** or **Watch → Sessions**, select the relevant
@@ -1087,7 +1113,7 @@ reuse old qualification evidence to bypass these checks.
 
 ## Database restore points
 
-This pre-beta build creates schema 5 in an empty workspace. The service checks
+This pre-beta build creates schema 6 in an empty workspace. The service checks
 the instance lock and any interrupted restore before opening the database.
 Use a matching app to inspect earlier data. For an incompatible database,
 review [Start fresh and retained data](#start-fresh-and-retained-data).
@@ -1366,6 +1392,17 @@ Refresh the task to recheck time-sensitive notices after reconnecting. Use the m
 The session view keeps **Session open**, native accepted-turn evidence and report submission separate. An implementation report awaits processing or verification; neither label means the task is accepted. A later accepted turn can make that report historical. For native dialogs without a supported signal, use **View output** and explicit keyboard control; the app does not guess from terminal text. See the [signal matrix](PERMISSION_SIGNAL_MATRIX.md).
 
 ### Provider capacity and usage recovery
+
+In **Settings → Task limits**, review current use across projects.
+A task may need several sessions. If the provider is set to **Workers
+only**, a Manager cannot start on it. Change both numbers together,
+then confirm the limits shown. An agent can still be waiting on a
+different provider or on the last place reserved for a worker.
+See [task and session limits](WORKFLOWS.md#service-rules-for-parallel-work-and-review).
+
+After a lost reply, use **Check request status**. Check the recorded
+operation and the refreshed limits before making another change.
+A matching number on its own cannot confirm who changed it.
 
 Task Activity explains the affected role, provider and model, retained checkout
 changes, reports and checkpoints, and the corrective action for each provider

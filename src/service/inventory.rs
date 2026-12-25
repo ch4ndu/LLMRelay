@@ -13,7 +13,7 @@ pub(super) struct Item {
     id: Option<String>,
     task_id: Option<String>,
     active: Option<bool>,
-    title: Option<String>,
+    pub(super) title: Option<String>,
     pub state: Option<String>,
     version: Option<i64>,
     pub path: Option<PathBuf>,
@@ -106,6 +106,8 @@ pub(super) struct Summary {
     #[serde(skip)]
     pub check_hold: bool,
     #[serde(skip)]
+    pub parked: bool,
+    #[serde(skip)]
     pub external_hold: bool,
     revision: i64,
     projects: u64,
@@ -140,12 +142,18 @@ pub(super) fn read_summary(
     deadline: Instant,
 ) -> Result<Summary> {
     let count = |sql: &str| db.query_row(sql, [], |row| row.get::<_, u64>(0));
+    let parked = count("SELECT EXISTS(SELECT 1 FROM parked_claims)")? != 0;
     let mut summary = Summary {
         revision: crate::store::read_state_revision(db)?,
+        parked,
         external_hold: shutdown::unverified_retirement(db)? || crate::delivery::reconcile::require_settled(paths).is_err(),
         check_hold: count("SELECT EXISTS(SELECT 1 FROM check_runs)")? != 0
             && crate::supervisor::system_boot_identity()
-                .and_then(|boot| shutdown::verify_check_births(db, &boot))
+                .and_then(|boot| if parked {
+                    shutdown::check_births(db, &boot, true)
+                } else {
+                    shutdown::verify_check_births(db, &boot)
+                })
                 .is_err(),
         projects: count("SELECT count(*) FROM projects WHERE internal_purpose IS NULL")?,
         saved_ideas: count("SELECT count(*) FROM ideas WHERE snapshot_json IS NOT NULL AND converted_task_id IS NULL")?,
@@ -153,13 +161,13 @@ pub(super) fn read_summary(
         active_chats: count("SELECT count(*) FROM chats WHERE state!='closed'")?,
         active_sessions: count("SELECT count(*) FROM sessions WHERE status NOT IN ('exited','launch_failed')")?,
         unresolved: db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM claims WHERE state IN ('reserved','launching','running','unknown','stopping'))
+            "SELECT EXISTS(SELECT 1 FROM occupied_claims)
               OR EXISTS(SELECT 1 FROM workspace_setup_runs WHERE state='preparing')
               OR EXISTS(SELECT 1 FROM recovery_records WHERE state='attention_required')
               OR EXISTS(SELECT 1 FROM launch_permits WHERE state='issued')
               OR EXISTS(SELECT 1 FROM resume_invocations WHERE state NOT IN ('exited','proven_nondelivery'))
               OR EXISTS(SELECT 1 FROM cmux_task_workspaces WHERE state IN ('opening','open','unknown'))
-              OR EXISTS(SELECT 1 FROM operation_receipts WHERE operation_kind='taskdeck_delivery_pending')",
+              OR EXISTS(SELECT 1 FROM delivery_holds)",
             [], |row| row.get(0),
         )?,
         ..Summary::default()
@@ -219,9 +227,10 @@ pub(super) fn read_summary(
 fn read_tasks(db: &Connection, deadline: Instant, summary: &mut Summary) -> Result<()> {
     let mut tasks = db.prepare(
         "SELECT t.id,t.title,t.lifecycle,t.version,
-            t.lifecycle IN ('in_progress','validation','awaiting_review')
-              OR EXISTS(SELECT 1 FROM claims c WHERE c.task_id=t.id
-                AND c.state IN ('reserved','launching','running','unknown','stopping')) AS active
+            (t.lifecycle IN ('in_progress','validation','awaiting_review')
+              AND NOT EXISTS(SELECT 1 FROM parked_claims WHERE task_id=t.id))
+              OR EXISTS(SELECT 1 FROM occupied_claims c WHERE c.task_id=t.id) AS active,
+            EXISTS(SELECT 1 FROM parked_claims WHERE task_id=t.id)
          FROM tasks t JOIN projects p ON p.id=t.project_id
          WHERE p.internal_purpose IS NULL AND t.archived_at IS NULL
          ORDER BY active DESC,t.id",
@@ -238,6 +247,9 @@ fn read_tasks(db: &Connection, deadline: Instant, summary: &mut Summary) -> Resu
         summary.items.push(Item {
             kind: "task",
             active: Some(active),
+            reason: row
+                .get::<_, bool>(5)?
+                .then_some("Parked. Keep the workspace, task branch and any pull request."),
             id: Some(row.get(0)?),
             title: Some(row.get(1)?),
             state: Some(state),
@@ -257,7 +269,6 @@ const UNAPPLIED: &str = "
     WHERE a.status='done' AND a.human_acceptance_at IS NOT NULL AND a.accepted_snapshot_id IS NOT NULL
       AND p.internal_purpose IS NULL AND COALESCE(sel.workspace_mode,'isolated_worktree')!='main_checkout'
       AND COALESCE(json_extract(w.policy_json,'$.workspace_mode'),'isolated_worktree')!='main_checkout'
-      AND json_extract(w.policy_json,'$.baseline_snapshot_id') IS NULL
     ORDER BY a.id";
 
 fn read_workspaces(
@@ -271,7 +282,14 @@ fn read_workspaces(
             w.repository_identity=p.repository_identity
             AND coalesce(json_extract(w.policy_json,'$.workspace_mode'),'isolated_worktree')='isolated_worktree'
             AND coalesce(json_extract(w.policy_json,'$.workspace_ownership'),'')!='borrowed_checkout'
-            AND NOT EXISTS(SELECT 1 FROM projects other WHERE other.repository_path=w.path)
+            AND NOT EXISTS(SELECT 1 FROM projects other WHERE other.repository_path=w.path),
+            (SELECT owner.branch || coalesce((
+                SELECT ' · PR #' || json_extract(r.result_json,'$.number')
+                FROM operation_receipts r WHERE r.actor_key=t.id AND r.operation_kind='pull_request_v5'
+                  AND json_type(r.result_json,'$.number')='integer'
+                ORDER BY r.rowid DESC LIMIT 1),'')
+             FROM parked_claims parked JOIN task_branch_owners owner ON owner.attempt_id=parked.attempt_id
+             WHERE parked.task_id=t.id)
          FROM workspaces w JOIN attempts a ON a.id=w.attempt_id JOIN tasks t ON t.id=a.task_id
          JOIN projects p ON p.id=t.project_id ORDER BY w.id",
     )?;
@@ -288,6 +306,7 @@ fn read_workspaces(
             id: Some(row.get(0)?),
             state: Some(row.get(2)?),
             task_id: Some(row.get(5)?),
+            title: row.get(8)?,
             reason: Some("Keep this folder. AgentPane has not verified its ownership."),
             ..Item::default()
         };
@@ -300,7 +319,10 @@ fn read_workspaces(
             if let Ok(metadata) = fs::symlink_metadata(&path) {
                 item.identity = Some(Identity::from(&metadata));
                 item.bytes = folder_bytes(&path, deadline).ok();
-                if row.get::<_, bool>(7)? && summary.managed.len() <= LIST_LIMIT {
+                if item.title.is_some() {
+                    item.reason =
+                        Some("Keep this parked workspace, its branch and any pull request.");
+                } else if row.get::<_, bool>(7)? && summary.managed.len() <= LIST_LIMIT {
                     summary.managed.push((path.clone(), original, row.get(6)?));
                 }
             }

@@ -2159,7 +2159,10 @@ fn recorded_restart_decision(
             DecisionDisposition::RetryDeferred,
             DecisionEvidenceState::Pending,
             DecisionOwner::Service,
-            "exact resume remains queued until its persisted capacity due time",
+            facts
+                .candidate_reason
+                .as_deref()
+                .unwrap_or("Exact resume is queued until its next capacity check."),
             "wait_for_capacity",
             false,
         )

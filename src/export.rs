@@ -1384,23 +1384,38 @@ mod tests {
     #[tokio::test]
     async fn public_export_omits_freeform_aliases_and_corrupt_log_bytes() {
         const FAKE_ALIAS: &str = "anon:0123456789abcdef0123456789abcdef";
+        const ACTIVE_GUIDE: &str = "docs/PRIVATE-ACTIVATED-GUIDANCE.md";
         let caller_ids = ["PRIVATE-CUSTOMER-SECRET", FAKE_ALIAS];
         let root =
             std::env::temp_dir().join(format!("PRIVATE-ACCESS-FOLDER-{}", uuid::Uuid::new_v4()));
         let paths = InstancePaths::resolve(Some(root.clone())).unwrap();
         std::fs::create_dir_all(&paths.state).unwrap();
+        std::fs::create_dir_all(paths.artifacts.join("worktrees")).unwrap();
+        let project_root = root.clone();
+        let repository = tokio::task::spawn_blocking(move || {
+            let repo = crate::server::web_operation_tests::server_test_repository(&project_root, 1);
+            std::fs::create_dir(repo.root.join("docs")).unwrap();
+            std::fs::write(repo.root.join(ACTIVE_GUIDE), b"Project guidance\n").unwrap();
+            repo
+        })
+        .await
+        .unwrap();
         let store = Store::open(&paths.database).unwrap();
         {
             let connection = store.lock().unwrap();
             let now = "2026-10-29T00:00:00Z";
             let (definition, definition_hash) =
                 crate::workflow::ensure_single_agent_definition(&connection, now).unwrap();
-            connection.execute_batch(r#"INSERT INTO projects(id,display_name,repository_path,repository_identity,base_revision,created_at,updated_at)
-                VALUES('export-project','Private project','/unused/export-project','export-repository','base','2026-10-29','2026-10-29');
-                INSERT INTO tasks(id,project_id,title,lifecycle,attention,created_at,updated_at)
+            connection.execute(
+                "INSERT INTO projects(id,display_name,repository_path,repository_identity,base_revision,created_at,updated_at)
+                 VALUES('export-project','Private project',?1,?2,?3,'2026-10-29','2026-10-29')",
+                params![repository.root.to_string_lossy(), repository.identity, repository.head],
+            ).unwrap();
+            connection.execute_batch(r#"INSERT INTO tasks(id,project_id,title,lifecycle,attention,created_at,updated_at)
                 VALUES('export-task','export-project','PRIVATE-TASK-TITLE','in_progress','needs_input','2026-10-29','2026-10-29');
                 INSERT INTO attempts(id,task_id,context_id,phase,base_revision,configuration_revision,status,created_at,updated_at)
-                VALUES('export-attempt','export-task','export-context','agent_execution','base',1,'needs_input','2026-10-29','2026-10-29');
+                SELECT 'export-attempt','export-task','export-context','agent_execution',base_revision,1,'needs_input','2026-10-29','2026-10-29'
+                FROM projects WHERE id='export-project';
                 INSERT INTO role_generations(id,attempt_id,role,provider,generation,config_revision,status,authority_generation,created_at,updated_at)
                 VALUES('export-generation','export-attempt','implementer','codex',1,1,'exited','export-authority','2026-10-29','2026-10-29');
                 INSERT INTO sessions(id,role_generation_id,provider,status,launch_config_json,executable_version,transcript_epoch,launch_state,exit_json,created_at,updated_at)
@@ -1408,7 +1423,7 @@ mod tests {
                     '{"success":false,"code":7,"process_group_quiescent":true,"output_tail":"PRIVATE-TRANSCRIPT-TAIL"}',
                     '2026-10-29','2026-10-29');"#).unwrap();
             connection.execute("INSERT INTO execution_config_revisions(id,project_id,revision,config_json,content_hash,approved_at,created_at)
-                VALUES('export-config','export-project',1,?1,printf('%064d',10),?2,?2)",params![serde_json::json!({"schema":1,"base_revision":"base","guidance":[{"path":"docs/PRIVATE-GUIDANCE.md","sha256":"d".repeat(64),"bytes":64}],"documentation_policy":"PRIVATE-DOCUMENTATION","testing_coverage":"moderate",
+                VALUES('export-config','export-project',1,?1,printf('%064d',10),?2,?2)",params![serde_json::json!({"schema":1,"base_revision":repository.head,"guidance":[{"path":"docs/PRIVATE-GUIDANCE.md","sha256":"d".repeat(64),"bytes":64}],"documentation_policy":"PRIVATE-DOCUMENTATION","testing_coverage":"moderate",
                     "PRIVATE-FUTURE-KEY":{"id":"PRIVATE-FUTURE-VALUE","task_access":"PRIVATE-ACCESS-ALIAS",
                         "integration_ref":"PRIVATE-REF-ALIAS"}
                 }).to_string(),now]).unwrap();
@@ -1471,7 +1486,7 @@ mod tests {
                 params![
                     serde_json::json!({
                         "project_name":"PRIVATE-ACTIVATED-PROJECT",
-                        "guidance":["docs/PRIVATE-ACTIVATED-GUIDANCE.md"],
+                        "guidance":[ACTIVE_GUIDE],
                         "documentation":{"no_change_text":"PRIVATE-ACTIVATED-DOCUMENTATION"},
                         "verification":{"focused":["PRIVATE-CONFIG-FOCUSED"],"broad":["PRIVATE-CONFIG-BROAD"],"cleanup":["PRIVATE-CONFIG-CLEANUP"]},
                         "extension":{"arbitrary":"PRIVATE-CONFIG-EXTENSION"}
@@ -1663,7 +1678,8 @@ mod tests {
                 "INSERT INTO tasks(id,project_id,title,lifecycle,attention,created_at,updated_at)
                  VALUES('export-guidance-task','export-project','Guidance task','in_progress','needs_input','2026-10-29','2026-10-29');
                  INSERT INTO attempts(id,task_id,context_id,phase,base_revision,configuration_revision,status,created_at,updated_at)
-                 VALUES('export-guidance-attempt','export-guidance-task','export-guidance-context','implementation','base',1,'held','2026-10-29','2026-10-29');
+                 SELECT 'export-guidance-attempt','export-guidance-task','export-guidance-context','implementation',base_revision,1,'held','2026-10-29','2026-10-29'
+                 FROM projects WHERE id='export-project';
                  INSERT INTO recovery_records(id,attempt_id,state,detail_json,created_at,updated_at)
                  VALUES('export-guidance-recovery','export-guidance-attempt','attention_required',
                  '{\"kind\":\"coordinator_failure\",\"operation\":\"guidance_delivery\",\"effect_certainty\":\"none\"}',
@@ -1675,8 +1691,8 @@ mod tests {
             ).unwrap();
             transaction.execute(
                 "INSERT INTO workspaces(id,attempt_id,repository_identity,path,base_revision,worktree_head,policy_json,state,created_at,updated_at)
-                 VALUES('export-guidance-workspace','export-guidance-attempt','export-repository',?1,'base','base',?2,'ready','2026-10-29','2026-10-29')",
-                params![workspace.to_string_lossy(),policy.to_string()],
+                 VALUES('export-guidance-workspace','export-guidance-attempt',?3,?1,?4,?4,?2,'ready','2026-10-29','2026-10-29')",
+                params![workspace.to_string_lossy(),policy.to_string(),repository.identity,repository.head],
             ).unwrap();
             assert!(crate::workflow::failed_step_prerequisite(
                 &transaction,
@@ -1690,6 +1706,12 @@ mod tests {
         std::fs::write(workspace.join(guidance_path), b"changed guidance\n").unwrap();
         {
             let connection = store.lock().unwrap();
+            crate::workspace::branch::register(
+                &connection,
+                "export-project",
+                crate::workspace::branch::registration_input(&repository).unwrap(),
+            )
+            .unwrap();
             connection
                 .execute_batch(
                     r#"
@@ -1700,6 +1722,10 @@ mod tests {
             "#,
                 )
                 .unwrap();
+            let (branch, head) =
+                crate::workspace::branch::draft_choice(&connection, "export-project", None)
+                    .unwrap();
+            crate::workspace::branch::record(&connection, "export-draft", &branch, &head).unwrap();
             for role in role_names {
                 connection.execute(
                     r#"INSERT INTO role_settings(id,task_id,role,revision,config_json,created_at)
@@ -1795,7 +1821,11 @@ mod tests {
             .iter()
             .find(|task| task.id == "export-draft")
             .unwrap();
-        assert_eq!(draft.task_access["state"], "available");
+        assert_eq!(
+            draft.task_access["state"], "available",
+            "Draft access reason: {}",
+            draft.task_access["reason"]
+        );
         for (key, canary) in [
             ("checks", "PRIVATE-ACCESS-COMMAND"),
             ("agents", "PRIVATE-ACCESS-AGENT"),
@@ -1881,6 +1911,10 @@ mod tests {
         assert_eq!(
             projected.projects[0].trip["configuration"]["config"]["project_name"],
             "PRIVATE-ACTIVATED-PROJECT"
+        );
+        assert_eq!(
+            projected.projects[0].trip["configuration"]["config"]["guidance"][0],
+            ACTIVE_GUIDE
         );
         assert_eq!(projected.trip_lanes[0]["id"], "export-lane");
         assert_eq!(projected.trip_explorer[0]["id"], "export-explorer");

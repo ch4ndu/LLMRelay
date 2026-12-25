@@ -4,6 +4,7 @@ use transport::Transport;
 
 pub(super) struct Local {
     pub trip: bool,
+    pub input: Option<workspace::overlay::Input>,
     pub repo: RepositoryInfo,
     pub head: String,
     pub base: String,
@@ -43,6 +44,12 @@ pub(super) fn local(app: &Application, t: &Request) -> Result<Local> {
         "Wait for the task writer to stop."
     );
     let project = t.project_id.as_deref().context("Missing project.")?;
+    let identity: String = db.query_row(
+        "SELECT repository_identity FROM projects WHERE id=?1",
+        [project],
+        |row| row.get(0),
+    )?;
+    journal::require_available(&db, &identity, &t.task_id)?;
     let RepositoryChoices {
         settings,
         registration,
@@ -85,6 +92,27 @@ pub(super) fn local(app: &Application, t: &Request) -> Result<Local> {
         params![project,t.task_id,t.attempt_id,t.snapshot_id,t.candidate_hash],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))
         .context("Review the current accepted task branch and resolve outstanding operations.")?;
     let owner = workspace::branch::Owner::for_round(&db, &t.attempt_id, None)?;
+    let input = workspace::reservation::input(&db, &t.task_id)?;
+    let input_baseline = if let Some(input) = &input {
+        let id = accepted
+            .baseline_snapshot_id
+            .as_deref()
+            .context("Missing selected input.")?;
+        let baseline = workspace::overlay::baseline(&db, &t.task_id, id, &base)?;
+        ensure!(
+            input.commit == base
+                && crate::snapshot::task_changed_paths(&baseline, &accepted)?
+                    == accepted.task_changed_paths,
+            "The selected input or worker changes differ from review."
+        );
+        Some(baseline)
+    } else {
+        ensure!(
+            accepted.baseline_snapshot_id.is_none(),
+            "Missing input approval."
+        );
+        None
+    };
     let generation: String = db.query_row(
         "SELECT generation FROM task_branch_owners WHERE attempt_id=?1",
         [&t.attempt_id],
@@ -128,6 +156,14 @@ pub(super) fn local(app: &Application, t: &Request) -> Result<Local> {
             &hash,
         )?;
         let manifest: SnapshotManifest = serde_json::from_str(&get(7)?)?;
+        if let Some(baseline) = &input_baseline {
+            ensure!(
+                manifest.baseline_snapshot_id == accepted.baseline_snapshot_id
+                    && crate::snapshot::task_changed_paths(baseline, &manifest)?
+                        == manifest.task_changed_paths,
+                "A review round has different input or worker changes."
+            );
+        }
         ensure!(
             json_hash(&manifest)? == hash
                 && manifest.original_base == base
@@ -164,6 +200,21 @@ pub(super) fn local(app: &Application, t: &Request) -> Result<Local> {
         snapshots.canonicalize()? == snapshots,
         "Review saved snapshot storage."
     );
+    if let Some(baseline) = &input_baseline {
+        let id = accepted
+            .baseline_snapshot_id
+            .as_deref()
+            .context("Missing input baseline.")?;
+        ensure!(
+            Uuid::parse_str(id)?.to_string() == id,
+            "Invalid input baseline."
+        );
+        crate::snapshot::verify_saved(baseline, &json_hash(baseline)?, &snapshots.join(id), None)?;
+        ensure!(
+            crate::snapshot::clean_candidate_commit(&owner.repo, baseline)?.as_ref() == Some(&base),
+            "The saved input differs from its commit."
+        );
+    }
     crate::snapshot::verify_saved(
         &accepted,
         &t.candidate_hash,
@@ -233,6 +284,7 @@ pub(super) fn local(app: &Application, t: &Request) -> Result<Local> {
     };
     Ok(Local {
         trip: family == "trip",
+        input,
         repo: owner.repo,
         head: expected,
         branch: owner.name,
@@ -359,6 +411,26 @@ fn files(
     Ok(files)
 }
 
+impl Local {
+    pub fn source(&self) -> &str {
+        self.input
+            .as_ref()
+            .map_or(&self.base, |input| &input.parent)
+    }
+
+    pub fn check_input(&self, client: &Transport, target: &str) -> Result<()> {
+        if let Some(input) = &self.input {
+            for version in &input.files {
+                let path = &version.edit.path;
+                ensure!(client.git.run(&client.root,&["ls-tree","-z",&input.commit,"--",path])?
+                    == client.git.run(&client.root,&["ls-tree","-z",target,"--",path])?,
+                    "The remote target must contain every selected version, mode and deletion. Commit them independently on the target and refresh.");
+            }
+        }
+        Ok(())
+    }
+}
+
 pub(super) fn inventory(
     client: &Transport,
     local: &Local,
@@ -366,11 +438,47 @@ pub(super) fn inventory(
     allowed: impl Fn() -> bool,
     mut portable: Option<(&mut service::Inventory, &dyn service::Policy)>,
 ) -> Result<(Vec<Value>, Vec<Value>)> {
-    client.fetch(&local.target, &remote.target, &local.base, &allowed)?;
+    client.fetch(&local.target, &remote.target, local.source(), &allowed)?;
     ensure!(allowed(), "Review stopped.");
-    client.import(&local.repo, &local.base, &local.head)?;
+    client.import(&local.repo, local.source(), &local.head)?;
     let mut commits = Vec::new();
     let mut outgoing = remote.head.is_none() || remote.head.as_ref() == Some(&local.head);
+    if let Some(input) = &local.input {
+        client.git.verify_commit(
+            &client.root,
+            &input.commit,
+            &input.tree,
+            &input.parent,
+            round::INPUT_SUBJECT,
+        )?;
+        let delta = files(client, &input.parent, &input.commit, &local.excluded, None)?;
+        let mut remaining = input
+            .files
+            .iter()
+            .map(|version| (version.edit.path.as_str(), version))
+            .collect::<std::collections::BTreeMap<_, _>>();
+        ensure!(
+            remaining.len() == input.files.len()
+                && delta.iter().all(|file| {
+                    let Some(v) = file["path"]
+                        .as_str()
+                        .and_then(|path| remaining.remove(path))
+                    else {
+                        return false;
+                    };
+                    file["status"] == v.status
+                        && file["new_mode"] == json!(v.mode)
+                        && (if v.mode.is_none() {
+                            file["hash"].is_null() && v.bytes == 0 && v.digest == digest(b"absent")
+                        } else {
+                            file["hash"] == v.digest
+                        })
+                })
+                && remaining.is_empty(),
+            "The outgoing input differs from the reviewed selection."
+        );
+        commits.push(json!({"commit":input.commit,"parent":input.parent,"subject":round::INPUT_SUBJECT,"files":delta}));
+    }
     for rev in &local.rounds {
         ensure!(allowed(), "Review stopped.");
         if portable.is_some() {
@@ -405,15 +513,23 @@ pub(super) fn inventory(
             .push(json!({"commit":rev.commit,"parent":rev.parent,"subject":subject,"files":delta}));
     }
     let effective = files(client, &local.base, &local.head, &local.excluded, portable)?;
+    if local.input.is_some() {
+        ensure!(
+            !effective.is_empty(),
+            "There are no worker changes to publish."
+        );
+    }
     if remote.pr.as_ref().is_some_and(|pr| pr.merged.is_some()) {
         return Ok((effective, commits));
     }
+    local.check_input(client, &remote.target)?;
     let common = client.git.run(
         &client.root,
         &["merge-base", "--all", &remote.target, &local.head],
     )?;
     ensure!(
-        common == format!("{}\n", local.base).as_bytes(),
+        common == format!("{}\n", local.source()).as_bytes()
+            || (local.input.is_some() && common == format!("{}\n", local.base).as_bytes()),
         "The target already contains task commits. Review its history."
     );
     if local.base != remote.target {

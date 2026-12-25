@@ -168,7 +168,7 @@ fn selected_start_rejects_an_advanced_saved_branch_without_pinning_the_scheduler
     let reviewed = queue.scope()?;
     assert_eq!(queue.persist(&tx, "draft")?, "main");
     tx.commit()?;
-    assert_eq!(reservation::scope(&db, "draft")?.0, reviewed);
+    assert_eq!(reservation::scope(&db, "draft", true)?.0, reviewed);
     assert!(db.query_row(
         "SELECT p.reviewed_base=?1 AND b.selected_tip=?1 AND b.branch=p.branch
             AND p.explicit_review=0 AND p.reserved_base IS NULL
@@ -206,10 +206,16 @@ fn selected_start_rejects_an_advanced_saved_branch_without_pinning_the_scheduler
         admitted
     );
     let tx = db.transaction()?;
-    reservation::reserve(&tx, "draft", &descendant)?;
+    assert_eq!(reservation::reserve(&tx, "draft", &descendant)?, descendant);
     tx.commit()?;
-    assert_eq!(reservation::selected_base(&db, "draft")?, Some(descendant));
     assert!(reservation::prepare_reviewed_start(&db, "draft").is_err());
+    let tx = db.transaction()?;
+    tx.execute(
+        "UPDATE tasks SET lifecycle='in_progress' WHERE id='draft'",
+        [],
+    )?;
+    assert_eq!(reservation::selected_base(&tx, "draft")?, Some(descendant));
+    tx.rollback()?;
     current.starting_branch = "feature/password".into();
     assert!(!workflow::mobile::visible_start(&current));
     assert_eq!(
@@ -301,6 +307,47 @@ fn selected_start_rejects_an_advanced_saved_branch_without_pinning_the_scheduler
         [],
         |row| row.get::<_, bool>(0)
     )?);
+    std::fs::write(repo.join("selected.txt"), "local edit\n")?;
+    git(&repo, &["add", "--", "selected.txt"]);
+    let edits = vec![crate::domain::WorkspaceEdit {
+        path: "selected.txt".into(),
+        source: crate::domain::EditSource::Index,
+    }];
+    let preview = reservation::preview(
+        &app.store,
+        reservation::Request {
+            task_id: "other".into(),
+            expected_version: 1,
+            starting_branch: Some("main".into()),
+            edits: edits.clone(),
+            files: vec![],
+            commands: vec![],
+        },
+    )?;
+    assert_eq!(preview["eligible"], true, "{preview}");
+    let tx = db.transaction()?;
+    reservation::approve(
+        &tx,
+        "other",
+        1,
+        preview["review_key"].as_str().unwrap(),
+        &edits,
+        &[],
+        &[],
+        Some("main"),
+        false,
+    )?;
+    assert!(reservation::input(&tx, "other")?.is_some());
+    let desktop = reservation::prepare_queue(&tx, "other")?.unwrap();
+    assert!(desktop.plain_branch().is_none());
+    let error = workflow::delegation::review_start(&tx, "other", 1)
+        .err()
+        .unwrap();
+    assert_eq!(
+        error.to_string(),
+        "Review workspace setup before queuing this task."
+    );
+    tx.rollback()?;
     drop(db);
     std::fs::remove_dir_all(root)?;
     Ok(())
@@ -342,7 +389,31 @@ fn project_queue_rechecks_affected_tasks_even_without_project_version_change() -
     let current = read()?;
     assert_eq!(current["value"]["tasks"][0]["title"], "Title hidden");
     assert_eq!(resume(current)?["state"], "APPLIED");
-    assert_eq!(read()?["value"]["capacity"]["paused"], false);
+    let resumed = read()?;
+    let capacity = &resumed["value"]["capacity"];
+    assert_eq!(capacity["paused"], false);
+    assert_eq!(capacity["limit"], 2);
+    assert_eq!(capacity["active"], 0);
+    app.store.lock()?.execute_batch(
+        "INSERT INTO project_run_controls(project_id,started_at,paused,start_limit,failure_limit,concurrency_limit,hold_checks)
+         VALUES('project','2026-01-01',1,10,2,1,1);
+         INSERT INTO claims(id,task_id,attempt_id,repository_identity,state,created_at,updated_at)
+         VALUES('claim','task','attempt','server-boundary-project','running','now','now');",
+    )?;
+    let automatic = read()?;
+    assert_eq!(automatic["value"]["capacity"]["active"], 1);
+    assert_eq!(automatic["value"]["capacity"]["limit"], 2);
+    assert_eq!(automatic["value"]["capacity"]["automaticHeld"], true);
+    assert_eq!(automatic["value"]["capacity"]["checksHeld"], true);
+    app.store.lock()?.execute(
+        "INSERT INTO project_capacity(project_id,task_limit) VALUES('project',3)
+         ON CONFLICT(project_id) DO UPDATE SET task_limit=excluded.task_limit",
+        [],
+    )?;
+    let changed = read()?;
+    assert_eq!(changed["value"]["capacity"]["limit"], 3);
+    assert_eq!(changed["value"]["capacity"]["active"], 1);
+    assert_ne!(automatic["value"]["impact"], changed["value"]["impact"]);
     std::fs::remove_dir_all(root)?;
     Ok(())
 }

@@ -225,6 +225,11 @@ private struct ReviewCommitHistory: View {
 
     @ViewBuilder private var status: some View {
         Text(verbatim: reply.roundStatus).font(.headline)
+        if !plan["edits"].items.isEmpty {
+            Text(verbatim: "Input commit · " + plan["reserved_base"].text + "\nSource parent · " + plan["reviewed_base"].text)
+                .font(.callout.monospaced()).textSelection(.enabled)
+            Text("Review rounds compare agent work with the input commit. Selected versions are separate from those rounds.")
+        }
         if reply["head"].present {
             Text(verbatim: "Last recorded head · " + reply["head"].text).font(.callout.monospaced()).textSelection(.enabled)
         }

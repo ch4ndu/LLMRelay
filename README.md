@@ -63,7 +63,7 @@ Choose **+** or press **⌘N**. Describe the change. If you leave the finish lin
 
 Closing a changed form can leave unsent edits on this Mac. Reopen the local draft to finish it. Only saved ideas appear in the service's data.
 
-![Saved ideas and the selected idea in AgentPane](docs/images/ideas.png)
+[Resume a local draft or turn a saved idea into a task](docs/OPERATIONS.md#saved-drafts).
 
 ### When AgentPane asks to check access
 
@@ -88,7 +88,7 @@ Open **Tasks → Up next** to review the queue and choose **Manual** or **Automa
 - **Manual** is the default. **Start** runs the selected eligible task in a separate workspace. Other tasks keep waiting. **Prepare only** pauses for your next decision.
 - **Automatic** lets eligible tasks begin and use credits. Review the queue summary before switching. Original folder tasks need this setting. Drafts stay drafts.
 
-An original-folder task waits until the project is idle. To run another task alongside it, choose **Separate workspace** and enable **Allow this task to run alongside another task**. The next original-folder task waits for both tasks to finish. Project and provider limits still apply.
+An original-folder task needs the project to be idle before it starts. A new **Separate workspace** task can run alongside other work when you allow it and there’s room. Choose **Run alone** to reserve that project for one task. Review app, project and provider limits under **Settings → Task limits**.
 
 Before stepping away, open **Queue**. Review what can start, what’s waiting and any known provider limits. **Run limits** lets you cap starts and consecutive failures, reduce parallel work or hold new builds and tests. **While away** summarizes changes when you return. [How the limits work](docs/WORKFLOWS.md#manage-unattended-work).
 
@@ -149,7 +149,7 @@ Earlier TRIP checks covered a different interaction path. [Full interactive Mana
 
 ### Data and command-line tools
 
-This pre-beta build creates a schema 5 database in an empty folder. Without a saved selection the default is `~/Library/Application Support/AgentPane/Instances/Default`. Use the matching app for data saved under schemas 1–4. There is no automatic migration. Review [Start fresh and retained data](docs/OPERATIONS.md#start-fresh-and-retained-data) before switching.
+This pre-beta build creates a schema 6 database in an empty folder. Without a saved selection the default is `~/Library/Application Support/AgentPane/Instances/Default`. Use the matching app for data saved under schemas 1–5. There is no automatic migration. Review [Start fresh and retained data](docs/OPERATIONS.md#start-fresh-and-retained-data) before switching.
 
 The ZIP includes `bin/agentpane`. The app also includes the same CLI at `AgentPane.app/Contents/Helpers/agentpane`. Add the directory containing the CLI to your PATH or use the full path.
 

@@ -1371,7 +1371,7 @@ fn ranked(db: &Connection, receiver: &Receiver, deadline: Instant) -> Result<Vec
          WHERE t.id!=?2 AND t.archived_at IS NULL
            AND NOT EXISTS(SELECT 1 FROM withdrawn_lessons WHERE project_id=?1 AND entry_id=e.entry_id)
            AND NOT EXISTS(SELECT 1 FROM project_ledger WHERE project_id=?1 AND supersedes=e.entry_id)
-           AND NOT EXISTS(SELECT 1 FROM operation_receipts WHERE actor_key=?4 AND operation_kind='taskdeck_delivery_pending')
+           AND NOT EXISTS(SELECT 1 FROM delivery_holds WHERE repository_identity=?4 OR repository_identity IS NULL)
          ORDER BY e.accepted_at DESC,e.entry_id")?;
     let entries = recent.query_map(
         params![

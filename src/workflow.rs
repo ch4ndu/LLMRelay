@@ -3294,6 +3294,9 @@ fn execute_human_once(
         HumanCommand::EndTask { .. } | HumanCommand::RetryEndTask { .. } => {
             end::request(&transaction, command, &now)?
         }
+        HumanCommand::CleanupWorkspace { .. } => {
+            bail!("Review workspace cleanup in the desktop app.")
+        }
         HumanCommand::ResumeReviewCommit {
             task_id,
             expected_version,
@@ -3321,6 +3324,7 @@ fn execute_human_once(
         }
         HumanCommand::ApproveWorkspaceSetup {
             operation_id,
+            edits,
             allow_commit_hooks,
             starting_branch,
             task_id,
@@ -3334,6 +3338,7 @@ fn execute_human_once(
                 task_id,
                 *expected_version,
                 review_key,
+                edits,
                 files,
                 commands,
                 starting_branch.as_deref(),
@@ -3426,6 +3431,14 @@ fn execute_human_once(
                 task_family(&transaction, task_id)? == crate::domain::WorkflowFamily::SingleAgent;
             if single {
                 validate_ready_scope(&transaction, task_id)?;
+                if checkout_scope.is_some() {
+                    // Original folder does not pass through the separate workspace review.
+                    crate::workspace::reservation::starting_project(
+                        &transaction,
+                        &project_id,
+                        task_id,
+                    )?;
+                }
                 if was_ready {
                     require_current_single_admission(&transaction, task_id, *expected_version)?;
                 }
@@ -3577,6 +3590,38 @@ fn execute_human_once(
                 Some(expected_version + 1),
                 if *paused { "paused" } else { "running" },
             )
+        }
+        HumanCommand::SetProviderCapacity {
+            expected_version,
+            provider,
+            limit,
+            manager_limit,
+            ..
+        } => {
+            ensure!(artifacts.is_some(), "Change capacity in the desktop app.");
+            crate::scheduler::run_controls::save_provider_capacity(
+                &transaction,
+                operation_id,
+                *expected_version,
+                *provider,
+                *limit,
+                *manager_limit,
+            )?
+        }
+        HumanCommand::SetCapacity {
+            project_id,
+            expected_version,
+            limit,
+            ..
+        } => {
+            ensure!(artifacts.is_some(), "Change capacity in the desktop app.");
+            crate::scheduler::run_controls::save_capacity(
+                &transaction,
+                operation_id,
+                *expected_version,
+                project_id.as_deref(),
+                *limit,
+            )?
         }
         HumanCommand::SetRunControls {
             project_id,
@@ -5328,6 +5373,7 @@ fn execute_human_once(
             transaction.execute("UPDATE controls SET state='finished',updated_at=?1 WHERE id=?2 AND state='proposed'",params![now,proposal_id])?;
             if target == "human_review" {
                 transaction.execute("UPDATE tasks SET lifecycle='awaiting_review',attention='needs_human_review' WHERE id=?1",params![task_id])?;
+                crate::scheduler::run_controls::settle_places(&transaction)?;
             }
             bump_task(&transaction, task_id, *expected_version, &now)?;
             result(
@@ -7005,6 +7051,14 @@ pub(crate) fn state_with_chat(store: &Store, chat: Option<Result<()>>) -> Result
             )
             .optional()?
             .map(parse);
+        if task
+            .active_attempt
+            .as_ref()
+            .is_some_and(|a| a["status"] == "cancelled")
+            && crate::workspace::branch::returned_parent(&connection, &id)?.is_some()
+        {
+            task.active_attempt = None;
+        }
         if let Some(attempt) = task.active_attempt.as_ref() {
             if let Some(attempt_id) = attempt.get("id").and_then(serde_json::Value::as_str) {
                 let pending = crate::trip::pending_attempt_migration(&connection, attempt_id)?;
@@ -7609,6 +7663,13 @@ pub(crate) fn state_with_chat(store: &Store, chat: Option<Result<()>>) -> Result
     let (queue_decisions, start_requests) =
         crate::scheduler::read_only_decisions(&connection, &store.compatibility_bundles)?;
     decisions.extend(queue_decisions);
+    for task in &mut tasks {
+        task.workspace_mode = task_workspace_mode(&connection, &task.id)?;
+        task.workflow =
+            task_workflow_projection(&connection, &task.id, &store.compatibility_bundles)?;
+        task.task_access = task_access::projection(&connection, store, task)?;
+    }
+    let workspace_plans = crate::workspace::reservation::projection(&connection, &tasks)?;
     let mut start_baselines: std::collections::HashMap<
         (&str, bool, Option<String>),
         Option<String>,
@@ -7642,11 +7703,17 @@ pub(crate) fn state_with_chat(store: &Store, chat: Option<Result<()>>) -> Result
                     })
                 })
                 .as_deref();
+            let retained_hold = workspace_plans.iter().find(|plan| {
+                plan.task_id == task.id
+                    && plan.needs_review
+                    && !plan.can_review
+                    && (plan.reserved_base.is_some() || plan.task_head.is_some())
+            });
             decisions.push(backlog_readiness_decision(
                 &connection,
                 &store.compatibility_bundles,
                 task,
-                start_baseline,
+                start_baseline.or_else(|| retained_hold.map(|plan| plan.reason.as_str())),
             )?);
             continue;
         }
@@ -7758,12 +7825,6 @@ pub(crate) fn state_with_chat(store: &Store, chat: Option<Result<()>>) -> Result
                 disabled_reason_code: Some("restore.release_offline_only".into()),
             },
         });
-    }
-    for task in &mut tasks {
-        task.workspace_mode = task_workspace_mode(&connection, &task.id)?;
-        task.workflow =
-            task_workflow_projection(&connection, &task.id, &store.compatibility_bundles)?;
-        task.task_access = task_access::projection(&connection, store, task)?;
     }
     let mut continuation_actions = continuation_actions(
         &projects,
@@ -7993,7 +8054,9 @@ pub(crate) fn state_with_chat(store: &Store, chat: Option<Result<()>>) -> Result
     let (profile_sets, task_recipes, recipe_schedules) = crate::recipes::projection(&connection)?;
     let provider_validation = crate::store::provider_validation_state_in(&connection)?;
     Ok(AppStateDto {
-        workspace_plans: crate::workspace::reservation::projection(&connection, &tasks)?,
+        workspace_plans,
+        workspace_cleanup: crate::workspace::cleanup::summaries(&connection)?,
+        capacity: crate::scheduler::run_controls::capacity(&connection)?,
         deliveries: crate::delivery::summaries(&connection)?,
         chat: crate::chat::projection(&connection, chat)?,
         schema: 8,
@@ -12835,7 +12898,7 @@ pub(crate) fn plain_scheduler_reason(reason_code: &str) -> Option<String> {
             "This team needs a new access check. Review the team on the task and save the workflow to return it to Drafts."
         }
         "scheduler.manager_capacity_full" => {
-            "A manager agent for this provider is busy with another task. This task starts automatically when it is free."
+            "Review the provider and Manager limits in Settings. A Manager needs room for a worker."
         }
         _ => return None,
     }
@@ -13025,25 +13088,14 @@ fn observed_fact<'a>(observation: &'a OpenObservation, key: &str) -> &'a str {
 }
 
 fn capacity_status(connection: &rusqlite::Connection) -> Result<serde_json::Value> {
+    let (provider_limit, manager_limit): (i64, i64) = connection.query_row(
+        "SELECT max(session_limit),max(manager_limit) FROM provider_capacity",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
     let mut statement = connection.prepare(
-        "SELECT provider, COUNT(*), COALESCE(SUM(is_reservation),0),
-                COUNT(CASE WHEN role='manager' THEN 1 END)
-             FROM (
-               SELECT s.provider AS provider,rg.role AS role,0 AS is_reservation
-               FROM sessions s JOIN role_generations rg ON rg.id=s.role_generation_id
-               WHERE s.status IN ('launch_reserved','running','interrupt_requested','recovery_required')
-               UNION ALL
-               SELECT CASE WHEN lp.switch_intent_id IS NULL
-                         THEN json_extract(rs.config_json,'$.provider')
-                         ELSE json_extract(si.config_json,'$.provider') END AS provider,
-                      lp.role AS role,1 AS is_reservation
-               FROM launch_permits lp
-               JOIN attempts a ON a.id=lp.attempt_id
-               LEFT JOIN role_settings rs ON rs.task_id=a.task_id AND rs.role=lp.role
-                 AND rs.revision=lp.settings_revision
-               LEFT JOIN switch_intents si ON si.id=lp.switch_intent_id
-               WHERE lp.state='issued'
-             ) occupied GROUP BY provider",
+        "SELECT provider,count(*),count(permit_id),count(*) FILTER (WHERE role='manager')
+         FROM occupied_sessions GROUP BY provider",
     )?;
     let mut occupied = 0;
     let mut reservations = 0;
@@ -13065,15 +13117,15 @@ fn capacity_status(connection: &rusqlite::Connection) -> Result<serde_json::Valu
     }
     Ok(serde_json::json!({
         "global_processes":4,
-        "active_invocations_per_provider":2,
-        "managers_per_provider":1,
+        "active_invocations_per_provider":provider_limit,
+        "managers_per_provider":manager_limit,
         "idle_persistent_managers_count_as_invocations":true,
         "occupied_global":occupied,
         "occupied_by_provider":by_provider,
         "occupied_managers":managers,
         "occupied_managers_by_provider":managers_by_provider,
         "issued_reservations":reservations,
-        "policy":"up to four occupied invocations; each provider admits two, with at most one manager. Live idle managers, pending reservations, stopping sessions, and recovery-required sessions continue to occupy capacity"
+        "policy":"Four sessions across all projects. Provider and Manager figures show the highest configured limits. See Capacity for each provider. Idle Managers, reservations, stopping sessions and recovery holds count. Managers leave room for a worker."
     }))
 }
 
@@ -16657,6 +16709,17 @@ pub(crate) fn task_workflow_projection(
                 .optional()?
                 .flatten();
             let result_state = result.as_ref().map(|(dto, _)| dto.state.as_str());
+            let repair_wait = if matches!(status.as_str(), "held" | "materialization_pending")
+                && connection.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM rework_intents
+                    WHERE new_attempt_id=?1 AND state IN ('paused','reserved'))",
+                    [&attempt_id],
+                    |row| row.get::<_, bool>(0),
+                )? {
+                crate::scheduler::run_controls::wait_reason(connection, task_id)?
+            } else {
+                None
+            };
             let (stage, stage_reason) = match (status.as_str(), phase.as_str(), result_state) {
                 ("done", _, _) if probe_admission_id.is_some() => (
                     SingleAgentStage::ProbeEvidenceRecorded,
@@ -16664,6 +16727,10 @@ pub(crate) fn task_workflow_projection(
                 ),
                 ("done", _, _) => (SingleAgentStage::Accepted, "You accepted this result. Integration into the repository is recorded separately.".to_owned()),
                 (_, _, Some("changes_requested")) => (SingleAgentStage::ChangesRequested, "You requested changes; a linked new run continues the work.".to_owned()),
+                ("held", _, _) if repair_wait.is_some() => (SingleAgentStage::NeedsAction,
+                    format!("Changes are paused. Continue to queue the repair. {}", repair_wait.as_deref().unwrap_or_default())),
+                ("materialization_pending", _, _) => (SingleAgentStage::WaitingToStart,
+                    repair_wait.unwrap_or_else(|| "Waiting to prepare the workspace for requested changes.".into())),
                 ("needs_input", _, _) if probe_refused(connection, &attempt_id)? =>
                     (SingleAgentStage::Blocked, PROBE_CHANGED.to_owned()),
                 ("needs_input", _, _) if probe_admission_id.is_some()
@@ -18881,6 +18948,7 @@ pub(crate) fn complete_single_agent_checks(store: &Store, attempt_id: &str) -> R
     {
         bail!("the task changed before its checked Single agent result could await review")
     }
+    crate::scheduler::run_controls::settle_places(&transaction)?;
     transaction.execute(
         "INSERT INTO audit_events(id,operation_id,actor_kind,event_code,entity_kind,entity_id,detail_json,created_at)
          VALUES(?1,?2,'service','single_agent.checks.passed','attempt',?3,?4,?5)",

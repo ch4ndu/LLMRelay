@@ -14,11 +14,23 @@ use std::fs;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
 
-pub(super) const VERSION: &str = "2.1.357 (Claude Code)";
-const DIGEST: &str = "4c40d6fb7cbac09dd86f1eeacf57c87f658b4a59d55a9c0c99fd9a43c5303a30";
+const UNAVAILABLE: &str =
+    "To open Chat, install a verified Claude Code build for version 2.1.357 or 2.1.358.";
 pub(super) const MODEL: &str = "claude-opus-5-6";
 pub(super) const EFFORT: &str = "high";
 pub(super) const WARNING: &str = "Text only. Claude Code uses its normal Mac sign-in and can reach task files outside this folder. Sending may incur charges. Replies may contain sensitive information. Codex, AGY and Ask separately are unavailable.";
+
+pub(super) fn verified_version(digest: &str) -> Option<&'static str> {
+    match digest {
+        "4c40d6fb7cbac09dd86f1eeacf57c87f658b4a59d55a9c0c99fd9a43c5303a30" => {
+            Some("2.1.357 (Claude Code)")
+        }
+        "3d2258f595959d3fc8034b80c91dde095774637dbaddc791b21f5013c35e1763" => {
+            Some("2.1.358 (Claude Code)")
+        }
+        _ => None,
+    }
+}
 
 pub(super) fn eligible(store: &Store) -> Result<ExecutableFingerprint> {
     ensure!(
@@ -34,21 +46,22 @@ pub(super) fn eligible(store: &Store) -> Result<ExecutableFingerprint> {
         .filter(|dir| dir.is_absolute())
         .map(|dir| dir.join("claude"))
         .find(|path| path.is_file())
-        .context("Install the verified Claude Code 2.1.357 to open Chat.")?;
+        .context(UNAVAILABLE)?;
     let image = providers::executable_fingerprint(&path)
         .context("Cannot verify the local Claude executable.")?;
+    let digest = image.sha256.as_deref().context(UNAVAILABLE)?;
+    let version = verified_version(digest).context(UNAVAILABLE)?;
     ensure!(
-        image.sha256.as_deref() == Some(DIGEST)
-            && fs::metadata(&image.canonical_path)?.mode() & 0o111 != 0,
-        "Only the verified Claude Code 2.1.357 build is available for Chat."
+        fs::metadata(&image.canonical_path)?.mode() & 0o111 != 0,
+        "Claude Code cannot run. Check its executable permissions."
     );
     catalog
         .require_first_use_mapping(
             Provider::Claude,
-            VERSION,
-            VERSION,
+            version,
+            version,
             "chat",
-            DIGEST,
+            digest,
             &image.helper_sha256,
         )
         .context("The current signed policy does not allow this Claude build for Chat.")?;
@@ -435,13 +448,18 @@ pub(super) fn check_lease(db: &Connection, id: &str) -> Result<()> {
             "SELECT EXISTS(SELECT 1 FROM chats c JOIN chats other ON other.id!=c.id AND other.state!='closed'
                WHERE c.id=?1 AND (c.folder_key=other.folder_key OR c.repository_identity=other.repository_identity
                 OR instr(c.folder||'/',other.folder||'/')=1 OR instr(other.folder||'/',c.folder||'/')=1))
-             OR EXISTS(SELECT 1 FROM chat_project_leases l JOIN operation_receipts r ON
-                (r.actor_key=l.repository_identity OR json_extract(r.result_json,'$.target.project_id')=l.project_id)
-               WHERE l.chat_id=?1 AND r.operation_kind='taskdeck_delivery_pending')
+             OR EXISTS(SELECT 1 FROM chat_project_leases l JOIN delivery_holds r ON
+                (r.repository_identity=l.repository_identity OR r.project_id=l.project_id OR r.repository_identity IS NULL)
+               WHERE l.chat_id=?1)
+             OR EXISTS(SELECT 1 FROM chats c JOIN delivery_holds h ON h.repository_identity=c.repository_identity
+               WHERE c.id=?1 AND c.state!='closed')
+             OR EXISTS(SELECT 1 FROM chat_project_leases l JOIN tasks t ON t.project_id=l.project_id
+               JOIN attempts a ON a.task_id=t.id JOIN checkout_mutations m ON m.attempt_id=a.id
+               WHERE l.chat_id=?1)
              OR EXISTS(SELECT 1 FROM chat_project_leases l JOIN projects p ON p.id=l.project_id
                WHERE l.chat_id=?1 AND p.internal_purpose IS NOT NULL)
              OR EXISTS(SELECT 1 FROM chat_blocked_attempts b WHERE b.chat_id=?1 AND (
-                EXISTS(SELECT 1 FROM claims c WHERE c.attempt_id=b.attempt_id
+                EXISTS(SELECT 1 FROM occupied_claims c WHERE c.attempt_id=b.attempt_id
                     AND c.state IN ('reserved','launching','running','unknown','stopping'))
                 OR EXISTS(SELECT 1 FROM launch_permits WHERE attempt_id=b.attempt_id AND state='issued')
                 OR EXISTS(SELECT 1 FROM check_runs WHERE attempt_id=b.attempt_id
@@ -454,9 +472,12 @@ pub(super) fn check_lease(db: &Connection, id: &str) -> Result<()> {
              OR EXISTS(SELECT 1 FROM workspaces w JOIN chats c ON c.id=?1 WHERE
                (instr(c.folder||'/',w.path||'/')=1 OR instr(w.path||'/',c.folder||'/')=1)
                AND (NOT EXISTS(SELECT 1 FROM projects p WHERE p.repository_path=w.path)
-                 OR EXISTS(SELECT 1 FROM claims a WHERE a.attempt_id=w.attempt_id
+                 OR EXISTS(SELECT 1 FROM occupied_claims a WHERE a.attempt_id=w.attempt_id
                    AND a.state IN ('reserved','launching','running','unknown','stopping'))))",
              [id],|r|r.get(0))?;
-    ensure!(!conflict, Refused("This folder overlaps another chat, task workspace, Original folder run or pending Apply or Undo."));
+    ensure!(
+        !conflict,
+        Refused("This folder conflicts with another chat, a task workspace, an Original folder run, active work or a pending delivery. Choose another folder or resolve the conflict first.")
+    );
     Ok(())
 }
