@@ -134,7 +134,12 @@ final class SlackAlerts: ObservableObject {
     }
 
     private func persist() {
-        guard let instance, let encoded = try? JSONEncoder().encode(preferences) else { return }
+        guard let instance else { return }
+        persist(preferences, for: instance)
+    }
+
+    private func persist(_ preferences: SlackPreferences, for instance: String) {
+        guard let encoded = try? JSONEncoder().encode(preferences) else { return }
         defaults.set(encoded, forKey: "slack.\(instance)")
     }
 
@@ -180,18 +185,26 @@ final class SlackAlerts: ObservableObject {
         guard let instance, !editingConnection else { return }
         invalidate()
         preferences.enabled = false
+        // Keep Remove available if the app exits before Keychain reports the outcome.
+        preferences.reconnectNeeded = true
         persist()
+        let disabled = preferences
         let token = configuration
+        status = ""
         editingConnection = true
         Task {
             defer { editingConnection = false }
             do {
                 try await perform(store, instance)
-                guard configuration == token else { return }
-                preferences.configured = !removing
-                preferences.reconnectNeeded = false
-                status = message
-                persist()
+                // Keychain can finish after a folder switch or service restart.
+                // Reconcile only the original folder and leave its alerts off.
+                var updated = disabled
+                updated.configured = !removing
+                updated.reconnectNeeded = false
+                persist(updated, for: instance)
+                guard self.instance == instance else { return }
+                preferences = updated
+                if configuration == token { status = message }
             } catch {
                 guard configuration == token else { return }
                 keychainFailed(removing: removing)
@@ -302,6 +315,10 @@ final class SlackAlerts: ObservableObject {
                 for entry in batch { pending.removeValue(forKey: entry.event.id) }
                 nextPost = date.addingTimeInterval(1)
                 let result = await post(url, text)
+                // A settings edit cancels the batch, but Slack's delay still applies.
+                if case .rateLimited(let seconds) = result {
+                    nextPost = max(nextPost, now().addingTimeInterval(seconds))
+                }
                 guard configuration == context, !Task.isCancelled else { return }
                 switch result {
                 case .accepted:
@@ -315,8 +332,7 @@ final class SlackAlerts: ObservableObject {
                     status = "Slack refused the webhook. Alerts are off. Check channel access and save a new URL."
                 case .uncertain:
                     status = "Delivery is unknown. Check the channel. AgentPane won’t resend this message."
-                case .rateLimited(let seconds):
-                    nextPost = now().addingTimeInterval(seconds)
+                case .rateLimited:
                     for var entry in batch where !entry.retried && active.contains(entry.event.id) {
                         entry.retried = true
                         pending[entry.event.id] = entry

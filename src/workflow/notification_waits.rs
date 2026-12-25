@@ -65,6 +65,10 @@ impl Waits<'_> {
     }
 }
 
+fn available(task: &&TaskDto) -> bool {
+    !task.archived && !matches!(task.lifecycle.as_str(), "done" | "cancelled")
+}
+
 pub(super) fn project(
     store: &Store,
     state: &AppStateDto,
@@ -89,16 +93,53 @@ pub(super) fn project(
         observations: &observations,
         codex_capacity: &capacity,
     };
-    // Dashboard history has row limits. Never treat an omitted live source as resolution.
+    // The dashboard bounds history, but a cancelled task or replaced attempt
+    // can retain unresolved records indefinitely. Only require current sources.
+    let current_attempts = sources
+        .tasks
+        .iter()
+        .filter(available)
+        .filter_map(active_attempt_id)
+        .collect::<Vec<_>>();
+    // Setup and restore can hold visible work without a visible task attempt.
+    let mut project_recoveries = Vec::new();
+    for setup in sources.trip_setups {
+        if json_text(setup, "setup_operation_id")
+            .and_then(|id| sources.setup_target(id))
+            .is_some()
+        {
+            project_recoveries.extend(
+                setup["recoveries"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|r| json_text(r, "record_id")),
+            );
+        }
+    }
+    if state.attention.iter().any(|item| {
+        item.id == "restore_hold"
+            && item
+                .held_tasks
+                .iter()
+                .any(|held| sources.task(&held.task_id).filter(available).is_some())
+    }) {
+        project_recoveries.push("database-restore-hold");
+    }
     let missing: bool = db.query_row(
         &format!(
-            "SELECT EXISTS(
-            SELECT 1 FROM sessions s WHERE (s.status='running' OR EXISTS(
+            "WITH current_attempts(id) AS (SELECT value FROM json_each(?4))
+            SELECT EXISTS(
+            SELECT 1 FROM sessions s JOIN role_generations g ON g.id=s.role_generation_id
+              WHERE g.attempt_id IN (SELECT id FROM current_attempts) AND s.validation_cell IS NULL
+              AND (s.status='running' OR EXISTS(
                 SELECT 1 FROM provider_failure_holds h WHERE h.session_id=s.id AND {}))
               AND s.id NOT IN (SELECT value FROM json_each(?1))
             UNION ALL SELECT 1 FROM recovery_records WHERE state='attention_required'
+              AND (attempt_id IN (SELECT id FROM current_attempts) OR id IN (SELECT value FROM json_each(?5)))
               AND id NOT IN (SELECT value FROM json_each(?2))
             UNION ALL SELECT 1 FROM permission_requests pr WHERE {}
+              AND pr.attempt_id IN (SELECT id FROM current_attempts)
               AND pr.id NOT IN (SELECT value FROM json_each(?3)))",
             crate::store::provider_failure_hold_active("h"),
             crate::permissions::ACTIONABLE_REQUEST_SQL
@@ -125,6 +166,8 @@ pub(super) fn project(
                     .map(|r| &r.id)
                     .collect::<Vec<_>>()
             )?,
+            serde_json::to_string(&current_attempts)?,
+            serde_json::to_string(&project_recoveries)?,
         ],
         |row| row.get(0),
     )?;
@@ -536,9 +579,6 @@ fn decision(
 }
 
 fn project_blockers(state: &AppStateDto, sources: &AttentionSources<'_>, waits: &mut Waits<'_>) {
-    let available = |task: &&TaskDto| {
-        !task.archived && !matches!(task.lifecycle.as_str(), "done" | "cancelled")
-    };
     if let Some(deferral) = &sources.coordinator_deferral {
         if let Some(task) = deferral
             .attempt_id
@@ -918,6 +958,65 @@ fn notification_waits_track_reported_transitions_without_replaying_edits_or_publ
     )?;
     accepted.revision = crate::store::read_state_revision(&*store.lock()?)?.to_string();
     assert!(!has_prompt(&accepted)?);
+    Ok(())
+}
+
+#[test]
+fn notification_waits_only_require_current_sources_beyond_dashboard_history() -> Result<()> {
+    let store = store_with_attempt()?;
+    store.lock()?.execute_batch(
+        "INSERT INTO audit_events(id,operation_id,actor_kind,event_code,entity_kind,entity_id,detail_json,created_at)
+           VALUES('hold','op','service','attempt.attention.changed','attempt','a',
+             json_object('attention','blocked','reason','missing_input','message','Waiting'),'2026-01-02');
+         INSERT INTO projects(id,display_name,repository_path,repository_identity,base_revision,created_at,updated_at)
+           VALUES('other','Other','/other','other','base','2026-01-01','2026-01-01');
+         INSERT INTO tasks(id,project_id,title,lifecycle,created_at,updated_at)
+           VALUES('ended','other','Ended','cancelled','2026-01-01','2026-01-01');
+         INSERT INTO attempts(id,task_id,context_id,phase,base_revision,configuration_revision,status,created_at,updated_at)
+           VALUES('cancelled','ended','ctx','planning','base',1,'cancelled','2026-01-01','2026-01-01'),
+                 ('prior','t','ctx','planning','base',1,'needs_recovery','2025-12-01','2025-12-01');
+         WITH RECURSIVE numbers(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM numbers WHERE n<202)
+         INSERT INTO role_generations(id,attempt_id,role,provider,generation,config_revision,status,authority_generation,created_at,updated_at)
+           SELECT 'g'||n,'cancelled','manager','codex',n,1,'exited','authority','2026-01-01','2026-01-01' FROM numbers;
+         INSERT INTO sessions(id,role_generation_id,provider,status,launch_config_json,executable_version,transcript_epoch,created_at,updated_at)
+           SELECT 's'||generation,id,'codex','exited','{}','fixture','epoch',
+             CASE generation WHEN 1 THEN '2026-01-01' ELSE '2026-01-02' END,'2026-01-02' FROM role_generations;
+         INSERT INTO hook_events(id,session_id,role_generation_id,provider,event_name,payload_json,
+             peer_pid,peer_process_group_id,peer_start_marker,provenance_state,received_at)
+           VALUES('failure','s1','g1','codex','StopFailure','{}',1,1,'marker','verified','2026-01-01');
+         INSERT INTO provider_failure_holds(id,attempt_id,role_generation_id,session_id,transcript_epoch,
+             failure_hook_event_id,failure_kind,attribution,created_at,state)
+           VALUES('sign-in','cancelled','g1','s1','epoch','failure','authentication_failed','arrival_order','2026-01-01','active');
+         INSERT INTO recovery_records(id,attempt_id,state,detail_json,created_at,updated_at)
+           VALUES('old','prior','attention_required','{}','2025-12-01','2025-12-01');
+         INSERT INTO recovery_records(id,attempt_id,state,detail_json,created_at,updated_at)
+           SELECT 'resolved-'||id,'cancelled','resolved','{}',created_at,updated_at FROM sessions WHERE id!='s1';",
+    )?;
+    let snapshot = state(&store)?;
+    assert_eq!(snapshot.active_sessions.len(), 200);
+    assert!(snapshot.active_sessions.iter().all(|s| s["id"] != "s1"));
+    assert_eq!(snapshot.recovery.len(), 200);
+    assert!(snapshot.recovery.iter().all(|r| r["id"] != "old"));
+    let waits = project(&store, &snapshot, "instance", "boot")?;
+    assert_eq!(waits.len(), 1);
+    assert!(waits[0].kind == Kind::Blocker && waits[0].project_id == "p");
+
+    store.lock()?.execute_batch(
+        "UPDATE tasks SET lifecycle='in_progress' WHERE id='ended';
+         UPDATE attempts SET status='running' WHERE id='cancelled';",
+    )?;
+    assert!(desktop_workspace(&store, "instance", "boot")?
+        .get("notification_waits")
+        .is_none());
+
+    store.lock()?.execute_batch(
+        "UPDATE tasks SET lifecycle='cancelled' WHERE id='ended';
+         UPDATE attempts SET status='cancelled' WHERE id='cancelled';
+         UPDATE recovery_records SET attempt_id='a' WHERE id='old';",
+    )?;
+    assert!(desktop_workspace(&store, "instance", "boot")?
+        .get("notification_waits")
+        .is_none());
     Ok(())
 }
 
