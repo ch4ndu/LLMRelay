@@ -65,10 +65,17 @@ in Watch. Global issues and waits without a confirmed source can be absent.
 
 ### What gets sent
 
-The default message is “AgentPane needs your attention. Open Needs you to
-review the request.” With summaries enabled, the alert can say “The Manager
-needs guidance.” Source, commands, file paths, chat, raw errors and permission
-details stay out of the alert. Label screening cannot identify every secret.
+The default message is “AgentPane has an update. Open Queue in AgentPane.”
+With summaries enabled, the alert can say “The Manager needs guidance.”
+Look in **Needs you** for current requests. Find completed work under
+**Just done** and open the accepted changes to review a possible PR.
+A batch with different privacy settings keeps withheld updates generic.
+
+AgentPane never adds source, commands, file paths, chat, raw errors or
+permission details from a task to its alerts. Optional titles and project
+names have separate controls. The filter skips some command-like and
+sensitive labels, but it cannot recognize every instruction or secret.
+Leave both switches off for projects with confidential labels.
 
 Newly selected events and projects start quietly. AgentPane groups nearby
 alerts and checks that each wait is still current before sending. Quiet hours

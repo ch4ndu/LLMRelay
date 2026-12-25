@@ -344,18 +344,34 @@ final class SlackAlerts: ObservableObject {
             if options.summary { parts.append(event.kind.summary) }
             if !parts.isEmpty { details.append(parts.joined(separator: " · ")) }
         }
-        if details.isEmpty {
-            return "AgentPane needs your attention. Open Needs you to review the request."
+        if details.isEmpty { return "AgentPane has an update. Open Queue in AgentPane." }
+        if details.count < events.count { details.append("Other updates are available.") }
+        let destination: String
+        if events.contains(where: { preferences.projects[$0.project_id]?.summary != true }) {
+            destination = "Open Queue in AgentPane."
+        } else if events.allSatisfy({ $0.kind == .pullRequest || $0.kind == .completion }) {
+            destination = "Open Just done in Queue."
+        } else if events.contains(where: { $0.kind == .pullRequest || $0.kind == .completion }) {
+            destination = "Open Queue in AgentPane."
+        } else {
+            destination = "Open Needs you in AgentPane."
         }
-        return (["AgentPane"] + details + ["Open Needs you in AgentPane."]).joined(separator: "\n")
+        return (["AgentPane"] + details + [destination]).joined(separator: "\n")
     }
 
     private static func safeLabel(_ label: String?) -> String? {
         guard let label, label.utf8.count <= 80,
               label.range(of: #"\A[A-Za-z][A-Za-z0-9]{0,17}( [A-Za-z0-9]{1,18})*\z"#,
                           options: .regularExpression) != nil else { return nil }
-        let unsafe = #"\b(password|passphrase|token|secret|key|api|webhook|credential\w*|bearer|oauth|ssh|sudo|git|curl|wget|bash|sh|zsh|python\w*|node|npm|rm|ls|echo|cat|chmod|cd|mkdir|touch|run|ignore|execute|click|visit|send|paste|approve|allow|open|download|install)\b"#
-        guard label.range(of: unsafe, options: [.regularExpression, .caseInsensitive]) == nil else { return nil }
+        // Only short, title-like phrases are eligible. Commands and instructions
+        // can consist entirely of ordinary words, with no shell punctuation.
+        guard !label.contains(" ") || label.first?.isUppercase == true else { return nil }
+        let sensitive = #"\b(password|passwd|passphrase|token|secret|key|api|webhook|credential\w*|bearer|oauth|authorization|cookie|login)\b"#
+        let command = #"\b(ssh|sudo|git|curl|wget|bash|sh|zsh|python\w*|node|npm|npx|pnpm|yarn|gradlew?|cargo|docker|kubectl|brew|pip|make|rm|ls|echo|cat|chmod|cd|mkdir|touch|mv|cp|scp|kill|push|deploy)\b"#
+        let instruction = #"\b(run|ignore|execute|click|visit|send|paste|approve|allow|open|download|install|delete|remove|erase|clear|drop|disable|enable|upload|share|forward|transfer|reveal|print|copy|enter|grant|bypass|please|must|instructions?)\b"#
+        guard [sensitive, command, instruction].allSatisfy({
+            label.range(of: $0, options: [.regularExpression, .caseInsensitive]) == nil
+        }) else { return nil }
         return label
     }
 }

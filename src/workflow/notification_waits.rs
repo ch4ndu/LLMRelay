@@ -188,7 +188,7 @@ fn session_waits(
         && session["generation_status"] == "running"
         && session["has_newer_generation"] != 1
         && session["has_newer_generation"] != true;
-    let mut explained = reported_generation == Some(generation);
+    let mut provider_failed = false;
     // A held role stays blocked after exit. Match the live failure and hold
     // using the failure hook, or the accepted hook for a Codex history observation.
     for hold in session["provider_failure_holds"]
@@ -215,7 +215,7 @@ fn session_waits(
                 .unwrap_or(history_observation_id),
         };
         waits.failure(task, generation, &hook, hold.kind);
-        explained = true;
+        provider_failed = true;
     }
     if live {
         if let Some(failure) = session
@@ -224,7 +224,7 @@ fn session_waits(
         {
             let failure: NativeTurnFailureDto = serde_json::from_value(failure.clone())?;
             waits.failure(task, generation, &failure.hook_event_id, failure.kind);
-            explained = true;
+            provider_failed = true;
         }
         for (binding, kind) in sources.codex_capacity.iter().filter(|(binding, _)| {
             binding.session_id == id
@@ -232,9 +232,10 @@ fn session_waits(
                 && session["attempt_id"] == binding.attempt_id
         }) {
             waits.failure(task, generation, &binding.accepted_hook_id, *kind);
-            explained = true;
+            provider_failed = true;
         }
     }
+    let mut prompt_covered = reported_generation == Some(generation);
     for request in sources.permission_requests.iter().filter(|r| {
         r.actionable
             && r.state == "pending"
@@ -261,9 +262,9 @@ fn session_waits(
             kind,
             json!(["permission", generation, request.id, request.revision, kind]),
         );
-        explained = true;
+        prompt_covered = true;
     }
-    if explained {
+    if prompt_covered {
         return Ok(());
     }
     let prompt = &session["native_prompt"];
@@ -277,6 +278,11 @@ fn session_waits(
             waits.task(task, kind, json!(["prompt", generation, id, hook]));
             return Ok(());
         }
+    }
+    // A later prompt on the same failed turn is a separate request. The
+    // failure can explain unaccepted input or an exit, not that prompt.
+    if provider_failed {
+        return Ok(());
     }
     if live {
         for input in session["unaccepted_inputs"]
@@ -411,16 +417,27 @@ fn decision(
                 |row| row.get(0),
             )
             .optional()?;
-        if let Some(result) = run.result.as_ref().filter(|r| {
-            r.candidate_hash.is_some()
-                && matches!(phase, "awaiting_checks" | "awaiting_human")
-                && run.available_actions.iter().any(|action| {
-                    matches!(
-                        action.as_str(),
-                        "authorize_check" | "accept_result" | "request_rework"
-                    )
-                })
-        }) {
+        // A check can be preauthorized or running while the action is still available.
+        let review = match phase {
+            "awaiting_checks" => {
+                attention == "needs_input"
+                    && hold.is_some()
+                    && run
+                        .available_actions
+                        .iter()
+                        .any(|action| action == "authorize_check")
+            }
+            "awaiting_human" => run
+                .available_actions
+                .iter()
+                .any(|action| matches!(action.as_str(), "accept_result" | "request_rework")),
+            _ => false,
+        };
+        if let Some(result) = run
+            .result
+            .as_ref()
+            .filter(|r| review && r.candidate_hash.is_some())
+        {
             waits.task(
                 task,
                 Kind::Review,
@@ -646,6 +663,59 @@ fn project_blockers(state: &AppStateDto, sources: &AttentionSources<'_>, waits: 
         }) {
             continue;
         }
+        if action.operation == "restart_resume" && binding["candidate_state"] == "failed" {
+            let Some(task) = task.filter(|t| {
+                t.attention == "resume_failed"
+                    && binding["project_id"] == t.project_id
+                    && binding["task_id"] == t.id
+                    && json_text(binding, "attempt_id").is_some()
+            }) else {
+                continue;
+            };
+            let AttentionTarget::Session {
+                role_generation_id, ..
+            } = &target
+            else {
+                continue;
+            };
+            if binding["role_generation_id"] != *role_generation_id {
+                continue;
+            }
+            let outcome = state
+                .restart_candidates
+                .iter()
+                .find(|r| {
+                    r["task_id"] == task.id
+                        && r["attempt_id"] == binding["attempt_id"]
+                        && r["session_id"] == binding["session_id"]
+                        && r["state"] == "failed"
+                })
+                .map(|r| &r["result"]["last_resume_outcome"]);
+            if let Some(admission) = outcome
+                .filter(|o| {
+                    o["state"] == "failed"
+                        && matches!(
+                            json_text(o, "delivery"),
+                            Some("preflight_failure" | "proven_nondelivery")
+                        )
+                })
+                .and_then(|o| json_text(o, "admission_id"))
+                .filter(|id| !id.is_empty())
+            {
+                waits.task(
+                    task,
+                    Kind::Blocker,
+                    json!([
+                        "restart_failed",
+                        binding["attempt_id"],
+                        binding["session_id"],
+                        role_generation_id,
+                        admission
+                    ]),
+                );
+            }
+            continue;
+        }
         let record = [
             "rejection_event_id",
             "control_id",
@@ -718,6 +788,14 @@ fn delivery(
             |row| row.get::<_, bool>(0),
         )?
     {
+        if let Err(error) =
+            crate::operations::Application::require_mobile_settled(db, Some(&task.id))
+        {
+            if error.is::<crate::delivery::service::Pending>() {
+                return Ok(());
+            }
+            return Err(error);
+        }
         waits.task(
             task,
             Kind::PullRequest,
@@ -732,9 +810,8 @@ fn delivery(
     Ok(())
 }
 
-#[test]
-fn notification_waits_track_reported_transitions_without_replaying_edits_or_publication(
-) -> Result<()> {
+#[cfg(test)]
+fn store_with_attempt() -> Result<Store> {
     let store = Store::open(std::path::Path::new(":memory:"))?;
     store.lock()?.execute_batch(
         "INSERT INTO projects(id,display_name,repository_path,repository_identity,base_revision,created_at,updated_at)
@@ -744,6 +821,13 @@ fn notification_waits_track_reported_transitions_without_replaying_edits_or_publ
          INSERT INTO attempts(id,task_id,context_id,phase,base_revision,configuration_revision,status,created_at,updated_at)
            VALUES('a','t','context','planning','base',1,'running','2026-01-01','2026-01-01');",
     )?;
+    Ok(store)
+}
+
+#[test]
+fn notification_waits_track_reported_transitions_without_replaying_edits_or_publication(
+) -> Result<()> {
+    let store = store_with_attempt()?;
     let hold = |id: &str| -> Result<()> {
         store.lock()?.execute(
             "INSERT INTO audit_events(id,operation_id,actor_kind,event_code,entity_kind,entity_id,detail_json,created_at)
@@ -808,11 +892,145 @@ fn notification_waits_track_reported_transitions_without_replaying_edits_or_publ
             .any(|w| w.kind == Kind::PullRequest))
     };
     assert!(has_prompt(&accepted)?);
+    for (status, project_id, task_id, eligible) in [
+        ("mobile_pending", "other", "unrelated", true),
+        ("mobile_pending", "p", "t", false),
+        ("mobile_uncertain", "p", "t", false),
+        ("mobile_refused", "p", "t", true),
+    ] {
+        let receipt = json!({"state":status,"detail":{"mobile":{"key":{
+            "feature":"publish","project":project_id,"target":{"task":task_id}
+        }}}});
+        store.lock()?.execute(
+            "INSERT OR REPLACE INTO operation_receipts VALUES('publish','device','mobile_companion','hash',?1,'2026-01-01')",
+            [receipt.to_string()],
+        )?;
+        accepted.revision = crate::store::read_state_revision(&*store.lock()?)?.to_string();
+        assert_eq!(
+            has_prompt(&accepted)?,
+            eligible,
+            "{status} for {project_id}"
+        );
+    }
     store.lock()?.execute(
         "INSERT INTO operation_receipts VALUES('prior','t','pull_request_v5','hash',?1,'2026-01-01')",
         [json!({"target":{"attempt_id":"earlier"},"state":"rework"}).to_string()],
     )?;
     accepted.revision = crate::store::read_state_revision(&*store.lock()?)?.to_string();
     assert!(!has_prompt(&accepted)?);
+    Ok(())
+}
+
+#[test]
+fn notification_waits_separate_prompts_and_repeated_failed_admissions() -> Result<()> {
+    let store = store_with_attempt()?;
+    let mut snapshot = state(&store)?;
+    snapshot.tasks[0].attention = "none".into();
+    snapshot.active_sessions = vec![json!({
+        "id":"s","task_id":"t","attempt_id":"a","role_generation_id":"g",
+        "status":"running","generation_status":"running",
+        "native_turn":{"failure":{"hook_event_id":"failure","kind":"rate_limit",
+            "provider_error":"rate_limit","observed_at":"now"}},
+        "provider_failure_holds":[{"id":"hold","task_id":"t","task_version":1,
+            "attempt_id":"a","session_id":"s","role_generation_id":"g","transcript_epoch":"epoch",
+            "source":"failure_hook","failure_hook_event_id":"failure","kind":"rate_limit",
+            "attribution":"prompt_id_matched","cause":"error","remedy":"wait","created_at":"now"}]
+    })];
+    let read = |snapshot: &AppStateDto| project(&store, snapshot, "instance", "boot");
+    let failure = read(&snapshot)?;
+    assert_eq!(failure.len(), 1);
+    assert!(failure[0].kind == Kind::Usage);
+    snapshot.active_sessions[0]["native_prompt"] =
+        json!({"hook_event_id":"prompt","kind":"agent_needs_input","dismissed":false});
+    let both = read(&snapshot)?;
+    assert_eq!(both.len(), 2);
+    assert!(both
+        .iter()
+        .any(|w| w.kind == Kind::Usage && w.id == failure[0].id));
+    assert!(both
+        .iter()
+        .any(|w| w.kind == Kind::Blocker && w.id != failure[0].id));
+
+    snapshot.active_sessions[0] = json!({"id":"s","task_id":"t","attempt_id":"a",
+        "role_generation_id":"g","status":"exited","generation_status":"exited"});
+    snapshot.tasks[0].attention = "resume_failed".into();
+    snapshot.continuation_actions = vec![continuation(
+        ContinuationActionKind::ExactResume,
+        true,
+        "Retry",
+        "human",
+        None,
+        None,
+        None,
+        "restart_resume",
+        json!({"task_id":"t","project_id":"p","attempt_id":"a",
+            "session_id":"s","role_generation_id":"g","candidate_state":"failed"}),
+        None,
+    )];
+    snapshot.restart_candidates = vec![json!({"task_id":"t","attempt_id":"a","session_id":"s",
+        "state":"failed","result":{"last_resume_outcome":{
+            "state":"failed","delivery":"preflight_failure","admission_id":"one"}}})];
+    let first = read(&snapshot)?;
+    assert_eq!(first.len(), 1);
+    assert!(first[0].kind == Kind::Blocker);
+    let outcome = &mut snapshot.restart_candidates[0]["result"]["last_resume_outcome"];
+    outcome["delivery"] = "proven_nondelivery".into();
+    outcome["admission_id"] = "two".into();
+    let second = read(&snapshot)?;
+    assert_eq!(second.len(), 1);
+    assert_ne!(first[0].id, second[0].id);
+    snapshot.restart_candidates[0]["state"] = "queued_capacity".into();
+    snapshot.continuation_actions[0].enabled = false;
+    snapshot.tasks[0].attention = "restart_parked".into();
+    assert!(read(&snapshot)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn notification_waits_only_review_checks_on_a_current_human_hold() -> Result<()> {
+    let store = store_with_attempt()?;
+    store.lock()?.execute_batch(
+        "UPDATE tasks SET attention='needs_input';
+         UPDATE attempts SET status='needs_input',phase='awaiting_checks';
+         INSERT INTO audit_events(id,operation_id,actor_kind,event_code,entity_kind,entity_id,detail_json,created_at)
+         VALUES('hold','op','service','single_agent.attempt.held','attempt','a','{}','2026-01-02');",
+    )?;
+    let mut snapshot = state(&store)?;
+    let mut workflow = json!({
+        "family":"single_agent","check_ids":["check"],"selection_revision":1,"admission_state":"ready",
+        "run":{"preset":"single_agent","attempt_id":"a","definition_state":"ready","stage":"needs_action",
+            "stage_reason":"Held","selected_check_ids":["check"],"guidance_changes":[],"integration_recorded":false,
+            "available_actions":["authorize_check"],"checks":[{"check_id":"check","check_key":"check",
+                "original_text":"check","command_kind":"exact_shell","arguments":[],"cwd":".",
+                "exact_command_hash":"command","scope_hash":"scope","authorization":"missing"}],
+            "result":{"id":"result","candidate_hash":"candidate","selected_check_revision":1,
+                "state":"awaiting_checks","summary":"result","acceptance_rows":[],"created_at":"now"}}
+    });
+    let read = |snapshot: &mut AppStateDto, workflow: &Value| -> Result<Vec<Wait>> {
+        snapshot.tasks[0].workflow = Some(serde_json::from_value(workflow.clone())?);
+        project(&store, snapshot, "instance", "boot")
+    };
+    let held = read(&mut snapshot, &workflow)?;
+    assert_eq!(held.len(), 1);
+    assert!(held[0].kind == Kind::Review);
+    store.lock()?.execute_batch(
+        "UPDATE tasks SET attention='none';
+         UPDATE attempts SET status='running',updated_at='2026-01-03';",
+    )?;
+    snapshot = state(&store)?;
+    workflow["run"]["stage"] = "awaiting_selected_checks".into();
+    workflow["run"]["checks"][0]["authorization"] = "authorized".into();
+    assert!(read(&mut snapshot, &workflow)?.is_empty());
+    workflow["run"]["checks"][0]["latest_run_status"] = "running".into();
+    assert!(read(&mut snapshot, &workflow)?.is_empty());
+    snapshot.tasks[0].active_attempt.as_mut().unwrap()["phase"] = "awaiting_human".into();
+    workflow["run"]["stage"] = "awaiting_human".into();
+    workflow["run"]["result"]["state"] = "awaiting_human".into();
+    workflow["run"]["checks"][0]["latest_run_status"] = "finished".into();
+    workflow["run"]["available_actions"] = json!(["accept_result"]);
+    let result = read(&mut snapshot, &workflow)?;
+    assert_eq!(result.len(), 1);
+    assert!(result[0].kind == Kind::Review);
+    assert_ne!(held[0].id, result[0].id);
     Ok(())
 }
