@@ -1,7 +1,7 @@
 use super::{
     launch,
     protection::Launch,
-    protocol::{Action, Mode, Read, Terminal},
+    protocol::{Action, Conversation, Mode, Read, Terminal, STOPPED},
     recording,
 };
 use crate::{
@@ -21,7 +21,6 @@ use std::{
 };
 
 const TAIL: usize = 1024 * 1024;
-pub(super) const KEYBOARD_UNVERIFIED: &str = "Viewing only. AgentPane can’t verify the current Claude conversation and account for this terminal. You can still resize or close it.";
 
 #[derive(Default)]
 pub(crate) struct Runtime {
@@ -79,11 +78,12 @@ struct Owner {
     binding: String,
     sequence: i64,
     revision: i64,
-    reviewed_output: Option<i64>,
 }
 
 #[derive(Default)]
 pub(super) struct Screen {
+    pub(super) conversation: Conversation,
+    pub(super) input: Option<Arc<std::process::ChildStdin>>,
     tail: VecDeque<u8>,
     end: i64,
     owner: Option<Owner>,
@@ -108,6 +108,11 @@ impl Screen {
     pub fn invalidate(&mut self) {
         self.owner = None;
     }
+    pub(super) fn retire(&mut self) {
+        self.invalidate();
+        self.input = None;
+        self.conversation.stop();
+    }
     fn detach_peer(&mut self, peer: &PeerProcessIdentity) -> bool {
         let owned = self.owner.as_ref().is_some_and(|owner| owner.peer == *peer);
         if owned {
@@ -115,10 +120,15 @@ impl Screen {
         }
         owned
     }
-    pub fn output(&mut self, data: &[u8]) {
-        if let Some(owner) = self.owner.as_mut() {
-            owner.reviewed_output = None;
+    pub(super) fn receive(&mut self, bytes: &[u8]) -> Result<Option<String>> {
+        // Publish readiness and the corresponding output under the same screen lock.
+        let display = self.conversation.receive(bytes)?;
+        if let Some(text) = &display {
+            self.output(text.as_bytes());
         }
+        Ok(display)
+    }
+    pub fn output(&mut self, data: &[u8]) {
         self.end += data.len() as i64;
         self.tail.extend(data);
         let excess = self.tail.len().saturating_sub(TAIL);
@@ -130,7 +140,11 @@ impl Screen {
             "Refresh the terminal cursor."
         );
         let first = self.end - self.tail.len() as i64;
-        let from = request.cursor.max(first);
+        let mut from = request.cursor.max(first);
+        if request.cursor < first {
+            // Only a gap loses the leading bytes of a scalar split across pages.
+            from += self.tail.iter().take_while(|&&b| b & 0xc0 == 0x80).count() as i64;
+        }
         let data = self
             .tail
             .iter()
@@ -138,13 +152,15 @@ impl Screen {
             .take(recording::FRAME)
             .copied()
             .collect::<Vec<_>>();
-        Ok(recording::page(
+        let mut page = recording::page(
             request,
             &data,
             from + data.len() as i64,
             self.end,
             request.cursor < first,
-        ))
+        );
+        page["turn_pending"] = Value::Bool(self.conversation.turn_pending());
+        Ok(page)
     }
     pub(super) fn present(&mut self, peer: &PeerProcessIdentity, request: &Read) -> Result<Value> {
         let page = self.live(request)?;
@@ -155,13 +171,16 @@ impl Screen {
                 .is_some_and(|(reader, next)| reader == peer && *next == request.cursor);
         if !continuous || page["gap"] == true {
             self.detach_peer(peer);
-            self.presented = None;
-        } else {
-            self.presented = Some((
+        }
+        // A fresh review can start at the retained tail after rotation.
+        self.presented = if continuous && (page["gap"] == false || request.cursor == 0) {
+            Some((
                 peer.clone(),
                 page["next"].as_i64().context("Missing live cursor")?,
-            ));
-        }
+            ))
+        } else {
+            None
+        };
         Ok(page)
     }
     pub(super) fn attach(
@@ -191,7 +210,6 @@ impl Screen {
             binding: request.binding.clone(),
             sequence: 0,
             revision: revision + 1,
-            reviewed_output: request.expected_output,
         });
         Ok(())
     }
@@ -214,18 +232,57 @@ impl Screen {
             self.invalidate();
             anyhow::bail!("Terminal sequence changed. Attach again without replaying input.")
         }
-        if matches!(request.kind, Action::Input)
-            && (owner.reviewed_output != Some(self.end)
-                || request.expected_output != Some(self.end))
+        if matches!(request.kind, Action::Message)
+            && (self.end == 0
+                || request.expected_output != Some(self.end)
+                || !self
+                    .presented
+                    .as_ref()
+                    .is_some_and(|(reader, next)| reader == peer && *next == self.end))
         {
             self.invalidate();
             anyhow::bail!("The terminal changed. Review the current output and attach again.");
         }
-        if matches!(request.kind, Action::Resize | Action::Input) {
-            owner.reviewed_output = None;
-        }
         owner.sequence = request.sequence;
         Ok(())
+    }
+
+    pub(super) fn message(
+        &mut self,
+        peer: &PeerProcessIdentity,
+        request: &Terminal,
+        revision: i64,
+    ) -> Result<Vec<u8>> {
+        ensure!(
+            matches!(request.kind, Action::Message) && self.conversation.ready(),
+            "Wait for the current reply. Do not resend an unconfirmed message."
+        );
+        self.advance(peer, request, revision)?;
+        self.conversation
+            .begin(request.data.as_deref().context("Missing message.")?)
+    }
+
+    pub(super) fn commit(
+        &mut self,
+        peer: &PeerProcessIdentity,
+        request: &Terminal,
+        revision: i64,
+        pipe: &impl AsRawFd,
+    ) -> Result<()> {
+        ensure!(
+            self.fresh()
+                && request.expected_output == Some(self.end)
+                && self
+                    .presented
+                    .as_ref()
+                    .is_some_and(|(reader, next)| reader == peer && *next == self.end)
+                && self.owner.as_ref().is_some_and(|owner| owner.peer == *peer
+                    && owner.revision == revision
+                    && owner.binding == request.binding
+                    && owner.sequence == request.sequence),
+            STOPPED
+        );
+        self.conversation.commit(pipe)
     }
 }
 
@@ -324,11 +381,11 @@ pub(super) fn send(
     );
     let identity = match request.kind {
         Action::Detach => Ok(()),
-        Action::Attach => handle
+        Action::Attach | Action::Message => handle
             .plan
             .revalidate(app)
             .and_then(|_| handle.current_process()),
-        Action::Input | Action::Resize => handle.plan.check_input(app),
+        Action::Resize => handle.plan.check_input(app),
     };
     if let Err(error) = identity {
         handle
@@ -350,24 +407,74 @@ pub(super) fn send(
         screen.invalidate();
         anyhow::bail!("The foreground terminal changed. Review the session and attach again.");
     }
-    if matches!(request.kind, Action::Attach | Action::Input) && handle.output_pending() {
+    if matches!(request.kind, Action::Attach | Action::Message) && handle.output_pending() {
         screen.detach_peer(peer);
         anyhow::bail!("New terminal output is pending. Review it before attaching again.");
     }
-    let db = app.store.lock()?;
-    let revision: i64 = db
-        .query_row(
-            "SELECT attachment_revision FROM chats WHERE id=?1 AND epoch=?2 AND state='open'",
+    let current_revision = |db: &rusqlite::Connection| -> Result<i64> {
+        ensure!(
+            app.dispatch_enabled()
+                && !app.is_draining()
+                && !crate::workflow::start::restore_held(db)?,
+            "Chat input is paused."
+        );
+        if matches!(request.kind, Action::Attach | Action::Message) {
+            handle.plan.check_lease(db, &request.chat_id)?;
+        }
+        db.query_row(
+            "SELECT attachment_revision FROM chats WHERE id=?1 AND epoch=?2 AND state='open' AND keyboard_requested=1",
             params![request.chat_id, request.epoch],
             |r| r.get(0),
         )
-        .context("The chat is no longer open.")?;
-    ensure!(
-        app.dispatch_enabled() && !app.is_draining() && !crate::workflow::start::restore_held(&db)?,
-        "Chat input is paused."
-    );
+        .context("The chat is no longer open.")
+    };
+    let db = app.store.lock()?;
+    let revision = current_revision(&db)?;
     let kind = match request.kind {
+        Action::Message => {
+            let pipe = screen
+                .input
+                .clone()
+                .context("This chat cannot receive messages.")?;
+            let body = screen.message(peer, &request, revision)?;
+            drop(db);
+            drop(screen);
+            drop(_intake);
+
+            // The CLI cannot receive a complete JSON line until the final ownership check.
+            let delivery = (|| -> Result<()> {
+                launch::write_body(&*pipe, &body)?;
+                handle.plan.revalidate(app)?;
+                handle.current_process()?;
+                ensure!(
+                    supervisor::paired_generation_start(peer.pid)? == peer.native_start_marker,
+                    STOPPED
+                );
+                let _intake = app
+                    .intake_lock
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!(STOPPED))?;
+                let mut screen = handle
+                    .terminal
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!(STOPPED))?;
+                let db = app.store.lock()?;
+                let revision = current_revision(&db)?;
+                ensure!(handle.foreground() && !handle.output_pending(), STOPPED);
+                screen.commit(peer, &request, revision, &*pipe)
+            })();
+            if delivery.is_err() {
+                handle
+                    .terminal
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!(STOPPED))?
+                    .retire();
+                anyhow::bail!(STOPPED);
+            }
+            "message"
+        }
         Action::Attach => {
+            ensure!(!screen.conversation.stopped(), "This chat is stopping.");
             screen.attach(peer, &request, revision)?;
             let published = db.execute(
                 "UPDATE chats SET attachment_revision=attachment_revision+1
@@ -422,11 +529,6 @@ pub(super) fn send(
                 anyhow::bail!("Claude or the foreground terminal changed. No input was sent.");
             }
             match action {
-                Action::Input => {
-                    // A launch UUID and a separate CLI sign-in query do not attest the foreground conversation.
-                    screen.invalidate();
-                    anyhow::bail!(KEYBOARD_UNVERIFIED)
-                }
                 Action::Resize => {
                     ensure!(request.data.is_none(), "Unexpected input.");
                     launch::resize(
@@ -446,7 +548,7 @@ pub(super) fn send(
                     screen.invalidate();
                     "detach"
                 }
-                Action::Attach => anyhow::bail!("Invalid attachment."),
+                Action::Attach | Action::Message => anyhow::bail!("Invalid attachment."),
             }
         }
     };

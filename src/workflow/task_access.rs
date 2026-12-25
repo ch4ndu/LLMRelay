@@ -6,7 +6,7 @@ use anyhow::{bail, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde_json::{json, Value};
 
-struct Scope {
+pub(super) struct Scope {
     hash: String,
     folder: String,
     attempt: String,
@@ -17,14 +17,15 @@ struct Scope {
 
 impl Scope {
     fn load(db: &Connection, task: &str, ready_version: i64) -> Result<Self> {
-        Self::reviewed(db, task, ready_version, false)
+        Self::reviewed(db, task, ready_version, false, None)
     }
 
-    fn reviewed(
+    pub(super) fn reviewed(
         db: &Connection,
         task: &str,
         ready_version: i64,
         manual_start: bool,
+        queued: Option<&crate::workspace::reservation::QueueReview>,
     ) -> Result<Self> {
         // Exclude mutable progress and queue metadata. Changes to the request,
         // checked team, verification commands or source checkout invalidate access.
@@ -89,7 +90,29 @@ impl Scope {
             },
             task,
         )?;
-        let key = json_hash(&("task_access_v1", identity, ready_version, &agents, &checks))?;
+        let (workspace, inspected_base) = match queued {
+            Some(review) => (review.scope()?, Some(review.base.clone())),
+            None => crate::workspace::reservation::scope(db, task)?,
+        };
+        if crate::delivery::dependencies::required(db, task)? {
+            let root:String=db.query_row("SELECT repository_path FROM projects p JOIN tasks t ON t.project_id=p.id WHERE t.id=?1",
+                [task],|r|r.get(0))?;
+            let repo = crate::workspace::inspect_for_registration(std::path::Path::new(&root))?;
+            let base = match inspected_base {
+                Some(base) => base,
+                None => crate::workspace::reservation::selected_base(db, task)?
+                    .unwrap_or_else(|| repo.head.clone()),
+            };
+            crate::scheduler::Scheduler::validate_dependencies(db, task, &repo, &base, false)?;
+        }
+        let key = json_hash(&(
+            "task_access_v2",
+            identity,
+            ready_version,
+            &agents,
+            &checks,
+            workspace,
+        ))?;
         // Same draft revision always previews the same service-owned path.
         let attempt = uuid::Uuid::parse_str(&key[..32])?.to_string();
         let root = db
@@ -124,6 +147,16 @@ impl Scope {
                 return Some("Antigravity can ask for folder trust in the new workspace. Choose another agent or use the usual prompts.");
             }
         }
+        if self.checks.iter().any(|check| {
+            crate::checks::require_local_check(
+                check[4].as_str(),
+                check[5].as_str(),
+                check[6].as_str(),
+            )
+            .is_err()
+        }) {
+            return Some("Full access requires local checks. Review the Git and publishing commands in Project settings.");
+        }
         None
     }
 
@@ -154,7 +187,11 @@ impl Scope {
 }
 
 pub(crate) fn start_scope_hash(db: &Connection, task: &str, version: i64) -> Result<String> {
-    let scope = Scope::reviewed(db, task, version, true)?;
+    let scope = Scope::reviewed(db, task, version, true, None)?;
+    reviewed_start_hash(db, task, scope)
+}
+
+pub(super) fn reviewed_start_hash(db: &Connection, task: &str, scope: Scope) -> Result<String> {
     let reviewed: String = db.query_row(
         "SELECT json_array(t.knowledge_selection_json,
              (SELECT json_group_array(json_array(depends_on_task_id,integration_commit,
@@ -254,9 +291,11 @@ pub(super) fn projection(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn authorize_in(
     db: &Transaction<'_>,
     store: &crate::store::Store,
+    scope: Scope,
     task: &str,
     version: i64,
     id: &str,
@@ -266,7 +305,6 @@ pub(super) fn authorize_in(
     if task_workspace_mode(db, task)? != WorkspaceMode::IsolatedWorktree {
         bail!("Full access requires a separate workspace. Review the folder and try again.")
     }
-    let scope = Scope::load(db, task, version)?;
     if let Some(reason) = scope.unsupported() {
         bail!("{reason}")
     }
@@ -294,8 +332,19 @@ pub(crate) fn queue_authorized_in(db: &Connection, task: &str) -> Result<Option<
         )
         .optional()?;
     Ok(grant.map(|(version, hash, pending)| {
-        pending && Scope::load(db, task, version).is_ok_and(|s| s.hash == hash)
+        pending
+            && Scope::load(db, task, version)
+                .is_ok_and(|s| s.hash == hash && s.unsupported().is_none())
     }))
+}
+
+pub(super) fn has_grant(db: &Connection, task: &str) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM task_access_grants WHERE task_id=?1
+        AND state IN ('queued','active'))",
+        [task],
+        |row| row.get(0),
+    )?)
 }
 
 pub(crate) fn reserved_attempt_id_in(db: &Connection, task: &str) -> Result<Option<String>> {
@@ -308,16 +357,35 @@ pub(crate) fn reserved_attempt_id_in(db: &Connection, task: &str) -> Result<Opti
         .optional()?)
 }
 
-pub(crate) fn bind_attempt_in(db: &Connection, task: &str, attempt: &str) -> Result<()> {
+pub(crate) struct CheckedGrant(String);
+
+pub(crate) fn checked_grant(db: &Transaction<'_>, task: &str) -> Result<CheckedGrant> {
     if queue_authorized_in(db, task)? != Some(true) {
         bail!("The authorized task changed. Revoke access and review the task.")
     }
+    Ok(CheckedGrant(db.query_row(
+        "SELECT scope_hash FROM task_access_grants WHERE task_id=?1 AND state='queued'",
+        [task],
+        |r| r.get(0),
+    )?))
+}
+
+pub(crate) fn bind_attempt_in(
+    db: &Transaction<'_>,
+    task: &str,
+    attempt: &str,
+    checked: CheckedGrant,
+) -> Result<()> {
     let changed = db.execute(
         "UPDATE task_access_grants SET state='active',attempt_id=?2 WHERE task_id=?1 AND reserved_attempt=?2 AND state='queued'
+           AND scope_hash=?3 AND attempt_id IS NULL
            AND EXISTS (SELECT 1 FROM workspaces w JOIN attempts a ON a.id=w.attempt_id JOIN tasks t ON t.id=a.task_id
              JOIN projects p ON p.id=t.project_id WHERE a.task_id=?1 AND a.id=?2 AND w.path=task_access_grants.folder
-             AND w.repository_identity=p.repository_identity AND w.base_revision=p.base_revision)",
-        params![task, attempt],
+             AND t.lifecycle='ready' AND t.archived_at IS NULL AND t.version=task_access_grants.ready_version
+             AND t.attention NOT IN ('paused','pause_requested','restart_parked','resume_failed')
+             AND w.repository_identity=p.repository_identity AND w.base_revision=a.base_revision
+             AND w.base_revision=(SELECT reserved_base FROM task_workspace_plans WHERE task_id=t.id))",
+        params![task, attempt, checked.0],
     )?;
     if changed != 1 {
         bail!("The authorized workspace changed. Revoke access and review the task.")
@@ -331,7 +399,8 @@ fn bound_grant(db: &Connection, attempt: &str, require_running: bool) -> Result<
          JOIN tasks t ON t.id=g.task_id JOIN projects p ON p.id=t.project_id
          JOIN attempts a ON a.id=g.attempt_id AND a.task_id=t.id JOIN workspaces w ON w.attempt_id=a.id
          WHERE g.attempt_id=?1 AND g.state='active' AND t.lifecycle IN ('in_progress','validation')
-           AND w.path=g.folder AND w.base_revision=p.base_revision AND w.repository_identity=p.repository_identity
+           AND w.path=g.folder AND w.repository_identity=p.repository_identity
+           AND w.base_revision=(SELECT reserved_base FROM task_workspace_plans WHERE task_id=t.id)
            AND a.base_revision=w.base_revision AND a.setup_operation_id IS NULL
            AND (?2=0 OR (a.status='running' AND w.state='ready'
              AND t.attention NOT IN ('paused','pause_requested','restart_parked','resume_failed')
@@ -343,8 +412,14 @@ fn bound_grant(db: &Connection, attempt: &str, require_running: bool) -> Result<
     let Some((id, task, version, hash)) = row else {
         return Ok(None);
     };
+    if !matches!(
+        crate::workspace::reservation::pinned(db, attempt),
+        Ok(Some(_))
+    ) {
+        return Ok(None);
+    }
     Ok(Scope::load(db, &task, version)
-        .is_ok_and(|s| s.hash == hash)
+        .is_ok_and(|s| s.hash == hash && s.unsupported().is_none())
         .then_some(id))
 }
 
@@ -410,6 +485,7 @@ fn blocked_in(db: &Connection, attempt: &str, publishing: bool) -> Result<bool> 
     if super::end::blocks_attempt(db, attempt)? {
         return Ok(true);
     }
+    crate::workspace::branch::verify_active(db, attempt)?;
     let row: Option<(String, bool)> = db.query_row(
         "SELECT g.state,t.attention IN ('paused','pause_requested','restart_parked','resume_failed')
             OR EXISTS(SELECT 1 FROM controls WHERE attempt_id=?1 AND kind IN ('pause_now','cancel')

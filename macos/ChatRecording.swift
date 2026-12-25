@@ -104,7 +104,7 @@ struct ChatRecordingControls: View {
                 }
             }.disabled(blocked)
             if !message.isEmpty { Text(verbatim: message).fixedSize(horizontal: false, vertical: true) }
-            Text("Copies contain saved terminal output, including any echoed text and control sequences. Claude manages its own history.")
+            Text("Copies include saved output. Replies may repeat your words or contain private information.")
                 .font(.callout)
         }.task(id: saving) {
             if saving { await save() }

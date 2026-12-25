@@ -126,6 +126,9 @@ struct ProjectSetupWizard: View {
                             }.studioCard()
                         }
                         PreparationRecovery(model: model)
+                        if !archived && model.preparation == nil && (showReady || step == .workflow) {
+                            ProjectBranchSettings(model: model, blocked: blocked).id(draftKey)
+                        }
                         if !archived, model.preparation != nil {
                             Label("Finish or stop the current check before checking another project.", systemImage: "pause.circle")
                                 .foregroundColor(studio.colors.warning)

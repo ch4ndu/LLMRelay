@@ -253,6 +253,7 @@ pub(super) fn convert(
     operation: &str,
     id: &str,
     version: i64,
+    starting_branch: Option<&str>,
     now: &str,
 ) -> Result<OperationResult> {
     identifier(id)?;
@@ -289,6 +290,7 @@ pub(super) fn convert(
         operation,
         TaskDraft {
             project_id,
+            starting_branch,
             title: &idea.title,
             description: &idea.description,
             acceptance_criteria: Some(&idea.acceptance_criteria),
@@ -300,5 +302,8 @@ pub(super) fn convert(
     consume(tx, id, version, Some(&created.entity_id), now)?;
     created.state = "converted".into();
     created.detail = json!({"idea_id":id,"idea_version":version});
+    if let Some(branch) = starting_branch {
+        created.detail["starting_branch"] = branch.into();
+    }
     Ok(created)
 }

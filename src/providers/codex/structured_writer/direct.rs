@@ -41,6 +41,10 @@ pub(super) fn require_scope(
 // connect without sending or open without reading, creating or truncating.
 const CHECK: &str = r#"
 import json, os, socket, sys
+if (os.environ.get("GIT_ALLOW_PROTOCOL") != "" or os.environ.get("GIT_PROTOCOL_FROM_USER") != "0"
+        or os.environ.get("GIT_NO_LAZY_FETCH") != "1" or os.environ.get("GIT_OPTIONAL_LOCKS") != "0"
+        or os.environ.get("GIT_TERMINAL_PROMPT") != "0" or os.environ.get("SSH_AUTH_SOCK")):
+    raise RuntimeError("Check the local Git restrictions again")
 nonce, targets = sys.argv[1:]
 name = ".agentpane-main-" + nonce
 fd = os.open(name, os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_NOFOLLOW, 0o600)
@@ -196,6 +200,13 @@ pub(crate) fn verify_direct_writer(launch: &SingleAgentLaunch) -> Result<Value> 
         super::super::NativeUserConfig::Ignore,
         super::super::NativeLaunchMode::WriterStdio,
     )?;
+    super::super::require_git_policy(args, &launch.cwd)?;
+    let repo = crate::workspace::inspect_for_registration(&launch.cwd)?;
+    ensure!(
+        policy["checkout_scope"]["common_directory"] == json!(repo.common_directory),
+        "The original folder's Git registration changed. Check the folder again."
+    );
+    crate::workspace::git_protected_paths(&repo)?;
     let command = child_command(
         executable,
         &launch.cwd,
@@ -231,7 +242,7 @@ pub(crate) fn verify_direct_writer(launch: &SingleAgentLaunch) -> Result<Value> 
     check_image()?;
     let mut evidence = check_result(&result, &nonce, &expected)?;
     evidence["contract"] = CONTRACT.into();
-    evidence["identity_hash"] = crate::store::json_hash(identity)?.into();
+    evidence["identity_hash"] = crate::providers::supervised_key(identity)?.into();
     evidence["targets_hash"] = crate::store::json_hash(&expected)?.into();
     validate_direct_writer(identity, &evidence)?;
     Ok(evidence)
@@ -273,7 +284,7 @@ pub(crate) fn validate_direct_writer(
     check_denials(evidence, &expected)?;
     ensure!(
         evidence["contract"] == CONTRACT
-            && evidence["identity_hash"] == crate::store::json_hash(identity)?
+            && evidence["identity_hash"] == crate::providers::supervised_key(identity)?
             && evidence["targets_hash"] == crate::store::json_hash(&expected)?
             && evidence["read_write_nonce"]
                 .as_str()

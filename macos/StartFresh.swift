@@ -452,11 +452,11 @@ struct FolderInventory: Decodable, Sendable {
         @ReceiptField var summary: Summary?
 
         var canOpen: Bool {
-            (state == .compatible && schema == 4) || (state == .empty && schema == nil)
+            (state == .compatible && schema == 5) || (state == .empty && schema == nil)
         }
 
         var retained: Bool {
-            state == .incompatible && (schema == 1 || schema == 2 || schema == 3)
+            state == .incompatible && (schema == 1 || schema == 2 || schema == 3 || schema == 4)
         }
     }
 

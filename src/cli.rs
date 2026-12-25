@@ -2960,6 +2960,7 @@ async fn run_workflow(args: WorkflowArgs) -> Result<()> {
             priority,
             selection,
         } => WorkflowCommand::CreateTask {
+            starting_branch: None,
             operation_id,
             project_id: project,
             title,

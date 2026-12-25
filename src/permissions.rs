@@ -43,7 +43,7 @@ fn task_access_command(provider: Provider, payload: &serde_json::Value) -> bool 
         || !payload["additional_permissions"].is_null()
         || input["command"]
             .as_str()
-            .is_none_or(|command| command.trim().is_empty() || command.contains('\0'))
+            .is_none_or(|command| command.trim().is_empty() || !local_task_script(command))
     {
         return false;
     }
@@ -659,7 +659,10 @@ pub fn begin_actor_request(
     } else {
         "policy_denied"
     };
-    let initial_reason = if !context.writer
+    let local_only_denial = review_error.as_deref() == Some(LOCAL_TASK_ONLY);
+    let initial_reason = if local_only_denial {
+        Some(LOCAL_TASK_ONLY.to_owned())
+    } else if !context.writer
         && !role_protocol_action
         && context.actor == crate::domain::ExecutionActor::SINGLE_AGENT_KEY
     {
@@ -672,9 +675,7 @@ pub fn begin_actor_request(
     } else if let Some(error) = context_error {
         Some(format!("Action denied. {error}"))
     } else if let Some(error) = review_error {
-        Some(format!(
-            "{error}; no grant was authorized. Use the faithful native terminal prompt"
-        ))
+        Some(format!("{error}. No action was authorized."))
     } else {
         None
     };
@@ -696,9 +697,8 @@ pub fn begin_actor_request(
         .as_ref()
         .map(|value| value.policy_fingerprint.clone())
         .unwrap_or_default();
-    let mut connection = store.lock()?;
-    let transaction =
-        connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let mut connection = store.admission_connection()?;
+    let transaction = connection.transaction()?;
     // A paused or revoked task must not fall back to a broader saved rule.
     let (family, family_error) = if family.is_some()
         && transaction.query_row(
@@ -714,6 +714,11 @@ pub fn begin_actor_request(
         (family, family_error)
     };
     let family_json = family.as_ref().map(serde_json::to_string).transpose()?;
+    let grant = if actionable {
+        crate::workflow::task_access::grant_id_in(&transaction, &context.attempt_id)?
+    } else {
+        None
+    };
     transaction.execute(
         "INSERT INTO permission_requests(id,hook_invocation_nonce,connection_nonce,provider,project_id,task_id,attempt_id,session_id,role_generation_id,role,service_boot_id,native_session_id,cwd,policy_fingerprint,tool_name,input_digest,input_json,requested_access_json,reason,command_display,family_json,family_unavailable_reason,created_at,deadline_at,state,decision_reason,updated_at)
          VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?23)",
@@ -734,9 +739,9 @@ pub fn begin_actor_request(
             policy,
             tool_name,
             input_digest,
-            bounded_input.to_string(),
-            requested_access.as_ref().map(serde_json::Value::to_string),
-            reason,
+            if local_only_denial { r#"{"omitted":true}"#.to_owned() } else { bounded_input.to_string() },
+            requested_access.as_ref().filter(|_| !local_only_denial).map(serde_json::Value::to_string),
+            reason.filter(|_| !local_only_denial),
             command_display,
             family_json,
             family_error,
@@ -823,9 +828,7 @@ pub fn begin_actor_request(
             transaction.commit()?;
             return Ok(BridgeStart::Pending { request_id });
         }
-        if let Some(grant_id) =
-            crate::workflow::task_access::grant_id_in(&transaction, &context.attempt_id)?
-        {
+        if let Some(grant_id) = grant {
             if task_command && request_hook_event_id.is_some() {
                 let changed = transaction.execute(
                     "UPDATE permission_requests SET state='approved_once',decision_kind='task_access',
@@ -1185,21 +1188,29 @@ pub(crate) fn record_native_resolution(
 
 /// Ends the bridge wait for a request whose native prompt was answered in the
 /// provider. Nothing is reserved or delivered and no decision is recorded; the
-/// empty hook output carries no decision, since the provider already decided.
+/// empty hook output carries no decision for a still-valid local action.
 fn release_after_native_resolution(
     transaction: &Transaction<'_>,
     request_id: &str,
     now: &str,
 ) -> Result<Option<serde_json::Value>> {
-    let resolved: bool = transaction.query_row(
-        "SELECT EXISTS(SELECT 1 FROM permission_requests pr
-           JOIN permission_native_resolutions native ON native.permission_request_id=pr.id
-           WHERE pr.id=?1 AND pr.delivery_state IN ('not_reserved','deny_required'))",
-        params![request_id],
-        |row| row.get(0),
-    )?;
-    if !resolved {
+    let resolved: Option<(String, String, String, String)> = transaction
+        .query_row(
+            "SELECT pr.provider,pr.tool_name,pr.input_json,pr.input_digest FROM permission_requests pr
+               JOIN permission_native_resolutions native ON native.permission_request_id=pr.id
+               WHERE pr.id=?1 AND pr.delivery_state IN ('not_reserved','deny_required')",
+            params![request_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .optional()?;
+    let Some((provider, tool, input, digest)) = resolved else {
         return Ok(None);
+    };
+    if !provider
+        .parse::<Provider>()
+        .is_ok_and(|provider| validate_stored_action(provider, &tool, &input, &digest).is_ok())
+    {
+        return Ok(Some(provider_response(false, Some(LOCAL_TASK_ONLY))));
     }
     permission_lifecycle_event(
         transaction,
@@ -1342,9 +1353,8 @@ pub fn consume_actor_response(
     credential_context: &PermissionActor,
 ) -> Result<Option<serde_json::Value>> {
     let now = Utc::now().to_rfc3339();
-    let mut connection = store.lock()?;
-    let transaction =
-        connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let mut connection = store.admission_connection()?;
+    let transaction = connection.transaction()?;
     // An application decision made before the native answer was observed is
     // kept as history but never delivered as a second response.
     if let Some(response) = release_after_native_resolution(&transaction, request_id, &now)? {
@@ -1526,9 +1536,24 @@ pub fn consume_actor_response(
         || row.provider != credential_context.provider.to_string()
         || row.configuration_revision != credential_context.configuration_revision;
     if !invalid
+        && matches!(
+            state.as_str(),
+            "pending" | "approved_once" | "approved_rule"
+        )
+    {
+        if let Err(error) = validate_stored_action(
+            credential_context.provider,
+            &row.tool_name,
+            &row.input_json,
+            &row.input_digest,
+        ) {
+            expire_request(&transaction, request_id, &error.to_string(), &now, None)?;
+            invalid = true;
+        }
+    }
+    if !invalid
         && row.task_access
         && (state != "approved_once"
-            || hex::encode(Sha256::digest(row.input_json.as_bytes())) != row.input_digest
             || !crate::workflow::task_access::authorized_in(&transaction, &row.attempt)?)
     {
         expire_request(
@@ -1631,7 +1656,9 @@ pub fn consume_actor_response(
             invalid = true;
         }
     }
-    let allow = matches!(state.as_str(), "approved_once" | "approved_rule") && !invalid;
+    let allow = matches!(state.as_str(), "approved_once" | "approved_rule")
+        && !invalid
+        && row.deadline > Utc::now().to_rfc3339();
     let behavior = if allow { "allow" } else { "deny" };
     if allow && state == "approved_rule" {
         let rule_id = row.matching_rule.as_deref().ok_or_else(|| {
@@ -2048,10 +2075,7 @@ pub fn apply_human_decision(
     if decision != PermissionDecision::Deny {
         require_scheduled_allow_in(store, transaction, request_id)?;
         let provider_kind: Provider = provider.parse().map_err(|error: String| anyhow!(error))?;
-        let exact_input: serde_json::Value = serde_json::from_str(&input_json)
-            .context("permission request no longer contains its exact structured action")?;
-        validate_exact_action(provider_kind, &tool_name, &exact_input)
-            .context("permission request is not complete enough to approve")?;
+        validate_stored_action(provider_kind, &tool_name, &input_json, &input_digest)?;
     }
     let next_state = match decision {
         PermissionDecision::Deny => "denied",
@@ -2458,6 +2482,7 @@ fn classify_family(
     input: &serde_json::Value,
     context: &RequestContext,
 ) -> Result<(FamilyCandidate, Option<String>)> {
+    validate_exact_action(provider, tool_name, input)?;
     let (argv, display) = command_argv(provider, tool_name, input)?;
     validate_call_cwd(input, &context.workspace)?;
     let executable = argv
@@ -2820,13 +2845,38 @@ fn command_argv(
     }
 }
 
-fn validate_exact_action(
+fn validate_stored_action(
+    provider: Provider,
+    tool_name: &str,
+    input_json: &str,
+    digest: &str,
+) -> Result<()> {
+    if input_json.len() > MAX_INPUT_BYTES
+        || hex::encode(Sha256::digest(input_json.as_bytes())) != digest
+    {
+        bail!("The exact permission request changed before approval.")
+    }
+    let input = serde_json::from_str(input_json)
+        .context("permission request no longer contains its exact structured action")?;
+    validate_exact_action(provider, tool_name, &input)
+}
+
+pub(crate) fn validate_exact_action(
     provider: Provider,
     tool_name: &str,
     input: &serde_json::Value,
 ) -> Result<()> {
+    if provider == Provider::Agy {
+        bail!("This provider has no task shell permission adapter.")
+    }
     if provider == Provider::Claude && tool_name != "Bash" {
         bail!("only a complete Claude Bash action can be represented by this permission bridge")
+    }
+    if input
+        .get("dangerouslyDisableSandbox")
+        .is_some_and(|v| v != false)
+    {
+        bail!(LOCAL_TASK_ONLY)
     }
     if provider == Provider::Codex
         && !matches!(
@@ -2839,7 +2889,12 @@ fn validate_exact_action(
     let command = consistent_command_field(input)?
         .ok_or_else(|| anyhow!("provider input has no recognized command, cmd, or argv action"))?;
     match command {
-        serde_json::Value::String(script) if !script.trim().is_empty() => Ok(()),
+        serde_json::Value::String(script) if !script.trim().is_empty() => {
+            if !local_task_script(script) {
+                bail!(LOCAL_TASK_ONLY)
+            }
+            Ok(())
+        }
         serde_json::Value::String(_) => {
             bail!("provider command is empty and cannot be approved")
         }
@@ -2870,6 +2925,9 @@ fn validate_exact_action(
                 && argv[2].trim().is_empty()
             {
                 bail!("provider shell argv has an empty script")
+            }
+            if !local_task_argv(&argv, 0) {
+                bail!(LOCAL_TASK_ONLY)
             }
             Ok(())
         }
@@ -3111,7 +3169,9 @@ fn manager_protocol_action(
                  JOIN trip_project_state p ON p.project_id=t.project_id
                  JOIN trip_config_revisions r ON r.id=p.active_config_revision_id AND r.project_id=t.project_id
                  WHERE s.id=?1 AND s.executable_version=?2 AND s.validation_cell IS NULL
-                   AND g.role='manager' AND a.phase='checks' AND a.candidate_hash=?3 AND r.configuration_hash=?4)",
+                   AND g.role='manager' AND a.phase='checks' AND a.candidate_hash=?3 AND r.configuration_hash=?4
+                   AND (NOT EXISTS(SELECT 1 FROM task_branch_owners WHERE attempt_id=a.id)
+                     OR EXISTS(SELECT 1 FROM sealed_local_candidates WHERE attempt_id=a.id AND candidate_hash=?3)))",
                 params![session_id, version, data.candidate_hash, data.config_hash],
                 |row| row.get(0),
             )?)
@@ -3228,17 +3288,310 @@ fn validate_call_cwd(input: &serde_json::Value, expected: &Path) -> Result<()> {
     Ok(())
 }
 
+const LOCAL_TASK_ONLY: &str = "Task commands must stay local. Publishing, changing Git refs or administration, and unverified Git commands cannot be approved here.";
+
+pub(crate) fn local_task_script(script: &str) -> bool {
+    inspect_script(script, 0)
+}
+
+pub(crate) fn validate_check_command(
+    executable: Option<&str>,
+    arguments: &[String],
+    shell: Option<&str>,
+) -> Result<()> {
+    let local = match (executable, shell) {
+        (Some(program), None) => {
+            if arguments.len() > 64 || arguments.iter().any(|arg| arg.len() > 4096) {
+                bail!("configured check arguments exceed bounded limits")
+            }
+            let argv: Vec<_> = std::iter::once(program)
+                .chain(arguments.iter().map(String::as_str))
+                .collect();
+            local_task_argv(&argv, 0)
+        }
+        (None, Some(script)) if arguments.is_empty() => local_task_script(script),
+        _ => false,
+    };
+    if !local {
+        bail!(LOCAL_TASK_ONLY)
+    }
+    Ok(())
+}
+
+// Only direct invocations are identifiable here. Child processes still need
+// the provider's filesystem and transport restrictions.
+fn inspect_script(script: &str, depth: usize) -> bool {
+    if depth > 4 || script.len() > MAX_INPUT_BYTES || script.contains('\0') {
+        return false;
+    }
+    let Ok(words) = shell_words(script, true) else {
+        return false;
+    };
+    words.split(|s| s == BREAK).all(|segment| {
+        let mut argv = Vec::new();
+        let mut words = segment.iter().peekable();
+        while let Some(word) = words.next() {
+            if word == REDIRECT {
+                if words.next().is_some_and(|path| git_metadata(path)) {
+                    return false;
+                }
+            } else if !(word.bytes().all(|b| b.is_ascii_digit())
+                && words.peek().is_some_and(|next| next.as_str() == REDIRECT))
+            {
+                argv.push(word.as_str());
+            }
+        }
+        local_task_argv(&argv, depth)
+    })
+}
+
+fn git_metadata(path: &str) -> bool {
+    path.split(['/', '='])
+        .any(|part| part.eq_ignore_ascii_case(".git"))
+}
+
+fn skip_options<'a, 'b>(mut args: &'a [&'b str], values: &[&str]) -> &'a [&'b str] {
+    while let Some((&option, rest)) = args.split_first() {
+        if !option.starts_with('-') {
+            break;
+        }
+        if option == "--" {
+            return rest;
+        }
+        args = if values.contains(&option) {
+            rest.get(1..).unwrap_or_default()
+        } else {
+            rest
+        };
+    }
+    args
+}
+
+fn local_git(args: &[&str]) -> bool {
+    if args.iter().enumerate().any(|(i, arg)| {
+        (arg.starts_with("--output=") || (i > 0 && args[i - 1] == "--output")) && git_metadata(arg)
+    }) {
+        return false;
+    }
+    let args = skip_options(
+        args,
+        &[
+            "-C",
+            "-c",
+            "--git-dir",
+            "--work-tree",
+            "--namespace",
+            "--config-env",
+            "--super-prefix",
+        ],
+    );
+    match args {
+        []
+        | ["status" | "diff" | "diff-index" | "diff-files" | "diff-tree" | "log" | "show"
+        | "blame" | "grep" | "describe" | "ls-files" | "ls-tree" | "cat-file" | "rev-parse"
+        | "rev-list" | "for-each-ref" | "show-ref" | "merge-base" | "name-rev" | "shortlog"
+        | "check-ignore" | "check-attr" | "check-ref-format" | "hash-object" | "version"
+        | "help" | "add" | "restore" | "apply" | "diffstat" | "range-diff", ..] => true,
+        ["branch", options @ ..] => options.iter().all(|arg| {
+            matches!(
+                *arg,
+                "-a" | "--all"
+                    | "-r"
+                    | "--remotes"
+                    | "-l"
+                    | "--list"
+                    | "--show-current"
+                    | "-v"
+                    | "-vv"
+            )
+        }),
+        ["symbolic-ref", options @ .., "HEAD"] => options
+            .iter()
+            .all(|arg| matches!(*arg, "--short" | "--quiet" | "-q")),
+        ["remote"]
+        | ["remote", "-v" | "--verbose"]
+        | ["remote", "get-url", ..]
+        | ["worktree", "list", ..]
+        | ["tag"]
+        | ["tag", "-l" | "--list", ..]
+        | ["config", "--get" | "--get-all" | "--list" | "-l" | "--get-regexp", ..]
+        | ["submodule", "status", ..] => true,
+        _ => false,
+    }
+}
+
+fn api_write(args: &[&str], gh: bool) -> bool {
+    args.iter().enumerate().any(|(i, &arg)| {
+        let method = match arg {
+            "-X" | "--method" | "--request" => args.get(i + 1).copied(),
+            _ => arg
+                .strip_prefix("-X")
+                .or_else(|| arg.strip_prefix("--method="))
+                .or_else(|| arg.strip_prefix("--request=")),
+        };
+        let short_flags = arg.starts_with('-') && !arg.starts_with("--");
+        method.is_some_and(|m| !matches!(m.to_ascii_uppercase().as_str(), "GET" | "HEAD"))
+            || (short_flags && method.is_none() && arg.contains(['X', 'd', 'F', 'T']))
+            || (gh && arg.starts_with("-f"))
+            || [
+                "--data",
+                "--form",
+                "--upload-file",
+                "--field",
+                "--raw-field",
+                "--input",
+                "--post-",
+                "--body-",
+                "--json",
+            ]
+            .iter()
+            .any(|&flag| arg.starts_with(flag))
+            || matches!(
+                arg.to_ascii_uppercase().as_str(),
+                "POST" | "PUT" | "PATCH" | "DELETE"
+            )
+    })
+}
+
+fn controls_git(value: &str) -> bool {
+    let key = value.split('=').next().unwrap_or_default();
+    matches!(
+        key,
+        "SSH_AUTH_SOCK"
+            | "GIT_ALLOW_PROTOCOL"
+            | "GIT_PROTOCOL_FROM_USER"
+            | "GIT_PROTOCOL"
+            | "GIT_DIR"
+            | "GIT_COMMON_DIR"
+            | "GIT_WORK_TREE"
+            | "GIT_INDEX_FILE"
+            | "GIT_ASKPASS"
+            | "GIT_EXEC_PATH"
+            | "GIT_TERMINAL_PROMPT"
+            | "GIT_NO_LAZY_FETCH"
+    ) || key.starts_with("GIT_SSH")
+        || key.starts_with("GIT_CONFIG")
+}
+
+fn local_task_argv(mut argv: &[&str], depth: usize) -> bool {
+    while let Some((&program, args)) = argv.split_first() {
+        if program.contains('=') {
+            if controls_git(program) {
+                return false;
+            }
+            argv = args;
+            continue;
+        }
+        let name = executable_basename(program).to_ascii_lowercase();
+        match name.as_str() {
+            "if" | "then" | "else" | "elif" | "while" | "until" | "do" | "!" | "{" => argv = args,
+            "command" | "time" | "nohup" => argv = skip_options(args, &[]),
+            "exec" => argv = skip_options(args, &["-a"]),
+            "sudo" => argv = skip_options(args, &["-u", "-g", "--user", "--group"]),
+            "nice" | "xargs" => argv = skip_options(args, &["-n", "-P", "-I", "-L"]),
+            "xcrun" => argv = skip_options(args, &["--sdk", "--toolchain"]),
+            "timeout" | "gtimeout" => {
+                argv = skip_options(args, &["-k", "--kill-after", "-s", "--signal"])
+                    .get(1..)
+                    .unwrap_or_default();
+            }
+            "env" => {
+                if args.iter().take_while(|a| a.starts_with('-')).any(|arg| {
+                    matches!(
+                        *arg,
+                        "-" | "-i" | "--ignore-environment" | "-S" | "--split-string"
+                    ) || arg.strip_prefix("--unset=").is_some_and(controls_git)
+                }) || args
+                    .windows(2)
+                    .any(|pair| matches!(pair[0], "-u" | "--unset") && controls_git(pair[1]))
+                {
+                    return false;
+                }
+                argv = skip_options(args, &["-u", "-C", "--unset", "--chdir"]);
+            }
+            "unset" | "export" | "setenv" => return !args.iter().any(|a| controls_git(a)),
+            shell if is_shell(shell) => {
+                let mut options = args.iter().copied();
+                while let Some(flag) = options.next() {
+                    if !flag.starts_with('-') {
+                        break;
+                    }
+                    if matches!(flag, "-o" | "-O" | "--rcfile" | "--init-file") {
+                        options.next();
+                    } else if flag == "--command" || (!flag.starts_with("--") && flag.contains('c'))
+                    {
+                        return options
+                            .next()
+                            .is_some_and(|body| inspect_script(body, depth + 1));
+                    }
+                }
+                return true;
+            }
+            "eval" => return inspect_script(&args.join(" "), depth + 1),
+            "git" => return local_git(args),
+            "gh" => {
+                return match skip_options(args, &["-R", "--repo", "--hostname"]) {
+                    ["api", options @ ..] => !api_write(options, true),
+                    ["pr" | "issue" | "repo" | "release" | "run" | "workflow", "list" | "view" | "diff" | "status" | "checks" | "help", ..]
+                    | ["status" | "search" | "help" | "version", ..]
+                    | [] => true,
+                    _ => false,
+                }
+            }
+            "curl" | "wget" | "http" | "https" => {
+                let write = api_write(args, false);
+                return !args.iter().any(|arg| {
+                    let arg = arg.to_ascii_lowercase();
+                    arg.contains("git-receive-pack")
+                        || (write
+                            && [
+                                "github.",
+                                "/repos/",
+                                "/pulls",
+                                "/git/refs",
+                                "/graphql",
+                                "/merge_requests",
+                            ]
+                            .iter()
+                            .any(|&part| arg.contains(part)))
+                });
+            }
+            "ssh" => return !args.iter().any(|arg| arg.contains("git-receive-pack")),
+            "rm" | "mv" | "cp" | "ln" | "tee" | "dd" | "truncate" | "install" | "touch"
+            | "chmod" | "mkdir" | "rmdir" | "sed" => return !args.iter().any(|s| git_metadata(s)),
+            _ => return !name.starts_with("git-"),
+        }
+    }
+    true
+}
+
 pub(crate) fn simple_argv(script: &str) -> Result<Vec<String>> {
     if script.is_empty() || script.chars().any(invalid_shell_character) {
         bail!("control characters, Unicode whitespace, or empty shell input cannot become a reusable rule")
     }
+    shell_words(script, false)
+}
+
+// Boundaries are impossible in a real argv. Inspection never widens the
+// single-command grammar used to authorize reusable rules.
+const BREAK: &str = "\0";
+const REDIRECT: &str = "\0>";
+
+fn shell_words(script: &str, inspect: bool) -> Result<Vec<String>> {
     let mut argv = Vec::new();
     let mut word = String::new();
     let mut quote = None;
     let mut escaped = false;
     let mut started = false;
-    for character in script.chars() {
+    let mut substitutions = Vec::new();
+    let mut nested_commands = Vec::new();
+    let mut chars = script.chars().peekable();
+    while let Some(character) = chars.next() {
         if escaped {
+            if inspect && character == '\n' {
+                escaped = false;
+                continue;
+            }
             if quote == Some('"') && !matches!(character, '"' | '\\' | '$' | '`') {
                 word.push('\\');
             }
@@ -3246,6 +3599,68 @@ pub(crate) fn simple_argv(script: &str) -> Result<Vec<String>> {
             started = true;
             escaped = false;
             continue;
+        }
+        if inspect && quote != Some('\'') {
+            if quote.is_none() && !started && character == '#' {
+                for comment in chars.by_ref() {
+                    if comment == '\n' {
+                        break;
+                    }
+                }
+                argv.push(BREAK.to_owned());
+                continue;
+            }
+            let nested = character == '$' && chars.peek() == Some(&'(');
+            let end = quote.is_none()
+                && substitutions
+                    .last()
+                    .is_some_and(|(delimiter, _, _, _)| *delimiter == character);
+            if nested || (character == '`' && !end) {
+                if substitutions.len() == 4 {
+                    bail!("nested shell command exceeds the inspection limit")
+                }
+                if nested {
+                    chars.next();
+                }
+                substitutions.push((
+                    if nested { ')' } else { '`' },
+                    quote.take(),
+                    std::mem::take(&mut argv),
+                    std::mem::take(&mut word),
+                ));
+                started = false;
+                continue;
+            }
+            if end
+                || (quote.is_none()
+                    && matches!(character, ';' | '|' | '&' | '(' | ')' | '\n' | '>' | '<'))
+            {
+                if started {
+                    argv.push(std::mem::take(&mut word));
+                    started = false;
+                }
+                if matches!(character, '>' | '<') {
+                    if chars.peek() == Some(&character)
+                        || matches!(chars.peek().copied(), Some('&' | '|'))
+                    {
+                        chars.next();
+                    }
+                    argv.push(REDIRECT.to_owned());
+                } else {
+                    argv.push(BREAK.to_owned());
+                }
+                if end {
+                    let (_, outer_quote, outer_argv, outer_word) =
+                        substitutions.pop().context("Missing enclosing command")?;
+                    quote = outer_quote;
+                    nested_commands.append(&mut argv);
+                    argv = outer_argv;
+                    word = outer_word;
+                    word.push('$');
+                    started = true;
+                }
+                continue;
+            }
         }
         match quote {
             Some('\'') => {
@@ -3261,7 +3676,7 @@ pub(crate) fn simple_argv(script: &str) -> Result<Vec<String>> {
                     quote = None
                 } else if character == '\\' {
                     escaped = true
-                } else if matches!(character, '$' | '\u{60}') {
+                } else if !inspect && matches!(character, '$' | '\u{60}') {
                     bail!("double-quoted substitutions cannot become reusable rules")
                 } else {
                     word.push(character)
@@ -3282,26 +3697,30 @@ pub(crate) fn simple_argv(script: &str) -> Result<Vec<String>> {
                     started = false;
                 }
             }
-            _ if argv.is_empty() && matches!(character, '~' | '#' | '!' | '^' | '=') => {
+            _ if !inspect
+                && argv.is_empty()
+                && matches!(character, '~' | '#' | '!' | '^' | '=') =>
+            {
                 bail!("unquoted shell syntax in the executable remains exact-only")
             }
-            _ if matches!(
-                character,
-                ';' | '&'
-                    | '|'
-                    | '<'
-                    | '>'
-                    | '$'
-                    | '\u{60}'
-                    | '('
-                    | ')'
-                    | '{'
-                    | '}'
-                    | '*'
-                    | '?'
-                    | '['
-                    | ']'
-            ) =>
+            _ if !inspect
+                && matches!(
+                    character,
+                    ';' | '&'
+                        | '|'
+                        | '<'
+                        | '>'
+                        | '$'
+                        | '\u{60}'
+                        | '('
+                        | ')'
+                        | '{'
+                        | '}'
+                        | '*'
+                        | '?'
+                        | '['
+                        | ']'
+                ) =>
             {
                 bail!("shell controls, substitutions, redirects, or expansions cannot become reusable rules")
             }
@@ -3311,16 +3730,20 @@ pub(crate) fn simple_argv(script: &str) -> Result<Vec<String>> {
             }
         }
     }
-    if escaped || quote.is_some() {
+    if escaped || quote.is_some() || !substitutions.is_empty() {
         bail!("unterminated quote or escape cannot become a reusable rule")
     }
     if started {
         argv.push(word)
     }
+    if !nested_commands.is_empty() {
+        argv.push(BREAK.to_owned());
+        argv.extend(nested_commands);
+    }
     if argv.is_empty() {
         bail!("empty command cannot become a reusable rule")
     }
-    if argv[0].contains('=') {
+    if !inspect && argv[0].contains('=') {
         bail!("an executable containing an assignment marker remains exact-only")
     }
     Ok(argv)
@@ -3607,6 +4030,62 @@ mod tests {
     };
     use crate::domain::{parse_runtime_role_report_args, Provider};
     use std::path::Path;
+
+    #[test]
+    fn local_task_commands_distinguish_direct_effects_from_arguments() {
+        use super::{local_task_script, validate_exact_action};
+        use serde_json::json;
+
+        for command in [
+            "git status && /usr/bin/git -C . -c color.ui=false push --force-with-lease origin HEAD",
+            "env CI=1 sh -lc 'git --git-dir=.git update-ref refs/heads/review HEAD'",
+            "true || gh --repo owner/repo pr create --fill",
+            "gh api repos/owner/repo/pulls -f title=change",
+            "curl -X PATCH https://api.github.com/repos/owner/repo/git/refs/heads/task",
+            "git branch -M review",
+            "git symbolic-ref HEAD refs/heads/main",
+            "git checkout -B review",
+            "git remote set-url origin other",
+            "printf x >> .git/refs/heads/review",
+            "echo \"$(git push origin HEAD)\"",
+            "git -C \"$(pwd)\" push origin HEAD",
+            "git status\ncommand git send-pack origin",
+            "git status | gh pr merge 1",
+            "sudo -n bash -o pipefail -c 'git push'",
+            "env -u GIT_ALLOW_PROTOCOL git push",
+            "gh api --method=POST repos/owner/repo/pulls",
+            "2>&1 git push",
+        ] {
+            assert!(!local_task_script(command), "{command}");
+        }
+        for command in [
+            "git status --short && git branch --show-current",
+            "git log --grep='git push' -1",
+            "printf '%s' 'git push && gh pr create'",
+            "cargo test -- --exact git_push",
+            "gh pr view 123",
+            "curl --data hello http://localhost:3000/build",
+            "curl -fsSL https://github.com/owner/project/archive/main.zip",
+            "git -C \"$(pwd)\" status",
+            "GIT_SHA=build cargo test # example: git push",
+        ] {
+            assert!(local_task_script(command), "{command}");
+        }
+        for argv in [
+            json!(["/usr/bin/git", "push", "origin", "HEAD"]),
+            json!(["/bin/bash", "-lc", "true; gh pr edit 1 --title title"]),
+        ] {
+            assert!(
+                validate_exact_action(Provider::Codex, "shell", &json!({"argv":argv})).is_err()
+            );
+        }
+        assert!(validate_exact_action(
+            Provider::Codex,
+            "shell",
+            &json!({"argv":["printf", "%s", "git push"]})
+        )
+        .is_ok());
+    }
 
     #[test]
     fn task_access_requires_a_guarded_profile_and_an_in_sandbox_command() {

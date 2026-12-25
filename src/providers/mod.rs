@@ -118,10 +118,6 @@ impl PreparedLaunch {
             supervision_executable: &self.supervision_executable,
         }
     }
-
-    pub fn command(&self, anchor_path: &Path) -> CommandBuilder {
-        self.process().command(anchor_path)
-    }
 }
 
 /// Everything the supervisor needs to start one provider process, shared by
@@ -137,8 +133,72 @@ pub struct ProviderProcess<'a> {
     pub supervision_executable: &'a Path,
 }
 
+// Supervisor restrictions are independent of provider-specific signed environment keys.
+pub(crate) const SUPERVISED_GIT_ENV: [(&str, &str); 5] = [
+    ("GIT_ALLOW_PROTOCOL", ""),
+    ("GIT_PROTOCOL_FROM_USER", "0"),
+    ("GIT_NO_LAZY_FETCH", "1"),
+    ("GIT_TERMINAL_PROMPT", "0"),
+    ("GIT_OPTIONAL_LOCKS", "0"),
+];
+
+pub(crate) fn supervised_key(identity: &impl serde::Serialize) -> Result<String> {
+    crate::store::json_hash(&(
+        "supervised-native-git-denials-v2",
+        SUPERVISED_GIT_ENV,
+        identity,
+    ))
+}
+
 impl ProviderProcess<'_> {
-    pub fn command(&self, anchor_path: &Path) -> CommandBuilder {
+    pub(crate) fn supervised_command(
+        &self,
+        anchor: &Path,
+        protected: &[PathBuf],
+    ) -> Result<CommandBuilder> {
+        if protected.is_empty() {
+            return Ok(self.command(anchor));
+        }
+        // macOS cannot apply a second sandbox inside the native tool sandbox.
+        let mut arguments = self.arguments.to_vec();
+        match self.provider {
+            Provider::Agy => {
+                if self.executable != Path::new("/usr/bin/sandbox-exec")
+                    || arguments.first().map(String::as_str) != Some("-p")
+                {
+                    bail!("AGY requires the managed task sandbox.")
+                }
+                let policy = arguments.get_mut(1).context("Missing AGY sandbox policy")?;
+                for path in protected {
+                    policy.push_str(&format!(
+                        "\n(deny file-write* (subpath {}))\n",
+                        serde_json::to_string(path)?
+                    ));
+                }
+            }
+            Provider::Claude => claude::protect_task_git(&mut arguments, self.cwd, protected)?,
+            Provider::Codex => {
+                if arguments
+                    .first()
+                    .is_some_and(|arg| arg == CODEX_TRIP_BRIDGE)
+                {
+                    // The trusted bridge builds and checks the native profile in run_channel.
+                    if self.executable != self.supervision_executable || arguments.len() != 7 {
+                        bail!("The Codex role bridge changed. Run the project checks again.")
+                    }
+                } else {
+                    codex::require_git_policy(&arguments, self.cwd)?;
+                }
+            }
+        }
+        Ok(ProviderProcess {
+            arguments: &arguments,
+            ..*self
+        }
+        .command(anchor))
+    }
+
+    fn command(&self, anchor_path: &Path) -> CommandBuilder {
         let mut command = CommandBuilder::new(self.supervision_executable);
         command.env_clear();
         for (key, value) in std::env::vars_os() {
@@ -176,9 +236,15 @@ impl ProviderProcess<'_> {
             command.env("AGY_CLI_DISABLE_AUTO_UPDATE", "true");
         }
         for (key, value) in self.environment {
-            if self.provider != Provider::Agy || key == "TMPDIR" {
+            if !key.starts_with("GIT_")
+                && key != "SSH_AUTH_SOCK"
+                && (self.provider != Provider::Agy || key == "TMPDIR")
+            {
                 command.env(key, value);
             }
+        }
+        for (key, value) in SUPERVISED_GIT_ENV {
+            command.env(key, value);
         }
         command
     }
@@ -566,6 +632,13 @@ pub(crate) fn require_session_profile(
     }
     let (scope, profile, current_hash) = if role == crate::domain::ExecutionActor::SINGLE_AGENT_KEY
     {
+        let guard: Option<String> = db.query_row(
+            "SELECT json_extract(launch_config_json,'$.supervised_git') FROM sessions WHERE id=?1",
+            [session],
+            |r| r.get(0),
+        )?;
+        anyhow::ensure!(guard.as_deref()==Some(supervised_key(&())?.as_str()),
+            "The writer needs current Git protection. Run a new profile check and start a new session.");
         let binding = bundles.resolve_policy(provider, &version, PolicyMode::SingleAgentWriter)?;
         (
             "writer".into(),
@@ -573,6 +646,13 @@ pub(crate) fn require_session_profile(
             binding.effective_hash,
         )
     } else {
+        let (key, raw): (String, String) = db.query_row(
+            "SELECT capability_key,capability_identity_json FROM sessions WHERE id=?1",
+            [session],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        anyhow::ensure!(capability_identity_key(&serde_json::from_str(&raw)?)? == key,
+            "The role needs current Git protection. Run a new profile check and start a new session.");
         let binding = bundles.resolve(
             provider,
             &version,
@@ -1359,7 +1439,7 @@ pub(crate) fn main_checkout_capability_key(
     scope: &serde_json::Value,
     native: &serde_json::Value,
 ) -> Result<String> {
-    crate::store::json_hash(
+    supervised_key(
         &json!({"kind":"main_checkout_proof_v1","actor":actor,"scope":scope,"native_identity":native}),
     )
 }
@@ -1941,6 +2021,7 @@ fn assemble_single_agent_launch(
         "cwd": request.cwd,
         "argv": recorded_arguments,
         "environment_keys": environment_keys,
+        "supervised_git": supervised_key(&())?,
         "native_session_id": request.native_session_id,
         "execution_policy": policy,
         "execution_policy_revision_scope": "version_independent_profile_policy",
@@ -2236,7 +2317,7 @@ fn require_current_role_binding(
 pub fn capability_identity_key(identity: &CapabilityIdentity) -> Result<String> {
     crate::domain::QualificationContract::from_record(&identity.security_policy)
         .map_err(anyhow::Error::msg)?;
-    crate::store::json_hash(identity)
+    supervised_key(identity)
 }
 
 pub fn require_qualification_contract(

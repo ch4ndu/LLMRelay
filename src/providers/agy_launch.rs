@@ -313,6 +313,8 @@ pub(crate) fn prepare(
     directory(&config)?;
     let scratch = area.join(format!("{epoch}-scratch"));
     directory(&scratch)?;
+    let git = crate::workspace::inspect(&checkout)?;
+    let denials = crate::workspace::git_write_denials(&git)?;
     let native_id = match prior_native {
         Some(id) => uuid::Uuid::parse_str(id)?.to_string(),
         None => agy::reserve_conversation(
@@ -320,6 +322,7 @@ pub(crate) fn prepare(
             launch.executable,
             &workspace,
             &scratch,
+            &denials,
         )?,
     };
     let db = home
@@ -348,10 +351,14 @@ pub(crate) fn prepare(
         }
     }
     let role_env = json!({"AGENTPANE_ROLE_SOCKET":socket,"AGENTPANE_ROLE_TOKEN": format!("agy-role-{session_id}")});
+    let mut helper_env = role_env.clone();
+    for (key, value) in super::SUPERVISED_GIT_ENV {
+        helper_env[key] = value.into();
+    }
     atomic_write_mode(
         &config.join("mcp_config.json"),
         &serde_json::to_vec(&json!({"mcpServers":{
-            "agentpane":{"command":helper,"args":helper_args,"env":role_env}
+            "agentpane":{"command":helper,"args":helper_args,"env":helper_env}
         }}))?,
         Some(0o600),
     )?;
@@ -420,7 +427,6 @@ pub(crate) fn prepare(
     } else {
         deny.push("write_file(*)".into());
     }
-    let git = crate::workspace::inspect(&checkout)?;
     let mut protected = vec![
         git.common_directory,
         checkout.join(".git"),

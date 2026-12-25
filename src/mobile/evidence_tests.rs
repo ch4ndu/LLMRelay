@@ -325,14 +325,15 @@ fn feedback_stays_on_one_publication_even_when_the_snapshot_is_reused() -> Resul
     };
     save(&manifest, &baseline, "baseline")?;
     manifest.baseline_snapshot_id = Some(baseline);
-    for (name, bytes) in [("answer", "one\ntwo\n"), ("binary", "a\0b"), ("large", "")] {
+    let large = "x".repeat(524_289);
+    for (name, bytes) in [
+        ("answer", "one\ntwo\n"),
+        ("binary", "a\0b"),
+        ("large", large.as_str()),
+    ] {
         let path = dir.join(name);
         fs::write(&path, bytes)?;
-        let size = if name == "large" {
-            524289
-        } else {
-            bytes.len() as u64
-        };
+        let size = bytes.len() as u64;
         manifest.entries.push(SnapshotEntry {
             path: name.into(),
             kind: "file".into(),

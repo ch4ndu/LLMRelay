@@ -80,7 +80,12 @@ fn snapshot_diff(fixture: Fixture) -> Result<()> {
             ],
         );
     }
-    for n in 0..101 {
+    let base_files = if mixed {
+        crate::snapshot::REVIEW_PATH_LIMIT + 2
+    } else {
+        101
+    };
+    for n in 0..base_files {
         fs::write(repo.join(format!("a{n}")), b"unchanged")?;
     }
     let answer = repo.join("docs/answer");
@@ -93,6 +98,10 @@ fn snapshot_diff(fixture: Fixture) -> Result<()> {
     }
     git(&repo, &["add", "."]);
     git(&repo, &["commit", "-qm", "Seed comparison fixture"]);
+    assert_eq!(
+        git(&repo, &["log", "-1", "--format=%B"]).trim(),
+        "Seed comparison fixture"
+    );
     let source = workspace::inspect(&repo)?;
     let snapshots = app.paths.artifacts.join("snapshots");
     let id = uuid::Uuid::new_v4().to_string();
@@ -283,6 +292,10 @@ fn snapshot_diff(fixture: Fixture) -> Result<()> {
     }
     fs::write(&answer, "later edit\n")?;
     git(&repo, &["commit", "-qam", "Change checkout after freeze"]);
+    assert_eq!(
+        git(&repo, &["log", "-1", "--format=%B"]).trim(),
+        "Change checkout after freeze"
+    );
     let args =
         json!({"task_id":"task","attempt_id":"attempt","snapshot_id":id,"candidate_hash":hash});
     let post = |path: &str, body: Value| {
@@ -351,6 +364,8 @@ fn snapshot_diff(fixture: Fixture) -> Result<()> {
                 View::Comparison,
             )?;
             let changes = comparison["files"].as_array().context("Missing changes")?;
+            assert!(candidate.entries.len() > crate::snapshot::REVIEW_PATH_LIMIT);
+            assert!(changes.len() <= crate::snapshot::REVIEW_PATH_LIMIT);
             let deletions: Vec<_> = changes
                 .iter()
                 .filter(|item| item["status"] == "deleted")
@@ -384,7 +399,7 @@ fn snapshot_diff(fixture: Fixture) -> Result<()> {
         if text {
             verify_roundtrip(&root, &candidate, &exported, if single { 5 } else { 6 })?;
             assert_eq!(fs::read_to_string(&answer)?, "later edit\n");
-            verify_native_delivery(&app.store, &root, &candidate, page.clone(), &lesson)?;
+            verify_lesson_evidence(&app.store, &root, &candidate, page.clone(), &lesson)?;
             if single {
                 app.store.lock()?.execute(
                     "UPDATE workflow_result_bindings SET state='awaiting_human'",
@@ -738,6 +753,10 @@ fn verify_roundtrip(
     }
     git(&copy, &["add", "-A"]);
     git(&copy, &["commit", "-qm", "Apply the accepted patch"]);
+    assert_eq!(
+        git(&copy, &["log", "-1", "--format=%B"]).trim(),
+        "Apply the accepted patch"
+    );
     let integrated = workspace::inspect(&copy)?;
     let changes = crate::snapshot::verify_integration(&integrated, candidate, &integrated.head)?;
     assert_eq!(changes.len(), count);
@@ -768,7 +787,7 @@ fn patch_is_all_or_nothing_for_unsafe_paths_modes_and_aggregate_size() -> Result
             Before::Git {
                 mode,
                 size,
-                bytes: vec![b'x'; size as usize],
+                bytes: Some(vec![b'x'; size as usize]),
             },
             None,
             false,
@@ -809,7 +828,7 @@ fn lesson_deadline() -> Instant {
     Instant::now() + std::time::Duration::from_secs(10)
 }
 
-fn verify_native_delivery(
+fn verify_lesson_evidence(
     store: &Store,
     root: &Path,
     candidate: &SnapshotManifest,
@@ -818,22 +837,10 @@ fn verify_native_delivery(
 ) -> Result<()> {
     let repo = root.join("repo");
     let artifacts = root.join("artifacts");
-    target["index"] = Value::Null;
-    let preview = || {
-        delivery::preview(
-            store,
-            &artifacts,
-            serde_json::from_value(target.clone()).unwrap(),
-        )
-    };
-    let run = |command: &Value| {
-        delivery::execute(store, &artifacts, serde_json::from_value(command.clone())?)
-    };
-    let command = |view: &Value| {
-        json!({"kind":"checkout_delivery","action":view["action"],"target":target,
-         "operation_id":uuid::Uuid::new_v4().to_string(),"preview":view["preview"]})
-    };
-    assert_eq!(preview()["state"], "blocked");
+    target
+        .as_object_mut()
+        .context("Missing result target.")?
+        .remove("index");
     let checkout = root.join("delivery");
     git(
         &repo,
@@ -851,14 +858,14 @@ fn verify_native_delivery(
         "UPDATE projects SET repository_path=?1",
         [checkout.to_str()],
     )?;
-    assert_eq!(preview()["state"], "blocked", "Live roles prevent delivery");
     store.lock()?.execute_batch(
         "UPDATE sessions SET status='exited',exit_json='{\"process_group_quiescent\":true}';
         UPDATE role_generations SET status='exited';",
     )?;
-    let view = preview();
-    assert_eq!(view["state"], "ready", "{view}");
-    let apply = command(&view);
+    assert!(workspace::inspect_for_registration(&checkout)?
+        .branch
+        .is_none());
+    let operation = uuid::Uuid::new_v4().to_string();
     let delivery = || lesson_delivery(&*store.lock()?, lesson);
     let proof =
         prepare_lesson_file(store, lesson, lesson_deadline())?.context("Missing accepted file")?;
@@ -876,40 +883,10 @@ fn verify_native_delivery(
     assert!(!matches()?);
     let answer = checkout.join("docs/answer");
     let old = fs::read(&answer)?;
-    fs::write(&answer, b"user edit")?;
-    assert!(run(&apply).is_err());
-    assert_eq!(fs::read(&answer)?, b"user edit");
-    fs::write(&answer, &old)?;
-    let other = checkout.join("empty addition");
-    symlink(&answer, &other)?;
-    assert_eq!(preview()["state"], "blocked");
-    fs::remove_file(&other)?;
-    let lock = fs::File::open(artifacts.join("delivery.lock"))?;
-    fs2::FileExt::try_lock_exclusive(&lock)?;
-    assert!(run(&apply)
-        .unwrap_err()
-        .to_string()
-        .contains("Another delivery is still running"));
-    fs2::FileExt::unlock(&lock)?;
-    let receipt = run(&apply)?;
-    assert_eq!(receipt["result"]["state"], "applied", "{receipt}");
-    let applied_id = Some(Some(apply["operation_id"].as_str().unwrap().to_owned()));
-    assert_eq!(delivery()?, applied_id);
-    assert!(matches()?);
-    fs::hard_link(&answer, checkout.join("alias"))?;
-    assert!(!matches()?);
-    fs::remove_file(checkout.join("alias"))?;
-    assert_eq!(run(&apply)?, receipt, "Lost receipt replay");
-    assert_eq!(
-        fs::read_to_string(&answer)?,
-        "unrelated line\n1\n2\n3\ndone\r\n5\n6\n7\n8"
-    );
-    assert_eq!(
-        fs::read_to_string(checkout.join("new \"file\""))?,
-        "一\r\ntwo"
-    );
-    assert!(!checkout.join("removed").try_exists()?);
-    let applied = fs::read(&answer)?;
+    let lock = delivery::acquire(&artifacts)?;
+    assert!(delivery::acquire(&artifacts).is_err());
+    drop(lock);
+    let applied = fs::read(root.join("clean/docs/answer"))?;
     // verify_roundtrip committed the accepted patch in a separate fixture worktree.
     let integrated = git(&root.join("clean"), &["rev-parse", "HEAD"]);
     for (name, revision, bytes, expected_match) in [
@@ -955,105 +932,52 @@ fn verify_native_delivery(
             fs::rename(saved, fresh)?;
         }
     }
-    let mut interrupted = receipt["result"].clone();
-    interrupted["state"] = "interrupted".into();
+    let interrupted = json!({"target":target,"operation_id":operation,"state":"interrupted"});
     store.lock()?.execute(
-        "UPDATE operation_receipts SET operation_kind='taskdeck_delivery_pending',result_json=?1
-         WHERE operation_id=?2 AND operation_kind='taskdeck_delivery'",
-        params![interrupted.to_string(), apply["operation_id"].as_str()],
+        "INSERT INTO operation_receipts VALUES(?1,?2,'taskdeck_delivery_pending','test',?3,'now')",
+        params![
+            operation,
+            candidate.repository_identity,
+            interrupted.to_string()
+        ],
     )?;
     assert_eq!(delivery()?, None);
     assert!(store.lock()?.execute(
         "INSERT INTO claims(id,task_id,attempt_id,repository_identity,state,created_at,updated_at)
           VALUES('racing','task','attempt',?1,'reserved','now','now')",
           [&candidate.repository_identity]).unwrap_err().to_string().contains("finish applying"));
-    for sql in [
-        "UPDATE tasks SET archived_at='now' WHERE id='task'",
-        "UPDATE projects SET repository_path='elsewhere'",
-    ] {
-        assert!(store
-            .lock()?
-            .execute(sql, [])
-            .unwrap_err()
-            .to_string()
-            .contains("finish applying"));
-    }
-    // Move one addition back into staging to model an interruption. A
-    // conflict on a later file must be found before republishing this one.
-    let vault = artifacts.join(format!(
-        "delivery-{}",
-        apply["operation_id"].as_str().unwrap()
-    ));
-    let mut additions = view["files"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .enumerate()
-        .filter(|(_, file)| file["status"] == "added")
-        .map(|(index, file)| (index, checkout.join(file["path"].as_str().unwrap())));
-    let (index, first) = additions.next().unwrap();
-    let (_, later) = additions.next().unwrap();
-    let later_bytes = fs::read(&later)?;
-    fs::rename(&first, vault.join(format!("new-{index}")))?;
-    fs::write(&later, b"conflicting edit")?;
-    assert_eq!(preview()["state"], "blocked");
-    assert_eq!(run(&apply)?["result"]["state"], "interrupted");
-    assert!(!first.try_exists()?);
-    assert_eq!(fs::read(&later)?, b"conflicting edit");
-    fs::write(&later, later_bytes)?;
-    assert_eq!(preview()["state"], "interrupted");
-    assert_eq!(
-        run(&apply)?,
-        receipt,
-        "Reconcile a partial publication before the final receipt"
-    );
-    assert_eq!(delivery()?, applied_id);
-    let undo = command(&preview());
-    git(
-        &checkout,
-        &["checkout", "-q", "-b", "same-commit-new-branch"],
-    );
-    assert_eq!(preview()["state"], "blocked");
-    assert!(run(&undo).is_err());
-    git(&checkout, &["checkout", "-q", "--detach"]);
-    fs::write(&answer, b"later user edit")?;
-    assert!(run(&undo).is_err());
-    assert_eq!(fs::read(&answer)?, b"later user edit");
-    fs::write(&answer, applied)?;
-    let undone = run(&undo)?;
-    assert_eq!(undone["result"]["state"], "undone");
-    assert_eq!(run(&apply)?, receipt);
-    assert_eq!(delivery()?, None, "Replay must not supersede Undo");
-    assert!(!matches()?);
-    assert_eq!(fs::read(&answer)?, old);
-    assert_eq!(fs::read(checkout.join("removed"))?, b"gone");
-    assert!(!other.try_exists()?);
-    assert_eq!(preview()["state"], "ready");
+    {
+        let db = store.lock()?;
+        let assert_publication_hold = || {
+            for (sql, reason) in [
+                (
+                    "UPDATE tasks SET archived_at='now' WHERE id='task'",
+                    "Resolve pending publication before archiving.",
+                ),
+                (
+                    "UPDATE projects SET repository_path='elsewhere'",
+                    "Resolve pending publication before relinking.",
+                ),
+            ] {
+                assert_eq!(db.execute(sql, []).unwrap_err().to_string(), reason);
+            }
+        };
+        assert_publication_hold();
+        db.execute(
+            "DELETE FROM operation_receipts WHERE operation_id=?1",
+            [operation],
+        )?;
 
-    // A conflicting edit following interruption must never be rewritten, even
-    // if the user chooses to release the reservation instead of resuming it.
-    let mut stopped = undone["result"].clone();
-    stopped["state"] = "interrupted".into();
-    store.lock()?.execute(
-        "UPDATE operation_receipts SET operation_kind='taskdeck_delivery_pending',result_json=?1
-         WHERE operation_id=?2 AND operation_kind='taskdeck_delivery'",
-        params![stopped.to_string(), undo["operation_id"].as_str()],
-    )?;
-    fs::write(&answer, b"keep this edit")?;
-    let pending = preview();
-    assert_eq!(pending["state"], "blocked");
-    assert_eq!(pending["pending"]["operation_id"], undo["operation_id"]);
-    assert_eq!(pending["pending"]["preview"], undo["preview"]);
-    assert_eq!(run(&undo)?["result"]["state"], "interrupted");
-    let mut release = command(&pending["pending"]);
-    release["action"] = "keep".into();
-    let released = run(&release)?;
-    assert_eq!(released["result"]["state"], "kept");
-    assert_eq!(delivery()?, None);
-    assert_eq!(run(&release)?, released);
-    assert_eq!(run(&undo)?["result"]["state"], "kept");
-    assert!(preview()["pending"].is_null());
-    assert_eq!(fs::read(&answer)?, b"keep this edit");
+        let id = uuid::Uuid::new_v4().to_string();
+        let pending =
+            json!({"id":id,"target":target,"sequence":0,"action":"create","state":"pushing"});
+        db.execute(
+            "INSERT INTO operation_receipts VALUES(?1,'task','pull_request_v5','test',?2,'now')",
+            params![id, pending.to_string()],
+        )?;
+        assert_publication_hold();
+        db.execute("DELETE FROM operation_receipts WHERE operation_id=?1", [id])?;
+    }
     store
         .lock()?
         .execute("UPDATE projects SET repository_path=?1", [repo.to_str()])?;

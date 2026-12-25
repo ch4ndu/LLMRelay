@@ -81,7 +81,7 @@ impl Observation {
         self.version == CLOSE_VERSION
             && self.stopped.is_some()
             && self.seal.is_some()
-            && matches!(self.schema, Some(1..=4))
+            && matches!(self.schema, Some(1..=5))
     }
 
     pub fn owner_exited(&self, live: &[(u32, i32, String)]) -> bool {
@@ -222,7 +222,7 @@ pub(super) fn verify(
                 && evidence.seal == db.seal
                 && matches!(
                     (db.state, db.schema),
-                    ("compatible", Some(4)) | ("incompatible", Some(1..=3))
+                    ("compatible", Some(5)) | ("incompatible", Some(1..=4))
                 )
                 && evidence.schema == db.schema,
             "The saved shutdown no longer matches this database. Quit a compatible version first."
@@ -281,6 +281,7 @@ pub(super) fn check_children(
 ) -> Result<()> {
     let db = store.lock()?;
     crate::chat::require_closed(&db)?;
+    crate::workspace::setup::require_settled(&db)?;
     let uncertain: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM sessions WHERE status NOT IN ('exited','launch_failed')
             OR (status='exited' AND (coalesce(json_extract(exit_json,'$.process_group_quiescent'),0)!=1
@@ -297,6 +298,7 @@ pub(super) fn check_children(
          OR EXISTS(SELECT 1 FROM claims WHERE state IN ('reserved','launching','running','unknown','stopping'))
          OR EXISTS(SELECT 1 FROM launch_permits WHERE state='issued')
          OR EXISTS(SELECT 1 FROM trip_setup_permits WHERE state='issued')
+         OR EXISTS(SELECT 1 FROM operation_receipts WHERE operation_kind='taskdeck_delivery_pending')
          OR EXISTS(SELECT 1 FROM permission_requests WHERE state='pending' OR delivery_state IN ('reserved','unknown'))
          OR EXISTS(SELECT 1 FROM resume_invocations WHERE state NOT IN ('exited','proven_nondelivery'))
          OR EXISTS(SELECT 1 FROM provider_validation_invocations WHERE state IN ('pending','reserved','running','delivery_unknown','cancel_requested'))

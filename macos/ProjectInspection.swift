@@ -47,11 +47,13 @@ struct TicketFolderReview {
          project["repository_identity"].text, project["base_revision"].text]
     }
 
-    func change(in project: J) -> String? {
+    func change(in project: J, isolated: Bool = false) -> String? {
         if let issue = inspection.problem { return issue }
         if inspection.identity != project["repository_identity"].text {
             return "The saved folder now belongs to a different Git project. Restore the original folder."
         }
+        // Separate tasks use the selected ref, even if the editor has a detached checkout.
+        if isolated { return nil }
         let saved = project["base_revision"].text
         guard inspection.commit != saved else { return nil }
         return "The folder changed from commit \(saved.prefix(10)) to \(inspection.commit.prefix(10))."

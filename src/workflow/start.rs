@@ -40,7 +40,7 @@ pub(super) fn require_available(db: &Connection, task: &str) -> Result<()> {
             "Start is already pending for this task. Withdraw it before requesting another start."
         )
     }
-    if task_access::queue_authorized_in(db, task)?.is_some() {
+    if task_access::has_grant(db, task)? {
         bail!("This task already has a Full access authorization. Revoke it before using Start.")
     }
     if let Some(reason) = task_execution_retirement_problem(db, task)? {
@@ -68,28 +68,41 @@ pub(super) fn require_available(db: &Connection, task: &str) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn reviewed_branch(db: &Connection, project_id: &str) -> Result<Option<String>> {
-    let (path, identity, base): (String, String, String) = db.query_row(
-        "SELECT repository_path,repository_identity,base_revision FROM projects WHERE id=?1",
+pub(crate) fn reviewed_branch(
+    db: &Connection,
+    project_id: &str,
+    task: &str,
+) -> Result<Option<String>> {
+    let (path, identity): (String, String) = db.query_row(
+        "SELECT repository_path,repository_identity FROM projects WHERE id=?1",
         [project_id],
-        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
     let root = std::path::Path::new(&path);
     let repository = crate::workspace::inspect_for_registration(root)?;
-    if repository.root != root || repository.identity != identity || repository.head != base {
-        bail!("The project folder or starting commit changed. Choose Validate and relink in Project settings before queuing the task.")
+    if repository.root != root || repository.identity != identity {
+        bail!("The project folder, branch or history changed. Review workspace setup before queuing the task.")
+    }
+    if crate::workspace::reservation::ordinary(db, task)? {
+        return Ok(Some(
+            crate::workspace::branch::selected(db, task, &repository, None, false)?.0,
+        ));
+    }
+    if repository.branch.is_none() {
+        bail!("Select the registered checkout branch.");
     }
     Ok(repository.branch)
 }
 
 pub(super) fn record(
     tx: &Transaction<'_>,
+    reviewed: task_access::Scope,
     task: &str,
     version: i64,
     operation_id: &str,
     branch: Option<&str>,
 ) -> Result<()> {
-    let scope = task_access::start_scope_hash(tx, task, version)?;
+    let scope = task_access::reviewed_start_hash(tx, task, reviewed)?;
     tx.execute(
         "INSERT INTO task_start_requests(task_id,start_id,version,scope_hash,branch) VALUES(?1,?2,?3,?4,?5)",
         params![task, operation_id, version, scope, branch],

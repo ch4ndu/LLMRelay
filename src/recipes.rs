@@ -220,6 +220,7 @@ pub(crate) fn apply_command(
             let selection = &recipe.selection;
             let (config_hash, primary_hash, reviewer_hash) =
                 crate::workflow::single_agent_recipe_pins(tx, project_id, selection)?;
+            let branch = crate::workspace::branch::draft_choice(tx, project_id, None).ok();
             let definition = crate::workflow::ensure_preset_definition(tx, selection.preset, now)?;
             let (id, revision, version) = match (recipe_id, expected_version) {
                 (None, None) => {
@@ -239,6 +240,7 @@ pub(crate) fn apply_command(
             tx.execute("INSERT INTO task_recipe_revisions(id,recipe_id,revision,title,description,acceptance_criteria_json,priority,required_check_ids_json,configuration_hash,workflow_version,workflow_hash,created_at,family,preset,definition_id,execution_config_revision_id,primary_profile_revision_id,primary_profile_hash,reviewer_profile_revision_id,reviewer_profile_hash)
                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,'single_agent',?13,?14,?15,?16,?17,?18,?19)",
                 params![revision_id,id,revision,recipe.title.trim(),recipe.description,serde_json::to_string(&criteria)?,recipe.priority,serde_json::to_string(&selection.check_ids)?,config_hash,crate::workflow_resources::single_agent_definition(selection.preset)?.version,definition.1,now,selection.preset.as_str(),definition.0,selection.execution_config_revision_id,selection.profile_revision_id,primary_hash,selection.reviewer_profile_revision_id,reviewer_hash])?;
+            crate::workspace::branch::save_recipe(tx, &revision_id, branch)?;
             let mut result = outcome(operation, "recipe", id, version, "saved");
             result.detail = json!({"revision_id":revision_id,"revision":revision});
             Ok(result)
@@ -342,6 +344,7 @@ pub(crate) fn apply_command(
                 )
             }
             validate_checks(tx, project_id, &config_id, required_check_ids)?;
+            let branch = crate::workspace::branch::draft_choice(tx, project_id, None).ok();
             let (id, revision, version) = match (recipe_id, expected_version) {
                 (None, None) => {
                     let id = uuid::Uuid::new_v4().to_string();
@@ -362,6 +365,7 @@ pub(crate) fn apply_command(
             tx.execute("INSERT INTO task_recipe_revisions(id,recipe_id,revision,title,description,acceptance_criteria_json,priority,profile_revision_id,required_check_ids_json,config_revision_id,configuration_hash,workflow_version,workflow_hash,created_at)
                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
                 params![revision_id,id,revision,title.trim(),description,serde_json::to_string(acceptance_criteria)?,priority,profile_revision_id,serde_json::to_string(required_check_ids)?,config_id,hash,crate::workflow_resources::WORKFLOW_VERSION,crate::workflow_resources::workflow_hash(),now])?;
+            crate::workspace::branch::save_recipe(tx, &revision_id, branch)?;
             let mut result = outcome(operation, "recipe", id, version, "saved");
             result.detail = json!({"revision_id": revision_id, "revision": revision});
             Ok(result)
@@ -1308,6 +1312,7 @@ fn materialize(
         now,
     )?;
     crate::workflow::project_setup::pin_default_trip(tx, &task_id, now)?;
+    crate::workspace::branch::use_recipe(tx, &task_id, revision_id)?;
     let (schedule_id, scheduled_for) = schedule
         .map(|(id, time)| (Some(id), Some(time)))
         .unwrap_or((None, None));
@@ -1390,6 +1395,7 @@ fn materialize_single_agent(
         now,
     )?;
     crate::workflow::set_task_workflow(tx, &task, 1, &selection, now)?;
+    crate::workspace::branch::use_recipe(tx, &task, revision_id)?;
     let (schedule_id, scheduled_for) = schedule
         .map(|(id, time)| (Some(id), Some(time)))
         .unwrap_or((None, None));

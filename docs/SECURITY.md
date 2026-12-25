@@ -85,16 +85,17 @@ agent settings and available checks. It can spend quota on multiple turns.
   approval of that exact reviewed plan and permission to implement it.
   Only the Implementer edits the workspace. Review budgets, protected paths
   and the fresh Final Verifier still apply.
-- Project checks run on the Mac outside the agent sandbox. A check can
-  access the network or execute a script changed by an agent. For TRIP the
-  confirmation covers the enabled project checks the plan can select.
-  A denial takes precedence. Inspect failures before retrying.
+- An approved project check can run a script changed by an agent. AgentPane
+  runs it separately from the agent. Check the script and what it can send
+  before allowing it. For TRIP the confirmation covers the enabled project
+  checks the plan can select. A denial takes precedence. Inspect failures
+  before retrying.
 - **Pause** stops work while preserving the grant. **Revoke access** withdraws
   authority and requests a pause on an active run. A queued task goes back to
   Drafts. Already executed commands, file changes and quota use remain.
   Changed settings can require a fresh review. The grant ends at result
   review or cancellation. A sibling task or a new attempt needs its own
-  decision. Acceptance, applying changes and publishing are separate.
+  decision. Accepting work, publishing changes and merging require separate choices.
 
 ## What you are allowing
 
@@ -112,7 +113,35 @@ progress, save results and stop or resume work.
 | Approve a TRIP plan | Accepts the proposed approach. Implementation authorization is a separate step. |
 | Allow work in the original folder | Lets the selected writer work in your actual checkout, subject to protected paths. |
 | Accept a result | Records your decision. Edits in the original folder are already in place. |
-| Apply to project | Copies an eligible, accepted result from a separate workspace into the original folder after confirmation. No commit or push is made. |
+| Local review commits | AgentPane records each changed revision on the task branch. Approved checks and commit hooks can read selected setup files. |
+| Push and create PR | Publishes every listed local commit, including earlier versions, and opens a PR. Publishing an update requires its own approval. |
+| Approve and merge | Requests a merge for the reviewed PR, head and method. GitHub can require reviews or other checks. |
+
+AgentPane restricts Git transport in supervised task sessions and project
+checks. The provider check must cover the same launch configuration.
+A different configuration leaves the role unavailable.
+
+For a task branch without private setup, checks run in a Mac sandbox with
+a limited set of build tools. They can write in the task worktree and
+a private temporary directory. They can use the network for downloads.
+The sandbox blocks writes to shared Git metadata and access to the normal
+GitHub CLI account files. AgentPane clears the inherited environment and
+closes unrelated file descriptors. Tools that rely on a personal toolchain,
+credentials or caches outside the worktree may fail. Private setup checks
+and commit hooks have tighter limits, including no network.
+
+Only approve scripts you trust. A script with network access can send
+anything it can read. Keep secrets out of the repository and check commands.
+
+For PR review, AgentPane uses the installed GitHub CLI and its normal
+GitHub.com sign-in. Only the GitHub CLI and its credential helper use
+your account home during publication. Git runs with a private home and
+ignores personal Git configuration during transfers.
+Selecting the destination reads Git settings on this Mac.
+Opening a live review contacts GitHub. Check the exact repository, visibility,
+account and target branch before sharing commits. Previous versions of files
+can be recovered from those commits. Updating a branch can start checks on
+GitHub. A merge also changes the target branch for everyone.
 
 Use only repositories and commands you are comfortable giving a coding agent.
 The app does not require blanket administrator access. Approval for one project
@@ -324,22 +353,32 @@ Earlier implementer proofs without this restriction require fresh verification.
 
 ## Separate chat
 
-Only the authenticated desktop can manage stored chats. The service
-refuses new launches and keyboard input because it cannot confirm the
-current conversation and account in the interactive terminal. A chat
-has a separate process record, output journal and limit. Its contents
-cannot authorize a task action.
+Only the authenticated desktop can open a chat or send text. The service
+checks the live CLI, conversation, folder, attachment, message sequence
+and current output. It rejects raw input, old consent and stale displays.
+Only one message can be in progress. A lost Send acknowledgement
+never causes a retry. Chat output cannot authorize task actions.
+
+After confirmation, the supported Claude CLI and its children can use
+the normal Mac sign-in. This mode permits access to the keychain folder
+under macOS protections. AgentPane does not read credentials, request
+account information or bind a chat to an account. It ignores account
+metadata in CLI output. Switching accounts alone has no effect on
+Chat. The CLI controls when a change takes effect. AgentPane disables
+tools, hooks, slash commands and provider session persistence for Chat.
 
 The tested Claude CLI and its children run with restrictions on access
 to AgentPane data and control sockets. Do not assume private access to
 the chosen folder. The protection warning covers possible access to
 task files and shared Git data. Original folder work and chat cannot
-share overlapping folders. Close the chat before Apply or Undo. An
-unverified exit keeps the reservation.
+share overlapping folders. Close a chat that holds the project before
+reviewing publication. An unverified exit keeps the reservation.
 
-Saved output may include echoed text. A pause or quota gap cannot be
-recovered from the app. Copies and backups can outlast deletion of a
-recording. Chat text stays out of task context and project memory.
+Only filtered replies and service messages go to the terminal recording.
+A reply can repeat private text. Missing output from a pause or quota
+gap cannot be recovered from the app. Copies and backups can outlast
+deletion of a recording. Chat text stays out of task context and
+project memory.
 See [Chats and recordings](OPERATIONS.md#chats-and-recordings).
 
 ## Claude terminal permissions
@@ -533,7 +572,7 @@ The disabled feature list participates in the capability identity. Codex 0.170.0
 
 ## Database restore confidentiality and authority
 
-AgentPane checks its SQLite application ID (`APNE`) and schema version 4. A matching
+AgentPane checks its SQLite application ID (`APNE`) and schema version 5. A matching
 version alone cannot identify an AgentPane
 database. Startup and restore reject incompatible databases. [Start fresh](OPERATIONS.md#start-fresh-and-retained-data)
 requires a verified shutdown. Keep preserves the previous database, drafts
@@ -667,7 +706,7 @@ more work.
 
 ## Local transport compatibility gate
 
-Protocol generation 4 and feature declarations supplement authentication.
+Protocol generation 5 and feature declarations supplement authentication.
 AgentPane uses private local sockets. An incompatible request is refused before
 the service dispatches the operation.
 The control socket admits the OS peer and checks managed-process ancestry before

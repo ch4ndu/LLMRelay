@@ -46,15 +46,43 @@ pub(super) fn full(db: &Connection) -> Result<bool> {
 }
 
 pub(super) fn pause_full(db: &Connection) -> Result<()> {
-    let reason = if usage(db)? >= settings(db)?.total_bytes {
+    let limit = settings(db)?.total_bytes;
+    let reason = if usage(db)? >= limit {
         "Recording paused at the storage limit. Free space or raise limits before resuming."
-    } else {
+    } else if frame_count(db)? >= limit / 4096 + 512 {
         "Recording paused at the output fragment limit. Free space or raise limits before resuming."
+    } else {
+        "Recording paused because the next character would exceed the storage limit."
     };
     db.execute(
         "UPDATE chats SET paused=1,version=version+1,reason=?1 WHERE state='open' AND paused=0",
         [reason],
     )?;
+    Ok(())
+}
+
+// A saved frame can become the first retained frame after rotation or trim.
+fn prefix_len(data: &[u8], limit: usize) -> usize {
+    let mut n = limit.min(data.len());
+    while n > 0 && data.get(n).is_some_and(|&b| b & 0xc0 == 0x80) {
+        n -= 1;
+    }
+    n
+}
+
+pub(super) fn append_text(
+    tx: &Transaction<'_>,
+    id: &str,
+    mut offset: i64,
+    text: &str,
+) -> Result<()> {
+    let mut remaining = text.as_bytes();
+    while !remaining.is_empty() {
+        let (frame, rest) = remaining.split_at(prefix_len(remaining, FRAME));
+        append(tx, id, offset, frame)?;
+        offset += frame.len() as i64;
+        remaining = rest;
+    }
     Ok(())
 }
 
@@ -84,25 +112,27 @@ pub(super) fn append(tx: &Transaction<'_>, id: &str, offset: i64, data: &[u8]) -
     };
     let mut removed = 0;
     let mut delta = 0_i64;
+    // Bound index and row overhead even for repeated one-byte pause gaps.
+    let mut merge = None;
+    while save > 0 {
+        merge = last.filter(|(_, n)| contiguous && n + (save as i64) <= FRAME as i64);
+        if used - removed + save as i64 <= limits.per_chat_bytes
+            && (merge.is_some() || count + delta < limits.per_chat_bytes / 4096 + 64)
+        {
+            break;
+        }
+        ensure!(count + delta > 1, "Cannot rotate the last recording frame.");
+        removed += tx.query_row(
+            "DELETE FROM chat_output WHERE chat_id=?1 AND offset=(
+            SELECT min(offset) FROM chat_output WHERE chat_id=?1) RETURNING length(bytes)",
+            [id],
+            |r| r.get::<_, i64>(0),
+        )?;
+        delta -= 1;
+        save = data.len().min((free + removed) as usize);
+    }
+    save = prefix_len(data, save);
     if save > 0 {
-        // Bound index and row overhead even for repeated one-byte pause gaps.
-        let merge = loop {
-            let merge = last.filter(|(_, n)| contiguous && n + (save as i64) <= FRAME as i64);
-            if used - removed + save as i64 <= limits.per_chat_bytes
-                && (merge.is_some() || count + delta < limits.per_chat_bytes / 4096 + 64)
-            {
-                break merge;
-            }
-            ensure!(count + delta > 1, "Cannot rotate the last recording frame.");
-            removed += tx.query_row(
-                "DELETE FROM chat_output WHERE chat_id=?1 AND offset=(
-                SELECT min(offset) FROM chat_output WHERE chat_id=?1) RETURNING length(bytes)",
-                [id],
-                |r| r.get::<_, i64>(0),
-            )?;
-            delta -= 1;
-            save = data.len().min((free + removed) as usize);
-        };
         if let Some((start, _)) = merge {
             tx.execute(
                 "UPDATE chat_output SET bytes=CAST(bytes || ?2 AS BLOB)

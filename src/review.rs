@@ -386,11 +386,11 @@ impl ReviewService {
     ) -> Result<serde_json::Value> {
         let freeze_id = self.reserve_freeze(attempt_id, kind, expected_generation_id)?;
         let result = self
-            .freeze_reserved(attempt_id, kind, &freeze_id, expected_generation_id)
+            .freeze_reserved(attempt_id, kind, &freeze_id, expected_generation_id,None)
             .or_else(|error| {
                 let connection = self.store.lock()?;
                 connection.execute(
-                    "UPDATE freeze_intents SET state='abandoned',error=?1,updated_at=?2 WHERE id=?3 AND state IN ('reserved','capturing')",
+                    "UPDATE freeze_intents SET state='abandoned',error=?1,updated_at=?2 WHERE id=?3 AND state IN ('reserved','capturing') AND NOT EXISTS(SELECT 1 FROM local_review_rounds WHERE freeze_id=?3)",
                     params![format!("{error:#}"), Utc::now().to_rfc3339(), freeze_id],
                 )?;
                 Err(error)
@@ -444,12 +444,12 @@ impl ReviewService {
             transaction.commit()?;
             (id, binding_id)
         };
-        match self.publish_single_agent_candidate(attempt_id, &freeze_id, &binding_id) {
+        match self.publish_single_agent_candidate(attempt_id, &freeze_id, &binding_id, None) {
             Ok(value) => Ok(value),
             Err(error) => {
                 let connection = self.store.lock()?;
                 connection.execute(
-                    "UPDATE freeze_intents SET state='abandoned',error=?1,updated_at=?2 WHERE id=?3 AND state IN ('reserved','capturing')",
+                    "UPDATE freeze_intents SET state='abandoned',error=?1,updated_at=?2 WHERE id=?3 AND state IN ('reserved','capturing') AND NOT EXISTS(SELECT 1 FROM local_review_rounds WHERE freeze_id=?3)",
                     params![format!("{error:#}"), Utc::now().to_rfc3339(), freeze_id],
                 )?;
                 Err(error)
@@ -457,44 +457,87 @@ impl ReviewService {
         }
     }
 
+    fn capture_review(
+        &self,
+        attempt: &str,
+        freeze: &str,
+        path: &str,
+        kind: &str,
+        resume: Option<&str>,
+    ) -> Result<(String, SnapshotManifest, String)> {
+        let saved = crate::delivery::round::draft(&*self.store.lock()?, freeze)?;
+        if resume.is_some() != saved.is_some() {
+            bail!("The review proposal changed. Refresh the task.")
+        }
+        let (id, mut manifest) = if let Some(saved) = saved {
+            saved
+        } else {
+            let id = uuid::Uuid::new_v4().to_string();
+            let destination = self.snapshots_root.join(&id);
+            let (mut manifest, _) =
+                crate::snapshot::capture_task(&self.store, attempt, Path::new(path), &destination)?;
+            self.bind_checkout_delta(attempt, &mut manifest)?;
+            crate::snapshot::write_manifest(&manifest, &destination)?;
+            (id, manifest)
+        };
+        let destination = self.snapshots_root.join(&id);
+        if kind == "candidate" {
+            crate::delivery::round::seal(
+                &self.store,
+                attempt,
+                freeze,
+                &id,
+                &mut manifest,
+                &destination,
+                resume,
+            )?;
+        } else if kind == "accepted" {
+            crate::delivery::round::live(&self.store, attempt)?;
+        }
+        let hash = crate::snapshot::write_manifest(&manifest, &destination)?;
+        Ok((id, manifest, hash))
+    }
+
+    pub(crate) fn resume_commit(&self, operation: &str) -> Result<()> {
+        let row: Option<(String, String, Option<String>)> = self
+            .store
+            .lock()?
+            .query_row(
+                "SELECT r.freeze_id,r.attempt_id,(SELECT b.id FROM workflow_result_bindings b
+                WHERE b.attempt_id=r.attempt_id AND b.state='pending_quiescence')
+             FROM local_review_rounds r WHERE r.resume_id=?1 AND r.snapshot_id IS NULL",
+                [operation],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        if let Some((freeze, attempt, binding)) = row {
+            if let Some(binding) = binding {
+                self.publish_single_agent_candidate(&attempt, &freeze, &binding, Some(operation))?;
+            } else {
+                self.freeze_reserved(&attempt, "candidate", &freeze, None, Some(operation))?;
+            }
+        }
+        Ok(())
+    }
+
     fn publish_single_agent_candidate(
         &self,
         attempt_id: &str,
         freeze_id: &str,
         binding_id: &str,
+        resume: Option<&str>,
     ) -> Result<serde_json::Value> {
-        let (workspace_path, repository_path, repository_identity, attempt_base): (
-            String,
-            String,
-            String,
-            String,
-        ) = {
-            let connection = self.store.lock()?;
-            connection.query_row(
-                "SELECT w.path,p.repository_path,p.repository_identity,a.base_revision
-                 FROM attempts a JOIN tasks t ON t.id=a.task_id JOIN projects p ON p.id=t.project_id
-                 JOIN workspaces w ON w.attempt_id=a.id WHERE a.id=?1",
-                params![attempt_id],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-            )?
-        };
-        let mut repository = crate::workspace::inspect(Path::new(&repository_path))?;
-        if repository.identity != repository_identity {
-            bail!("physical repository identity changed")
-        }
-        if !crate::workspace::commit_exists(&repository, &attempt_base)? {
-            bail!("original attempt base is no longer reachable")
-        }
-        repository.head = attempt_base;
-        let snapshot_id = uuid::Uuid::new_v4().to_string();
-        let destination = self.snapshots_root.join(&snapshot_id);
-        let (mut manifest, _) =
-            crate::snapshot::capture(&repository, Path::new(&workspace_path), &destination)?;
-        self.bind_checkout_delta(attempt_id, &mut manifest)?;
-        let hash = crate::snapshot::write_manifest(&manifest, &destination)?;
+        let workspace_path: String = self.store.lock()?.query_row(
+            "SELECT path FROM workspaces WHERE attempt_id=?1",
+            [attempt_id],
+            |row| row.get(0),
+        )?;
+        let (snapshot_id, manifest, hash) =
+            self.capture_review(attempt_id, freeze_id, &workspace_path, "candidate", resume)?;
         let now = Utc::now().to_rfc3339();
-        let mut connection = self.store.lock()?;
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut connection = self.store.admission_connection()?;
+        let transaction = connection.transaction()?;
+        crate::workspace::branch::verify_active(&transaction, attempt_id)?;
         let current: Option<(String, String, i64, String, i64, i64)> = transaction
             .query_row(
                 "SELECT r.role_result_id,a.task_id,r.selected_check_revision,w.id,g.config_revision,t.version
@@ -506,8 +549,9 @@ impl ReviewService {
                  JOIN sessions s ON s.id=r.session_id AND s.role_generation_id=g.id
                    AND s.transcript_epoch=r.transcript_epoch AND s.status='exited'
                    AND COALESCE(json_extract(s.exit_json,'$.process_group_quiescent'),0)=1
-                 WHERE fi.id=?1 AND fi.state='capturing'",
-                params![freeze_id, binding_id],
+                 WHERE fi.id=?1 AND fi.state='capturing' AND a.base_revision=?3
+                   AND w.base_revision=a.base_revision AND w.repository_identity=?4 AND w.path=?5",
+                params![freeze_id, binding_id, manifest.original_base, manifest.repository_identity, workspace_path],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?)),
             )
             .optional()?;
@@ -543,6 +587,13 @@ impl ReviewService {
         )?;
         transaction.execute("INSERT OR IGNORE INTO snapshots(id,attempt_id,kind,snapshot_base,manifest_hash,manifest_json,complete,created_at,original_base,candidate_head,source_role_generation_id,source_settings_revision,workspace_id,workspace_hash) VALUES(?1,?2,'candidate',?3,?4,?5,1,?6,?7,?8,?9,?10,?11,?4)",
             params![persisted_id,attempt_id,manifest.snapshot_base,hash,serde_json::to_string(&manifest)?,now,manifest.original_base,manifest.candidate_head,generation,settings_revision,workspace_id])?;
+        let _ = crate::delivery::round::complete(
+            &transaction,
+            attempt_id,
+            freeze_id,
+            &persisted_id,
+            &hash,
+        )?;
         let checks_selected: bool = transaction.query_row(
             "SELECT EXISTS(SELECT 1 FROM workflow_check_selections WHERE attempt_id=?1 AND revision=?2)",
             params![attempt_id, check_revision],
@@ -583,6 +634,13 @@ impl ReviewService {
             bail!("Single agent capture intent changed before publication")
         }
         transaction.commit()?;
+        drop(connection);
+        crate::delivery::round::release_copy(
+            &self.store,
+            attempt_id,
+            freeze_id,
+            &self.snapshots_root,
+        )?;
         Ok(serde_json::json!({
             "snapshot_id": persisted_id,
             "kind": "candidate",
@@ -634,22 +692,18 @@ impl ReviewService {
         kind: &str,
         freeze_id: &str,
         expected_generation_id: Option<&str>,
+        resume: Option<&str>,
     ) -> Result<serde_json::Value> {
-        let (workspace_path, repository_path, repository_identity, attempt_base, active_writer): (
-            String,
-            String,
-            String,
-            String,
-            bool,
-        ) = {
+        let (workspace_path, active_writer) = {
             let connection = self.store.lock()?;
-            let (workspace, repository, identity, base): (String, String, String, String) = connection.query_row(
-                "SELECT w.path,p.repository_path,p.repository_identity,a.base_revision
-                 FROM attempts a JOIN tasks t ON t.id=a.task_id JOIN projects p ON p.id=t.project_id JOIN workspaces w ON w.attempt_id=a.id WHERE a.id=?1",
-                params![attempt_id],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?)))?;
+            let workspace: String = connection.query_row(
+                "SELECT path FROM workspaces WHERE attempt_id=?1",
+                [attempt_id],
+                |row| row.get(0),
+            )?;
             let active: bool =
                 connection.query_row(ACTIVE_WRITER_SQL, params![attempt_id], |row| row.get(0))?;
-            (workspace, repository, identity, base, active)
+            (workspace, active)
         };
         if active_writer {
             bail!("snapshot cannot be frozen while a workspace writer is active or unresolved")
@@ -801,30 +855,25 @@ impl ReviewService {
                 bail!("snapshot kind {kind} lacks its authenticated quiescent role/review gate")
             }
         }
-        let mut repository = crate::workspace::inspect(Path::new(&repository_path))?;
-        if repository.identity != repository_identity {
-            bail!("physical repository identity changed")
-        }
-        if !crate::workspace::commit_exists(&repository, &attempt_base)? {
-            bail!("original attempt base is no longer reachable")
-        }
-        repository.head = attempt_base;
-        let snapshot_id = uuid::Uuid::new_v4().to_string();
-        let destination = self.snapshots_root.join(&snapshot_id);
-        let (mut manifest, _) =
-            crate::snapshot::capture(&repository, Path::new(&workspace_path), &destination)?;
-        self.bind_checkout_delta(attempt_id, &mut manifest)?;
-        let hash = crate::snapshot::write_manifest(&manifest, &destination)?;
+        let (snapshot_id, manifest, hash) =
+            self.capture_review(attempt_id, freeze_id, &workspace_path, kind, resume)?;
         // The frozen files alone cannot show a staged-only change. Keep this
         // observation per freeze, even when identical manifests are reused.
-        let index_matches_base = if kind == "candidate" {
-            crate::workspace::index_matches_base(Path::new(&workspace_path), &repository.head).ok()
+        let legacy_index = if kind == "candidate"
+            && !crate::workspace::branch::managed(&*self.store.lock()?, attempt_id)?
+        {
+            crate::workspace::index_matches_base(
+                Path::new(&workspace_path),
+                &manifest.original_base,
+            )
+            .ok()
         } else {
             None
         };
         let now = Utc::now().to_rfc3339();
-        let mut connection = self.store.lock()?;
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut connection = self.store.admission_connection()?;
+        let transaction = connection.transaction()?;
+        crate::workspace::branch::verify_active(&transaction, attempt_id)?;
         let existing: Option<String> = transaction
             .query_row(
                 "SELECT id FROM snapshots WHERE attempt_id=?1 AND kind=?2 AND manifest_hash=?3",
@@ -833,7 +882,26 @@ impl ReviewService {
             )
             .optional()?;
         let persisted_id = existing.unwrap_or(snapshot_id);
-        let (original_base, workspace_id, source_generation, settings_revision): (String, String, Option<String>, Option<i64>) = transaction.query_row("SELECT a.base_revision,w.id,fi.source_role_generation_id,rg.config_revision FROM freeze_intents fi JOIN attempts a ON a.id=fi.attempt_id JOIN workspaces w ON w.attempt_id=a.id LEFT JOIN role_generations rg ON rg.id=fi.source_role_generation_id WHERE fi.id=?1 AND fi.state='capturing'",params![freeze_id],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?)))?;
+        let (original_base, workspace_id, source_generation, settings_revision): (
+            String,
+            String,
+            Option<String>,
+            Option<i64>,
+        ) = transaction.query_row(
+            "SELECT a.base_revision,w.id,fi.source_role_generation_id,rg.config_revision
+             FROM freeze_intents fi JOIN attempts a ON a.id=fi.attempt_id
+             JOIN workspaces w ON w.attempt_id=a.id AND w.base_revision=a.base_revision
+             LEFT JOIN role_generations rg ON rg.id=fi.source_role_generation_id
+             WHERE fi.id=?1 AND fi.state='capturing' AND a.base_revision=?2
+               AND w.repository_identity=?3 AND w.path=?4",
+            params![
+                freeze_id,
+                manifest.original_base,
+                manifest.repository_identity,
+                workspace_path
+            ],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )?;
         transaction.execute("INSERT OR IGNORE INTO snapshots(id,attempt_id,kind,snapshot_base,manifest_hash,manifest_json,complete,created_at,original_base,candidate_head,source_role_generation_id,source_settings_revision,workspace_id,workspace_hash) VALUES(?1,?2,?3,?4,?5,?6,1,?7,?8,?9,?10,?11,?12,?5)",
             params![persisted_id,attempt_id,kind,manifest.snapshot_base,hash,serde_json::to_string(&manifest)?,now,original_base,manifest.candidate_head,source_generation,settings_revision,workspace_id])?;
         if kind == "accepted" {
@@ -850,6 +918,14 @@ impl ReviewService {
                 params![persisted_id, now, attempt_id],
             )?;
         } else if kind == "candidate" {
+            let index_matches_base = crate::delivery::round::complete(
+                &transaction,
+                attempt_id,
+                freeze_id,
+                &persisted_id,
+                &hash,
+            )?
+            .or(legacy_index);
             let (result_id, _, _) =
                 crate::store::eligible_implementer_candidate(&transaction, attempt_id, true)?
                     .ok_or_else(|| anyhow!("candidate source changed before publication"))?;
@@ -901,6 +977,15 @@ impl ReviewService {
             return Ok(result);
         }
         transaction.commit()?;
+        drop(connection);
+        if kind == "candidate" {
+            crate::delivery::round::release_copy(
+                &self.store,
+                attempt_id,
+                freeze_id,
+                &self.snapshots_root,
+            )?;
+        }
         Ok(
             serde_json::json!({"snapshot_id":persisted_id,"kind":kind,"manifest_hash":hash,"manifest":manifest}),
         )
@@ -973,7 +1058,7 @@ impl ReviewService {
         &self,
         snapshot_id: &str,
     ) -> Result<(bool, Vec<String>)> {
-        let (kind, manifest_hash, manifest_json, workspace_path, repository_path): (
+        let (kind, manifest_hash, manifest_json, workspace_path, attempt): (
             String,
             String,
             String,
@@ -981,7 +1066,7 @@ impl ReviewService {
             String,
         ) = {
             let connection = self.store.lock()?;
-            connection.query_row("SELECT s.kind,s.manifest_hash,s.manifest_json,w.path,p.repository_path FROM snapshots s JOIN attempts a ON a.id=s.attempt_id JOIN tasks t ON t.id=a.task_id JOIN projects p ON p.id=t.project_id JOIN workspaces w ON w.attempt_id=a.id WHERE s.id=?1",params![snapshot_id],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?)))?
+            connection.query_row("SELECT s.kind,s.manifest_hash,s.manifest_json,w.path,s.attempt_id FROM snapshots s JOIN workspaces w ON w.attempt_id=s.attempt_id WHERE s.id=?1",params![snapshot_id],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?)))?
         };
         if kind == "plan" {
             let bytes = std::fs::read(self.snapshots_root.join(snapshot_id).join("plan.md"))?;
@@ -1000,20 +1085,13 @@ impl ReviewService {
         let temp = self
             .snapshots_root
             .join(format!("verify-{}", uuid::Uuid::new_v4()));
-        let mut repository = crate::workspace::inspect(Path::new(&repository_path))?;
-        repository.head = if expected.original_base.is_empty() {
-            expected.snapshot_base.clone()
-        } else {
-            expected.original_base.clone()
-        };
-        let (mut observed, _) =
-            crate::snapshot::capture(&repository, Path::new(&workspace_path), &temp)?;
+        let (mut observed, _) = crate::snapshot::capture_task(
+            &self.store,
+            &attempt,
+            Path::new(&workspace_path),
+            &temp,
+        )?;
         if expected.baseline_snapshot_id.is_some() {
-            let attempt: String = self.store.lock()?.query_row(
-                "SELECT attempt_id FROM snapshots WHERE id=?1",
-                params![snapshot_id],
-                |row| row.get(0),
-            )?;
             self.bind_checkout_delta(&attempt, &mut observed)?;
         }
         std::fs::remove_dir_all(temp)?;
@@ -1038,18 +1116,35 @@ impl ReviewService {
     }
 
     pub fn materialize_rework(&self, snapshot_id: &str, destination: &Path) -> Result<()> {
-        let (manifest_json, repository_path): (String, String) = {
+        let (manifest_json, repository_path, base, head): (String, String, String, String) = {
             let connection = self.store.lock()?;
-            connection.query_row("SELECT s.manifest_json,p.repository_path FROM snapshots s JOIN attempts a ON a.id=s.attempt_id JOIN tasks t ON t.id=a.task_id JOIN projects p ON p.id=t.project_id WHERE s.id=?1",params![snapshot_id],|row|Ok((row.get(0)?,row.get(1)?)))
-                .optional()?.ok_or_else(||anyhow!("unknown snapshot"))?
+            connection
+                .query_row(
+                    "SELECT s.manifest_json,p.repository_path,a.base_revision,s.snapshot_base
+                 FROM snapshots s JOIN attempts a ON a.id=s.attempt_id
+                 JOIN tasks t ON t.id=a.task_id JOIN projects p ON p.id=t.project_id
+                 WHERE s.id=?1 AND s.complete=1 AND s.kind IN ('accepted','candidate')",
+                    [snapshot_id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                )
+                .optional()?
+                .ok_or_else(|| anyhow!("unknown rework snapshot"))?
         };
         let manifest: SnapshotManifest = serde_json::from_str(&manifest_json)?;
-        let repository = crate::workspace::inspect(Path::new(&repository_path))?;
-        crate::workspace::create_detached_worktree(
-            &repository,
-            destination,
-            &manifest.snapshot_base,
-        )?;
+        let repository = crate::workspace::inspect_for_registration(Path::new(&repository_path))?;
+        let revisions_match = match manifest.schema {
+            1 => base == head,
+            2 => manifest.original_base == base && manifest.candidate_head == head,
+            _ => false,
+        };
+        if manifest.repository_identity != repository.identity
+            || manifest.snapshot_base != head
+            || !revisions_match
+            || !crate::workspace::is_ancestor(&repository, &base, &head)?
+        {
+            bail!("The rework snapshot does not descend from the reserved commit.")
+        }
+        crate::workspace::create_detached_worktree(&repository, destination, &head)?;
         crate::snapshot::materialize(
             &manifest,
             &self.snapshots_root.join(snapshot_id),
@@ -1199,8 +1294,14 @@ impl ReviewService {
         {
             bail!("review prompt and structured handoff are required")
         }
+        if kind != "plan" {
+            crate::delivery::round::live(&self.store, attempt_id)?;
+        }
         let mut connection = self.store.lock()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if kind != "plan" {
+            crate::delivery::round::require(&transaction, attempt_id)?;
+        }
         if switch_dispatch {
             crate::store::require_switch_dispatch_unpaused(&transaction, attempt_id)?;
         }
@@ -1677,6 +1778,7 @@ impl RetainedReview {
         bundles: &crate::provider_compatibility::BundleSet,
         now: &str,
     ) -> Result<()> {
+        crate::delivery::round::require(db, &self.attempt)?;
         if retained_review(db, bundles, &self.request)?.as_ref() != Some(self) {
             bail!("The retained review changed during resume preparation.")
         }
@@ -1728,6 +1830,9 @@ pub(crate) fn reserve_review_resume(
     if dedicated != final_repair_recheck_request(db, &request)? {
         bail!("A delivered dedicated recheck cannot spend another review.")
     }
+    if kind != "plan" {
+        crate::delivery::round::require(db, &attempt)?;
+    }
     if !crate::workflow::progression::has_capacity(db, &attempt, if dedicated { 0 } else { 1 })? {
         bail!("The task review limit is exhausted. Increase it before resuming.")
     }
@@ -1764,6 +1869,9 @@ fn insert_review_request(
     let operation_key = crate::store::json_hash(
         &serde_json::json!({"attempt_id":attempt_id,"kind":kind,"candidate":candidate,"prompt":prompt,"handoff":handoff}),
     )?;
+    if kind != "plan" {
+        crate::delivery::round::require(connection, attempt_id)?;
+    }
     let scope = replacement::scope_hash(connection, attempt_id, kind)?;
     connection.execute(
         "INSERT INTO review_requests(id,attempt_id,review_kind,candidate_hash,prompt_hash,handoff_hash,

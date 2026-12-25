@@ -22,19 +22,11 @@ pub(crate) use terminal::Runtime;
 #[error("{0}")]
 pub(crate) struct Refused(pub(crate) &'static str);
 
-// A protected PTY can display output without proving which conversation would receive input.
-fn require_interactive_chat() -> Result<()> {
-    anyhow::bail!(Refused(
-        "New chats are unavailable because the terminal can’t confirm the current Claude conversation and account."
-    ))
-}
-
 pub(crate) fn available(app: &Application) -> Result<()> {
     ensure!(
         app.dispatch_enabled() && !app.is_draining(),
         "Finish service recovery before opening Chat."
     );
-    require_interactive_chat()?;
     protection::eligible(&app.store)?;
     Ok(())
 }
@@ -77,12 +69,7 @@ pub(crate) fn request(
             if path == "/api/chat/read" {
                 terminal::read(app, &exact, serde_json::from_value(body).map_err(invalid)?)
             } else {
-                ensure!(
-                    matches!(body["kind"].as_str(), Some("attach" | "input"))
-                        || body.get("expected_output").is_none(),
-                    "Unexpected output cursor."
-                );
-                terminal::send(app, &exact, serde_json::from_value(body).map_err(invalid)?)
+                terminal::send(app, &exact, protocol::Terminal::parse(body)?)
             }
         }
         _ => anyhow::bail!("Unknown chat action."),

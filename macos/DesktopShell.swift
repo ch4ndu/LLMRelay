@@ -256,10 +256,11 @@ private struct StudioWorkspace: View {
         VStack(spacing: 0) {
             FocusNavigation(model: model, workspace: workspace, offline: offline, showSettings: showSettings,
                             refresh: { send(.refresh) }, sidebar: $sidebar)
+                .disabled(model.workspaceSetup != nil && !offline)
             Divider()
             notices
             HStack(spacing: 0) {
-                if sidebar {
+                if sidebar && model.workspaceSetup == nil {
                     navigation.frame(width: 208)
                     Divider()
                 }
@@ -427,6 +428,9 @@ private struct StudioWorkspace: View {
         if let pending = model.pending {
             if model.busy {
                 notice("Request in progress · " + pending.title)
+                if let stop = model.activeDeliveryStop, !offline {
+                    DeliveryStopControls(model: model, stop: stop).padding(.horizontal, 12)
+                }
             } else {
                 recovery(pending)
             }
@@ -473,11 +477,15 @@ private struct StudioWorkspace: View {
         let overlay = offline && (offlinePage != nil || !keepPage)
         return ZStack {
             VStack(spacing: 0) {
-                if !model.state.isNull && model.queueFocus == nil && ![.overview, .providers, .presets, .chat].contains(model.page) {
-                    selection
-                    Divider()
+                if let draft = model.workspaceSetup {
+                    WorkspaceSetupEditor(model: model, draft: draft).id(ObjectIdentifier(draft))
+                } else {
+                    if !model.state.isNull && model.queueFocus == nil && ![.overview, .providers, .presets, .chat].contains(model.page) {
+                        selection
+                        Divider()
+                    }
+                    if !overlay || keepPage { content.frame(maxWidth: .infinity, maxHeight: .infinity) }
                 }
-                if !overlay || keepPage { content.frame(maxWidth: .infinity, maxHeight: .infinity) }
             }
             .disabled(!model.canTypeInTicket || offline).opacity(overlay ? 0 : 1).accessibilityHidden(overlay)
             .allowsHitTesting(!overlay)
@@ -892,7 +900,8 @@ private struct StudioWorkspace: View {
     }
 
     private func recovery(_ record: SavedMutation) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
+        let checked = model.checkedRequest == record.id && model.checkedRevision == model.state["revision"].text
+        return VStack(alignment: .leading, spacing: 6) {
             Label("Request unconfirmed · " + record.title, systemImage: "exclamationmark.triangle").font(.headline)
             StudioDisclosure("Details") {
                 ScrollView {
@@ -904,7 +913,13 @@ private struct StudioWorkspace: View {
                             Text("Saved on this Mac \(Date(timeIntervalSince1970: TimeInterval(saved)).formatted(date: .abbreviated, time: .shortened))")
                         }
                         Text(verbatim: "Reviewed revision " + record.revision)
-                        Text(verbatim: record.detail)
+                        if let target = record.deliveryInspectionTarget {
+                            Text(verbatim: "Attempt · " + target["attempt_id"].text + "\nSnapshot · " + target["snapshot_id"].text)
+                        }
+                        if let request = record.request, request.resumesReviewCommit, let body = request.body {
+                            Text(verbatim: "Task · " + record.taskID + "\nProposal · " + body["preview"].text)
+                        }
+                        Text(verbatim: record.inspectionDetail)
                     }
                     .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
                 }.frame(maxHeight: 128)
@@ -913,7 +928,14 @@ private struct StudioWorkspace: View {
                 Text("This action is saved in the original workspace. Reconnect to check it. Nothing is resent automatically.")
             } else if record.identity != model.identity {
                 Text("This request belongs to a previous service session. Inspect the current workspace before removing the record.")
-            } else if model.checkedRequest == record.id && model.checkedRevision == model.state["revision"].text {
+            } else if record.deliveryInspectionTarget != nil {
+                Text("Inspect the operation in Changes. Check request status before removing this record. It cannot be resent.")
+            } else if record.request?.kind == "set_delivery_repository" {
+                Text("Check request status. Inspect the saved pull request repository in Projects before removing this record.")
+            } else if record.request?.resumesReviewCommit == true {
+                Text(checked ? "Workspace checked. Inspect Local review commits before removing this record. The request is still unconfirmed." :
+                     "Check request status, then inspect Local review commits on the task. A local commit alone doesn’t confirm this request.")
+            } else if checked {
                 Text(verbatim: model.resendBlock ?? "Latest workspace checked. Delivery is unconfirmed. Check the affected item to avoid repeating a change.")
             } else {
                 Text("Last confirmed step was saving this request locally. Check its status before trying again.")
@@ -948,7 +970,8 @@ private struct StudioWorkspace: View {
                 if !offline && model.storageAvailable {
                     Button("Remove saved request…") {
                         model.reviewRemoval()
-                    }
+                    }.disabled(!checked && (record.request?.resumesReviewCommit == true ||
+                        record.deliveryInspectionTarget != nil || record.request?.kind == "set_delivery_repository"))
                 }
             }.controlSize(.small)
         }
@@ -1012,7 +1035,7 @@ private struct StudioWorkspace: View {
             }.frame(maxHeight: review.presentation == nil ? 300 : 248)
             Divider()
             HStack {
-                if review.authorizesReviewerReplacement || review.chatDestructive || review.forceStop {
+                if review.requiresExplicitConfirmation {
                     Button(review.authorizesReviewerReplacement ? "Wait" : "Cancel") { model.cancelConfirmation() }.keyboardShortcut(.defaultAction)
                         .onExitCommand { model.cancelConfirmation() }.desktopAction(.secondary)
                 } else {

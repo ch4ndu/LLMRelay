@@ -201,7 +201,9 @@ pub(crate) fn offer(db: &Connection, bundles: &BundleSet, v: &Value) -> Result<O
         return Ok(None);
     }
     let attempt = v["attempt_id"].as_str().context("Missing review attempt")?;
-    if !progression::has_capacity(db, attempt, 1)? {
+    if crate::delivery::round::require(db, attempt).is_err()
+        || !progression::has_capacity(db, attempt, 1)?
+    {
         return Ok(None);
     }
     let row: Option<(Offer, String, String)> = db.query_row(
@@ -343,6 +345,7 @@ pub(crate) fn reserve(
 ) -> Result<String> {
     let failed = &offer.failed_request_id;
     let old = frozen_request(db, failed)?;
+    crate::delivery::round::require(db, &old.attempt_id)?;
     ensure!(
         !db.query_row(
             "SELECT EXISTS(SELECT 1 FROM trip_recheck_lineage WHERE operation_id=?1)",

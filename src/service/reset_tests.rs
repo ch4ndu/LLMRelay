@@ -501,6 +501,11 @@ fn workspace_switch_sealed_v3_allows_keep_and_reviewed_delete_but_no_reopen() ->
     sealed_offline_workspace(3)
 }
 
+#[test]
+fn workspace_switch_sealed_v4_allows_keep_and_reviewed_delete_but_no_reopen() -> Result<()> {
+    sealed_offline_workspace(4)
+}
+
 fn sealed_offline_workspace(version: u8) -> Result<()> {
     use super::reset::Action;
     let (home, paths, next) = folders()?;
@@ -805,7 +810,7 @@ fn workspace_switch_foreign_writer_holds_empty_target_until_complete() -> Result
         |confirm: Option<&str>| switch_workspace_in(&home, &current, &paths.root, false, confirm);
     let file = shutdown::directory(&home).join("default.json");
     let mut record: serde_json::Value = serde_json::from_slice(&fs::read(&file)?)?;
-    assert_eq!(record["version"], 4);
+    assert_eq!(record["version"], 5);
     assert_eq!(selected["version"], 1);
     assert!(record.get("required_close_version").is_none());
     record["phase"] = json!("restarting");
@@ -813,7 +818,7 @@ fn workspace_switch_foreign_writer_holds_empty_target_until_complete() -> Result
     crate::config::atomic_write_mode(&file, &serde_json::to_vec(&record)?, Some(0o600))?;
     assert!(run(Action::Recover, None, None).is_err());
     record["required_close_version"] = json!(shutdown::CLOSE_VERSION);
-    for foreign in [1, 2, 3, 5] {
+    for foreign in [1, 2, 3, 4, 6] {
         record["version"] = json!(foreign);
         crate::config::atomic_write_mode(&file, &serde_json::to_vec(&record)?, Some(0o600))?;
         assert!(run(Action::Recover, None, None).is_err());
@@ -843,7 +848,7 @@ fn workspace_switch_foreign_writer_holds_empty_target_until_complete() -> Result
         .as_object_mut()
         .unwrap()
         .remove("required_close_version");
-    for prior in [1, 2, 3] {
+    for prior in [1, 2, 3, 4] {
         record["version"] = json!(prior);
         crate::config::atomic_write_mode(&file, &serde_json::to_vec(&record)?, Some(0o600))?;
         assert!(run(Action::Retry, Some(id), selected["confirmation"].as_str()).is_err());
@@ -1011,7 +1016,7 @@ fn workspace_switch_fresh_delete_needs_distinct_consent_and_keeps_foreign_conten
     let menu = reset::journal_directory(&home, &paths);
     create_owned_directories(&home, &menu)?;
     let identity = json!({"instanceKey":paths.root_key(),"incarnation":"fixture"});
-    let forms = serde_json::to_vec(&json!({"journalGeneration":4,"formsVersion":4,"records":[{
+    let forms = serde_json::to_vec(&json!({"journalGeneration":5,"formsVersion":5,"records":[{
         "id":uuid::Uuid::new_v4(), "stamp":uuid::Uuid::new_v4(),
         "scope":{"identity":identity,"kind":"ticket","projectID":"p","repository":"repo",
             "path":"/fixture","baseRevision":"base","projectVersion":1,"taskID":"",
@@ -1023,7 +1028,7 @@ fn workspace_switch_fresh_delete_needs_distinct_consent_and_keeps_foreign_conten
     let payload = serde_json::to_vec(&json!({"body":request["body"],"incarnation":"fixture",
         "method":"POST","path":request["path"]}))?;
     let pending = serde_json::to_vec(&json!({
-        "journalGeneration":4,
+        "journalGeneration":5,
         "mutationID":uuid::Uuid::new_v4(),"identity":identity,"revision":"1","projectID":"p","taskID":"",
         "operationID":"op","title":"create","detail":"","request":request,
         "requestHash":base64::engine::general_purpose::STANDARD.encode(Sha256::digest(payload))
@@ -1043,7 +1048,7 @@ fn workspace_switch_fresh_delete_needs_distinct_consent_and_keeps_foreign_conten
         let mut value: serde_json::Value = serde_json::from_slice(bytes)?;
         let mut legacy = proof.clone();
         legacy.schema = Some(1);
-        for generation in [2, 3] {
+        for generation in [2, 3, 4] {
             let mut prior = proof.clone();
             prior.schema = Some(generation);
             let mut older = value.clone();
@@ -1072,10 +1077,28 @@ fn workspace_switch_fresh_delete_needs_distinct_consent_and_keeps_foreign_conten
         assert!(!owned(&value, &proof)?);
     }
     let mut journal: serde_json::Value = serde_json::from_slice(&pending)?;
+    let owns_pending = |journal: &mut serde_json::Value, generation: u32| -> Result<bool> {
+        let mut evidence = proof.clone();
+        evidence.schema = Some(generation);
+        journal["journalGeneration"] = json!(generation);
+        let payload = serde_json::to_vec(&json!({
+            "body":journal["request"]["body"],"incarnation":"fixture",
+            "method":"POST","path":journal["request"]["path"]
+        }))?;
+        journal["requestHash"] =
+            json!(base64::engine::general_purpose::STANDARD.encode(Sha256::digest(payload)));
+        Ok(ownership::desktop_owned(
+            "pending.json",
+            &serde_json::to_vec(journal)?,
+            &paths.root_key(),
+            &evidence,
+        ))
+    };
     for kind in [
         "replace_reviewer",
         "start_task",
         "withdraw_start",
+        "approve_workspace_setup",
         "end_task",
         "retry_end_task",
         "redirect_dependency",
@@ -1090,8 +1113,50 @@ fn workspace_switch_fresh_delete_needs_distinct_consent_and_keeps_foreign_conten
                 "kind":kind,"operation_id":operation,"expected_version":1,"title":"Personal",
                 "project_id":"p","project_review":{"version":1,"display_name":"Project",
                     "repository_path":"/project","repository_identity":"repo"},
-                "path":null,"keyboard_requested":false,"allow_limited":true
+                "path":null
             }});
+            for (consent, owner) in [
+                (
+                    json!({"keyboard_requested":false,"allow_limited":true}),
+                    Some(4),
+                ),
+                (
+                    json!({"keyboard_requested":true,"allow_limited":true}),
+                    Some(4),
+                ),
+                (json!({"text_only":true,"allow_limited":true}), Some(5)),
+                (json!({"allow_limited":true}), None),
+                (
+                    json!({"keyboard_requested":false,"text_only":true,"allow_limited":true}),
+                    None,
+                ),
+                (
+                    json!({"keyboard_requested":null,"allow_limited":true}),
+                    None,
+                ),
+                (json!({"text_only":false,"allow_limited":true}), None),
+                (json!({"keyboard_requested":false}), None),
+                (json!({"text_only":true}), None),
+                (
+                    json!({"keyboard_requested":true,"allow_limited":false}),
+                    None,
+                ),
+                (json!({"text_only":true,"allow_limited":false}), None),
+            ] {
+                let mut candidate = journal.clone();
+                candidate["request"]["body"]
+                    .as_object_mut()
+                    .unwrap()
+                    .extend(consent.as_object().unwrap().clone());
+                for generation in [2, 3, 4, 5] {
+                    assert_eq!(
+                        owns_pending(&mut candidate, generation)?,
+                        owner == Some(generation),
+                        "Chat Open {consent} in generation {generation}"
+                    );
+                }
+            }
+            continue;
         } else if kind == "delete_idea" {
             let operation = uuid::Uuid::new_v4();
             journal["operationID"] = json!(operation);
@@ -1107,6 +1172,11 @@ fn workspace_switch_fresh_delete_needs_distinct_consent_and_keeps_foreign_conten
             }});
             let body = &mut journal["request"]["body"];
             match kind {
+                "approve_workspace_setup" => {
+                    body["review_key"] = json!("a".repeat(64));
+                    body["files"] = json!([]);
+                    body["commands"] = json!([]);
+                }
                 "end_task" | "retry_end_task" => {
                     body["review_key"] = json!("a".repeat(64));
                     if kind == "end_task" {
@@ -1122,24 +1192,12 @@ fn workspace_switch_fresh_delete_needs_distinct_consent_and_keeps_foreign_conten
                 _ => {}
             }
         }
-        let payload = serde_json::to_vec(&json!({
-            "body":journal["request"]["body"],"incarnation":"fixture",
-            "method":"POST","path":journal["request"]["path"]
-        }))?;
-        journal["requestHash"] =
-            json!(base64::engine::general_purpose::STANDARD.encode(Sha256::digest(payload)));
-        for generation in [2, 3, 4] {
-            let mut evidence = proof.clone();
-            evidence.schema = Some(generation);
-            journal["journalGeneration"] = json!(generation);
+        for generation in [2, 3, 4, 5] {
             assert_eq!(
-                ownership::desktop_owned(
-                    "pending.json",
-                    &serde_json::to_vec(&journal)?,
-                    &paths.root_key(),
-                    &evidence,
-                ),
-                generation == 4 || (kind == "replace_reviewer" && generation == 3)
+                owns_pending(&mut journal, generation)?,
+                generation == 5
+                    || (generation == 4 && kind != "approve_workspace_setup")
+                    || (kind == "replace_reviewer" && generation == 3)
             );
         }
     }
@@ -1243,11 +1301,11 @@ fn workspace_switch_journal_cleanup_resumes_only_its_own_unlink() -> Result<()> 
     let pending = menu.join("pending.json");
     let forms = menu.join("forms.json");
     let receipt = serde_json::to_vec(&json!({
-        "journalGeneration":4,
+        "journalGeneration":5,
         "mutationID":uuid::Uuid::new_v4(), "identity":{"instanceKey":paths.root_key(),"incarnation":"first"},
         "revision":"1", "projectID":"p", "taskID":"", "operationID":"inspect", "title":"Saved", "detail":""
     }))?;
-    let foreign = serde_json::to_vec(&json!({"journalGeneration":4,"formsVersion":4,"records":[{
+    let foreign = serde_json::to_vec(&json!({"journalGeneration":5,"formsVersion":5,"records":[{
         "id":uuid::Uuid::new_v4(), "stamp":uuid::Uuid::new_v4(),
         "scope":{"identity":{"instanceKey":"0".repeat(64),"incarnation":"second"},
             "kind":"ticket","projectID":"p","repository":"repo","path":"/fixture","baseRevision":"",
@@ -1810,8 +1868,8 @@ fn workspace_switch_unhealthy_exit_and_missing_ownership_have_distinct_holds() -
     let verified = shutdown::verify(&home, &paths, &db, None, false)?;
     assert_eq!(verified, proof);
     let mut saved = ownership::load(&home, &paths, &verified)?;
-    assert_eq!(saved.version, 4);
-    assert_eq!(saved.evidence.schema, Some(4));
+    assert_eq!(saved.version, 5);
+    assert_eq!(saved.evidence.schema, Some(5));
     let file = shutdown::record(&home, &paths, "ownership.json")?;
     let mut damaged: serde_json::Value = serde_json::from_slice(&fs::read(&file)?)?;
     saved.version = 1;

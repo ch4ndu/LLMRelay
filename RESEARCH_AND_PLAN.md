@@ -20,8 +20,12 @@ The app runs independently of any project or global TRIP skill.
   live sessions. [Manager input](docs/TASKDECK_MANAGER.md) depends on the
   provider and session. Terminal input leaves explicit approvals in place.
 - The [project ledger](docs/TASKDECK_LEDGER_DELIVERY.md) shares findings
-  across tasks while keeping the Final Verifier independent. Accepting a
-  separate result and applying it to the project are distinct decisions.
+  across tasks while keeping the Final Verifier independent.
+- A separate task starts from a selected local branch and pins its starting
+  commit when reserved. Each changed review round adds a local commit on
+  the task branch. A user can accept work locally, authorize a push and PR,
+  authorize a later update and review the PR for merge. Each decision has
+  its own scope. Delivery and recovery depend on the observed result.
 
 Start with the [README](README.md) and [workflows](docs/WORKFLOWS.md).
 The [roadmap](docs/NEXT_MILESTONE_PLAN.md) tracks remaining verification

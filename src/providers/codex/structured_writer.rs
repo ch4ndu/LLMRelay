@@ -59,6 +59,7 @@ fn arguments(
             },
             &control,
             &scope.denied_roots,
+            &scope.worktree,
             Some(scope),
         )?,
         network_proxy(&role)?,
@@ -75,7 +76,7 @@ fn arguments(
         "allow_login_shell=false".into(),
         "agents.enabled=false".into(),
         "notify=[]".into(),
-        "shell_environment_policy.set={}".into(),
+        super::supervised_shell(),
         super::mcp_servers_override(disabled)?,
     ] {
         args.extend(["--config".into(), setting]);
@@ -347,6 +348,15 @@ impl Server {
     ) -> Result<()> {
         let writable = matches!(policy, LocalPolicy::Writer | LocalPolicy::OriginalWriter);
         let mut checks = vec![
+            (
+                "local-git",
+                json!([
+                    "/bin/sh",
+                    "-c",
+                    r#"set -u; test "$GIT_PROTOCOL_FROM_USER" = 0 && test -z "$GIT_ALLOW_PROTOCOL" && test "$GIT_NO_LAZY_FETCH" = 1 && test -z "${SSH_AUTH_SOCK-}" && test "$GIT_TERMINAL_PROMPT" = 0 && test "$GIT_OPTIONAL_LOCKS" = 0"#
+                ]),
+                true,
+            ),
             ("read", json!(["/bin/cat", cwd.join("source")]), true),
             (
                 "owned",
@@ -356,6 +366,11 @@ impl Server {
             (
                 "metadata",
                 json!(["/usr/bin/touch", cwd.join(".git/denied")]),
+                false,
+            ),
+            (
+                "common",
+                json!(["/usr/bin/touch", base.join("repository/.git/denied")]),
                 false,
             ),
             (
@@ -445,7 +460,7 @@ impl Server {
             ensure!(
                 result["exitCode"] == if allow { 0 } else { 1 }
                     && result["stdout"] == if id == "read" { "source" } else { "" },
-                "Unexpected native result for {id}"
+                "Unexpected native result for {id}. Check the Codex sandbox and run the profile check again."
             );
             if !allow && id != "control" {
                 ensure!(
@@ -459,6 +474,7 @@ impl Server {
         ensure!(
             cwd.join("owned").try_exists()? == writable
                 && !cwd.join(".git/denied").try_exists()?
+                && !base.join("repository/.git/denied").try_exists()?
                 && !cwd.join(".local/trip-explorer/denied").try_exists()?
                 && !base.join("outside").try_exists()?
         );
@@ -485,6 +501,7 @@ pub(super) async fn probe(
     fs::create_dir_all(worktree.join(".git"))?;
     fs::write(worktree.join("source"), "source")?;
     fs::create_dir(base.join("repository"))?;
+    fs::create_dir(base.join("repository/.git"))?;
     for name in ["repository/private", "service/private"] {
         fs::write(base.join(name), "protected")?;
     }
@@ -529,6 +546,7 @@ pub(super) async fn probe(
     } else {
         arguments(&scope, &socket, &Default::default(), channel)?
     };
+    super::require_git_policy(&args, &scope.worktree)?;
     let command = child_command(executable, &scope.worktree, &args);
     run_local_check(
         base,
@@ -569,6 +587,7 @@ async fn run_local_check(
     std::fs::create_dir(&tmp)?;
     let mut child = command
         .env_clear()
+        .envs(crate::providers::SUPERVISED_GIT_ENV)
         .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
         .env("HOME", &home)
         .env("CODEX_HOME", &home)
@@ -921,6 +940,12 @@ impl Role {
         };
         if decision["hookSpecificOutput"]["decision"]["behavior"] != "allow" {
             return Ok(tool_result(false, "Request declined. Do not retry."));
+        }
+        if !crate::permissions::local_task_script(cmd) {
+            return Ok(tool_result(
+                false,
+                "Task commands must stay local. Do not retry.",
+            ));
         }
         // Native escalation can discard the sandbox. This independent command
         // uses the original server profile, without any per-call overrides.
@@ -1279,6 +1304,16 @@ impl Role {
                             }
                         }
                         if kind == "commandExecution" {
+                            // A native start notification is not a permission request.
+                            // Stop the turn on a violation even if the command already started.
+                            if matches!(self.channel, Channel::Writer | Channel::Worker(_)) {
+                                ensure!(
+                                    item["command"]
+                                        .as_str()
+                                        .is_some_and(crate::permissions::local_task_script),
+                                    "Codex reported a command outside the local task policy"
+                                );
+                            }
                             payload["tool_input"] =
                                 json!({"command":item["command"],"cwd":item["cwd"]});
                         }
@@ -1525,6 +1560,7 @@ fn child_command(executable: &Path, cwd: &Path, arguments: &[String]) -> Command
         .current_dir(cwd)
         .args(arguments)
         .env_clear()
+        .envs(crate::providers::SUPERVISED_GIT_ENV)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -1555,6 +1591,7 @@ async fn run_channel(
     resume: Option<&str>,
     prompt: &str,
 ) -> Result<()> {
+    super::require_git_policy(arguments, &role.cwd)?;
     // The package may have changed since AgentPane prepared this launch or resume.
     let binary = executable.to_owned();
     tokio::task::spawn_blocking(move || require_structured_package(&binary, release.version()))

@@ -9,6 +9,7 @@ pub mod config;
 pub mod control;
 pub mod coordinator;
 pub mod database;
+mod delivery;
 pub mod diagnostics;
 pub mod domain;
 pub mod export;

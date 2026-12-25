@@ -986,6 +986,7 @@ fn accept(
         params![attempt,hash,v["workspace_id"].as_str(),manifest.original_base,manifest.candidate_head],|r| Ok((r.get(0)?,r.get(1)?)),
     ).optional()?;
     let root = artifacts.join("snapshots");
+    let copy_candidate = existing.is_none();
     let accepted = if let Some((id, raw)) = existing {
         if Path::new(&id).file_name().and_then(|n| n.to_str()) != Some(id.as_str())
             || serde_json::from_str::<Value>(&raw)? != json!(manifest)
@@ -1003,6 +1004,14 @@ fn accept(
             committed: false,
         });
         crate::snapshot::verify_saved(&manifest, hash, &source, Some(&path))?;
+        id
+    };
+    let (_, _, changed) = checked_source(tx, v, artifacts, saved_only)?;
+    if blocker(tx, attempt, false)?.is_some() {
+        bail!("Workspace ownership changed before acceptance.")
+    }
+    let owner = crate::workspace::branch::prepare_acceptance(tx, attempt)?;
+    if copy_candidate {
         if tx.execute(
             "INSERT INTO snapshots(id,attempt_id,kind,snapshot_base,manifest_hash,manifest_json,complete,
                created_at,original_base,candidate_head,source_role_generation_id,source_settings_revision,
@@ -1010,15 +1019,10 @@ fn accept(
              SELECT ?1,attempt_id,'accepted',snapshot_base,manifest_hash,manifest_json,complete,
                ?2,original_base,candidate_head,source_role_generation_id,source_settings_revision,
                workspace_id,workspace_hash FROM snapshots WHERE id=?3 AND attempt_id=?4 AND complete=1",
-            params![id,now,v["candidate"]["snapshot_id"].as_str(),attempt],
+            params![accepted,now,v["candidate"]["snapshot_id"].as_str(),attempt],
         )? != 1 {
             bail!("The saved candidate changed before acceptance.")
         }
-        id
-    };
-    let (_, _, changed) = checked_source(tx, v, artifacts, saved_only)?;
-    if blocker(tx, attempt, false)?.is_some() {
-        bail!("Workspace ownership changed before acceptance.")
     }
     tx.execute(
         "UPDATE attempts SET accepted_snapshot_id=?1,candidate_hash=?2,status='done',
@@ -1039,10 +1043,7 @@ fn accept(
         WHERE attempt_id=?2 AND status='running'",
         params![now, attempt],
     )?;
-    tx.execute(
-        "UPDATE claims SET state='complete',updated_at=?1 WHERE attempt_id=?2 AND state='running'",
-        params![now, attempt],
-    )?;
+    crate::workspace::branch::accept(tx, attempt, now, owner)?;
     let outcome = prospective_acceptance_outcome(v);
     Ok(json!({"accepted_snapshot_id":accepted,"live_drift":drift || changed,"outcome":outcome}))
 }
@@ -1178,6 +1179,17 @@ fn advance(
     let plan = &v["plan"];
     let review = &v["latest_review"];
     let hash = v["candidate"]["manifest_hash"].as_str();
+    if matches!(
+        gate,
+        "code_review" | "checks" | "final_review" | "manager_handoff" | "final_repair"
+    ) && crate::workspace::branch::managed(tx, attempt)?
+    {
+        let sealed:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM sealed_local_candidates WHERE attempt_id=?1 AND candidate_hash=?2)",
+            params![attempt,hash],|row|row.get(0))?;
+        if !sealed {
+            bail!("Finish the local review commit before continuing.")
+        }
+    }
     let phase = match (action, gate) {
         ("waive", "exploration" | "checks") => v["phase"].as_str().context("Missing phase")?,
         ("waive" | "review", "plan_review") => {

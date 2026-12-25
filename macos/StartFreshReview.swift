@@ -129,10 +129,10 @@ private extension FolderInventory {
             lines.append("\(work.active_tasks) active tasks · \(work.active_checks) active checks · \(work.active_sessions) sessions")
             lines.append("Open or unverified chats \(work.active_chats) · All chats (including closed) \(work.chats)")
             lines.append("Saved ideas \(work.saved_ideas) · Draft tasks \(work.draft_tasks) · Queued \(work.queued_tasks)")
-            lines.append("\(work.unapplied_results) results still to apply")
+            lines.append("Accepted results without a confirmed merge · \(work.unapplied_results)")
             if work.unresolved { lines.append("Some work still needs verification.") }
         } else {
-            lines.append("Saved ideas, tasks, checks, sessions, chats and unapplied results are unknown.")
+            lines.append("Counts are unknown for saved ideas, tasks, checks, sessions, chats and accepted results without a confirmed merge.")
         }
         let drafts = form_count.map { "\($0) unsent drafts on this Mac" } ?? "Unsent drafts on this Mac unknown"
         lines.append(drafts + (pending ? " · 1 unconfirmed request" : " · No unconfirmed request"))
@@ -435,7 +435,7 @@ private struct DeleteFolderReview: View {
                     Text(verbatim: report.command.create
                          ? receipt.source_inventory.impact(pending: receipt.pending)
                          : receipt.destination_inventory.impact(pending: receipt.destination_pending))
-                    Text("This can remove saved ideas, draft tasks, unsent local drafts, unapplied results, chat recordings, old chat text and task worktree registrations. Deleting a saved request cannot undo work already sent.")
+                    Text("This can remove saved ideas, draft tasks, unsent local drafts, accepted results without a confirmed merge, chat recordings, old chat text and task worktree registrations. Deleting a saved request cannot undo work already sent.")
                     if let block = report.deleteBlock { Text(verbatim: block).foregroundColor(.orange) }
                     InventoryListing(title: "Selected for deletion", listing: deletion.targets, sizes: true)
                     Group {

@@ -1,0 +1,136 @@
+import SwiftUI
+
+extension J {
+    func delivery(for target: J) -> J {
+        guard target.deliveryTargetValid else { return .null }
+        return self["deliveries"].items.first {
+            $0["target"]["task_id"] == target["task_id"] && $0["target"].sameDeliveryTarget(target)
+        } ?? .null
+    }
+
+    var acceptedDeliveryTarget: J {
+        let attempt = self["active_attempt"]
+        guard isolatedTask, self["lifecycle"] == "done", attempt["status"] == "done",
+              attempt["human_acceptance_at"].present, attempt["accepted_snapshot_id"].present else { return .null }
+        return ["project_id": self["project_id"], "task_id": self["id"], "attempt_id": attempt["id"],
+                "snapshot_id": attempt["accepted_snapshot_id"], "candidate_hash": attempt["candidate_hash"]]
+    }
+
+    var deliveryLabel: String {
+        switch self["state"].text {
+        case "local": return "Local result"
+        case "ready": return "Ready for pull request review"
+        case "blocked": return "Pull request unavailable"
+        case "pushing": return "Push in progress"
+        case "pushed": return "Branch published · PR not confirmed"
+        case "creating": return "Opening pull request"
+        case "open": return "Pull request open"
+        case "updating": return "Updating pull request"
+        case "closed": return "Pull request closed without merge"
+        case "merging": return "Merge in progress"
+        case "queued": return "Merge queued · Not confirmed"
+        case "merged": return "Merge confirmed"
+        case "interrupted", "failed", "conflict": return desktopWords(self["state"].text) + " · Check the PR outcome before continuing"
+        case "rework": return "Changes requested locally · PR unchanged"
+        default: return "Delivery status unknown"
+        }
+    }
+
+    var deliveryStatusLines: [String] {
+        var lines = [deliveryLabel]
+        if self["commit"].present { lines.append("Verified local commit · " + self["commit"].text) }
+        if self["merged_commit"].present { lines.append("Merged revision · " + self["merged_commit"].text) }
+        if self["operation_id"].present { lines.append("Last request · " + self["operation_id"].text) }
+        if self["state"].oneOf("failed", "interrupted", "creating"), self["remote_head"].present,
+           self["remote_head"] == self["head"], self["pr_number"].isNull {
+            lines.append("The remote branch matches this revision. A pull request is still unconfirmed.")
+        }
+        if self["reason"].present { lines.append(self["reason"].text) }
+        return lines
+    }
+}
+
+extension SavedMutation {
+    var inspectionDetail: String {
+        if request?.historicalDelivery == true {
+            return "Earlier copy request. Inspect the original files and task. The request cannot be resent."
+        }
+        return detail
+    }
+
+    var deliveryInspectionTarget: J? {
+        if let deliveryScope { return deliveryScope["target"] }
+        guard let request, request.historicalDelivery, var fields = request.body?["target"].fields else { return nil }
+        fields["index"] = nil
+        return .object(fields)
+    }
+
+    func deliveryStatus(in state: J, preview: J?) -> String {
+        guard let target = deliveryInspectionTarget else { return "Review this request in its original workspace." }
+        let current: J
+        if let preview, preview["operation_id"].present { current = preview }
+        else { current = state.delivery(for: target) }
+        if let deliveryScope, deliveryScope["action"] == "cancel" {
+            guard let prior = deliveryScope.fields["prior"], prior.deliveryUUID,
+                  current["target"].sameDeliveryTarget(target), current["operation_id"] == prior,
+                  current.matches(state.delivery(for: target), "operation_id", "state") else {
+                return "Stop request unconfirmed. Check the original operation in Changes. Nothing was resent."
+            }
+            return (["Original operation · " + prior.text, "Its status does not confirm the stop request. Nothing was resent."] +
+                    current.deliveryStatusLines).joined(separator: "\n")
+        }
+        guard current["operation_id"].text == operationID, current["target"].sameDeliveryTarget(target),
+              current.matches(state.delivery(for: target), "operation_id", "state") else {
+            return "The service has not confirmed this request ID. Inspect the original task before removing the local record. Nothing was resent."
+        }
+        return (["The operation ID matches this saved result. Nothing was resent."] + current.deliveryStatusLines)
+            .joined(separator: "\n")
+    }
+}
+
+@MainActor
+struct DeliveryStatus: View {
+    @ObservedObject var model: DesktopModel
+    let task: J
+    var attemptID: String?
+    var snapshotID: String?
+
+    private func includes(_ source: J) -> Bool {
+        if let attemptID, !source["attempt_id"].matchesIdentifier(.string(attemptID)) { return false }
+        if let snapshotID, !source["snapshot_id"].matchesIdentifier(.string(snapshotID)) { return false }
+        return true
+    }
+
+    var body: some View {
+        let target = task.acceptedDeliveryTarget
+        if target.deliveryTargetValid && includes(target) {
+            let record = model.state.delivery(for: target)
+            if model.readOnly || model.state.fields["deliveries"] == nil {
+                Text("Delivery status unavailable. Refresh before making changes.").font(.callout)
+            } else if record.isNull {
+                Text("Accepted locally · No publication status recorded").font(.callout)
+            } else {
+                Text(verbatim: record.deliveryStatusLines.joined(separator: "\n"))
+                    .font(.callout).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        if !model.readOnly {
+            let earlier = model.state["deliveries"].items.filter { row in
+                let source = row["target"]
+                return source["task_id"].matchesIdentifier(task["id"]) && source["project_id"].matchesIdentifier(task["project_id"]) &&
+                    !source.sameDeliveryTarget(target) && includes(source)
+            }
+            if !earlier.isEmpty {
+                StudioDisclosure("Earlier results · \(earlier.count)") {
+                    ForEach(earlier.indices, id: \.self) { index in
+                        let record = earlier[index]
+                        let source = record["target"]
+                        Text(verbatim: "Attempt · " + source["attempt_id"].text + "\nSnapshot · " + source["snapshot_id"].text)
+                        Text(verbatim: record.deliveryStatusLines.joined(separator: "\n"))
+                            .font(.callout).textSelection(.enabled)
+                    }
+                }
+            }
+        }
+    }
+}

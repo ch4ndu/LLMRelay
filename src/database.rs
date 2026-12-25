@@ -339,6 +339,7 @@ pub fn backup(paths: &InstancePaths, configured: Option<&Path>) -> Result<serde_
     let _lock = InstanceLock::acquire(paths)?;
     recover_interrupted_restore_locked(paths)?;
     let destination = backup_root(paths, configured)?;
+    crate::delivery::reconcile::require_settled(paths)?;
     validate_live_database_family(paths)?;
     validate_backup_destination(paths, &destination)?;
     let source_instance = backup_source_instance(paths)?;
@@ -381,6 +382,8 @@ pub(crate) fn backup_online(
 ) -> Result<PublishedBackup> {
     control.check()?;
     validate_online_backup_destination(paths, &lock, destination)?;
+    let _delivery = crate::snapshot::comparison::delivery::acquire(&paths.artifacts)?;
+    crate::delivery::reconcile::require_settled(paths)?;
     validate_live_database_family(paths)?;
     let source_instance = backup_source_instance(paths)?;
     let source = Store::open_current_readonly(&paths.database)?;
@@ -421,6 +424,7 @@ fn copy_backup_locked(
     control: Option<&OnlineBackupControl>,
 ) -> Result<CopiedBackup> {
     crate::chat::require_closed(source)?;
+    crate::workspace::setup::require_settled(source)?;
     let operation_id = uuid::Uuid::new_v4().to_string();
     let staging = destination.join(format!(".{operation_id}.staging"));
     let published = destination.join(format!(
@@ -618,6 +622,7 @@ pub fn restore(paths: &InstancePaths, backup: &Path) -> Result<serde_json::Value
     crate::store::reject_incompatible_header(&paths.database)?;
     paths.create()?;
     let _lock = InstanceLock::acquire(paths)?;
+    crate::delivery::reconcile::require_settled(paths)?;
     if let Some(previous) = read_journal(paths)? {
         if previous.phase == RestorePhase::Verified {
             return resume_verified_restore(paths, backup, previous);
@@ -763,6 +768,8 @@ pub fn release_hold(paths: &InstancePaths) -> Result<serde_json::Value> {
     let hold = store
         .restore_hold()?
         .ok_or_else(|| anyhow!("restore journal exists but its durable hold is missing"))?;
+    crate::delivery::reconcile::startup(&store, paths)?;
+    crate::delivery::reconcile::require_settled(paths)?;
     if hold["operation_id"].as_str() != Some(journal.operation_id.as_str()) {
         bail!("restore hold does not match the current restore journal")
     }
@@ -1850,7 +1857,7 @@ pub(crate) fn backup_matches_source(bytes: &[u8], source: &str, size: u64) -> Re
     Ok(manifest.schema == MANIFEST_SCHEMA
         && matches!(
             manifest.sqlite_schema_version,
-            1..=3 | CURRENT_SCHEMA_VERSION
+            1..=4 | CURRENT_SCHEMA_VERSION
         )
         && manifest.source_instance.as_deref() == Some(source)
         && manifest.database_file == "database.sqlite3"
@@ -2622,7 +2629,7 @@ fn existing_capacity_ancestor(path: &Path) -> Result<PathBuf> {
         .context("capacity path has no existing ancestor")
 }
 
-fn available_capacity(path: &Path) -> Result<u64> {
+pub(crate) fn available_capacity(path: &Path) -> Result<u64> {
     #[cfg(test)]
     if TEST_NO_CAPACITY.with(|armed| armed.replace(false)) {
         return Ok(0);

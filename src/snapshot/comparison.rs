@@ -25,23 +25,24 @@ mod patch;
 #[cfg(test)]
 mod tests;
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Request {
     #[serde(skip_serializing_if = "Option::is_none")]
-    project_id: Option<String>,
-    task_id: String,
-    attempt_id: String,
-    snapshot_id: String,
-    candidate_hash: String,
-    index: Option<usize>,
+    pub(crate) project_id: Option<String>,
+    pub(crate) task_id: String,
+    pub(crate) attempt_id: String,
+    pub(crate) snapshot_id: String,
+    pub(crate) candidate_hash: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) index: Option<usize>,
 }
 
 // Single agent keeps its candidate on acceptance. TRIP freezes a separate
 // accepted snapshot and older TRIP attempts have no workflow_run_bindings row.
 // ?5 requires the additional acceptance and isolation checks for both exports.
 macro_rules! inventory_sql {
-    () => {
+    (bound) => {
         "
     SELECT s.manifest_json, p.repository_identity, a.base_revision,
            b.id AS baseline_id, b.manifest_hash, b.manifest_json,
@@ -60,13 +61,27 @@ macro_rules! inventory_sql {
        AND b.attempt_id IN (SELECT id FROM attempts WHERE task_id=t.id)
     WHERE t.id=?1 AND a.id=?2 AND s.id=?3 AND s.manifest_hash=?4 AND s.complete=1
       AND s.original_base=a.base_revision
+      AND NOT EXISTS (
+          SELECT 1 FROM task_workspace_plans q WHERE q.task_id=t.id AND (
+              q.reserved_base IS NOT a.base_revision OR
+              ((json_array_length(q.review_json,'$.copies')>0 OR json_array_length(q.review_json,'$.commands')>0)
+               AND NOT EXISTS (
+                   SELECT 1 FROM workspace_setup_runs setup WHERE setup.workspace_id=w.id AND setup.state='ready'
+                     AND NOT EXISTS (
+                         SELECT 1 FROM json_each(setup.inventory_json,'$.files') f
+                         JOIN json_each(s.manifest_json,'$.entries') entry
+                           ON json_extract(entry.value,'$.path')=json_extract(f.value,'$.path') COLLATE NOCASE
+                           OR json_extract(entry.value,'$.hash')=json_extract(f.value,'$.digest'))))))
       AND (?6 IS NULL OR p.id=?6)
       AND (?5=0 OR (
           t.lifecycle='done' AND a.status='done' AND a.human_acceptance_at IS NOT NULL
           AND a.accepted_snapshot_id=s.id AND w.base_revision=a.base_revision
           AND COALESCE(sel.workspace_mode,'isolated_worktree')='isolated_worktree'
           AND (sel.family IS NULL OR sel.family=COALESCE(run.family,'trip'))
-          AND COALESCE(run.family,'trip') IN ('trip','single_agent')))
+          AND COALESCE(run.family,'trip') IN ('trip','single_agent')))"
+    };
+    () => {
+        concat!(inventory_sql!(bound),"
       AND a.id=(SELECT id FROM attempts WHERE task_id=t.id ORDER BY created_at DESC,rowid DESC LIMIT 1)
       AND COALESCE(sel.workspace_mode,'isolated_worktree')=COALESCE(json_extract(w.policy_json,'$.workspace_mode'),'isolated_worktree')
       AND ((sel.workspace_mode='main_checkout' AND b.id IS NOT NULL)
@@ -81,11 +96,45 @@ macro_rules! inventory_sql {
                           ORDER BY created_at DESC,rowid DESC LIMIT 1))
           WHEN a.accepted_snapshot_id IS NOT NULL THEN
               s.kind='accepted' AND s.id=a.accepted_snapshot_id
-          ELSE s.kind='candidate' END"
+          ELSE s.kind='candidate' END")
     };
 }
 
 const CURRENT: &str = concat!(inventory_sql!(), " AND s.manifest_hash=a.candidate_hash");
+
+pub(crate) fn accepted_manifest(db: &Connection, target: &Request) -> Result<SnapshotManifest> {
+    let (raw, repository): (String, String) = db
+        .query_row(
+            CURRENT,
+            params![
+                target.task_id,
+                target.attempt_id,
+                target.snapshot_id,
+                target.candidate_hash,
+                true,
+                target.project_id
+            ],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .context("Review the current accepted result for this workflow.")?;
+    manifest(
+        &target.snapshot_id,
+        &raw,
+        &target.candidate_hash,
+        &repository,
+    )
+}
+
+// Historical rounds are inspectable even after a repair or a child handoff.
+// They never supply the latest-result authority used by export or delivery.
+const LOCAL_ROUND: &str = concat!(inventory_sql!(bound),"
+  AND ?5=0 AND s.kind='candidate' AND s.workspace_hash=s.manifest_hash
+  AND s.snapshot_base=s.candidate_head AND w.base_revision=a.base_revision
+  AND EXISTS(SELECT 1 FROM local_review_rounds r
+      JOIN task_branch_owners o ON o.attempt_id=r.attempt_id AND o.task_id=t.id AND o.workspace_id=w.id
+      JOIN freeze_intents f ON f.id=r.freeze_id AND f.state='complete' AND f.result_snapshot_id=s.id
+      WHERE r.attempt_id=a.id AND r.snapshot_id=s.id AND r.candidate_hash=s.manifest_hash
+        AND r.changed=1 AND r.commit_oid=s.candidate_head)");
 
 // Only inspection may recover a cleared pointer. The selected snapshot row
 // supplies both the id and hash checked against the request in inventory_sql.
@@ -329,8 +378,14 @@ impl LessonInventory {
 
 fn manifest(id: &str, raw: &str, hash: &str, repository: &str) -> Result<SnapshotManifest> {
     let saved: SnapshotManifest = serde_json::from_str(raw)?;
+    let total = saved.entries.iter().try_fold(0u64, |sum, entry| {
+        sum.checked_add(entry.bytes)
+            .filter(|_| entry.bytes <= super::FILE_LIMIT)
+    });
     ensure!(
         uuid::Uuid::parse_str(id)?.to_string() == id
+            && total == Some(saved.total_bytes)
+            && saved.total_bytes <= super::SNAPSHOT_LIMIT
             && saved.schema == 2
             && saved.repository_identity == repository
             && crate::store::json_hash(&saved)? == hash
@@ -367,6 +422,21 @@ fn previous_review(
     repository: &str,
     include_files: bool,
 ) -> Result<Option<PreviousReview>> {
+    if let Some(review)=db.query_row(
+        "SELECT s.id,s.manifest_hash,s.original_base,CASE WHEN ?4 THEN s.manifest_json ELSE '' END
+         FROM local_review_rounds current JOIN task_branch_owners o ON o.attempt_id=current.attempt_id
+         JOIN local_review_rounds prior ON prior.commit_oid=current.parent AND prior.changed=1
+         JOIN task_branch_owners previous ON previous.attempt_id=prior.attempt_id AND previous.task_id=o.task_id
+         JOIN snapshots s ON s.id=prior.snapshot_id AND s.attempt_id=prior.attempt_id AND s.complete=1
+            AND s.workspace_id=previous.workspace_id AND s.manifest_hash=prior.candidate_hash
+            AND s.workspace_hash=s.manifest_hash AND s.candidate_head=prior.commit_oid
+         JOIN workspaces w ON w.id=s.workspace_id AND w.repository_identity=?3
+         WHERE current.attempt_id=?1 AND o.task_id=?2 AND current.candidate_hash=?5 AND current.changed=1
+           AND prior.rowid<current.rowid ORDER BY prior.rowid DESC LIMIT 1",
+        params![request.attempt_id,request.task_id,repository,include_files,request.candidate_hash],
+        |r|Ok(PreviousReview{id:r.get(0)?,hash:r.get(1)?,base:r.get(2)?,raw:r.get(3)?})).optional()?{
+        return Ok(Some(review));
+    }
     Ok(db.query_row(
         "WITH RECURSIVE lineage(id) AS (
              SELECT id FROM attempts WHERE id=?1 AND task_id=?2
@@ -432,7 +502,13 @@ pub(crate) fn read(store: &Store, artifacts: &Path, request: Request, view: View
         export,
         request.project_id
     ];
-    let comparison = (view == View::Comparison).then(comparison_sql);
+    let historical = matches!(view, View::Comparison | View::SinceReview(_))
+        && crate::workspace::branch::managed(&*store.lock()?, &request.attempt_id)?;
+    let comparison = if historical {
+        Some(format!("{CURRENT} UNION ALL {LOCAL_ROUND}"))
+    } else {
+        (view == View::Comparison).then(comparison_sql)
+    };
     let sql = comparison.as_deref().unwrap_or(CURRENT);
     let (raw, repository, base, original, policy, workspace_id, active_hash, workspace_policy) =
         store.lock()?.query_row(sql, args, |row| {
@@ -459,6 +535,9 @@ pub(crate) fn read(store: &Store, artifacts: &Path, request: Request, view: View
     )?;
     ensure!(candidate.original_base == base, "Incorrect attempt base");
     let mut response = serde_json::to_value(&request)?;
+    if !export {
+        response["index"] = json!(request.index);
+    }
     response["baseline"] = json!(original.as_ref().map_or(&base, |(id, _, _)| id));
     let previous = match &view {
         View::SinceReview(id) => {
@@ -468,7 +547,7 @@ pub(crate) fn read(store: &Store, artifacts: &Path, request: Request, view: View
             response["baseline"] = json!(id);
             Some(review)
         }
-        View::Comparison if request.index.is_none() && active_hash.is_some() => {
+        View::Comparison if request.index.is_none() && (active_hash.is_some() || historical) => {
             if let Some(review) = previous_review(&*store.lock()?, &request, &repository, false)? {
                 response["review_snapshot_id"] = json!(review.id);
             }
@@ -477,6 +556,7 @@ pub(crate) fn read(store: &Store, artifacts: &Path, request: Request, view: View
         _ => None,
     };
     let mut files = Vec::new();
+    let mut list_bytes = 0usize;
     let mut patch = patch::Patch::default();
     let mut visit = |changes: &mut [Change<'_>]| -> Result<()> {
         if view == View::Comparison {
@@ -495,6 +575,13 @@ pub(crate) fn read(store: &Store, artifacts: &Path, request: Request, view: View
                 response["file"] = file;
                 response["content"] = serde_json::to_value(content)?;
             } else {
+                list_bytes = list_bytes
+                    .checked_add(serde_json::to_vec(&file)?.len() + 1)
+                    .context("Comparison size overflow")?;
+                ensure!(
+                    list_bytes <= 15 * 1024 * 1024,
+                    "Comparison exceeds the desktop reply limit"
+                );
                 files.push(file);
             }
         }
@@ -544,6 +631,10 @@ pub(crate) fn read(store: &Store, artifacts: &Path, request: Request, view: View
     } else if !export {
         response["files"] = Value::Array(files);
     }
+    ensure!(
+        serde_json::to_vec(&response)?.len() <= 16 * 1024 * 1024 - 4096,
+        "Comparison exceeds the desktop reply limit"
+    );
     // The store lock is released during filesystem and Git reads.
     let db = store.lock()?;
     ensure!(
@@ -590,12 +681,16 @@ fn accepted_files(
         "Invalid saved copy bounds"
     );
     let mut entries = Vec::new();
-    let mut bytes = 0;
-    let mut metadata = 0;
+    let mut bytes = 0u64;
+    let mut metadata = 0usize;
     for entry in &candidate.entries[start..] {
         ensure!(entry.bytes <= super::FILE_LIMIT, "Invalid saved file size");
-        bytes += entry.bytes;
-        metadata += serde_json::to_vec(entry)?.len() + 16;
+        bytes = bytes
+            .checked_add(entry.bytes)
+            .context("Saved copy size overflow")?;
+        metadata = metadata
+            .checked_add(serde_json::to_vec(entry)?.len() + 16)
+            .context("Saved metadata size overflow")?;
         if bytes > super::FILE_LIMIT || metadata > 512 * 1024 {
             ensure!(!entries.is_empty(), "Saved path is too long");
             break;
@@ -679,7 +774,7 @@ enum Before<'a> {
     Git {
         mode: u32,
         size: u64,
-        bytes: Vec<u8>,
+        bytes: Option<Vec<u8>>,
     },
 }
 
@@ -766,11 +861,17 @@ impl<'a> Change<'a> {
 
     fn content(&self, artifacts: &Path, id: &str) -> Result<Content> {
         if self.before_bytes.max(self.after_bytes) > TEXT_LIMIT {
+            if let Before::Saved(baseline, entry) = &self.before {
+                saved_bytes(artifacts, baseline, entry)?;
+            }
+            if let Some(entry) = self.after {
+                saved_bytes(artifacts, id, entry)?;
+            }
             return Ok(Content::TooLarge);
         }
         let before = match &self.before {
             Before::Missing => Vec::new(),
-            Before::Git { bytes, .. } => bytes.clone(),
+            Before::Git { bytes, .. } => bytes.clone().context("Missing original Git content")?,
             Before::Saved(baseline, entry) => saved_bytes(artifacts, baseline, entry)?,
         };
         let after = match self.after {
@@ -839,6 +940,46 @@ fn isolated_changes(
     candidate: &SnapshotManifest,
     index: Option<usize>,
     batch_bytes: u64,
+    visit: impl FnMut(&mut [Change<'_>]) -> Result<()>,
+) -> Result<()> {
+    isolated_changes_at(
+        candidate,
+        &candidate.original_base,
+        index,
+        batch_bytes,
+        visit,
+    )
+}
+
+pub(crate) fn require_review_bounds(candidate: &SnapshotManifest) -> Result<()> {
+    for commit in
+        std::collections::BTreeSet::from([&candidate.original_base, &candidate.candidate_head])
+    {
+        let mut count = 0usize;
+        let mut bytes = 0u64;
+        isolated_changes_at(candidate, commit, None, super::SNAPSHOT_LIMIT, |changes| {
+            count = count
+                .checked_add(changes.len())
+                .context("Change count overflow")?;
+            ensure!(count <= super::REVIEW_PATH_LIMIT,
+                "Split this change before review. Each round and the full task can change up to 256 paths.");
+            for change in changes {
+                let size = change.before_bytes.max(change.after_bytes);
+                bytes = bytes.checked_add(size).context("Review size overflow")?;
+                ensure!(size <= super::FILE_LIMIT && bytes <= super::SNAPSHOT_LIMIT,
+                    "Split this change before review. Changes must fit 10 MiB per path and 100 MiB total.");
+            }
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+fn isolated_changes_at(
+    candidate: &SnapshotManifest,
+    commit: &str,
+    index: Option<usize>,
+    batch_bytes: u64,
     mut visit: impl FnMut(&mut [Change<'_>]) -> Result<()>,
 ) -> Result<()> {
     // Address the registered Git directory directly. No status, HEAD, index,
@@ -849,7 +990,6 @@ fn isolated_changes(
             .strip_prefix("git:")
             .context("Missing Git identity")?,
     );
-    let commit = &candidate.original_base;
     ensure!(
         common.is_absolute()
             && common.canonicalize()? == common
@@ -878,16 +1018,17 @@ fn isolated_changes(
     while start < entries.len() {
         let mut objects = Vec::new();
         let mut end = start;
-        let mut total = 0;
+        let mut total = 0u64;
         for entry in &entries[start..] {
             if let Some(blob) = tree.get(entry.path.as_str()) {
-                if (blob.size == size(entry) && super::expected_git_mode(entry) == blob.mode)
-                    || blob.size.max(size(entry)) <= TEXT_LIMIT
-                {
-                    if !objects.is_empty() && total + blob.size > batch_bytes {
+                if blob.size <= super::FILE_LIMIT {
+                    let next = total
+                        .checked_add(blob.size)
+                        .context("Git batch size overflow")?;
+                    if !objects.is_empty() && next > batch_bytes {
                         break;
                     }
-                    total += blob.size;
+                    total = next;
                     objects.push((blob.oid.as_str(), blob.path));
                 }
             }
@@ -932,7 +1073,7 @@ fn isolated_changes(
                 Before::Git {
                     mode: blob.mode,
                     size: blob.size,
-                    bytes: data.unwrap_or_default(),
+                    bytes: data,
                 }
             } else if entry.deleted {
                 continue;

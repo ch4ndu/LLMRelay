@@ -126,6 +126,7 @@ pub(crate) fn check_local_compatibility(
             let (status, output) = super::bounded_inspection(
                 std::process::Command::new(executable)
                     .env_clear()
+                    .envs(super::SUPERVISED_GIT_ENV)
                     .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
                     .env("HOME", &base)
                     .env("CODEX_HOME", &base)
@@ -393,6 +394,7 @@ pub(crate) fn prepare_with_bundles(
         permission_base,
         &canonical_control_socket,
         read_denials,
+        cwd,
         None,
     )?;
     let network_proxy = network_proxy(&canonical_role_socket)?;
@@ -543,6 +545,80 @@ struct NativeArguments<'a> {
 
 /// Every interactive Codex argument except the prompt, shared by TRIP roles
 /// and the Single agent writer so neither drifts from the reviewed floor.
+fn supervised_shell() -> String {
+    let settings = super::SUPERVISED_GIT_ENV.map(|(key, value)| format!("{key}=\"{value}\""));
+    format!("shell_environment_policy.set={{{}}}", settings.join(","))
+}
+
+fn supervised_shell_matches(arguments: &[String]) -> bool {
+    argument_pair_count(arguments, "--config", &supervised_shell()) == 1
+        && config_key_count(arguments, "shell_environment_policy") == 1
+        && argument_pair_count(arguments, "--config", "allow_login_shell=false") == 1
+        && config_key_count(arguments, "allow_login_shell") == 1
+}
+
+pub(super) fn require_git_policy(arguments: &[String], cwd: &Path) -> Result<()> {
+    let key = format!("permissions.{DENIED_READ_FLOOR_PROFILE}");
+    let settings = arguments
+        .windows(2)
+        .find(|pair| {
+            pair[0] == "--config" && pair[1].split_once('=').is_some_and(|(name, _)| name == key)
+        })
+        .context("Missing Codex task permissions. Run the project checks again.")?;
+    let config = settings[1]
+        .parse::<toml::Value>()
+        .context("Invalid Codex task permissions")?;
+    let profile = config
+        .get("permissions")
+        .and_then(|v| v.get(DENIED_READ_FLOOR_PROFILE))
+        .context("Missing Codex task profile")?;
+    let files = profile
+        .get("filesystem")
+        .and_then(toml::Value::as_table)
+        .context("Missing Codex filesystem protection")?;
+    let access = |key: &str| files.get(key).and_then(toml::Value::as_str);
+    let writable = match profile.get("extends").and_then(toml::Value::as_str) {
+        Some(":workspace") => true,
+        Some(":read-only") => false,
+        _ => bail!("Unrecognized Codex task permissions. Run the project checks again."),
+    };
+    let metadata = cwd.join(".git");
+    let mut directories = arguments.windows(2).filter(|pair| pair[0] == "--cd");
+    if directories
+        .next()
+        .is_some_and(|pair| Path::new(&pair[1]) != cwd)
+        || directories.next().is_some()
+    {
+        bail!("The Codex task folder changed. Check the workspace before continuing.")
+    }
+    if !supervised_shell_matches(arguments)
+        || config_key_count(arguments, "permissions") != 1
+        || config_key_count(arguments, "default_permissions") != 1
+        || argument_pair_count(
+            arguments,
+            "--config",
+            &format!("default_permissions=\"{DENIED_READ_FLOOR_PROFILE}\""),
+        ) != 1
+        || !files
+            .iter()
+            .all(|(path, permission)| match permission.as_str() {
+                Some("deny" | "read") => true,
+                Some("write") => writable && Path::new(path) == cwd,
+                _ => false,
+            })
+        || (writable
+            && (access(":tmpdir") != Some("read")
+                || access(":slash_tmp") != Some("read")
+                || !matches!(
+                    access(metadata.to_str().context("Invalid Git metadata path")?),
+                    Some("read" | "deny")
+                )))
+    {
+        bail!("The Codex task needs current Git and filesystem protection. Run the project checks again.")
+    }
+    Ok(())
+}
+
 fn native_arguments(spec: &NativeArguments<'_>) -> Result<Vec<String>> {
     let mut arguments = vec![
         "--strict-config".to_owned(),
@@ -556,6 +632,10 @@ fn native_arguments(spec: &NativeArguments<'_>) -> Result<Vec<String>> {
         spec.approval.to_owned(),
         "--config".to_owned(),
         "approvals_reviewer=\"user\"".to_owned(),
+        "--config".to_owned(),
+        supervised_shell(),
+        "--config".to_owned(),
+        "allow_login_shell=false".to_owned(),
         "--config".to_owned(),
         format!("model_reasoning_effort={}", toml_string(spec.effort)?),
         "--config".to_owned(),
@@ -695,6 +775,7 @@ pub(crate) fn single_agent_native(
             base,
             &canonical_control_socket,
             &scope.denied_roots,
+            &scope.worktree,
             Some(&scope),
         )?,
         network_proxy: network_proxy(&canonical_role_socket)?,
@@ -847,7 +928,16 @@ pub fn require_denied_read_floor(identity: &CapabilityIdentity) -> Result<()> {
             .pointer("/features/request_permissions_tool")
             .and_then(serde_json::Value::as_bool)
             == Some(false);
-    let profile = permission_profile(expected_base, &control_socket, &denied_paths, None)?;
+    let workspace = identity.security_policy["checkout_scope"]["root"]
+        .as_str()
+        .unwrap_or("<attempt-worktree>");
+    let profile = permission_profile(
+        expected_base,
+        &control_socket,
+        &denied_paths,
+        Path::new(workspace),
+        None,
+    )?;
     let proxy = network_proxy(&role_socket)?;
     let argv_matches = identity.effective_argv.first().map(String::as_str)
         == Some("--strict-config")
@@ -878,6 +968,7 @@ pub fn require_denied_read_floor(identity: &CapabilityIdentity) -> Result<()> {
             &format!("permissions.{DENIED_READ_FLOOR_PROFILE}"),
         ) == 1
         && argument_pair_count(&identity.effective_argv, "--config", &proxy) == 1
+        && supervised_shell_matches(&identity.effective_argv)
         && config_key_count(&identity.effective_argv, "features.network_proxy") == 1
         && argument_pair_count(
             &identity.effective_argv,
@@ -1103,6 +1194,7 @@ fn permission_profile(
     base: &str,
     control_socket: &Path,
     read_denials: &[PathBuf],
+    cwd: &Path,
     single_agent_scope: Option<&super::SingleAgentReadScope>,
 ) -> Result<String> {
     let mut denied = BTreeSet::from([control_socket.to_path_buf()]);
@@ -1119,6 +1211,13 @@ fn permission_profile(
         .join(",");
     if base == ":workspace" {
         filesystem.push_str(",\":tmpdir\"=\"read\",\":slash_tmp\"=\"read\"");
+        let metadata = cwd.join(".git");
+        if !denied.contains(&metadata) {
+            filesystem.push_str(&format!(
+                ",{}=\"read\"",
+                toml_string(&metadata.to_string_lossy())?
+            ));
+        }
     }
     if let Some(scope) = single_agent_scope {
         filesystem.push_str(&format!(
@@ -2293,6 +2392,19 @@ fn validate_local_config(value: &toml::Value, label: &str) -> Result<()> {
         .ok_or_else(|| anyhow::anyhow!("Codex {label} configuration must be a TOML table"))?;
     if table.contains_key("profile") {
         bail!("Codex {label} configuration selects a profile; profiles are unsupported by this v1 adapter")
+    }
+    if table.get("shell_environment_policy").is_some_and(|policy| {
+        policy.as_table().is_none_or(|policy| {
+            policy.iter().any(|(key, value)| {
+                key != "set"
+                    || value.as_table().is_none_or(|vars| {
+                        vars.keys()
+                            .any(|name| name.starts_with("GIT_") || name == "SSH_AUTH_SOCK")
+                    })
+            })
+        })
+    }) {
+        bail!("Codex {label} shell settings conflict with task Git protection. Review the settings and check the project again.")
     }
     if let Some(store) = table.get("cli_auth_credentials_store") {
         if store.as_str() != Some("file") {

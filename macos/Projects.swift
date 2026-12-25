@@ -143,6 +143,7 @@ extension J {
 /// This checks recorded project results only. The service still checks the installed tools at queue time.
 struct TeamAccess {
     private(set) var folderIssue: String?
+    private var originalIssue: String?
     let saved: Bool
     private(set) var missing: [String]
     var folderChanged: Bool { folderIssue != nil }
@@ -169,9 +170,10 @@ struct TeamAccess {
         }
     }
 
-    fileprivate func observed(folder: String?, pending: String?) -> Self {
+    fileprivate func observed(folder: String?, original: String?, pending: String?) -> Self {
         var result = self
         result.folderIssue = folder
+        result.originalIssue = original
         if saved, let pending, setupRoles.contains(pending) {
             result.missing = [pending] + missing.filter { $0 != pending }
         }
@@ -185,10 +187,12 @@ struct TeamAccess {
     }
 
     func forTicket(_ task: J, project: J) -> Self {
-        guard !task.isNull, task["project_id"].text == project.id, !missing.isEmpty else { return self }
+        guard !task.isNull, task["project_id"].text == project.id else { return self }
+        var result = self
+        if task["workspace_mode"] == "main_checkout" { result.folderIssue = originalIssue }
+        guard !missing.isEmpty else { return result }
         // Check task overrides separately from inherited defaults.
         let settings = Dictionary(grouping: task["role_settings"].items, by: { $0["role"].text })
-        var result = self
         result.missing = missing.filter { key in
             guard let row = settings[key]?.max(by: { ($0["revision"].number ?? -1) < ($1["revision"].number ?? -1) })
             else { return true }
@@ -198,7 +202,8 @@ struct TeamAccess {
     }
 
     func applies(to task: J, project: J) -> Bool {
-        folderChanged || (task["workflow"]["family"] != "single_agent" && forTicket(task, project: project).blocked)
+        let access = forTicket(task, project: project)
+        return access.folderChanged || (task["workflow"]["family"] != "single_agent" && access.blocked)
     }
 
     static func matches(_ probe: J, project: J, setup active: J) -> Bool {
@@ -220,12 +225,13 @@ struct TeamAccess {
 
 @MainActor
 extension DesktopModel {
-    func teamAccess(_ project: J, ticket: J = .null) -> TeamAccess {
-        let issue = folderReview?.key == TicketFolderReview.binding(project, identity) ? folderReview?.change(in: project) : nil
+    func teamAccess(_ project: J, ticket: J = .null, original: Bool = false) -> TeamAccess {
+        let review = folderReview?.key == TicketFolderReview.binding(project, identity) ? folderReview : nil
         let pending = pendingTeamRole
         let same = pending?.project == project.id && pending?.configuration == project["trip"]["active_config_revision_id"]
         let recorded = workspaceIndex.access[project.id] ?? TeamAccess(state: state, project: project)
-        return recorded.observed(folder: issue, pending: same ? pending?.role : nil).forTicket(ticket, project: project)
+        return recorded.observed(folder: review?.change(in: project, isolated: !original), original: review?.change(in: project),
+                                 pending: same ? pending?.role : nil).forTicket(ticket, project: project)
     }
 }
 
@@ -797,6 +803,10 @@ private struct ProjectDetails: View {
                         case "Workspaces": ProjectWorktrees(context: context)
                         case "History": ProjectVerificationHistory(model: model)
                         case "Repository":
+                            ProjectBranchSettings(model: model, blocked: context.ambiguous || context.mutationIssue != nil)
+                                .id(context.project.id)
+                            DeliveryRepositorySettings(model: model, blocked: context.ambiguous || context.mutationIssue != nil)
+                                .id([model.generation.uuidString, context.project.id])
                             RepositorySettings(context: context)
                             Button("Saved permission rules") {
                                 let id = context.project.id
@@ -843,7 +853,7 @@ private struct RepositorySettings: View {
         let guides = context.trip["configuration"]["config"]["guidance"].lines
         return VStack(alignment: .leading, spacing: 8) {
             Label("Project folder", systemImage: "folder").font(.title3.bold())
-            Text("Saved commit · \(saved.prefix(10))").textSelection(.enabled)
+            Text("Project setup commit · \(saved.prefix(10))").textSelection(.enabled)
             HStack {
                 TextField("Project folder", text: $path)
                 Button("Choose folder…") {
@@ -884,7 +894,7 @@ private struct RepositorySettings: View {
             if let issue = candidate?.problem {
                 Text(verbatim: issue).foregroundColor(studio.colors.warning)
             } else if let inspected = candidate?.inspection, let canonical = candidate?.path {
-                Text("Current · \(inspected.summary)").textSelection(.enabled)
+                Text("Open checkout · \(inspected.summary)").textSelection(.enabled)
                 if inspected.identity != project["repository_identity"].text {
                     Text("AgentPane can’t match this folder to the saved project. Restore its original location or add this folder as a separate project.").foregroundColor(studio.colors.warning)
                 } else if saved == inspected.commit && canonical == savedPath {
@@ -892,12 +902,12 @@ private struct RepositorySettings: View {
                 } else {
                     let detail = "Use \(canonical) at \(inspected.commit.prefix(10)) instead of \(savedPath) at \(saved.prefix(10))."
                     Text(canonical == savedPath ? "The commit changed." : "The project location changed.")
-                    Text("Future runs, including existing drafts and queued tasks, will use this folder and commit. Previous results stay saved. Review instructions and folder permissions again.")
+                    Text("Relinking changes the project’s setup reference. To start a separate task on another local branch, choose its starting branch in Workspace setup. You can review different guidance there without relinking.")
                     if active { Text("Wait for active runs to finish before relinking.") }
                     Button("Review folder change…") {
                         guard path == input, context.verifySelection() else { return }
                         context.configure(["kind": "relink_project", "path": .string(canonical), "expected_head": .string(inspected.commit)],
-                                          "Relink project", detail + "\n\nExisting drafts and queued tasks will use this version. Local edits may need review. No files will be changed.") { reply in
+                                          "Relink project", detail + "\n\nReview the starting point for existing drafts and queued tasks. No files will be changed.") { reply in
                             original["repository_path"] = .string(canonical)
                             original["base_revision"] = .string(inspected.commit)
                             original["version"] = reply["result"]["version"]
@@ -1121,6 +1131,7 @@ private struct ProjectWorktrees: View {
         }
         VStack(alignment: .leading, spacing: 12) {
             Label("Task workspaces", systemImage: "folder").font(.title3.bold())
+            Text("Choose ignored files and setup commands for a saved task before queueing it. Each task has its own approval.")
             Text("Original folder tasks need Automatic starts and wait for other tasks to finish. To run another task alongside one, choose Separate workspace and allow parallel work on that task.")
             TextField("Filter tasks by title or ID", text: $filter).desktopFind()
             if tasks.isEmpty {
@@ -1134,6 +1145,7 @@ private struct ProjectWorktrees: View {
                     let end = context.state.taskEnd(for: task)
                     let status = end.flatMap { $0.hasIntent ? $0.phase.label : nil } ?? task["lifecycle"].text.words
                     Text("\(task.id) · \(mode == "main_checkout" ? "Original folder" : "Separate workspace") · \(status)")
+                    WorkspacePlanSummary(model: context.model, task: task)
                     if !attempt.id.isEmpty {
                         Text("Attempt \(attempt.id) · \(attempt["status"].text.words)\nBase \(attempt["base_revision"].text)").textSelection(.enabled)
                         reservations(task, attempt)

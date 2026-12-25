@@ -69,6 +69,7 @@ struct WorkspaceIndex {
         notices = items.filter { !ids.contains($0["target"]["task_id"].text) }
         let access = projects.mapValues { TeamAccess(state: state, project: $0) }
         self.access = access
+        let deliveries = Dictionary(grouping: state["deliveries"].items, by: { $0["target"]["task_id"].text })
         tickets = rows.map { task in
             let attemptID = task["active_attempt"].id
             let related = (attempts[attemptID] ?? []).filter {
@@ -78,7 +79,8 @@ struct WorkspaceIndex {
                                    sessions: related, action: actions[task.id]?.first ?? .null,
                                    draftDecision: draftDecisions[task.id]?.first ?? .null, access: access[task["project_id"].text],
                                    start: starts[task.id]?.first ?? .null,
-                                   end: ends[task.id]?.first.flatMap { TaskEnd($0, task: task) })
+                                   end: ends[task.id]?.first.flatMap { TaskEnd($0, task: task) },
+                                   deliveries: deliveries[task.id] ?? [])
         }
         byProject = Dictionary(grouping: tickets, by: { $0.project.id })
         runningProjects = Set(tickets.filter { $0.liveCount > 0 }.map { $0.project.id })
@@ -155,7 +157,7 @@ struct WorkspaceTicket: Identifiable {
     }
 
     init(task: J, project: J, sessions: [J], action: J, draftDecision: J = .null, access: TeamAccess? = nil,
-         start: J = .null, end: TaskEnd? = nil) {
+         start: J = .null, end: TaskEnd? = nil, deliveries: [J] = []) {
         self.task = task
         self.project = project
         self.sessions = sessions
@@ -163,6 +165,10 @@ struct WorkspaceTicket: Identifiable {
         if let end, end.hasIntent {
             lane = end.phase == .stopping ? .running : end.phase == .ended ? .done : .attention
             status = end.phase.label
+        } else if classification.0 == .done, task.acceptedDeliveryTarget.deliveryTargetValid {
+            lane = .done
+            let target = task.acceptedDeliveryTarget
+            status = deliveries.first { $0["target"].sameDeliveryTarget(target) }?.deliveryLabel ?? "Accepted locally"
         } else {
             lane = classification.0
             status = lane == .queued && start["version"] == task["version"] && start["reason"].present

@@ -558,8 +558,23 @@ impl Batch {
                 params![uuid::Uuid::new_v4().to_string(),result,epoch,binding],
             )?;
         }
+        let protected = if self.documents.is_empty() {
+            None
+        } else {
+            let attempt: String = db.query_row(
+                "SELECT g.attempt_id FROM role_results r JOIN role_generations g ON g.id=r.role_generation_id WHERE r.id=?1",
+                [result], |r| r.get(0))?;
+            if crate::workspace::setup::has_private_files(db, &attempt)? {
+                Some(crate::workspace::setup::exclusions(db, &attempt)?)
+            } else {
+                None
+            }
+        };
         for doc in self.documents {
             let text = doc.content.context(INVALID)?;
+            if let Some(private) = &protected {
+                private.check(text.as_bytes())?;
+            }
             ensure!(db.execute(
                 "INSERT INTO task_report_documents(id,project_id,task_id,result_id,workspace_id,root,epoch,path,relative,sha256,content)
                  SELECT ?1,p.id,t.id,r.id,w.id,w.path,?3,?4,?5,?6,?7 FROM role_results r
@@ -984,6 +999,15 @@ pub fn read(store: &Store, request: Request) -> Result<Value> {
     let mut reply = json!({"kind":kind,"project_id":project,"task_id":task});
     let connection = store.lock()?;
     let db = connection.unchecked_transaction()?;
+    reply["deliveries"] = Value::Array(
+        crate::delivery::summaries(&db)?
+            .into_iter()
+            .filter(|item| {
+                item["target"]["task_id"].as_str() == Some(task.as_str())
+                    && item["target"]["project_id"].as_str() == Some(project.as_str())
+            })
+            .collect(),
+    );
     ensure!(
         db.query_row(
             "SELECT EXISTS(SELECT 1 FROM tasks t JOIN projects p ON p.id=t.project_id
@@ -1098,6 +1122,9 @@ pub fn read(store: &Store, request: Request) -> Result<Value> {
             {
                 reply["unavailable"] = json!("stale");
                 return Ok(reply);
+            }
+            if crate::workspace::setup::has_private_files(&db, attempt_id)? {
+                crate::workspace::setup::exclusions(&db, attempt_id)?.check(content.as_bytes())?;
             }
             let hash = digest(content.as_bytes());
             let id = format!("live-{}", super::json_hash(&(result, &relative, &hash))?);

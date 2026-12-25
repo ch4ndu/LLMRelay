@@ -1146,8 +1146,8 @@ fn evaluate_attempt(connection: &Connection, attempt: &Attempt) -> Result<Attemp
 }
 
 fn pause_one_stale_task(store: &crate::store::Store) -> Result<Option<serde_json::Value>> {
-    let mut connection = store.lock()?;
-    let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let mut connection = store.admission_connection()?;
+    let tx = connection.transaction()?;
     let active = {
         let mut query = tx.prepare(
             "SELECT g.id,a.id,t.id FROM task_access_grants g
@@ -1169,8 +1169,12 @@ fn pause_one_stale_task(store: &crate::store::Store) -> Result<Option<serde_json
         rows
     };
     for (grant, attempt, task) in active {
-        if task_access::can_advance_in(&tx, &attempt)? {
-            continue;
+        match task_access::can_advance_in(&tx, &attempt) {
+            Ok(true) => continue,
+            Ok(false) => {}
+            // A promoted ref may still be waiting for its recorded head.
+            Err(_) if crate::delivery::round::unfinished(&tx, &attempt)? => continue,
+            Err(error) => return Err(error),
         }
         let op = uuid::Uuid::new_v4().to_string();
         let now = Utc::now().to_rfc3339();
@@ -1448,6 +1452,18 @@ fn evaluate_attempt_owner(connection: &Connection, attempt: &Attempt) -> Result<
             AttemptDecisionFlow::Skip,
             None,
             Vec::new(),
+        ));
+    }
+    if crate::delivery::round::unfinished(connection, &attempt.id)? {
+        return Ok(phase_wait_decision(
+            attempt,
+            prerequisites,
+            "workflow.local_commit_pending",
+            DecisionDisposition::Waiting,
+            DecisionEvidenceState::Pending,
+            DecisionOwner::Human,
+            serde_json::json!({"reason":"Check the pending local review commit."}),
+            serde_json::json!({"action":"waiting","for":"local_commit","attempt_id":attempt.id}),
         ));
     }
     if !task_access::can_advance_in(connection, &attempt.id)? {
@@ -1921,6 +1937,9 @@ fn evaluate_planning(
 }
 
 fn classify_review(connection: &Connection, attempt: &Attempt) -> Result<ReviewSelection> {
+    if attempt.phase != "plan_review" {
+        crate::delivery::round::require(connection, &attempt.id)?;
+    }
     let (kind, role) = match attempt.phase.as_str() {
         "plan_review" => ("plan", RoleKind::PlanReviewer),
         "code_review" => ("code", RoleKind::CodeReviewer),
@@ -2284,7 +2303,13 @@ fn classify_implementation(
     connection: &Connection,
     attempt: &Attempt,
 ) -> Result<ImplementationSelection> {
-    if eligible_manager_transition(connection, attempt, "code_review")?.is_some() {
+    if attempt.candidate_hash.is_some() {
+        crate::delivery::round::require(connection, &attempt.id)?;
+    }
+    if eligible_manager_transition(connection, attempt, "code_review")?.is_some()
+        && (attempt.candidate_hash.is_some()
+            || !crate::workspace::branch::managed(connection, &attempt.id)?)
+    {
         return Ok(ImplementationSelection::ApplyManagerProposal);
     }
     if let Some(session_id) = manager_interrupt_pending_on(connection, &attempt.id)? {
@@ -2654,6 +2679,7 @@ fn classify_checks(connection: &Connection, attempt: &Attempt) -> Result<ChecksS
     let Some(candidate) = attempt.candidate_hash.as_deref() else {
         return Ok(ChecksSelection::MissingCandidate);
     };
+    crate::delivery::round::require(connection, &attempt.id)?;
     if !crate::workflow::progression::waived(connection, &attempt.id, "checks", candidate)? {
         if let Some((check_id, status)) = blocked_check_on(connection, attempt, candidate)? {
             return Ok(ChecksSelection::CheckFailed { check_id, status });
@@ -3492,8 +3518,8 @@ fn classify_attempt_for_tick(
     attempt_id: &str,
 ) -> Result<Option<(Attempt, AttemptDecision)>> {
     let classify = || -> Result<Option<(Attempt, AttemptDecision)>> {
-        let mut connection = app.store.lock()?;
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut connection = app.store.admission_connection()?;
+        let transaction = connection.transaction()?;
         let attempt = active_attempts_from_connection(&transaction)?
             .into_iter()
             .find(|attempt| attempt.id == attempt_id);
@@ -4000,7 +4026,15 @@ fn advance_implementation(
             "session_id":session_id,
         })),
         ImplementationSelection::FreezeCandidate => {
-            let snapshot = app.reviews.freeze(&attempt.id, "candidate")?;
+            let snapshot = match app.reviews.freeze(&attempt.id, "candidate") {
+                Ok(value) => value,
+                Err(_) if crate::delivery::round::unfinished(&*app.store.lock()?, &attempt.id)? => {
+                    return Ok(
+                        serde_json::json!({"action":"waiting","for":"local_commit","attempt_id":attempt.id}),
+                    )
+                }
+                Err(error) => return Err(error),
+            };
             queue_manager_notice(app, attempt, CANDIDATE_FROZEN_NOTICE, false)?;
             Ok(serde_json::json!({
                 "action":"candidate_frozen",
@@ -4500,8 +4534,8 @@ fn consume_review_result(
         _ => bail!("unknown review kind"),
     };
     let now = Utc::now().to_rfc3339();
-    let mut connection = app.store.lock()?;
-    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let mut connection = app.store.admission_connection()?;
+    let transaction = connection.transaction()?;
     let row = eligible_review_result(&transaction, attempt, kind, expected_role)?;
     let Some((request_id, result_id, verdict, summary, metadata)) = row else {
         return Ok(None);
@@ -4532,6 +4566,11 @@ fn consume_review_result(
             })));
         }
     }
+    let plan_revision_grant = if kind == "plan" && verdict == "needs_rework" {
+        task_access::grant_id_in(&transaction, &attempt.id)?
+    } else {
+        None
+    };
     let repair_held = crate::workflow::progression::prepare_correction(
         &transaction,
         &app.store.compatibility_bundles,
@@ -4542,11 +4581,6 @@ fn consume_review_result(
         &result_id,
         &now,
     )?;
-    let plan_revision_grant = if kind == "plan" && verdict == "needs_rework" {
-        task_access::grant_id_in(&transaction, &attempt.id)?
-    } else {
-        None
-    };
     let recheck = kind == "code"
         && crate::review::settle_final_repair_recheck(&transaction, &request_id, &verdict, &now)?;
     transaction.execute("UPDATE review_requests SET delivery_state='finished',verdict=?1,feedback=?2,updated_at=?3 WHERE id=?4 AND delivery_state='delivered'",params![verdict,summary,now,request_id])?;
@@ -5231,7 +5265,8 @@ fn reserve_one_report_reminder(
         }
         let outcome = (|| -> Result<Option<serde_json::Value>> {
             let binding = {
-                let connection = app.store.lock()?;
+                let reader = app.store.independent_reader()?;
+                let connection = reader.lock()?;
                 crate::workflow::report_reminder_binding(&connection, &session, None)?
             };
             let Some(binding) = binding else {
@@ -5719,6 +5754,9 @@ fn single_agent_step(
     bundles: &crate::provider_compatibility::BundleSet,
     attempt_id: &str,
 ) -> Result<SingleAgentStep> {
+    if crate::delivery::round::unfinished(connection, attempt_id)? {
+        return Ok(SingleAgentStep::Wait);
+    }
     if !task_access::can_advance_in(connection, attempt_id)? {
         // The pause control owns this attempt until the grant is resolved.
         return Ok(SingleAgentStep::Wait);
@@ -5962,7 +6000,8 @@ fn advance_one_single_agent_attempt(app: &Application) -> Result<Option<serde_js
     };
     for attempt_id in attempts {
         let step = {
-            let connection = app.store.lock()?;
+            let reader = app.store.independent_reader()?;
+            let connection = reader.lock()?;
             single_agent_step(&connection, &app.store.compatibility_bundles, &attempt_id).map_err(
                 |error| {
                     subject_failure(
@@ -6035,10 +6074,22 @@ fn advance_one_single_agent_attempt(app: &Application) -> Result<Option<serde_js
                 }
             }
             SingleAgentStep::FreezeResult => {
-                let captured = app
-                    .reviews
-                    .freeze_single_agent_result(&attempt_id)
-                    .map_err(|error| failure(error, StepEffect::None))?;
+                let captured = match app.reviews.freeze_single_agent_result(&attempt_id) {
+                    Ok(value) => value,
+                    Err(error) => {
+                        if app
+                            .store
+                            .lock()
+                            .and_then(|db| crate::delivery::round::unfinished(&db, &attempt_id))
+                            .unwrap_or(false)
+                        {
+                            return Ok(Some(
+                                serde_json::json!({"action":"waiting","for":"local_commit","attempt_id":attempt_id}),
+                            ));
+                        }
+                        return Err(failure(error, StepEffect::None));
+                    }
+                };
                 return Ok(Some(serde_json::json!({
                     "action":"single_agent_result_captured","attempt_id":attempt_id,"capture":captured
                 })));
@@ -9637,8 +9688,8 @@ fn finish_continue_with_restart_hold(
     task: &str,
     attempt: &str,
 ) -> Result<Option<ContinueRefusal>> {
-    let mut connection = app.store.lock()?;
-    let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let mut connection = app.store.admission_connection()?;
+    let tx = connection.transaction()?;
     let now = Utc::now().to_rfc3339();
     let (expected_version, lifecycle, attention, status, phase, archived): (i64, String, String, String, String, bool) = tx.query_row(
         "SELECT c.expected_version,t.lifecycle,t.attention,a.status,a.phase,t.archived_at IS NOT NULL

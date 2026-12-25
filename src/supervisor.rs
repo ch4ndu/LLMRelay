@@ -185,6 +185,7 @@ fn set_nonblocking(fd: &impl AsRawFd) -> std::io::Result<()> {
 
 struct StartupCapture {
     reader: Option<std::fs::File>,
+    private_output: bool,
     transcript: TranscriptSink,
     store: Store,
     session_id: String,
@@ -209,7 +210,15 @@ impl StartupCapture {
             .context("PTY has no readable descriptor")?;
         // Own the descriptor even if failure cleanup drops the session master.
         let reader = unsafe { BorrowedFd::borrow_raw(fd) }.try_clone_to_owned()?;
+        let private_output = store.lock()?.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sessions s JOIN role_generations g ON g.id=s.role_generation_id
+             JOIN attempts a ON a.id=g.attempt_id JOIN task_workspace_plans p ON p.task_id=a.task_id
+             WHERE s.id=?1 AND p.reserved_base IS NOT NULL AND
+                (json_array_length(p.review_json,'$.copies')>0 OR json_array_length(p.review_json,'$.commands')>0))",
+            [session_id], |r| r.get(0),
+        )?;
         Ok(Self {
+            private_output,
             reader: Some(std::fs::File::from(reader)),
             transcript,
             store,
@@ -318,7 +327,10 @@ impl StartupCapture {
                     self.record_failure(&format!("startup PTY read failure: {error}"));
                     return;
                 }
-                Ok(count) if !self.failed => match self.transcript.append(&buffer[..count]) {
+                Ok(count) if !self.failed && !self.private_output => match self
+                    .transcript
+                    .append(&buffer[..count])
+                {
                     Ok(Some(frame)) => {
                         if let Err(error) = self.store.set_transcript_sequence(
                             &self.session_id,
@@ -862,6 +874,104 @@ impl Supervisor {
         )
     }
 
+    fn task_git_denials(
+        &self,
+        session: &str,
+        epoch: &str,
+        owner: &SessionOwner,
+        cwd: &std::path::Path,
+    ) -> Result<Vec<std::path::PathBuf>> {
+        use rusqlite::OptionalExtension;
+        use std::path::Path;
+        if matches!(owner, SessionOwner::ProviderValidationInvocation(_)) {
+            return Ok(Vec::new());
+        }
+        let root = cwd.canonicalize()?;
+        let db = self.store.lock()?;
+        let row = db.query_row(
+            "SELECT a.id,p.repository_path,p.repository_identity,w.path,w.repository_identity,
+                    json_extract(s.launch_config_json,'$.cwd'),w.policy_json,
+                    EXISTS(SELECT 1 FROM implementation_lanes l WHERE l.id=g.lane_id AND l.attempt_id=a.id),
+                    a.status='capability_validation' AND s.validation_cell IS NOT NULL
+             FROM sessions s JOIN role_generations g ON g.id=s.role_generation_id
+             JOIN attempts a ON a.id=g.attempt_id JOIN tasks t ON t.id=a.task_id
+             JOIN projects p ON p.id=t.project_id LEFT JOIN workspaces w ON w.attempt_id=a.id
+             WHERE s.id=?1 AND s.transcript_epoch=?2 AND s.status='launch_reserved' AND g.id=?3
+               AND (w.id IS NULL OR w.state='ready')",
+            [session,epoch,owner.id()], |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,
+                r.get::<_,Option<String>>(3)?,r.get::<_,Option<String>>(4)?,r.get::<_,String>(5)?,
+                r.get::<_,Option<String>>(6)?,r.get::<_,bool>(7)?,r.get::<_,bool>(8)?)),
+        ).optional()?.context("The task session or its workspace changed.")?;
+        let (attempt, project, identity, path, registered, recorded, policy, has_lane, standalone) =
+            row;
+        crate::workspace::branch::verify(&db, &attempt)?;
+        drop(db);
+        if Path::new(&recorded) != cwd {
+            bail!("The task launch folder changed.")
+        }
+        if path.is_none() && !identity.starts_with("git:") {
+            // Standalone validation stores the canonical common directory without the git: prefix.
+            if !root.join(".git").try_exists()?
+                && (!Path::new(&identity).is_absolute() || Path::new(&identity) == root)
+            {
+                return Ok(Vec::new());
+            }
+            let repo = crate::workspace::inspect_for_registration(&root)?;
+            if !standalone
+                || Path::new(&project) != repo.root
+                || Path::new(&identity) != repo.common_directory
+            {
+                bail!("The validation folder or its Git registration changed.")
+            }
+            return Ok(crate::workspace::git_protected_paths(&repo)?.to_vec());
+        }
+        let policy: serde_json::Value =
+            serde_json::from_str(&policy.context("Missing workspace policy")?)?;
+        let main =
+            crate::workspace::policy_mode(&policy)? == crate::domain::WorkspaceMode::MainCheckout;
+        let worktree = crate::workspace::inspect_for_registration(Path::new(
+            &path.context("Missing task workspace")?,
+        ))?;
+        let original = crate::workspace::inspect_for_registration(Path::new(&project))?;
+        if !policy.is_object()
+            || original.identity != identity
+            || worktree.identity != identity
+            || main != (original.root == worktree.root)
+            || (main && policy["workspace_ownership"] != "borrowed_checkout")
+            || (!main
+                && policy
+                    .get("workspace_ownership")
+                    .is_some_and(|v| v != "owned_worktree"))
+            || registered.as_ref() != Some(&identity)
+        {
+            bail!("The task Git registration changed.")
+        }
+        let mut protected = crate::workspace::git_protected_paths(&worktree)?.to_vec();
+        if root != worktree.root {
+            let lane = crate::workspace::inspect_for_registration(&root)?;
+            if !has_lane
+                || main
+                || lane.identity != identity
+                || root == original.root
+                || lane.root != root
+                || lane.branch.is_some()
+            {
+                bail!("The task lane no longer matches this repository.")
+            }
+            protected.extend(crate::workspace::git_protected_paths(&lane)?);
+        }
+        if !main {
+            protected.push(original.root);
+        }
+        if protected
+            .iter()
+            .any(|path| path.starts_with(&root) && !path.starts_with(root.join(".git")))
+        {
+            bail!("The task workspace overlaps protected project or Git files.")
+        }
+        Ok(protected)
+    }
+
     pub(crate) fn spawn_process_with_schedule_deadline(
         &self,
         session_id: &str,
@@ -890,9 +1000,21 @@ impl Supervisor {
                 requested_owner.id()
             )));
         }
+        let git_denials = self.task_git_denials(session_id,transcript_epoch,&owner,launch.cwd)
+            .context("Cannot verify task Git protection. Review the workspace and run the project checks again.")
+            .map_err(SpawnFailure::proven)?;
         let mut managed = None;
         let native_launch;
         let launch = if launch.provider == Provider::Agy {
+            // Reserving the conversation starts a child before the PTY launch.
+            crate::providers::require_session_profile(
+                &*self.store.lock().map_err(SpawnFailure::proven)?,
+                &self.store.compatibility_bundles,
+                session_id,
+                transcript_epoch,
+                launch.provider,
+            )
+            .map_err(SpawnFailure::proven)?;
             let record = self
                 .store
                 .session_json(session_id)
@@ -967,6 +1089,9 @@ impl Supervisor {
         let anchor_root = self.transcripts_root.join(".launch-anchors");
         std::fs::create_dir_all(&anchor_root).map_err(SpawnFailure::proven)?;
         let anchor_path = anchor_root.join(format!("{session_id}-{transcript_epoch}.json"));
+        let command = launch
+            .supervised_command(&anchor_path, &git_denials)
+            .map_err(SpawnFailure::proven)?;
         match remove_launch_anchor(&anchor_path) {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -1006,7 +1131,7 @@ impl Supervisor {
         .map_err(SpawnFailure::proven)?;
         let mut child = pair
             .slave
-            .spawn_command(launch.command(&anchor_path))
+            .spawn_command(command)
             .with_context(|| format!("launch {} in PTY", launch.executable.display()))
             .map_err(SpawnFailure::proven)?;
         // Retain the service's slave until final capture, even if the wrapper exits.
@@ -1431,6 +1556,7 @@ impl Supervisor {
         let tracked_process = process_json.clone();
         let transcript_root = self.transcripts_root.clone();
         let capture_handle = Arc::clone(&handle);
+        let private_output = startup_capture.private_output;
         startup_capture.drain_available();
         if let Err(error) = std::thread::Builder::new().name(format!("pty-{session_id}")).spawn(move || {
             let _pending = ReaderPending(Arc::clone(&capture_handle.reader_pending));
@@ -1443,7 +1569,7 @@ impl Supervisor {
                         capture_complete = true;
                         break;
                     }
-                    Ok(count) if !sink_failed => match transcript.append(&buffer[..count]) {
+                    Ok(count) if !sink_failed && !private_output => match transcript.append(&buffer[..count]) {
                         Ok(Some(frame)) => {
                             if let Err(error) = store.set_transcript_sequence(&tracked_session, &tracked_epoch, frame.sequence) {
                                 tracing::warn!(session_id = %tracked_session, error = %error, "transcript cursor persistence failed");

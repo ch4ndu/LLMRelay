@@ -179,10 +179,18 @@ struct AcceptedExport: Equatable {
         var count: Int64?, expected: Int64?
         var previous: String?
         var unverifiedAbsences: [J] = []
+        var remaining = [String: J]()
+        var seen = Set<String>()
+        for change in changes ?? [] {
+            let path = change["path"].text.lowercased()
+            guard change["path"].safeSnapshotPath, remaining.count < J.snapshotPathLimit, remaining[path] == nil
+            else { throw DesktopError.invalid }
+            remaining[path] = change
+        }
         repeat {
             try Task.checkCancellation()
             let page = try await read(index)
-            guard page["baseline"].text == baseline, page["index"].number == index,
+            guard page.validInventoryPage, page["baseline"].text == baseline, page["index"].number == index,
                   let entries = page["entry_count"].number, let bytes = page["total_bytes"].number,
                   count == nil || (entries == count && bytes == expected) else { throw DesktopError.stale }
             count = entries
@@ -192,12 +200,25 @@ struct AcceptedExport: Equatable {
                 let path = item["path"].text
                 var parts = path.utf8.split(separator: 47, omittingEmptySubsequences: false)
                     .map { String(decoding: $0, as: UTF8.self) }
-                guard !path.utf8.contains(0), previous?.utf8.lexicographicallyPrecedes(path.utf8) ?? true,
+                guard !path.utf8.contains(0), seen.insert(path.lowercased()).inserted,
+                      previous?.utf8.lexicographicallyPrecedes(path.utf8) ?? true,
                       parts.first != ".agentpane-snapshot-meta",
                       parts.allSatisfy({ !["", ".", "..", ".git"].contains($0.lowercased()) }),
                       let name = parts.popLast() else { throw Failure.unsafe }
                 index += 1
                 previous = path
+                if let change = remaining.removeValue(forKey: path.lowercased()) {
+                    guard path.utf8.elementsEqual(change["path"].text.utf8),
+                          item["deleted"].flag == (change["status"] == "deleted") else { throw DesktopError.invalid }
+                    if item["kind"] == "file" {
+                        guard let mode = change["after_mode"].number, mode & 0o170000 == 0o100000,
+                              item["bytes"] == change["after_bytes"],
+                              item["mode"].number == mode || item["mode"].number == (mode & 0o777)
+                        else { throw DesktopError.invalid }
+                    } else if item["kind"] == "symlink" {
+                        guard let mode = change["after_mode"].number, mode & 0o170000 == 0o120000 else { throw DesktopError.invalid }
+                    }
+                }
                 if item["deleted"].flag {
                     if changes == nil { unverifiedAbsences.append(.string(path)) }
                     continue
@@ -224,7 +245,7 @@ struct AcceptedExport: Equatable {
                 created.append((parentParts.joined(separator: "/"), name, 0))
             }
         } while index != count
-        guard total == expected else { throw DesktopError.invalid }
+        guard total == expected, remaining.values.allSatisfy({ $0["status"] == "deleted" }) else { throw DesktopError.invalid }
         // An inventory absence can also be a new file staged and then removed
         // during the task. Only a comparison against the base proves deletion.
         let removed = changes?.filter { $0["status"] == "deleted" }.map { $0["path"] }

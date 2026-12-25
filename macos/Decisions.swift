@@ -1048,6 +1048,7 @@ private struct TaskDecisions: View {
                             facts("Request " + id)
                         }
                         status.studioCard()
+                        LocalReviewCommits(model: context.model, task: task)
                         EndTaskControls(model: context.model, task: context.task, project: context.project)
                         if context.state.endBlocksWork(context.task) {
                             VStack(alignment: .leading) {
@@ -1984,7 +1985,7 @@ private struct ResultActions: View {
     }
     private var acceptanceEffect: String {
         let effect = context.main ? "Edits stay in your original folder. Accepting won’t commit them." :
-            "Accepting records your decision. Export or apply the edits separately to change your original folder."
+            "Accepting records your decision and leaves your checkout unchanged. A push or pull request needs separate permission."
         let queue = ProjectQueue(model.workspaceIndex.byProject[context.project.id] ?? [])
         guard context.main, let next = queue.waiting.first(where: { $0.originalFolder }) else { return effect }
         if context.project["queue_paused"].flag { return effect + " This project uses manual starts." }
@@ -1995,7 +1996,9 @@ private struct ResultActions: View {
         let checks = context.single ? context.run["selected_check_ids"].items.count :
             context.matching("trip_task_verification").count
         let status = checks == 0 ? "No checks selected." : (checks == 1 ? "1 check selected." : "\(checks) checks selected.")
-        return [acceptanceEffect, comparison.summary, comparison.previewSummary, status]
+        let omitted = comparison.unavailable.isEmpty ? "" :
+            "Acceptance includes files without text previews. Inspect the omitted contents separately before deciding."
+        return [acceptanceEffect, comparison.summary, comparison.previewSummary, omitted, status]
             .filter { !$0.isEmpty }.joined(separator: "\n")
     }
 
@@ -2674,6 +2677,37 @@ private struct TripDecisions: View {
 
 @MainActor
 extension DecisionContext {
+    func localRoundEvidence(_ row: J) -> [String] {
+        let head = snapshot["manifest"]["candidate_head"]
+        guard attempt["id"] == row["attempt_id"], attempt["candidate_hash"] == row["candidate_hash"],
+              head.isNull || head == row["commit"],
+              exactSnapshot, snapshot["id"] == row["snapshot_id"] ||
+                (snapshot["kind"] == "accepted" && (head == row["commit"] ||
+                    attempt["progression"]["candidate"]["snapshot_id"] == row["snapshot_id"]))
+        else { return [] }
+        let progression = attempt["progression"]
+        var labels = [String]()
+        if acceptedResult { labels.append(progression.acceptanceLabel ?? "Accepted locally") }
+        if single {
+            guard boundResult else { return labels }
+            if run["selected_check_ids"] == [] {
+                labels.append("Single agent · No checks selected")
+            } else {
+                labels.append(singleChecksComplete ? "Single agent · Selected checks passed" : "Single agent · Check results unconfirmed")
+            }
+        } else if let final = currentReview("final"), final["attempt_id"] == attempt["id"],
+                  final.permits("snapshot_id", row["snapshot_id"]),
+                  final["delivery_state"] == "finished", final["verdict"] == "approved",
+                  requiredChecksComplete, !progression.exceptionAccepted, progression.currentWaivers.isEmpty {
+            labels.append("Final verification approved · Required checks passed")
+        } else if !acceptedResult && ["code_review", "final_review"].contains(phase) && attempt["status"] == "running" {
+            labels.append("In review · Verification unconfirmed")
+        } else {
+            labels.append("Independent verification unconfirmed")
+        }
+        return labels
+    }
+
     var currentRun: Bool { single && !attempt.id.isEmpty && run["attempt_id"] == attempt["id"] }
     var boundResult: Bool {
         let result = run["result"]
@@ -2762,7 +2796,8 @@ private struct SingleRun: View {
                         }
                     }
                 }
-                if run["stage"] == "accepted" && run["integration_recorded"].flag {
+                if run["stage"] == "accepted" && run["integration_recorded"].flag &&
+                    !context.state.workspacePlan(for: context.task)["task_branch"].validTaskBranch {
                     Text("Integration is recorded.")
                 }
                 StudioDisclosure("Run details") {

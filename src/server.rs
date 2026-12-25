@@ -1016,6 +1016,31 @@ fn human_command_error_response(operation_id: &str, error: &anyhow::Error) -> Re
 fn command_features(features: &[String], command: &HumanCommand) -> Result<bool, Response> {
     if matches!(
         command,
+        HumanCommand::CreateTask {
+            starting_branch: Some(_),
+            ..
+        }
+    ) {
+        require_operation_feature(
+            features,
+            protocol::WORKSPACE_SETUP_FEATURE,
+            Some(command.operation_id()),
+        )?;
+    }
+    if matches!(
+        command,
+        HumanCommand::ApproveWorkspaceSetup { .. }
+            | HumanCommand::SetStartingBranch { .. }
+            | crate::domain::HumanCommand::SetDeliveryRepository { .. }
+            | HumanCommand::ResumeReviewCommit { .. }
+    ) {
+        return Err(human_command_error_response(
+            command.operation_id(),
+            &anyhow::anyhow!("Review workspace setup in the desktop app."),
+        ));
+    }
+    if matches!(
+        command,
         HumanCommand::RequestRecipeScheduleOccurrenceStop { .. }
     ) && !features
         .iter()
@@ -1434,6 +1459,20 @@ fn operation_features(
 ) -> Result<(), Response> {
     if let Some(feature) = operation.required_feature() {
         require_operation_feature(features, feature, operation_id)?;
+    }
+    if matches!(
+        operation,
+        WebOperation::Workflow {
+            command: WorkflowCommand::CreateTask {
+                starting_branch: Some(_),
+                ..
+            } | WorkflowCommand::ConvertIdea {
+                starting_branch: Some(_),
+                ..
+            }
+        }
+    ) {
+        require_operation_feature(features, protocol::WORKSPACE_SETUP_FEATURE, operation_id)?;
     }
     Ok(())
 }
@@ -2261,7 +2300,7 @@ pub(crate) mod web_operation_tests {
     async fn serve_refuses_other_schema_before_creating_runtime_files() -> Result<()> {
         use std::os::unix::fs::DirBuilderExt;
 
-        for version in [1, 2, 3, 5] {
+        for version in [1, 2, 3, 4, 6] {
             let root =
                 std::env::temp_dir().join(format!("agentpane-schema-{}", uuid::Uuid::new_v4()));
             let paths = InstancePaths::resolve(Some(root))?;
@@ -2569,7 +2608,7 @@ pub(crate) mod web_operation_tests {
         };
         let mut headers = HeaderMap::new();
         headers.insert(protocol::HTTP_HEADER, HeaderValue::from_static(
-            r#"{"generation":4,"client_kind":"browser","required_features":["http_operational_v1"]}"#));
+            r#"{"generation":5,"client_kind":"browser","required_features":["http_operational_v1"]}"#));
         headers.insert(
             header::HOST,
             HeaderValue::from_static("server-boundary.test"),
@@ -3744,7 +3783,7 @@ updated: 2026-01-01T00:00:00Z
         let (root, app, _, _) = server_test_application();
         let (state, mut headers, _shutdown) = browser_state(app);
         headers.insert(HeaderName::from_static(protocol::HTTP_HEADER), HeaderValue::from_static(
-            r#"{"generation":4,"client_kind":"browser","required_features":["http_operational_v1","project_knowledge_v1"]}"#));
+            r#"{"generation":5,"client_kind":"browser","required_features":["http_operational_v1","project_knowledge_v1"]}"#));
         let actor = KnowledgeUserActor {
             user_id: "human_control".into(),
         };
@@ -3938,7 +3977,7 @@ updated: 2026-01-01T00:00:00Z
         );
         let mut headers = headers;
         headers.insert(HeaderName::from_static(protocol::HTTP_HEADER), HeaderValue::from_static(
-            r#"{"generation":4,"client_kind":"browser","required_features":["http_operational_v1","project_knowledge_v1"]}"#));
+            r#"{"generation":5,"client_kind":"browser","required_features":["http_operational_v1","project_knowledge_v1"]}"#));
         let response = api_knowledge_preview(
             State(state.clone()),
             make_request(headers.clone(), " ".repeat(32 * 1024 + 1)),
@@ -4113,7 +4152,7 @@ updated: 2026-01-01T00:00:00Z
         .entity_id;
         let (state, mut headers, _shutdown) = browser_state(app);
         headers.insert(HeaderName::from_static(protocol::HTTP_HEADER), HeaderValue::from_static(
-            r#"{"generation":4,"client_kind":"browser","required_features":["http_operational_v1","project_knowledge_v1"]}"#));
+            r#"{"generation":5,"client_kind":"browser","required_features":["http_operational_v1","project_knowledge_v1"]}"#));
         let store = &state.app.store;
         let operation_id = "revalidate-oversized";
         let draft = serde_json::json!({"kind":"mutate","request":{
@@ -4410,7 +4449,7 @@ updated: 2026-01-01T00:00:00Z
 
         let (state, mut headers, _shutdown) = browser_state(app);
         headers.insert(HeaderName::from_static(protocol::HTTP_HEADER), HeaderValue::from_static(
-            r#"{"generation":4,"client_kind":"browser","required_features":["http_operational_v1","project_knowledge_v1"]}"#));
+            r#"{"generation":5,"client_kind":"browser","required_features":["http_operational_v1","project_knowledge_v1"]}"#));
         let persisted = || {
             state
                 .app
@@ -4548,7 +4587,7 @@ updated: 2026-01-01T00:00:00Z
         let before = snapshot();
         let (state, mut headers, _) = browser_state(app.clone());
         headers.insert(protocol::HTTP_HEADER, HeaderValue::from_static(
-            r#"{"generation":4,"client_kind":"browser","required_features":["http_operational_v1","task_interactions_v1"]}"#,
+            r#"{"generation":5,"client_kind":"browser","required_features":["http_operational_v1","task_interactions_v1"]}"#,
         ));
         let mut sample = crate::domain::PermissionCoverageSample {
             request_id: "preview-request".into(),
@@ -5125,7 +5164,7 @@ updated: 2026-01-01T00:00:00Z
         let (root, app, _, _) = server_test_application();
         let (state, mut headers, _) = browser_state(app);
         headers.insert(protocol::HTTP_HEADER, HeaderValue::from_static(
-            r#"{"generation":4,"client_kind":"browser","required_features":["http_operational_v1"]}"#,
+            r#"{"generation":5,"client_kind":"browser","required_features":["http_operational_v1"]}"#,
         ));
         let command = HumanCommand::RequestRecipeScheduleOccurrenceStop {
             operation_id: "typed-stop".into(),
@@ -5168,7 +5207,7 @@ updated: 2026-01-01T00:00:00Z
             StatusCode::ACCEPTED
         );
         headers.insert(protocol::HTTP_HEADER, HeaderValue::from_str(&serde_json::json!({
-            "generation":4,"client_kind":"browser",
+            "generation":5,"client_kind":"browser",
             "required_features":["http_operational_v1",protocol::SCHEDULE_OCCURRENCE_STOP_INTENT_FEATURE]
         }).to_string()).unwrap());
         assert_eq!(
@@ -5566,7 +5605,7 @@ updated: 2026-01-01T00:00:00Z
             protocol::HTTP_HEADER,
             HeaderValue::from_str(
                 &serde_json::json!({
-                    "generation": 4,
+                    "generation": 5,
                     "client_kind": "browser",
                     "required_features": ["http_operational_v1", protocol::HISTORY_VIEW_FEATURE],
                 })
@@ -5645,7 +5684,7 @@ updated: 2026-01-01T00:00:00Z
             protocol::HTTP_HEADER,
             HeaderValue::from_str(
                 &serde_json::json!({
-                    "generation": 4,
+                    "generation": 5,
                     "client_kind": "browser",
                     "required_features": ["http_operational_v1", protocol::PROVIDER_VALIDATION_FEATURE],
                 })

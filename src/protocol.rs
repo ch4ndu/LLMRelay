@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-pub const GENERATION: u32 = 4;
+pub const GENERATION: u32 = 5;
 pub const HTTP_HEADER: &str = "x-agentpane-protocol";
 pub const MAX_DECLARATION_BYTES: usize = 512;
 pub const GUIDANCE: &str =
@@ -15,6 +15,7 @@ pub const MULTI_WORKFLOW_FEATURE: &str = "multi_workflow_v1";
 pub const SINGLE_AGENT_PRESETS_FEATURE: &str = "single_agent_presets_v1";
 pub const NATIVE_COMPANION_FEATURE: &str = "native_companion_v1";
 pub(crate) const DESKTOP_FEATURE: &str = "native_desktop_v1";
+pub(crate) const WORKSPACE_SETUP_FEATURE: &str = "workspace_setup_v1";
 pub const DESKTOP_TARGET_FEATURE: &str = "desktop_target_v1";
 pub const SCHEDULE_OCCURRENCE_STOP_INTENT_FEATURE: &str = "schedule_occurrence_stop_intent_v1";
 pub const SCHEDULE_EXECUTION_AUTHORIZATION_FEATURE: &str = "schedule_execution_authorization_v1";
@@ -23,6 +24,7 @@ pub(crate) const DESKTOP_FEATURES: &[&str] = &[
     "control_requests_v1",
     NATIVE_COMPANION_FEATURE,
     DESKTOP_FEATURE,
+    WORKSPACE_SETUP_FEATURE,
     DESKTOP_TARGET_FEATURE,
     HISTORY_VIEW_FEATURE,
     PROVIDER_VALIDATION_FEATURE,
@@ -187,9 +189,9 @@ mod tests {
 
     #[test]
     fn exact_generation_and_closed_features() {
-        let matching = br#"{"generation":4,"client_kind":"browser","required_features":["http_operational_v1"]}"#;
+        let matching = br#"{"generation":5,"client_kind":"browser","required_features":["http_operational_v1"]}"#;
         assert!(parse_declaration(matching, ClientKind::Browser).is_ok());
-        for generation in [0, 1, 2, 3, 5] {
+        for generation in [0, 1, 2, 3, 4, 6] {
             let mut value: serde_json::Value = serde_json::from_slice(matching).unwrap();
             value["generation"] = generation.into();
             let error =
@@ -201,7 +203,7 @@ mod tests {
         let wrong_kind = parse_declaration(matching, ClientKind::HumanCli).unwrap_err();
         assert_eq!(wrong_kind.reason, "wrong_client_kind");
         let retired =
-            br#"{"generation":4,"client_kind":"browser","required_features":["conversation_v1"]}"#;
+            br#"{"generation":5,"client_kind":"browser","required_features":["conversation_v1"]}"#;
         assert_eq!(
             parse_declaration(retired, ClientKind::Browser)
                 .unwrap_err()

@@ -1,0 +1,391 @@
+use super::*;
+use crate::snapshot::SnapshotManifest;
+use transport::Transport;
+
+pub(super) struct Local {
+    pub repo: RepositoryInfo,
+    pub head: String,
+    pub base: String,
+    pub branch: String,
+    pub target: String,
+    pub repository: String,
+    pub registration: String,
+    pub generation: String,
+    pub key: String,
+    pub policy: String,
+    pub checks: Vec<String>,
+    pub reviews: Vec<String>,
+    pub hook: Option<Vec<u8>>,
+    pub rounds: Vec<Revision>,
+    pub excluded: setup::Exclusions,
+}
+
+pub(super) struct Revision {
+    pub parent: String,
+    pub commit: String,
+    tree: String,
+    manifest: SnapshotManifest,
+}
+
+pub(super) fn local(app: &Application, t: &Request) -> Result<Local> {
+    ensure!(
+        app.dispatch_enabled() && !app.is_draining(),
+        "Wait for the service to be ready."
+    );
+    app.store.require_execution_unheld("publication")?;
+    round::live(&app.store, &t.attempt_id)?;
+    let reader = Store::open_current_readonly(&app.paths.database)?;
+    let db = reader.lock()?;
+    ensure!(
+        !db.query_row(crate::review::ACTIVE_WRITER_SQL, [&t.attempt_id], |row| row
+            .get::<_, bool>(0))?,
+        "Wait for the task writer to stop."
+    );
+    let project = t.project_id.as_deref().context("Missing project.")?;
+    let RepositoryChoices {
+        settings,
+        registration,
+        ..
+    } = repositories(&db, project)?;
+    ensure!(
+        settings["reason"] == "",
+        "Git settings changed. Select an available GitHub repository in Project settings."
+    );
+    let repository = settings["selected"]
+        .as_str()
+        .context("Select a repository.")?
+        .to_owned();
+    let accepted = crate::snapshot::comparison::accepted_manifest(&db, t)?;
+    let (base,target,version,candidate_id):(String,String,i64,String)=db.query_row(
+        "SELECT a.base_revision,q.branch,t.version,b.snapshot_id FROM tasks t JOIN attempts a ON a.task_id=t.id
+         JOIN snapshots s ON s.id=a.accepted_snapshot_id AND s.attempt_id=a.id AND s.manifest_hash=a.candidate_hash
+         JOIN task_workspace_plans q ON q.task_id=t.id AND q.reserved_base=a.base_revision
+         JOIN task_branch_owners o ON o.attempt_id=a.id AND o.workspace_id=s.workspace_id AND o.state='owned'
+         JOIN claims c ON c.attempt_id=a.id AND c.task_id=t.id AND c.state='running'
+         JOIN workspaces w ON w.id=o.workspace_id AND w.state='ready' AND w.repository_identity=c.repository_identity
+         JOIN sealed_local_candidates b ON b.attempt_id=a.id AND b.candidate_hash=a.candidate_hash
+         JOIN snapshots candidate ON candidate.id=b.snapshot_id AND candidate.attempt_id=a.id
+           AND candidate.kind='candidate' AND candidate.complete=1 AND candidate.workspace_id=s.workspace_id
+           AND candidate.original_base=s.original_base AND candidate.candidate_head=s.candidate_head
+           AND candidate.snapshot_base=s.snapshot_base AND candidate.workspace_hash=s.workspace_hash
+           AND candidate.manifest_hash=s.manifest_hash AND candidate.manifest_json=s.manifest_json
+         WHERE t.project_id=?1 AND t.id=?2 AND a.id=?3 AND s.id=?4 AND s.manifest_hash=?5
+           AND s.complete=1 AND s.workspace_hash=s.manifest_hash AND s.candidate_head=o.head AND s.original_base=a.base_revision
+           AND s.snapshot_base=o.head
+           AND t.lifecycle='done' AND t.archived_at IS NULL AND a.status='done' AND a.human_acceptance_at IS NOT NULL
+           AND (c.separate_workspace IS NULL OR c.separate_workspace=w.id)
+           AND NOT EXISTS(SELECT 1 FROM task_ends WHERE task_id=t.id)
+           AND NOT EXISTS(SELECT 1 FROM chat_project_leases WHERE project_id=t.project_id)
+           AND NOT EXISTS(SELECT 1 FROM controls WHERE attempt_id=a.id AND kind IN ('pause_now','cancel')
+              AND state NOT IN ('rejected','finished','cancelled','superseded'))
+           AND NOT EXISTS(SELECT 1 FROM attempts newer WHERE newer.task_id=t.id AND newer.rowid>a.rowid)
+           AND NOT EXISTS(SELECT 1 FROM recovery_records WHERE attempt_id=a.id AND state='attention_required')
+           AND NOT EXISTS(SELECT 1 FROM check_runs WHERE attempt_id=a.id AND status IN ('running','launch_reserved','launch_ambiguous','recovery_required'))",
+        params![project,t.task_id,t.attempt_id,t.snapshot_id,t.candidate_hash],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))
+        .context("Review the current accepted task branch and resolve outstanding operations.")?;
+    let owner = workspace::branch::Owner::for_round(&db, &t.attempt_id, None)?;
+    let generation: String = db.query_row(
+        "SELECT generation FROM task_branch_owners WHERE attempt_id=?1",
+        [&t.attempt_id],
+        |r| r.get(0),
+    )?;
+    owner.verify()?;
+    ensure!(
+        owner.task == t.task_id && owner.name == workspace::branch::task_name(&t.task_id),
+        "Check the owned publication branch."
+    );
+    let policy = workspace::reservation::commit_key(&db, &owner.task)?;
+    let (family, ids) = checks::evidence(&db, t)?;
+    let excluded = setup::exclusions(&db, &t.attempt_id)?;
+    let mut stmt=db.prepare("WITH RECURSIVE lineage(id) AS (SELECT ?1 UNION SELECT o.parent FROM task_branch_owners o
+        JOIN lineage l ON l.id=o.attempt_id WHERE o.task_id=?2 AND o.parent IS NOT NULL)
+        SELECT r.attempt_id,r.freeze_id,r.proof,r.parent,r.commit_oid,r.tree,r.candidate_hash,s.manifest_json
+        FROM local_review_rounds r JOIN snapshots s ON s.id=r.snapshot_id AND s.attempt_id=r.attempt_id
+        AND s.complete=1 AND s.kind='candidate' AND s.manifest_hash=r.candidate_hash AND s.workspace_hash=r.candidate_hash
+        JOIN freeze_intents f ON f.id=r.freeze_id AND f.result_snapshot_id=s.id AND f.state='complete'
+        WHERE r.attempt_id IN lineage AND r.changed=1 ORDER BY r.rowid LIMIT 65")?;
+    let mut rows = stmt.query(params![t.attempt_id, t.task_id])?;
+    let mut rounds = Vec::new();
+    let mut expected = base.clone();
+    while let Some(r) = rows.next()? {
+        let get = |i: usize| r.get::<_, String>(i);
+        let (parent, commit, tree, hash) = (get(3)?, get(4)?, get(5)?, get(6)?);
+        ensure!(
+            rounds.len() < 64,
+            "Keep this task local. Publication supports up to 64 changed review commits."
+        );
+        ensure!(
+            parent == expected && oid(&commit) && oid(&tree),
+            "Check the complete task history."
+        );
+        round::published_source(
+            &db,
+            &get(0)?,
+            &get(1)?,
+            &get(2)?,
+            (&parent, &commit, &tree),
+            &hash,
+        )?;
+        let manifest: SnapshotManifest = serde_json::from_str(&get(7)?)?;
+        ensure!(
+            json_hash(&manifest)? == hash
+                && manifest.original_base == base
+                && manifest.candidate_head == commit
+                && manifest.repository_identity == owner.repo.identity
+                && manifest.entries.len() <= 8192,
+            "The reviewed inventory changed."
+        );
+        expected.clone_from(&commit);
+        rounds.push(Revision {
+            parent,
+            commit,
+            tree,
+            manifest,
+        });
+    }
+    ensure!(
+        !rounds.is_empty() && expected == owner.head,
+        "No complete local change history."
+    );
+    drop(rows);
+    drop(stmt);
+    drop(db);
+    ensure!(
+        accepted.original_base == base
+            && accepted.candidate_head == owner.head
+            && accepted.repository_identity == owner.repo.identity
+            && Uuid::parse_str(&candidate_id)?.to_string() == candidate_id
+            && (candidate_id == t.snapshot_id) == (family == "single_agent"),
+        "The accepted result no longer matches the sealed task revision."
+    );
+    let snapshots = app.paths.artifacts.join("snapshots");
+    ensure!(
+        snapshots.canonicalize()? == snapshots,
+        "Review saved snapshot storage."
+    );
+    crate::snapshot::verify_saved(
+        &accepted,
+        &t.candidate_hash,
+        &snapshots.join(&candidate_id),
+        None,
+    )
+    .context("The saved review candidate changed. Review the task again.")?;
+    if candidate_id != t.snapshot_id {
+        crate::snapshot::verify_saved(
+            &accepted,
+            &t.candidate_hash,
+            &snapshots.join(&t.snapshot_id),
+            None,
+        )
+        .context("The saved accepted result changed. Review the task again.")?;
+    }
+    let path = owner.repo.common_directory.join("hooks/pre-push");
+    let hook = if path.try_exists()? {
+        let meta = fs::symlink_metadata(&path)?;
+        ensure!(meta.is_file(), "Review the pre-push hook.");
+        if meta.mode() & 0o111 != 0 {
+            let bytes = regular(&path, 65536)?;
+            ensure!(
+                meta.mode() & 0o7122 == 0o100
+                    && bytes.starts_with(b"#!/bin/sh\n")
+                    && !bytes.contains(&0)
+                    && cfg!(target_os = "macos")
+                    && Path::new("/usr/bin/sandbox-exec").is_file(),
+                "Unsupported pre-push hook."
+            );
+            Some(bytes)
+        } else {
+            None
+        }
+    } else {
+        ensure!(
+            matches!(fs::symlink_metadata(&path),Err(e) if e.kind()==std::io::ErrorKind::NotFound),
+            "Review the pre-push hook."
+        );
+        None
+    };
+    let history: Vec<_> = rounds
+        .iter()
+        .map(|r| (&r.parent, &r.commit, &r.tree))
+        .collect();
+    let key = json_hash(&(
+        version,
+        &candidate_id,
+        settings,
+        &registration,
+        &policy,
+        owner.proof,
+        &generation,
+        &owner.head,
+        &history,
+        &ids,
+        &family,
+        hook.as_deref().map(digest),
+    ))?;
+    let reviews = if family == "trip" {
+        vec![
+            "Code review approved".into(),
+            "Fresh final review approved".into(),
+        ]
+    } else {
+        vec!["Single agent result accepted by the user".into()]
+    };
+    Ok(Local {
+        repo: owner.repo,
+        head: expected,
+        branch: owner.name,
+        base,
+        target,
+        repository,
+        registration,
+        generation,
+        key,
+        hook,
+        policy,
+        checks: vec![format!("{} required checks passed", ids.len())],
+        reviews,
+        rounds,
+        excluded,
+    })
+}
+
+fn files(
+    client: &Transport,
+    from: &str,
+    to: &str,
+    excluded: &setup::Exclusions,
+) -> Result<Vec<Value>> {
+    let data = client.git.run(
+        &client.root,
+        &[
+            "diff-tree",
+            "--raw",
+            "--no-abbrev",
+            "--no-commit-id",
+            "-r",
+            "-z",
+            "--no-renames",
+            from,
+            to,
+            "--",
+        ],
+    )?;
+    let mut parts = data.split(|b| *b == 0);
+    let mut files = Vec::new();
+    let mut total = 0usize;
+    while let Some(header) = parts.next().filter(|h| !h.is_empty()) {
+        let fields = std::str::from_utf8(header)?
+            .trim_start_matches(':')
+            .split_whitespace()
+            .collect::<Vec<_>>();
+        let path = std::str::from_utf8(parts.next().context("Missing path.")?)?;
+        excluded.check(path.as_bytes())?;
+        ensure!(
+            files.len() < 256,
+            "Reduce the change to at most 256 paths per commit and overall."
+        );
+        ensure!(
+            fields.len() == 5
+                && safe_path(path)
+                && !excluded.paths.iter().any(|p| p.eq_ignore_ascii_case(path)),
+            "Review excluded or unsupported files."
+        );
+        let read = |mode: &str, id: &str| -> Result<Option<Vec<u8>>> {
+            if mode == "000000" {
+                return Ok(None);
+            }
+            ensure!(
+                matches!(mode, "100644" | "100755") && oid(id),
+                "Unsupported file mode."
+            );
+            let bytes = git::output(
+                client
+                    .git
+                    .private_git(&client.root)?
+                    .args(["cat-file", "blob", id]),
+                &client.root,
+                &[],
+                crate::snapshot::FILE_LIMIT + 1,
+            )
+            .context("Check the reviewed file and keep each version within 10 MiB.")?;
+            excluded.check_file(path, &bytes)?;
+            Ok(Some(bytes))
+        };
+        let before = read(fields[0], fields[2])?;
+        let after = read(fields[1], fields[3])?;
+        let size = before
+            .as_ref()
+            .map_or(0, Vec::len)
+            .max(after.as_ref().map_or(0, Vec::len));
+        total += size;
+        ensure!(
+            total <= crate::snapshot::SNAPSHOT_LIMIT as usize,
+            "Reduce the change to 100 MiB per commit and overall, counting the larger version of each file."
+        );
+        let binary = before
+            .iter()
+            .chain(&after)
+            .any(|b| b.contains(&0) || std::str::from_utf8(b).is_err());
+        let status = match fields[4] {
+            "A" => "added",
+            "D" => "deleted",
+            "M" => "modified",
+            _ => bail!("Unsupported file change."),
+        };
+        files.push(json!({"path":path,"status":status,"bytes":size,"old_mode":before.as_ref().map(|_|fields[0]),
+            "new_mode":after.as_ref().map(|_|fields[1]),"binary":binary,"hash":after.as_deref().map(digest),
+            "detail":format!("{} bytes before, {} after. Review the saved changes.",before.as_ref().map_or(0,Vec::len),after.as_ref().map_or(0,Vec::len))}));
+    }
+    Ok(files)
+}
+
+pub(super) fn inventory(
+    client: &Transport,
+    local: &Local,
+    remote: &github::Remote,
+    allowed: impl Fn() -> bool,
+) -> Result<(Vec<Value>, Vec<Value>)> {
+    client.fetch(&local.target, &remote.target, &local.base, allowed)?;
+    client.import(&local.repo, &local.base, &local.head)?;
+    let mut commits = Vec::new();
+    for rev in &local.rounds {
+        let subject = "Record task changes for review";
+        client
+            .git
+            .verify_commit(&client.root, &rev.commit, &rev.tree, &rev.parent, subject)?;
+        client
+            .git
+            .verify_tree(&client.root, &rev.tree, &rev.manifest)?;
+        let delta = files(client, &rev.parent, &rev.commit, &local.excluded)?;
+        ensure!(!delta.is_empty(), "An empty commit is not a task change.");
+        commits
+            .push(json!({"commit":rev.commit,"parent":rev.parent,"subject":subject,"files":delta}));
+    }
+    let effective = files(client, &local.base, &local.head, &local.excluded)?;
+    if remote.pr.as_ref().is_some_and(|pr| pr.merged.is_some()) {
+        return Ok((effective, commits));
+    }
+    let common = client.git.run(
+        &client.root,
+        &["merge-base", "--all", &remote.target, &local.head],
+    )?;
+    ensure!(
+        common == format!("{}\n", local.base).as_bytes(),
+        "The target already contains task commits. Review its history."
+    );
+    if local.base != remote.target {
+        for file in &effective {
+            let path = file["path"].as_str().context("Missing path.")?;
+            ensure!(
+                client
+                    .git
+                    .run(&client.root, &["ls-tree", &local.base, "--", path])?
+                    == client
+                        .git
+                        .run(&client.root, &["ls-tree", &remote.target, "--", path])?,
+                "The target changed a task file. Review the new base."
+            );
+        }
+    }
+    Ok((effective, commits))
+}

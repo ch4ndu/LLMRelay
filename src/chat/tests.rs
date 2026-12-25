@@ -1,8 +1,11 @@
-use super::{protection, protocol::*, recording, sessions, store, terminal::Screen};
+use super::{launch, protection, protocol::*, recording, sessions, store, terminal::Screen};
 use crate::{domain::PeerProcessIdentity, store::Store};
 use anyhow::Result;
+use base64::{engine::general_purpose::STANDARD, Engine};
 use rusqlite::params;
-use serde_json::json;
+use serde_json::{json, Value};
+use std::fs::File;
+use std::os::fd::{AsRawFd, FromRawFd};
 use std::path::Path;
 
 const BOOT: &str = "darwin:bootsessionuuid:10101010-1010-4010-8010-101010101010";
@@ -17,16 +20,26 @@ fn insert_chat(db: &rusqlite::Connection, id: &str, folder: &str) -> Result<()> 
 }
 
 #[test]
-fn chat_open_requires_the_review_and_keyboard_choice_in_the_journal() {
+fn chat_open_requires_the_review_and_text_consent_in_the_journal() {
     let mut body = json!({"kind":"open","operation_id":uuid::Uuid::new_v4(),"expected_version":1,
         "title":"Personal","path":null,"project_id":null,"allow_limited":true});
     assert!(!super::valid_command(&body));
-    body["keyboard_requested"] = false.into();
+    body["text_only"] = true.into();
     assert!(!super::valid_command(&body));
     body["project_review"] = serde_json::Value::Null;
     assert!(super::valid_command(&body));
+    body["allow_limited"] = false.into();
+    assert!(!super::valid_command(&body));
+    body["allow_limited"] = true.into();
+    body["text_only"] = false.into();
+    assert!(!super::valid_command(&body));
+    body.as_object_mut().unwrap().remove("text_only");
+    body["keyboard_requested"] = false.into();
+    assert!(!super::valid_command(&body));
     body["keyboard_requested"] = true.into();
-    assert!(super::valid_command(&body));
+    assert!(!super::valid_command(&body));
+    body.as_object_mut().unwrap().remove("keyboard_requested");
+    body["text_only"] = true.into();
     body["project_id"] = "p".into();
     assert!(!super::valid_command(&body));
     body["project_review"] = json!({"version":1,"repository_path":"/project",
@@ -69,6 +82,8 @@ fn chat_recording_rotates_and_marks_paused_output_without_losing_live_bytes() ->
     };
     let end = 17 * recording::FRAME as i64;
     let first = recording::saved(&tx, &request, end)?;
+    assert_eq!(first.as_object().unwrap().len(), 7);
+    assert!(first.get("turn_pending").is_none());
     assert_eq!(first["gap"], true);
     assert_eq!(first["next"], 2 * recording::FRAME);
     assert_eq!(recording::usage(&tx)?, MIB);
@@ -86,17 +101,15 @@ fn chat_recording_rotates_and_marks_paused_output_without_losing_live_bytes() ->
     recording::append(&tx, "a", end, b"next")?;
     let end = end + 4;
     let state = store::projection(&tx, Some(Ok(())))?;
-    assert_eq!(state["available"], false);
-    assert!(state["reason"]
-        .as_str()
-        .unwrap()
-        .contains("current Claude conversation and account"));
+    assert_eq!(state["available"], true);
+    assert_eq!(state["reason"], protection::WARNING);
     assert_eq!(state["full"], false);
     assert_eq!(state["rows"][0]["paused"], false);
+    assert_eq!(state["rows"][0]["keyboard_available"], false);
     let row = &state["rows"][1];
     assert_eq!(row["id"], "a");
-    assert_eq!(row["keyboard_available"], false);
-    assert_eq!(row["keyboard_reason"], super::terminal::KEYBOARD_UNVERIFIED);
+    assert_eq!(row["keyboard_available"], true);
+    assert!(row["keyboard_reason"].as_str().unwrap().contains("Review"));
     assert_eq!(row["used_bytes"], MIB - recording::FRAME as i64 + 4);
     assert_eq!(row["dropped_bytes"], 2 * recording::FRAME);
     assert!(row["reason"].as_str().unwrap().contains("missing"));
@@ -130,6 +143,74 @@ fn chat_recording_rotates_and_marks_paused_output_without_losing_live_bytes() ->
     assert_eq!(next["data"], "b2s=");
     assert_eq!(store::projection(&tx, Some(Ok(())))?["rows"][1]["gaps"], 1);
     assert_eq!(store::projection(&tx, None)?["rows"], json!([]));
+
+    // The last shared byte cannot hold half of a two-byte scalar.
+    insert_chat(&tx, "c", "/c")?;
+    let remaining = 2 * MIB - recording::usage(&tx)?;
+    assert!((1..=recording::FRAME as i64).contains(&remaining));
+    let text = format!("{}Ý", "x".repeat(remaining as usize - 1));
+    recording::append_text(&tx, "c", 0, &text)?;
+    let state = store::projection(&tx, Some(Ok(())))?;
+    let capped = &state["rows"][0];
+    assert_eq!(capped["used_bytes"], remaining - 1);
+    assert_eq!(capped["dropped_bytes"], 2);
+    assert_eq!(capped["gaps"], 1);
+    assert_eq!(capped["paused"], true);
+    Ok(())
+}
+
+#[test]
+fn chat_recording_rotation_preserves_utf8_after_gaps() -> Result<()> {
+    let store = Store::open(Path::new(":memory:"))?;
+    let mut db = store.lock()?;
+    let tx = db.transaction()?;
+    insert_chat(&tx, "a", "/a")?;
+    tx.execute(
+        "UPDATE chat_settings SET per_chat_bytes=?1,total_bytes=?2",
+        params![MIB, 2 * MIB],
+    )?;
+    let mut screen = Screen::default();
+    let mut read = Read {
+        chat_id: "a".into(),
+        epoch: "a".into(),
+        mode: Mode::Live,
+        cursor: 0,
+    };
+    let suffix = "reply\r\nReady to send.\r\n";
+    // Ý is C3 9D. A decoder starting at 9D can enter a terminal control string.
+    let text = format!("{}Ý{suffix}", "x".repeat(recording::FRAME - 1));
+    screen.output(text.as_bytes());
+    let first = screen.live(&read)?;
+    read.cursor = first["next"].as_i64().unwrap();
+    let second = screen.live(&read)?;
+    assert_eq!(second["gap"], false);
+    let mut continuous = STANDARD.decode(first["data"].as_str().unwrap())?;
+    continuous.extend(STANDARD.decode(second["data"].as_str().unwrap())?);
+    assert_eq!(continuous, text.as_bytes());
+
+    recording::append_text(&tx, "a", 0, &text)?;
+    let mut end = text.len() as i64;
+    let frame = "x".repeat(recording::FRAME);
+    for _ in 0..15 {
+        screen.output(frame.as_bytes());
+        recording::append_text(&tx, "a", end, &frame)?;
+        end += frame.len() as i64;
+    }
+    read.cursor = 0;
+    read.mode = Mode::Recording;
+    let saved = recording::saved(&tx, &read, end)?;
+    assert_eq!(saved["gap"], true);
+    assert_eq!(saved["data"], STANDARD.encode(format!("Ý{suffix}")));
+    assert_eq!(saved["next"], text.len());
+    assert_eq!(recording::usage(&tx)?, end - (recording::FRAME - 1) as i64);
+
+    screen.output(&frame.as_bytes()[..recording::FRAME - suffix.len() - 1]);
+    read.mode = Mode::Live;
+    let resumed = screen.live(&read)?;
+    assert_eq!(resumed["gap"], true);
+    let data = STANDARD.decode(resumed["data"].as_str().unwrap())?;
+    assert!(data.starts_with(suffix.as_bytes()));
+    assert_eq!(resumed["next"], recording::FRAME + 1 + data.len());
     Ok(())
 }
 
@@ -236,7 +317,7 @@ fn chat_terminal_takeover_refuses_old_peer_binding_and_replay() -> Result<()> {
     assert!(screen.attach(&changed, &request, 1).is_err());
     request.expected_attachment_revision = Some(1);
     screen.attach(&changed, &request, 1)?;
-    request.kind = Action::Input;
+    request.kind = Action::Message;
     request.sequence = 1;
     request.expected_attachment_revision = None;
     assert!(screen.advance(&peer, &request, 2).is_err());
@@ -253,7 +334,7 @@ fn chat_terminal_takeover_refuses_old_peer_binding_and_replay() -> Result<()> {
     request.expected_attachment_revision = Some(2);
     screen.attach(&changed, &request, 2)?;
     screen.output(b"another prompt");
-    request.kind = Action::Input;
+    request.kind = Action::Message;
     request.sequence = 1;
     request.expected_attachment_revision = None;
     assert!(screen.advance(&changed, &request, 3).is_err());
@@ -270,10 +351,299 @@ fn chat_terminal_takeover_refuses_old_peer_binding_and_replay() -> Result<()> {
     request.expected_attachment_revision = None;
     request.expected_output = None;
     screen.advance(&changed, &request, 4)?;
-    request.kind = Action::Input;
+    request.kind = Action::Message;
     request.sequence = 2;
     request.expected_output = Some(21);
+    screen.advance(&changed, &request, 4)?;
     assert!(screen.advance(&changed, &request, 4).is_err());
+    Ok(())
+}
+
+fn test_pipe() -> std::io::Result<(File, File)> {
+    let mut fds = [-1; 2];
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // A successful pipe transfers two fresh descriptors in read, write order.
+    let reader = unsafe { File::from_raw_fd(fds[0]) };
+    let writer = unsafe { File::from_raw_fd(fds[1]) };
+    for fd in [reader.as_raw_fd(), writer.as_raw_fd()] {
+        if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok((reader, writer))
+}
+
+#[test]
+fn chat_text_send_survives_resize_but_never_replays_an_unconfirmed_turn() -> Result<()> {
+    use std::io::Read as _;
+
+    let sid = uuid::Uuid::new_v4();
+    let (mut stream, request) = Conversation::new(sid);
+    let init: Value = serde_json::from_str(&request)?;
+    assert_eq!(init["type"], "control_request");
+    assert_eq!(init["request"], json!({"subtype":"initialize"}));
+    let line = |event: Value| format!("{event}\n");
+    let control = line(json!({"type":"control_response","response":{
+        "request_id":init["request_id"],"subtype":"success","response":{"padding":"x".repeat(80_000)}}}));
+    for part in control.as_bytes().chunks(recording::FRAME) {
+        assert!(stream.receive(part)?.is_none());
+    }
+    assert!(!stream.ready());
+    assert!(stream.turn_pending());
+    let bound = line(json!({"type":"system","subtype":"ui_invalidate","session_id":sid}));
+    let ready = stream.receive(bound.as_bytes())?.unwrap();
+    assert_eq!(ready, "Ready to send.\r\n");
+    for invalid in ["", " \t", "\n /help", "\0", "\u{1b}[200~paste", "x\u{9b}"] {
+        assert!(stream.begin(&STANDARD.encode(invalid)).is_err());
+    }
+    assert!(stream.begin("not base64").is_err());
+    assert!(stream.begin(&STANDARD.encode([0xff])).is_err());
+    assert!(stream.begin(&STANDARD.encode(vec![b'x'; 16_385])).is_err());
+    let mut screen = Screen::default();
+    screen.conversation = stream;
+    screen.observe();
+    screen.output(ready.as_bytes());
+    let peer = PeerProcessIdentity {
+        pid: 42,
+        native_start_marker: "native".into(),
+    };
+    let mut read = Read {
+        chat_id: "c".into(),
+        epoch: "e".into(),
+        mode: Mode::Live,
+        cursor: 0,
+    };
+    let initial = screen.present(&peer, &read)?;
+    assert_eq!(initial.as_object().unwrap().len(), 8);
+    assert_eq!(initial["turn_pending"], false);
+    let end = initial["next"].as_i64().unwrap();
+    let attach = |revision: i64, output: i64| {
+        Terminal::parse(json!({"kind":"attach","chat_id":"c","epoch":"e",
+        "binding":uuid::Uuid::new_v4(),"sequence":0,"expected_attachment_revision":revision,"expected_output":output}))
+    };
+    let first = attach(0, end)?;
+    screen.attach(&peer, &first, 0)?;
+    let resize = Terminal::parse(json!({"kind":"resize","chat_id":"c","epoch":"e",
+        "binding":first.binding,"sequence":1,"columns":112,"rows":34}))?;
+    screen.advance(&peer, &resize, 1)?;
+    let text = "🦀".to_owned() + &"\"".repeat(16_380);
+    let mut action = json!({"kind":"input","chat_id":"c","epoch":"e","binding":first.binding,
+        "sequence":2,"expected_output":end,"data":STANDARD.encode(&text)});
+    assert!(Terminal::parse(action.clone()).is_err());
+    action["kind"] = "message".into();
+    let mut send = Terminal::parse(action)?;
+    let status = line(json!({"type":"auth_status","session_id":sid}));
+    let (part, rest) = status.as_bytes().split_at(status.len() / 2);
+    assert!(screen.receive(part)?.is_none());
+    assert_eq!(screen.present(&peer, &read)?, initial);
+    assert!(!screen.conversation.ready());
+    assert!(screen.message(&peer, &send, 1).is_err());
+    assert!(screen.receive(rest)?.is_none());
+    assert_eq!(screen.present(&peer, &read)?, initial);
+    assert!(screen.conversation.ready());
+    let bytes = screen.message(&peer, &send, 1)?;
+    assert_eq!(screen.live(&read)?["turn_pending"], true);
+    assert!(screen.message(&peer, &send, 1).is_err());
+    assert!(serde_json::from_slice::<Value>(&bytes).is_err());
+    let (mut reader, writer) = test_pipe()?;
+    launch::nonblocking(&writer)?;
+    let capture = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let mut data = String::new();
+        reader.read_to_string(&mut data).unwrap();
+        (reader, data)
+    });
+    launch::write_body(&writer, &bytes)?;
+    screen.commit(&peer, &send, 1, &writer)?;
+    drop(writer);
+    read.cursor = end;
+    let waiting = screen.present(&peer, &read)?;
+    assert_eq!(waiting["data"], "");
+    assert_eq!(waiting["next"], end);
+    assert_eq!(waiting["turn_pending"], true);
+    assert!(screen.message(&peer, &send, 1).is_err());
+    let (reader, data) = capture.join().unwrap();
+    assert_eq!(data.lines().count(), 1);
+    assert_eq!(
+        serde_json::from_str::<Value>(&data)?,
+        json!({"type":"user","session_id":sid,
+        "message":{"role":"user","content":text},"parent_tool_use_id":null})
+    );
+
+    screen.invalidate();
+    let peer = PeerProcessIdentity {
+        pid: 43,
+        native_start_marker: "reconnected".into(),
+    };
+    read.cursor = 0;
+    let resumed = screen.present(&peer, &read)?;
+    assert_eq!(resumed["next"], end);
+    assert_eq!(resumed["data"], initial["data"]);
+    assert_eq!(resumed["turn_pending"], true);
+    let next = attach(1, end)?;
+    screen.attach(&peer, &next, 1)?;
+    send.binding = next.binding;
+    send.sequence = 1;
+    assert!(screen.message(&peer, &send, 2).is_err());
+    let turn = json!({"type":"system","subtype":"init","session_id":sid,"model":protection::MODEL,
+        "tools":[],"mcp_servers":[],"account":"first"});
+    for event in [
+        turn.clone(),
+        json!({"type":"auth_status","session_id":sid,"account":"changed"}),
+        json!({"type":"assistant","session_id":sid,"message":{"role":"assistant","content":[
+            {"type":"thinking","thinking":"private"},{"type":"text","text":"One\n\u{1b}[2J\n\u{9b}A\n🦀"}]}}),
+        json!({"type":"rate_limit_event","session_id":sid}),
+    ] {
+        assert!(screen.receive(line(event).as_bytes())?.is_none());
+        assert_eq!(screen.live(&read)?["turn_pending"], true);
+    }
+    let result = line(json!({"type":"result","subtype":"success","session_id":sid,
+        "is_error":false,"result":"duplicate"}));
+    let reply = screen.receive(result.as_bytes())?.unwrap();
+    assert_eq!(reply, "One\r\n[Line with terminal controls omitted]\r\n[Line with terminal controls omitted]\r\n🦀\r\nReady to send.\r\n");
+    read.cursor = end;
+    let completed = screen.present(&peer, &read)?;
+    assert_eq!(completed["turn_pending"], false);
+    assert_eq!(completed["data"], STANDARD.encode(&reply));
+    let latest = completed["next"].as_i64().unwrap();
+    assert_eq!(latest, end + reply.len() as i64);
+    send.expected_output = Some(latest);
+    send.data = Some(STANDARD.encode("Next"));
+    let (_sink, next_writer) = test_pipe()?;
+    launch::nonblocking(&next_writer)?;
+    launch::write_body(&next_writer, &screen.message(&peer, &send, 2)?)?;
+    screen.commit(&peer, &send, 2, &next_writer)?;
+    assert_eq!(screen.live(&read)?["turn_pending"], true);
+    assert!(screen.message(&peer, &send, 2).is_err());
+    let assistant = json!({"type":"assistant","session_id":sid,
+        "message":{"role":"assistant","content":[{"type":"text","text":"Two"}]}});
+    let second = screen
+        .receive(format!("{turn}\n{assistant}\n{result}").as_bytes())?
+        .unwrap();
+    assert_eq!(second, "Two\r\nReady to send.\r\n");
+    read.cursor = latest;
+    let completed = screen.present(&peer, &read)?;
+    assert_eq!(completed["turn_pending"], false);
+    assert_eq!(completed["data"], STANDARD.encode(&second));
+    let reviewed_end = completed["next"].as_i64().unwrap();
+    assert_eq!(reviewed_end, latest + second.len() as i64);
+    send.sequence = 2;
+    assert!(screen.message(&peer, &send, 2).is_err());
+    let reviewed = attach(2, reviewed_end)?;
+    screen.attach(&peer, &reviewed, 2)?;
+    send.binding = reviewed.binding;
+    send.sequence = 1;
+    send.expected_output = Some(reviewed_end);
+    let _pending = screen.message(&peer, &send, 3)?;
+    // A read-only descriptor cannot acknowledge the final write.
+    assert!(screen.commit(&peer, &send, 3, &reader).is_err());
+    assert!(screen.conversation.stopped());
+    assert_eq!(screen.live(&read)?["turn_pending"], true);
+    assert!(screen.message(&peer, &send, 3).is_err());
+    Ok(())
+}
+
+#[test]
+fn chat_text_rejects_unbound_frames_tools_and_invalid_messages() -> Result<()> {
+    let sid = uuid::Uuid::new_v4();
+    let bound = format!(
+        "{}\n",
+        json!({"type":"system","subtype":"ui_invalidate","session_id":sid})
+    );
+    let (mut wrong, _) = Conversation::new(sid);
+    assert!(wrong.receive(bound.as_bytes())?.is_none());
+    assert!(wrong.receive(b"{\"type\":\"control_response\",\"response\":{\"request_id\":\"other\",\"subtype\":\"success\"}}\n").is_err());
+    assert!(wrong.stopped());
+    let (mut malformed, _) = Conversation::new(sid);
+    assert!(malformed.receive(b"{")?.is_none());
+    assert!(malformed.receive(b"\n").is_err());
+    assert!(malformed.stopped());
+    let (_reader, writer) = test_pipe()?;
+    for event in [
+        json!({"type":"system","subtype":"init","session_id":"other","model":protection::MODEL,"tools":[],"mcp_servers":[]}),
+        json!({"type":"system","subtype":"init","session_id":sid,"model":"other","tools":[],"mcp_servers":[]}),
+        json!({"type":"system","subtype":"init","session_id":sid,"model":protection::MODEL,"tools":["shell"],"mcp_servers":[]}),
+        json!({"type":"system","subtype":"init","session_id":sid,"model":protection::MODEL,"tools":[],"mcp_servers":["tool"]}),
+        json!({"type":"control_request","session_id":sid}),
+        json!({"type":"result","session_id":sid,"subtype":"success","is_error":false}),
+        json!({"type":"auth_status","session_id":"other"}),
+    ] {
+        let (mut stream, request) = Conversation::new(sid);
+        let init: Value = serde_json::from_str(&request)?;
+        let control = json!({"type":"control_response","response":{"request_id":init["request_id"],"subtype":"success"}});
+        assert_eq!(
+            stream
+                .receive(format!("{bound}{control}\n").as_bytes())?
+                .as_deref(),
+            Some("Ready to send.\r\n")
+        );
+        let _pending = stream.begin(&STANDARD.encode("plain\ntext"))?;
+        stream.commit(&writer)?;
+        assert!(stream.receive(format!("{event}\n").as_bytes()).is_err());
+        assert!(stream.stopped());
+    }
+    Ok(())
+}
+
+#[test]
+fn chat_project_revision_is_exact_until_open_and_identity_stays_bound() -> Result<()> {
+    let store = Store::open(Path::new(":memory:"))?;
+    let db = store.lock()?;
+    db.execute_batch(
+        "INSERT INTO projects(id,display_name,repository_path,repository_identity,base_revision,created_at,updated_at)
+         VALUES('p','Project','/repo','git:/repo/.git','base','now','now');
+         INSERT INTO chats(id,epoch,title,folder,folder_key,boot,state,reason,project_id,repository_identity,keyboard_requested)
+         VALUES('c','e','Project','/repo','key','boot','opening','Checking','p','git:/repo/.git',1);",
+    )?;
+    let mut review = ProjectReview {
+        version: 1,
+        repository_path: "/repo".into(),
+        repository_identity: "git:/repo/.git".into(),
+        display_name: "Project".into(),
+    };
+    review.require_current(&db, "p")?;
+    review.require_project(&db, "p", Some("c"))?;
+    db.execute(
+        "UPDATE projects SET queue_paused=1-queue_paused,version=version+1",
+        [],
+    )?;
+    assert!(review.require_current(&db, "p").is_err());
+    assert!(review.require_project(&db, "p", Some("c")).is_err());
+    review.version = 2;
+    review.require_current(&db, "p")?;
+    db.execute("UPDATE chats SET state='open' WHERE id='c'", [])?;
+    review.require_project(&db, "p", Some("c"))?;
+    db.execute(
+        "UPDATE projects SET queue_paused=1-queue_paused,version=version+1",
+        [],
+    )?;
+    assert!(review.require_current(&db, "p").is_err());
+    review.require_project(&db, "p", Some("c"))?;
+    assert!(review.require_project(&db, "p", Some("other")).is_err());
+    db.execute(
+        "UPDATE projects SET display_name='Renamed',version=version+1",
+        [],
+    )?;
+    review.require_project(&db, "p", Some("c"))?;
+    let mut changed = review.clone();
+    changed.repository_path = "/other".into();
+    assert!(changed.require_project(&db, "p", Some("c")).is_err());
+    changed = review.clone();
+    changed.repository_identity = "git:/other/.git".into();
+    assert!(changed.require_project(&db, "p", Some("c")).is_err());
+    db.execute("UPDATE chats SET state='closed' WHERE id='c'", [])?;
+    assert!(review.require_project(&db, "p", Some("c")).is_err());
+
+    review.version = 4;
+    review.display_name = "Renamed".into();
+    review.require_current(&db, "p")?;
+    db.execute(
+        "UPDATE projects SET internal_purpose='provider_validation' WHERE id='p'",
+        [],
+    )?;
+    assert!(review.require_current(&db, "p").is_err());
     Ok(())
 }
 
@@ -327,6 +697,9 @@ fn chat_original_claim_and_delivery_exclusions_work_in_both_directions() -> Resu
 fn chat_interrupted_owner_holds_until_verified_reboot() -> Result<()> {
     let store = Store::open(Path::new(":memory:"))?;
     insert_chat(&*store.lock()?, "c", "/repo")?;
+    store
+        .lock()?
+        .execute("UPDATE chats SET keyboard_requested=1 WHERE id='c'", [])?;
     let delete = |version| {
         Command::DeleteRecording(Target {
             chat_id: "c".into(),
@@ -341,6 +714,7 @@ fn chat_interrupted_owner_holds_until_verified_reboot() -> Result<()> {
         assert!(store::require_closed(&db).is_err());
         let state = store::projection(&db, Some(Ok(())))?;
         assert_eq!(state["rows"][0]["state"], "held");
+        assert_eq!(state["rows"][0]["keyboard_available"], false);
         assert_eq!(state["rows"][0]["attachment_revision"], 1);
         assert_eq!(state["rows"][0]["gaps"], 1);
         let command = delete(2);

@@ -1,11 +1,17 @@
-use super::{launch, protection::Launch, recording, terminal::Live};
+use super::{
+    launch,
+    protection::Launch,
+    protocol::{Conversation, STOPPED},
+    recording,
+    terminal::Live,
+};
 use crate::{
     domain::{same_process_start, PeerProcessIdentity, ProcessGenerationAnchor},
     operations::Application,
     store::Store,
     supervisor::{self, ProcessInfo},
 };
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
 use rusqlite::{params, TransactionBehavior};
 use std::{
     collections::{HashMap, HashSet},
@@ -128,13 +134,8 @@ pub(super) fn start(app: &Application, id: String, epoch: String, plan: Launch) 
                 sessions.remove(&chat);
             }
             match outcome {
-                Ok(()) => {
-                    let _ = mark(
-                        &service.store,
-                        &chat,
-                        "closed",
-                        "Claude exited. The recording contains output only.",
-                    );
+                Ok(reason) => {
+                    let _ = mark(&service.store, &chat, "closed", reason);
                 }
                 Err(_) => {
                     // Dropping the PTY requests hangup. Never guess at a PID or release a lost generation.
@@ -246,6 +247,47 @@ pub(crate) fn owns_peer(
     supervisor::peer_matches_managed_identity_or_descendant(peer, inventory, &managed)
 }
 
+fn initialize(app: &Application, id: &str, live: &Live, child: &mut Child) -> Result<()> {
+    let pipe = child.stdin.take().context(STOPPED)?;
+    live.plan.revalidate(app)?;
+    live.current_process()?;
+    ensure!(live.foreground(), STOPPED);
+    live.plan.check_lease(&*app.store.lock()?, id)?;
+    launch::nonblocking(&pipe)?;
+    let (conversation, request) = Conversation::new(live.plan.session_id);
+    launch::write_once(&pipe, request.as_bytes())?;
+    let mut screen = live.terminal.lock().map_err(|_| anyhow::anyhow!(STOPPED))?;
+    screen.conversation = conversation;
+    screen.input = Some(Arc::new(pipe));
+    screen.observe();
+    Ok(())
+}
+
+fn publish(app: &Application, id: &str, live: &Live, offset: i64, text: &str) -> Result<()> {
+    let mut db = app.store.lock()?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if offset == 0 {
+        live.plan.check_lease(&tx, id)?;
+        ensure!(
+            app.dispatch_enabled()
+                && !app.is_draining()
+                && !crate::workflow::start::restore_held(&tx)?
+                && tx.execute(
+                    "UPDATE chats SET state='open',reason='Recording output.',version=version+1
+                 WHERE id=?1 AND epoch=?2 AND state='opening' AND keyboard_requested=1",
+                    params![id, live.epoch],
+                )? == 1,
+            STOPPED
+        );
+        if recording::full(&tx)? {
+            recording::pause_full(&tx)?;
+        }
+    }
+    recording::append_text(&tx, id, offset, text)?;
+    tx.commit()?;
+    Ok(())
+}
+
 fn observe(
     app: &Application,
     id: &str,
@@ -253,7 +295,7 @@ fn observe(
     plan: Launch,
     master: std::fs::File,
     child: &mut Child,
-) -> Result<()> {
+) -> Result<&'static str> {
     let pid = child.id();
     let birth = supervisor::paired_generation_start(pid)?;
     let marker = supervisor::native_start_marker(pid)?;
@@ -279,35 +321,23 @@ fn observe(
         terminal: Default::default(),
     });
     let launched = Instant::now();
-    while live.current_process().is_err() {
-        ensure!(
-            launched.elapsed() < Duration::from_secs(5) && child.try_wait()?.is_none(),
-            "Chat image unverified."
-        );
+    while live.current_process().is_err()
+        && launched.elapsed() < Duration::from_secs(5)
+        && child.try_wait()?.is_none()
+    {
         std::thread::sleep(Duration::from_millis(20));
     }
-    live.plan.revalidate(app)?;
+    let mut outcome = "Claude exited. The recording contains output only.";
+    if initialize(app, id, &live, child).is_err() {
+        outcome = STOPPED;
+        mark(&app.store, id, "closing", outcome)?;
+    }
     let mut foreground = live.foreground();
-    live.terminal
-        .lock()
-        .map_err(|_| anyhow::anyhow!("Terminal unavailable."))?
-        .observe();
     app.chats
         .live
         .lock()
         .map_err(|_| anyhow::anyhow!("Chat inventory unavailable."))?
         .insert(id.into(), live.clone());
-    {
-        let db = app.store.lock()?;
-        db.execute(
-            "UPDATE chats SET state='open',reason='Recording output.',version=version+1
-            WHERE id=?1 AND epoch=?2 AND state='opening'",
-            params![id, live.epoch],
-        )?;
-        if recording::full(&db)? {
-            recording::pause_full(&db)?;
-        }
-    }
     let mut bytes = vec![0; recording::FRAME];
     let mut offset = 0;
     let mut reaped = false;
@@ -323,6 +353,10 @@ fn observe(
         )?;
         if state == "closing" && closing.is_none() {
             closing = Some(Instant::now());
+            live.terminal
+                .lock()
+                .map_err(|_| anyhow::anyhow!(STOPPED))?
+                .retire();
             if !reaped && child.try_wait()?.is_none() && live.current_process().is_ok() {
                 // This worker alone owns and reaps the child. Its PID cannot be reused before wait.
                 unsafe {
@@ -335,38 +369,59 @@ fn observe(
         }
         if !reaped && child.try_wait()?.is_some() {
             reaped = true;
-            app.store.lock()?.execute("UPDATE chats SET state='closing',version=version+1,
-                reason='Checking remaining processes and terminal output.' WHERE id=?1 AND state='open'",[id])?;
         }
+        let active = matches!(state.as_str(), "opening" | "open");
+        let mut failed = state == "opening" && launched.elapsed() > Duration::from_secs(30);
+        let mut display = None;
         if !eof {
             let mut reader = &live.master;
-            let read = {
-                let mut screen = live
-                    .terminal
-                    .lock()
-                    .map_err(|_| anyhow::anyhow!("Terminal unavailable."))?;
-                let read = reader.read(&mut bytes);
-                if let Ok(n) = &read {
-                    screen.output(&bytes[..*n]);
-                }
-                read
-            };
-            match read {
+            let mut screen = live.terminal.lock().map_err(|_| anyhow::anyhow!(STOPPED))?;
+            failed |= screen.conversation.stopped();
+            match reader.read(&mut bytes) {
                 Ok(0) => eof = true,
-                Ok(n) => {
-                    let mut db = app.store.lock()?;
-                    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                    recording::append(&tx, id, offset, &bytes[..n])?;
-                    tx.commit()?;
-                    drop(db);
-                    offset += n as i64;
-                }
+                Ok(n) if active && !failed => match screen.receive(&bytes[..n]) {
+                    Ok(text) => display = text,
+                    Err(_) => failed = true,
+                },
+                Ok(_) => {}
                 Err(e)
                     if e.kind() == std::io::ErrorKind::WouldBlock
                         || e.kind() == std::io::ErrorKind::Interrupted => {}
                 Err(e) if e.raw_os_error() == Some(libc::EIO) => eof = true,
-                Err(e) => return Err(e.into()),
+                Err(_) => failed = true,
             }
+            if active && (failed || reaped || eof) {
+                failed |= !screen.conversation.ready();
+                screen.retire();
+            }
+        }
+        if let Some(text) = display {
+            let invalid_open = offset == 0
+                && (reaped
+                    || eof
+                    || !live.foreground()
+                    || live.current_process().is_err()
+                    || live.plan.revalidate(app).is_err());
+            if invalid_open || publish(app, id, &live, offset, &text).is_err() {
+                failed = true;
+            } else {
+                offset += text.len() as i64;
+            }
+        }
+        if active && (failed || reaped || eof) {
+            if failed {
+                outcome = STOPPED;
+            }
+            mark(
+                &app.store,
+                id,
+                "closing",
+                if failed {
+                    STOPPED
+                } else {
+                    "Checking remaining processes and output."
+                },
+            )?;
         }
         if sample <= Instant::now() {
             sample = Instant::now() + Duration::from_millis(350);
@@ -392,6 +447,7 @@ fn observe(
             if !reaped && state == "open" && verified.elapsed() > Duration::from_secs(5) {
                 verified = Instant::now();
                 if live.current_process().is_err() || live.plan.revalidate(app).is_err() {
+                    outcome = "Chat protection changed. Claude was stopped.";
                     mark(
                         &app.store,
                         id,
@@ -421,7 +477,7 @@ fn observe(
                 )
                 .is_ok()
                 {
-                    return Ok(());
+                    return Ok(outcome);
                 }
             }
             if closing.is_some_and(|at| at.elapsed() > Duration::from_secs(5)) {

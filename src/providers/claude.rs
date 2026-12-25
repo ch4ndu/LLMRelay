@@ -371,15 +371,22 @@ pub(crate) fn prepare_with_bundles(
             roots.retain(|path| path != cwd);
             roots.push(cwd.to_path_buf());
         }
-        Some(roots)
+        roots
     } else {
-        runtime_probe_policy.map(|policy| policy.write_denials.clone())
+        let mut roots = runtime_probe_policy
+            .map(|policy| policy.write_denials.clone())
+            .unwrap_or_else(|| read_denials.to_vec());
+        let metadata = cwd.join(".git");
+        if !roots.contains(&metadata) {
+            roots.push(metadata);
+        }
+        roots
     };
     let mut settings_argument = native_sandbox_settings_argument(
         settings,
         &canonical_role_socket,
         effective_read_denials,
-        write_denials.as_deref(),
+        Some(&write_denials),
         None,
     )?;
     if isolated {
@@ -530,15 +537,12 @@ pub(crate) fn prepare_with_bundles(
         "auto_allow_bash_if_sandboxed": false,
         "allow_unsandboxed_commands": false,
         "filesystem_deny_read": effective_read_denials,
+        "filesystem_deny_write": write_denials,
         "network_allow_unix_sockets": [&canonical_role_socket],
         "network_allow_all_unix_sockets": false,
         "configured_via": "native_claude_inline_settings",
         "native_validation": "required"
     });
-    if let Some(write_denials) = write_denials {
-        security_policy["native_sandbox"]["filesystem_deny_write"] =
-            serde_json::json!(write_denials);
-    }
     if !read_denials.is_empty() {
         security_policy["setup_target_read_denials"] = serde_json::json!(read_denials);
     }
@@ -647,6 +651,15 @@ pub(crate) fn single_agent_native(
     let mut settings_identity: serde_json::Value = serde_json::from_str(&settings_argument)?;
     if uses_guarded_writer_policy(binding.profile_version()) {
         let mut settings = settings_identity.clone();
+        for (value, root) in [
+            (&mut settings, scope.worktree.as_path()),
+            (&mut settings_identity, Path::new("<worktree>")),
+        ] {
+            value["sandbox"]["filesystem"]["denyWrite"]
+                .as_array_mut()
+                .context("Claude writer lacks native write protection")?
+                .push(serde_json::json!(root.join(".git")));
+        }
         bind_writer_guard(
             &mut settings,
             scope.worktree.to_str().context("Non-UTF8 worktree")?,
@@ -752,9 +765,9 @@ pub(crate) fn single_agent_native(
         "additional_directories": [],
         "hooks": "native_explicit_trust",
     });
-    if let Some(write_denials) = write_denials {
+    if write_denials.is_some() {
         security_policy["native_sandbox"]["filesystem_deny_write"] =
-            serde_json::json!(write_denials);
+            settings_identity["sandbox"]["filesystem"]["denyWrite"].clone();
     }
     Ok(super::SingleAgentNative {
         executable,
@@ -773,6 +786,66 @@ pub(crate) fn single_agent_native(
             &request.assets.claude_implementer_revision_hash
         ),
     })
+}
+
+pub(super) fn protect_task_git(
+    arguments: &mut [String],
+    cwd: &Path,
+    protected: &[PathBuf],
+) -> Result<()> {
+    let option = |flag: &str| -> Result<usize> {
+        let mut indexes = arguments
+            .windows(2)
+            .enumerate()
+            .filter(|(_, pair)| pair[0] == flag);
+        let (index, _) = indexes.next().context("Missing Claude task policy")?;
+        if indexes.next().is_some() {
+            bail!("Ambiguous Claude task policy. Run the project checks again.")
+        }
+        Ok(index + 1)
+    };
+    let index = option("--settings")?;
+    let tools = &arguments[option("--tools")?];
+    let mut settings: serde_json::Value = serde_json::from_str(&arguments[index])?;
+    require_task_sandbox(&settings)?;
+    let writer = tools == role_tools(RoleKind::Implementer);
+    if writer {
+        let hook = settings.pointer("/hooks/PreToolUse/0/hooks/0/command")
+            .and_then(serde_json::Value::as_str)
+            .context("Missing Claude tool guard. Choose a supported profile and run the project checks again.")?;
+        let binding = format!(
+            " --writer-root {}",
+            super::shell_quote(cwd.to_str().context("Invalid Claude workspace")?)
+        );
+        if !hook
+            .split_once(" --main-policy ")
+            .map_or(hook, |(command, _)| command)
+            .ends_with(&binding)
+        {
+            bail!("This Claude writer lacks the workspace tool guard. Choose a supported profile and run the project checks again.")
+        }
+    } else if tools != role_tools(RoleKind::Manager) {
+        bail!("Unrecognized Claude task tools. Run the project checks again.")
+    }
+    let writes = settings["sandbox"]["filesystem"]["denyWrite"]
+        .as_array_mut()
+        .context("Missing Claude filesystem protection. Run the project checks again.")?;
+    let required = if writer {
+        cwd.join(".git")
+    } else {
+        cwd.to_path_buf()
+    };
+    if !writes.contains(&serde_json::json!(required)) {
+        bail!("Claude task Git protection changed. Run the project checks again.")
+    }
+    for path in protected {
+        let value = serde_json::to_value(path)?;
+        if !writes.contains(&value) {
+            writes.push(value);
+        }
+    }
+    arguments[index] = serde_json::to_string(&settings)?;
+    Ok(())
 }
 
 fn bind_writer_guard(settings: &mut serde_json::Value, root: &str) -> Result<()> {
@@ -799,11 +872,16 @@ fn bind_writer_guard(settings: &mut serde_json::Value, root: &str) -> Result<()>
 /// Extra restriction for Claude's in-process tools. Bash retains its native sandbox.
 /// This never grants a tool permission. The root comes from the generated hook.
 pub(crate) fn writer_tool_in_scope(root: &Path, payload: &serde_json::Value) -> bool {
+    use std::os::unix::fs::MetadataExt;
     use std::path::Component;
     let input = &payload["tool_input"];
     let tool = payload["tool_name"].as_str();
     let path = match tool {
-        Some("Bash") => return true,
+        Some("Bash") => {
+            return input["command"].is_string()
+                && crate::permissions::validate_exact_action(Provider::Claude, "Bash", input)
+                    .is_ok();
+        }
         Some("Read" | "Edit" | "Write") => input["file_path"].as_str(),
         Some("Glob" | "Grep") => {
             let pattern = if tool == Some("Glob") {
@@ -832,16 +910,32 @@ pub(crate) fn writer_tool_in_scope(root: &Path, payload: &serde_json::Value) -> 
         return false;
     }
     let target = root.join(path);
-    if !target.starts_with(root) || target.components().any(|c| c == Component::ParentDir) {
+    let within_worktree = |target: &Path| {
+        target.strip_prefix(root).is_ok_and(|relative| {
+            relative.components().all(|part| {
+                part != Component::ParentDir
+                    && !part
+                        .as_os_str()
+                        .as_encoded_bytes()
+                        .eq_ignore_ascii_case(b".git")
+            })
+        })
+    };
+    if !within_worktree(&target) {
         return false;
     }
     match target.symlink_metadata() {
+        Ok(meta)
+            if matches!(tool, Some("Write" | "Edit")) && (!meta.is_file() || meta.nlink() != 1) =>
+        {
+            false
+        }
         Ok(_) => target
             .canonicalize()
-            .is_ok_and(|resolved| resolved.starts_with(root)),
+            .is_ok_and(|resolved| within_worktree(&resolved)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound && tool == Some("Write") => target
             .parent()
-            .is_some_and(|dir| dir.canonicalize().is_ok_and(|p| p.starts_with(root))),
+            .is_some_and(|dir| dir.canonicalize().is_ok_and(|p| within_worktree(&p))),
         _ => false,
     }
 }
@@ -860,6 +954,14 @@ fn native_sandbox_settings_argument(
     let root = value
         .as_object_mut()
         .context("Claude settings must be a JSON object")?;
+    let env = root
+        .entry("env")
+        .or_insert_with(|| serde_json::json!({}))
+        .as_object_mut()
+        .context("Claude environment must be a JSON object")?;
+    for (key, value) in super::SUPERVISED_GIT_ENV {
+        env.insert(key.into(), value.into());
+    }
     let sandbox = root
         .entry("sandbox")
         .or_insert_with(|| serde_json::json!({}))
@@ -1104,6 +1206,17 @@ pub fn require_native_sandbox(
     }
     let value: serde_json::Value =
         serde_json::from_str(settings[0]).context("parse effective inline Claude settings")?;
+    require_task_sandbox(&value)?;
+    require_native_scope(identity, expected_denials, &value)
+}
+
+fn require_task_sandbox(value: &serde_json::Value) -> Result<()> {
+    if super::SUPERVISED_GIT_ENV
+        .iter()
+        .any(|&(key, expected)| value["env"][key].as_str() != Some(expected))
+    {
+        bail!("Claude task Git protection changed. Run the project checks again.")
+    }
     for (pointer, expected) in [
         ("/sandbox/enabled", true),
         ("/sandbox/failIfUnavailable", true),
@@ -1115,6 +1228,14 @@ pub fn require_native_sandbox(
             bail!("Claude effective inline settings do not enforce {pointer}={expected}")
         }
     }
+    Ok(())
+}
+
+fn require_native_scope(
+    identity: &CapabilityIdentity,
+    expected_denials: &std::collections::BTreeSet<PathBuf>,
+    value: &serde_json::Value,
+) -> Result<()> {
     let sockets = value
         .pointer("/sandbox/network/allowUnixSockets")
         .and_then(|item| item.as_array())
@@ -1211,6 +1332,20 @@ pub fn require_native_sandbox(
                 != serde_json::to_value(&writes)?
         {
             bail!("Claude read-only settings must deny writes to the workspace and every protected read root")
+        }
+    } else {
+        let workspace = identity.security_policy["checkout_scope"]["root"]
+            .as_str()
+            .unwrap_or("<attempt-worktree>");
+        let writes = &value["sandbox"]["filesystem"]["denyWrite"];
+        if identity.security_policy["native_sandbox"]["filesystem_deny_write"] != *writes
+            || !writes.as_array().is_some_and(|paths| {
+                paths.contains(&serde_json::json!(Path::new(workspace).join(".git")))
+            })
+        {
+            bail!(
+                "Claude writer must protect the task's Git metadata. Run the project checks again."
+            )
         }
     }
     if let Some(policy) = identity.security_policy.get("runtime_probe_command_policy") {
@@ -1442,7 +1577,7 @@ pub fn require_native_sandbox(
     )?;
     if uses_isolated_trip_policy(identity.profile_version()) {
         let (workspace, hook) = if identity.security_policy.get("checkout_scope").is_some() {
-            main::validate_binding(identity, &value)?
+            main::validate_binding(identity, value)?
         } else {
             (
                 "<attempt-worktree>",
@@ -1680,6 +1815,24 @@ mod tests {
         assert!(check("Read", json!({"file_path":root.join("owned")})));
         assert!(check("Write", json!({"file_path":"new"})));
         assert!(check("Grep", json!({"pattern":"example"})));
+        assert!(check(
+            "Bash",
+            json!({"command":"git status && cargo build"})
+        ));
+        assert!(!check(
+            "Bash",
+            json!({"command":"git -C . push origin HEAD"})
+        ));
+        assert!(!check("Bash", json!({"command":"gh pr create --fill"})));
+        assert!(!check(
+            "Bash",
+            json!({"command":"true","dangerouslyDisableSandbox":true})
+        ));
+        std::fs::create_dir(root.join(".git")).unwrap();
+        std::os::unix::fs::symlink(root.join(".git"), root.join("metadata")).unwrap();
+        for path in [".git/HEAD", ".GIT/packed-refs", "metadata/HEAD"] {
+            assert!(!check("Write", json!({"file_path":path})));
+        }
         for path in [
             base.join("protected"),
             root.join("../protected"),
@@ -1893,6 +2046,18 @@ mod tests {
             let launch = prepare(&project, role, model, "high", None)?;
             let mut identity = super::super::capability_identity(&launch.config)?;
             assert_eq!(identity.executable_version, version);
+            assert_ne!(
+                super::super::capability_key(&launch.config)?,
+                crate::store::json_hash(&identity)?
+            );
+            assert_ne!(
+                super::super::capability_key(&launch.config)?,
+                crate::store::json_hash(&(
+                    "supervised-git-write-denials-v1",
+                    super::super::SUPERVISED_GIT_ENV,
+                    &identity
+                ))?
+            );
             if role == RoleKind::Manager {
                 assert!(
                     literal_guidance_submission(identity.compatibility.as_ref(), "Check this")
@@ -1909,6 +2074,37 @@ mod tests {
             );
             if role != RoleKind::FinalReviewer {
                 let resumed = prepare(&project, role, model, "high", Some("native"))?;
+                for candidate in [&launch, &resumed] {
+                    let protected = [
+                        project.join(".git"),
+                        root.join("original/.git"),
+                        root.join("original"),
+                    ];
+                    let process = candidate
+                        .process()
+                        .supervised_command(&root.join("anchor"), &protected)?;
+                    let argv = process.get_argv();
+                    assert!(!argv.iter().any(|arg| arg == "/usr/bin/sandbox-exec"));
+                    let inline = argv
+                        .windows(2)
+                        .find(|pair| pair[0] == "--settings")
+                        .unwrap();
+                    let settings: serde_json::Value =
+                        serde_json::from_str(inline[1].to_str().unwrap())?;
+                    let writes = settings["sandbox"]["filesystem"]["denyWrite"]
+                        .as_array()
+                        .unwrap();
+                    for path in &protected {
+                        assert!(writes.contains(&serde_json::json!(path)));
+                    }
+                    assert_eq!(
+                        writes.contains(&serde_json::json!(project)),
+                        role != RoleKind::Implementer
+                    );
+                    for (key, expected) in super::super::SUPERVISED_GIT_ENV {
+                        assert_eq!(process.get_env(key), Some(std::ffi::OsStr::new(expected)));
+                    }
+                }
                 let mut retained = super::super::capability_identity(&resumed.config)?;
                 require_current_native_policy(&retained)?;
                 if model == OPUS_56 {
@@ -1930,6 +2126,20 @@ mod tests {
                 .unwrap();
             let mut value: serde_json::Value =
                 serde_json::from_str(&identity.effective_argv[settings])?;
+            if role == RoleKind::Implementer {
+                let mut missing_git = identity.clone();
+                let mut unprotected = value.clone();
+                let writes = &mut unprotected["sandbox"]["filesystem"]["denyWrite"];
+                assert!(writes
+                    .as_array()
+                    .unwrap()
+                    .contains(&serde_json::json!("<attempt-worktree>/.git")));
+                *writes = serde_json::json!([]);
+                missing_git.security_policy["native_sandbox"]["filesystem_deny_write"] =
+                    writes.clone();
+                missing_git.effective_argv[settings] = unprotected.to_string();
+                assert!(require_current_native_policy(&missing_git).is_err());
+            }
             assert_eq!(
                 value["permissions"]["deny"]
                     .as_array()
@@ -1937,6 +2147,10 @@ mod tests {
                     .contains(&"Write".into()),
                 role != RoleKind::Implementer
             );
+            value["env"]["GIT_ALLOW_PROTOCOL"] = "file".into();
+            identity.effective_argv[settings] = value.to_string();
+            assert!(require_current_native_policy(&identity).is_err());
+            value["env"]["GIT_ALLOW_PROTOCOL"] = "".into();
             value["enabledPlugins"]["cc-plugin-easel@builtin"] = true.into();
             identity.effective_argv[settings] = value.to_string();
             assert!(require_current_native_policy(&identity).is_err());
@@ -2033,7 +2247,7 @@ mod tests {
             .environment
             .iter()
             .any(|pair| pair == &("DISABLE_UPDATES".into(), "1".into())));
-        let command = prepared.command(&root.join("anchor"));
+        let command = prepared.process().command(&root.join("anchor"));
         assert!(command.get_argv().iter().any(|arg| arg == &executable));
         assert_eq!(
             command.get_env("AGENTPANE_ROLE_TOKEN"),
@@ -2176,9 +2390,14 @@ mod tests {
             writer_identity.security_policy["tools"],
             "Read,Grep,Glob,Edit,Write,Bash"
         );
-        assert!(writer_identity.security_policy["native_sandbox"]
-            .get("filesystem_deny_write")
-            .is_none());
+        assert_eq!(
+            writer_identity.security_policy["native_sandbox"]["filesystem_deny_write"],
+            serde_json::json!(["<attempt-worktree>/.git"])
+        );
+        assert!(writer
+            .process()
+            .supervised_command(&root.join("anchor"), &[root.join(".git")])
+            .is_err());
 
         let service_root = paths.root.canonicalize().unwrap();
         let worktree = service_root.join("artifacts/worktrees/claude-v3");

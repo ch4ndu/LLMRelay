@@ -120,7 +120,7 @@ impl Drop for Folder {
 
 fn print_policy(app: &Application, home: &Path, folder: &Path) -> Result<String> {
     outside_repository(folder)?;
-    let mut policy = protection::policy(app, home, folder, None)?;
+    let mut policy = protection::policy(app, home, folder, None, protection::SessionMode::Print)?;
     // No helper processes may survive a print turn. The working directory
     // stays empty, even when the CLI would normally create project files.
     policy.push_str("(deny process-fork)\n");
@@ -150,6 +150,7 @@ fn plan(app: &Application) -> Result<(Folder, protection::Launch)> {
         held: false,
     };
     let plan = protection::Launch {
+        mode: protection::SessionMode::Print,
         project: None,
         session_id,
         image,
@@ -493,6 +494,7 @@ fn next_turn_reuses_only_a_closed_conversation_without_old_members() -> Result<(
     let store = crate::store::Store::open(Path::new(":memory:"))?;
     let db = store.lock()?;
     let mut launch = protection::Launch {
+        mode: protection::SessionMode::Print,
         project: None,
         session_id: Uuid::new_v4(),
         image: serde_json::from_value(serde_json::json!({
@@ -523,5 +525,24 @@ fn next_turn_reuses_only_a_closed_conversation_without_old_members() -> Result<(
         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     )?;
     assert_eq!(counts, (1, 0, 0));
+    db.execute("UPDATE chats SET keyboard_requested=1", [])?;
+    assert!(launch.check_lease(&db, "conversation").is_err());
+    Ok(())
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn print_policy_protects_both_keychain_folders() -> Result<()> {
+    let (root, app, ..) = crate::server::web_operation_tests::server_test_application();
+    let home = Path::new("/synthetic-cli-home");
+    let profile = print_policy(&app, home, &home.join("separate-chat"))?;
+    let (owner, _, _) = crate::service::owner_identity()?;
+    for base in [owner.as_path(), home] {
+        let keychain = serde_json::to_string(&base.join("Library/Keychains"))?;
+        assert!(profile.contains(&format!(
+            "(deny file-read* file-write* (subpath {keychain}))"
+        )));
+    }
+    fs::remove_dir_all(root)?;
     Ok(())
 }

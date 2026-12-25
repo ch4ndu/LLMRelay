@@ -2134,7 +2134,7 @@ private struct Recipes: View {
         guard scope.canCreate(item), scope.editable(item, .recipe) else { return }
         let body: J = ["kind": "create_draft_from_recipe", "project_id": scope.project["id"], "operation_id": .string(UUID().uuidString),
                        "recipe_id": item["id"], "recipe_revision_id": item["revision_id"], "expected_recipe_version": item["version"]]
-        let detail = "Create one draft task without queueing it.\n\(item.revisionLabel) · \(item.revisionID)\n\(item.pins)\n\(recipeText(item))"
+        let detail = "Create one draft task without queueing it. Review its starting branch in Workspace setup before queueing.\n\(item.revisionLabel) · \(item.revisionID)\n\(item.pins)\n\(recipeText(item))"
         scope.submit(body, "Create draft", detail) { response in
             let receipt = response["result"]
             let version: J = item["family"] == "single_agent" ? 2 : 1
@@ -2822,7 +2822,7 @@ private struct DraftSchedules: View {
         Text(verbatim: item.scheduleLabel).font(studio.title).accessibilityAddTraits(.isHeader)
         if item.draftSchedule {
             StudioBadge("Draft only")
-            Text("Schedules create drafts. You decide when to queue them. If the service is off, missed drafts are skipped.")
+            Text("Schedules create drafts. Review each draft’s starting branch in Workspace setup before queueing. If the service is off, missed drafts are skipped.")
                 .foregroundColor(studio.muted)
         } else {
             StudioBadge("Legacy schedule", .pending)

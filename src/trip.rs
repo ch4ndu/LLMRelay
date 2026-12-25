@@ -1461,7 +1461,7 @@ pub(crate) fn bind_attempt_profiles(
     persist_attempt_profiles(connection, attempt_id, &profiles, now)
 }
 
-fn prepare_attempt_profiles(
+pub(crate) fn prepare_attempt_profiles(
     connection: &Connection,
     task_id: &str,
     cwd: &Path,
@@ -1503,7 +1503,7 @@ fn prepare_attempt_profiles(
     Ok(profiles)
 }
 
-fn persist_attempt_profiles(
+pub(crate) fn persist_attempt_profiles(
     connection: &Connection,
     attempt_id: &str,
     profiles: &[TaskProfileAuthority],
@@ -2114,6 +2114,7 @@ fn attempt_workspace_binding(connection: &Connection, attempt: &str) -> Result<O
 }
 
 fn verify_ready_workspace_policy(connection: &Connection, attempt_id: &str) -> Result<()> {
+    crate::workspace::branch::verify_active(connection, attempt_id)?;
     let workspace: Option<(String, String, String)> = connection
         .query_row(
             "SELECT path,state,policy_json FROM workspaces WHERE attempt_id=?1",
@@ -4263,6 +4264,7 @@ fn activation_is_current(
         proposal.guidance,
         Some(&activation.setup),
         true,
+        false,
     )?
     .is_none())
 }
@@ -9293,7 +9295,8 @@ fn authorize_check(
         bail!("a denied selected check is an exact current-scope decision")
     }
     let now = Utc::now().to_rfc3339();
-    let mut connection = store.lock()?;
+    let mut admission = store.admission_connection()?;
+    let connection = admission.transaction()?;
     let workspace_binding = attempt_workspace_binding(&connection, attempt_id)?;
     verify_ready_workspace_policy(&connection, attempt_id)?;
     let (kind, executable, arguments, shell, cwd, candidate): (String,Option<String>,Option<String>,Option<String>,String,String) = connection.query_row(
@@ -9329,7 +9332,7 @@ fn authorize_check(
     let selected_binding: String = connection.query_row(
         "SELECT json_array(a.phase,a.candidate_hash,a.selected_checks_revision,c.command_kind,c.executable,c.arguments_json,c.shell_command,c.cwd,c.enabled,s.required) FROM attempts a JOIN trip_selected_checks s ON s.attempt_id=a.id AND s.revision=a.selected_checks_revision JOIN trip_verification_checks c ON c.id=s.check_id WHERE a.id=?1 AND c.id=?2", params![attempt_id,check_id], |row| row.get(0),
     )?;
-    let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let tx = connection;
     if let Some(result) = lookup_trip_receipt(&tx, receipt)? {
         return Ok(result);
     }
@@ -9473,10 +9476,10 @@ fn authorize_implementation(
 ) -> Result<OperationResult> {
     let operation_id = receipt.operation_id;
     let now = Utc::now().to_rfc3339();
-    let mut connection = store.lock()?;
-    let workspace_binding = attempt_workspace_binding(&connection, attempt_id)?;
-    verify_ready_workspace_policy(&connection, attempt_id)?;
-    let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let mut connection = store.admission_connection()?;
+    let tx = connection.transaction()?;
+    let workspace_binding = attempt_workspace_binding(&tx, attempt_id)?;
+    verify_ready_workspace_policy(&tx, attempt_id)?;
     if let Some(result) = lookup_trip_receipt(&tx, receipt)? {
         return Ok(result);
     }
@@ -9599,10 +9602,10 @@ fn authorize_additional_explorer(
         bail!("Explorer authorization justification contains prohibited sensitive material")
     }
     let now = Utc::now().to_rfc3339();
-    let mut connection = store.lock()?;
-    let workspace_binding = attempt_workspace_binding(&connection, attempt_id)?;
-    verify_ready_workspace_policy(&connection, attempt_id)?;
-    let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let mut connection = store.admission_connection()?;
+    let tx = connection.transaction()?;
+    let workspace_binding = attempt_workspace_binding(&tx, attempt_id)?;
+    verify_ready_workspace_policy(&tx, attempt_id)?;
     if let Some(result) = lookup_trip_receipt(&tx, receipt)? {
         return Ok(result);
     }
@@ -9662,17 +9665,17 @@ fn authorize_final_repair_recheck(
     let operation_id = receipt.operation_id;
     let request_hash = receipt.request_hash;
     let now = Utc::now().to_rfc3339();
-    let mut connection = store.lock()?;
-    let workspace_binding = attempt_workspace_binding(&connection, attempt_id)?;
-    let recorded_domain: bool = connection.query_row(
+    let mut connection = store.admission_connection()?;
+    let tx = connection.transaction()?;
+    let workspace_binding = attempt_workspace_binding(&tx, attempt_id)?;
+    let recorded_domain: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM trip_repair_cycles WHERE attempt_id=?1 AND operation_id=?2)",
         params![attempt_id, operation_id],
         |row| row.get(0),
     )?;
     if !recorded_domain {
-        verify_ready_workspace_policy(&connection, attempt_id)?;
+        verify_ready_workspace_policy(&tx, attempt_id)?;
     }
-    let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     if let Some(result) = lookup_trip_receipt(&tx, receipt)? {
         return Ok(result);
     }
@@ -13507,8 +13510,8 @@ pub fn record_explorer_decision(
         bail!("Explorer decision is too large")
     }
     let id = uuid::Uuid::new_v4().to_string();
-    let mut connection = store.lock()?;
-    let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let mut connection = store.admission_connection()?;
+    let tx = connection.transaction()?;
     require_current_manager_authority(&tx, context)?;
     require_attempt_ready(&tx, &context.attempt_id, None)?;
     let (phase, candidate): (String, Option<String>) = tx.query_row(
@@ -13856,8 +13859,8 @@ pub fn configure_lanes(
     let mut admitted_scopes: Vec<(String, Vec<String>, Vec<String>, Vec<String>)> = Vec::new();
     let mut dependency_map: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let now = Utc::now().to_rfc3339();
-    let mut connection = store.lock()?;
-    let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let mut connection = store.admission_connection()?;
+    let tx = connection.transaction()?;
     require_current_manager_authority(&tx, context)?;
     require_attempt_ready(&tx, &context.attempt_id, None)?;
     let reviewed = approved_lane_ownership(&tx, &context.attempt_id)?.ok_or_else(|| {
@@ -13874,6 +13877,13 @@ pub fn configure_lanes(
         |row| row.get(0),
     )?;
     let source_root = PathBuf::from(source_root_text).canonicalize()?;
+    let private = if crate::workspace::setup::has_private_files(&tx, &context.attempt_id)? {
+        let files = crate::workspace::setup::exclusions(&tx, &context.attempt_id)?;
+        files.check_value(input)?;
+        files.paths
+    } else {
+        BTreeSet::new()
+    };
     let existing: i64 = tx.query_row(
         "SELECT COUNT(*) FROM implementation_lanes WHERE attempt_id=?1",
         params![context.attempt_id],
@@ -13902,6 +13912,12 @@ pub fn configure_lanes(
             .chain(protected.iter())
         {
             validate_relative(path)?;
+            if private
+                .iter()
+                .any(|name| path == "." || path.eq_ignore_ascii_case(name))
+            {
+                bail!("Keep private workspace settings outside lane source bindings.")
+            }
         }
         for (left_index, left) in owned_paths.iter().enumerate() {
             if owned_paths
@@ -14077,8 +14093,8 @@ pub fn request_integration(
     }
     let ordered = string_array(capsule, "ordered_lanes")?;
     let now = Utc::now().to_rfc3339();
-    let mut connection = store.lock()?;
-    let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let mut connection = store.admission_connection()?;
+    let tx = connection.transaction()?;
     require_current_manager_authority(&tx, context)?;
     require_attempt_ready(&tx, &context.attempt_id, None)?;
     let phase: String = tx.query_row(
@@ -14114,7 +14130,7 @@ pub fn request_integration(
     if writers_active {
         bail!("integration request waits for every lane writer to become quiescent")
     }
-    let worktree_scope = verify_lane_worktree_scope(&tx, &context.attempt_id)?;
+    let worktree_scope = verify_lane_worktree_scope(&tx, &context.attempt_id, capsule)?;
     let mut stored_capsule = capsule.clone();
     stored_capsule
         .as_object_mut()
@@ -14193,6 +14209,7 @@ pub(crate) fn reconcile_integration_dispatch(
 fn verify_lane_worktree_scope(
     connection: &Connection,
     attempt_id: &str,
+    capsule: &serde_json::Value,
 ) -> Result<serde_json::Value> {
     let (workspace_text,base_revision,policy_json):(String,String,String)=connection.query_row(
         "SELECT path,base_revision,policy_json FROM workspaces WHERE attempt_id=?1 AND state='ready'",
@@ -14200,10 +14217,21 @@ fn verify_lane_worktree_scope(
     )?;
     let workspace = PathBuf::from(workspace_text).canonicalize()?;
     let policy: serde_json::Value = serde_json::from_str(&policy_json)?;
-    let excluded = verified_policy_paths(&workspace, &policy)?;
+    let mut excluded = verified_policy_paths(&workspace, &policy)?;
+    let private = crate::workspace::setup::exclusions(connection, attempt_id)?;
+    private.check_value(capsule)?;
+    excluded.extend(private.paths.iter().cloned());
     let mut observed = git_null_paths(
         &workspace,
-        &["diff", "--name-only", "-z", &base_revision, "--"],
+        &[
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--name-only",
+            "-z",
+            &base_revision,
+            "--",
+        ],
     )?;
     observed.extend(git_null_paths(
         &workspace,
@@ -14221,6 +14249,9 @@ fn verify_lane_worktree_scope(
     )?;
     let unrelated_ignored = ignored.difference(&excluded).cloned().collect::<Vec<_>>();
     if !unrelated_ignored.is_empty() {
+        if !private.paths.is_empty() {
+            bail!("Remove unreviewed ignored files before integrating these lanes.")
+        }
         bail!(
             "task worktree contains unrelated ignored files: {}",
             unrelated_ignored.join(", ")
@@ -14228,10 +14259,17 @@ fn verify_lane_worktree_scope(
     }
     observed.retain(|path| !excluded.contains(path));
     for relative in &observed {
+        private.check(relative.as_bytes())?;
         validate_relative(relative)?;
         let path = workspace.join(relative);
         if path.exists() {
             ensure_no_symlink_ancestry(&workspace, &path)?;
+            if !private.paths.is_empty() && path.is_file() {
+                if path.metadata()?.len() > 10 * 1024 * 1024 {
+                    bail!("This change is too large to check for private setup data.")
+                }
+                private.check_file(relative, &fs::read(&path)?)?;
+            }
         }
     }
     let lane_rows = {
@@ -14308,7 +14346,10 @@ fn verify_lane_worktree_scope(
     )
 }
 
-fn verified_policy_paths(workspace: &Path, policy: &serde_json::Value) -> Result<BTreeSet<String>> {
+pub(crate) fn verified_policy_paths(
+    workspace: &Path,
+    policy: &serde_json::Value,
+) -> Result<BTreeSet<String>> {
     let policy_files = policy
         .get("files")
         .and_then(|value| value.as_object())
@@ -14334,9 +14375,7 @@ fn verified_policy_paths(workspace: &Path, policy: &serde_json::Value) -> Result
 }
 
 fn git_null_paths(root: &Path, arguments: &[&str]) -> Result<BTreeSet<String>> {
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(root)
+    let output = crate::workspace::read_only_git_command(root)?
         .args(arguments)
         .output()?;
     if !output.status.success() {
@@ -14433,10 +14472,13 @@ pub fn yield_lane(
         bail!("agent_claimed_output_hash is not SHA-256")
     }
     let now = Utc::now().to_rfc3339();
-    let mut connection = store.lock()?;
-    let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let mut connection = store.admission_connection()?;
+    let tx = connection.transaction()?;
     require_current_lane_implementer_authority(&tx, context)?;
     require_attempt_ready(&tx, &context.attempt_id, None)?;
+    if crate::workspace::setup::has_private_files(&tx, &context.attempt_id)? {
+        crate::workspace::setup::exclusions(&tx, &context.attempt_id)?.check_value(input)?;
+    }
     let (owned_json, protected_json, expected_sources): (String, String, String) = tx.query_row(
         "SELECT owned_paths_json,protected_paths_json,source_hashes_json
          FROM implementation_lanes WHERE id=?1 AND attempt_id=?2",
@@ -14488,8 +14530,8 @@ pub fn select_checks(
         bail!("selected check ids must be unique")
     }
     let now = Utc::now().to_rfc3339();
-    let mut connection = store.lock()?;
-    let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let mut connection = store.admission_connection()?;
+    let tx = connection.transaction()?;
     require_current_manager_authority(&tx, context)?;
     require_attempt_ready(&tx, &context.attempt_id, None)?;
     let (phase, revision): (String, i64) = tx.query_row(
@@ -14563,8 +14605,8 @@ pub fn submit_conformance(
         validate_conformance_section(&input[field], field)?;
     }
     let now = Utc::now().to_rfc3339();
-    let mut connection = store.lock()?;
-    let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let mut connection = store.admission_connection()?;
+    let tx = connection.transaction()?;
     require_current_manager_authority(&tx, context)?;
     require_attempt_ready(&tx, &context.attempt_id, None)?;
     let (candidate, configured_hash, criteria_json): (String, String, String) = tx.query_row(
@@ -16067,6 +16109,16 @@ fn read_application_guidance(
     project: &str,
     proposal: &SetupProposal,
 ) -> Result<ReviewedGuidance> {
+    read_guidance_at(db, project, proposal, None, false)
+}
+
+fn read_guidance_at(
+    db: &Connection,
+    project: &str,
+    proposal: &SetupProposal,
+    pin: Option<&str>,
+    allow_descendant: bool,
+) -> Result<ReviewedGuidance> {
     let mut reviewed = ReviewedGuidance::default();
     if !proposal.application_owned() {
         return Ok(reviewed);
@@ -16077,7 +16129,9 @@ fn read_application_guidance(
         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     )?;
     let root = Path::new(&path).canonicalize()?;
-    validate_guidance_files(&root, proposal)?;
+    if pin.is_none() {
+        validate_guidance_files(&root, proposal)?;
+    }
     let mut optional = Vec::new();
     for relative in &proposal.guidance {
         if relative == "AGENTS.md" {
@@ -16095,12 +16149,18 @@ fn read_application_guidance(
         return Ok(reviewed);
     }
     let repository = crate::workspace::inspect_for_registration(&root)?;
-    if repository.identity != identity || repository.head != base {
+    if repository.identity != identity
+        || (pin.is_none()
+            && repository.head != base
+            && !(allow_descendant
+                && repository.branch.is_some()
+                && crate::workspace::is_ancestor(&repository, &base, &repository.head)?))
+    {
         bail!("The registered project changed. Relink it and review the guides again.")
     }
     let files = crate::workspace::committed_guides(
         &repository.common_directory,
-        &base,
+        pin.unwrap_or(&base),
         &optional,
         crate::workflow::MAX_GUIDANCE_FILE_BYTES,
     )
@@ -16112,12 +16172,14 @@ fn read_application_guidance(
     }
     let mut hashes = Vec::with_capacity(files.len());
     for (relative, bytes) in optional.into_iter().zip(files) {
-        let file = contained_path(&root, relative, true)?;
         let hash = sha256(&bytes);
-        if fs::metadata(&file)?.len() != bytes.len() as u64
-            || hash_file(&file)?.as_deref() != Some(hash.as_str())
-        {
-            bail!("The guide at {relative} differs from the registered commit. Review the guides again.")
+        if pin.is_none() {
+            let file = contained_path(&root, relative, true)?;
+            if fs::metadata(&file)?.len() != bytes.len() as u64
+                || hash_file(&file)?.as_deref() != Some(hash.as_str())
+            {
+                bail!("The guide at {relative} differs from the registered commit. Review the guides again.")
+            }
         }
         hashes.push((relative, hash));
         reviewed.files.insert(relative.to_owned(), bytes);
@@ -16131,6 +16193,16 @@ fn require_setup_guidance(
     db: &Connection,
     setup: &str,
     active_paths: Option<&[String]>,
+) -> Result<ReviewedGuidance> {
+    require_guidance_at(db, setup, active_paths, None, false)
+}
+
+fn require_guidance_at(
+    db: &Connection,
+    setup: &str,
+    active_paths: Option<&[String]>,
+    pin: Option<&str>,
+    allow_descendant: bool,
 ) -> Result<ReviewedGuidance> {
     let row: Option<(String, String, String, Option<String>, Option<String>, Option<String>)> = db.query_row(
         "SELECT p.id,p.base_revision,so.proposal_json,so.proposal_hash,so.guidance_base_revision,so.guidance_hash
@@ -16156,7 +16228,7 @@ fn require_setup_guidance(
     {
         bail!("Review the guides at the registered commit and save a new setup draft.")
     }
-    let reviewed = read_application_guidance(db, &project, &proposal)?;
+    let reviewed = read_guidance_at(db, &project, &proposal, pin, allow_descendant)?;
     if reviewed.base_revision != base || reviewed.binding_hash != hash {
         bail!("The selected guides need review at the registered commit. Save a new setup draft.")
     }
@@ -16182,11 +16254,73 @@ fn attempt_guidance(db: &Connection, attempt: &str) -> Result<ReviewedGuidance> 
     };
     let paths: Vec<String> = serde_json::from_str(&paths)?;
     let setup = runtime_fixture_scope(db, &project)?.0;
-    require_setup_guidance(db, &setup, Some(&paths))
+    let pin = crate::workspace::reservation::pinned(db, attempt)?;
+    let Some(pin) = pin else {
+        return require_setup_guidance(db, &setup, Some(&paths));
+    };
+    // Validate setup against its own reference. The task review separately binds
+    // the immutable bytes used in this attempt, including a tracked AGENTS.md.
+    let (path, reference): (String, String) = db.query_row(
+        "SELECT repository_path,base_revision FROM projects WHERE id=?1",
+        [&project],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let mut reviewed = require_guidance_at(db, &setup, Some(&paths), Some(&reference), false)?;
+    let repo = crate::workspace::inspect_for_registration(Path::new(&path))?;
+    for relative in paths {
+        if crate::workspace::tree_entry(&repo, &pin, &relative)?.is_some() {
+            let bytes = crate::workspace::committed_guides(
+                &repo.common_directory,
+                &pin,
+                &[&relative],
+                crate::workflow::MAX_GUIDANCE_FILE_BYTES,
+            )?
+            .pop()
+            .context("Missing reviewed guide.")?;
+            reviewed.files.insert(relative, bytes);
+        } else if relative != "AGENTS.md" {
+            bail!("The selected commit is missing a reviewed guide.");
+        }
+    }
+    Ok(reviewed)
 }
 
 pub(crate) fn require_launch_guidance(db: &Connection, attempt: &str) -> Result<()> {
     attempt_guidance(db, attempt)?;
+    Ok(())
+}
+
+pub(crate) fn require_local_task_guide(
+    db: &Connection,
+    project: &str,
+    task: &str,
+    bytes: &[u8],
+) -> Result<()> {
+    let project: Option<String> = db
+        .query_row(
+            "SELECT p.project_id FROM trip_project_state p
+         JOIN trip_config_revisions r ON r.id=p.active_config_revision_id
+         LEFT JOIN task_workflow_selections s ON s.task_id=?1
+         WHERE p.project_id=?2 AND coalesce(s.family,'trip')='trip'
+           AND json_extract(r.config_json,'$.workflow_storage')='application'",
+            [task, project],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(project) = project {
+        require_local_project_guide(db, &project, bytes)?;
+    }
+    Ok(())
+}
+
+fn require_local_project_guide(db: &Connection, project: &str, bytes: &[u8]) -> Result<()> {
+    let setup = runtime_fixture_scope(db, project)?.0;
+    let approved: String = db.query_row(
+        "SELECT json_extract(proposal_json,'$.agents_file.approved_content') FROM trip_setup_operations
+         WHERE id=?1 AND project_id=?2 AND state='activated'",params![setup,project],|r| r.get(0))?;
+    if approved.as_bytes() != bytes {
+        bail!("Review changes to the local AGENTS.md in Project setup before continuing.");
+    }
     Ok(())
 }
 
@@ -17345,8 +17479,10 @@ pub fn materialize_project_policy(
     let frozen_policy: serde_json::Value = serde_json::from_str(&frozen_policy_json)?;
     let borrowed = crate::workspace::policy_mode(&frozen_policy)?
         == crate::domain::WorkspaceMode::MainCheckout;
-    let (root, manifest_hash, guidance, rework_source, migration_guidance, reviewed) = {
-        let connection = store.lock()?;
+    let reader = store.independent_reader()?;
+    let (root, manifest_hash, guidance, rework_source, migration_guidance, reviewed, binding) = {
+        let mut db = reader.lock()?;
+        let connection = db.transaction()?;
         require_attempt_ready(&connection, attempt_id, None)?;
         let reviewed = attempt_guidance(&connection, attempt_id)?;
         let (root, manifest_hash, guidance, active_configuration): (String, String, String, String) = connection.query_row(
@@ -17392,11 +17528,12 @@ pub fn materialize_project_policy(
             rework_source,
             migration_guidance,
             reviewed,
+            crate::workspace::reservation::setup_binding(&connection, attempt_id)?,
         )
     };
     let root = PathBuf::from(root).canonicalize()?;
     if borrowed {
-        let connection = store.lock()?;
+        let connection = reader.lock()?;
         let task_id: String = connection.query_row(
             "SELECT task_id FROM attempts WHERE id=?1",
             params![attempt_id],
@@ -17466,9 +17603,16 @@ pub fn materialize_project_policy(
                 .with_context(|| format!("Review the guide at {relative} in Project setup."))?
                 .clone()
         } else {
-            let source = contained_path(&root, &relative, true)
-                .with_context(|| format!("The instructions at {relative} are missing. Restore the approved file in the original folder. AgentPane won’t create it."))?;
-            fs::read(&source)?
+            crate::workspace::reservation::legacy_guide(&*reader.lock()?, attempt_id, &root, &relative)
+                .map_err(|error| {
+                    if borrowed && error.downcast_ref::<std::io::Error>()
+                        .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+                    {
+                        error.context(format!("The instructions at {relative} are missing. Restore the approved file in the original folder."))
+                    } else {
+                        error.context(format!("Could not read the approved instructions at {relative}. Review the project guides."))
+                    }
+                })?
         };
         let expected = sha256(&bytes);
         let destination = workspace.join(&relative);
@@ -17513,7 +17657,11 @@ pub fn materialize_project_policy(
         }
         copied.insert(relative, serde_json::Value::String(expected));
     }
-    let connection = store.lock()?;
+    let mut db = store.admission_connection()?;
+    let connection = db.transaction()?;
+    if crate::workspace::reservation::setup_binding(&connection, attempt_id)? != binding {
+        bail!("Workspace authorization changed during policy preparation.");
+    }
     if borrowed {
         let task_id: String = connection.query_row(
             "SELECT task_id FROM attempts WHERE id=?1",
@@ -17597,6 +17745,7 @@ pub fn materialize_project_policy(
             ],
         )?;
     }
+    connection.commit()?;
     Ok(policy)
 }
 
@@ -17664,6 +17813,31 @@ pub fn start_baseline_problem(
     project_id: &str,
     check_head: bool,
 ) -> Result<Option<String>> {
+    baseline_problem(connection, project_id, check_head, None)
+}
+
+pub(crate) fn task_baseline_problem(
+    connection: &Connection,
+    project_id: &str,
+    task: &str,
+    check_head: bool,
+) -> Result<Option<String>> {
+    let separate = crate::workspace::reservation::ordinary(connection, task)?;
+    let choice = crate::workspace::branch::choice(connection, task)?;
+    baseline_problem(
+        connection,
+        project_id,
+        check_head && !separate,
+        separate.then_some(choice.as_deref().unwrap_or_default()),
+    )
+}
+
+pub(crate) fn baseline_problem(
+    connection: &Connection,
+    project_id: &str,
+    check_head: bool,
+    selected: Option<&str>,
+) -> Result<Option<String>> {
     let row: Option<(String, String, String, Option<String>, Option<String>)> = connection
         .query_row(
             "SELECT p.repository_path,p.base_revision,s.manifest_hash,
@@ -17691,6 +17865,49 @@ pub fn start_baseline_problem(
         .map(serde_json::from_str)
         .transpose()?
         .unwrap_or_default();
+    if let Some(branch) = selected {
+        let Ok(root) = Path::new(&root).canonicalize() else {
+            return Ok(Some("AgentPane cannot open the project folder. Restore it or use Validate and relink in Project settings.".into()));
+        };
+        let Ok(repo) = crate::workspace::inspect_for_registration(&root) else {
+            return Ok(Some("AgentPane cannot read the current commit of the project folder. Check the repository in Project settings.".into()));
+        };
+        if repo.branch.as_deref() == Some(branch) {
+            let mut paths = guidance.iter().map(String::as_str).collect::<Vec<_>>();
+            if !paths.contains(&"AGENTS.md") {
+                paths.push("AGENTS.md");
+            }
+            for path in &paths {
+                validate_relative(path)?;
+            }
+            let tracked = committed_hashes(&repo.root, &repo.head, &paths)?;
+            for (path, committed) in paths.into_iter().zip(tracked) {
+                let file = repo.root.join(path);
+                ensure_no_symlink_ancestry(&repo.root, &file)?;
+                if committed.is_none()
+                    && !(path == "AGENTS.md"
+                        && manifest_hash == crate::workflow_resources::workflow_hash()
+                        && guidance.iter().any(|guide| guide == path))
+                {
+                    continue;
+                }
+                let Ok((_, bytes)) = crate::workspace::reservation::read_local_input(&file) else {
+                    return Ok(Some(format!(
+                        "Restore the approved instructions at {path} or review the project guides."
+                    )));
+                };
+                if let Some(expected) = committed {
+                    if sha256(&bytes) != expected {
+                        return Ok(Some(format!("The instructions at {path} differ from the starting branch. Commit or restore the changes and review workspace setup.")));
+                    }
+                } else if let Err(error) =
+                    require_local_project_guide(connection, project_id, &bytes)
+                {
+                    return Ok(Some(format!("{error:#}")));
+                }
+            }
+        }
+    }
     let setup_operation_id =
         if manifest_hash == crate::workflow_resources::workflow_hash() && !guidance.is_empty() {
             match runtime_fixture_scope(connection, project_id) {
@@ -17713,6 +17930,7 @@ pub fn start_baseline_problem(
         guidance,
         setup_operation_id.as_deref(),
         check_head,
+        selected.is_some(),
     )
 }
 
@@ -17724,6 +17942,7 @@ fn project_baseline_problem(
     guidance: Vec<String>,
     setup_operation_id: Option<&str>,
     check_head: bool,
+    separate: bool,
 ) -> Result<Option<String>> {
     let Ok(root) = registered.canonicalize() else {
         return Ok(Some(format!(
@@ -17741,7 +17960,7 @@ fn project_baseline_problem(
         };
         if head != base {
             return Ok(Some(format!(
-                "The project folder is now at commit {}, but AgentPane starts new tasks from commit {}. Choose Validate and relink in Project settings to start new tasks from the current commit. Relinking is available when no task in this project is running.",
+                "The project folder is now at commit {}. AgentPane could not confirm the history and reviewed instructions from commit {}. Review Project setup and choose Validate and relink when no task in this project is running.",
                 short(&head),
                 short(base)
             )));
@@ -17749,14 +17968,18 @@ fn project_baseline_problem(
     }
     // A missing commit would otherwise read as a commit without any of the
     // files below, which never conflicts.
-    let base_readable = Command::new("git")
-        .arg("-C")
-        .arg(&root)
+    let base_readable = crate::workspace::read_only_git_command(&root)?
         .args(["cat-file", "-e", &format!("{base}^{{commit}}")])
         .stderr(std::process::Stdio::null())
         .status()
         .is_ok_and(|status| status.success());
     if !base_readable {
+        if separate {
+            let current = crate::workspace::head(&root)
+                .map(|head| format!(" The project folder is now at commit {}.", short(&head)))
+                .unwrap_or_default();
+            return Ok(Some(format!("AgentPane cannot read commit {} used for Project setup.{current} Check the registered repository and choose Validate and relink in Project settings.", short(base))));
+        }
         return Ok(Some(format!(
             "AgentPane cannot read commit {}, which new tasks in this project start from, in the project folder {}. Check that the folder is still the project's Git repository, then choose Validate and relink in Project settings so new tasks start from its current commit.",
             short(base),
@@ -17830,13 +18053,19 @@ fn project_baseline_problem(
                 "Review the project guides and save a new setup draft.".into(),
             ));
         };
-        if let Err(error) = require_setup_guidance(connection, setup, Some(&guidance)) {
+        if let Err(error) = require_guidance_at(
+            connection,
+            setup,
+            Some(&guidance),
+            separate.then_some(base),
+            false,
+        ) {
             return Ok(Some(format!("{error:#}")));
         }
     }
     for relative in guidance {
         validate_relative(&relative)?;
-        if managed && relative != "AGENTS.md" {
+        if separate || (managed && relative != "AGENTS.md") {
             continue;
         }
         if let Some(hash) = hash_file(&root.join(&relative))? {

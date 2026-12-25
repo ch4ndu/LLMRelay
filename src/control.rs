@@ -2056,6 +2056,15 @@ fn dispatch(
             ControlResponse::success(app.record_functional_main_checkout_proof(&proof)?)
         }
         ControlRequest::HumanCommand { command } => {
+            if matches!(
+                command,
+                crate::domain::HumanCommand::ApproveWorkspaceSetup { .. }
+                    | crate::domain::HumanCommand::ResumeReviewCommit { .. }
+                    | crate::domain::HumanCommand::SetStartingBranch { .. }
+                    | crate::domain::HumanCommand::SetDeliveryRepository { .. }
+            ) {
+                anyhow::bail!("Review workspace setup in the desktop app.")
+            }
             ControlResponse::success(app.execute_human_command(&command)?)
         }
         ControlRequest::SchedulerRunOnce => ControlResponse::success(app.coordinator_tick()?),
@@ -2935,7 +2944,7 @@ mod tests {
                 "/api/chat/command",
                 serde_json::json!({
                     "kind":"open","operation_id":open,"expected_version":2,"title":"Personal",
-                    "project_id":null,"project_review":null,"keyboard_requested":false,
+                    "project_id":null,"project_review":null,"text_only":true,
                     "path":"/private-example","allow_limited":false
                 }),
             );
@@ -2952,24 +2961,41 @@ mod tests {
                 assert!(body.get("terminal_refusal").is_none());
                 assert!(!body["error"].as_str().unwrap().contains("/private-example"));
             }
-            let relink = chat(
-                "/api/chat/command",
-                serde_json::json!({
-                    "kind":"open","operation_id":uuid::Uuid::new_v4(),"expected_version":2,
-                    "title":"Reviewed project","project_id":"project","path":null,
-                    "project_review":{"version":2,"repository_path":"/tmp/project",
-                       "repository_identity":"control-g14-project","display_name":"project"},
-                    "allow_limited":true,"keyboard_requested":false
-                }),
+            let review = serde_json::json!({"version":2,"repository_path":"/tmp/project",
+                "repository_identity":"control-g14-project","display_name":"project"});
+            assert_eq!(
+                app.store.lock()?.execute(
+                    "UPDATE projects SET repository_path='/tmp/relinked',version=version+1
+                 WHERE id='project' AND version=?1 AND repository_path=?2
+                 AND repository_identity=?3 AND display_name=?4 AND internal_purpose IS NULL",
+                    params![
+                        review["version"].as_i64(),
+                        review["repository_path"].as_str(),
+                        review["repository_identity"].as_str(),
+                        review["display_name"].as_str()
+                    ],
+                )?,
+                1
             );
-            app.store.lock()?.execute("UPDATE projects SET repository_path='/tmp/relinked',version=version+1 WHERE id='project'", [])?;
-            let refused = client.request(&relink).await?.result;
-            assert_eq!(refused["status"], 409);
-            assert_eq!(refused["body"]["outcome_unknown"], false);
-            assert!(refused["body"]["error"]
-                .as_str()
-                .unwrap()
-                .contains("folder changed"));
+            for (field, consent, reason) in [
+                ("keyboard_requested", false, "Invalid chat request"),
+                ("text_only", true, "folder changed"),
+            ] {
+                let id = uuid::Uuid::new_v4().to_string();
+                let relink = chat(
+                    "/api/chat/command",
+                    serde_json::json!({
+                        "kind":"open","operation_id":id,"expected_version":2,
+                        "title":"Reviewed project","project_id":"project","path":null,
+                        "project_review":review,"allow_limited":true,(field):consent
+                    }),
+                );
+                let refused = client.request(&relink).await?.result;
+                assert_eq!(refused["status"], 409);
+                assert_eq!(refused["body"]["operation_id"], id);
+                assert_eq!(refused["body"]["outcome_unknown"], false);
+                assert!(refused["body"]["error"].as_str().unwrap().contains(reason));
+            }
             let snapshot = client.request(&state).await?.result;
             assert_eq!(snapshot["body"]["chat"]["open_limit"], 2);
             assert_eq!(snapshot["body"]["chat"]["version"], 2);
@@ -3248,7 +3274,7 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("Protocol negotiation refused (missing_required_feature)"));
-        for generation in [1, 2, 3] {
+        for generation in [1, 2, 3, 4] {
             let old_generation = async {
                 let (reader, mut writer) = accept_control_stream(&listener).await?.into_split();
                 let mut reader = BufReader::new(reader);
@@ -3257,7 +3283,7 @@ mod tests {
                         .await?
                         .context("missing client handshake")?;
                 let hello: Hello = serde_json::from_slice(&frame)?;
-                assert_eq!(hello.declaration.generation, 4);
+                assert_eq!(hello.declaration.generation, 5);
                 let mut descriptor =
                     protocol::Descriptor::new("older".into(), ClientKind::HumanCli);
                 descriptor.generation = generation;
@@ -4250,12 +4276,13 @@ mod tests {
             (br#"{"kind":"hello","generation":1,"client_kind":"human_cli","required_features":[]}"#.as_slice(), "incompatible_generation"),
             (br#"{"kind":"hello","generation":2,"client_kind":"human_cli","required_features":[]}"#.as_slice(), "incompatible_generation"),
             (br#"{"kind":"hello","generation":3,"client_kind":"human_cli","required_features":[]}"#.as_slice(), "incompatible_generation"),
-            (br#"{"kind":"hello","generation":5,"client_kind":"human_cli","required_features":[]}"#.as_slice(), "incompatible_generation"),
-            (br#"{"kind":"hello","generation":4,"client_kind":"human_cli","required_features":["native_desktop_v1","conversation_v1"]}"#.as_slice(), "missing_required_feature"),
+            (br#"{"kind":"hello","generation":4,"client_kind":"human_cli","required_features":[]}"#.as_slice(), "incompatible_generation"),
+            (br#"{"kind":"hello","generation":6,"client_kind":"human_cli","required_features":[]}"#.as_slice(), "incompatible_generation"),
+            (br#"{"kind":"hello","generation":5,"client_kind":"human_cli","required_features":["native_desktop_v1","conversation_v1"]}"#.as_slice(), "missing_required_feature"),
             (br#"{"kind":"hello","generation":0,"client_kind":"human_cli","required_features":[]}"#.as_slice(), "incompatible_generation"),
-            (br#"{"kind":"hello","generation":4,"client_kind":"browser","required_features":[]}"#.as_slice(), "wrong_client_kind"),
-            (br#"{"kind":"hello","generation":4,"client_kind":"human_cli","required_features":["native_provider_supported"]}"#.as_slice(), "missing_required_feature"),
-            (br#"{"kind":"hello","generation":4,"client_kind":"human_cli","required_features":[],"extra":true}"#.as_slice(), "malformed"),
+            (br#"{"kind":"hello","generation":5,"client_kind":"browser","required_features":[]}"#.as_slice(), "wrong_client_kind"),
+            (br#"{"kind":"hello","generation":5,"client_kind":"human_cli","required_features":["native_provider_supported"]}"#.as_slice(), "missing_required_feature"),
+            (br#"{"kind":"hello","generation":5,"client_kind":"human_cli","required_features":[],"extra":true}"#.as_slice(), "malformed"),
         ] {
             let (server, client) = UnixStream::pair().unwrap();
             let (server_reader, mut server_writer) = server.into_split();
@@ -4306,7 +4333,7 @@ mod tests {
         });
         let (client_reader, mut client_writer) = client.into_split();
         let mut client_reader = BufReader::new(client_reader);
-        let hello = b"{\"kind\":\"hello\",\"generation\":4,\"client_kind\":\"human_cli\",\"required_features\":[\"control_requests_v1\"]}\n";
+        let hello = b"{\"kind\":\"hello\",\"generation\":5,\"client_kind\":\"human_cli\",\"required_features\":[\"control_requests_v1\"]}\n";
         client_writer.write_all(hello).await.unwrap();
         let mut response = Vec::new();
         client_reader
@@ -4449,7 +4476,7 @@ mod tests {
         });
         let (client_reader, mut client_writer) = client.into_split();
         let mut client_reader = BufReader::new(client_reader);
-        client_writer.write_all(b"{\"kind\":\"hello\",\"generation\":4,\"client_kind\":\"attachment\",\"required_features\":[\"attachment_v1\"]}\n").await.unwrap();
+        client_writer.write_all(b"{\"kind\":\"hello\",\"generation\":5,\"client_kind\":\"attachment\",\"required_features\":[\"attachment_v1\"]}\n").await.unwrap();
         let mut descriptor = Vec::new();
         client_reader
             .read_until(b'\n', &mut descriptor)

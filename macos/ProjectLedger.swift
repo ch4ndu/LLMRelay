@@ -932,6 +932,8 @@ private struct LessonBrowser: View {
             .fixedSize(horizontal: false, vertical: true)
         Label { Text(verbatim: item["path"].text).textSelection(.enabled) } icon: { Image(systemName: "doc") }
         Text(verbatim: "Source task · " + taskName(task)).font(.callout).textSelection(.enabled)
+        DeliveryStatus(model: model, task: model.state.row("tasks", task),
+                       attemptID: item["attempt_id"].text, snapshotID: item["snapshot_id"].text)
         Text("\(desktopWords(item["role"].text).capitalized) · \(WorkspaceTicket.providerName(item["provider"].text)) · Accepted \(item["accepted_at"].localTime)")
             .font(.caption).foregroundColor(studio.muted)
         Text(verbatim: "Check · " + (item["check_name"].present ? item["check_name"].text : item["check_id"].text))
@@ -958,7 +960,7 @@ private struct LessonBrowser: View {
     private func availability(_ item: J) -> String {
         switch item["availability"].text {
         case "available": return "Reuse depends on the task’s files and memory settings."
-        case "awaiting_delivery": return "Accepted · waiting for Apply or delivery confirmation."
+        case "awaiting_delivery": return "This lesson needs verified integration. Check the source task’s merge in Changes, then refresh."
         case "awaiting_proof": return "File not verified. Choose Check source file before comparing or drafting."
         default: return "Verification unavailable. Refresh lessons to check again."
         }

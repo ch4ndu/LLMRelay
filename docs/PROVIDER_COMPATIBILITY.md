@@ -14,11 +14,12 @@ Neither local check publishes a signed compatibility update.
 
 ## Separate chat on macOS
 
-Claude Code 2.1.357 with Opus 5.6 High passed the
-[disposable restrictions check](FOCUS_QUEUE_EXECUTION.md#findings-from-the-disposable-checks)
-on a child process. The interactive terminal could not verify the
-current conversation and account. The service therefore refuses new
-chats and keyboard input. Task roles have separate requirements.
+Chat supports the verified build of Claude Code 2.1.357 with Opus 5.6
+High on Apple silicon Macs. The CLI handles sign-in. AgentPane checks the live
+conversation, then validates the model and empty tool list on each
+turn. It ignores account details. A different build needs its own
+[check](FOCUS_QUEUE_EXECUTION.md#findings-from-the-disposable-checks).
+Task roles have separate requirements.
 
 Codex 0.180.0 and Antigravity 1.6.3 could redraw a terminal. The checks
 didn't establish the same restrictions for child processes. Those

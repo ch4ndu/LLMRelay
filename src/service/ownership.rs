@@ -155,9 +155,13 @@ impl Origin {
                         && !path.starts_with(project)
                         && !common.starts_with(path)
                         && admin.parent() == Some(common.join("worktrees").as_path())
-                        && matches!(head.len(), 40 | 64)
-                        && head.bytes().all(|b| b.is_ascii_hexdigit()),
-                    "This is not a managed detached task copy."
+                        && ((matches!(head.len(), 40 | 64)
+                            && head.bytes().all(|b| b.is_ascii_hexdigit()))
+                            || head
+                                .strip_prefix("ref: refs/heads/agentpane/task-")
+                                .is_some_and(|id| id.len() == 20
+                                    && id.bytes().all(|b| b.is_ascii_hexdigit()))),
+                    "This is not a managed task copy."
                 );
                 for (root, expected) in [(project, project_id), (common, common_id)] {
                     let metadata = fs::symlink_metadata(root)?;
@@ -209,8 +213,11 @@ impl Origin {
                         && read_text(&admin.join("HEAD"))? == *head
                         && fs::canonicalize(admin.join(read_text(&admin.join("commondir"))?))?
                             == *common,
-                    "Detached Git registration changed. Keep the task copy."
+                    "Git registration changed. Keep the task copy."
                 );
+                if head.starts_with("ref: ") {
+                    crate::workspace::branch::registered(path, common, admin, head)?;
+                }
             }
         }
         Ok(())
@@ -310,6 +317,7 @@ pub(super) fn forms_generation(file: &Value) -> Option<u32> {
         3 if file["journalGeneration"] == 2 && file["formsVersion"] == 2 => Some(2),
         3 if file["journalGeneration"] == 3 && file["formsVersion"] == 3 => Some(3),
         3 if file["journalGeneration"] == 4 && file["formsVersion"] == 4 => Some(4),
+        3 if file["journalGeneration"] == 5 && file["formsVersion"] == 5 => Some(5),
         _ => None,
     }
 }
@@ -345,8 +353,61 @@ fn desktop_forms(file: &Value, key: &str, generation: u32) -> bool {
                 && scope
                     .as_object()
                     .is_some_and(|o| o.len() == 10 + usize::from(o.contains_key("taskVersion")))
-                && draft_fields(kind, &form["fields"], legacy)
+                && if generation == 5
+                    && kind == "ticket"
+                    && form["fields"].get("startingBranch").is_some()
+                {
+                    let mut fields = form["fields"].clone();
+                    fields
+                        .as_object_mut()
+                        .and_then(|f| f.remove("startingBranch"))
+                        .is_some_and(|v| v.as_str().is_some_and(crate::workspace::branch::valid))
+                        && draft_fields(kind, &fields, legacy)
+                } else {
+                    draft_fields(kind, &form["fields"], legacy)
+                }
         })
+}
+
+fn desktop_chat_command(generation: Option<u64>, body: &Value) -> bool {
+    match generation {
+        Some(4) if body["kind"] == "open" => {}
+        Some(4 | 5) => return crate::chat::valid_command(body),
+        _ => return false,
+    }
+    // Inspect the original v4 fields. A keyboard choice never grants text consent.
+    let (Some(project), Some(review), Some(path)) = (
+        body.get("project_id"),
+        body.get("project_review"),
+        body.get("path"),
+    ) else {
+        return false;
+    };
+    body.as_object().is_some_and(|fields| fields.len() == 9)
+        && uuid(&body["operation_id"]).is_some_and(|id| !id.is_nil())
+        && body["expected_version"].is_i64()
+        && body["title"].is_string()
+        && body["keyboard_requested"].is_boolean()
+        && body["allow_limited"] == true
+        && if project.is_null() {
+            review.is_null() && (path.is_null() || path.is_string())
+        } else {
+            project.as_str().is_some_and(|id| !id.is_empty())
+                && path.is_null()
+                && review.as_object().is_some_and(|fields| fields.len() == 4)
+                && review["version"]
+                    .as_i64()
+                    .is_some_and(|version| version > 0)
+                && review["repository_path"]
+                    .as_str()
+                    .is_some_and(|p| Path::new(p).is_absolute())
+                && review["repository_identity"]
+                    .as_str()
+                    .is_some_and(|id| !id.is_empty())
+                && review["display_name"]
+                    .as_str()
+                    .is_some_and(|name| !name.is_empty())
+        }
 }
 
 fn desktop_pending(file: &Value, key: &str, legacy: bool) -> bool {
@@ -421,7 +482,7 @@ fn desktop_pending(file: &Value, key: &str, legacy: bool) -> bool {
     }
     let operation = match (path, kind) {
         ("/api/chat/command", _)
-            if !legacy && file["journalGeneration"] == 4 && crate::chat::valid_command(body) =>
+            if !legacy && desktop_chat_command(file["journalGeneration"].as_u64(), body) =>
         {
             body
         }
@@ -461,30 +522,77 @@ fn desktop_pending(file: &Value, key: &str, legacy: bool) -> bool {
         ) => body,
         _ => return false,
     };
+    if operation["kind"] == "set_delivery_repository"
+        && (path != "/api/command"
+            || file["journalGeneration"] != 5
+            || operation["project_id"] != file["projectID"]
+            || operation["expected_version"].as_i64().is_none_or(|v| v < 0)
+            || !operation["repository"]
+                .as_str()
+                .is_some_and(crate::delivery::valid_repository)
+            || serde_json::from_value::<crate::domain::HumanCommand>(operation.clone()).is_err())
+    {
+        return false;
+    }
+    if operation["kind"] == "set_starting_branch"
+        && (path != "/api/command"
+            || file["journalGeneration"] != 5
+            || operation["project_id"] != file["projectID"]
+            || operation["expected_version"].as_i64().is_none_or(|v| v < 0)
+            || !operation["branch"]
+                .as_str()
+                .is_some_and(crate::workspace::branch::valid)
+            || serde_json::from_value::<crate::domain::HumanCommand>(operation.clone()).is_err())
+    {
+        return false;
+    }
+    if operation.get("starting_branch").is_some()
+        && (file["journalGeneration"] != 5
+            || !matches!(
+                operation["kind"].as_str(),
+                Some("create_task" | "convert_idea" | "approve_workspace_setup")
+            )
+            || !operation["starting_branch"]
+                .as_str()
+                .is_some_and(crate::workspace::branch::valid))
+    {
+        return false;
+    }
     if matches!(
         operation["kind"].as_str(),
         Some("save_ideas" | "delete_idea" | "convert_idea")
     ) && (path != "/api/operation"
         || kind != "workflow"
-        || file["journalGeneration"] != 4
+        || !matches!(file["journalGeneration"].as_u64(), Some(4 | 5))
         || uuid(&operation["operation_id"]).is_none()
         || serde_json::from_value::<crate::domain::WorkflowCommand>(operation.clone()).is_err())
     {
         return false;
     }
     if (operation["kind"] == "replace_reviewer"
-        && !matches!(file["journalGeneration"].as_u64(), Some(3 | 4)))
+        && !matches!(file["journalGeneration"].as_u64(), Some(3..=5)))
+        || (path == "/api/delivery/command"
+            && (file["journalGeneration"] != 5 || !crate::delivery::valid_command(operation)))
+        || (operation["kind"] == "approve_workspace_setup"
+            && (file["journalGeneration"] != 5
+                || !crate::workspace::setup::valid_approval(operation)))
+        || (operation["kind"] == "resume_review_commit"
+            && (file["journalGeneration"] != 5 || !crate::delivery::round::valid_resume(operation)))
+        || (operation.get("allow_commit_hooks").is_some()
+            && operation["kind"] != "approve_workspace_setup")
         || (matches!(
             operation["kind"].as_str(),
             Some(
                 "start_task"
+                    | "approve_workspace_setup"
+                    | "resume_review_commit"
                     | "withdraw_start"
                     | "end_task"
                     | "retry_end_task"
                     | "redirect_dependency"
             )
         ) && (path != "/api/command"
-            || file["journalGeneration"] != 4
+            || !matches!(file["journalGeneration"].as_u64(), Some(4 | 5))
             || serde_json::from_value::<crate::domain::HumanCommand>(operation.clone()).is_err()
             || operation["task_id"] != file["taskID"]
             || !operation["task_id"]
@@ -547,7 +655,7 @@ pub(super) fn desktop_owned(name: &str, bytes: &[u8], key: &str, evidence: &Obse
     // Only a sealed v1 folder can own the retired draft and request encodings.
     let generation = match evidence.schema {
         Some(1) if file.get("journalGeneration").is_none() => 1,
-        Some(version @ 2..=4) if file["journalGeneration"] == version => version,
+        Some(version @ 2..=5) if file["journalGeneration"] == version => version,
         _ => return false,
     };
     match name {
@@ -649,6 +757,9 @@ impl Created {
                                 | "gitdir"
                                 | "logs"
                                 | "logs/HEAD"
+                                | "agentpane-owner"
+                                | "agentpane-attached"
+                                | "agentpane-transfer"
                         ),
                         "Unknown Git registration file."
                     );
@@ -840,6 +951,55 @@ pub(super) fn worktree_origin(
         head: read_text(&admin.join("HEAD"))?,
         admin,
     })
+}
+
+pub(crate) fn record_branch(
+    repository: &crate::workspace::RepositoryInfo,
+    path: &Path,
+) -> Result<()> {
+    if !cfg!(target_os = "macos") {
+        return Ok(());
+    }
+    let root = path.ancestors().nth(3).context("Missing workspace root.")?;
+    if path.parent() != Some(root.join("artifacts/worktrees").as_path()) {
+        return Ok(());
+    }
+    let (home, _, _) = owner_identity()?;
+    let paths = InstancePaths::for_workspace_review(root)?;
+    let Some(observation) = shutdown::observation(&home, &paths)? else {
+        return Ok(());
+    };
+    let _lock = reset::lock_existing(&shutdown::record(&home, &paths, "created.lock")?, true)?;
+    let mut registry = registry(&home, &paths)?;
+    ensure!(
+        registry.database == Some(observation.database)
+            && Identity::from(&fs::symlink_metadata(&paths.database)?) == observation.database
+            && Identity::from(&fs::symlink_metadata(&paths.root)?) == observation.folder,
+        "The workspace owner changed."
+    );
+    let item = registry
+        .items
+        .iter_mut()
+        .find(|i| i.origin.path() == path)
+        .context("The task worktree has no creation record.")?;
+    let origin = worktree_origin(repository, path)?;
+    origin.validate(&paths)?;
+    // A HEAD transition does not grant cleanup rights over newly created user files.
+    for dir in origin.roots() {
+        let id = Identity::from(&fs::symlink_metadata(dir)?);
+        ensure!(
+            item.entries
+                .iter()
+                .any(|e| e.path == dir && e.directory && e.identity == id),
+            "The task worktree was replaced."
+        );
+    }
+    item.origin = origin;
+    shutdown::save(
+        &home,
+        &shutdown::record(&home, &paths, "created.json")?,
+        &registry,
+    )
 }
 
 pub(crate) fn remember_worktree(repository: &crate::workspace::RepositoryInfo, path: &Path) {
@@ -1068,7 +1228,7 @@ pub(super) fn capture(
     let private = private_files(paths, summary, host, overlaps_project, deadline);
     let value = Ownership {
         version: u8::try_from(crate::store::CURRENT_SCHEMA_VERSION)?,
-        delivery_clear: Some(true),
+        delivery_clear: Some(crate::delivery::reconcile::require_settled(paths).is_ok()),
         evidence: evidence.clone(),
         inventory: hash(&serde_json::to_vec(summary)?),
         items,
@@ -1098,7 +1258,7 @@ pub(super) fn load(
             && digest == Some(hash(&serde_json::to_vec(&value)?))
             && matches!(
                 (value.version, evidence.schema),
-                (1, Some(1)) | (2, Some(2)) | (3, Some(3)) | (4, Some(4))
+                (1, Some(1)) | (2, Some(2)) | (3, Some(3)) | (4, Some(4)) | (5, Some(5))
             )
             && value.evidence == expected
             && evidence.created
