@@ -881,6 +881,18 @@ pub struct IdeaDto {
 }
 
 // Preserve omission for workflow-specific validation and reject explicit null.
+pub(crate) fn supplied_branch<'de, D: Deserializer<'de>>(
+    de: D,
+) -> Result<Option<String>, D::Error> {
+    let branch = String::deserialize(de)?;
+    if !crate::workspace::branch::valid(&branch) {
+        return Err(serde::de::Error::custom(
+            "Choose a named local starting branch.",
+        ));
+    }
+    Ok(Some(branch))
+}
+
 fn supplied_criteria<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<Vec<String>>, D::Error> {
@@ -903,6 +915,12 @@ pub enum WorkflowCommand {
     },
     ConvertIdea {
         operation_id: String,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "supplied_branch"
+        )]
+        starting_branch: Option<String>,
         idea_id: String,
         expected_version: i64,
     },
@@ -1004,6 +1022,12 @@ pub enum WorkflowCommand {
     /// selection resolves the project's default at creation time only.
     CreateTask {
         operation_id: String,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "supplied_branch"
+        )]
+        starting_branch: Option<String>,
         project_id: String,
         title: String,
         description: String,
@@ -4321,6 +4345,22 @@ pub struct TaskEndDto {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct WorkspacePlan {
+    pub task_id: String,
+    pub version: i64,
+    pub branch: String,
+    pub task_branch: Option<String>,
+    pub task_head: Option<String>,
+    pub reviewed_base: String,
+    pub reserved_base: Option<String>,
+    pub files: Vec<String>,
+    pub commands: Vec<String>,
+    pub can_review: bool,
+    pub needs_review: bool,
+    pub reason: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AppStateDto {
     pub chat: serde_json::Value,
     pub schema: u8,
@@ -4332,6 +4372,9 @@ pub struct AppStateDto {
     pub tasks: Vec<TaskDto>,
     pub ideas: Vec<IdeaDto>,
     pub start_requests: Vec<StartRequestDto>,
+    pub workspace_plans: Vec<WorkspacePlan>,
+    #[serde(default)]
+    pub deliveries: Vec<serde_json::Value>,
     pub task_end: Vec<TaskEndDto>,
     pub profile_sets: Vec<serde_json::Value>,
     pub task_recipes: Vec<serde_json::Value>,
@@ -4751,8 +4794,26 @@ pub enum HumanCommand {
         expected_head: Option<String>,
         expected_version: i64,
     },
+    SetDeliveryRepository {
+        operation_id: String,
+        project_id: String,
+        expected_version: i64,
+        repository: String,
+    },
+    SetStartingBranch {
+        operation_id: String,
+        project_id: String,
+        expected_version: i64,
+        branch: String,
+    },
     CreateTask {
         operation_id: String,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "supplied_branch"
+        )]
+        starting_branch: Option<String>,
         project_id: String,
         title: String,
         description: String,
@@ -4819,6 +4880,29 @@ pub enum HumanCommand {
         expected_version: i64,
         from_task_id: String,
         to_task_id: String,
+    },
+    ApproveWorkspaceSetup {
+        operation_id: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        allow_commit_hooks: bool,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "supplied_branch"
+        )]
+        starting_branch: Option<String>,
+        task_id: String,
+        expected_version: i64,
+        review_key: String,
+        files: Vec<String>,
+        commands: Vec<String>,
+    },
+    ResumeReviewCommit {
+        operation_id: String,
+        task_id: String,
+        expected_version: i64,
+        preview: String,
+        action: String,
     },
     StartTask {
         operation_id: String,
@@ -5153,6 +5237,10 @@ impl HumanCommand {
             | Self::RetryEndTask { operation_id, .. }
             | Self::RedirectDependency { operation_id, .. }
             | Self::StartTask { operation_id, .. }
+            | Self::SetDeliveryRepository { operation_id, .. }
+            | Self::SetStartingBranch { operation_id, .. }
+            | Self::ApproveWorkspaceSetup { operation_id, .. }
+            | Self::ResumeReviewCommit { operation_id, .. }
             | Self::WithdrawStart { operation_id, .. }
             | Self::MakeReady { operation_id, .. }
             | Self::SetQueuePaused { operation_id, .. }

@@ -4,8 +4,8 @@ use anyhow::{ensure, Context, Result};
 use std::fs::File;
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::process::CommandExt;
-use std::process::{Child, Command};
-use std::time::Duration;
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
 
 pub(super) fn size(rows: u16, columns: u16) -> Result<libc::winsize> {
     ensure!(
@@ -71,15 +71,24 @@ fn sandbox(plan: &Launch, pty: bool) -> Result<Command> {
         .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
         .env("TERM", "xterm-256color")
         .env("LANG", "en_US.UTF-8")
-        .env("DISABLE_AUTOUPDATER", "1");
+        .env("PWD", &plan.folder)
+        .env("DISABLE_AUTOUPDATER", "1")
+        .env("DISABLE_UPDATES", "1")
+        .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
+        .env("CMUX_CODEX_HOOKS_DISABLED", "1");
+    for key in ["USER", "LOGNAME", "SHELL", "TMPDIR"] {
+        if let Some(value) = std::env::var_os(key) {
+            command.env(key, value);
+        }
+    }
     // Mark every descriptor beyond stdio, including descriptors opened without CLOEXEC
     // by a library. Keep Rust's exec error pipe available until a successful exec.
     unsafe {
         command.pre_exec(move || {
             if pty
                 && (libc::setsid() < 0
-                    || libc::ioctl(0, libc::TIOCSCTTY as _, 0) < 0
-                    || libc::tcsetpgrp(0, libc::getpgrp()) < 0)
+                    || libc::ioctl(1, libc::TIOCSCTTY as _, 0) < 0
+                    || libc::tcsetpgrp(1, libc::getpgrp()) < 0)
             {
                 return Err(std::io::Error::last_os_error());
             }
@@ -98,7 +107,6 @@ fn sandbox(plan: &Launch, pty: bool) -> Result<Command> {
 }
 
 fn require_opening(app: &Application, id: &str, plan: &Launch) -> Result<()> {
-    super::require_interactive_chat()?;
     let db = app.store.lock()?;
     ensure!(
         app.dispatch_enabled()
@@ -127,7 +135,6 @@ pub(super) fn spawn(app: &Application, plan: &Launch, id: &str) -> Result<(Child
         "Installed Claude version changed."
     );
     let mut command = sandbox(plan, true)?;
-    command.arg("--session-id").arg(plan.session_id.to_string());
     command.args([
         "--model",
         MODEL,
@@ -139,6 +146,21 @@ pub(super) fn spawn(app: &Application, plan: &Launch, id: &str) -> Result<(Child
         "--setting-sources",
         "",
         "--disable-slash-commands",
+        "--permission-mode",
+        "dontAsk",
+        "--tools",
+        "",
+        "--no-session-persistence",
+        "--session-id",
+        &plan.session_id.to_string(),
+        "--settings",
+        r#"{"disableAllHooks":true}"#,
+        "--input-format",
+        "stream-json",
+        "--output-format",
+        "stream-json",
+        "--verbose",
+        "-p",
     ]);
     let mut primary = -1;
     let mut secondary = -1;
@@ -162,27 +184,23 @@ pub(super) fn spawn(app: &Application, plan: &Launch, id: &str) -> Result<(Child
             "Cannot isolate terminal descriptors."
         );
     }
-    // Don't record line-discipline echoes before the CLI takes over the terminal.
+    // Stream JSON must cross the output PTY without line-discipline translation.
     let mut attrs = std::mem::MaybeUninit::<libc::termios>::uninit();
     ensure!(
         unsafe { libc::tcgetattr(secondary, attrs.as_mut_ptr()) } == 0,
         "Cannot read terminal settings."
     );
     let mut attrs = unsafe { attrs.assume_init() };
-    attrs.c_lflag &= !(libc::ECHO | libc::ECHONL);
+    unsafe { libc::cfmakeraw(&mut attrs) };
     ensure!(
         unsafe { libc::tcsetattr(secondary, libc::TCSANOW, &attrs) } == 0,
         "Cannot disable terminal echo."
     );
-    let flags = unsafe { libc::fcntl(primary, libc::F_GETFL) };
-    ensure!(
-        flags >= 0 && unsafe { libc::fcntl(primary, libc::F_SETFL, flags | libc::O_NONBLOCK) } == 0,
-        "Cannot configure the terminal."
-    );
+    nonblocking(&master)?;
     command
-        .stdin(slave.try_clone()?)
-        .stdout(slave.try_clone()?)
-        .stderr(slave);
+        .stdin(Stdio::piped())
+        .stdout(slave)
+        .stderr(Stdio::null());
     plan.revalidate(app)?;
     let _admission = app
         .intake_lock
@@ -191,4 +209,49 @@ pub(super) fn spawn(app: &Application, plan: &Launch, id: &str) -> Result<(Child
     require_opening(app, id, plan)?;
     let child = command.spawn().context("Protected Claude launch failed")?;
     Ok((child, master))
+}
+
+pub(super) fn nonblocking(file: &impl AsRawFd) -> Result<()> {
+    let fd = file.as_raw_fd();
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    ensure!(
+        flags >= 0 && unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } == 0,
+        "Cannot configure the chat stream."
+    );
+    Ok(())
+}
+
+// No service locks while waiting for pipe space. Each piece fits the POSIX
+// minimum atomic pipe write. A short or uncertain write retires the stream.
+pub(super) fn write_body(pipe: &impl AsRawFd, bytes: &[u8]) -> Result<()> {
+    let until = Instant::now() + Duration::from_secs(2);
+    let mut fd = libc::pollfd {
+        fd: pipe.as_raw_fd(),
+        events: libc::POLLOUT,
+        revents: 0,
+    };
+    let mut wait_writable = || -> Result<()> {
+        let left = until.saturating_duration_since(Instant::now()).as_millis() as i32;
+        ensure!(
+            left > 0 && unsafe { libc::poll(&mut fd, 1, left) } == 1 && fd.revents == libc::POLLOUT,
+            "Chat input is unavailable."
+        );
+        Ok(())
+    };
+    for part in bytes.chunks(512) {
+        wait_writable()?;
+        write_once(pipe, part)?;
+    }
+    // Reserve room for the delimiter before taking the final ownership locks.
+    wait_writable()
+}
+
+pub(super) fn write_once(pipe: &impl AsRawFd, bytes: &[u8]) -> Result<()> {
+    // The borrowed pipe stays open and nonblocking for this single write.
+    let written = unsafe { libc::write(pipe.as_raw_fd(), bytes.as_ptr().cast(), bytes.len()) };
+    ensure!(
+        written == bytes.len() as isize,
+        "Could not confirm delivery. Nothing will be resent."
+    );
+    Ok(())
 }

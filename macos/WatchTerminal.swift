@@ -32,8 +32,8 @@ struct WatchBinding: Equatable {
     }
 }
 
-// Watch keeps its connection for one run. Chat uses one connection per request
-// from this process. Neither transport retries an uncertain keypress.
+// Watch keeps a connection for one run. Chat uses one connection
+// per request from this process. Never retry an uncertain keypress.
 final class TerminalSocket: @unchecked Sendable {
     private let queue = DispatchQueue(label: "app.taskdeck.terminal", qos: .userInitiated)
     private var fd: Int32 = -1
@@ -115,7 +115,7 @@ final class TerminalSocket: @unchecked Sendable {
 
     // Keep this declaration paired with protocol::DESKTOP_FEATURES.
     private static let desktopFeatures: [J] = [
-        "control_requests_v1", "native_companion_v1", "native_desktop_v1", "desktop_target_v1",
+        "control_requests_v1", "native_companion_v1", "native_desktop_v1", "workspace_setup_v1", "desktop_target_v1",
         "history_view_v1", "provider_validation_v1", "multi_workflow_v1", "single_agent_presets_v1",
         "task_interactions_v1", "history_insights_v1", "workflow_comparisons_v1",
         "schedule_execution_authorization_v1", "schedule_occurrence_stop_intent_v1", "project_knowledge_v1"
@@ -123,14 +123,19 @@ final class TerminalSocket: @unchecked Sendable {
 
     static func chatDesktop(_ request: J, root: String, identity: DesktopIdentity,
                             cancellation: Progress, deadline: DispatchTime) throws -> Data {
+        guard (request["path"] == "/api/chat/read" && request["body"].validChatRead) ||
+              (request["path"] == "/api/chat/terminal" && request["body"].validChatTerminal)
+        else { throw DesktopError.invalid }
+        return try attachedDesktop(request, root: root, identity: identity, cancellation: cancellation, deadline: deadline)
+    }
+
+    private static func attachedDesktop(_ request: J, root: String, identity: DesktopIdentity,
+                                        cancellation: Progress, deadline: DispatchTime) throws -> Data {
         guard root.hasPrefix("/"), root.utf8.count <= 4096, desktopDigest(root) == identity.instanceKey,
               !identity.incarnation.isEmpty, request["incarnation"].text == identity.incarnation else {
             throw DesktopError.changed
         }
-        guard request.fields.count == 4, request["method"] == "POST",
-              (request["path"] == "/api/chat/read" && request["body"].validChatRead) ||
-              (request["path"] == "/api/chat/terminal" && request["body"].validChatTerminal)
-        else { throw DesktopError.invalid }
+        guard request.fields.count == 4, request["method"] == "POST" else { throw DesktopError.invalid }
         let socket = TerminalSocket(cancellation: cancellation, deadline: deadline)
         defer {
             cancellation.cancellationHandler = nil
@@ -149,7 +154,7 @@ final class TerminalSocket: @unchecked Sendable {
     }
 
     private func negotiate(_ identity: DesktopIdentity, kind: J, features: [J]) throws {
-        let generation: J = 4
+        let generation: J = 5
         let hello = try exchange(["kind": "hello", "generation": generation, "client_kind": kind,
                                   "required_features": .array(features)])
         let info = hello["descriptor"]
@@ -493,8 +498,6 @@ protocol TerminalDisplay: AnyObject {
     var currentRun: Bool { get }
     var typingEnabled: Bool { get }
     func resize(_ dimensions: (columns: Int, rows: Int), force: Bool)
-    func type(_ input: String)
-    func paste(_ input: String)
     func handBack()
     func lostFocus()
 }
@@ -714,7 +717,7 @@ private final class TerminalText: NSTextView {
     }
 
     override func paste(_ sender: Any?) {
-        guard focused, let terminal, terminal.currentRun,
+        guard focused, let terminal = terminal as? WatchTerminal, terminal.currentRun,
               let string = NSPasteboard.general.string(forType: .string) else { return }
         terminal.paste(string)
     }
@@ -732,14 +735,15 @@ private final class TerminalText: NSTextView {
 
     override func keyDown(with event: NSEvent) {
         if !typing && event.keyCode == 53 {
+            if let chat = terminal as? ChatTerminal { chat.handBack() }
             window?.makeFirstResponder(nil)
             return
         }
-        guard focused, let terminal, !event.modifierFlags.contains(.command) else {
+        guard focused, let terminal = terminal as? WatchTerminal,
+              !event.modifierFlags.contains(.command) else {
             super.keyDown(with: event)
             return
         }
-        if terminal is ChatTerminal && event.isARepeat { return }
         let arrow = terminal.screen.applicationCursor ? "\u{1b}O" : "\u{1b}["
         let input: String
         switch event.keyCode {

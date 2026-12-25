@@ -113,6 +113,8 @@ fn scope(db: &Connection, task: &str, affected: &[EndDependent]) -> Result<Strin
             (SELECT start_id FROM task_start_requests WHERE task_id=t.id),
             (SELECT json_group_array(json_array(c.id,c.attempt_id,c.repository_identity,c.separate_workspace)
                 ORDER BY c.id) FROM claims c WHERE c.task_id=t.id),
+            (SELECT json_group_array(json_array(o.attempt_id,o.generation,o.branch,o.head,o.state)
+                ORDER BY o.attempt_id) FROM task_branch_owners o WHERE o.task_id=t.id),
             (SELECT json_group_array(json_array(g.id,g.attempt_id,g.role,g.lane_id,s.id,s.transcript_epoch)
                 ORDER BY g.id,s.id) FROM role_generations g JOIN attempts a ON a.id=g.attempt_id
                 LEFT JOIN sessions s ON s.role_generation_id=g.id WHERE a.task_id=t.id),
@@ -134,7 +136,15 @@ fn scope(db: &Connection, task: &str, affected: &[EndDependent]) -> Result<Strin
 
 pub(super) fn projection(db: &Connection, task: &str) -> Result<TaskEndDto> {
     let mut record = db.query_row(
-        "SELECT t.version,e.phase,e.reason,e.choice,e.end_id,e.draft_id,
+        "WITH accepted_branch AS (
+            SELECT o.task_id FROM task_branch_owners o JOIN claims c ON c.attempt_id=o.attempt_id
+            JOIN attempts a ON a.id=o.attempt_id AND a.task_id=o.task_id AND a.status='done'
+            JOIN snapshots s ON s.id=a.accepted_snapshot_id AND s.attempt_id=a.id AND s.complete=1
+            JOIN sealed_local_candidates r ON r.attempt_id=a.id AND r.candidate_hash=s.manifest_hash
+            WHERE o.task_id=?1 AND o.state='owned' AND c.task_id=o.task_id AND c.state='running'
+              AND s.workspace_id=o.workspace_id AND s.candidate_head=o.head AND s.manifest_hash=a.candidate_hash
+              AND a.human_acceptance_at IS NOT NULL)
+         SELECT t.version,e.phase,e.reason,e.choice,e.end_id,e.draft_id,
             (SELECT id FROM attempts WHERE task_id=t.id ORDER BY created_at DESC,rowid DESC LIMIT 1),
             (SELECT count(*) FROM workspaces w JOIN attempts a ON a.id=w.attempt_id WHERE a.task_id=t.id),
             EXISTS(SELECT 1 FROM task_workflow_selections WHERE task_id=t.id AND workspace_mode='main_checkout')
@@ -144,22 +154,33 @@ pub(super) fn projection(db: &Connection, task: &str) -> Result<TaskEndDto> {
                   OR EXISTS(SELECT 1 FROM single_agent_admission_challenges WHERE task_id=t.id)
                   OR EXISTS(SELECT 1 FROM attempts WHERE task_id=t.id AND setup_operation_id IS NOT NULL)
                  THEN 'Use Project setup to manage this check.'
-                 WHEN t.lifecycle='done' OR EXISTS(SELECT 1 FROM workflow_result_bindings b JOIN attempts a
+                 WHEN (t.lifecycle='done' OR EXISTS(SELECT 1 FROM workflow_result_bindings b JOIN attempts a
                     ON a.id=b.attempt_id WHERE a.task_id=t.id AND b.state='accepted')
                     OR EXISTS(SELECT 1 FROM attempts WHERE task_id=t.id AND
-                    (human_acceptance_at IS NOT NULL OR accepted_snapshot_id IS NOT NULL))
+                    (human_acceptance_at IS NOT NULL OR accepted_snapshot_id IS NOT NULL)))
+                    AND NOT EXISTS(SELECT 1 FROM accepted_branch)
+                    AND NOT EXISTS(SELECT 1 FROM rework_intents ri
+                      JOIN attempts child ON child.id=ri.new_attempt_id AND child.task_id=t.id
+                      JOIN operation_receipts op ON op.operation_id=ri.operation_id AND op.actor_key=t.id
+                        AND op.operation_kind='pull_request_v5' AND json_extract(op.result_json,'$.state')='rework'
+                        AND json_extract(op.result_json,'$.target.attempt_id')=ri.parent_attempt_id
+                      JOIN claims c ON c.task_id=t.id AND c.state='running'
+                        AND c.attempt_id IN (ri.parent_attempt_id,child.id)
+                      WHERE child.rowid=(SELECT max(rowid) FROM attempts WHERE task_id=t.id)
+                        AND child.human_acceptance_at IS NULL)
                  THEN 'This result has already been accepted.'
                  WHEN t.archived_at IS NOT NULL THEN 'Restore the task before ending it.'
                  WHEN EXISTS(SELECT 1 FROM recipe_schedule_fires WHERE task_id=t.id AND authorization_id IS NOT NULL
                     AND outcome IN ('reserved','running','stop_requested','recovery_required'))
                  THEN 'Stop and reconcile the scheduled run first.'
-                 WHEN t.lifecycle NOT IN ('backlog','ready','in_progress','awaiting_review','ending')
+                 WHEN t.lifecycle NOT IN ('backlog','ready','in_progress','awaiting_review','ending','done')
                    OR (t.lifecycle='ending' AND e.end_id IS NULL)
                    OR (t.lifecycle IN ('in_progress','awaiting_review') AND NOT EXISTS(SELECT 1 FROM attempts WHERE task_id=t.id))
                  THEN 'This task cannot be ended in its current state.'
                  WHEN EXISTS(SELECT 1 FROM recovery_records WHERE id='database-restore-hold' AND state='attention_required')
                  THEN CASE WHEN e.phase='held' THEN 'Confirm the restored work and release the database hold offline. Then retry End.'
-                           ELSE 'Finish database recovery before ending tasks.' END END
+                           ELSE 'Finish database recovery before ending tasks.' END END,
+            EXISTS(SELECT 1 FROM accepted_branch)
          FROM tasks t JOIN projects p ON p.id=t.project_id LEFT JOIN task_ends e ON e.task_id=t.id
          WHERE t.id=?1", [task], |r| {
             let stored = r.get::<_,Option<String>>(1)?;
@@ -173,6 +194,7 @@ pub(super) fn projection(db: &Connection, task: &str) -> Result<TaskEndDto> {
                 _ => EndPhase::Unavailable,
             };
             let reason = match phase {
+                EndPhase::Available if r.get::<_,bool>(10)? => "End releases the task's place. The accepted local result and task branch are kept.".into(),
                 EndPhase::Available => "End stops work without accepting a result. Any workspace is kept.".into(),
                 EndPhase::Unavailable => unavailable.unwrap_or_else(|| "Check task recovery before ending.".into()),
                 _ => r.get(2)?,
@@ -730,6 +752,17 @@ fn inventory(db: &Connection, task: &str) -> Result<Inventory> {
 }
 
 fn ownership_hold(db: &Connection, task: &str) -> Result<Option<String>> {
+    if db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM workspace_setup_runs s
+        JOIN workspaces w ON w.id=s.workspace_id JOIN attempts a ON a.id=w.attempt_id
+        WHERE a.task_id=?1 AND s.state='preparing')",
+        [task],
+        |r| r.get::<_, bool>(0),
+    )? {
+        return Ok(Some(
+            "Wait for workspace setup to exit before ending this task.".into(),
+        ));
+    }
     Ok(db.query_row(
         "WITH owned AS (SELECT attempt_id FROM task_end_attempts WHERE task_id=?1),
           roles AS (SELECT * FROM role_generations WHERE attempt_id IN owned),
@@ -788,7 +821,36 @@ fn ownership_hold(db: &Connection, task: &str) -> Result<Option<String>> {
               AND prior.repository_identity=c.repository_identity
             JOIN workspaces w ON w.attempt_id=a.id AND w.repository_identity=c.repository_identity
             WHERE a.task_id=?1 AND parent.status='rework_staging' AND w.state IN ('reserved','recovery_required')
-              AND w.base_revision=s.snapshot_base
+              AND json_valid(w.policy_json)
+              AND ((w.base_revision=s.snapshot_base
+                    AND NOT EXISTS(SELECT 1 FROM task_branch_owners WHERE attempt_id IN (parent.id,a.id))
+                    AND NOT EXISTS(SELECT 1 FROM local_review_rounds WHERE attempt_id=parent.id)
+                    AND (NOT EXISTS(SELECT 1 FROM task_workspace_plans WHERE task_id=a.task_id
+                        AND reserved_base IS NOT NULL)
+                      OR (json_extract(w.policy_json,'$.workspace_mode')='main_checkout'
+                        AND json_extract(w.policy_json,'$.workspace_ownership')='borrowed_checkout'
+                        AND w.path=prior.path AND c.separate_workspace IS NULL)))
+                OR (w.base_revision=a.base_revision AND prior.base_revision=a.base_revision
+                    AND parent.base_revision=a.base_revision AND s.original_base=a.base_revision
+                    AND s.workspace_id=prior.id AND s.workspace_hash=s.manifest_hash
+                    AND s.candidate_head=w.worktree_head AND w.worktree_head=s.snapshot_base
+                    AND (s.kind='candidate' OR (s.kind='accepted' AND parent.accepted_snapshot_id=s.id
+                         AND parent.candidate_hash=s.manifest_hash))
+                    AND json_extract(w.policy_json,'$.workspace_mode')='isolated_worktree'
+                    AND json_extract(w.policy_json,'$.workspace_ownership')='owned_worktree'
+                    AND w.path!=prior.path
+                    AND EXISTS(SELECT 1 FROM task_workspace_plans plan
+                        JOIN tasks t ON t.id=plan.task_id JOIN projects p ON p.id=t.project_id
+                        JOIN task_branch_owners owner ON owner.task_id=plan.task_id AND owner.attempt_id=parent.id
+                        JOIN task_branch_owners child ON child.parent=owner.attempt_id AND child.task_id=owner.task_id
+                        JOIN sealed_local_candidates sealed ON sealed.attempt_id=owner.attempt_id
+                        WHERE plan.task_id=a.task_id AND plan.reserved_base=a.base_revision
+                          AND w.path!=p.repository_path AND c.repository_identity=p.repository_identity
+                          AND owner.state='owned' AND owner.workspace_id=prior.id AND owner.head=w.worktree_head
+                          AND child.attempt_id=a.id AND child.workspace_id=w.id AND child.state='reserved'
+                          AND child.head=owner.head AND child.branch=owner.branch
+                          AND sealed.candidate_hash=s.manifest_hash
+                          AND (s.kind='accepted' OR sealed.snapshot_id=s.id))))
               AND json_extract(CASE WHEN json_valid(w.policy_json) THEN w.policy_json END,'$.lineage_snapshot_id')=s.id
               AND ((i.state='recovery_required' AND a.status='needs_recovery')
                 OR (i.state='materializing' AND a.status='materialization_pending'))
@@ -1149,6 +1211,8 @@ fn advance(app: &Application, pending: &PendingEnd) -> Result<Option<Value>> {
     if let (Stop::Quiet, Some(snapshot)) = (&stop, &before) {
         if let Err(error) = snapshot.verify_folders(&app.paths.artifacts) {
             stop = Stop::Held(error.to_string());
+        } else if let Err(error) = crate::delivery::round::check_end(&*app.store.lock()?, task) {
+            stop = Stop::Held(error.to_string());
         }
     }
     let mut db = app.store.lock()?;
@@ -1165,8 +1229,11 @@ fn advance(app: &Application, pending: &PendingEnd) -> Result<Option<Value>> {
             stop = Stop::Held(
                 "The task or its process evidence changed. Review it and retry End.".into(),
             );
-        } else if let Some(reason) = ownership_hold(&tx, task)? {
-            stop = Stop::Held(reason);
+        } else {
+            crate::delivery::round::end_capture(&tx, task, &time)?;
+            if let Some(reason) = ownership_hold(&tx, task)? {
+                stop = Stop::Held(reason);
+            }
         }
     }
     let (action, draft) = if let Stop::Held(reason) = stop {
@@ -1208,8 +1275,14 @@ fn finish(tx: &Transaction<'_>, review: &TaskEndDto, now: &str) -> Result<Option
     } else {
         None
     };
-    tx.execute("UPDATE task_ends SET phase='ended',reason='Ended without accepting a result. Any workspace was kept.',
-        draft_id=?2,updated_at=?3 WHERE task_id=?1",params![task,draft,now])?;
+    tx.execute(
+        "UPDATE task_ends SET phase='ended',reason=CASE WHEN EXISTS(
+            SELECT 1 FROM attempts WHERE task_id=?1 AND human_acceptance_at IS NOT NULL)
+            THEN 'Ended. The accepted local result and task branch were kept.'
+            ELSE 'Ended without accepting a result. Any workspace was kept.' END,
+        draft_id=?2,updated_at=?3 WHERE task_id=?1",
+        params![task, draft, now],
+    )?;
     tx.execute(
         "UPDATE tasks SET lifecycle='cancelled',attention='none',updated_at=?2 WHERE id=?1",
         params![task, now],
@@ -1290,10 +1363,15 @@ fn finish(tx: &Transaction<'_>, review: &TaskEndDto, now: &str) -> Result<Option
           AND state IN ('reserved','running','stopping','unknown')",
         params![task, now],
     )?;
+    tx.execute(
+        "UPDATE task_branch_owners SET state='retained'
+        WHERE task_id=?1 AND state IN ('reserved','owned')",
+        [task],
+    )?;
     Ok(draft)
 }
 
-fn copy_draft(tx: &Transaction<'_>, task: &str, now: &str) -> Result<String> {
+pub(crate) fn copy_draft(tx: &Transaction<'_>, task: &str, now: &str) -> Result<String> {
     let (project,title,description,criteria,priority):(String,String,String,String,i64) = tx.query_row(
         "SELECT project_id,title,description,acceptance_criteria_json,priority FROM tasks WHERE id=?1",
         [task], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)))?;
@@ -1310,6 +1388,10 @@ fn copy_draft(tx: &Transaction<'_>, task: &str, now: &str) -> Result<String> {
         false,
         now,
     )?;
+    tx.execute("INSERT INTO task_starting_branches(task_id,branch,selected_tip)
+        SELECT ?2,branch,selected_tip FROM task_starting_branches WHERE task_id=?1
+        ON CONFLICT(task_id) DO UPDATE SET branch=excluded.branch,selected_tip=excluded.selected_tip",
+        params![task,draft])?;
     tx.execute(
         "UPDATE tasks SET role_overrides_json=(SELECT role_overrides_json FROM tasks WHERE id=?1)
         WHERE id=?2",

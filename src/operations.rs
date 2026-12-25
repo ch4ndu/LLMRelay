@@ -74,6 +74,7 @@ pub struct Application {
     pub store: Store,
     pub supervisor: Supervisor,
     pub(crate) chats: Arc<crate::chat::Runtime>,
+    pub(crate) delivery_runner: Arc<Mutex<Option<crate::delivery::Active>>>,
     pub hooks: HookAssets,
     pub diagnostics: DiagnosticSink,
     pub scheduler: Scheduler,
@@ -149,6 +150,33 @@ pub(crate) enum ReworkPreparation {
     Deferred,
     Materialized,
     Held(serde_json::Value),
+}
+
+#[derive(PartialEq)]
+struct ReworkReservation {
+    intent_state: String,
+    claim: String,
+    parent_workspace: String,
+    separate_workspace: Option<String>,
+    workspace: String,
+    base: String,
+    head: String,
+    manifest_hash: String,
+}
+
+impl ReworkReservation {
+    fn verify_isolated_checkout(&self, path: &Path, identity: &str) -> Result<()> {
+        let observed = crate::workspace::inspect_for_registration(path)?;
+        if !std::fs::symlink_metadata(path)?.is_dir()
+            || observed.identity != identity
+            || observed.branch.is_some()
+            || observed.head != self.head
+            || !crate::workspace::is_ancestor(&observed, &self.base, &observed.head)?
+        {
+            bail!("The isolated rework checkout no longer matches the reviewed commit.")
+        }
+        Ok(())
+    }
 }
 
 const MAX_RESTART_SELECTION: usize = 200;
@@ -251,6 +279,7 @@ impl Application {
                 crate::provider_compatibility::BundleSet::embedded().with_catalog(catalog),
             );
         }
+        crate::delivery::reconcile::startup(&store, &paths)?;
         let schedule_clocks = Arc::new(Mutex::new(HashMap::new()));
         store.schedule_preparation_clocks = Some(schedule_clocks.clone());
         let permission_boot_id = Arc::new(uuid::Uuid::new_v4().to_string());
@@ -280,6 +309,7 @@ impl Application {
             store,
             supervisor,
             chats: Arc::default(),
+            delivery_runner: Arc::default(),
             hooks,
             diagnostics,
             scheduler,
@@ -1672,7 +1702,8 @@ impl Application {
         let mut due_automatic = None;
         for (session, requested_by, state, result_json, attempt, held, own_failure) in candidates {
             {
-                let connection = self.store.lock()?;
+                let reader = self.store.independent_reader()?;
+                let connection = reader.lock()?;
                 let task: String = connection.query_row(
                     "SELECT task_id FROM attempts WHERE id=?1",
                     [&attempt],
@@ -4549,6 +4580,9 @@ impl Application {
         &self,
         request: &crate::review::ReviewDispatch,
     ) -> Result<ValidationLaunchResult> {
+        if request.role != crate::domain::RoleKind::PlanReviewer {
+            crate::delivery::round::live(&self.store, &request.attempt_id)?;
+        }
         let retained = {
             let db = self.store.lock()?;
             crate::review::replacement::check_dispatch(
@@ -5367,6 +5401,31 @@ impl Application {
             action,
         } = command
         {
+            if let TripHumanAction::AuthorizeCheck {
+                attempt_id,
+                check_id,
+                selected_revision,
+                decision,
+                ..
+            } = action
+            {
+                if decision == "approved" {
+                    let (executable, arguments, shell): (Option<String>, Option<String>, Option<String>) =
+                        self.store.lock()?.query_row(
+                            "SELECT c.executable,c.arguments_json,c.shell_command
+                             FROM trip_selected_checks s JOIN trip_verification_checks c ON c.id=s.check_id
+                             JOIN attempts a ON a.id=s.attempt_id AND a.selected_checks_revision=s.revision
+                             WHERE s.attempt_id=?1 AND s.check_id=?2 AND s.revision=?3 AND s.required=1 AND c.enabled=1",
+                            rusqlite::params![attempt_id, check_id, selected_revision],
+                            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                        ).context("Check selection changed. Review the current checks.")?;
+                    crate::checks::require_local_check(
+                        executable.as_deref(),
+                        arguments.as_deref(),
+                        shell.as_deref(),
+                    )?;
+                }
+            }
             if let TripHumanAction::StopSetupManager {
                 setup_operation_id,
                 expected_project_version,
@@ -5551,12 +5610,27 @@ impl Application {
         } else {
             None
         };
+        if matches!(command, HumanCommand::ResumeReviewCommit { .. }) {
+            if let Some(receipt) = self.store.operation_receipt(
+                command.operation_id(),
+                "human_control",
+                "human_command",
+                &crate::store::json_hash(command)?,
+            )? {
+                return Ok(serde_json::from_value(receipt)?);
+            }
+        }
         let result = crate::workflow::execute_in(
             &self.store,
             command,
             Some(&runtime),
             Some(&self.paths.artifacts),
         )?;
+        if let HumanCommand::ResumeReviewCommit { operation_id, .. } = command {
+            self.reviews
+                .resume_commit(operation_id)
+                .map_err(crate::trip::outcome_unknown)?;
+        }
         if !recovery_prior_receipt {
             if let HumanCommand::ResolveRecovery {
                 recovery_id,
@@ -5860,12 +5934,21 @@ impl Application {
                     .unwrap_or_else(|| "rework materialization requires recovery".to_owned());
                 bail!("rework workspace outcome requires recovery: {reason}")
             }
-            // Only the coordinator may renew an interrupted reservation.
-            "materializing" if matches!(source, ReworkSource::HumanReceipt) => {
-                return Ok(ReworkPreparation::Deferred);
-            }
             "reserved" | "materializing" => {}
             state => bail!("rework intent has unsupported state {state}"),
+        }
+        let transferred = if intent_state == "materializing" {
+            let reader = self.store.independent_reader()?;
+            let db = reader.lock()?;
+            crate::workspace::branch::transferred(&db, attempt_id)?
+        } else {
+            false
+        };
+        if intent_state == "materializing"
+            && !transferred
+            && matches!(source, ReworkSource::HumanReceipt)
+        {
+            return Ok(ReworkPreparation::Deferred);
         }
         let workspace_id = uuid::Uuid::new_v4().to_string();
         let (parent_path, parent_policy): (String, String) = self.store.lock()?.query_row(
@@ -5877,16 +5960,13 @@ impl Application {
         let borrowed = crate::workspace::policy_mode(&child_policy)?
             == crate::domain::WorkspaceMode::MainCheckout;
         let destination = if borrowed {
-            std::path::PathBuf::from(parent_path).canonicalize()?
+            Path::new(&parent_path).canonicalize()?
         } else {
             self.paths.artifacts.join("worktrees").join(attempt_id)
         };
         if borrowed {
-            crate::workflow::validate_workspace_checkout(
-                &*self.store.lock()?,
-                &task,
-                &child_policy,
-            )?;
+            let reader = self.store.independent_reader()?;
+            crate::workflow::validate_workspace_checkout(&*reader.lock()?, &task, &child_policy)?;
             if child_policy["baseline_snapshot_id"].as_str().is_none() {
                 bail!("Main rework has no original checkout baseline")
             }
@@ -5902,19 +5982,39 @@ impl Application {
                 "workspace_mode":"isolated_worktree", "workspace_ownership":"owned_worktree"
             });
         }
-        let base: String = {
-            let connection = self.store.lock()?;
-            connection.query_row(
-                "SELECT snapshot_base FROM snapshots WHERE id=?1",
-                params![snapshot],
-                |row| row.get(0),
-            )?
-        };
         let now = chrono::Utc::now().to_rfc3339();
-        let (claim, workspace): (String, String) = {
-            let mut connection = self.store.lock()?;
-            let transaction =
-                connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let reservation = |db: &rusqlite::Connection, state: &str| -> Result<ReworkReservation> {
+            let (binding, manifest): (ReworkReservation, String) = db.query_row(
+                "SELECT b.claim_id,b.parent_workspace_id,b.separate_workspace,b.workspace_id,
+                        b.base_revision,b.worktree_head,b.manifest_hash,b.intent_state,s.manifest_json
+                 FROM rework_workspace_bindings b JOIN workspaces w ON w.id=b.workspace_id
+                 JOIN workspaces parent ON parent.id=b.parent_workspace_id
+                 JOIN snapshots s ON s.id=b.snapshot_id
+                 WHERE b.intent_id=?1 AND b.new_attempt_id=?2 AND b.parent_attempt_id=?3
+                   AND b.snapshot_id=?4 AND b.task_id=?5 AND b.repository_identity=?6
+                   AND b.path=?7 AND parent.path=?8 AND b.reservation=?9 AND w.state=?10
+                   AND json_extract(w.policy_json,'$.workspace_mode')=?11 AND parent.policy_json=?12",
+                params![intent, attempt_id, parent, snapshot, task, identity, destination.to_string_lossy(),
+                    parent_path, now, state, if borrowed { "main_checkout" } else { "isolated_worktree" },parent_policy],
+                |row| Ok((ReworkReservation {
+                    claim: row.get(0)?,
+                    parent_workspace: row.get(1)?,
+                    separate_workspace: row.get(2)?,
+                    workspace: row.get(3)?,
+                    base: row.get(4)?,
+                    head: row.get(5)?,
+                    manifest_hash: row.get(6)?,
+                    intent_state: row.get(7)?,
+                }, row.get(8)?)),
+            ).context("The rework reservation no longer matches the parent claim and reviewed snapshot.")?;
+            if hex::encode(sha2::Sha256::digest(manifest.as_bytes())) != binding.manifest_hash {
+                bail!("The reviewed rework manifest changed.")
+            }
+            Ok(binding)
+        };
+        let reserved_workspace = {
+            let mut connection = self.store.admission_connection()?;
+            let transaction = connection.transaction()?;
             if crate::coordinator::coordinator_hold_open(&transaction, attempt_id)? {
                 return Ok(ReworkPreparation::Deferred);
             }
@@ -5960,6 +6060,20 @@ impl Application {
             if rework_parent_blocker(&transaction, &parent)?.is_some() {
                 return Ok(ReworkPreparation::Deferred);
             }
+            let parent_pin = if borrowed {
+                crate::workflow::validate_workspace_checkout(&transaction, &task, &child_policy)?;
+                None
+            } else if let Some((owner, base)) =
+                crate::workspace::reservation::pin_binding(&transaction, &parent)?
+            {
+                if owner != task || !crate::workspace::branch::managed(&transaction, &parent)? {
+                    bail!("The rework source changed before reservation.");
+                }
+                crate::workspace::reservation::require_source(&transaction, &task, &base)?;
+                Some(base)
+            } else {
+                None
+            };
             let reserved = transaction.execute(
                 "UPDATE rework_intents SET state='materializing',updated_at=?1
                  WHERE id=?2 AND state=?7
@@ -5988,27 +6102,73 @@ impl Application {
             if reserved != 1 {
                 return Ok(ReworkPreparation::Deferred);
             }
-            if borrowed {
-                crate::workflow::validate_workspace_checkout(&transaction, &task, &child_policy)?;
-            }
-            transaction.execute("INSERT OR IGNORE INTO workspaces(id,attempt_id,repository_identity,path,base_revision,worktree_head,policy_json,state,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?5,?6,'reserved',?7,?7)",params![workspace_id,attempt_id,identity,destination.to_string_lossy(),base,child_policy.to_string(),now])?;
-            let owners = transaction.query_row(
-                "SELECT c.id,w.id FROM claims c JOIN workspaces w ON w.repository_identity=c.repository_identity
-                 WHERE c.attempt_id=?1 AND c.task_id=?2 AND c.state='running'
-                   AND w.attempt_id=?3 AND w.state='reserved' AND w.path=?4 AND w.repository_identity=?5",
-                params![parent, task, attempt_id, destination.to_string_lossy(), identity],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+            let inserted = transaction.execute(
+                "INSERT INTO workspaces(id,attempt_id,repository_identity,path,base_revision,
+                   worktree_head,policy_json,state,created_at,updated_at)
+                 SELECT ?1,a.id,?3,?4,a.base_revision,s.snapshot_base,?5,'reserved',?6,?6
+                 FROM attempts a JOIN snapshots s ON s.attempt_id=a.parent_attempt_id
+                 WHERE a.id=?2 AND s.id=?7 AND s.complete=1
+                 ON CONFLICT(attempt_id) DO NOTHING",
+                params![
+                    workspace_id,
+                    attempt_id,
+                    identity,
+                    destination.to_string_lossy(),
+                    child_policy.to_string(),
+                    now,
+                    snapshot
+                ],
             )?;
+            if !borrowed {
+                // A replay must prove its existing owner before reservation can insert one.
+                if inserted == 0 {
+                    crate::workspace::branch::managed(&transaction, attempt_id)?;
+                }
+                crate::workspace::branch::reserve(&transaction, attempt_id, Some(&parent))?;
+                let child = crate::workspace::reservation::pin_binding(&transaction, attempt_id)?;
+                match (&parent_pin, child) {
+                    (Some(base), Some((owner, pinned)))
+                        if owner == task
+                            && &pinned == base
+                            && crate::workspace::branch::managed(&transaction, attempt_id)? => {}
+                    (None, None)
+                        if !crate::workspace::branch::managed(&transaction, attempt_id)? => {}
+                    _ => bail!("The rework source changed before reservation."),
+                }
+            }
+            let owners = reservation(&transaction, "reserved")?;
             transaction.commit()?;
             owners
         };
-        let materialized = if borrowed || destination.exists() {
+        // Preserve a partial recovery record without materializing or transferring its claim.
+        if reserved_workspace.intent_state != "materializing" {
+            bail!("The rework intent changed while reserving its workspace.")
+        }
+        let fresh = !borrowed && !transferred && !destination.exists();
+        let materialized = if !fresh {
             self.reviews.verify_rework_source(&intent, &destination)
         } else {
             self.reviews
                 .materialize_rework(&snapshot, &destination)
                 .and_then(|_| self.reviews.verify_rework_source(&intent, &destination))
         };
+        let materialized = materialized.and_then(|verified| {
+            if verified && transferred {
+                let reader = self.store.independent_reader()?;
+                let db = reader.lock()?;
+                if !crate::workspace::branch::transferred(&db, attempt_id)? {
+                    bail!("The interrupted task branch transfer changed. Keep both workspaces.");
+                }
+                crate::workspace::setup::require_ready(&db, attempt_id)?;
+            } else if verified && !borrowed {
+                crate::workspace::branch::stage(&self.store, attempt_id, fresh)?;
+                if fresh || !crate::workspace::branch::managed(&*self.store.lock()?, attempt_id)? {
+                    reserved_workspace.verify_isolated_checkout(&destination, &identity)?;
+                }
+                crate::workspace::setup::prepare(&self.store, attempt_id)?;
+            }
+            Ok(verified)
+        });
         if !matches!(&materialized, Ok(true)) {
             let reason = materialized
                 .err()
@@ -6060,7 +6220,7 @@ impl Application {
             crate::workflow::attempt_family(&connection, attempt_id)?
                 == crate::domain::WorkflowFamily::Trip
         };
-        let materialized = if trip_policy {
+        let materialized = if trip_policy && !transferred {
             crate::trip::materialize_project_policy(&self.store, attempt_id, &destination)
                 .map(|_| ())
         } else {
@@ -6073,7 +6233,9 @@ impl Application {
                 connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let binding = serde_json::json!({
                 "intent":intent, "parent":parent, "snapshot":snapshot, "task":task,
-                "claim":claim, "workspace":workspace, "reservation":now,
+                "claim":reserved_workspace.claim, "workspace":reserved_workspace.workspace, "reservation":now,
+                "parent_workspace":reserved_workspace.parent_workspace, "base":reserved_workspace.base,
+                "head":reserved_workspace.head, "manifest_hash":reserved_workspace.manifest_hash,
                 "repository":identity, "destination":destination
             });
             if !policy_failure_owned(&tx, attempt_id, &binding)? {
@@ -6129,29 +6291,49 @@ impl Application {
             attempt_id,
             crate::ledger::lesson_deadline(),
         );
-        let mut connection = self.store.lock()?;
-        let transaction =
-            connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        if crate::coordinator::coordinator_hold_open(&transaction, attempt_id)? {
-            return Ok(ReworkPreparation::Deferred);
-        }
-        let finished = chrono::Utc::now().to_rfc3339();
-        if borrowed {
-            crate::workflow::validate_workspace_checkout(&transaction, &task, &child_policy)?;
-            let policy: String = transaction.query_row(
-                "SELECT policy_json FROM workspaces WHERE attempt_id=?1",
-                params![attempt_id],
-                |row| row.get(0),
-            )?;
-            let policy: serde_json::Value = serde_json::from_str(&policy)?;
-            if policy["checkout_authorization"] != child_policy["checkout_authorization"]
-                || policy["baseline_snapshot_id"] != child_policy["baseline_snapshot_id"]
+        let workspace_started = std::time::Instant::now();
+        let mut attachment: Option<(String, crate::workspace::branch::Owner)> = None;
+        loop {
+            let reader = self.store.independent_reader()?;
+            let setup_binding = {
+                let db = reader.lock()?;
+                let binding = crate::workspace::reservation::setup_binding(&db, attempt_id)?;
+                crate::workspace::setup::require_ready(&db, attempt_id)?;
+                if attachment.is_some() && !crate::workspace::branch::transferred(&db, attempt_id)?
+                {
+                    bail!("The task branch transfer changed. Keep both workspaces.");
+                }
+                binding
+            };
+            let mut connection = self.store.admission_connection()?;
+            let transaction = connection.transaction()?;
+            if crate::workspace::reservation::setup_binding(&transaction, attempt_id)?
+                != setup_binding
             {
-                bail!("Main rework authority or original baseline changed before claim transfer")
+                bail!("Workspace setup changed during transfer.");
             }
-        }
-        let eligible: bool = transaction.query_row(
-            "SELECT EXISTS(SELECT 1 FROM rework_intents ri
+            if crate::coordinator::coordinator_hold_open(&transaction, attempt_id)? {
+                return Ok(ReworkPreparation::Deferred);
+            }
+            let finished = chrono::Utc::now().to_rfc3339();
+            if borrowed {
+                crate::workflow::validate_workspace_checkout(&transaction, &task, &child_policy)?;
+                let policy: String = transaction.query_row(
+                    "SELECT policy_json FROM workspaces WHERE attempt_id=?1",
+                    params![attempt_id],
+                    |row| row.get(0),
+                )?;
+                let policy: serde_json::Value = serde_json::from_str(&policy)?;
+                if policy["checkout_authorization"] != child_policy["checkout_authorization"]
+                    || policy["baseline_snapshot_id"] != child_policy["baseline_snapshot_id"]
+                {
+                    bail!(
+                        "Main rework authority or original baseline changed before claim transfer"
+                    )
+                }
+            }
+            let eligible: bool = transaction.query_row(
+                "SELECT EXISTS(SELECT 1 FROM rework_intents ri
              JOIN attempts a ON a.id=ri.new_attempt_id JOIN tasks t ON t.id=a.task_id
              WHERE ri.id=?1 AND ri.state='materializing' AND a.id=?2
                AND a.status='materialization_pending' AND t.lifecycle='in_progress'
@@ -6161,97 +6343,151 @@ impl Application {
                AND NOT EXISTS(SELECT 1 FROM controls c WHERE c.attempt_id=a.id
                  AND c.kind IN ('manager_stop','manager_change')
                  AND c.state NOT IN ('finished','cancelled','superseded','rejected')))",
-            params![intent, attempt_id],
-            |row| row.get(0),
-        )?;
-        if let Some(blocker) = rework_parent_blocker(&transaction, &parent)? {
-            let reason = format!("parent ownership changed during materialization: {blocker}");
-            transaction.execute(
+                params![intent, attempt_id],
+                |row| row.get(0),
+            )?;
+            if let Some(blocker) = rework_parent_blocker(&transaction, &parent)? {
+                let reason = format!("parent ownership changed during materialization: {blocker}");
+                transaction.execute(
                 "UPDATE rework_intents SET state='recovery_required',result_json=?1,updated_at=?2 WHERE id=?3 AND state='materializing'",
                 params![serde_json::json!({"reason":reason,"claim_retained":true}).to_string(),finished,intent],
             )?;
-            transaction.execute(
+                transaction.execute(
                 "UPDATE attempts SET status='needs_recovery',updated_at=?1 WHERE id=?2 AND status='materialization_pending'",
                 params![finished, attempt_id],
             )?;
-            transaction.execute(
+                transaction.execute(
                 "UPDATE tasks SET attention='needs_recovery',updated_at=?1 WHERE id=?2 AND lifecycle='in_progress' AND attention='none'",
                 params![finished, task],
             )?;
-            transaction.commit()?;
-            bail!("{reason}")
-        }
-        let policy_json: String = transaction.query_row(
-            "SELECT policy_json FROM workspaces WHERE attempt_id=?1 AND state='reserved'",
-            params![attempt_id],
-            |row| row.get(0),
-        )?;
-        if trip_policy {
-            crate::trip::validate_materialized_policy(&policy_json)?;
-        }
-        if let Err(error) = self
-            .store
-            .require_schedule_preparation_in(&transaction, attempt_id)
-        {
-            if error.is::<crate::review::SingleAgentReviewDeferred>() {
-                return Ok(ReworkPreparation::Deferred);
+                transaction.commit()?;
+                bail!("{reason}")
             }
-            transaction.execute(
+            let policy_json: String = transaction.query_row(
+                "SELECT policy_json FROM workspaces WHERE attempt_id=?1 AND state='reserved'",
+                params![attempt_id],
+                |row| row.get(0),
+            )?;
+            if trip_policy {
+                let policy = crate::trip::validate_materialized_policy(&policy_json)?;
+                if transferred {
+                    crate::trip::verified_policy_paths(&destination, &policy)?;
+                }
+            }
+            if let Err(error) = self
+                .store
+                .require_schedule_preparation_in(&transaction, attempt_id)
+            {
+                if error.is::<crate::review::SingleAgentReviewDeferred>() {
+                    return Ok(ReworkPreparation::Deferred);
+                }
+                transaction.execute(
                 "UPDATE rework_intents SET state='recovery_required',result_json=?1,updated_at=?2 WHERE id=?3 AND state='materializing'",
                 params![serde_json::json!({"reason":format!("{error:#}"),"claim_retained":true,"cancellation_pending":true}).to_string(),finished,intent],
             )?;
-            transaction.execute("UPDATE workspaces SET state='recovery_required',updated_at=?1 WHERE attempt_id=?2 AND state='reserved'",params![finished,attempt_id])?;
-            transaction.execute("UPDATE attempts SET status='needs_recovery',updated_at=?1 WHERE id=?2 AND status='materialization_pending'",params![finished,attempt_id])?;
-            transaction.execute(
-                "UPDATE tasks SET attention='needs_recovery',updated_at=?1 WHERE id=?2",
-                params![finished, task],
+                transaction.execute("UPDATE workspaces SET state='recovery_required',updated_at=?1 WHERE attempt_id=?2 AND state='reserved'",params![finished,attempt_id])?;
+                transaction.execute("UPDATE attempts SET status='needs_recovery',updated_at=?1 WHERE id=?2 AND status='materialization_pending'",params![finished,attempt_id])?;
+                transaction.execute(
+                    "UPDATE tasks SET attention='needs_recovery',updated_at=?1 WHERE id=?2",
+                    params![finished, task],
+                )?;
+                transaction.commit()?;
+                return Err(error.context("Scheduled repair publication was fenced; materialized files and the parent claim were retained"));
+            }
+            if !eligible {
+                return Ok(ReworkPreparation::Deferred);
+            }
+            if !borrowed {
+                if crate::workspace::branch::managed(&transaction, attempt_id)? {
+                    if rework_parent_blocker(&transaction, &parent)?.is_some() {
+                        return Ok(ReworkPreparation::Deferred);
+                    }
+                    if let Some((key, owner)) = &attachment {
+                        crate::workspace::branch::settle_attachment(
+                            &transaction,
+                            attempt_id,
+                            key,
+                            owner,
+                        )?;
+                    } else {
+                        let key =
+                            crate::workspace::branch::attachment_key(&transaction, attempt_id)?;
+                        transaction.rollback()?;
+                        drop(connection);
+                        let db = reader.lock()?;
+                        if crate::workspace::branch::attachment_key(&db, attempt_id)? != key
+                            || reservation(&db, "reserved")? != reserved_workspace
+                            || rework_parent_blocker(&db, &parent)?.is_some()
+                        {
+                            bail!("Rework ownership changed before branch transfer.");
+                        }
+                        if transferred && !crate::workspace::branch::transferred(&db, attempt_id)? {
+                            bail!("The interrupted task branch transfer changed. Keep both workspaces.");
+                        }
+                        let owner = crate::workspace::branch::attach_files(&db, attempt_id)?;
+                        attachment = Some((key, owner));
+                        continue;
+                    }
+                } else {
+                    if attachment.is_some() {
+                        bail!("Task branch ownership changed during transfer.");
+                    }
+                    reserved_workspace.verify_isolated_checkout(&destination, &identity)?;
+                }
+            }
+            let workspace_elapsed = workspace_started.elapsed();
+            let workspace_changed = transaction.execute(
+            "UPDATE workspaces SET state='ready',updated_at=?1 WHERE attempt_id=?2 AND id=?3 AND state='reserved'",
+            params![finished, attempt_id, reserved_workspace.workspace],
+        )?;
+            if workspace_changed != 1 || reservation(&transaction, "ready")? != reserved_workspace {
+                bail!("Rework ownership or the reviewed source changed before claim transfer.")
+            }
+            let moved = transaction.execute(
+                "UPDATE claims SET attempt_id=?1,updated_at=?2,
+                separate_workspace=CASE WHEN separate_workspace IS NOT NULL THEN ?3 END
+             WHERE id=?4 AND attempt_id=?5 AND task_id=?6 AND repository_identity=?7
+               AND separate_workspace IS ?8 AND state='running'",
+                params![
+                    attempt_id,
+                    finished,
+                    reserved_workspace.workspace,
+                    reserved_workspace.claim,
+                    parent,
+                    task,
+                    identity,
+                    reserved_workspace.separate_workspace
+                ],
             )?;
-            transaction.commit()?;
-            return Err(error.context("Scheduled repair publication was fenced; materialized files and the parent claim were retained"));
-        }
-        if !eligible {
-            return Ok(ReworkPreparation::Deferred);
-        }
-        let workspace_changed = transaction.execute(
-            "UPDATE workspaces SET state='ready',updated_at=?1 WHERE attempt_id=?2 AND state='reserved'",
-            params![finished, attempt_id],
-        )?;
-        if workspace_changed != 1 {
-            bail!("rework workspace changed before atomic publication")
-        }
-        let moved = transaction.execute(
-            "UPDATE claims SET attempt_id=?1,task_id=?2,updated_at=?3,
-                separate_workspace=CASE WHEN separate_workspace IS NOT NULL THEN
-                    (SELECT id FROM workspaces WHERE attempt_id=?1 AND state='ready') END
-             WHERE attempt_id=?4 AND state='running'",
-            params![attempt_id, task, finished, parent],
-        )?;
-        if moved != 1 {
-            let reason = "parent repository claim is not safely transferable";
-            transaction.execute(
+            if moved != 1 {
+                if crate::workspace::branch::managed(&transaction, attempt_id)? {
+                    bail!("The task branch transfer is incomplete. Keep both workspaces and retry recovery.");
+                }
+                let reason = "parent repository claim is not safely transferable";
+                transaction.execute(
                 "UPDATE rework_intents SET state='recovery_required',result_json=?1,updated_at=?2 WHERE id=?3 AND state='materializing'",
                 params![serde_json::json!({"reason":reason,"claim_retained":true}).to_string(),finished,intent],
             )?;
-            transaction.execute(
+                transaction.execute(
                 "UPDATE attempts SET status='needs_recovery',updated_at=?1 WHERE id=?2 AND status='materialization_pending'",
                 params![finished, attempt_id],
             )?;
-            transaction.execute(
+                transaction.execute(
                 "UPDATE tasks SET attention='needs_recovery',updated_at=?1 WHERE id=?2 AND lifecycle='in_progress' AND attention='none'",
                 params![finished, task],
             )?;
-            transaction.commit()?;
-            bail!("{reason}")
-        }
-        transaction.execute(
-            "UPDATE attempts SET status='reworked',updated_at=?1 WHERE id=?2",
-            params![finished, parent],
-        )?;
-        transaction.execute(
-            "UPDATE attempts SET status='running',updated_at=?1 WHERE id=?2",
-            params![finished, attempt_id],
-        )?;
-        transaction.execute(
+                transaction.commit()?;
+                bail!("{reason}")
+            }
+            transaction.execute(
+                "UPDATE attempts SET status='reworked',updated_at=?1 WHERE id=?2",
+                params![finished, parent],
+            )?;
+            transaction.execute(
+                "UPDATE attempts SET status='running',updated_at=?1 WHERE id=?2",
+                params![finished, attempt_id],
+            )?;
+            transaction.execute(
             "UPDATE rework_intents SET state='completed',result_json=?1,updated_at=?2 WHERE id=?3",
             params![
                 serde_json::json!({"workspace":destination,"claim_transferred":true}).to_string(),
@@ -6259,13 +6495,19 @@ impl Application {
                 intent
             ],
         )?;
-        transaction.execute(
-            "UPDATE tasks SET attention='none',updated_at=?1 WHERE id=?2",
-            params![finished, task],
-        )?;
-        crate::ledger::publish_lessons(&transaction, attempt_id, lessons.as_ref())?;
-        transaction.commit()?;
-        Ok(ReworkPreparation::Materialized)
+            transaction.execute(
+                "UPDATE tasks SET attention='none',updated_at=?1 WHERE id=?2",
+                params![finished, task],
+            )?;
+            crate::ledger::publish_workspace_lessons(
+                &transaction,
+                attempt_id,
+                lessons,
+                workspace_elapsed,
+            )?;
+            transaction.commit()?;
+            return Ok(ReworkPreparation::Materialized);
+        }
     }
 }
 
@@ -6355,24 +6597,19 @@ pub(crate) fn policy_failure_owned(
         return Ok(false);
     };
     let owned: bool = connection.query_row(
-        "SELECT EXISTS(SELECT 1 FROM rework_intents ri
-         JOIN attempts a ON a.id=ri.new_attempt_id AND a.parent_attempt_id=ri.parent_attempt_id
-         JOIN attempts p ON p.id=a.parent_attempt_id AND p.task_id=a.task_id
-         JOIN tasks t ON t.id=a.task_id
-         JOIN claims cl ON cl.attempt_id=p.id AND cl.task_id=t.id AND cl.state='running'
-         JOIN workspaces w ON w.attempt_id=a.id AND w.repository_identity=cl.repository_identity
-         WHERE a.id=?1 AND p.id=?2 AND ri.id=?3 AND ri.snapshot_id=?4 AND t.id=?5
-           AND w.repository_identity=?6 AND w.path=?7 AND ri.updated_at=?8
-           AND cl.id=?9 AND w.id=?10
-           AND EXISTS(SELECT 1 FROM snapshots s WHERE s.id=ri.snapshot_id AND s.attempt_id=p.id AND s.complete=1)
-           AND NOT EXISTS(SELECT 1 FROM recovery_records r WHERE r.attempt_id=a.id
+        "SELECT EXISTS(SELECT 1 FROM rework_workspace_bindings b
+         JOIN tasks t ON t.id=b.task_id JOIN workspaces w ON w.id=b.workspace_id
+         WHERE b.new_attempt_id=?1 AND b.parent_attempt_id=?2 AND b.intent_id=?3 AND b.snapshot_id=?4
+           AND t.id=?5 AND b.repository_identity=?6 AND b.path=?7 AND b.reservation=?8
+           AND b.claim_id=?9 AND b.workspace_id=?10 AND b.parent_workspace_id=?11
+           AND b.base_revision=?12 AND b.worktree_head=?13 AND b.manifest_hash=?14
+           AND b.intent_state='materializing' AND w.state='reserved'
+           AND NOT EXISTS(SELECT 1 FROM recovery_records r WHERE r.attempt_id=b.new_attempt_id
              AND r.state='attention_required' AND COALESCE(json_extract(r.detail_json,'$.kind'),'')!='coordinator_failure')
-           AND ri.state='materializing' AND a.status='materialization_pending'
-           AND p.status='rework_staging' AND w.state='reserved'
            AND t.lifecycle='in_progress' AND t.attention='none' AND t.archived_at IS NULL
-           AND NOT EXISTS(SELECT 1 FROM claims WHERE attempt_id=a.id)
-           AND NOT EXISTS(SELECT 1 FROM role_generations WHERE attempt_id=a.id)
-           AND NOT EXISTS(SELECT 1 FROM controls c WHERE c.attempt_id=a.id AND
+           AND NOT EXISTS(SELECT 1 FROM claims WHERE attempt_id=b.new_attempt_id)
+           AND NOT EXISTS(SELECT 1 FROM role_generations WHERE attempt_id=b.new_attempt_id)
+           AND NOT EXISTS(SELECT 1 FROM controls c WHERE c.attempt_id=b.new_attempt_id AND
              ((c.kind IN ('pause_now','pause_after_role','cancel') AND c.state IN ('requested','draining'))
               OR (c.kind IN ('manager_stop','manager_change')
                 AND c.state NOT IN ('finished','cancelled','superseded','rejected')))))",
@@ -6380,7 +6617,9 @@ pub(crate) fn policy_failure_owned(
             child, parent, binding["intent"].as_str(), binding["snapshot"].as_str(),
             binding["task"].as_str(), binding["repository"].as_str(),
             binding["destination"].as_str(), binding["reservation"].as_str(),
-            binding["claim"].as_str(), binding["workspace"].as_str()
+            binding["claim"].as_str(), binding["workspace"].as_str(),
+            binding["parent_workspace"].as_str(), binding["base"].as_str(),
+            binding["head"].as_str(), binding["manifest_hash"].as_str()
         ],
         |row| row.get(0),
     )?;

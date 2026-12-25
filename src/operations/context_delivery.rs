@@ -502,6 +502,12 @@ impl Application {
 
     fn trip_context_base(&self, context: &RoleContext, direct: bool) -> Result<Value> {
         use rusqlite::params;
+        if matches!(
+            context.role,
+            crate::domain::RoleKind::CodeReviewer | crate::domain::RoleKind::FinalReviewer
+        ) {
+            crate::delivery::round::live(&self.store, &context.attempt_id)?;
+        }
         let connection = self.store.lock()?;
         // Runtime recall contexts fail closed before any ordinary task policy or
         // catalog data is assembled. The resumed turn must rely only on retained

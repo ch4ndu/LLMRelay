@@ -265,7 +265,7 @@ fn evaluate_ready_task(
     runtime: Option<&RuntimeAdmission>,
     global_active: i64,
     active_claims: &[serde_json::Value],
-    task: ReadyTask,
+    mut task: ReadyTask,
 ) -> Result<SchedulerEvaluation> {
     let task_runtime = runtime.map(|runtime| crate::trip::CapabilityRuntime {
         hooks: runtime.hooks.clone(),
@@ -624,8 +624,55 @@ fn evaluate_ready_task(
         serde_json::json!({"task_id":task.task_id.clone()}),
         None,
     ));
+    if runtime.is_some() {
+        let selected = crate::workspace::reservation::selected_base(connection, &task.task_id)
+            .and_then(|base| {
+                if let Some(tip) = &base {
+                    if (task.has_task_access
+                        || task.start.is_some()
+                        || tip != &task.base_revision
+                        || crate::delivery::dependencies::required(connection, &task.task_id)?)
+                        && connection.query_row(
+                            "SELECT EXISTS(SELECT 1 FROM task_dependencies WHERE task_id=?1)",
+                            [&task.task_id],
+                            |r| r.get::<_, bool>(0),
+                        )?
+                    {
+                        let repo = crate::workspace::inspect_for_registration(Path::new(
+                            &task.repository_path,
+                        ))?;
+                        Scheduler::validate_dependencies(
+                            connection,
+                            &task.task_id,
+                            &repo,
+                            tip,
+                            false,
+                        )?;
+                    }
+                }
+                Ok(base)
+            });
+        match selected {
+            Ok(Some(base)) => task.base_revision = base,
+            Ok(None) => {}
+            Err(error) => {
+                return Ok(blocked_scheduler_evaluation(
+                    &task,
+                    "scheduler.start_baseline_stale",
+                    DecisionEvidenceState::Stale,
+                    DecisionOwner::Human,
+                    serde_json::json!({"project_id":task.project_id}),
+                    Some(error.to_string()),
+                    prerequisites,
+                    SchedulerMutation::BacklogNeedsInput,
+                    None,
+                    Vec::new(),
+                ))
+            }
+        }
+    }
     if let (Some(_), Some(request)) = (runtime, &task.start) {
-        let problem = match start::reviewed_branch(connection, &task.project_id) {
+        let problem = match start::reviewed_branch(connection, &task.project_id, &task.task_id) {
             Ok(branch) if branch == request.branch => None,
             Ok(_) => {
                 Some("The project branch changed. Review the task before starting again.".into())
@@ -713,13 +760,17 @@ fn evaluate_ready_task(
     // Checked again inside the claim transaction, where the folder's current
     // commit is also compared, so a change after Queue task cannot start work
     // that workspace preparation would refuse.
-    let start_baseline =
-        crate::trip::start_baseline_problem(connection, &task.project_id, runtime.is_some())
-            .unwrap_or_else(|error| {
-                Some(format!(
-                    "AgentPane could not check the project's workflow files: {error:#}"
-                ))
-            });
+    let start_baseline = crate::trip::task_baseline_problem(
+        connection,
+        &task.project_id,
+        &task.task_id,
+        runtime.is_some(),
+    )
+    .unwrap_or_else(|error| {
+        Some(format!(
+            "AgentPane could not check the project's workflow files: {error:#}"
+        ))
+    });
     if let Some(problem) = start_baseline {
         return Ok(blocked_scheduler_evaluation(
             &task,
@@ -1324,8 +1375,8 @@ impl Scheduler {
         self.store.require_execution_unheld("scheduler claims")?;
         crate::chat::check_folders(&self.store)?;
         let now = Utc::now().to_rfc3339();
-        let mut connection = self.store.lock()?;
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut connection = self.store.admission_connection()?;
+        let transaction = connection.transaction()?;
         let runtime = self.runtime.as_ref().ok_or_else(|| {
             anyhow!("scheduler admission requires the effective runtime capability policy")
         })?;
@@ -1339,6 +1390,7 @@ impl Scheduler {
         let tasks = load_ready_tasks(&transaction)?;
         let mut first_decision = None;
         let mut candidate = None;
+        let mut blocked = Vec::new();
         for task in tasks {
             let evaluation = evaluate_ready_task(
                 &transaction,
@@ -1355,6 +1407,46 @@ impl Scheduler {
             if first_decision.is_none() {
                 first_decision = Some(evaluation.decision.clone());
             }
+            blocked.push(evaluation);
+        }
+        let mut grant = None;
+        let preparation = if let Some(task) = &candidate {
+            let id = &task.task_id;
+            crate::workflow::require_workspace_execution_supported(&transaction, id)?;
+            let policy = crate::workflow::workspace_policy_for_task(&transaction, id)?;
+            let profiles = if crate::workflow::task_family(&transaction, id)?
+                == crate::domain::WorkflowFamily::Trip
+            {
+                crate::trip::prepare_attempt_profiles(
+                    &transaction,
+                    id,
+                    Path::new(&task.repository_path),
+                    &task_runtime,
+                )?
+            } else {
+                if let Some(problem) = crate::workflow::single_agent_admission_problem(
+                    &transaction,
+                    &runtime.compatibility_bundles,
+                    id,
+                )? {
+                    bail!("{problem}")
+                }
+                Vec::new()
+            };
+            if crate::delivery::dependencies::required(&transaction, id)? {
+                let repo =
+                    crate::workspace::inspect_for_registration(Path::new(&task.repository_path))?;
+                Self::validate_dependencies(&transaction, id, &repo, &task.base_revision, false)?;
+            }
+            if task.has_task_access {
+                grant = Some(task_access::checked_grant(&transaction, id)?);
+            }
+            crate::workspace::reservation::reserve(&transaction, id, &task.base_revision)?;
+            Some((policy, profiles))
+        } else {
+            None
+        };
+        for evaluation in blocked {
             let task_id = &evaluation.task.task_id;
             match evaluation.mutation {
                 SchedulerMutation::None => {}
@@ -1416,7 +1508,6 @@ impl Scheduler {
             controls_enabled,
             ..
         } = candidate;
-        crate::workflow::require_workspace_execution_supported(&transaction, &task_id)?;
         let knowledge = crate::knowledge::task_knowledge_confirmation_in(&transaction, &task_id)?;
         let attempt_id = if has_task_access {
             let reserved = task_access::reserved_attempt_id_in(&transaction, &task_id)?
@@ -1428,8 +1519,8 @@ impl Scheduler {
         .to_string();
         let workspace_id = uuid::Uuid::new_v4().to_string();
         let claim_id = uuid::Uuid::new_v4().to_string();
-        let mut workspace_policy =
-            crate::workflow::workspace_policy_for_task(&transaction, &task_id)?;
+        let (mut workspace_policy, profiles) =
+            preparation.context("Missing workspace admission.")?;
         let mut verification =
             crate::workflow::pending_checkout_verification(&transaction, &task_id)?;
         if let Some((_, detail)) = &mut verification {
@@ -1484,9 +1575,8 @@ impl Scheduler {
                 )?;
             transaction.execute("INSERT INTO attempts(id,task_id,context_id,phase,base_revision,configuration_revision,status,created_at,updated_at,scope_hash,configuration_hash,workflow_version,workflow_hash,legacy_migration_required)
                 VALUES(?1,?2,?3,'agent_execution',?4,?5,'workspace_reserved',?6,?6,?7,?8,?9,?10,0)", params![attempt_id,task_id,uuid::Uuid::new_v4().to_string(),base_revision,selection_revision,now,scope_hash,configuration_hash,crate::workflow_resources::SINGLE_AGENT_DEFINITION_ID,crate::workflow_resources::single_agent_definition_hash()])?;
-            crate::workflow::bind_single_agent_run(
+            crate::workflow::persist_single_agent_run(
                 &transaction,
-                &runtime.compatibility_bundles,
                 &task_id,
                 &attempt_id,
                 &scope_hash,
@@ -1495,10 +1585,9 @@ impl Scheduler {
         } else {
             self.bind_trip_attempt(
                 &transaction,
-                &task_runtime,
+                &profiles,
                 &task_id,
                 &attempt_id,
-                &repository_path,
                 &base_revision,
                 &scope_hash,
                 &now,
@@ -1521,6 +1610,12 @@ impl Scheduler {
         transaction.execute("INSERT INTO workspaces(id,attempt_id,repository_identity,path,base_revision,worktree_head,policy_json,state,created_at,updated_at)
             VALUES(?1,?2,?3,?4,?5,?5,?6,'reserved',?7,?7)", params![workspace_id,attempt_id,repository_identity,workspace_path.to_string_lossy(),base_revision,
                 workspace_policy.to_string(),now])?;
+        crate::workspace::branch::reserve(&transaction, &attempt_id, None)?;
+        if crate::workspace::reservation::ordinary(&transaction, &task_id)?
+            && !crate::workspace::branch::managed(&transaction, &attempt_id)?
+        {
+            bail!("The task branch could not be reserved. Review workspace setup.");
+        }
         let separate = crate::workflow::task_allows_parallel(&transaction, &task_id)?;
         transaction.execute("INSERT INTO claims(id,task_id,attempt_id,repository_identity,state,created_at,updated_at,separate_workspace)
             VALUES(?1,?2,?3,?4,'reserved',?5,?5,?6)",
@@ -1540,7 +1635,12 @@ impl Scheduler {
             )?;
         }
         if has_task_access {
-            task_access::bind_attempt_in(&transaction, &task_id, &attempt_id)?;
+            task_access::bind_attempt_in(
+                &transaction,
+                &task_id,
+                &attempt_id,
+                grant.context("Missing checked task grant.")?,
+            )?;
         }
         if let Some((operation_id, detail)) = verification {
             transaction.execute("INSERT INTO controls(id,attempt_id,kind,state,expected_version,payload_json,created_at,updated_at,requested_operation_id)
@@ -1589,10 +1689,9 @@ impl Scheduler {
     fn bind_trip_attempt(
         &self,
         transaction: &Transaction<'_>,
-        task_runtime: &crate::trip::CapabilityRuntime,
+        profiles: &[crate::trip::TaskProfileAuthority],
         task_id: &str,
         attempt_id: &str,
-        repository_path: &str,
         base_revision: &str,
         scope_hash: &str,
         now: &str,
@@ -1614,14 +1713,7 @@ impl Scheduler {
         let configuration_revision = configurations.iter().map(|item| item.1).max().unwrap_or(1);
         transaction.execute("INSERT INTO attempts(id,task_id,context_id,phase,base_revision,configuration_revision,status,created_at,updated_at,scope_hash,configuration_hash,workflow_version,workflow_hash,upstream_source_hash,overlay_hash,legacy_migration_required)
             VALUES(?1,?2,?3,'planning',?4,?5,'workspace_reserved',?6,?6,?7,?8,?9,?10,?11,?12,0)", params![attempt_id,task_id,uuid::Uuid::new_v4().to_string(),base_revision,configuration_revision,now,scope_hash,configuration_hash,crate::workflow_resources::WORKFLOW_VERSION,crate::workflow_resources::workflow_hash(),crate::trip::source_hash(),crate::trip::overlay_hash()])?;
-        crate::trip::bind_attempt_profiles(
-            transaction,
-            task_id,
-            attempt_id,
-            std::path::Path::new(repository_path),
-            task_runtime,
-            now,
-        )?;
+        crate::trip::persist_attempt_profiles(transaction, attempt_id, profiles, now)?;
         Ok(())
     }
 
@@ -1652,7 +1744,8 @@ impl Scheduler {
         let main_checkout =
             crate::workspace::policy_mode(&policy)? == crate::domain::WorkspaceMode::MainCheckout;
         let authorization = {
-            let connection = self.store.lock()?;
+            let reader = self.store.independent_reader()?;
+            let connection = reader.lock()?;
             crate::workflow::validate_workspace_checkout(&connection, &plan.task_id, &policy)
         };
         if let Err(error) = authorization {
@@ -1662,7 +1755,7 @@ impl Scheduler {
                 serde_json::json!({"stage":"checkout_authorization","error":format!("{error:#}")}),
             );
         }
-        let repository = match crate::workspace::inspect(&plan.repository_path) {
+        let repository = match crate::workspace::inspect_for_registration(&plan.repository_path) {
             Ok(repository) => repository,
             Err(error) => {
                 return self.fail_claim(
@@ -1696,7 +1789,19 @@ impl Scheduler {
                 }),
             );
         }
-        if repository.head != plan.base_revision {
+        let pin = {
+            let reader = self.store.independent_reader()?;
+            let connection = reader.lock()?;
+            crate::workspace::branch::before_materialization(&connection, &plan.attempt_id)
+                .and_then(|_| crate::workspace::reservation::pinned(&connection, &plan.attempt_id))
+        };
+        let separate = matches!(&pin, Ok(Some(_)));
+        let matches_source = match pin {
+            Ok(Some(base)) => !main_checkout && base == plan.base_revision,
+            Ok(None) => repository.head == plan.base_revision,
+            Err(_) => false,
+        };
+        if !matches_source {
             return self.fail_claim(
                 &plan,
                 "registered base revision drifted before dispatch",
@@ -1711,20 +1816,40 @@ impl Scheduler {
                 }),
             );
         }
-        if let Err(error) =
-            self.validate_dependencies(&plan.task_id, &repository, &plan.base_revision)
-        {
+        let dependencies = {
+            let connection = self.store.admission_connection()?;
+            Self::validate_dependencies(
+                &connection,
+                &plan.task_id,
+                &repository,
+                &plan.base_revision,
+                true,
+            )
+        };
+        if let Err(error) = dependencies {
             return self.release_claim(
                 &plan,
                 &format!("dependency integration became stale: {error:#}"),
             );
         }
-        if let Err(error) = crate::workspace::prepare(
-            &repository,
-            &plan.workspace_path,
-            &plan.base_revision,
-            &policy,
-        ) {
+        let prepared = if separate {
+            crate::workspace::create_worktree(
+                &repository,
+                &plan.workspace_path,
+                &plan.base_revision,
+                false,
+            )
+        } else {
+            crate::workspace::prepare(
+                &repository,
+                &plan.workspace_path,
+                &plan.base_revision,
+                &policy,
+            )
+        };
+        if let Err(error) = prepared
+            .and_then(|_| crate::workspace::branch::stage(&self.store, &plan.attempt_id, true))
+        {
             if main_checkout {
                 return self.fail_claim(&plan, &format!("Main checkout preparation was held: {error:#}"),
                     serde_json::json!({"stage":"main_checkout_preparation","error":format!("{error:#}")}));
@@ -1804,14 +1929,23 @@ impl Scheduler {
                     serde_json::json!({"stage":"baseline_verification","observation":format!("{unchanged:?}")}));
             }
         }
+        if let Err(error) = crate::workspace::setup::prepare(&self.store, &plan.attempt_id) {
+            return self.fail_claim(
+                &plan,
+                &error.to_string(),
+                serde_json::json!({"stage":"workspace_setup"}),
+            );
+        }
+        let setup_binding = crate::workspace::setup::ready_binding(&self.store, &plan.attempt_id)?;
         let lessons = crate::ledger::prepare_lessons(
             &self.store,
             &plan.attempt_id,
             crate::ledger::lesson_deadline(),
         );
         let now = Utc::now().to_rfc3339();
-        let mut connection = self.store.lock()?;
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut connection = self.store.admission_connection()?;
+        let transaction = connection.transaction()?;
+        let workspace_started = std::time::Instant::now();
         let policy_json: String = transaction.query_row(
             "SELECT policy_json FROM workspaces WHERE id=?1 AND attempt_id=?2 AND repository_identity=?3
              AND path=?4 AND base_revision=?5 AND state='reserved'",
@@ -1837,8 +1971,14 @@ impl Scheduler {
             crate::trip::validate_materialized_policy(&policy_json)?;
         }
         // The grant can be revoked while the worktree is prepared outside the transaction.
+        if crate::workspace::reservation::setup_binding(&transaction, &plan.attempt_id)?
+            != setup_binding
+        {
+            bail!("Workspace setup changed before publication.");
+        }
         let held =
             plan.single_step || !task_access::dispatch_allowed_in(&transaction, &plan.attempt_id)?;
+        let workspace_elapsed = workspace_started.elapsed();
         let workspace_changed = transaction.execute(
             "UPDATE workspaces SET state='ready',updated_at=?1 WHERE id=?2 AND attempt_id=?3 AND state='reserved'",
             params![now, plan.workspace_id, plan.attempt_id],
@@ -1867,19 +2007,24 @@ impl Scheduler {
                 bail!("held task changed before atomic workspace publication")
             }
         }
-        crate::ledger::publish_lessons(&transaction, &plan.attempt_id, lessons.as_ref())?;
+        crate::ledger::publish_workspace_lessons(
+            &transaction,
+            &plan.attempt_id,
+            lessons,
+            workspace_elapsed,
+        )?;
         transaction.commit()?;
         plan.state = if held { "ready_held" } else { "ready" }.into();
         Ok(Some(plan))
     }
 
-    fn validate_dependencies(
-        &self,
+    pub(crate) fn validate_dependencies(
+        connection: &Connection,
         task_id: &str,
         repository: &crate::workspace::RepositoryInfo,
         base: &str,
+        record: bool,
     ) -> Result<()> {
-        let connection = self.store.lock()?;
         let mut statement = connection.prepare(
             "SELECT d.depends_on_task_id,d.integration_commit,d.integration_manifest_hash,
                     s.manifest_json,s.id,s.manifest_hash
@@ -1904,7 +2049,6 @@ impl Scheduler {
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         drop(statement);
-        drop(connection);
         for (depends_on, recorded_commit, expected_hash, manifest_json, snapshot, accepted_hash) in
             rows
         {
@@ -1915,9 +2059,36 @@ impl Scheduler {
             };
             let manifest: crate::snapshot::SnapshotManifest = serde_json::from_str(&manifest_json)?;
             let observed_hash = crate::store::json_hash(&manifest)?;
-            if observed_hash != accepted_hash || manifest.repository_identity != repository.identity
+            if observed_hash != accepted_hash
+                || manifest.repository_identity != repository.identity
+                || expected_hash
+                    .as_deref()
+                    .is_some_and(|value| value != observed_hash)
             {
                 bail!("accepted dependency snapshot changed")
+            }
+            if crate::delivery::dependencies::verified(
+                connection,
+                repository,
+                &snapshot,
+                &observed_hash,
+                base,
+            )?
+            .is_some()
+            {
+                if let Some(commit) = recorded_commit.as_deref() {
+                    if !crate::workspace::is_ancestor(repository, commit, base)? {
+                        bail!("The confirmed integration is outside the selected branch.");
+                    }
+                    crate::delivery::dependencies::verified(
+                        connection,
+                        repository,
+                        &snapshot,
+                        &observed_hash,
+                        commit,
+                    )?;
+                }
+                continue;
             }
             let automatic = recorded_commit.is_none();
             let commit = match recorded_commit {
@@ -1930,15 +2101,11 @@ impl Scheduler {
             if !crate::workspace::is_ancestor(repository, &commit, base)? {
                 bail!("integration commit {commit} is not in current base")
             }
-            if expected_hash
-                .as_deref()
-                .is_some_and(|value| value != observed_hash)
-            {
-                bail!("accepted dependency snapshot changed")
-            }
             crate::snapshot::verify_integration(repository, &manifest, &commit)?;
-            if automatic {
-                let connection = self.store.lock()?;
+            if commit != base {
+                crate::snapshot::verify_integration(repository, &manifest, base)?;
+            }
+            if automatic && record {
                 let changed = connection.execute(
                     "UPDATE task_dependencies SET integration_commit=?1,integration_manifest_hash=?2,
                        verified_at=?3,verification_json=?4
@@ -1967,7 +2134,7 @@ impl Scheduler {
                 if changed != 1 {
                     bail!("Dependency integration changed during verification. Review the dependency before starting again.")
                 }
-            } else if expected_hash.is_none() {
+            } else if !automatic && expected_hash.is_none() {
                 bail!("Recorded dependency integration has no accepted manifest. Record integration again.")
             }
         }
@@ -1985,6 +2152,11 @@ impl Scheduler {
         transaction.execute(
             "UPDATE workspaces SET state='failed',updated_at=?1 WHERE attempt_id=?2",
             params![now, plan.attempt_id],
+        )?;
+        transaction.execute(
+            "UPDATE task_branch_owners SET state='retained'
+            WHERE attempt_id=?1 AND state='reserved'",
+            [&plan.attempt_id],
         )?;
         transaction.execute(
             "UPDATE attempts SET status='failed',updated_at=?1 WHERE id=?2",
@@ -2136,7 +2308,7 @@ impl Scheduler {
                 }
             }
             let observed = if std::path::Path::new(&path).exists() {
-                crate::workspace::inspect(std::path::Path::new(&path))
+                crate::workspace::inspect_for_registration(std::path::Path::new(&path))
                     .map(|repo| {
                         serde_json::json!({
                             "path_exists":true,
@@ -2295,18 +2467,27 @@ impl Scheduler {
                 .transpose()?
                 .ok_or_else(|| anyhow!("workspace recovery receipt disappeared"));
         };
-        let source = crate::workspace::inspect(&tuple.repository_path);
+        let pin = {
+            let reader = self.store.independent_reader()?;
+            let connection = reader.lock()?;
+            crate::workspace::reservation::pinned(&connection, attempt_id)
+        };
+        let source = crate::workspace::inspect_for_registration(&tuple.repository_path);
         let source_ok = source.as_ref().is_ok_and(|repository| {
             repository.identity == tuple.repository_identity
-                && repository.head == tuple.base_revision
+                && pin.as_ref().is_ok_and(|base| {
+                    base.as_ref().unwrap_or(&repository.head) == &tuple.base_revision
+                })
         });
         if !source_ok {
-            let reason = source
-                .err()
-                .map(|error| format!("registered repository inspection failed: {error:#}"))
-                .unwrap_or_else(|| {
-                    "registered repository identity or base revision changed".to_owned()
-                });
+            let reason = match (source, pin) {
+                (Err(error), _) => format!("registered repository inspection failed: {error:#}"),
+                (Ok(repo), Err(_)) if tuple.workspace_path.canonicalize().is_ok_and(|path| path==repo.root)
+                    && crate::workspace::branch::managed(&*self.store.lock()?, attempt_id)? =>
+                    "This task requires its separate isolated worktree. The Original folder cannot replace it.".to_owned(),
+                (_, Err(error)) => format!("The reserved workspace could not be verified: {error:#}"),
+                _ => "registered repository identity or base revision changed".to_owned(),
+            };
             return retain_workspace_recovery(
                 &self.store,
                 operation_id,
@@ -2359,7 +2540,8 @@ impl Scheduler {
         }
         if single_agent {
             let validation = {
-                let connection = self.store.lock()?;
+                let reader = self.store.independent_reader()?;
+                let connection = reader.lock()?;
                 crate::workflow::require_single_agent_workspace_recovery(&connection, attempt_id)
             };
             if let Err(error) = validation {
@@ -2403,11 +2585,17 @@ impl Scheduler {
                 == Some(tuple.repository_identity.as_str())
                 && observed.get("head").and_then(serde_json::Value::as_str)
                     == Some(tuple.base_revision.as_str());
-            if !tuple.workspace_path.exists() {
-                if let Err(error) = crate::workspace::create_detached_worktree(
+            let fresh = !tuple.workspace_path.exists();
+            if fresh {
+                let reader = self.store.independent_reader()?;
+                crate::workspace::branch::before_materialization(&*reader.lock()?, attempt_id)?;
+                let inspect_editor = repository.head == tuple.base_revision
+                    && !crate::workspace::branch::managed(&*self.store.lock()?, attempt_id)?;
+                if let Err(error) = crate::workspace::create_worktree(
                     &repository,
                     &tuple.workspace_path,
                     &tuple.base_revision,
+                    inspect_editor,
                 ) {
                     return retain_workspace_recovery(
                         &self.store,
@@ -2455,6 +2643,7 @@ impl Scheduler {
                     serde_json::json!({"stage":"retry_gitlink_inspection","error":format!("{error:#}")}),
                 );
             }
+            crate::workspace::branch::stage(&self.store, attempt_id, fresh)?;
             if !single_agent {
                 if let Err(error) = crate::trip::materialize_project_policy(
                     &self.store,
@@ -2473,6 +2662,16 @@ impl Scheduler {
                     );
                 }
             }
+        }
+        if let Err(error) = crate::workspace::setup::prepare(&self.store, attempt_id) {
+            return retain_workspace_recovery(
+                &self.store,
+                operation_id,
+                &request_hash,
+                &tuple,
+                &error.to_string(),
+                serde_json::json!({"stage":"retry_workspace_setup"}),
+            );
         }
         before_promotion();
         let detail = if main {
@@ -2773,8 +2972,8 @@ fn publish_workspace_recovery(
 ) -> Result<OperationResult> {
     let prepared = prepare_workspace_promotion(store, &tuple.workspace_id, &tuple.attempt_id)?;
     let now = Utc::now().to_rfc3339();
-    let mut connection = store.lock()?;
-    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let mut connection = store.admission_connection()?;
+    let transaction = connection.transaction()?;
     if workspace_recovery_tuple_in(
         &transaction,
         &tuple.task_id,
@@ -2791,7 +2990,7 @@ fn publish_workspace_recovery(
         &transaction,
         &tuple.workspace_id,
         &tuple.attempt_id,
-        &prepared,
+        prepared,
         &now,
     )? {
         bail!("workspace reservation did not promote")
@@ -2918,7 +3117,7 @@ fn inspect_workspace_tuple(tuple: &WorkspaceRecoveryTuple) -> serde_json::Value 
     if !tuple.workspace_path.exists() {
         return serde_json::json!({"path_exists":false,"path":tuple.workspace_path});
     }
-    crate::workspace::inspect(&tuple.workspace_path)
+    crate::workspace::inspect_for_registration(&tuple.workspace_path)
         .map(|repository| {
             serde_json::json!({
                 "path_exists":true,"path":tuple.workspace_path,
@@ -3161,7 +3360,8 @@ fn validate_borrowed_reservation(store: &Store, attempt: &str, policy_json: &str
             JOIN snapshots b ON b.id=json_extract(w.policy_json,'$.baseline_snapshot_id') AND b.attempt_id=a.id AND b.workspace_id=w.id
               AND b.kind='baseline' AND b.complete=1 WHERE a.id=?1 AND w.policy_json=?2",params![attempt,policy_json], |row|Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?)))?
     };
-    let connection = store.lock()?;
+    let reader = store.independent_reader()?;
+    let connection = reader.lock()?;
     crate::workflow::validate_workspace_checkout(&connection, &task, &policy)?;
     let active: bool =
         connection.query_row(crate::review::ACTIVE_WRITER_SQL, params![attempt], |row| {
@@ -3258,6 +3458,7 @@ fn single_agent_promotion_identity(
 }
 
 struct PreparedWorkspacePromotion {
+    setup_binding: Option<String>,
     policy_json: String,
     main: bool,
     single_agent_identity: Option<WorkspacePromotionIdentity>,
@@ -3270,7 +3471,9 @@ fn prepare_workspace_promotion(
     attempt_id: &str,
 ) -> Result<PreparedWorkspacePromotion> {
     let (policy_json, single_agent_identity) = {
-        let connection = store.lock()?;
+        let reader = store.independent_reader()?;
+        let connection = reader.lock()?;
+        crate::workspace::branch::verify(&connection, attempt_id)?;
         let policy_json: String = connection.query_row(
             "SELECT policy_json FROM workspaces WHERE id=?1 AND attempt_id=?2",
             params![workspace_id, attempt_id],
@@ -3288,10 +3491,10 @@ fn prepare_workspace_promotion(
         validate_borrowed_reservation(store, attempt_id, &policy_json)?;
     }
     if let Some(binding) = &single_agent_identity {
-        let repository = crate::workspace::inspect(&binding.repository_path)?;
-        let workspace = crate::workspace::inspect(&binding.path)?;
+        let repository = crate::workspace::inspect_for_registration(&binding.repository_path)?;
+        let workspace = crate::workspace::inspect_for_registration(&binding.path)?;
         if repository.identity != binding.identity
-            || repository.head != binding.base
+            || (main && repository.head != binding.base)
             || workspace.identity != binding.identity
             || workspace.head != binding.base
             || workspace.root != binding.path.canonicalize()?
@@ -3301,6 +3504,7 @@ fn prepare_workspace_promotion(
         }
     }
     Ok(PreparedWorkspacePromotion {
+        setup_binding: crate::workspace::setup::ready_binding(store, attempt_id)?,
         policy_json,
         main,
         single_agent_identity,
@@ -3318,13 +3522,13 @@ pub(crate) fn promote_workspace_reservation(
     attempt_id: &str,
 ) -> Result<bool> {
     let prepared = prepare_workspace_promotion(store, workspace_id, attempt_id)?;
-    let mut connection = store.lock()?;
-    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let mut connection = store.admission_connection()?;
+    let transaction = connection.transaction()?;
     let promoted = promote_workspace_reservation_in(
         &transaction,
         workspace_id,
         attempt_id,
-        &prepared,
+        prepared,
         &Utc::now().to_rfc3339(),
     )?;
     transaction.commit()?;
@@ -3335,9 +3539,16 @@ fn promote_workspace_reservation_in(
     transaction: &rusqlite::Transaction<'_>,
     workspace_id: &str,
     attempt_id: &str,
-    prepared: &PreparedWorkspacePromotion,
+    prepared: PreparedWorkspacePromotion,
     now: &str,
 ) -> Result<bool> {
+    let workspace_started = std::time::Instant::now();
+    if crate::workspace::reservation::setup_binding(transaction, attempt_id)?
+        != prepared.setup_binding
+    {
+        bail!("Workspace setup changed during recovery.");
+    }
+    crate::workspace::branch::verify(transaction, attempt_id)?;
     let (task_id, lifecycle, policy_json, workspace_state, attempt_status): (
         String,
         String,
@@ -3387,6 +3598,7 @@ fn promote_workspace_reservation_in(
         || lifecycle == "validation"
         || !crate::workflow::workspace_automatic_dispatch_allowed(transaction, attempt_id)?
         || !task_access::dispatch_allowed_in(transaction, attempt_id)?;
+    let workspace_elapsed = workspace_started.elapsed();
     let workspace_changed = transaction.execute(
         "UPDATE workspaces SET state='ready',updated_at=?1 WHERE id=?2 AND attempt_id=?3
            AND (state IN ('reserved','unknown','recovery_required')
@@ -3426,6 +3638,11 @@ fn promote_workspace_reservation_in(
            AND json_extract(detail_json,'$.workspace_id')=?3",
         params![now, attempt_id, workspace_id],
     )?;
-    crate::ledger::publish_lessons(transaction, attempt_id, prepared.lessons.as_ref())?;
+    crate::ledger::publish_workspace_lessons(
+        transaction,
+        attempt_id,
+        prepared.lessons,
+        workspace_elapsed,
+    )?;
     Ok(true)
 }

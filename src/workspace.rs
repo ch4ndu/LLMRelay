@@ -3,6 +3,13 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+pub(crate) mod branch;
+pub(crate) mod reservation;
+pub use reservation::{preview as preview_setup, Request as SetupRequest};
+pub(crate) mod setup;
+#[cfg(test)]
+mod setup_tests;
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RepositoryInfo {
     pub root: PathBuf,
@@ -13,13 +20,44 @@ pub struct RepositoryInfo {
     pub dirty: bool,
 }
 
+pub(crate) fn git_protected_paths(repo: &RepositoryInfo) -> Result<[PathBuf; 2]> {
+    let pointer = repo.root.join(".git");
+    let admin = PathBuf::from(git(&repo.root, &["rev-parse", "--absolute-git-dir"])?);
+    if !cfg!(target_os = "macos")
+        || pointer.canonicalize()? != pointer
+        || !admin.canonicalize()?.starts_with(&repo.common_directory)
+        || repo.common_directory.canonicalize()? != repo.common_directory
+        || !repo.common_directory.is_dir()
+    {
+        bail!("Cannot protect Git administration. Check the project and workspace.")
+    }
+    Ok([pointer, repo.common_directory.clone()])
+}
+
+pub(crate) fn git_write_denials(repo: &RepositoryInfo) -> Result<String> {
+    let [pointer, common] = git_protected_paths(repo)?;
+    Ok(format!(
+        "(deny file-write* (subpath {}) (subpath {}))\n",
+        serde_json::to_string(&pointer)?,
+        serde_json::to_string(&common)?,
+    ))
+}
+
 pub fn inspect(path: &Path) -> Result<RepositoryInfo> {
     let mut repository = inspect_metadata(path)?;
-    repository.dirty = !git(
-        &repository.root,
-        &["status", "--porcelain=v1", "--untracked-files=normal"],
-    )?
-    .is_empty();
+    reservation::require_safe_checkout(&repository, &repository.head, &[])?;
+    let status = reservation::bounded_status(
+        read_only_git_command(&repository.root)?.args([
+            "status",
+            "--porcelain=v1",
+            "--untracked-files=normal",
+        ]),
+        4 * 1024 * 1024,
+    )?;
+    if !status.status.success() {
+        bail!("Could not verify the working tree.");
+    }
+    repository.dirty = !status.stdout.is_empty();
     Ok(repository)
 }
 
@@ -45,7 +83,7 @@ fn inspect_metadata(path: &Path) -> Result<RepositoryInfo> {
         bail!("repository path must be absolute")
     }
     let query = |cwd: &Path, args: &[&str]| -> Result<String> {
-        let output = read_only_git_command(cwd)?.args(args).output()?;
+        let output = reservation::bounded_status(read_only_git_command(cwd)?.args(args), 16384)?;
         if !output.status.success() {
             bail!("Could not read Git project information")
         }
@@ -63,15 +101,16 @@ fn inspect_metadata(path: &Path) -> Result<RepositoryInfo> {
         root.join(common)
     })
     .canonicalize()?;
-    let head = read_only_git_command(&root)?
-        .args([
+    let head = reservation::bounded_status(
+        read_only_git_command(&root)?.args([
             "rev-parse",
             "--verify",
             "--quiet",
             "--end-of-options",
             "HEAD^{commit}",
-        ])
-        .output()?;
+        ]),
+        128,
+    )?;
     if head.status.code() == Some(1) {
         return Err(NoCommit.into());
     }
@@ -79,7 +118,18 @@ fn inspect_metadata(path: &Path) -> Result<RepositoryInfo> {
         bail!("Could not read the current Git commit")
     }
     let head = String::from_utf8(head.stdout)?.trim().to_owned();
-    let branch = query(&root, &["symbolic-ref", "--quiet", "--short", "HEAD"]).ok();
+    let symbolic = reservation::bounded_status(
+        read_only_git_command(&root)?.args(["symbolic-ref", "--quiet", "HEAD"]),
+        16384,
+    )?;
+    let branch = match symbolic.status.code() {
+        Some(0) => std::str::from_utf8(&symbolic.stdout)?
+            .trim_end_matches('\n')
+            .strip_prefix("refs/heads/")
+            .map(str::to_owned),
+        Some(1) => None,
+        _ => bail!("Could not read the current Git branch"),
+    };
     let identity = format!("git:{}", common_directory.to_string_lossy());
     Ok(RepositoryInfo {
         root,
@@ -96,8 +146,18 @@ pub fn create_detached_worktree(
     destination: &Path,
     base: &str,
 ) -> Result<()> {
+    create_worktree(repository, destination, base, repository.head == base)
+}
+
+pub(crate) fn create_worktree(
+    repository: &RepositoryInfo,
+    destination: &Path,
+    base: &str,
+    inspect_editor: bool,
+) -> Result<()> {
     validate_git_path(destination)?;
     require_no_gitlinks(&repository.root, &[base])?;
+    reservation::check_checkout(repository, base, &[], inspect_editor)?;
     if destination.exists() {
         bail!(
             "worktree destination already exists: {}",
@@ -115,6 +175,7 @@ pub fn create_detached_worktree(
             "worktree",
             "add",
             "--detach",
+            "--no-checkout",
             "--",
             destination
                 .to_str()
@@ -122,11 +183,25 @@ pub fn create_detached_worktree(
             base,
         ],
     )?;
-    let created = inspect(destination)?;
-    if created.identity != repository.identity || created.head != base {
+    let created = inspect_for_registration(destination)?;
+    if created.identity != repository.identity || created.head != base || created.branch.is_some() {
         bail!("created worktree identity/base does not match reservation")
     }
     crate::service::ownership::remember_worktree(repository, destination);
+    // Conditional Git configuration can change in a linked worktree. Verify it before
+    // checkout and never force replacement of a file that appeared in the meantime.
+    reservation::git_settings(&created)?;
+    command(&created.root, &["read-tree", base])?;
+    reservation::require_safe_checkout(&created, base, &[])?;
+    command(&created.root, &["checkout-index", "--all", "-u"])?;
+    let checked = inspect(destination)?;
+    if checked.identity != created.identity
+        || checked.head != base
+        || checked.branch.is_some()
+        || checked.dirty
+    {
+        bail!("The new workspace changed before checkout completed.")
+    }
     Ok(())
 }
 
@@ -144,7 +219,10 @@ pub(crate) fn require_no_gitlinks(root: &Path, revisions: &[&str]) -> Result<()>
             .map(|revision| vec!["ls-tree", "-r", "-z", *revision, "--"]),
     );
     for arguments in inventories {
-        let output = read_only_git_command(root)?.args(arguments).output()?;
+        let output = reservation::bounded_status(
+            read_only_git_command(root)?.args(arguments),
+            4 * 1024 * 1024,
+        )?;
         if !output.status.success() {
             bail!("Could not inspect the repository for Git submodules; preparation and snapshot verification cannot continue.")
         }
@@ -259,7 +337,8 @@ pub(crate) fn check_reviewed_checkout(
         return Ok(None);
     }
     require_checkout_environment()?;
-    crate::workflow::validate_workspace_checkout(&*store.lock()?, &task, &value)?;
+    let reader = store.independent_reader()?;
+    crate::workflow::validate_workspace_checkout(&*reader.lock()?, &task, &value)?;
     let authorization: crate::domain::TaskCheckoutScope =
         serde_json::from_value(value["checkout_authorization"].clone())?;
     let path = path.context("Main acceptance has no recorded checkout path")?;
@@ -294,7 +373,7 @@ pub(crate) fn check_reviewed_checkout(
         snapshot: snapshot.context("Missing reviewed snapshot")?,
         manifest_hash: hash.context("Missing reviewed snapshot hash")?,
     };
-    checked.recheck(&*store.lock()?, attempt)?;
+    checked.recheck(&*reader.lock()?, attempt)?;
     Ok(Some(checked))
 }
 
@@ -354,9 +433,17 @@ pub fn resolve_commit(repository: &RepositoryInfo, git_ref: &str) -> Result<Stri
 pub fn is_ancestor(repository: &RepositoryInfo, ancestor: &str, descendant: &str) -> Result<bool> {
     validate_git_ref(ancestor)?;
     validate_git_ref(descendant)?;
-    let status = workspace_git_command(&repository.root)?
-        .args(["merge-base", "--is-ancestor", "--", ancestor, descendant])
-        .status()?;
+    let status = reservation::bounded_status(
+        read_only_git_command(&repository.root)?.args([
+            "merge-base",
+            "--is-ancestor",
+            "--",
+            ancestor,
+            descendant,
+        ]),
+        4096,
+    )?
+    .status;
     match status.code() {
         Some(0) => Ok(true),
         Some(1) => Ok(false),
@@ -367,10 +454,12 @@ pub fn is_ancestor(repository: &RepositoryInfo, ancestor: &str, descendant: &str
 pub fn tree_entry(repository: &RepositoryInfo, commit: &str, path: &str) -> Result<Option<String>> {
     validate_git_ref(commit)?;
     validate_git_path(Path::new(path))?;
-    let output = read_only_git_command(&repository.root)?
-        .env("GIT_LITERAL_PATHSPECS", "1")
-        .args(["ls-tree", commit, "--", path])
-        .output()?;
+    let output = reservation::bounded_status(
+        read_only_git_command(&repository.root)?
+            .env("GIT_LITERAL_PATHSPECS", "1")
+            .args(["ls-tree", commit, "--", path]),
+        16384,
+    )?;
     if !output.status.success() {
         bail!("git ls-tree failed for {path}")
     }
@@ -418,10 +507,12 @@ pub(crate) fn committed_guides(
     for path in paths {
         validate_git_path(Path::new(path))?;
     }
-    let output = git()?
-        .args(["ls-tree", "-lz", "--full-tree", revision, "--"])
-        .args(paths)
-        .output()?;
+    let output = reservation::bounded_status(
+        git()?
+            .args(["ls-tree", "-lz", "--full-tree", revision, "--"])
+            .args(paths),
+        4 * 1024 * 1024,
+    )?;
     if !output.status.success() {
         bail!("Could not inspect the registered commit")
     }
@@ -504,7 +595,31 @@ pub(crate) fn snapshot_blobs(
     .context("unbounded Git batch response exceeded its bound")
 }
 
-struct GitBatchChild(std::process::Child);
+struct GitBatchChild(std::process::Child, std::time::Instant);
+
+impl std::io::Read for GitBatchChild {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        use std::os::fd::AsRawFd;
+        let pipe = self
+            .0
+            .stdout
+            .as_mut()
+            .ok_or(std::io::ErrorKind::BrokenPipe)?;
+        let mut event = libc::pollfd {
+            fd: pipe.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        while std::time::Instant::now() < self.1 {
+            match unsafe { libc::poll(&mut event, 1, 100) } {
+                -1 => return Err(std::io::Error::last_os_error()),
+                0 => continue,
+                _ => return std::io::Read::read(pipe, buffer),
+            }
+        }
+        Err(std::io::ErrorKind::TimedOut.into())
+    }
+}
 
 impl Drop for GitBatchChild {
     fn drop(&mut self) {
@@ -531,10 +646,10 @@ fn read_git_batch(
             .stderr(std::process::Stdio::null())
             .spawn()
             .with_context(|| format!("run git cat-file in {}", root.display()))?,
+        std::time::Instant::now() + std::time::Duration::from_secs(20),
     );
     let mut stdin = child.0.stdin.take().context("git cat-file stdin")?;
-    let stdout = child.0.stdout.take().context("git cat-file stdout")?;
-    let mut stdout = std::io::BufReader::new(stdout);
+    let mut stdout = std::io::BufReader::new(&mut child);
     let mut total_output = 0_usize;
     let mut total_blob_bytes = 0_usize;
     let mut files = Vec::new();
@@ -542,6 +657,9 @@ fn read_git_batch(
     // Read each response before issuing the next request, so neither pipe can
     // fill while Git is waiting for the other pipe to drain.
     for (index, request) in requests.into_iter().enumerate() {
+        if request.len() >= 4096 {
+            bail!("Git file request exceeds the path limit")
+        }
         writeln!(stdin, "{request}")?;
         header.clear();
         let header_bound = max_output_bytes
@@ -596,22 +714,33 @@ fn read_git_batch(
         files.push((kind == "blob").then_some(content));
     }
     drop(stdin);
-    if !child.0.wait()?.success() {
-        bail!("git cat-file failed in {}", root.display())
+    drop(stdout);
+    loop {
+        if let Some(status) = child.0.try_wait()? {
+            if !status.success() {
+                bail!("git cat-file failed in {}", root.display())
+            }
+            break;
+        }
+        if std::time::Instant::now() >= child.1 {
+            bail!("Git file inspection timed out.")
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
     }
     Ok(Some(files))
 }
 
 pub fn commit_exists(repository: &RepositoryInfo, commit: &str) -> Result<bool> {
     validate_git_ref(commit)?;
-    let output = workspace_git_command(&repository.root)?
-        .args([
+    let output = reservation::bounded_status(
+        workspace_git_command(&repository.root)?.args([
             "rev-parse",
             "--verify",
             "--end-of-options",
             &format!("{commit}^{{commit}}"),
-        ])
-        .output()?;
+        ]),
+        128,
+    )?;
     Ok(output.status.success())
 }
 
@@ -619,8 +748,8 @@ pub fn commit_exists(repository: &RepositoryInfo, commit: &str) -> Result<bool> 
 /// running an external diff, or exposing the index to the role.
 pub(crate) fn index_matches_base(root: &Path, base: &str) -> Result<bool> {
     validate_git_ref(base)?;
-    let output = workspace_git_command(root)?
-        .args([
+    let output = reservation::bounded_status(
+        workspace_git_command(root)?.args([
             "diff-index",
             "--cached",
             "--quiet",
@@ -629,8 +758,9 @@ pub(crate) fn index_matches_base(root: &Path, base: &str) -> Result<bool> {
             "--ignore-submodules=none",
             base,
             "--",
-        ])
-        .output()?;
+        ]),
+        4096,
+    )?;
     match output.status.code() {
         Some(0) => Ok(true),
         Some(1) => Ok(false),
@@ -695,20 +825,19 @@ fn git_command_with_env(
         "protocol.ext.allow=never",
     ]);
     command.arg("-C").arg(cwd);
+    command
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_ALLOW_PROTOCOL", "")
+        .env("GIT_TERMINAL_PROMPT", "0");
     Ok(command)
 }
 
 fn git(cwd: &Path, arguments: &[&str]) -> Result<String> {
-    let output = workspace_git_command(cwd)?
-        .args(arguments)
-        .output()
+    let output = reservation::bounded_status(workspace_git_command(cwd)?.args(arguments), 16384)
         .with_context(|| format!("run git {} in {}", arguments.join(" "), cwd.display()))?;
     if !output.status.success() {
-        bail!(
-            "git {} failed: {}",
-            arguments.join(" "),
-            String::from_utf8_lossy(&output.stderr).trim()
-        )
+        bail!("git {} failed", arguments.join(" "))
     }
     Ok(String::from_utf8(output.stdout)?.trim().to_owned())
 }

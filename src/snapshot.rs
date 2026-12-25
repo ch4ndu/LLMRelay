@@ -9,8 +9,9 @@ use std::process::Command;
 
 pub(crate) mod comparison;
 
-const FILE_LIMIT: u64 = 10 * 1024 * 1024;
-const SNAPSHOT_LIMIT: u64 = 100 * 1024 * 1024;
+pub(crate) const FILE_LIMIT: u64 = 10 * 1024 * 1024;
+pub(crate) const SNAPSHOT_LIMIT: u64 = 100 * 1024 * 1024;
+pub(crate) const REVIEW_PATH_LIMIT: usize = 256;
 const METADATA_DIR: &str = ".agentpane-snapshot-meta";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -49,6 +50,69 @@ pub fn capture(
     worktree: &Path,
     destination: &Path,
 ) -> Result<(SnapshotManifest, String)> {
+    capture_excluding(repository, worktree, destination, &Default::default())
+}
+
+pub(crate) fn capture_task(
+    store: &crate::store::Store,
+    attempt: &str,
+    worktree: &Path,
+    destination: &Path,
+) -> Result<(SnapshotManifest, String)> {
+    // Freeze and re-verification use the same reservation even when the project advances.
+    let reader = store.independent_reader()?;
+    let (root, identity, base, exclusions, binding) = {
+        let mut connection = reader.lock()?;
+        let db = connection.transaction()?;
+        let (root, identity, base): (String, String, String) = db
+            .query_row(
+                "SELECT p.repository_path,p.repository_identity,a.base_revision
+             FROM attempts a JOIN tasks t ON t.id=a.task_id JOIN projects p ON p.id=t.project_id
+             JOIN workspaces w ON w.attempt_id=a.id AND w.repository_identity=p.repository_identity
+               AND w.base_revision=a.base_revision
+             WHERE a.id=?1 AND w.path=?2",
+                rusqlite::params![
+                    attempt,
+                    worktree.to_str().context("Invalid workspace path.")?
+                ],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .context("The snapshot source does not match its reserved workspace.")?;
+        (
+            root,
+            identity,
+            base,
+            crate::workspace::setup::exclusions(&db, attempt)?,
+            crate::workspace::reservation::setup_binding(&db, attempt)?,
+        )
+    };
+    let mut repository = crate::workspace::inspect_for_registration(Path::new(&root))?;
+    if repository.identity != identity {
+        bail!("physical repository identity changed")
+    }
+    if !crate::workspace::commit_exists(&repository, &base)? {
+        bail!("original attempt base is no longer reachable")
+    }
+    repository.head = base;
+    let captured = capture_excluding(&repository, worktree, destination, &exclusions)?;
+    let mut connection = reader.lock()?;
+    let db = connection.transaction()?;
+    if crate::workspace::reservation::setup_binding(&db, attempt)? != binding {
+        bail!("The workspace reservation changed during snapshot capture.")
+    }
+    crate::workspace::branch::verify_active(&db, attempt)?;
+    if !exclusions.paths.is_empty() {
+        crate::workspace::setup::require_ready(&db, attempt)?;
+    }
+    Ok(captured)
+}
+
+fn capture_excluding(
+    repository: &crate::workspace::RepositoryInfo,
+    worktree: &Path,
+    destination: &Path,
+    exclusions: &crate::workspace::setup::Exclusions,
+) -> Result<(SnapshotManifest, String)> {
     let observed = crate::workspace::inspect(worktree)?;
     crate::workspace::require_no_gitlinks(worktree, &[&repository.head, &observed.head])?;
     if observed.identity != repository.identity {
@@ -73,6 +137,14 @@ pub fn capture(
     let mut total = 0_u64;
     for relative in paths {
         validate_relative(&relative)?;
+        if exclusions
+            .paths
+            .iter()
+            .any(|path| relative.eq_ignore_ascii_case(path))
+        {
+            bail!("A private setup file became part of the result. Restore the ignore rules and remove it from the index.")
+        }
+        exclusions.check(relative.as_bytes())?;
         if Path::new(&relative)
             .components()
             .next()
@@ -96,6 +168,19 @@ pub fn capture(
         };
         if metadata.file_type().is_symlink() {
             let link = std::fs::read_link(&source)?;
+            exclusions.check(link.as_os_str().as_encoded_bytes())?;
+            if link
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|target| {
+                    exclusions
+                        .paths
+                        .iter()
+                        .any(|name| target.eq_ignore_ascii_case(name))
+                })
+            {
+                bail!("Remove the link to the private workspace file before continuing.")
+            }
             if link.is_absolute() || link.components().any(|part| part == Component::ParentDir) {
                 bail!("snapshot rejects external or parent-traversing symlink {relative}")
             }
@@ -117,7 +202,10 @@ pub fn capture(
                 bail!("snapshot file exceeds 10 MiB: {relative}")
             }
             let bytes = read_snapshot_file(&source)?;
-            total += bytes.len() as u64;
+            exclusions.check_file(&relative, &bytes)?;
+            total = total
+                .checked_add(bytes.len() as u64)
+                .context("Snapshot size overflow")?;
             if total > SNAPSHOT_LIMIT {
                 bail!("snapshot exceeds 100 MiB bound")
             }
@@ -160,11 +248,37 @@ pub fn capture(
 
 pub(crate) fn write_manifest(manifest: &SnapshotManifest, destination: &Path) -> Result<String> {
     let hash = hex::encode(Sha256::digest(serde_json::to_vec(manifest)?));
-    crate::config::atomic_write(
-        &destination.join(METADATA_DIR).join("manifest.json"),
-        &serde_json::to_vec_pretty(manifest)?,
-    )?;
+    let data = serde_json::to_vec_pretty(manifest)?;
+    if data.len() as u64 > FILE_LIMIT {
+        bail!("The saved inventory exceeds 10 MiB. Reduce the number or length of paths.")
+    }
+    crate::config::atomic_write(&destination.join(METADATA_DIR).join("manifest.json"), &data)?;
     Ok(hash)
+}
+
+pub(crate) fn canonical_head(
+    manifest: &mut SnapshotManifest,
+    root: &Path,
+    head: &str,
+) -> Result<()> {
+    let original = git_paths(
+        root,
+        &[
+            "ls-tree",
+            "-r",
+            "-z",
+            "--name-only",
+            &manifest.original_base,
+        ],
+        "checking removed review paths",
+    )?;
+    // A file introduced and removed between rounds no longer exists on either side.
+    manifest
+        .entries
+        .retain(|e| !e.deleted || original.contains(&e.path));
+    manifest.candidate_head = head.to_owned();
+    manifest.snapshot_base = head.to_owned();
+    Ok(())
 }
 
 pub fn materialize(
@@ -543,7 +657,7 @@ fn commit_entries<'a>(
         .collect()
 }
 
-fn read_snapshot_file(path: &Path) -> Result<Vec<u8>> {
+pub(crate) fn read_snapshot_file(path: &Path) -> Result<Vec<u8>> {
     let file = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -575,7 +689,7 @@ fn entry_matches_commit(entry: &SnapshotEntry, observed: Option<&CommitEntry>) -
         && expected_git_mode(entry) == observed.mode
 }
 
-fn entry_matches_path(entry: &SnapshotEntry, root: &Path) -> Result<bool> {
+pub(crate) fn entry_matches_path(entry: &SnapshotEntry, root: &Path) -> Result<bool> {
     let path = root.join(&entry.path);
     let Some(metadata) = leaf_metadata(root, Path::new(&entry.path))? else {
         return Ok(entry.deleted);
@@ -699,10 +813,10 @@ fn prepare_owned_ancestors(root: &Path, relative: &Path) -> Result<()> {
 }
 
 #[cfg(test)]
-mod gitlink_tests {
+pub(crate) mod gitlink_tests {
     use super::*;
 
-    pub(super) fn git(root: &Path, arguments: &[&str]) -> String {
+    pub(crate) fn git(root: &Path, arguments: &[&str]) -> String {
         let output = Command::new("git")
             .arg("-C")
             .arg(root)
@@ -801,10 +915,40 @@ mod gitlink_tests {
         std::fs::write(repo.join("é name"), b"target")?;
         std::os::unix::fs::symlink("é name", repo.join("link"))?;
         git(&repo, &["add", "."]);
-        git(&repo, &["commit", "-qm", "Create batched snapshot fixture"]);
+        let commit = |message: &str| {
+            assert!(matches!(
+                message,
+                "Create batched snapshot fixture" | "Save oversized snapshot blob"
+            ));
+            git(&repo, &["commit", "-qm", message]);
+            assert_eq!(git(&repo, &["log", "-1", "--format=%B"]), message);
+        };
+        commit("Create batched snapshot fixture");
         let repository = crate::workspace::inspect(&repo)?;
         let (manifest, _) = capture(&repository, &repo, &root.join("snapshot"))?;
         assert_eq!(manifest.entries.len(), 402);
+        // Count actual differences, including mode-only changes, across a larger base.
+        let mut staged = manifest.clone();
+        for entry in &mut staged.entries[..REVIEW_PATH_LIMIT] {
+            entry.mode |= 0o100;
+        }
+        comparison::require_review_bounds(&staged)?;
+        staged.entries[REVIEW_PATH_LIMIT].mode |= 0o100;
+        assert!(comparison::require_review_bounds(&staged)
+            .unwrap_err()
+            .to_string()
+            .contains("256 paths"));
+        let mut large = manifest.clone();
+        for entry in &mut large.entries[..10] {
+            entry.bytes = FILE_LIMIT;
+            entry.hash = Some("0".repeat(64));
+        }
+        comparison::require_review_bounds(&large)?;
+        large.entries[10].mode |= 0o100;
+        assert!(comparison::require_review_bounds(&large)
+            .unwrap_err()
+            .to_string()
+            .contains("100 MiB"));
         assert_eq!(
             clean_candidate_commit(&repository, &manifest)?,
             Some(repository.head.clone())
@@ -824,7 +968,7 @@ mod gitlink_tests {
             .to_string()
             .contains("exceeds 10 MiB"));
         git(&repo, &["add", "--", "é name"]);
-        git(&repo, &["commit", "-qm", "Save oversized snapshot blob"]);
+        commit("Save oversized snapshot blob");
         let newer = crate::workspace::inspect(&repo)?;
         let error = commit_entries(&newer, &newer.head, &manifest.entries)
             .err()
@@ -989,6 +1133,20 @@ pub(crate) fn verify_saved(
     source: &Path,
     copy_to: Option<&Path>,
 ) -> Result<()> {
+    copy_verified_files(manifest, expected, source, copy_to)?;
+    if let Some(root) = copy_to {
+        write_manifest(manifest, root)?;
+        verify_saved(manifest, expected, root, None)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn copy_verified_files(
+    manifest: &SnapshotManifest,
+    expected: &str,
+    source: &Path,
+    copy_to: Option<&Path>,
+) -> Result<()> {
     if manifest.schema != 2
         || manifest.snapshot_base != manifest.candidate_head
         || manifest.original_base.is_empty()
@@ -1088,10 +1246,6 @@ pub(crate) fn verify_saved(
     }
     if total != manifest.total_bytes {
         bail!("Saved snapshot size changed")
-    }
-    if let Some(root) = copy_to {
-        write_manifest(manifest, root)?;
-        verify_saved(manifest, expected, root, None)?;
     }
     Ok(())
 }

@@ -369,7 +369,7 @@ pub(crate) fn writer_installation_key(
     policy_hash: &str,
 ) -> Option<String> {
     executable.sha256.as_ref()?;
-    json_hash(&(provider, version, executable, policy_hash)).ok()
+    crate::providers::supervised_key(&(provider, version, executable, policy_hash)).ok()
 }
 
 fn provider_validation_preview_in(
@@ -3888,7 +3888,46 @@ impl Store {
         Ok(store)
     }
 
-    pub fn open_current_readonly(path: &Path) -> Result<Self> {
+    pub(crate) fn independent_reader(&self) -> Result<Self> {
+        let path = self
+            .lock()?
+            .path()
+            .context("Missing state database path.")?
+            .to_owned();
+        Self::open_current_readonly(Path::new(&path))
+    }
+
+    // A deferred WAL transaction can inspect Git without owning the writer.
+    // SQLite refuses its first write if another commit invalidated the snapshot.
+    pub(crate) fn admission_connection(&self) -> Result<Connection> {
+        let path = {
+            let db = self.lock()?;
+            anyhow::ensure!(
+                !db.query_row("PRAGMA query_only", [], |r| r.get::<_, bool>(0))?,
+                "Workspace admission requires a writable store."
+            );
+            db.path()
+                .filter(|path| !path.is_empty())
+                .context("Missing state database path.")?
+                .to_owned()
+        };
+        drop(Self::current_readonly_connection(Path::new(&path))?);
+        let db = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        db.busy_timeout(STATE_DATABASE_BUSY_TIMEOUT)?;
+        db.pragma_update(None, "foreign_keys", "ON")?;
+        db.pragma_update(None, "synchronous", "FULL")?;
+        require_current_schema(&db)?;
+        anyhow::ensure!(
+            db.query_row("PRAGMA journal_mode", [], |r| r.get::<_, String>(0))? == "wal",
+            "Workspace admission requires the active WAL database."
+        );
+        Ok(db)
+    }
+
+    fn current_readonly_connection(path: &Path) -> Result<Connection> {
         reject_incompatible_header(path)?;
         let connection = Connection::open_with_flags(
             path,
@@ -3898,6 +3937,11 @@ impl Store {
         connection.busy_timeout(STATE_DATABASE_BUSY_TIMEOUT)?;
         connection.pragma_update(None, "foreign_keys", "ON")?;
         require_current_schema(&connection)?;
+        Ok(connection)
+    }
+
+    pub fn open_current_readonly(path: &Path) -> Result<Self> {
+        let connection = Self::current_readonly_connection(path)?;
         crate::scheduler::run_controls::prepare_readonly(&connection)?;
         connection.pragma_update(None, "query_only", "ON")?;
         Ok(Self::from_connection(connection))
@@ -4101,6 +4145,9 @@ impl Store {
             && !isolated_validation
             && !workflow_validation
             && validation_cell.is_none();
+        if ordinary && stored_receipt.is_none() {
+            crate::workspace::setup::check_report(&transaction, &context.attempt_id, original)?;
+        }
         let allow_documents = stored_receipt.is_some()
             || report.metadata.get("documents").is_none()
             || (ordinary && crate::ledger::ordinary_attempt(&transaction, &context.attempt_id)?);
@@ -5744,8 +5791,8 @@ impl Store {
     ) -> Result<GuidanceReservation> {
         let submitted_digest = json_hash(&submitted_text)?;
         let now = Utc::now().to_rfc3339();
-        let mut connection = self.lock()?;
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut connection = self.admission_connection()?;
+        let transaction = connection.transaction()?;
         let report_reminder = require_current_report_reminder(&transaction, guidance_id)?;
         require_no_session_provider_failure_hold(&transaction, session_id)?;
         require_session_failure_stop_released(&transaction, session_id)?;
@@ -5835,8 +5882,8 @@ impl Store {
         &self,
         binding: &crate::workflow::ReportReminderBinding,
     ) -> Result<Option<serde_json::Value>> {
-        let mut connection = self.lock()?;
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut connection = self.admission_connection()?;
+        let transaction = connection.transaction()?;
         if binding.role == RoleKind::FinalReviewer
             || crate::workflow::report_reminder_binding(&transaction, &binding.session_id, None)?
                 .as_ref()
@@ -5910,8 +5957,8 @@ impl Store {
         &self,
         guidance_id: &str,
     ) -> Result<Option<serde_json::Value>> {
-        let mut connection = self.lock()?;
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut connection = self.admission_connection()?;
+        let transaction = connection.transaction()?;
         let queued: bool = transaction.query_row(
             "SELECT EXISTS(SELECT 1 FROM guidance_messages WHERE id=?1 AND state='queued')",
             params![guidance_id],
@@ -6035,8 +6082,13 @@ impl Store {
         monotonic_deadline: Option<std::time::Instant>,
         dispatch_enabled: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<()> {
-        let mut guard = self.lock()?;
-        let connection = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut guard = self.admission_connection()?;
+        let connection = guard.transaction()?;
+        let reviewer:Option<String>=connection.query_row("SELECT g.attempt_id FROM sessions s JOIN role_generations g ON g.id=s.role_generation_id
+            WHERE s.id=?1 AND g.role IN ('code_reviewer','final_verifier','final_reviewer','single_agent_reviewer')",[session_id],|r|r.get(0)).optional()?;
+        if let Some(attempt) = &reviewer {
+            crate::delivery::round::live(self, attempt)?;
+        }
         // The service's check record is independent of the session identity
         // being revalidated. Losing its contract marker must fail closed.
         let attempt: Option<(String,bool,bool)> = connection.query_row(
@@ -6053,10 +6105,17 @@ impl Store {
             [session_id], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)),
         ).optional()?;
         if let Some((attempt, trip_role, direct_writer)) = attempt {
+            if reviewer.is_some() {
+                crate::delivery::round::require(&connection, &attempt)?;
+            }
+            if crate::delivery::round::unfinished(&connection, &attempt)? {
+                bail!("Finish the local review commit before launching another role.")
+            }
             if !crate::workflow::task_access::can_advance_in(&connection, &attempt)? {
                 bail!("The task's access changed before launch. Refresh the task and review its permissions.")
             }
             crate::workflow::require_supported_attempt_execution(&connection, &attempt)?;
+            crate::workspace::setup::require_ready(&connection, &attempt)?;
             if trip_role {
                 crate::trip::require_launch_guidance(&connection, &attempt)?;
             }
@@ -11169,8 +11228,8 @@ impl Store {
             expected_control_revision,
             action,
         )?;
-        let mut connection = self.lock()?;
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut connection = self.admission_connection()?;
+        let transaction = connection.transaction()?;
         if let Some((stored_hash, stored_result)) = transaction
             .query_row(
                 "SELECT request_hash,result_json FROM operation_receipts
@@ -12003,6 +12062,22 @@ impl Store {
         request_hash: &str,
     ) -> Result<Option<serde_json::Value>> {
         let connection = self.lock()?;
+        Self::operation_receipt_in(
+            &connection,
+            operation_id,
+            actor_key,
+            operation_kind,
+            request_hash,
+        )
+    }
+
+    pub(crate) fn operation_receipt_in(
+        connection: &Connection,
+        operation_id: &str,
+        actor_key: &str,
+        operation_kind: &str,
+        request_hash: &str,
+    ) -> Result<Option<serde_json::Value>> {
         let receipt = connection.query_row(
             "SELECT request_hash, result_json FROM operation_receipts WHERE operation_id = ?1 AND actor_key = ?2 AND operation_kind = ?3",
             params![operation_id, actor_key, operation_kind],
@@ -14211,8 +14286,8 @@ impl Store {
             bail!("final verifier sessions are always fresh and cannot resume")
         }
         let now = Utc::now().to_rfc3339();
-        let mut connection = self.lock()?;
-        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut connection = self.admission_connection()?;
+        let tx = connection.transaction()?;
         if let Some(admission) = restart_admission {
             require_current_restart_admission(&tx, session_id, admission)?;
         }
@@ -14547,8 +14622,8 @@ impl Store {
         expires_at: &str,
     ) -> Result<()> {
         let now = Utc::now().to_rfc3339();
-        let mut connection = self.lock()?;
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut connection = self.admission_connection()?;
+        let transaction = connection.transaction()?;
         refuse_validation_session_in(&transaction, session_id, "keyboard input")?;
         require_terminal_input(&transaction, session_id)?;
         let status: String = transaction.query_row(
@@ -14604,8 +14679,8 @@ impl Store {
         expires_at: &str,
     ) -> Result<()> {
         let now = Utc::now().to_rfc3339();
-        let mut connection = self.lock()?;
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut connection = self.admission_connection()?;
+        let transaction = connection.transaction()?;
         let row: Option<(String, String, String, String, Option<String>, String)> = transaction
             .query_row(
                 "SELECT lease_id_hash, role_generation_id, process_identity_json, expires_at, revoked_at,
@@ -14635,6 +14710,7 @@ impl Store {
             bail!("input lease no longer matches the live generation/process")
         }
         require_terminal_input(&transaction, session_id)?;
+        let now = Utc::now().to_rfc3339();
         let changed = transaction.execute(
             "UPDATE input_leases SET expires_at=?1,updated_at=?2
              WHERE session_id=?3 AND lease_id_hash=?4 AND role_generation_id=?5
@@ -14666,8 +14742,8 @@ impl Store {
         operation_id: &str,
     ) -> Result<()> {
         let now = Utc::now().to_rfc3339();
-        let mut connection = self.lock()?;
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut connection = self.admission_connection()?;
+        let transaction = connection.transaction()?;
         let current: Option<(String, String, String, String, Option<String>)> = transaction
             .query_row(
                 "SELECT owner_id, role_generation_id, process_identity_json, expires_at, revoked_at
@@ -14707,6 +14783,9 @@ impl Store {
             bail!("input takeover requires a current active lease")
         }
         require_terminal_input(&transaction, session_id)?;
+        if prior_expiry <= Utc::now().to_rfc3339() {
+            bail!("input lease is expired")
+        }
         transaction.execute(
             "UPDATE input_leases SET revoked_at=?1,updated_at=?1 WHERE session_id=?2 AND revoked_at IS NULL",
             params![now, session_id],
@@ -14761,14 +14840,23 @@ impl Store {
         process_json: &str,
         role_generation_id: &str,
     ) -> Result<()> {
-        let connection = self.lock()?;
+        let reader = self.independent_reader()?;
+        let connection = reader.lock()?;
+        let version =
+            || connection.query_row("PRAGMA data_version", [], |row| row.get::<_, i64>(0));
+        let before = version()?;
         verify_input_lease_in(
             &connection,
             session_id,
             lease_secret,
             process_json,
             role_generation_id,
-        )
+        )?;
+        anyhow::ensure!(
+            before == version()?,
+            "State changed while verifying input authority."
+        );
+        Ok(())
     }
 
     pub(crate) fn write_keyboard_submission(
@@ -14779,8 +14867,8 @@ impl Store {
     ) -> Result<()> {
         let process_json = serde_json::to_string(&binding.process)?;
         let operation = uuid::Uuid::new_v4().to_string();
-        let mut connection = self.lock()?;
-        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut connection = self.admission_connection()?;
+        let tx = connection.transaction()?;
         verify_input_lease_in(
             &tx,
             &binding.session_id,
@@ -15228,6 +15316,13 @@ fn require_terminal_input(connection: &Connection, session_id: &str) -> Result<(
     if !terminal_input_supported(connection, session_id)? {
         bail!("This Codex session is view only. Review permission requests in AgentPane.")
     }
+    let attempt: Option<String> = connection.query_row(
+        "SELECT o.attempt_id FROM sessions s JOIN role_generations g ON g.id=s.role_generation_id
+         JOIN task_branch_owners o ON o.attempt_id=g.attempt_id WHERE s.id=?1",
+        [session_id], |r| r.get(0)).optional()?;
+    if let Some(attempt) = attempt {
+        crate::workspace::branch::verify(connection, &attempt)?;
+    }
     Ok(())
 }
 
@@ -15262,6 +15357,9 @@ pub(crate) fn verify_input_lease_in(
         bail!("session is no longer running")
     }
     require_terminal_input(connection, session_id)?;
+    if expiry <= Utc::now().to_rfc3339() {
+        bail!("input lease is expired")
+    }
     let guidance_delivery: bool = connection.query_row(
         "SELECT EXISTS(SELECT 1 FROM input_leases lease JOIN guidance_messages guidance
                ON lease.owner_id='guidance:'||guidance.id
@@ -15927,10 +16025,13 @@ impl Store {
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             rows
         };
-        let configuration = config_json
+        let mut configuration = config_json
             .as_deref()
             .map(serde_json::from_str::<serde_json::Value>)
             .transpose()?;
+        if let Some(config) = &mut configuration {
+            crate::workflow::task_guidance(&connection, &context.attempt_id, config)?;
+        }
         let preset = crate::workflow::run_preset(&connection, &context.attempt_id)?;
         crate::workflow::require_supported_attempt_execution(&connection, &context.attempt_id)?;
         if !context.purpose.is_writer() || context.review_delivery_id.is_some() {
@@ -16089,6 +16190,7 @@ impl Store {
             }
             return Ok(serde_json::from_str(&result)?);
         }
+        crate::workspace::setup::check_report(&transaction, &context.attempt_id, original)?;
         let (criteria, current): (String, bool) = transaction.query_row(
             "SELECT t.acceptance_criteria_json,
                     rg.status='running' AND s.status='running' AND s.transcript_epoch=?3
@@ -17041,7 +17143,7 @@ fn existing_schedule_reservation_in(
     Ok(true)
 }
 
-pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 4;
+pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 5;
 pub(crate) const APPLICATION_ID: i64 = 0x4150_4e45; // APNE
 
 /// Reads the durable state cursor. It is committed state only when the

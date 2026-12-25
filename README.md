@@ -46,7 +46,7 @@ New to TRIP? Open **How TRIP works** in setup or **Saved teams**. A preset saves
 
 Review the selection, access and **Where to work** before starting.
 
-- **Separate workspace** starts from the project’s registered commit. Uncommitted edits stay in your original folder. Choose this to review before applying changes or when an agent requires it.
+- **Separate workspace** gives each task a local branch and a separate Git worktree. Choose a default starting branch for the project. You can choose a different branch for an individual task. [Review setup files and an optional script](docs/PROJECT_SETUP.md#workspace-setup) on the draft.
 - **Original folder** lets a [compatible agent or team](docs/PROVIDER_COMPATIBILITY.md#where-agents-can-work) change the actual project, including files with local edits. Save important work first. Avoid simultaneous edits. Cancelling a task leaves its edits on disk.
 
 ## Create a useful first task
@@ -77,7 +77,7 @@ For a supported Codex or Claude agent or team, use **Separate workspace**. Turn 
 
 Check the folder, agents and exact commands, then choose **Authorize and queue**. This task can start even in Manual mode. Project checks run directly on your Mac and can execute scripts the agent edits. Only authorize checks you trust. If you prefer to approve each step, leave full access off.
 
-Open the card to **Pause** or **Revoke access**. For a failed check, open **Decisions**. A provider may ask about the test folder and task folder separately. Access ends at **Review**. You still decide whether to accept the result and apply the changes. See [what the grant covers](docs/SECURITY.md#full-access-for-this-task).
+Open the card to **Pause** or **Revoke access**. For a failed check, open **Decisions**. A provider may ask about the test folder and task folder separately. Access ends at **Review**. You still decide whether to accept, publish or merge the result. See [what the grant covers](docs/SECURITY.md#full-access-for-this-task).
 
 Open **Tasks → Ideas** to resume an unsent idea. For older project forms, use **Drafts on this Mac** on the board. If a form is read-only, **Copy text to new draft** keeps the original and lets you review the agent and permissions again.
 
@@ -104,7 +104,7 @@ Open any board card, including a task in progress. **Overview** shows the reques
 - **Changes → View changes** opens a separate comparison window. Check all edits or compare with the last result you returned for changes. [Save comments](docs/OPERATIONS.md#review-a-saved-result), request revisions or accept the result.
 - **Reports** collects the workflow’s reports and the Markdown and HTML documents agents submit. Choose **Open in new window** to read one beside the diff. Press **⌘F** to find text. **History → Reports** keeps [earlier copies](docs/WORKFLOWS.md#task-reports-and-documents) after the workspace is gone.
 
-**Accept result** records your decision. AgentPane never automatically commits, merges or pushes changes. Original-folder edits are already in the project. For a separate workspace, open the completed task’s **Accepted changes**. With the original project idle, clean and still at the starting commit, choose **Apply to project** and confirm the file list. You can also use **Save project copy…** or, for supported text changes, **Save patch…**. See [Apply, Undo and recovery](docs/TASKDECK_LEDGER_DELIVERY.md#applying-a-result).
+**Accept result** records your decision. Original-folder edits are already in the project. In a separate workspace, each changed review round has a local commit. You can keep the work local. **Push and create PR** publishes the reviewed commits and opens a pull request on GitHub. A later update needs its own approval. Review the current pull request before you choose **Approve and merge**. See [task branches, pull requests and recovery](docs/TASKDECK_LEDGER_DELIVERY.md#delivering-a-result).
 
 ## Reuse what the team learned
 
@@ -116,10 +116,11 @@ Open a task’s **Context → Lesson delivery for this task** to see which hints
 
 ## Chat availability
 
-New chats are on hold. The terminal cannot verify which conversation
-and account would receive a message. If a data folder contains chats,
-the **Chat** tab stays visible. You can [close a chat or manage its
-recording](docs/OPERATIONS.md#chats-and-recordings).
+Open **Chat** to talk to Claude in a project, a folder you choose or a
+general chat. The supported Claude CLI handles sign-in and account
+changes. Review the folder warning first. **Send** can use credits.
+See [Chat and recordings](docs/OPERATIONS.md#chats-and-recordings) for
+availability, limits and how to reconnect.
 
 ## After updating a provider CLI
 
@@ -148,7 +149,7 @@ Earlier TRIP checks covered a different interaction path. [Full interactive Mana
 
 ### Data and command-line tools
 
-This pre-beta build creates a schema 4 database in an empty folder. Without a saved selection the default is `~/Library/Application Support/AgentPane/Instances/Default`. Use the matching app for any data saved under schemas 1–3. There is no automatic migration. Review [Start fresh and retained data](docs/OPERATIONS.md#start-fresh-and-retained-data) before switching.
+This pre-beta build creates a schema 5 database in an empty folder. Without a saved selection the default is `~/Library/Application Support/AgentPane/Instances/Default`. Use the matching app for data saved under schemas 1–4. There is no automatic migration. Review [Start fresh and retained data](docs/OPERATIONS.md#start-fresh-and-retained-data) before switching.
 
 The ZIP includes `bin/agentpane`. The app also includes the same CLI at `AgentPane.app/Contents/Helpers/agentpane`. Add the directory containing the CLI to your PATH or use the full path.
 

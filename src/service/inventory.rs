@@ -142,7 +142,7 @@ pub(super) fn read_summary(
     let count = |sql: &str| db.query_row(sql, [], |row| row.get::<_, u64>(0));
     let mut summary = Summary {
         revision: crate::store::read_state_revision(db)?,
-        external_hold: shutdown::unverified_retirement(db)?,
+        external_hold: shutdown::unverified_retirement(db)? || crate::delivery::reconcile::require_settled(paths).is_err(),
         check_hold: count("SELECT EXISTS(SELECT 1 FROM check_runs)")? != 0
             && crate::supervisor::system_boot_identity()
                 .and_then(|boot| shutdown::verify_check_births(db, &boot))
@@ -154,6 +154,7 @@ pub(super) fn read_summary(
         active_sessions: count("SELECT count(*) FROM sessions WHERE status NOT IN ('exited','launch_failed')")?,
         unresolved: db.query_row(
             "SELECT EXISTS(SELECT 1 FROM claims WHERE state IN ('reserved','launching','running','unknown','stopping'))
+              OR EXISTS(SELECT 1 FROM workspace_setup_runs WHERE state='preparing')
               OR EXISTS(SELECT 1 FROM recovery_records WHERE state='attention_required')
               OR EXISTS(SELECT 1 FROM launch_permits WHERE state='issued')
               OR EXISTS(SELECT 1 FROM resume_invocations WHERE state NOT IN ('exited','proven_nondelivery'))
@@ -175,6 +176,9 @@ pub(super) fn read_summary(
         let mut rows = statement.query([])?;
         while let Some(row) = rows.next()? {
             ensure!(Instant::now() < deadline, "Workspace review timed out.");
+            if kind=="result" && crate::delivery::dependencies::recorded(db,&row.get::<_,String>(0)?)? {
+                continue;
+            }
             *total += 1;
             summary.items.push(Item {
                 kind,
@@ -244,7 +248,7 @@ fn read_tasks(db: &Connection, deadline: Instant, summary: &mut Summary) -> Resu
     Ok(())
 }
 
-// Acceptance does not imply delivery. A later Undo supersedes an earlier Apply.
+// Accepted isolated results require the independent merge record checked above.
 const UNAPPLIED: &str = "
     SELECT a.accepted_snapshot_id,'unapplied',t.id,t.title FROM attempts a
     JOIN tasks t ON t.id=a.task_id JOIN projects p ON p.id=t.project_id
@@ -254,17 +258,6 @@ const UNAPPLIED: &str = "
       AND p.internal_purpose IS NULL AND COALESCE(sel.workspace_mode,'isolated_worktree')!='main_checkout'
       AND COALESCE(json_extract(w.policy_json,'$.workspace_mode'),'isolated_worktree')!='main_checkout'
       AND json_extract(w.policy_json,'$.baseline_snapshot_id') IS NULL
-      AND (SELECT operation_kind='taskdeck_delivery' AND json_extract(result_json,'$.state')='applied'
-           AND json_extract(result_json,'$.action')='apply'
-           AND json_extract(result_json,'$.operation_id')=operation_id
-           AND json_extract(result_json,'$.target.project_id')=p.id
-           AND json_extract(result_json,'$.target.task_id')=t.id
-           AND json_extract(result_json,'$.target.attempt_id')=a.id
-           AND json_extract(result_json,'$.target.candidate_hash')=a.candidate_hash
-           FROM operation_receipts WHERE actor_key=p.repository_identity AND
-            (operation_kind='taskdeck_delivery_pending' OR (operation_kind='taskdeck_delivery'
-             AND json_extract(result_json,'$.target.snapshot_id')=a.accepted_snapshot_id))
-           ORDER BY rowid DESC LIMIT 1) IS NOT 1
     ORDER BY a.id";
 
 fn read_workspaces(

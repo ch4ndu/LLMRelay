@@ -203,7 +203,9 @@ extension DesktopRequest {
                 Set(entries.compactMap { UUID(uuidString: $0.id) }).count == entries.count
         }
         guard let version = command["expected_version"].number else { return false }
-        return command.fields.count == 4 && UUID(uuidString: command["idea_id"].text) != nil &&
+        let branch = command.fields["starting_branch"]
+        return (branch == nil || (command["kind"] == "convert_idea" && command["starting_branch"].validStartingBranch)) &&
+            command.fields.count == (branch == nil ? 4 : 5) && UUID(uuidString: command["idea_id"].text) != nil &&
             version > 0 && version < Int64.max
     }
 
@@ -221,7 +223,11 @@ extension DesktopRequest {
                 guard saved.validIdea(input: false), entry["expected_version"] == saved["version"] else { return nil }
             }
             if !saving && saved["project_id"].text != projectID { return nil }
-            if command["kind"] == "convert_idea", saved.ideaChoiceIssue(in: state) != nil { return nil }
+            if command["kind"] == "convert_idea" {
+                let isolated = saved["selection"].ideaSelection["workspace_mode"] == "isolated_worktree"
+                guard saved.ideaChoiceIssue(in: state) == nil,
+                      isolated == (command.fields["starting_branch"] != nil) else { return nil }
+            }
             if saving && entry["project_id"].present {
                 let project = state.row("projects", entry["project_id"].text)
                 guard !project.isNull, !project["archived"].flag else { return nil }
@@ -271,7 +277,9 @@ extension J {
         guard self["rows"].items.count == 1, let row = self["rows"].items.first,
               row["expected_version"] != 0 else { return nil }
         let saved = state.row("ideas", row.id)
-        return !saved.isNull && row == J.ideaEdit(saved) ? saved : nil
+        var content = row.fields
+        content["startingBranch"] = nil
+        return !saved.isNull && J.object(content) == J.ideaEdit(saved) ? saved : nil
     }
 
     var validIdeaForm: Bool {
@@ -283,7 +291,10 @@ extension J {
         guard fields.count == 1, (1...100).contains(rows.count),
               Set(rows.compactMap { UUID(uuidString: $0.id) }).count == rows.count else { return false }
         return rows.allSatisfy { row in
-            guard row.fields.count == 9, case .string = row["title"], case .string = row["description"],
+            let branch = row.fields["startingBranch"]
+            guard row.fields.count == (branch == nil ? 9 : 10),
+                  branch == nil || (rows.count == 1 && row["project_id"].present && row["startingBranch"].validStartingBranch),
+                  case .string = row["title"], case .string = row["description"],
                   case .array(let lines) = row["criteria"], lines.allSatisfy(\.isString),
                   let version = row["expected_version"].number, version >= 0,
                   row["priority"].number != nil, row["selected"] == true || row["selected"] == false,
@@ -312,11 +323,17 @@ extension DesktopModel {
               action != .start || first["selection"]["workspace_mode"] == "isolated_worktree"
         else { showError(DesktopError.stale.localizedDescription); return }
         let project = first["project_id"].text
+        let isolated = action != .save && first["selection"]["workspace_mode"] == "isolated_worktree"
+        let branch = isolated ? form.fields["rows"].items.first?["startingBranch"] : nil
+        guard !isolated || branch?.validStartingBranch == true else {
+            showError("Choose an available starting branch before creating this task.")
+            return
+        }
         let pins = state.ideaProjectReview(project)
         if action != .save, let saved = form.fields.unchangedIdea(in: state) {
-            closeIdea(form.id)
+            closeIdea(form.id, converting: true)
             guard editingIdeaID == nil else { return }
-            convertIdea(saved, action: action, review: review, pins: pins)
+            convertIdea(saved, action: action, review: review, pins: pins, branch: branch)
             return
         }
         let command: J = ["kind": "save_ideas", "ideas": .array(items)]
@@ -335,13 +352,14 @@ extension DesktopModel {
                 self.showError("Idea saved. Review the current project and Run with choices before creating a task.")
                 return
             }
-            self.convertIdea(saved, action: action, review: review, pins: pins)
+            self.convertIdea(saved, action: action, review: review, pins: pins, branch: branch)
         }
     }
 
-    private func convertIdea(_ saved: J, action: IdeaAction, review: String, pins: J) {
+    private func convertIdea(_ saved: J, action: IdeaAction, review: String, pins: J, branch: J?) {
         let project = saved["project_id"].text
-        let convert: J = ["kind": "convert_idea", "idea_id": saved["id"], "expected_version": saved["version"]]
+        var convert: J = ["kind": "convert_idea", "idea_id": saved["id"], "expected_version": saved["version"]]
+        if let branch { convert["starting_branch"] = branch }
         submitIdea(convert, title: "Create task draft", detail: saved["title"].text + "\n" + review) { [weak self] response in
             guard let self else { return }
             let result = response["result"]
@@ -362,13 +380,29 @@ extension DesktopModel {
                 if let issue = created.startIssue(in: self.state, project: self.project) {
                     self.showError("Saved in Drafts. " + issue)
                 } else {
-                    self.submitTaskStart(.start, detail: review)
+                    self.submitTaskStart(.start, detail: review + "\n" + self.state.workspacePlan(for: created).workspaceRunSummary)
                 }
             case .queue, .reviewAccess:
                 self.beginTaskPreparation(fullAccess: action == .reviewAccess)
             case .save, .convert: break
             }
         }
+        if !busy && pending == nil { keepConversionChoice(convert) }
+    }
+
+    // Saving the idea and converting it are separate requests. Only the second carries the branch.
+    func keepConversionChoice(_ command: J) {
+        let saved = state.row("ideas", command["idea_id"].text)
+        guard command["kind"] == "convert_idea", command["starting_branch"].validStartingBranch,
+              saved["version"] == command["expected_version"], saved.validIdea(input: false),
+              saved["selection"].ideaSelection["workspace_mode"] == "isolated_worktree",
+              !busy, !readOnly, pending == nil, editingIdeaID == nil, formsAvailable, storageAvailable,
+              !ideaForms.contains(where: { $0.fields["rows"].items.contains { $0.id == saved.id } }) else { return }
+        var row = J.ideaEdit(saved)
+        row["startingBranch"] = command["starting_branch"]
+        let fields: J = ["rows": [row]]
+        guard fields.validIdeaForm, let local = makeForm(.idea) else { return }
+        saveForm(local, fields: fields)
     }
 }
 
@@ -578,6 +612,9 @@ struct IdeaList: View {
         ForEach(rows, id: \.id) { row in
             if rows.count > 1 { Text(verbatim: row["title"].text).font(.headline) }
             if !row["selected"].flag { Text("Unchecked · Stays on this Mac").foregroundColor(studio.muted) }
+            if row["startingBranch"].present && row["selection"]["workspace_mode"] == "isolated_worktree" {
+                Text(verbatim: "Starting branch · " + row["startingBranch"].text)
+            }
             request(row.ideaInput)
         }
     }
@@ -635,6 +672,7 @@ struct IdeaList: View {
     @ViewBuilder private func draftDetail(_ ticket: WorkspaceTicket, revision: String) -> some View {
         Text(verbatim: ticket.task["title"].text).font(studio.title).accessibilityAddTraits(.isHeader)
         Text(verbatim: projectName(ticket.task) + " · " + ticket.teamLabel + " · " + ticket.location)
+        WorkspacePlanSummary(model: model, task: ticket.task)
         Button("Open task") { model.openBoardTicket(ticket, revision: revision) }.desktopAction(.primary)
         if ticket.task["description"].present { Text(verbatim: ticket.task["description"].text).textSelection(.enabled) }
     }
@@ -647,6 +685,7 @@ struct IdeaEditor: View {
     @Environment(\.studio) private var studio
     @FocusState private var writing: Bool
     @State private var editedTitle = false
+    @State private var branches = LocalBranches()
     @State private var expanded = false
     @State private var fullAccess = false
     @State private var inspected: J = .null
@@ -770,7 +809,11 @@ struct IdeaEditor: View {
 
     private var recoveryText: String {
         if !form.fields["paste"].isNull { return form.fields["paste"].text }
-        return rows.map { [$0["title"].text, $0["description"].text, $0.ideaCriteria].joined(separator: "\n") }
+        return rows.map { row in
+            var lines = [row["title"].text, row["description"].text, row.ideaCriteria]
+            if row["startingBranch"].present { lines.append("Starting branch · " + row["startingBranch"].text) }
+            return lines.joined(separator: "\n")
+        }
             .joined(separator: "\n\n")
     }
 
@@ -864,6 +907,12 @@ struct IdeaEditor: View {
                 }
             }
             selectors(projects, origin: origin)
+            if !owner.isNull && !selection.isNull && !main {
+                StartingBranchPicker(model: model, project: owner, choices: $branches,
+                                     name: text("startingBranch"), inheritDefault: true)
+                Text("The branch is saved when you create a task. Save for later keeps the idea without a branch.")
+                    .font(.callout).foregroundColor(studio.muted)
+            }
             StudioDisclosure("Description, finish line, priority and task settings", isExpanded: $expanded) {
                 VStack(alignment: .leading, spacing: 10) {
                     requestFields
@@ -876,7 +925,7 @@ struct IdeaEditor: View {
             if !expanded { requestSummary }
             if !owner.isNull {
                 if !execution.canCreateTasks || (!selection.isNull && first.ideaChoiceIssue(in: model.state) != nil) ||
-                    (inspected == inspectionKey && issue != nil) || model.teamAccess(owner).folderChanged {
+                    (inspected == inspectionKey && issue != nil) || model.teamAccess(owner, original: main).folderChanged {
                     Button("Finish later and open Project settings") {
                         guard model.binding == origin else { return }
                         model.closeIdea(form.id)
@@ -895,7 +944,11 @@ struct IdeaEditor: View {
                 guard origin == model.binding, model.editingIdea == form, id != first["project_id"].text,
                       id.isEmpty || projects.contains(where: { $0.id == id }) else { return }
                 fullAccess = false
+                branches = LocalBranches()
                 update(0) { row in
+                    var fields = row.fields
+                    fields["startingBranch"] = nil
+                    row = .object(fields)
                     row["project_id"] = id.isEmpty ? .null : .string(id)
                     row["selection"] = .null
                 }
@@ -1012,7 +1065,8 @@ struct IdeaEditor: View {
             Text(originalFolderWarning).foregroundColor(studio.colors.warning)
             Text("Original folder tasks need separate folder approval, usual prompts and Automatic starts.")
         } else if !owner.isNull {
-            Text(verbatim: "Starting point · " + owner["base_revision"].text)
+            Text(verbatim: "Project setup commit · " + owner["base_revision"].text)
+            Text("The task uses the latest eligible local commit at reservation. Local edits stay in the original folder.")
             Toggle("Full access for this task", isOn: $fullAccess)
                 .disabled(!fullAccess && (accessIssue != nil || inspected != inspectionKey || issue != nil))
             if fullAccess {
@@ -1047,7 +1101,7 @@ struct IdeaEditor: View {
     private var launchIssue: String? {
         if let reason = first.ideaChoiceIssue(in: model.state) { return reason }
         if model.workspaceIndex.restoreHeld { return "Review recovery in Diagnostics before starting." }
-        if let problem = model.teamAccess(owner).folderIssue { return problem }
+        if let problem = model.teamAccess(owner, original: main).folderIssue { return problem }
         if model.preparation != nil { return "Finish or stop the current checks first." }
         if inspected != inspectionKey { return "Checking installed tools. No credits used." }
         if let issue { return issue }
@@ -1087,7 +1141,9 @@ struct IdeaEditor: View {
     }
 
     private var review: String {
-        var lines = [owner["display_name"].text, owner["repository_path"].text, owner["base_revision"].text,
+        let baseline = main ? owner["base_revision"].text :
+            "Starting branch · " + first["startingBranch"].text + "\nAgentPane checks its local commit at reservation. " + localReviewNotice
+        var lines = [owner["display_name"].text, owner["repository_path"].text, baseline,
                      workflow.summary(execution), fullAccess ? "Full access requires a separate approval." : "Usual prompts"]
         if !single {
             for (role, profile) in profiles { lines.append(role.roleTitle + " · " + TicketRole(profile).summary) }
@@ -1104,7 +1160,8 @@ struct IdeaEditor: View {
         let origin = model.binding
         let save = rows.count == 1 ? "Save for later" : (count == 1 ? "Save 1 idea" : "Save \(count) ideas")
         let problem = saveIssue
-        let available = rows.count == 1 && first.ideaChoiceIssue(in: model.state) == nil
+        let branchReady = main || branches.offers(first["startingBranch"].text, project: owner, model: model)
+        let available = rows.count == 1 && first.ideaChoiceIssue(in: model.state) == nil && branchReady
         let ready = available && launchIssue == nil
         let saving = HStack {
             Button(save) { model.saveIdeas(form, action: .save, review: "", origin: origin) }
@@ -1127,6 +1184,11 @@ struct IdeaEditor: View {
                 Text(verbatim: problem).foregroundColor(studio.colors.warning).fixedSize(horizontal: false, vertical: true)
             } else {
                 Text("Saving leaves work unstarted and grants no access.").font(.callout).foregroundColor(studio.muted)
+                if available && !main {
+                    Text(verbatim: "Starting branch · " + first["startingBranch"].text).font(.callout)
+                    Text("For optional files and the setup script, choose Create draft. Open Workspace setup before queueing or starting.")
+                        .font(.callout).fixedSize(horizontal: false, vertical: true)
+                }
                 if ready { Text(startEffect).font(.callout).fixedSize(horizontal: false, vertical: true) }
             }
             if narrow {

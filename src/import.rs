@@ -2,7 +2,7 @@ use crate::operations::CheckedOperationRefused;
 use crate::store::Store;
 use anyhow::{anyhow, bail, Context, Result};
 use chrono::{DateTime, Utc};
-use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -258,8 +258,8 @@ pub fn apply(
         Ok(source) => (Some(source.clone()), preview_source(source)),
         Err(error) => (None, Err(error)),
     };
-    let mut connection = store.lock()?;
-    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let mut connection = store.admission_connection()?;
+    let transaction = connection.transaction()?;
     // Check again under the write transaction even if preview failed: a
     // concurrent import may have committed while the source was still valid.
     if let Some(receipt) = import_receipt(&transaction, operation_id)? {
@@ -319,6 +319,7 @@ pub fn apply(
         &store.compatibility_bundles,
     )
     .map_err(CheckedOperationRefused::new)?;
+    let choice = crate::workspace::branch::draft_choice(&transaction, project_id, None);
     let task_id = preview.frontmatter["id"].clone();
     if transaction.query_row(
         "SELECT EXISTS(SELECT 1 FROM tasks WHERE id=?1)",
@@ -379,6 +380,7 @@ pub fn apply(
          VALUES(?1,?2,?3,?4,?5,?6,0,?7,?8,1,?9,?10,'{}',?11)",
         params![task_id,project_id,preview.frontmatter["title"],preview.sections["Context"],serde_json::to_string(&criteria)?,priority,lifecycle,attention,preview.frontmatter["created"],preview.frontmatter["updated"],legacy.to_string()],
     )?;
+    crate::workspace::branch::bind(&transaction, &task_id, None, choice)?;
     let result = serde_json::json!({"imported":true,"task_id":task_id,"project_id":project_id,"source":visible_source,"source_hash":preview.source_hash});
     transaction.execute("INSERT INTO import_records(source_identity,source_hash,result_json,imported_at,preview_json) VALUES(?1,?2,?3,?4,?5)", params![source_identity,preview.source_hash,result.to_string(),Utc::now().to_rfc3339(),preview_json.to_string()])?;
     let now = Utc::now().to_rfc3339();

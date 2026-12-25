@@ -9,7 +9,7 @@ extension DesktopModel {
         if !typing && !terminalOwner.isEmpty { return "Disconnect the terminal first." }
         if workspaceIndex.restoreHeld { return "Review the restore hold in Diagnostics first." }
         if editingIdeaID != nil || ticketHasEdits || ChangesWindow.editing != nil || addProjectRequest != nil ||
-            folderReview != nil || preparation != nil || preparingCreation != nil {
+            folderReview != nil || workspaceSetup != nil || preparation != nil || preparingCreation != nil {
             return "Finish open edits or preparation first."
         }
         return nil
@@ -61,7 +61,7 @@ extension DesktopModel {
         switch kind {
         case "close":
             title = row["state"] == "held" ? "Retry close" : "Close chat"
-            effect = "Stop Claude and its work in this terminal. Keep the recording. The folder stays reserved until exit is verified."
+            effect = "Stop Claude and end this conversation. Keep the recording. The folder stays reserved until exit is verified."
         case "pause":
             title = "Pause recording"
             effect = "Claude keeps running. New output will be missing from this recording until you resume."
@@ -71,7 +71,7 @@ extension DesktopModel {
         case "delete_recording":
             guard row["state"] == "closed", target.row(in: state) == row else { showError(DesktopError.stale.localizedDescription); return }
             title = "Delete recording"
-            effect = "Permanently remove \(chatBytes(row["used_bytes"])) of saved output. Claude’s own history stays unchanged."
+            effect = "Permanently remove \(chatBytes(row["used_bytes"])) of saved output from AgentPane."
         default: return
         }
         submitChat(command, title: title, detail: [row["title"].text, row["folder"].text, effect, "Chat · " + row.id].joined(separator: "\n\n"))
@@ -138,7 +138,7 @@ struct ChatView: View {
             VStack(alignment: .leading, spacing: studio.gap) {
                 if let target = model.chatTarget, !target.row(in: model.state).isNull {
                     GeometryReader { area in
-                        ChatDetail(model: model, row: target.row(in: model.state), terminalHeight: max(210, area.size.height - 330))
+                        ChatDetail(model: model, row: target.row(in: model.state), terminalHeight: max(160, area.size.height - 400))
                             .id(target)
                     }
                 } else if chat["available"].flag {
@@ -163,7 +163,7 @@ private struct NewChat: View {
     @State private var path = ""
     @State private var general = false
     @State private var allowLimited = false
-    @State private var keyboardRequested = false
+    @State private var textOnly = false
     @State private var editor = UUID()
     private var chat: J { model.state["chat"] }
     private var usesProject: Bool { !general && path.isEmpty && !model.projectID.isEmpty }
@@ -183,6 +183,7 @@ private struct NewChat: View {
         if !J.string(title).validChatTitle {
             return "Use one line without control characters, up to 200 Unicode scalars and 512 UTF-8 bytes."
         }
+        if !textOnly || !allowLimited { return "Review the chat mode and folder access before opening." }
         return nil
     }
 
@@ -192,7 +193,7 @@ private struct NewChat: View {
                 Text("New chat").font(studio.title).accessibilityAddTraits(.isHeader)
                 Text("Requires Claude Code 2.1.357 · claude-opus-5-6 · High effort").font(.headline)
                 TextField("Chat title", text: $title).textFieldStyle(.roundedBorder)
-                Text("Where to work").font(.headline)
+                Text("Starting folder").font(.headline)
                 HStack {
                     if !model.project.isNull {
                         Button(model.project["display_name"].text) { choose("", general: false) }
@@ -201,14 +202,13 @@ private struct NewChat: View {
                     Button("General folder") { choose("", general: true) }
                 }
                 Text(verbatim: location).textSelection(.enabled)
-                Text("Use the project menu above to change projects. Claude uses its own sign-in, trust and permission prompts. It can edit files and use paid credits. No task slot, task prompt or previous conversation is supplied.")
-                ChatWarning("Claude may reach task files and shared Git data. Close the chat before applying or undoing a result. Active Original folders and related folders stay reserved.")
+                Text("Claude Code uses its normal Mac sign-in. If needed, sign in through the Claude CLI. Opening sends no message. Each Send may use paid credits or quota.")
+                Text("This conversation has no tools, shell, hooks or slash commands. AgentPane supplies no task or folder instructions. Include any instructions you want Claude to follow in your message.")
+                Toggle("Open a text-only chat with Claude", isOn: $textOnly)
+                ChatWarning("Claude Code may still reach task files and shared Git data. Close the chat before applying or undoing a result. Active Original folders and related folders stay reserved.")
                 Toggle("Allow this chat if task files may be reachable", isOn: $allowLimited)
-                Toggle("Request keyboard access for this chat", isOn: $keyboardRequested)
-                Text("If selected, AgentPane asks the Claude CLI to verify the same signed-in user and organization before launch, keyboard takeover and each send. The comparison stays in memory for this chat. Account details aren’t displayed, saved or logged. Leave this off to view and resize without an account check.")
-                    .font(.callout)
                 ChatQuota(model: model, row: nil)
-                Text("AgentPane saves terminal output, which can include private text echoed by Claude. Typed input isn’t recorded separately. Claude manages its own history.")
+                Text("This chat uses no task slot. Claude’s session ends when you close the chat. AgentPane records output only. Replies can repeat your words or contain private information.")
                 Text("Codex and Antigravity haven’t passed the required isolation checks. Ask separately is unavailable because read-only access hasn’t been verified for the CLI and its tools.")
                     .font(.callout).foregroundColor(studio.muted)
                 if let issue { Text(verbatim: issue).foregroundColor(studio.colors.warning) }
@@ -219,6 +219,7 @@ private struct NewChat: View {
                 }
             }.padding(4).frame(maxWidth: .infinity, alignment: .leading)
         }.onChange(of: title) { _ in track() }.onChange(of: path) { _ in track() }
+            .onChange(of: project.chatProjectReview) { _ in allowLimited = false }
             .onDisappear { model.trackEdits(editor, name: "new chat", dirty: false) }
     }
 
@@ -230,7 +231,7 @@ private struct NewChat: View {
         path = value
         self.general = general
         allowLimited = false
-        keyboardRequested = false
+        textOnly = false
     }
 
     private func chooseFolder() {
@@ -249,17 +250,15 @@ private struct NewChat: View {
         let body: J = ["kind": "open", "expected_version": chat["version"], "title": .string(name),
                        "project_id": project["id"], "path": path.isEmpty ? .null : .string(path),
                        "project_review": usesProject ? project.chatProjectReview : .null,
-                       "keyboard_requested": .bool(keyboardRequested),
+                       "text_only": .bool(textOnly),
                        "allow_limited": .bool(allowLimited)]
         let recording = chat["full"].flag ? "Recording is stopped at the shared limit." :
             "Save terminal output up to \(chatBytes(chat["per_chat_bytes"])). Older output can be replaced."
-        let protection = allowLimited ? "Claude may change task files and shared Git data." : "Refuse limited isolation."
-        let keyboard = keyboardRequested ? "Request keyboard access with Claude CLI account continuity checks. If verification fails, only viewing and resizing are available." :
-            "View and resize only. No account check."
         let place = usesProject ? project["display_name"].text + "\n" + location : location
         let detail = [name, place, "Claude Code 2.1.357 · claude-opus-5-6 · High effort",
-                      "Claude can edit files and use paid credits. Review trust and permissions in the terminal.",
-                      protection, keyboard, recording, "No prompt is sent. Quitting stops the CLI. Claude keeps its own history."]
+                      "Text only, with no tools, hooks or slash commands. Claude Code may still reach task files and shared Git data.",
+                      "Claude uses its normal Mac sign-in. Opening sends no message. Send may use paid credits or quota.",
+                      recording, "Replies can contain private text. Closing ends the conversation."]
         model.submitChat(body, title: "Open chat", detail: detail.joined(separator: "\n\n"))
     }
 }
@@ -282,7 +281,7 @@ private struct ChatDetail: View {
         let live = row["state"] == "open"
         let blocked = model.chatBlock() != nil
         if row["limited"].flag && row["state"] != "closed" {
-            ChatWarning("This chat can change task files. Claude can reach task folders and shared Git data. Close this chat before applying or undoing a result.")
+            ChatWarning("Claude Code may still reach task files and shared Git data. Close this chat before applying or undoing a result.")
         }
         if live && !saved && model.state["chat"]["full"].flag {
             ChatWarning("The shared limit stopped recording. Live output continues with a gap in the recording.")
@@ -350,50 +349,144 @@ private struct ChatDisplay: View {
                     if terminal.ready { Button("Reload from start") { page = 0; retry += 1 } }
                     if terminal.more { Button("Next page") { page += 1 } }
                 } else if !model.terminalOwner.isEmpty {
-                    Button("Disconnect terminal ⌘.") { terminal.handBack() }.keyboardShortcut(".", modifiers: .command)
-                    if row["keyboard_available"].flag && model.state["chat"]["available"].flag && terminal.reviewedOutput == nil {
-                        Button("Use keyboard") { terminal.startTyping() }
-                            .disabled(!terminal.attached || !terminal.ready || terminal.more || terminal.sendingInput)
-                            .accessibilityHint("Compose locally for the displayed screen. Press Command period to clear text and disconnect.")
-                    }
+                    Button("Disconnect ⌘.") { terminal.handBack() }.keyboardShortcut(".", modifiers: .command)
+                        .accessibilityHint("Clear unsent text and leave the chat running.")
                 } else {
                     Button("Connect terminal") { terminal.take(row) }.desktopAction(.primary)
                         .disabled(!terminal.ready || terminal.more || model.chatBlock() != nil)
-                        .accessibilityHint("Take over live resizing for this terminal. Press Command period to leave it.")
+                        .accessibilityHint("Take over this chat’s live connection. Press Escape to disconnect.")
                 }
                 Spacer()
                 Button("Jump to latest") { (terminal.display?.documentView as? NSTextView)?.scrollToEndOfDocument(nil) }
             }
-            if !terminal.recording {
-                if !model.state["chat"]["available"].flag {
-                    Text(verbatim: "View and resize only. " + model.state["chat"].chatUnavailableReason)
-                } else if !row["keyboard_available"].flag {
-                    Text(verbatim: "View and resize only. " + (row["keyboard_reason"].present ? row["keyboard_reason"].text : "Keyboard access is unavailable."))
-                } else if terminal.reviewedOutput != nil {
-                    Text("Type or paste locally. Return sends the text once without Enter. With no local text, Return sends Enter and arrow keys act immediately. Output changes clear unsent text. Press ⌘. to exit.")
-                        .font(.callout)
-                    ScrollView {
-                        Text(verbatim: terminal.draft.isEmpty ? "No local text" : terminal.draft)
-                            .font(.body.monospaced()).frame(maxWidth: .infinity, alignment: .leading)
-                            .accessibilityLabel(Text("Unsent text")).accessibilityValue(Text(verbatim: terminal.draft))
-                    }.frame(height: 58)
-                } else if !terminal.ready && !terminal.failed {
-                    Text("Waiting for complete live output and a stable terminal size.").font(.callout)
-                } else if model.terminalOwner.isEmpty {
-                    Text("Connect to take over resizing. Choose Use keyboard separately for each send.").font(.callout)
-                }
-            }
-            if !terminal.notice.isEmpty { Text(verbatim: terminal.notice) }
             if terminal.missingOutput {
-                ChatWarning("Output is missing before this point. Review the current screen before continuing.")
+                ChatWarning("Some earlier output is missing from this view. Review the current screen before continuing.")
             }
             WatchTerminalView(terminal: terminal)
                 .frame(height: height).background(Color(white: 0.07))
                 .clipShape(RoundedRectangle(cornerRadius: 10))
                 .accessibilityLabel(terminal.recording ? "Saved Claude output" : "Claude terminal")
+            if !terminal.notice.isEmpty { Text(verbatim: terminal.notice) }
+            if !terminal.recording && !terminal.failed { messageControls }
         }.task(id: [page, retry]) {
             if terminal.failed || (retry > 0 && page == 0) { terminal.reloadOutput() }
             await terminal.observe()
         }.onDisappear { terminal.handBack() }
+    }
+
+    @ViewBuilder private var messageControls: some View {
+        if !model.state["chat"]["available"].flag {
+            Text(verbatim: "View and resize only. " + model.state["chat"].chatUnavailableReason)
+        } else if !row["keyboard_available"].flag {
+            Text(verbatim: "View and resize only. " + (row["keyboard_reason"].present ? row["keyboard_reason"].text : "Messages are unavailable."))
+        } else {
+            Group {
+                if terminal.sendingMessage {
+                    Text("Sending message…")
+                } else if terminal.awaitingReply {
+                    Text("Waiting for Claude’s reply…")
+                } else if !terminal.ready || terminal.more || (!model.terminalOwner.isEmpty && !terminal.hasComposer) {
+                    Text("Waiting for the latest live output…")
+                } else if terminal.hasComposer {
+                    Text("Type or paste up to 16 KiB. Send may use paid credits. Escape disconnects and clears unsent text.")
+                } else {
+                    Text("Review the latest output, then connect to write a message. Only Send submits text.")
+                }
+            }.font(.callout)
+            if terminal.hasComposer {
+                HStack(alignment: .bottom) {
+                    ChatComposer(terminal: terminal, editable: terminal.editorEnabled)
+                        .frame(maxWidth: .infinity).frame(height: 64)
+                    Button("Send") { terminal.sendMessage() }
+                        .desktopAction(.primary).keyboardShortcut(.return, modifiers: .command)
+                        .disabled(!terminal.canSend)
+                        .accessibilityHint("Send this message once to Claude. This may use paid credits.")
+                }
+            }
+        }
+        if terminal.attached {
+            Text("Disconnect to manage the recording or close the chat.").font(.callout)
+        }
+    }
+}
+
+@MainActor
+private struct ChatComposer: NSViewRepresentable {
+    let terminal: ChatTerminal
+    let editable: Bool
+
+    func makeNSView(context: Context) -> NSScrollView {
+        let scroll = NSScrollView()
+        scroll.borderType = .bezelBorder
+        scroll.hasVerticalScroller = true
+        scroll.autohidesScrollers = true
+        let text = ChatMessageText(frame: NSRect(x: 0, y: 0, width: 0, height: 56))
+        text.terminal = terminal
+        terminal.composer = text
+        text.font = .systemFont(ofSize: NSFont.systemFontSize)
+        text.textContainerInset = NSSize(width: 5, height: 5)
+        text.isEditable = editable
+        text.isSelectable = true
+        text.isVerticallyResizable = true
+        text.isHorizontallyResizable = false
+        text.minSize = NSSize(width: 0, height: 56)
+        text.maxSize = NSSize(width: 100_000, height: 1_000_000)
+        text.autoresizingMask = [.width]
+        text.textContainer?.containerSize = text.maxSize
+        text.textContainer?.widthTracksTextView = true
+        text.isRichText = false
+        text.allowsUndo = false
+        text.isContinuousSpellCheckingEnabled = false
+        text.isGrammarCheckingEnabled = false
+        text.isAutomaticSpellingCorrectionEnabled = false
+        text.isAutomaticTextCompletionEnabled = false
+        text.isAutomaticQuoteSubstitutionEnabled = false
+        text.isAutomaticDashSubstitutionEnabled = false
+        text.isAutomaticTextReplacementEnabled = false
+        text.setAccessibilityLabel("Message to Claude")
+        scroll.documentView = text
+        return scroll
+    }
+
+    func updateNSView(_ scroll: NSScrollView, context: Context) {
+        guard let text = scroll.documentView as? ChatMessageText, text.isEditable != editable else { return }
+        text.isEditable = editable
+    }
+
+    static func dismantleNSView(_ scroll: NSScrollView, coordinator: ()) {
+        guard let text = scroll.documentView as? ChatMessageText else { return }
+        if let terminal = text.terminal, terminal.composer === text {
+            terminal.composer = nil
+            terminal.lostFocus()
+        }
+        text.terminal = nil
+        text.string = ""
+    }
+}
+
+private final class ChatMessageText: NSTextView {
+    weak var terminal: ChatTerminal?
+
+    override func paste(_ sender: Any?) {
+        guard isEditable, let terminal, terminal.composer === self,
+              let text = NSPasteboard.general.string(forType: .string), terminal.acceptsText(text) else { return }
+        insertText(text, replacementRange: selectedRange())
+    }
+
+    override func didChangeText() {
+        super.didChangeText()
+        guard let terminal, terminal.composer === self else { return }
+        if !terminal.edit(string), !string.utf8.elementsEqual(terminal.draft.utf8) { string = terminal.draft }
+    }
+
+    override func resignFirstResponder() -> Bool {
+        guard super.resignFirstResponder() else { return false }
+        terminal?.lostFocus()
+        return true
+    }
+
+    override func keyDown(with event: NSEvent) {
+        if event.keyCode == 53 { terminal?.handBack(); return }
+        super.keyDown(with: event)
     }
 }

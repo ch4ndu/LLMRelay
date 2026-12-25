@@ -38,6 +38,7 @@ impl Plan {
         journal: &reset::Journal,
         deadline: Instant,
     ) -> Result<Self> {
+        crate::delivery::reconcile::require_settled(paths)?;
         let instances = crate::config::instances_directory(home);
         ensure!(
             paths.root.parent() == Some(instances.as_path())

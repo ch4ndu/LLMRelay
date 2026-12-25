@@ -43,23 +43,27 @@ pub(crate) fn projection(db: &Connection, access: Option<Result<()>>) -> Result<
             if dropped > 0 {
                 status.push_str(" Some earlier output is missing from this recording.");
             }
-            let keyboard_reason = if r.get::<_, bool>(13)? {
-                super::terminal::KEYBOARD_UNVERIFIED
+            let state: String = r.get(6)?;
+            let keyboard_available = state == "open" && r.get::<_, bool>(13)?;
+            let keyboard_reason = if keyboard_available {
+                "Review the latest reply before sending another message."
+            } else if state == "opening" {
+                "Waiting for Claude Code to confirm this conversation."
             } else {
-                "Keyboard was not requested for this chat."
+                "Sending is unavailable for this chat."
             };
             used += bytes;
             rows.push(
                 json!({"id":r.get::<_,String>(0)?,"title":r.get::<_,String>(1)?,
                 "project_id":r.get::<_,Option<String>>(2)?,"folder":r.get::<_,String>(3)?,
                 "version":r.get::<_,i64>(4)?,"epoch":r.get::<_,String>(5)?,
-                "state":r.get::<_,String>(6)?,"reason":status,
+                "state":state,"reason":status,
                 "paused":r.get::<_,bool>(8)?,"used_bytes":bytes,"dropped_bytes":dropped,
                 "gaps":r.get::<_,i64>(11)?,"attachment_revision":r.get::<_,i64>(12)?,"limited":true,
-                "keyboard_available":false,"keyboard_reason":keyboard_reason}),
+                "keyboard_available":keyboard_available,"keyboard_reason":keyboard_reason}),
             );
         }
-        reason = match access.and_then(|()| super::require_interactive_chat()) {
+        reason = match access {
             Err(error) => error.to_string(),
             Ok(()) => {
                 available = true;
@@ -154,7 +158,7 @@ fn execute(app: &Application, op: &str, body: Value, owner: bool) -> Result<Oper
         .map_err(|_| Refused("Invalid chat request. Refresh and check the selection."))?;
     ensure!(
         cmd.valid_scope(),
-        Refused("Review the project and folder before opening Chat.")
+        Refused("Review the project, folder and text-only Chat warning before opening Claude.")
     );
     let _reservation = if matches!(cmd, Command::Open { .. } | Command::Limits { .. }) {
         Some(
@@ -170,17 +174,12 @@ fn execute(app: &Application, op: &str, body: Value, owner: bool) -> Result<Oper
     let epoch = Uuid::new_v4().to_string();
     let launch = if let Command::Open {
         expected_version,
-        allow_limited,
         title,
         project_id,
         project_review,
         ..
     } = &cmd
     {
-        ensure!(
-            *allow_limited,
-            Refused("Review the task file warning before starting Claude.")
-        );
         protection::validate_title(title)?;
         ensure!(
             app.dispatch_enabled() && !app.is_draining(),
@@ -201,7 +200,6 @@ fn execute(app: &Application, op: &str, body: Value, owner: bool) -> Result<Oper
                 Refused("Refresh Chat and check the open chat limit.")
             );
         }
-        super::require_interactive_chat()?;
         protection::check_folders(&app.store)
             .context(Refused("Check the open chat folders before continuing."))?;
         Some(protection::prepare(app, &cmd, &id).context(Refused(
@@ -244,7 +242,7 @@ fn execute(app: &Application, op: &str, body: Value, owner: bool) -> Result<Oper
             expected_version,
             title,
             project_id,
-            keyboard_requested,
+            text_only,
             ..
         } => {
             let limits = recording::settings(&tx)?;
@@ -261,7 +259,7 @@ fn execute(app: &Application, op: &str, body: Value, owner: bool) -> Result<Oper
                 .context("Missing protected chat reservation.")?;
             tx.execute("INSERT INTO chats(id,epoch,title,project_id,folder,folder_key,repository_identity,
                 boot,keyboard_requested,state,reason) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,'opening','Checking the protected terminal.')",
-                params![id,epoch,title,project_id,plan.folder.to_string_lossy(),plan.key,plan.repository,plan.boot,keyboard_requested])?;
+                params![id,epoch,title,project_id,plan.folder.to_string_lossy(),plan.key,plan.repository,plan.boot,text_only])?;
             plan.check_lease(&tx, &id)?;
             tx.execute(
                 "UPDATE chat_settings SET version=version+1 WHERE singleton=1",

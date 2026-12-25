@@ -1120,6 +1120,17 @@ async fn dispatch(
         manager_notice,
     )
     .await?;
+    let attempt = history_scope(&context).2.to_owned();
+    let operation = request.operation;
+    request.operation = response_store(app, move |store| {
+        let db = store.lock()?;
+        if crate::workspace::setup::has_private_files(&db, &attempt)? {
+            crate::workspace::setup::exclusions(&db, &attempt)?
+                .check_value(&serde_json::to_value(&operation)?)?;
+        }
+        Ok(operation)
+    })
+    .await?;
     let provider = match &context {
         ExecutionContext::Trip(c) => c.provider,
         ExecutionContext::SingleAgent(c) => c.provider,

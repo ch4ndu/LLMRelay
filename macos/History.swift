@@ -335,6 +335,14 @@ struct HistoryView: View {
         return VStack(alignment: .leading, spacing: 8) {
             historyText(task["title"].text).font(studio.title).accessibilityAddTraits(.isHeader)
             HistoryNote(projectName(task) + "  ·  " + outcomeLabel(task) + (task["archived"].flag ? "  ·  Archived" : ""))
+            DeliveryStatus(model: model, task: task)
+            if task.isolatedTask && !model.state.agentCheckTaskIDs.contains(task.id) {
+                let plan = model.state.workspacePlan(for: task)
+                Text(verbatim: plan.isNull ? "Starting branch and commits unconfirmed." : plan.workspaceRunSummary)
+                    .font(.callout).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                if let reason = plan.workspaceReason { Text(verbatim: reason).font(.callout) }
+                LocalReviewCommits(model: model, task: task)
+            }
             if model.state.taskEnd(for: task)?.phase == .ended {
                 EndTaskControls(model: model, task: task, project: model.state.row("projects", task["project_id"].text))
             }
@@ -383,7 +391,9 @@ struct HistoryView: View {
         return LazyVStack(alignment: .leading, spacing: studio.compact ? 4 : 8) {
             if rows.isEmpty { HistoryNote("No tasks in this view.") }
             ForEach(rows, id: \.id) { row in
-                let status = outcomeLabel(row) + (row["archived"].flag ? " · Archived" : "")
+                let record = model.state.delivery(for: row.acceptedDeliveryTarget)
+                let delivery = model.readOnly || record.isNull ? "" : " · " + record.deliveryLabel
+                let status = outcomeLabel(row) + delivery + (row["archived"].flag ? " · Archived" : "")
                 LibraryRow(title: row["title"].text, subtitle: projectName(row) + " · " + status,
                            selected: row.id == selected?.id) {
                     guard origin == model.binding, section == tab else { return }

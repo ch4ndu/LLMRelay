@@ -1,5 +1,21 @@
 import SwiftUI
 
+extension J {
+    func dependencyWait(for task: J, source: J) -> String? {
+        let target = source.acceptedDeliveryTarget
+        guard target.deliveryTargetValid else { return nil }
+        let record = delivery(for: target)
+        guard !record.isNull || workspacePlan(for: source)["task_branch"].validTaskBranch else { return nil }
+        let name = "“\(source["title"].text)”"
+        if record["state"] == "merged" {
+            let branch = workspacePlan(for: task)["branch"]
+            let start = branch.validStartingBranch ? "starting branch “\(branch.text)”" : "starting point"
+            return "\(name) merged on GitHub. Check that this task’s \(start) includes the merged changes, then refresh. AgentPane leaves your checkout unchanged."
+        }
+        return "\(name) still needs a confirmed merge. Open Changes on that task and review the pull request."
+    }
+}
+
 enum QueueReadiness: String, CaseIterable {
     case requested = "Start requested"
     case eligible = "Ready for start checks"
@@ -15,6 +31,7 @@ struct QueuePreview {
         let reason: String
         let agentCheck: Bool
         let position: Int?
+        let plan: J
         var id: String { task.id }
         var prepareOnly: Bool { task["attention"] == "run_next_requested" }
         var exception: String? {
@@ -61,6 +78,9 @@ struct QueuePreview {
                 reason = active["reason"].text
             } else if restoreHeld {
                 reason = "A restore is paused. Open Diagnostics to review recovery."
+            } else if !check, let issue = state.workspaceRunIssue(for: task) {
+                readiness = .waiting
+                reason = issue
             } else if readiness == .manual && check {
                 reason = "This agent check can run with approval. Review it in Project setup."
             } else if readiness == .manual, let dependency = task["dependencies"].items
@@ -68,6 +88,12 @@ struct QueuePreview {
                 // Manual mode stops the scheduler before it evaluates dependencies.
                 readiness = .waiting
                 reason = "Manual starts · Waiting for “\(dependency["title"].text)” to finish."
+            } else if readiness == .manual, let wait = task["dependencies"].items.lazy.compactMap({ row -> String? in
+                guard row["verified_at"].isNull, let source = byID[row["task_id"].text] else { return nil }
+                return state.dependencyWait(for: task, source: source)
+            }).first {
+                readiness = .waiting
+                reason = wait
             } else if readiness == .manual {
                 reason = task["workspace_mode"] == "main_checkout"
                     ? originalFolderStartNotice
@@ -75,26 +101,33 @@ struct QueuePreview {
             } else if readiness == .unknown {
                 reason = "Refresh the board to check this task."
             } else if blocker["code"] == decision["reason_code"],
-                      let wait = Self.workspaceWait(task: task, blocker: blocker, byID: byID) {
+                      let wait = Self.workspaceWait(task: task, blocker: blocker, byID: byID, state: state) {
                 reason = wait
             } else if decision["reason_code"] == "scheduler.dependency_incomplete",
                       blocker["code"] == decision["reason_code"],
                       let dependency = byID[blocker["evidence"]["task_id"].text] {
-                reason = "Waiting for “\(dependency["title"].text)” to finish."
+                reason = state.dependencyWait(for: task, source: dependency) ?? "Waiting for “\(dependency["title"].text)” to finish."
             } else {
                 reason = queue.progress.message
             }
-            return Entry(task: task, readiness: readiness, reason: reason, agentCheck: check, position: check ? nil : position)
+            return Entry(task: task, readiness: readiness, reason: reason, agentCheck: check, position: check ? nil : position,
+                         plan: check ? .null : state.workspacePlan(for: task))
         }
     }
 
-    private static func workspaceWait(task: J, blocker: J, byID: [String: J]) -> String? {
+    private static func workspaceWait(task: J, blocker: J, byID: [String: J], state: J) -> String? {
+        func acceptedLocally(_ owner: J) -> Bool {
+            owner.acceptedDeliveryTarget.deliveryTargetValid && state.workspacePlan(for: owner)["task_branch"].validTaskBranch
+        }
         let evidence = blocker["evidence"]
         let code = blocker["code"].text
         switch code {
         case "scheduler.repository_claim_active":
             guard let owner = byID[evidence["task_id"].text] else { return nil }
             let title = owner["title"].text
+            if acceptedLocally(owner) {
+                return "“\(title)” was accepted locally and still holds its slot until ended, discarded or confirmed merged."
+            }
             if task["workspace_mode"] == "isolated_worktree" && task["workflow"]["allow_parallel"].flag {
                 return "Waiting for “\(title)” before starting in parallel."
             }
@@ -111,6 +144,9 @@ struct QueuePreview {
                let owner = owners.first(where: { $0["workspace_mode"] == "main_checkout" }) {
                 let review = owner["lifecycle"] == "awaiting_review" ? " It is ready for review." : ""
                 return "\(limit) “\(owner["title"].text)” still holds the original folder.\(review)"
+            }
+            if let owner = owners.first(where: acceptedLocally) {
+                return "\(limit) “\(owner["title"].text)” still holds a slot after local acceptance."
             }
             let names = owners.map { "“\($0["title"].text)”" }.joined(separator: " and ")
             return "\(limit) \(names) \(owners.count == 1 ? "is" : "are") active in this project."
@@ -132,6 +168,11 @@ struct QueuePreview {
     var summary: String {
         var lines = [counts, QueueLimits.status(limits), QueueLimits.counts(limits)]
         if !warnings.isEmpty { lines.append("Review \(warnings.count) provider alerts in Task queue.") }
+        if rows.contains(where: { $0.plan.fields["task_branch"] != nil }) { lines.append(localReviewNotice) }
+        for row in rows where row.task.isolatedTask && !row.agentCheck {
+            let name = row.plan["branch"].present ? row.plan["branch"].text : "Unconfirmed"
+            lines.append("• \(row.task["title"].text) · Starting branch · \(name)")
+        }
         let exceptions = rows.filter { !$0.prepareOnly }.compactMap { row in
             row.exception.map { "• \(row.task["title"].text) · \($0)" }
         }
@@ -274,6 +315,7 @@ private struct QueueSheet: View {
 
     private func entry(_ entry: QueuePreview.Entry, revision: String) -> some View {
         let ticket = model.workspaceTickets.first { $0.id == entry.id }
+        let origin = model.binding
         let number = entry.position.map { "#\($0)  " } ?? ""
         let badges = [entry.exception, ticket?.teamLabel, ticket?.location].compactMap { $0 }
         return HStack(alignment: .top, spacing: 12) {
@@ -281,6 +323,19 @@ private struct QueueSheet: View {
                 Text(verbatim: number + entry.task["title"].text).font(.headline)
                 Text(verbatim: badges.joined(separator: " · ")).font(.callout).foregroundColor(studio.muted)
                 Text(verbatim: entry.reason).font(.callout)
+                if !entry.plan.isNull {
+                    Text(verbatim: entry.plan.workspaceRunSummary).font(.callout).textSelection(.enabled)
+                    if let reason = entry.plan.workspaceReason, !entry.reason.contains(reason) {
+                        Text(verbatim: reason).font(.callout)
+                    }
+                    if model.state.canReviewWorkspace(entry.task) {
+                        Button("Review starting branch and setup…") {
+                            close { model.openWorkspaceSetup(entry.task, origin: origin) }
+                        }.desktopAction(.navigation)
+                            .disabled(model.readOnly || model.busy || model.pending != nil || model.hasOpenWork ||
+                                      model.preparation != nil || model.confirmation != nil)
+                    }
+                }
                 if entry.prepareOnly { Text("After preparation, choose Continue in Decisions to start.").font(.callout) }
             }
             Spacer(minLength: 6)

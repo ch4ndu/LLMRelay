@@ -153,7 +153,8 @@ extension DesktopModel {
             }
         }
         for project in projects {
-            if let issue = teamAccess(project).folderIssue {
+            let original = workspaceIndex.byProject[project.id]?.contains { $0.originalFolder && $0.column == .todo } == true
+            if let issue = teamAccess(project, original: original).folderIssue {
                 entries.append(QueueEntry(identity: identity, group: .needsYou, focus: .folder(project.id),
                                           project: project, ticket: nil, item: .null, summary: issue))
             }
@@ -199,7 +200,12 @@ extension DesktopModel {
             case .running:
                 group = ticket.task["progress"]["waiting_reason"].present ? .waiting : .running
             }
-            let summary = group == .done && !ticket.timestamp.isEmpty ? ticket.status + " · " + ticket.timestamp : ticket.status
+            var summary = group == .done && !ticket.timestamp.isEmpty ? ticket.status + " · " + ticket.timestamp : ticket.status
+            if group == .waiting, ticket.task.isolatedTask {
+                let plan = state.workspacePlan(for: ticket.task)
+                if plan["needs_review"].flag { summary = "Review workspace changes · " + summary }
+                if plan["branch"].present { summary += " · Starting branch · " + plan["branch"].text }
+            }
             entries.append(QueueEntry(identity: identity, group: group, focus: .task(ticket.id),
                                       project: ticket.project, ticket: ticket, item: .null, summary: summary))
         }
@@ -500,8 +506,14 @@ private struct QueueDetail: View {
     }
 
     @ViewBuilder private func taskDetail(_ ticket: WorkspaceTicket) -> some View {
+        if row.group == .waiting || ticket.task["lifecycle"] == "ready" {
+            WorkspacePlanSummary(model: model, task: ticket.task)
+        }
         switch row.focus {
         case .request(let id, let target):
+            if row.group != .waiting && ticket.task["lifecycle"] != "ready" {
+                LocalReviewCommits(model: model, task: ticket.task)
+            }
             Text(verbatim: row.summary).font(.title3.bold()).textSelection(.enabled)
             if row.item["reason"].present {
                 Text(verbatim: row.item["reason"].text).textSelection(.enabled)

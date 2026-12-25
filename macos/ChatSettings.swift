@@ -43,7 +43,7 @@ struct ChatSettings: View {
                     sizeField("Per chat", text: $perChat, range: "1–1,024 MiB")
                     sizeField("All chats", text: $total, range: "Up to 8,192 MiB")
                     Text("At the per-chat limit, new output replaces the oldest saved output. At the shared limit all recording stops. Chats can continue.")
-                    Text("Lower limits may remove older output. You’ll see the exact loss before saving. Claude’s own history is unaffected.")
+                    Text("Lower limits may remove older output. You’ll see the exact loss before saving.")
                     if dirty && proposed == nil {
                         Text("Enter sizes within these limits in MiB. The total must cover at least one chat.")
                     } else if dirty && base != chat.chatLimitRequest {
@@ -128,7 +128,6 @@ struct ChatSettings: View {
                         let row = chat.row("rows", loss["chat_id"].text)
                         details.append("\(row["title"].text) · \(chatBytes(loss["bytes"]))\n\(row["folder"].text)\n\(row.id)")
                     }
-                    details.append("Claude’s own history will not change.")
                 } else { details.append("No saved output will be removed.") }
                 model.submitChat(command, title: preview["trim_key"].present ? "Trim recordings and save" : "Save chat limits",
                                  detail: details.joined(separator: "\n\n"), preview: preview) { _ in load() }

@@ -18,7 +18,6 @@ use serde::{de::DeserializeOwned, Serialize};
 use serde_json::{json, Value};
 
 mod inspection;
-pub(crate) use inspection::working_changes;
 
 pub(crate) fn authenticated(
     app: &Application,
@@ -36,6 +35,18 @@ pub(crate) fn authenticated(
             ),
             StatusCode::INTERNAL_SERVER_ERROR,
         );
+    }
+    if request.path.starts_with("/api/delivery/") {
+        if request.method != "POST" || !request.body.is_object() {
+            return invalid_request();
+        }
+        if let Err(response) = require_feature(features, protocol::DESKTOP_FEATURE) {
+            return response;
+        }
+        return match crate::delivery::request(app,&request.path,request.body) {
+            Ok(value)=>Json(value).into_response(),
+            Err(_)=>error(StatusCode::CONFLICT,"Delivery could not be confirmed. Refresh the result and review the current operation."),
+        };
     }
     if request.path.starts_with("/api/chat/") {
         if request.method != "POST" || !request.body.is_object() {
@@ -73,6 +84,84 @@ pub(crate) fn authenticated(
                 }
                 error(StatusCode::CONFLICT, &cause.to_string())
             }
+        };
+    }
+    if request.method == "POST"
+        && (matches!(
+            request.path.as_str(),
+            "/api/workspace/preview" | "/api/workspace/branches" | "/api/workspace/rounds"
+        ) || (request.path == "/api/command"
+            && matches!(
+                request.body["kind"].as_str(),
+                Some(
+                    "approve_workspace_setup"
+                        | "set_delivery_repository"
+                        | "set_starting_branch"
+                        | "resume_review_commit"
+                )
+            )))
+    {
+        if let Err(response) = require_feature(features, protocol::DESKTOP_FEATURE) {
+            return response;
+        }
+        if let Err(response) = require_feature(features, protocol::WORKSPACE_SETUP_FEATURE) {
+            return response;
+        }
+        if request.path == "/api/workspace/rounds" {
+            let input = match typed(request.body) {
+                Ok(input) => input,
+                Err(response) => return response,
+            };
+            return read_result(
+                crate::delivery::round::read(&app.store, &app.paths.artifacts, input),
+                StatusCode::CONFLICT,
+            );
+        }
+        if request.path == "/api/workspace/branches" {
+            let input = match typed(request.body) {
+                Ok(input) => input,
+                Err(response) => return response,
+            };
+            return read_result(
+                crate::workspace::branch::list(&app.store, input),
+                StatusCode::CONFLICT,
+            );
+        }
+        if request.path == "/api/workspace/preview" {
+            let input = match typed(request.body) {
+                Ok(input) => input,
+                Err(response) => return response,
+            };
+            return read_result(
+                crate::workspace::preview_setup(&app.store, input),
+                StatusCode::CONFLICT,
+            );
+        }
+        if request.body["kind"] == "resume_review_commit"
+            && !crate::delivery::round::valid_resume(&request.body)
+        {
+            return invalid_request();
+        }
+        if matches!(
+            request.body["kind"].as_str(),
+            Some("set_starting_branch" | "set_delivery_repository")
+        ) && request.body.as_object().is_none_or(|body| body.len() != 5)
+        {
+            return invalid_request();
+        }
+        if request.body["kind"] == "approve_workspace_setup"
+            && !crate::workspace::setup::valid_approval(&request.body)
+        {
+            return invalid_request();
+        }
+        return match typed(request.body) {
+            Ok(
+                command @ (crate::domain::HumanCommand::ApproveWorkspaceSetup { .. }
+                | crate::domain::HumanCommand::ResumeReviewCommit { .. }
+                | crate::domain::HumanCommand::SetStartingBranch { .. }
+                | crate::domain::HumanCommand::SetDeliveryRepository { .. }),
+            ) => execute_command(app, &command),
+            _ => invalid_request(),
         };
     }
     dispatch(app, features, request)
@@ -318,23 +407,15 @@ fn post_json(
         )),
         "/api/command" => {
             let command = typed(body)?;
+            if matches!(command, crate::domain::HumanCommand::ApproveWorkspaceSetup { .. }
+                | crate::domain::HumanCommand::ResumeReviewCommit { .. }
+                | crate::domain::HumanCommand::SetStartingBranch { .. } | crate::domain::HumanCommand::SetDeliveryRepository { .. }) {
+                return Err(unsupported());
+            }
             command_features(features, &command)?;
             Ok(execute_command(app, &command))
         }
         "/api/operation" => operation(app, features, body),
-        "/api/delivery/preview" => Ok(Json(crate::snapshot::comparison::delivery::preview(
-            &app.store,&app.paths.artifacts,typed(body)?,
-        )).into_response()),
-        "/api/delivery/command" => {
-            use crate::snapshot::comparison::delivery;
-            crate::chat::check_folders(&app.store).map_err(|cause|error(StatusCode::CONFLICT,&cause.to_string()))?;
-            let result = delivery::execute(&app.store, &app.paths.artifacts, typed(body)?);
-            let status = match &result {
-                Err(error) if error.is::<delivery::PreflightRefused>() => StatusCode::UNPROCESSABLE_ENTITY,
-                _ => StatusCode::CONFLICT,
-            };
-            Ok(read_result(result,status))
-        }
         "/api/ledger/read" => Ok(read_result(
             crate::ledger::read(&app.store, typed(body)?), StatusCode::CONFLICT,
         )),

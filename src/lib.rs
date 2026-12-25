@@ -9,6 +9,8 @@ pub mod config;
 pub mod control;
 pub mod coordinator;
 pub mod database;
+// Internal preparation only. No command accepts a delivery operation yet.
+mod delivery;
 pub mod diagnostics;
 pub mod domain;
 pub mod export;

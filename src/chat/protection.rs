@@ -18,7 +18,7 @@ pub(super) const VERSION: &str = "2.1.357 (Claude Code)";
 const DIGEST: &str = "4c40d6fb7cbac09dd86f1eeacf57c87f658b4a59d55a9c0c99fd9a43c5303a30";
 pub(super) const MODEL: &str = "claude-opus-5-6";
 pub(super) const EFFORT: &str = "high";
-pub(super) const WARNING: &str = "Claude can reach task files outside this folder. Codex and AGY are unavailable. Ask separately requires verified read-only access.";
+pub(super) const WARNING: &str = "Text only. Claude Code uses its normal Mac sign-in and can reach task files outside this folder. Sending may incur charges. Replies may contain sensitive information. Codex, AGY and Ask separately are unavailable.";
 
 pub(super) fn eligible(store: &Store) -> Result<ExecutableFingerprint> {
     ensure!(
@@ -162,13 +162,17 @@ fn policy(
     ];
     let (owner, _, _) = crate::service::owner_identity()?;
     for base in [owner.as_path(), home] {
+        // Claude Code may use normal Mac sign-in. Never use its keychain folder as the chat folder.
+        ensure!(
+            !overlap(folder, &base.join("Library/Keychains")),
+            "Choose a separate chat folder."
+        );
         for name in [
             "Library/Application Support/AgentPane",
             "Library/Caches/AgentPane",
             "Library/Logs/AgentPane",
             "Library/LaunchAgents",
             "Applications/AgentPane.app",
-            "Library/Keychains",
             ".ssh",
             ".aws",
             ".codex",
@@ -235,16 +239,30 @@ pub(super) fn validate_title(title: &str) -> Result<()> {
 
 impl ProjectReview {
     pub(super) fn require_current(&self, db: &Connection, id: &str) -> Result<()> {
+        self.require_project(db, id, None)
+    }
+
+    pub(super) fn require_project(
+        &self,
+        db: &Connection,
+        id: &str,
+        chat: Option<&str>,
+    ) -> Result<()> {
+        // Only an already-open chat can outlive the reviewed settings revision.
         let matches = db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM projects WHERE id=?1 AND version=?2
-             AND repository_path=?3 AND repository_identity=?4 AND display_name=?5
-             AND internal_purpose IS NULL)",
+            "SELECT EXISTS(SELECT 1 FROM projects p WHERE p.id=?1 AND p.internal_purpose IS NULL
+             AND p.repository_path=?3 AND p.repository_identity=?4
+             AND ((p.version=?2 AND p.display_name=?5) OR EXISTS(
+                 SELECT 1 FROM chats c WHERE c.id=?6 AND c.state='open' AND c.project_id=p.id
+                 AND c.folder=p.repository_path AND c.repository_identity=p.repository_identity
+                 AND c.keyboard_requested=1)))",
             params![
                 id,
                 self.version,
                 self.repository_path,
                 self.repository_identity,
-                self.display_name
+                self.display_name,
+                chat
             ],
             |r| r.get::<_, bool>(0),
         )?;
@@ -262,6 +280,7 @@ pub(super) fn prepare(app: &Application, cmd: &Command, id: &str) -> Result<Laun
         project_review,
         path,
         allow_limited: true,
+        text_only: true,
         ..
     } = cmd
     else {
@@ -368,10 +387,11 @@ impl Launch {
 
     pub(super) fn check_lease(&self, db: &Connection, id: &str) -> Result<()> {
         if let Some((project, review)) = &self.project {
-            review.require_current(db, project)?;
+            review.require_project(db, project, Some(id))?;
         }
         let reserved = db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM chats WHERE id=?1 AND state='opening' AND folder=?2
+            "SELECT EXISTS(SELECT 1 FROM chats WHERE id=?1 AND state IN ('opening','open')
+             AND keyboard_requested=1 AND folder=?2
              AND folder_key=?3 AND repository_identity IS ?4 AND project_id IS ?5 AND boot=?6)",
             params![
                 id,

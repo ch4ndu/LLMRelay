@@ -131,6 +131,7 @@ struct ProjectBoard: View {
         let tickets = all.filter { matches($0, query: query) }
         let notices = model.workspaceIndex.notices.filter { $0["target"]["project_id"].text == project.id }
         let reviews = tickets.filter { $0.column == .review }
+        let original = all.contains { $0.originalFolder && $0.column == .todo }
         return VStack(alignment: .leading, spacing: studio.gap) {
             header(queue, canAddTask: canAddTask)
             if activeProject && !canAddTask && !all.isEmpty {
@@ -143,7 +144,7 @@ struct ProjectBoard: View {
                     }
                 }.frame(maxHeight: 116)
             } else if let review = model.folderReview, review.key == TicketFolderReview.binding(project, model.identity),
-                      let issue = review.change(in: project) {
+                      let issue = review.change(in: project, isolated: !original) {
                 HStack {
                     Label(issue, systemImage: "exclamationmark.triangle").foregroundColor(studio.colors.warning)
                     Spacer()
@@ -393,7 +394,8 @@ struct ProjectBoard: View {
 
     private func progress(_ ticket: WorkspaceTicket) -> String {
         if model.state.endBlocksWork(ticket.task) || !model.state.startRequest(for: ticket.id).isNull { return ticket.status }
-        guard ticket.task["lifecycle"] == "ready" || (ticket.lane == .draft && model.teamAccess(ticket.project).folderChanged) else {
+        if model.state.workspacePlan(for: ticket.task)["needs_review"].flag { return "Review workspace changes" }
+        guard ticket.task["lifecycle"] == "ready" || (ticket.lane == .draft && model.teamAccess(ticket.project, ticket: ticket.task).folderChanged) else {
             return ticket.status
         }
         return TicketQueueState(task: ticket.task, project: ticket.project, decisions: model.state["decisions"].items,
@@ -527,8 +529,11 @@ private struct UpNext: View {
             }.desktopAction(.primary)
         } else if let ticket = model.workspaceIndex.byProject[owner.id]?.first(where: { $0.id == row.id }) {
             Text(verbatim: ticket.teamLabel + " · " + ticket.location)
+            WorkspacePlanSummary(model: model, task: row.task)
             if ticket.originalFolder {
                 Text(originalFolderWarning).foregroundColor(studio.colors.warning)
+            } else if model.state.workspaceRunIssue(for: row.task) != nil {
+                Text("Open the task to check any pending Start or revoke Full access.")
             } else if row.task["task_access"]["state"] == "active" {
                 Text("Full access can start this task even in Manual mode.")
             } else if row.task["task_access"]["state"] == "blocked" {

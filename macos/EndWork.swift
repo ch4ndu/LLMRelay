@@ -126,7 +126,7 @@ struct TaskEnd {
         if task["task_access"]["state"].oneOf("active", "blocked") {
             lines.append("Full access ends with this task. A new draft needs its own authorization.")
         }
-        lines.append("AgentPane will stop work on this task and verify that its processes have exited. No changes will be applied.")
+        lines.append("AgentPane will stop work on this task and verify that its processes have exited. Local history and any published branch or pull request will stay in place.")
         if row["original"].flag { lines.append("Original folder edits stay in place, including uncommitted changes.") }
         let count = row["workspace_count"].number ?? 0
         lines.append(count == 0 ? "No workspace to keep. History stays available." : "Workspaces kept for inspection · \(count)")
@@ -213,9 +213,9 @@ extension DesktopRequest {
                 return state.endBlocksWork(state.row("tasks", session["task_id"].text))
             }
         }
-        guard action.oneOf("start_task", "make_ready", "authorize_task_access", "verify_main_checkout",
+        guard action.oneOf("start_task", "make_ready", "authorize_task_access", "approve_workspace_setup", "resume_review_commit", "verify_main_checkout",
                            "set_task_workflow", "set_role_settings", "activate_task_profile", "update_task",
-                           "add_dependency", "remove_dependency", "redirect_dependency", "record_integration",
+                           "add_dependency", "remove_dependency", "redirect_dependency",
                            "delete_draft_task", "control", "apply_transition", "switch_role_request", "check_run",
                            "progression", "replace_reviewer", "extend_review_budget", "approve_plan", "request_plan_changes",
                            "accept_result", "human_review", "resume_run", "request_rework", "replan_missing_checks",
@@ -369,7 +369,7 @@ struct EndTaskControls: View {
                 }
                 if end.phase == .ended {
                     if !end.row["reason"].present {
-                        Text("History is available. Ending this task didn’t apply changes.")
+                        Text("History is available. Ending this task did not publish or merge changes.")
                         if let count = end.row["workspace_count"].number, count > 0 {
                             Text("Workspaces kept for inspection · \(count)")
                         }
@@ -431,7 +431,7 @@ struct EndConfirmation: View {
         VStack(alignment: .leading, spacing: 9) {
             Text(review.retryingEnd ? "Retry ending this task?" : "End this task?")
                 .font(.title2.bold()).accessibilityAddTraits(.isHeader)
-            Text("AgentPane will verify that work has stopped. No changes will be applied.")
+            Text("AgentPane will verify that work has stopped. Local history and any published branch or pull request will stay in place.")
                 .fixedSize(horizontal: false, vertical: true)
             Text(end?.row["workspace_count"].number == 0
                  ? "No workspace to keep. History stays available."

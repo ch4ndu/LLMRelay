@@ -218,6 +218,18 @@ fn structured_tool_requires_a_live_exact_call() {
 
 #[test]
 fn structured_writer_rejects_layered_overrides() {
+    let mut shell = vec![
+        "--config".to_owned(),
+        super::super::supervised_shell(),
+        "--config".to_owned(),
+        "allow_login_shell=false".to_owned(),
+    ];
+    assert!(super::super::supervised_shell_matches(&shell));
+    shell.extend([
+        "--config".to_owned(),
+        "shell_environment_policy.set.GIT_ALLOW_PROTOCOL='file'".to_owned(),
+    ]);
+    assert!(!super::super::supervised_shell_matches(&shell));
     validate_config(&"model_provider='openai'".parse().unwrap()).unwrap();
     for value in [
         "[permissions.agentpane_role]\nextends=':workspace'",
@@ -225,6 +237,7 @@ fn structured_writer_rejects_layered_overrides() {
         "features.network_proxy.enabled=true",
         "features.realtime_conversation=true",
         "shell_environment_policy.set.PATH='other'",
+        "shell_environment_policy.set.GIT_ALLOW_PROTOCOL='file'",
         "shell_environment_policy.inherit='all'",
         "model_provider='custom'",
         "[model_providers.custom]",
@@ -354,6 +367,19 @@ fn writer_overrides_notification_and_subagent_settings() -> Result<()> {
         &Default::default(),
         Channel::Writer,
     )?;
+    super::super::require_git_policy(&args, &base)?;
+    let mut changed = args.clone();
+    let profile = changed
+        .iter_mut()
+        .find(|arg| arg.starts_with("permissions.agentpane_role="))
+        .unwrap();
+    let metadata = crate::providers::toml_string(&base.join(".git").to_string_lossy())?;
+    *profile = profile.replace(
+        &format!("{metadata}=\"read\""),
+        &format!("{metadata}=\"write\""),
+    );
+    assert_ne!(args, changed);
+    assert!(super::super::require_git_policy(&changed, &base).is_err());
     for setting in [
         "agents.enabled=false",
         "notify=[]",

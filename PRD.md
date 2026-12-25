@@ -70,7 +70,7 @@ show the blocking role and my alternatives. Never silently switch folders.
 | My choice | What happens | What I need to know |
 | --- | --- | --- |
 | **Original folder** | The agent works where I already work. I can see changes in my editor as they happen. | Local changes and files Git ignores may be visible. I approve the actual folder for this task. I should save important work and avoid editing the same files at the same time. Stopping leaves changes on disk. |
-| **Separate workspace** | The agent gets its own working copy from the selected saved version. | My uncommitted changes stay behind. I can compare, export or apply the result later. |
+| **Separate workspace** | I can set a default local branch for a project and choose a different starting branch for a task. AgentPane creates a task branch and a separate Git worktree. Recovery and rework keep the starting commit. | My checkout stays on its current branch with my files and staging intact. I can review optional setup commands and individual ignored files. These files stay out of the result. |
 
 One task at a time can use the original folder. An original-folder task starts
 when the project is idle. Any additional task starting alongside it must use
@@ -123,7 +123,8 @@ Silence is never approval or evidence of success.
 ### Start over safely
 
 I can open Start fresh from Settings or offline recovery. I see both folders,
-active work, unapplied results, saved requests, drafts and known backups.
+active work, results awaiting a confirmed merge, saved requests, drafts and
+known backups.
 Unavailable information is clear. Keep is the default. The app verifies the
 stop before switching and can tell me what happened if the reply is lost.
 Deleting verified items takes separate confirmation. I can review remaining
@@ -141,13 +142,16 @@ The app tells me whether guidance is queued, delivered or acknowledged.
 Before accepting a result, I can choose **End task…**. I see the affected
 tasks and what happens to my files. I can keep the workspace or start
 over with a new draft. AgentPane checks that processes have stopped,
-keeps the history and leaves the result unapplied. Changes already made
-in the original folder stay there.
+keeps the history and leaves any pull request unchanged. Changes already
+made in the original folder stay there.
 
-**Chat** gives me a separate terminal for a supported CLI. I can see which
-folder it uses, how it is protected and how much output is saved. I can
-pause recording, save a copy or close a chat. A chat leaves all task
-places free and its transcript stays out of task context.
+**Chat** lets me send a message to Claude in a separate conversation.
+I can choose a project, a folder or a general chat. Before I open it I
+see its limits and the folder warning. Claude handles sign-in. I can
+switch accounts in the CLI. AgentPane checks the
+conversation before sending. Only **Send** submits a message. I can
+pause recording, save a copy or close a chat. Chats leave task places
+free and their text stays out of task context.
 
 TRIP helps me decide. It should never trap me at a review limit. New tasks
 allow up to five plan reviews and five ordinary code reviews automatically,
@@ -175,10 +179,19 @@ tell which changes predated the task. I can accept a specific result.
 Accepting records my decision. It never automatically commits, merges,
 pushes or publishes my work.
 
-Original-folder changes are already there. For a separate workspace, I can
-review the file list before applying changes to a clean, unchanged project,
-or save a copy. If applying would clobber other work, stop and explain how
-to keep both. I can find past decisions and saved reports after cleanup.
+Original-folder changes are already there. In a separate workspace, I
+can see the starting branch, the commit used to start the task, the task
+branch and the local commit at each review. An unchanged retry keeps the
+same commit. Work stays local through review and verification.
+
+I can keep the result local or choose **Push and create PR** after I
+review the repository, target branch, all outgoing commits, files and PR
+text. I approve each later update separately. A success message must say
+whether the push succeeded, a PR opened or the change merged. I can review
+the PR, request changes or approve a merge. If the head or effective change
+moves, I must see the new review before I decide again. If an operation
+stops, the app must show what it confirmed and which steps remain
+uncertain. I can find past decisions and saved reports after cleanup.
 Private conversations, credentials and unrelated project data should stay
 out of notifications and shared diagnostics.
 
@@ -213,5 +226,6 @@ folder, expected result and what you observed. Mark untried cases openly.
 | 5. Reviews | Reach the plan or code review allowance. Extend one review, then waive a recommendation and inspect the result. | I can finish. The record distinguishes my decision from independent approval. |
 | 5–6. Control | Take and return the keyboard. Disconnect during a request, reopen the app and cancel. | No duplicate submission, guessed permission or second writer. Existing edits remain available. |
 | 5. End | End a task that has a dependent. Choose Start over and reopen the app. | I see both tasks before confirming. I can find the history, the blocked dependent and one new draft. Nothing applies. |
-| 5. Chat | Open a separate chat. Pause and resume recording. Try a lower limit and cancel it. Disconnect with input pending. | Gaps are visible. Cancel leaves the recording intact. Input never repeats and the open chat consumes no task places. |
-| 7. Delivery | Accept a separate result, change the original project and try to apply. Reopen history after cleanup. | Accepting leaves the project alone. Applying stops on conflict. Reports and decisions remain readable. |
+| 5. Chat | Send twice in one chat. Switch the CLI account. Reconnect, pause and resume recording. Cancel a lower limit. Disconnect during Send. | The same conversation stays selected. An account change alone never stops Chat. No automatic resend. Gaps are visible. Cancel preserves saved output. No task place is used. |
+| 7. Starting branch | Select `release/2` in a project with staged and unstaged edits on `main`. Override it on a draft, then change the project default. Move the draft’s branch before and after reservation. | The draft remembers my choice. The task can use a newer commit with the same approved inputs until reservation. It keeps that commit through rework. My files, branch and index do not change. |
+| 7. Delivery | Inspect two review rounds, retry a round, accept the result and reopen. Review and approve the PR, request changes, review the update and approve merging separately. Interrupt one step. | Each changed round has one local commit. No push precedes my approval. A different revision invalidates the old approval. The app checks the actual PR after an interruption. Dependents wait for the merged change in their own starting commit. Reports and decisions remain readable. |

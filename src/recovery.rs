@@ -627,7 +627,7 @@ pub fn capture_desired_running_before_drain(store: &Store) -> Result<Vec<String>
 
 pub fn prepare_restart_candidates(store: &Store) -> Result<Vec<serde_json::Value>> {
     let now = Utc::now().to_rfc3339();
-    let mut connection = store.lock()?;
+    let mut connection = store.admission_connection()?;
     let transaction = connection.transaction()?;
     let rows = restart_session_facts(&transaction, &store.compatibility_bundles, None)?
         .into_iter()
@@ -1359,9 +1359,22 @@ pub fn reconcile_prior_boot(store: &Store) -> Result<Vec<serde_json::Value>> {
         transaction.commit()?;
         results.push(serde_json::json!({"check_id":check_id,"attempt_id":attempt,"state":"recovery_required","live_pids":live,"replacement_allowed":false}));
     }
+    {
+        let mut rounds = connection.prepare(
+            "SELECT f.id,f.attempt_id FROM freeze_intents f
+            JOIN local_review_rounds r ON r.freeze_id=f.id AND r.snapshot_id IS NULL
+            WHERE f.state IN ('capturing','recovery_required')",
+        )?;
+        let mut rows = rounds.query([])?;
+        while let Some(row) = rows.next()? {
+            results.push(serde_json::json!({"freeze_intent_id":row.get::<_,String>(0)?,
+                "attempt_id":row.get::<_,String>(1)?,"state":"local_commit_pending","published":false}));
+        }
+    }
     let freezes = {
         let mut statement = connection.prepare(
-            "SELECT id,attempt_id,kind FROM freeze_intents WHERE state IN ('reserved','capturing')",
+            "SELECT id,attempt_id,kind FROM freeze_intents WHERE state IN ('reserved','capturing')
+             AND NOT EXISTS(SELECT 1 FROM local_review_rounds r WHERE r.freeze_id=freeze_intents.id)",
         )?;
         let pending_freezes = statement
             .query_map([], |row| {
@@ -1900,7 +1913,8 @@ pub(crate) fn restart_preview(
     draining: bool,
 ) -> Result<RestartPreview> {
     let (mut facts, restore_hold) = {
-        let mut connection = store.lock()?;
+        let reader = store.independent_reader()?;
+        let mut connection = reader.lock()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Deferred)?;
         let restore_hold = transaction.query_row(
             "SELECT EXISTS(SELECT 1 FROM recovery_records

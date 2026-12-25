@@ -66,6 +66,7 @@ private struct TaskPage: View {
                             case .overview:
                                 overview(wide: geometry.size.width >= 825)
                             case .changes:
+                                LocalReviewCommits(model: model, task: task)
                                 savedFiles(compact: false).taskPanel()
                                 AcceptedChanges(context: context)
                             case .reports:
@@ -163,6 +164,7 @@ private struct TaskPage: View {
 
     @ViewBuilder private func overview(wide: Bool) -> some View {
         EndTaskControls(model: model, task: task, project: ticket.project)
+        WorkspacePlanSummary(model: model, task: task)
         if task["dependencies"].items.contains(where: {
             model.state.endBlocksWork(model.state.row("tasks", $0["task_id"].text))
         }) {
@@ -421,8 +423,14 @@ private struct TaskPage: View {
             TaskChanges(context: context, target: target, compact: compact).id(target.key)
         } else {
             Text("Changes").font(.headline)
-            Text(context.snapshot.isNull ? "No saved changes yet." : "This result can’t be verified. Refresh to check the saved files.")
-                .foregroundColor(.secondary)
+            let plan = context.state.workspacePlan(for: task)
+            if context.snapshot.isNull && plan["task_branch"].validTaskBranch && plan["reserved_base"].validWorkspaceCommit {
+                Text("No current result to compare. Check Local review commits for saved rounds and recovery.")
+                    .foregroundColor(.secondary)
+            } else {
+                Text(context.snapshot.isNull ? "No saved changes yet." : "This result can’t be verified. Refresh to check the saved files.")
+                    .foregroundColor(.secondary)
+            }
         }
     }
 

@@ -184,10 +184,12 @@ extension PreparationScope {
             "Starts when eligible, even in Manual mode. Work, checks, resumes and reviewer-requested repairs can use credits without asking again.",
             "Agents checked locally will be assessed on this task. Missing evidence can pause work for your review.",
             "Separate workspace · " + access["folder"].text,
+            state.workspacePlan(for: task).workspaceRunSummary,
+            "AgentPane checks the latest local commit on this branch at reservation.",
             usesClaude ? "Project · " + project["repository_path"].text : "",
             writer == nil ? tripReviewTerms : "",
             authority + " Agents can run commands within their existing restrictions. The Mac and provider still control network access.",
-            "Pause or revoke access on the task. Access ends at review or cancellation. You decide whether to accept, apply or publish changes.",
+            "Pause or revoke access on the task. Access ends at review or cancellation. Acceptance and permission to push are separate decisions.",
             taskAccessNotice(usesClaude: usesClaude),
             "Open Needs you for failed checks. Sign in through your usual CLI.",
             agents.map(\.text).joined(separator: "\n"),
@@ -229,7 +231,8 @@ extension PreparationScope {
                 : "Automatic starts are on. Work can use credits once access checks pass and other tasks finish."
             effects = "Allow \(agent) to edit the original folder for this task.\n\n\(originalFolderWarning)\n\n\(starts)"
         } else {
-            effects += "\n\nWork starts in a separate copy of the saved commit. Local edits stay in the original folder. The first real task can use provider credits. Missing evidence can pause work for your review."
+            effects += "\n\n" + state.workspacePlan(for: task).workspaceRunSummary
+            effects += "\n\nAgentPane checks the latest local commit on this branch at reservation. Local edits stay in the original folder. The first real task can use provider credits. Missing evidence can pause work for your review."
         }
         if writer == nil { effects += "\n\n" + tripReviewTerms }
         if let notice = roles["manager"]?.managerWatchNotice { effects += "\n\n" + notice }
@@ -889,6 +892,9 @@ final class TaskPreparation: ObservableObject {
         if replacement != nil {
             return try await nextRuntimePreparation(scope, model: model)
         }
+        if !projectSetup && !main, let issue = scope.state.workspaceRunIssue(for: scope.task) {
+            return .blocked(issue)
+        }
         if fullAccess {
             let providers = writer.map { [$0.provider] } ?? roles.values.map(\.provider)
             if let issue = taskAccessIssue(main: main, providers: providers) { return .blocked(issue) }
@@ -906,8 +912,9 @@ final class TaskPreparation: ObservableObject {
             if (fullAccess || main) && firstInspection, let issue = try await teamAccessIssue(model) { return .blocked(issue) }
         }
         if firstInspection {
-            let inspection = try await ProjectInspection.inspect(path: scope.project["repository_path"].text, model: model)
-            if let issue = TicketFolderReview(key: folder, inspection: inspection).change(in: scope.project) {
+            let isolated = !main && !projectSetup
+            let inspection = try await ProjectInspection.inspect(path: scope.project["repository_path"].text, model: model, headOnly: isolated)
+            if let issue = TicketFolderReview(key: folder, inspection: inspection).change(in: scope.project, isolated: isolated) {
                 return .blocked(issue)
             }
             reviewedFolder = true
@@ -997,16 +1004,19 @@ extension DesktopModel {
         preparation?.advance(self)
     }
 
-    func prepareCreatedTask(_ id: String, selection: J, fullAccess: Bool = false) {
-        if let identity, !id.isEmpty { preparingCreation = (identity, projectID, id, selection, fullAccess) }
+    func prepareCreatedTask(_ result: J, selection: J, startingBranch: J?, fullAccess: Bool) {
+        if let identity, result["entity_id"].present {
+            preparingCreation = (identity, projectID, result["entity_id"].text, result["version"], selection, startingBranch, fullAccess)
+        }
     }
 
     func beginCreatedPreparationIfNeeded() {
-        guard let (origin, project, id, selection, fullAccess) = preparingCreation else { return }
+        guard let (origin, project, id, version, selection, branch, fullAccess) = preparingCreation else { return }
         preparingCreation = nil
         guard identity == origin, projectID == project, taskID == id, task["lifecycle"] == "backlog" else { return }
         let workflow = task["workflow"]
-        guard task["workspace_mode"] == selection["workspace_mode"],
+        guard task["version"] == version, task["workspace_mode"] == selection["workspace_mode"],
+              task["workspace_mode"] == "main_checkout" ? branch == nil : branch?.sameBranch(state.workspacePlan(for: task)["branch"]) == true,
               workflow["allow_parallel"].flag == selection["allow_parallel"].flag,
               (workflow.isNull ? "trip" : workflow["family"]) == selection["family"],
               selection["family"] != "single_agent" ||
@@ -1036,7 +1046,7 @@ extension DesktopModel {
             showError("Open a saved task and finish any pending request before preparing it.")
             return
         }
-        if let issue = taskQueueEditIssue ?? task.savedTaskIssue(in: state, project: project) {
+        if let issue = taskQueueEditIssue ?? task.savedTaskIssue(in: state, project: project) ?? state.workspaceRunIssue(for: task) {
             showError(issue)
             return
         }

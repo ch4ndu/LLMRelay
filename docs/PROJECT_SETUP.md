@@ -15,8 +15,10 @@ absolute path. The folder picker supplies the project name if it is blank.
 Review the name, path, branch and commit. Choose **Review project…** and
 confirm **Add project**.
 Adding a folder is free. The board starts in **Manual** mode.
-Separate copies begin at the registered commit. Local edits stay in the
-original folder. If the branch moves during confirmation, review it again.
+After linking the project, open **Project settings → Repository** and
+choose **Default starting branch**.
+The branch must exist locally. This setting affects new tasks in separate
+workspaces. It leaves the Git default and the open folder unchanged.
 
 Choose **Finish setup** on the project board. Sign in through the provider’s
 usual CLI. You can save ideas before setup. Complete [one workflow](#choose-your-setup-path)
@@ -106,8 +108,10 @@ instructions**, then **Done**. Review the list before saving. Use
 After relinking to a different commit, remove files marked **Earlier
 commit** or **Commit unconfirmed**. Preview and add them again from
 the new commit. Even if the names match, save the new selection before
-changing tests or starting work. TRIP stops if a selected file has local
-edits or no longer belongs to the reviewed commit.
+changing tests or starting work. Review local edits to selected instructions before starting a new
+task. A separate workspace keeps the guidance from the commit chosen
+at reservation. Editing the original copy later does not change the
+instructions for that run.
 
 You can skip extra instructions for either workflow. If the project has an
 `AGENTS.md` file at its root, TRIP includes it and marks it **Required**.
@@ -398,11 +402,14 @@ Refreshing never repeats a model call.
 
 ## Choose a task checkout
 
-- **Separate workspace** starts from the registered commit. It excludes
-  local edits. You can run additional
-  tasks in separate workspaces with explicit permission and available capacity.
-  Accepting a result leaves the original folder unchanged. To bring the
-  edits back, review [Apply to project, Save project copy… or Save patch…](TASKDECK_LEDGER_DELIVERY.md#applying-a-result).
+- **Separate workspace** gives the task its own local branch and Git
+  worktree. **Starting branch** shows the project's choice. To start this
+  task from a different branch, choose it before you queue the task. To
+  revise a saved choice, [review workspace setup](#workspace-setup).
+  The app keeps each saved choice when you change the project default.
+  Parallel work requires your permission and available capacity.
+  Review [pull requests and exports](TASKDECK_LEDGER_DELIVERY.md#delivering-a-result)
+  when you’re ready to share the result.
 - **Original folder** lets a compatible agent or TRIP team work directly in the
   project, including on uncommitted changes. Check the path, agents and
   scope before queueing. One task at a time can use this folder. Later
@@ -699,16 +706,68 @@ file that differs from the reviewed bytes. Successful retry or cancellation
 resolves the reservation record and removes its old recovery actions from the
 refreshed task; a failed reservation stays in the task's history.
 
+### Workspace setup
+
+For a separate workspace, save a draft and open **Workspace setup**.
+Review the selected local branch. Leave files and commands empty to work
+from the commit alone. AgentPane reads committed instructions, setup scripts
+and ignore rules from that branch. It does not switch your editor's branch
+or fetch changes from a remote.
+
+You can keep working on `main` while a task starts from `release/2`.
+The task uses the latest eligible local commit on `release/2` when
+AgentPane reserves the task. A new commit can qualify if it continues the
+reviewed history and the reviewed inputs still match. If the branch is
+missing, the history changed or an input needs approval, review the
+starting point again. Once reserved, the task keeps that commit through
+restarts and rework.
+
+1. Open **Choose setup files and script…**. Select each ignored file
+   individually. **Skip copies** clears the list and keeps the script choice.
+   Each task agent, including reviewers and parallel implementers, can
+   read these files. Your approval also covers private copies for
+   checks and approved Git hooks. Share files only with agents, scripts and hooks
+   you trust.
+2. Choose **Preview setup**. Check the branch, commit, changed inputs, copy
+   sizes, free space and command effects. Previewing runs no command.
+3. Choose **Review and save…**, then **Save workspace setup**. Saving
+   returns the task to Drafts and withdraws any queued Start request and
+   Full access. Review those choices separately before you start.
+   If you lose the reply, refresh and inspect the saved choices.
+
+Choose nonempty, ignored text files at the top of the project.
+You can select up to eight files, each at most 64 KiB and 128 lines. Supported
+names include `.env`, `.env.local`, `local.properties` and files ending in
+`.local` or `.txt`. AgentPane checks the project's committed ignore rules.
+It excludes private setup files from the result and withholds terminal and
+check output when private files are present. Treat the workspace as private.
+
+For private build settings, commit an executable `setup.sh` at the top
+of the project. For example, place a build variant on one line in
+`setup.local`. List both `setup.local` and `local.properties` in the
+committed `.gitignore`. The script can read the selected input and print
+the settings.
+
+```sh
+#!/bin/sh
+IFS= read -r VALUE < setup.local
+printf '%s\n' "app.variant=$VALUE"
+```
+
+Review the script first. Select `setup.local` and **Run ./setup.sh**.
+The script runs offline and writes its standard output to the workspace’s
+private `local.properties`. Leave that output file out of the copy list.
+Only the supported `read` and `printf` forms, `set -eu` and `umask 077`
+are available. Package managers, arguments and external tools are unavailable.
+
 ### Uncommitted setup changes
 
-An isolated task starts from the project's registered commit. New app-managed
-teams add only the project guidance you chose. Old file-based activations may
-also have workflow files to check. A change in the working folder can conflict
-with the copy in Git. AgentPane checks before queueing, when a task is
-created as Ready, and again when it is picked up. It names the affected files
-and leaves them alone. Review and commit or restore the intended changes,
-then choose **Review folder change…** under **Project settings → Repository**. The same check reports
-a project folder that has moved past the registered commit.
+AgentPane checks the project and reviewed inputs when a task enters
+the queue and again at reservation. Changed instructions, agent access,
+setup scripts or package files can require a new review. Review the paths
+and commit or restore the intended changes. Review a changed
+starting branch on the task. Check a replacement folder
+in **Project settings → Repository**.
 
 A reservation that already failed this way is kept as recorded history. When
 only a guidance file differs, restoring it to the committed version lets

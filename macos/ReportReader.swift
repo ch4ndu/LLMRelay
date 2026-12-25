@@ -12,6 +12,8 @@ import WebKit
     var body: some View {
         VStack(spacing: 12) {
             if report.isCurrent(model, pinned: closeWindow != nil) {
+                DeliveryStatus(model: model, task: model.state.row("tasks", report.sourceKey.scope.taskID),
+                               attemptID: report.sourceKey.attemptID)
                 ReportContent(report: report, current: { report.isCurrent(model, pinned: closeWindow != nil) },
                               detach: self.detachAction, close: { self.close() })
                     .id(report.id)

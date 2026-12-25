@@ -267,7 +267,7 @@ extension J {
 
     func savedTaskIssue(in state: J, project: J) -> String? {
         if state.endBlocksWork(self) { return "This task is ending or has ended. Review its status in Overview." }
-        guard editable, workspaceCurrent, !retired, fields["active_attempt"] == J.null, fields["workflow"] != nil,
+        guard editable, workspaceCurrent, !retired, fields["active_attempt"] == J.null,
               self["id"].present, project["id"].present, self["project_id"] == project["id"], (self["version"].number ?? 0) > 0,
               project.has("repository_identity", "base_revision"), project["repository_path"].text.hasPrefix("/"),
               project["repository_path"] != "/", !project["archived"].flag,
@@ -282,6 +282,7 @@ extension J {
 
     func savedRunIssue(in state: J, project: J) -> String? {
         if let issue = savedTaskIssue(in: state, project: project) { return issue }
+        if let issue = state.workspaceRunIssue(for: self) { return issue }
         let workflow = self["workflow"]
         if single {
             guard let execution = WriterScope.validatedExecution(state, projectID: project.id) else {
@@ -380,7 +381,7 @@ private struct TicketRequest: Equatable {
         let next = version.number.map { $0 > 0 && $0 - 1 == command["expected_version"].number } ?? false
         switch command["kind"].text {
         case "create_task":
-            guard type == "task", !entity.isEmpty else { return false }
+            guard type == "task", !entity.isEmpty, detail.matchesStartingBranch(command) else { return false }
             if route == .workflow {
                 return state == "created" && version == 2 && detail["family"] == command["selection"]["family"]
             }
@@ -402,7 +403,6 @@ private struct TicketRequest: Equatable {
         case "control": return command["action"] == "run_next" && state == "run_next_requested"
         case "add_dependency": return state == "dependency_added"
         case "remove_dependency": return state == "dependency_removed"
-        case "record_integration": return state == "integration_recorded"
         default: return false
         }
     }
@@ -509,6 +509,7 @@ struct TicketQueueState {
         case "task.project_ready", "scheduler.project_readiness_stale":
             return (needsTeam ? teamSetupHint : "Review this task’s team before starting.", .workflow)
         case "task.start_baseline_current", "scheduler.start_baseline_stale":
+            if task.isolatedTask { return ("Review the starting branch and inputs in Workspace setup.", .workflow) }
             return ("Review the project folder and starting commit", .project)
         case "task.valid_scope":
             return (task.single && task["acceptance_criteria"].items.isEmpty
@@ -531,7 +532,7 @@ struct TicketQueueState {
         case "scheduler.start_limit": return ("Automatic start limit reached", nil)
         case "scheduler.failure_limit": return ("Too many tasks failed in a row", nil)
         case "scheduler.project_capacity_full": return ("Waiting for a free slot in this project", nil)
-        case "scheduler.delivery_pending": return ("Finish applying or undoing the previous result first.", nil)
+        case "scheduler.delivery_pending": return ("Check the previous pull request in Changes first.", nil)
         case "scheduler.original_queue_wait":
             let message = decision["primary_blocker"]["message"].text
             return (message.isEmpty ? "Waiting for the earlier task in this folder." : message, nil)
@@ -648,7 +649,15 @@ private struct TicketScope {
             ? "\(name)\n\(request.detail)\n\n\(repository)"
             : "\(name)\n\(repository)\(subject)\n\n\(request.detail)"
         let changesTicket = taskScoped && ["control", "archive", "restore", "update_task", "set_task_workflow",
-                                          "add_dependency", "remove_dependency", "record_integration"].contains(command["kind"].text)
+                                          "add_dependency", "remove_dependency"].contains(command["kind"].text)
+        if command["kind"].oneOf("update_task", "set_task_workflow") {
+            let separate = command["kind"] == "update_task" ? task.isolatedTask : command["selection"]["workspace_mode"] == "isolated_worktree"
+            if separate {
+                let plan = model.state.workspacePlan(for: task)
+                detail += plan["branch"].present ? "\n\nStarting branch · " + plan["branch"].text :
+                    "\n\nReview the saved starting branch in Workspace setup before queueing."
+            }
+        }
         if changesTicket && !model.state.startRequest(for: task.id).isNull {
             detail += "\n\nStart is pending. Changes can withdraw the request. Check the task after saving."
         }
@@ -672,7 +681,7 @@ private struct TicketScope {
             case "profile_pending" where command["kind"] != "create_task":
                 model.showError("This task needs access checks. Open the task and choose Queue task to continue.")
             case "start_baseline_stale":
-                model.showError("Draft saved in the project. Review the folder and saved commit before queueing.")
+                model.showError("Draft saved. Review the starting branch and changed inputs in Workspace setup before queueing.")
             case "selection_changed_make_ready_again", "admission_invalidated":
                 model.showError("Task returned to Drafts. Review the changes before choosing Queue task again.")
             default: break
@@ -697,7 +706,7 @@ private struct TicketScope {
 }
 
 private enum TicketEdit: Equatable {
-    case create, fields, workflow, addDependency, integration(String)
+    case create, fields, workflow, addDependency
 
     var title: String {
         switch self {
@@ -705,7 +714,6 @@ private enum TicketEdit: Equatable {
         case .fields: return "Edit task"
         case .workflow: return "Change workflow or workspace"
         case .addDependency: return "Add dependency"
-        case .integration: return "Record integration"
         }
     }
 
@@ -714,7 +722,7 @@ private enum TicketEdit: Equatable {
         case .create: return "Save for later"
         case .fields: return "Save changes to project"
         case .workflow: return "Save task settings"
-        case .addDependency, .integration: return title
+        case .addDependency: return title
         }
     }
 
@@ -724,7 +732,6 @@ private enum TicketEdit: Equatable {
         case .fields: return "fields"
         case .workflow: return "workflow"
         case .addDependency: return "addDependency"
-        case .integration: return "integration"
         }
     }
 
@@ -738,7 +745,6 @@ private enum TicketEdit: Equatable {
         case "fields": self = .fields
         case "workflow": self = .workflow
         case "addDependency": self = .addDependency
-        case "integration" where !fields["dependency"].text.isEmpty: self = .integration(fields["dependency"].text)
         default: return nil
         }
     }
@@ -756,12 +762,12 @@ private struct TicketDraft: Equatable {
     var criteria: String
     var priority: Int64
     var workflow: TicketWorkflow
+    var startingBranch = ""
     var regressionChecks: [String]?
     var roles: [String: TicketRole] = [:]
     var teamPreset: J = .null
     var ledgerReference: J = .null
     var dependency = ""
-    var reference = ""
 
     @MainActor init(_ edit: TicketEdit, scope: TicketScope, form: DesktopForm) {
         self.form = form
@@ -780,7 +786,6 @@ private struct TicketDraft: Equatable {
             teamPreset = task["role_overrides"]["_preset"]
             if previous != teamDefaults || !teamPreset.isNull { roles = previous }
         }
-        if case .integration(let id) = edit { dependency = id }
     }
 
     var ordinaryCreate: Bool {
@@ -830,6 +835,7 @@ private struct TicketDraft: Equatable {
         if edit == .create || edit == .workflow {
             parts.append(workflow.single ? "Single agent" : "TRIP")
             parts.append(workflow.main ? "Original folder" : "Separate workspace")
+            if !startingBranch.isEmpty && !workflow.main { parts.append("Starting branch · " + startingBranch) }
             if !workflow.configuration.isEmpty { parts.append("Configuration · " + workflow.configuration) }
             if !workflow.profile.isEmpty { parts.append("Writer · " + workflow.profile) }
             if let writer = workflow.writerChoice { parts.append("Agent · " + writer.summary) }
@@ -841,7 +847,6 @@ private struct TicketDraft: Equatable {
             }
         }
         if !dependency.isEmpty { parts.append("Dependency · " + dependency) }
-        if !reference.isEmpty { parts.append("Integrated commit or branch · " + reference) }
         return parts.filter { !$0.isEmpty }.joined(separator: "\n\n")
     }
 
@@ -849,6 +854,7 @@ private struct TicketDraft: Equatable {
     // turn these references into a workflow or permission.
     var localFields: J {
         var fields: J = ["edit": .string(edit.key)]
+        if edit == .create && !startingBranch.isEmpty { fields["startingBranch"] = .string(startingBranch) }
         if edit == .create || edit == .fields {
             fields["title"] = .string(title)
             fields["description"] = .string(description)
@@ -868,13 +874,7 @@ private struct TicketDraft: Equatable {
         if !roles.isEmpty { fields["roles"] = .object(roles.mapValues(\.config)) }
         if !teamPreset.isNull { fields["teamPreset"] = teamPreset }
         if !ledgerReference.isNull { fields["ledgerReference"] = ledgerReference }
-        switch edit {
-        case .addDependency: fields["dependency"] = .string(dependency)
-        case .integration:
-            fields["dependency"] = .string(dependency)
-            fields["reference"] = .string(reference)
-        default: break
-        }
+        if edit == .addDependency { fields["dependency"] = .string(dependency) }
         return fields
     }
 
@@ -882,6 +882,7 @@ private struct TicketDraft: Equatable {
         guard scope.current, scope.project.id == form.scope.projectID, scope.task.id == form.scope.taskID,
               let edit = TicketEdit(fields: fields, taskID: scope.task.id) else { return nil }
         self.init(edit, scope: scope, form: form)
+        if edit == .create { startingBranch = fields["startingBranch"].text }
         if edit == .create || edit == .fields {
             guard let priority = fields["priority"].number else { return nil }
             self.priority = priority
@@ -914,7 +915,6 @@ private struct TicketDraft: Equatable {
             roles = fields["roles"].fields.mapValues(TicketRole.init)
         }
         if edit == .addDependency { dependency = fields["dependency"].text }
-        if case .integration = edit { reference = fields["reference"].text }
         guard localFields == fields else { return nil }
     }
 
@@ -943,6 +943,9 @@ private struct TicketDraft: Equatable {
               task["lifecycle"] == scope.task["lifecycle"], task["active_attempt"]["id"] == scope.task["active_attempt"]["id"],
               task["workflow"]["selection_revision"] == scope.task["workflow"]["selection_revision"] else {
             return "The selection changed. Choose Finish later, then check the current task."
+        }
+        if edit == .create && !workflow.main && !J.string(startingBranch).validStartingBranch {
+            return "Choose an available starting branch."
         }
         switch edit {
         case .create, .fields:
@@ -988,11 +991,6 @@ private struct TicketDraft: Equatable {
             if !scope.task.editable || !candidates(scope.visibleTasks).contains(where: { $0.id == dependency }) {
                 return "Choose a task in this project that this one must wait for."
             }
-        case .integration:
-            guard scope.task.editable, scope.task["dependencies"].items.contains(where: {
-                $0["task_id"].text == dependency && $0["verified_at"].isNull
-            }) else { return "The dependency changed. Reopen the task." }
-            if reference.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return "Enter the integrated commit or branch." }
         }
         return nil
     }
@@ -1038,6 +1036,7 @@ private struct TicketDraft: Equatable {
             var command = fields
             command["kind"] = "create_task"
             command["project_id"] = .string(project.id)
+            if !workflow.main { command["starting_branch"] = .string(startingBranch) }
             let effect: String
             if preparing || queue {
                 effect = queuePaused
@@ -1055,6 +1054,9 @@ private struct TicketDraft: Equatable {
                 if workflow.main { detail += " You’ll also review access to the original folder." }
             }
             detail += "\n\n" + workflow.summary(execution)
+            if !workflow.main {
+                detail += "\nStarting branch · " + startingBranch + "\n" + localReviewNotice
+            }
             if !workflow.single {
                 detail += teamSummary
                 if queue || preparing { detail += "\n\n" + tripReviewTerms }
@@ -1085,9 +1087,6 @@ private struct TicketDraft: Equatable {
         case .addDependency:
             let command = task.taskCommand("add_dependency", ["depends_on_task_id": .string(dependency)])
             return TicketRequest(command, edit.saveLabel, "Wait for the accepted changes from \(name) to be integrated.")
-        case .integration:
-            let command = task.taskCommand("record_integration", ["depends_on_task_id": .string(dependency), "git_ref": .string(reference)])
-            return TicketRequest(command, edit.saveLabel, "Verify the accepted changes from \(name) at \(reference).")
         }
     }
 }
@@ -1311,7 +1310,10 @@ struct TicketsView: View {
                   model.canTypeInTicket, model.confirmation == nil, !model.readOnly,
                   updated.form.scope.projectID == model.projectID, updated.form.scope.taskID == model.taskID,
                   updated.form.scope.identity == model.identity, status != .stale, status != .uncertain else { return }
+            let inherited = status == .unsaved && editor?.startingBranch == "" && !updated.startingBranch.isEmpty &&
+                updated.title.isEmpty && updated.description.isEmpty && updated.criteria.isEmpty
             editor = updated
+            if inherited { return }
             model.saveForm(updated.form, fields: updated.localFields)
         })
     }
@@ -1729,13 +1731,16 @@ private struct TicketDraftRow: View {
             }
             StudioDisclosure("Saved text and settings") {
                 VStack(alignment: .leading, spacing: 6) {
-                    ForEach(["title", "description", "criteria", "dependency", "reference", "configuration", "profile"], id: \.self) { key in
+                    ForEach(["title", "description", "criteria", "dependency", "configuration", "profile"], id: \.self) { key in
                         if !fields[key].text.isEmpty {
                             Text(key == "criteria" ? "Expected results" : ticketLabel(key)).bold()
                             Text(verbatim: fields[key].text)
                         }
                     }
                     if let priority = fields["priority"].number { Text("Priority · " + priorityLabel(priority)) }
+                    if !fields["main"].flag && fields["startingBranch"].present {
+                        Text(verbatim: "Starting branch · " + fields["startingBranch"].text)
+                    }
                     if fields["single"].flag && !fields["writerChoice"].isNull {
                         Text(verbatim: "Agent · " + TicketRole(fields["writerChoice"]).summary)
                     }
@@ -1769,6 +1774,7 @@ private struct TicketEditor: View {
     // This choice belongs to this open editor only, never to a saved draft or preset.
     @State private var fullAccess = false
     @State private var folderSummary = ""
+    @State private var branches = LocalBranches()
     @State private var copied = false
 
     private var model: DesktopModel { scope.model }
@@ -1788,6 +1794,10 @@ private struct TicketEditor: View {
         }
         if (draft.edit == .create || draft.edit == .workflow), draft.workflow.main,
            let reason = originalFolderIssue { return reason }
+        if draft.edit == .create && !draft.workflow.main &&
+            !branches.offers(draft.startingBranch, project: draft.project, model: model) {
+            return "Choose a verified starting branch or finish later."
+        }
         return draft.issue(scope)
     }
 
@@ -1878,6 +1888,10 @@ private struct TicketEditor: View {
                 newTask.studioCard()
                 taskOptions.studioCard()
             }
+            if !draft.workflow.main {
+                StartingBranchPicker(model: model, project: draft.project, choices: $branches,
+                                     name: $draft.startingBranch, inheritDefault: true).studioCard()
+            }
         } else if draft.edit == .fields {
             if width >= 820 {
                 HStack(alignment: .top, spacing: 20) {
@@ -1890,6 +1904,19 @@ private struct TicketEditor: View {
             }
         } else {
             VStack(alignment: .leading, spacing: studio.gap) { otherEdits }.studioCard()
+        }
+        if draft.edit == .fields || draft.edit == .workflow {
+            if draft.workflow.main {
+                Text("Original folder uses your actual checkout. No starting branch override applies.")
+            } else {
+                let plan = model.state.workspacePlan(for: draft.task)
+                if !plan.isNull { Text(verbatim: plan.workspaceRunSummary).textSelection(.enabled) }
+                if draft.task.mainCheckout {
+                    Text("Save the switch to a separate workspace, then review the starting branch in Details → Workspace setup before queueing.")
+                } else {
+                    Text("Save your edits or discard the local draft if you have no changes. Then open Workspace setup in Details or Workflow to review or change the starting branch.")
+                }
+            }
         }
     }
 
@@ -1914,10 +1941,6 @@ private struct TicketEditor: View {
                     Text(verbatim: $0.ticketName).tag($0.id)
                 }
             }
-        case .integration(let id):
-            Text(verbatim: "Dependency · " + id)
-            TextField("Integrated commit or branch", text: $draft.reference)
-            Text("The service checks that the accepted changes are in this project’s history.")
         case .create, .fields: EmptyView()
         }
     }
@@ -1930,6 +1953,9 @@ private struct TicketEditor: View {
             (!fullAccess || fullAccessIssue == nil)
         let blocked = locked || issue != nil || status == .failed || status == .unsaved
         if !blank { DesktopFormNotice(model: model, form: draft.form) }
+        if creating && !draft.workflow.main && !draft.startingBranch.isEmpty {
+            Text(verbatim: "Starting branch · " + draft.startingBranch).font(.callout).textSelection(.enabled)
+        }
         if !locked && creating && model.preparation != nil {
             Text("You can save a draft. Finish or stop the current checks before queueing it.")
                 .fixedSize(horizontal: false, vertical: true)
@@ -2243,7 +2269,10 @@ private struct TicketEditor: View {
                 Text("This task waits for other tasks to finish. To run another task alongside it, choose Separate workspace and allow parallel work on that task.")
                 if !folderSummary.isEmpty { Text(verbatim: folderSummary).font(.caption) }
             } else {
-                Text("AgentPane creates a workspace from commit \(project["base_revision"].text.prefix(10)). Local edits stay in the original folder.")
+                Text("AgentPane checks the latest local commit on the reviewed branch when it reserves a workspace. Local edits stay in the original folder.")
+                if draft.edit == .create {
+                    Text("Choose Save for later to select optional files and the setup script in Workspace setup before queueing.")
+                }
             }
             if draft.workflow.allowParallel {
                 Label("May run in parallel when capacity is available. " + automatic, systemImage: "square.stack")
@@ -2368,7 +2397,8 @@ private struct TicketEditor: View {
                                     queue: queue && !preparing, preparing: preparing && !reviewAccess)
         current.submit(request, form: value.form, saveForAccessReview: reviewAccess) { result in
             if preparing || (queue && result["state"] == "profile_pending") {
-                model.prepareCreatedTask(result["entity_id"].text, selection: value.workflow.selection, fullAccess: reviewAccess)
+                model.prepareCreatedTask(result, selection: value.workflow.selection,
+                                         startingBranch: request.command.fields["starting_branch"], fullAccess: reviewAccess)
             }
             finish(result)
         }
@@ -2608,6 +2638,7 @@ private struct TicketDetail: View {
         } else if items.isEmpty && !model.state.endBlocksWork(task) && !task.editable && !task.finished && task["attention"] != "none" {
             Button("Review next steps in Decisions") { scope.open(.decisions) }.desktopAction(.navigation)
         }
+        WorkspacePlanSummary(model: model, task: task)
         if !task.finished && !model.state.endBlocksWork(task) {
             TicketCheckout(scope: scope, tab: $tab, edit: edit)
         }
@@ -2727,6 +2758,7 @@ private struct TicketDetail: View {
                     Button("Change workflow or workspace") { edit(.workflow) }.disabled(scope.execution.isNull)
                 }
             }
+            WorkspacePlanSummary(model: model, task: task)
             if !workflow["admission_reason"].text.isEmpty {
                 StudioDisclosure("Workflow details") {
                     Text(verbatim: workflow["admission_reason"].text).textSelection(.enabled)
@@ -2759,14 +2791,17 @@ private struct TicketDetail: View {
             if let other, let end, end.hasIntent {
                 EndedDependency(model: model, task: task, source: other, end: end)
             } else if row["verified_at"].isNull {
-                Text("Waiting for the accepted changes to appear in this project.")
+                if let other, let reason = model.state.dependencyWait(for: task, source: other) {
+                    Text(verbatim: reason)
+                } else {
+                    Text("Check the source task’s review history. This dependency has not been verified.")
+                }
             } else {
                 Text(verbatim: "Verified · \(row["integration_ref"].text) · \(row["verified_at"].localTime)").textSelection(.enabled)
             }
             if let other, task.editable, !id.isEmpty, !model.state.endBlocksWork(other), !model.state.endBlocksWork(task),
                other["lifecycle"] != "cancelled" || end != nil {
                 HStack {
-                    if row["verified_at"].isNull { Button("Record integration") { edit(.integration(id)) } }
                     Button("Remove dependency…") {
                         let command = task.taskCommand("remove_dependency", ["depends_on_task_id": .string(id)])
                         scope.submit(TicketRequest(command, "Remove dependency", "Allow this task to proceed without waiting for \(name)."))
@@ -2839,6 +2874,7 @@ private struct TicketCheckout: View {
 
     private var canPrepare: Bool {
         !task.mainCheckout && scope.queueState.canPrepare && scope.model.pending == nil &&
+            scope.model.state.workspaceRunIssue(for: task) == nil &&
             scope.model.taskQueueEditIssue == nil &&
             task.savedTaskIssue(in: scope.model.state, project: scope.project) == nil &&
             scope.model.state.startRequest(for: task.id).isNull && !task["task_access"]["state"].oneOf("active", "blocked")
@@ -2862,7 +2898,8 @@ private struct TicketCheckout: View {
             lines.append(tripReviewTerms)
         }
         lines.append("Project · " + scope.project["repository_path"].text)
-        lines.append("Starting point · " + scope.project["base_revision"].text)
+        lines.append(scope.model.state.workspacePlan(for: task).workspaceRunSummary)
+        lines.append("AgentPane checks the latest local commit on this branch at reservation.")
         lines.append("Access · Usual prompts. Start does not grant Full access.")
         lines.append("Start requests only this task. It can use provider credits as soon as checks pass and a slot opens.")
         let local = task.single
@@ -2999,6 +3036,14 @@ private struct TicketCheckout: View {
         } else if let issue = scope.model.taskQueueEditIssue {
             Text(verbatim: issue)
             Button("Drafts on this Mac") { scope.model.openLocalDrafts(scope.project, revision: scope.revision.text) }
+        } else if let issue = scope.model.state.workspaceRunIssue(for: task) {
+            Text(verbatim: issue)
+            if scope.model.state.canReviewWorkspace(task) {
+                let origin = scope.model.binding
+                Button("Review workspace setup…") { scope.model.openWorkspaceSetup(task, origin: origin) }
+            } else {
+                Button("Refresh task") { scope.model.refresh() }
+            }
         } else if !task.mainCheckout && issue == nil {
             startControls(active)
             if state.needsPreparation {
@@ -3047,7 +3092,8 @@ private struct TicketCheckout: View {
             return
         }
         let command = task.taskCommand("control", ["action": "run_next"])
-        let detail = "Create a separate workspace. Prepare only this task, then pause. The queue stays in Manual. Choose Continue in Decisions to run the agent and use provider quota."
+        let detail = scope.model.state.workspacePlan(for: task).workspaceRunSummary +
+            "\nCreate a separate workspace and run any approved setup, then pause. The queue stays in Manual. Choose Continue in Decisions to run the agent and use provider quota."
         scope.submit(TicketRequest(command, prepareLabel, detail))
     }
 

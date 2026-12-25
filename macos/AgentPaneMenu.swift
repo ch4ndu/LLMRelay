@@ -138,7 +138,7 @@ private final class CommandRunner: Sendable {
                         guard !cancellation.isCancelled else { throw CancellationError() }
                         let request = try JSONDecoder().decode(J.self, from: input)
                         let data: Data
-                        // Chat cursors and attachment bindings belong to the app's process identity.
+                        // Cursors and attachment bindings belong to the app's process identity.
                         if request["path"].oneOf("/api/chat/read", "/api/chat/terminal") {
                             data = try TerminalSocket.chatDesktop(request, root: root, identity: identity,
                                                                   cancellation: cancellation, deadline: deadline)

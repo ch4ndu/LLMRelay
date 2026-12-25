@@ -1457,15 +1457,17 @@ mod tests {
         db.execute_batch(
             "CREATE TABLE sessions(id TEXT,role_generation_id TEXT,transcript_epoch TEXT,
             provider TEXT,executable_version TEXT,capability_identity_json TEXT,
-            capability_key TEXT,validation_cell TEXT,setup_permit_id TEXT,first_use_id TEXT);
+            capability_key TEXT,validation_cell TEXT,setup_permit_id TEXT,first_use_id TEXT,
+            launch_config_json TEXT NOT NULL);
             CREATE TABLE capabilities(config_hash TEXT,provider TEXT,executable_version TEXT,
                 role TEXT,mode TEXT,status TEXT);
             CREATE TABLE role_generations(id TEXT,provider TEXT,role TEXT);
             INSERT INTO role_generations VALUES ('g','claude','single_agent');",
         )?;
+        let launch = json!({"supervised_git": crate::providers::supervised_key(&())?}).to_string();
         db.execute(
-            "INSERT INTO sessions VALUES ('s','g','epoch','claude',?1,NULL,'writer',NULL,NULL,NULL)",
-            [INSTALLED],
+            "INSERT INTO sessions VALUES ('s','g','epoch','claude',?1,NULL,'writer',NULL,NULL,NULL,?2)",
+            rusqlite::params![INSTALLED, launch],
         )?;
         let current = || {
             crate::providers::require_session_profile(&db, &bundles, "s", "epoch", Provider::Claude)
@@ -1503,6 +1505,14 @@ mod tests {
             "UPDATE sessions SET capability_identity_json=?1",
             [serde_json::to_string(&frozen)?],
         )?;
+        for invalid in [json!({}), json!({"supervised_git":"stale"})] {
+            db.execute(
+                "UPDATE sessions SET launch_config_json=?1",
+                [invalid.to_string()],
+            )?;
+            assert!(current().is_err());
+        }
+        db.execute("UPDATE sessions SET launch_config_json=?1", [launch])?;
         assert_eq!(current()?, PROFILE);
         let recorded = serde_json::to_value(&frozen)?;
         crate::providers::require_recorded_profile(&bundles, &recorded)?;

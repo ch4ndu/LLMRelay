@@ -488,6 +488,7 @@ fn check_sign_in(executable: &Path, version: &str) -> anyhow::Result<SignIn> {
         let mut command = Command::new(executable);
         command
             .env_clear()
+            .envs(super::SUPERVISED_GIT_ENV)
             .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
             .env("HOME", home)
             .env("PATH", inspection_path()?)
@@ -653,11 +654,16 @@ pub(crate) fn reserve_conversation(
     executable: &Path,
     workspace: &Path,
     scratch: &Path,
+    git_denials: &str,
 ) -> anyhow::Result<String> {
     use anyhow::Context;
-    let mut command = Command::new(executable);
+    let mut command = Command::new("/usr/bin/sandbox-exec");
     command
+        .arg("-p")
+        .arg(format!("(version 1)\n(allow default)\n{git_denials}"))
+        .arg(executable)
         .env_clear()
+        .envs(super::SUPERVISED_GIT_ENV)
         .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
         .env(
             "HOME",

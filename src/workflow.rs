@@ -13,7 +13,7 @@ use crate::domain::{
 use crate::ledger::{LessonBinding, LessonFile, LessonTarget};
 use crate::store::{json_hash, ObservationKind, OpenObservation, Store};
 use crate::supervisor::GRACEFUL_STOP_SECONDS;
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{anyhow, bail, ensure, Context, Result};
 use chrono::Utc;
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use sha2::{Digest, Sha256};
@@ -622,7 +622,7 @@ pub(crate) fn ordinary_control_policy(
     if archived
         || lifecycle == "ending"
         || (lifecycle == "ready"
-            && (task_access::queue_authorized_in(connection, task_id)?.is_some()
+            && (task_access::has_grant(connection, task_id)?
                 || start::pending(connection, task_id)?))
     {
         return Ok(Vec::new());
@@ -2196,8 +2196,8 @@ pub(crate) fn execute_authorized(
     command: &HumanCommand,
 ) -> Result<OperationResult> {
     app.store.require_execution_unheld("task access")?;
-    let mut connection = app.store.lock()?;
-    let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let mut connection = app.store.admission_connection()?;
+    let tx = connection.transaction()?;
     let grant = task_access::grant_id_in(&tx, attempt)?
         .context("Task access changed. Refresh the task.")?;
     let op = command.operation_id();
@@ -2276,6 +2276,100 @@ pub(crate) fn execute_in(
     runtime: Option<&crate::trip::CapabilityRuntime>,
     artifacts: Option<&std::path::Path>,
 ) -> Result<OperationResult> {
+    let deferred = human_admission(command);
+    execute_human_once(store, command, runtime, artifacts, deferred).or_else(|error| {
+        if !deferred {
+            return Err(error);
+        }
+        contended_receipt(
+            store,
+            command.operation_id(),
+            "human_command",
+            command,
+            error,
+        )
+    })
+}
+
+fn contended_receipt(
+    store: &Store,
+    operation_id: &str,
+    kind: &str,
+    command: &impl serde::Serialize,
+    error: anyhow::Error,
+) -> Result<OperationResult> {
+    if error
+        .downcast_ref::<rusqlite::Error>()
+        .and_then(|e| e.sqlite_error_code())
+        != Some(rusqlite::ErrorCode::DatabaseBusy)
+    {
+        return Err(error);
+    }
+    let hash = json_hash(command)?;
+    // The stale transaction has dropped. Wait at most the Store busy timeout for
+    // the current writer, then read its receipt without replaying the command.
+    let mut db = store.admission_connection()?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let receipt = Store::operation_receipt_in(&tx, operation_id, "human_control", kind, &hash)?;
+    tx.rollback()?;
+    match receipt {
+        Some(value) => Ok(serde_json::from_value(value)?),
+        None => Err(error),
+    }
+}
+
+fn rework_parent_receipt(
+    store: &Store,
+    attempt: &str,
+    operation_id: &str,
+    kind: &str,
+    hash: &str,
+) -> Result<Option<OperationResult>> {
+    let Err(error) = crate::delivery::round::live(store, attempt) else {
+        return Ok(None);
+    };
+    // A duplicate can observe the parent after the winner transferred its branch.
+    match store.operation_receipt(operation_id, "human_control", kind, hash)? {
+        Some(result) => Ok(Some(serde_json::from_value(result)?)),
+        None => Err(error),
+    }
+}
+
+fn human_admission(command: &HumanCommand) -> bool {
+    matches!(
+        command,
+        HumanCommand::SetStartingBranch { .. }
+            | HumanCommand::SetDeliveryRepository { .. }
+            | HumanCommand::ApproveWorkspaceSetup { .. }
+            | HumanCommand::StartTask { .. }
+            | HumanCommand::MakeReady { .. }
+            | HumanCommand::AuthorizeTaskAccess { .. }
+            | HumanCommand::CreateTask { .. }
+            | HumanCommand::RecordIntegration { .. }
+            | HumanCommand::Progression { .. }
+            | HumanCommand::ReplaceReviewer { .. }
+            | HumanCommand::RequestPlanChanges { .. }
+            | HumanCommand::ApprovePlan { .. }
+            | HumanCommand::ReviewVerdict { .. }
+            | HumanCommand::ApplyTransition { .. }
+            | HumanCommand::ReplanMissingChecks { .. }
+            | HumanCommand::ReplanAfterTerminalReview { .. }
+            | HumanCommand::HumanReview { .. }
+            | HumanCommand::AddProject { .. }
+            | HumanCommand::RegisterProject { .. }
+            | HumanCommand::RelinkProject { .. }
+            | HumanCommand::UpsertTaskRecipe { .. }
+            | HumanCommand::UpsertSingleAgentRecipe { .. }
+    ) || matches!(command, HumanCommand::Control {action, ..} if action == "continue")
+}
+
+fn execute_human_once(
+    store: &Store,
+    command: &HumanCommand,
+    runtime: Option<&crate::trip::CapabilityRuntime>,
+    artifacts: Option<&std::path::Path>,
+    deferred: bool,
+) -> Result<OperationResult> {
     if matches!(command, HumanCommand::StopFailedSession { .. }) {
         bail!("failed-session stop requires the application runtime authority")
     }
@@ -2285,6 +2379,8 @@ pub(crate) fn execute_in(
         bail!("operation_id is required")
     }
     if let HumanCommand::StartTask { task_id, .. }
+    | HumanCommand::ApproveWorkspaceSetup { task_id, .. }
+    | HumanCommand::ResumeReviewCommit { task_id, .. }
     | HumanCommand::WithdrawStart { task_id, .. }
     | HumanCommand::EndTask { task_id, .. }
     | HumanCommand::RetryEndTask { task_id, .. }
@@ -2315,6 +2411,8 @@ pub(crate) fn execute_in(
     if matches!(
         command,
         HumanCommand::AddProject { .. }
+            | HumanCommand::ApproveWorkspaceSetup { .. }
+            | HumanCommand::SetStartingBranch { .. }
             | HumanCommand::RegisterProject { .. }
             | HumanCommand::RelinkProject { .. }
     ) {
@@ -2339,6 +2437,44 @@ pub(crate) fn execute_in(
     }
     if matches!(command, HumanCommand::RequestPlanChanges { .. }) {
         store.require_execution_unheld("plan revision")?;
+    }
+    if let HumanCommand::HumanReview {
+        attempt_id,
+        decision,
+        ..
+    } = command
+    {
+        if decision == "accept" {
+            crate::delivery::round::live(store, attempt_id)?;
+        } else if decision == "request_changes" {
+            if let Some(result) = rework_parent_receipt(
+                store,
+                attempt_id,
+                operation_id,
+                "human_command",
+                &request_hash,
+            )? {
+                return Ok(result);
+            }
+        }
+    }
+    if let HumanCommand::ReplaceReviewer { attempt_id, .. } = command {
+        crate::delivery::round::live(store, attempt_id)?;
+    }
+    if let HumanCommand::ResumeReviewCommit {
+        task_id,
+        expected_version,
+        preview,
+        ..
+    } = command
+    {
+        crate::delivery::round::require_retry(
+            store,
+            artifacts.context("Use the local service to resume review.")?,
+            task_id,
+            *expected_version,
+            preview,
+        )?;
     }
     let (prepared_lesson, checked_checkout) = match command {
         HumanCommand::HumanReview {
@@ -2492,27 +2628,37 @@ pub(crate) fn execute_in(
         }
         _ => None,
     };
-    let mut connection = store.lock()?;
-    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let repository_choices = if let HumanCommand::SetDeliveryRepository { project_id, .. } = command
+    {
+        let reader = store.independent_reader()?;
+        let db = reader.lock()?;
+        Some(crate::delivery::repositories(&db, project_id)?)
+    } else {
+        None
+    };
+    let mut admission;
+    let mut connection;
+    let transaction = if deferred {
+        admission = store.admission_connection()?;
+        admission.transaction()?
+    } else {
+        connection = store.lock()?;
+        connection.transaction_with_behavior(TransactionBehavior::Immediate)?
+    };
     if let Some(verified) = recovery_evidence.as_ref() {
         revalidate_admission_proofs(&transaction, verified)?;
     }
     if let Some(verified) = session_quiescence.as_ref() {
         revalidate_admission_proofs(&transaction, &verified["verification"])?;
     }
-    if let Some((stored_hash, result)) = transaction
-        .query_row(
-            "SELECT request_hash, result_json FROM operation_receipts
-         WHERE operation_id=?1 AND actor_key='human_control' AND operation_kind='human_command'",
-            params![operation_id],
-            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
-        )
-        .optional()?
-    {
-        if stored_hash != request_hash {
-            bail!("operation ID was already used with different input")
-        }
-        return Ok(serde_json::from_str(&result)?);
+    if let Some(result) = Store::operation_receipt_in(
+        &transaction,
+        operation_id,
+        "human_control",
+        "human_command",
+        &request_hash,
+    )? {
+        return Ok(serde_json::from_value(result)?);
     }
     let now = Utc::now().to_rfc3339();
     let mut publication = None;
@@ -2720,12 +2866,14 @@ pub(crate) fn execute_in(
             } else {
                 crate::workspace::inspect(path)?
             };
+            let registration = crate::workspace::branch::registration_input(&repository)?;
             let id = uuid::Uuid::new_v4().to_string();
             transaction.execute(
                 "INSERT INTO projects(id,display_name,repository_path,repository_identity,base_revision,queue_paused,created_at,updated_at,version,settings_json)
                  VALUES(?1,?2,?3,?4,?5,1,?6,?6,1,'{}')",
                 params![id, display_name.trim(), repository.root.to_string_lossy(), repository.identity, repository.head, now],
             ).map_err(|error| anyhow!("add project failed; repository may already be registered: {error}"))?;
+            crate::workspace::branch::register(&transaction, &id, registration)?;
             crate::trip::register_project_state(&transaction, &id, &now)?;
             result(operation_id, "project", id, Some(1), "created")
         }
@@ -2754,8 +2902,10 @@ pub(crate) fn execute_in(
                 }
                 crate::workspace::require_no_gitlinks(&repository.root, &[&repository.head])?;
             }
+            let registration = crate::workspace::branch::registration_input(&repository)?;
             transaction.execute("UPDATE projects SET repository_path=?1,base_revision=?2,version=version+1,updated_at=?3 WHERE id=?4",
                 params![repository.root.to_string_lossy(), repository.head, now, project_id])?;
+            crate::workspace::branch::register(&transaction, project_id, registration)?;
             result(
                 operation_id,
                 "project",
@@ -2764,7 +2914,53 @@ pub(crate) fn execute_in(
                 "relinked",
             )
         }
+        HumanCommand::SetDeliveryRepository {
+            project_id,
+            expected_version,
+            repository,
+            ..
+        } => {
+            ensure!(
+                !operation_id.is_empty() && operation_id.len() <= 128,
+                "Choose a valid operation ID."
+            );
+            let version = crate::delivery::select(
+                &transaction,
+                project_id,
+                *expected_version,
+                repository,
+                repository_choices.context("Refresh repository choices.")?,
+            )?;
+            let mut saved = result(
+                operation_id,
+                "delivery_repository",
+                project_id.clone(),
+                Some(version),
+                "saved",
+            );
+            saved.detail = serde_json::json!({"repository":repository});
+            saved
+        }
+        HumanCommand::SetStartingBranch {
+            project_id,
+            expected_version,
+            branch,
+            ..
+        } => {
+            ensure!(operation_id.len() <= 128, "Choose a valid operation ID.");
+            crate::workspace::branch::set(&transaction, project_id, *expected_version, branch)?;
+            let mut saved = result(
+                operation_id,
+                "starting_branch",
+                project_id.clone(),
+                Some(*expected_version + 1),
+                "saved",
+            );
+            saved.detail = serde_json::json!({"branch":branch});
+            saved
+        }
         HumanCommand::CreateTask {
+            starting_branch,
             project_id,
             title,
             description,
@@ -2794,8 +2990,36 @@ pub(crate) fn execute_in(
             )?;
             let lifecycle = if *ready { "ready" } else { "backlog" };
             let defaults: serde_json::Value = serde_json::from_str(&project_settings)?;
-            let id = insert_task_rows(
+            let choice = crate::workspace::branch::draft_choice(
                 &transaction,
+                project_id,
+                starting_branch.as_deref(),
+            );
+            let id = new_task_id();
+            let inspection = match &choice {
+                Ok(selected)
+                    if *ready
+                        && crate::trip::baseline_problem(
+                            &transaction,
+                            project_id,
+                            false,
+                            Some(&selected.0),
+                        )?
+                        .is_none() =>
+                {
+                    crate::workspace::reservation::inspect_new_trip(
+                        &transaction,
+                        &id,
+                        project_id,
+                        selected,
+                    )
+                    .ok()
+                }
+                _ => None,
+            };
+            let id = insert_task_with_id(
+                &transaction,
+                id,
                 project_id,
                 title,
                 description,
@@ -2807,13 +3031,15 @@ pub(crate) fn execute_in(
                 &now,
             )?;
             project_setup::pin_default_trip(&transaction, &id, &now)?;
+            crate::workspace::branch::bind(&transaction, &id, starting_branch.as_deref(), choice)?;
             if *ready {
                 project_setup::require_trip_choice(&transaction, project_id, &id)?;
             }
             // A task that could not start from the project's registered commit
             // is kept as a draft whose Ready decision explains why.
             let baseline_problem = *ready
-                && crate::trip::start_baseline_problem(&transaction, project_id, true)?.is_some();
+                && !inspection
+                    .is_some_and(|review| review.queue_new_trip(&transaction, &id).is_ok());
             let mut missing_role = None;
             let state = if baseline_problem {
                 transaction.execute(
@@ -2841,6 +3067,9 @@ pub(crate) fn execute_in(
                 lifecycle
             };
             let mut created = result(operation_id, "task", id, Some(1), state);
+            if let Some(branch) = starting_branch {
+                created.detail["starting_branch"] = branch.clone().into();
+            }
             if let Some(role) = missing_role {
                 created.detail["missing_role"] = role.into();
             }
@@ -3045,6 +3274,68 @@ pub(crate) fn execute_in(
         HumanCommand::EndTask { .. } | HumanCommand::RetryEndTask { .. } => {
             end::request(&transaction, command, &now)?
         }
+        HumanCommand::ResumeReviewCommit {
+            task_id,
+            expected_version,
+            action,
+            preview,
+            ..
+        } => {
+            crate::delivery::round::authorize(
+                &transaction,
+                task_id,
+                *expected_version,
+                preview,
+                action,
+                operation_id,
+            )?;
+            let mut recorded = result(
+                operation_id,
+                "task",
+                task_id.clone(),
+                None,
+                "review_commit_recorded",
+            );
+            recorded.detail = serde_json::json!({"preview":preview,"action":action});
+            recorded
+        }
+        HumanCommand::ApproveWorkspaceSetup {
+            operation_id,
+            allow_commit_hooks,
+            starting_branch,
+            task_id,
+            expected_version,
+            review_key,
+            files,
+            commands,
+        } => {
+            let detail = crate::workspace::reservation::approve(
+                &transaction,
+                task_id,
+                *expected_version,
+                review_key,
+                files,
+                commands,
+                starting_branch.as_deref(),
+                *allow_commit_hooks,
+            )?;
+            end::invalidate_queue(&transaction, task_id, &now)?;
+            bump_task(&transaction, task_id, *expected_version, &now)?;
+            crate::knowledge::advance_task_knowledge_version_in(
+                &transaction,
+                task_id,
+                *expected_version,
+            )?;
+            let mut reviewed = result(
+                operation_id,
+                "task",
+                task_id.clone(),
+                Some(expected_version + 1),
+                "workspace_setup_reviewed",
+            );
+            reviewed.detail = detail;
+            reviewed
+        }
         HumanCommand::WithdrawStart {
             task_id,
             expected_version,
@@ -3113,11 +3404,6 @@ pub(crate) fn execute_in(
             };
             let single =
                 task_family(&transaction, task_id)? == crate::domain::WorkflowFamily::SingleAgent;
-            let branch = if single || starting {
-                start::reviewed_branch(&transaction, &project_id)?
-            } else {
-                None
-            };
             if single {
                 validate_ready_scope(&transaction, task_id)?;
                 if was_ready {
@@ -3131,17 +3417,10 @@ pub(crate) fn execute_in(
                 )? {
                     bail!("{problem}")
                 }
-                admit_single_agent_ready(
-                    &transaction,
-                    &store.compatibility_bundles,
-                    task_id,
-                    expected_version + 1,
-                    &now,
-                )?;
             } else {
                 crate::trip::require_project_ready(&transaction, &project_id)?;
                 if let Some(problem) =
-                    crate::trip::start_baseline_problem(&transaction, &project_id, true)?
+                    crate::trip::task_baseline_problem(&transaction, &project_id, task_id, true)?
                 {
                     bail!("{problem}")
                 }
@@ -3166,6 +3445,31 @@ pub(crate) fn execute_in(
                     crate::trip::require_task_profiles_activated(&transaction, task_id, runtime)?;
                 }
             }
+            let queue = crate::workspace::reservation::prepare_queue(&transaction, task_id)?;
+            let access = if starting || matches!(command, HumanCommand::AuthorizeTaskAccess { .. })
+            {
+                Some(task_access::Scope::reviewed(
+                    &transaction,
+                    task_id,
+                    expected_version + 1,
+                    starting,
+                    queue.as_ref(),
+                )?)
+            } else {
+                None
+            };
+            if single {
+                admit_single_agent_ready(
+                    &transaction,
+                    &store.compatibility_bundles,
+                    task_id,
+                    expected_version + 1,
+                    &now,
+                )?;
+            }
+            let branch = queue
+                .map(|q| q.persist(&transaction, task_id))
+                .transpose()?;
             let changed = transaction.execute(
                 "UPDATE tasks SET lifecycle='ready',ready_at=CASE WHEN lifecycle='ready' THEN ready_at ELSE ?1 END,
                      attention='none',version=version+1,updated_at=?1
@@ -3191,6 +3495,7 @@ pub(crate) fn execute_in(
             if starting {
                 start::record(
                     &transaction,
+                    access.context("Review the task before starting.")?,
                     task_id,
                     expected_version + 1,
                     operation_id,
@@ -3202,6 +3507,7 @@ pub(crate) fn execute_in(
                 task_access::authorize_in(
                     &transaction,
                     store,
+                    access.context("Review task access again.")?,
                     task_id,
                     expected_version + 1,
                     operation_id,
@@ -3487,21 +3793,50 @@ pub(crate) fn execute_in(
                 *expected_version,
                 &["backlog", "ready"],
             )?;
-            let (repository_path, manifest_json) = transaction.query_row(
-                "SELECT p.repository_path,s.manifest_json FROM tasks t JOIN projects p ON p.id=t.project_id
+            let (repository_path, manifest_json, snapshot) = transaction.query_row(
+                "SELECT p.repository_path,s.manifest_json,s.id FROM tasks t JOIN projects p ON p.id=t.project_id
                  JOIN task_dependencies d ON d.task_id=t.id AND d.depends_on_task_id=?2
                  JOIN attempts a ON a.task_id=d.depends_on_task_id JOIN snapshots s ON s.id=a.accepted_snapshot_id
                  WHERE t.id=?1 ORDER BY a.created_at DESC LIMIT 1",
-                params![task_id, depends_on_task_id], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+                params![task_id, depends_on_task_id], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?,row.get::<_,String>(2)?)),
             ).optional()?.ok_or_else(|| anyhow!("dependency has no accepted snapshot"))?;
-            let repository = crate::workspace::inspect(std::path::Path::new(&repository_path))?;
+            let mut repository =
+                crate::workspace::inspect_for_registration(std::path::Path::new(&repository_path))?;
+            if crate::workspace::reservation::ordinary(&transaction, task_id)? {
+                repository.head = crate::workspace::branch::selected(
+                    &transaction,
+                    task_id,
+                    &repository,
+                    None,
+                    false,
+                )?
+                .1;
+            }
             let commit = crate::workspace::resolve_commit(&repository, git_ref)?;
             if !crate::workspace::is_ancestor(&repository, &commit, &repository.head)? {
-                bail!("integration commit is not reachable from the repository's current HEAD")
+                bail!("integration commit is not reachable from the task's starting branch")
             }
             let manifest: crate::snapshot::SnapshotManifest = serde_json::from_str(&manifest_json)?;
-            let changed = crate::snapshot::verify_integration(&repository, &manifest, &commit)?;
             let manifest_hash = json_hash(&manifest)?;
+            let changed = match crate::delivery::dependencies::verified(
+                &transaction,
+                &repository,
+                &snapshot,
+                &manifest_hash,
+                &commit,
+            )? {
+                Some(paths) => {
+                    crate::delivery::dependencies::verified(
+                        &transaction,
+                        &repository,
+                        &snapshot,
+                        &manifest_hash,
+                        &repository.head,
+                    )?;
+                    paths
+                }
+                None => crate::snapshot::verify_integration(&repository, &manifest, &commit)?,
+            };
             transaction.execute("UPDATE task_dependencies SET integration_ref=?1,integration_commit=?2,verified_at=?3,integration_manifest_hash=?4,verification_json=?5 WHERE task_id=?6 AND depends_on_task_id=?7",
                 params![git_ref,commit,now,manifest_hash,serde_json::json!({"changed_paths":changed,"repository_identity":repository.identity,"repository_head":repository.head}).to_string(),task_id,depends_on_task_id])?;
             bump_task(&transaction, task_id, *expected_version, &now)?;
@@ -3555,6 +3890,7 @@ pub(crate) fn execute_in(
                     })
                     .is_err();
             if lifecycle == "ready" {
+                crate::workspace::reservation::invalidate_default(&transaction, task_id)?;
                 transaction.execute(
                     "UPDATE tasks SET lifecycle='backlog',attention=?2,ready_at=NULL WHERE id=?1",
                     params![
@@ -3671,7 +4007,7 @@ pub(crate) fn execute_in(
                     .context("This task is not an agent check")?;
                 if lifecycle != "ready"
                     || *payload != serde_json::json!({"queued_probe": admission})
-                    || task_access::queue_authorized_in(&transaction, task_id)?.is_some()
+                    || task_access::has_grant(&transaction, task_id)?
                     || verified_probe_receipt(&transaction, task_id, &admission, None)?.is_none()
                 {
                     bail!("The queued agent check changed. Review its current status before cancelling.")
@@ -3697,7 +4033,7 @@ pub(crate) fn execute_in(
                 cancelled.detail = serde_json::json!({"admission_id": admission});
                 cancelled
             } else if lifecycle == "ready" {
-                if task_access::queue_authorized_in(&transaction, task_id)?.is_some() {
+                if task_access::has_grant(&transaction, task_id)? {
                     bail!("This task already has its own start authorization. Revoke full access to change it.")
                 }
                 if !ordinary_control_allowed(
@@ -4594,6 +4930,7 @@ pub(crate) fn execute_in(
                 bail!("A Single agent result is decided with Accept result or Request rework")
             }
             crate::trip::require_attempt_ready(&transaction, attempt_id, None)?;
+            let owner = crate::workspace::branch::prepare_acceptance(&transaction, attempt_id)?;
             match decision.as_str() {
                 "accept" => {
                     if let Some(checked) = &checked_checkout {
@@ -4658,7 +4995,7 @@ pub(crate) fn execute_in(
                     record_accepted_lesson(&transaction, prepared_lesson, LessonDecision::Trip)?;
                     transaction.execute("UPDATE role_credentials SET revoked_at=?1 WHERE role_generation_id IN (SELECT id FROM role_generations WHERE attempt_id=?2) AND revoked_at IS NULL",params![now,attempt_id])?;
                     transaction.execute("UPDATE role_generations SET status='stopping',updated_at=?1 WHERE attempt_id=?2 AND status IN ('launch_reserved','running')",params![now,attempt_id])?;
-                    transaction.execute("UPDATE claims SET state='complete',updated_at=?1 WHERE attempt_id=?2 AND state='running'",params![now,attempt_id])?;
+                    crate::workspace::branch::accept(&transaction, attempt_id, &now, owner)?;
                     result(
                         operation_id,
                         "task",
@@ -6468,7 +6805,14 @@ pub fn state(store: &Store) -> Result<AppStateDto> {
 }
 
 pub(crate) fn state_with_chat(store: &Store, chat: Option<Result<()>>) -> Result<AppStateDto> {
-    let connection = store.lock()?;
+    // A private in-memory dashboard has no second connection to its state.
+    let in_memory = store.lock()?.path().is_none_or(str::is_empty);
+    let reader = if in_memory {
+        store.clone()
+    } else {
+        store.independent_reader()?
+    };
+    let connection = reader.lock()?;
     // Read before any projected row: without a read transaction, an external
     // writer can only make the rows newer than this cursor, never older.
     let read_revision = |connection: &Connection| {
@@ -6486,7 +6830,7 @@ pub(crate) fn state_with_chat(store: &Store, chat: Option<Result<()>>) -> Result
             .map(|(key, _)| key)
             .collect();
         let sample = sample_process_resources();
-        let connection = store.lock()?;
+        let connection = reader.lock()?;
         let revision = read_revision(&connection)?;
         (connection, revision, Some((sampled_keys, sample)))
     };
@@ -7212,8 +7556,10 @@ pub(crate) fn state_with_chat(store: &Store, chat: Option<Result<()>>) -> Result
     let (queue_decisions, start_requests) =
         crate::scheduler::read_only_decisions(&connection, &store.compatibility_bundles)?;
     decisions.extend(queue_decisions);
-    let mut start_baselines: std::collections::HashMap<String, Option<String>> =
-        std::collections::HashMap::new();
+    let mut start_baselines: std::collections::HashMap<
+        (&str, bool, Option<String>),
+        Option<String>,
+    > = std::collections::HashMap::new();
     for task in &tasks {
         if decisions
             .iter()
@@ -7222,19 +7568,27 @@ pub(crate) fn state_with_chat(store: &Store, chat: Option<Result<()>>) -> Result
             continue;
         }
         if task.lifecycle == "backlog" {
-            if !start_baselines.contains_key(&task.project_id) {
-                let problem =
-                    crate::trip::start_baseline_problem(&connection, &task.project_id, false)
-                        .unwrap_or_else(|error| {
-                            Some(format!(
-                                "AgentPane could not check the project's workflow files: {error:#}"
-                            ))
-                        });
-                start_baselines.insert(task.project_id.clone(), problem);
-            }
+            let key = (
+                task.project_id.as_str(),
+                task.workspace_mode == crate::domain::WorkspaceMode::IsolatedWorktree,
+                crate::workspace::branch::choice(&connection, &task.id)?,
+            );
             let start_baseline = start_baselines
-                .get(&task.project_id)
-                .and_then(Option::as_deref);
+                .entry(key)
+                .or_insert_with(|| {
+                    crate::trip::task_baseline_problem(
+                        &connection,
+                        &task.project_id,
+                        &task.id,
+                        false,
+                    )
+                    .unwrap_or_else(|error| {
+                        Some(format!(
+                            "AgentPane could not check the project's workflow files: {error:#}"
+                        ))
+                    })
+                })
+                .as_deref();
             decisions.push(backlog_readiness_decision(
                 &connection,
                 &store.compatibility_bundles,
@@ -7586,6 +7940,8 @@ pub(crate) fn state_with_chat(store: &Store, chat: Option<Result<()>>) -> Result
     let (profile_sets, task_recipes, recipe_schedules) = crate::recipes::projection(&connection)?;
     let provider_validation = crate::store::provider_validation_state_in(&connection)?;
     Ok(AppStateDto {
+        workspace_plans: crate::workspace::reservation::projection(&connection, &tasks)?,
+        deliveries: crate::delivery::summaries(&connection)?,
         chat: crate::chat::projection(&connection, chat)?,
         schema: 8,
         generated_at: Utc::now().to_rfc3339(),
@@ -7670,7 +8026,7 @@ fn backlog_readiness_decision(
             message,
         };
     let prerequisites = if single_agent {
-        let problem = start::reviewed_branch(connection, &task.project_id)
+        let problem = start::reviewed_branch(connection, &task.project_id, &task.id)
             .and_then(|_| single_agent_selection_problem(connection, bundles, &task.id, false))
             .unwrap_or_else(|error| Some(format!("{error:#}")));
         vec![
@@ -12815,8 +13171,44 @@ fn resource_observations_only_attribute_to_current_sampled_process_keys() {
     );
 }
 
+fn new_task_id() -> String {
+    format!(
+        "AP-{}",
+        &uuid::Uuid::new_v4().simple().to_string()[..8].to_ascii_uppercase()
+    )
+}
+
 pub(crate) fn insert_task_rows(
     transaction: &Transaction<'_>,
+    project_id: &str,
+    title: &str,
+    description: &str,
+    criteria: &[String],
+    priority: i64,
+    role_overrides: &serde_json::Value,
+    defaults: Option<&serde_json::Value>,
+    ready: bool,
+    now: &str,
+) -> Result<String> {
+    insert_task_with_id(
+        transaction,
+        new_task_id(),
+        project_id,
+        title,
+        description,
+        criteria,
+        priority,
+        role_overrides,
+        defaults,
+        ready,
+        now,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn insert_task_with_id(
+    transaction: &Transaction<'_>,
+    id: String,
     project_id: &str,
     title: &str,
     description: &str,
@@ -12831,10 +13223,6 @@ pub(crate) fn insert_task_rows(
     if !role_overrides.is_null() && !role_overrides.is_object() {
         bail!("role_overrides must be a role-keyed JSON object")
     }
-    let id = format!(
-        "AP-{}",
-        &uuid::Uuid::new_v4().simple().to_string()[..8].to_ascii_uppercase()
-    );
     transaction.execute(
         "INSERT INTO tasks(id,project_id,title,description,acceptance_criteria_json,priority,manual_order,lifecycle,attention,version,created_at,updated_at,role_overrides_json,ready_at)
          VALUES(?1,?2,?3,?4,?5,?6,0,?7,'none',1,?8,?8,?9,?10)",
@@ -14108,7 +14496,11 @@ fn validate_execution_check(check: &crate::domain::ExecutionCheckInput) -> Resul
             check.check_key
         )
     }
-    Ok(())
+    crate::permissions::validate_check_command(
+        check.executable.as_deref(),
+        &check.arguments,
+        check.shell_command.as_deref(),
+    )
 }
 
 /// Repository facts an execution configuration binds, read before the write
@@ -14449,7 +14841,7 @@ pub fn single_agent_capability_key(
     if native.provider != profile.provider {
         bail!("the native identity belongs to another provider than the profile")
     }
-    json_hash(&serde_json::json!({
+    crate::providers::supervised_key(&serde_json::json!({
         "actor": crate::domain::ExecutionActor::SINGLE_AGENT_KEY,
         "provider": profile.provider,
         "policy_hash": profile.policy_hash,
@@ -15820,15 +16212,43 @@ pub(crate) fn settle_single_agent_probe(store: &Store, attempt_id: &str) -> Resu
     Ok(true)
 }
 
-/// Compares the approved guidance identities with the project's registered
-/// commit. A changed or missing file blocks the claim; nothing is rewritten.
+pub(crate) fn task_guidance(
+    db: &Connection,
+    attempt: &str,
+    config: &mut serde_json::Value,
+) -> Result<()> {
+    if !config["guidance"].as_array().is_some_and(|g| !g.is_empty()) {
+        return Ok(());
+    }
+    let Some(base) = crate::workspace::reservation::pinned(db, attempt)? else {
+        return Ok(());
+    };
+    let (task,root,identity): (String,String,String) = db.query_row(
+        "SELECT t.id,p.repository_path,p.repository_identity FROM attempts a JOIN tasks t ON t.id=a.task_id
+         JOIN projects p ON p.id=t.project_id WHERE a.id=?1", [attempt], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
+    let mut paths = Vec::new();
+    for item in config["guidance"].as_array().into_iter().flatten() {
+        let path = item["path"].as_str().context("Missing selected guide.")?;
+        ensure!(
+            crate::workspace::reservation::reviewed_guide(db, &task, &base, path)?,
+            "The selected guide does not match the reviewed starting commit."
+        );
+        paths.push(path.to_owned());
+    }
+    config["guidance"] =
+        serde_json::Value::Array(committed_guidance(&root, &identity, &base, &paths)?);
+    Ok(())
+}
+
+/// An explicit task review may bind different guides from the project default.
 pub(crate) fn single_agent_guidance_problem(
     connection: &Connection,
     task_id: &str,
 ) -> Result<Option<String>> {
     let (repository_path, identity, base_revision, config_json): (String, String, String, String) = connection.query_row(
-        "SELECT p.repository_path,p.repository_identity,p.base_revision,c.config_json
+        "SELECT p.repository_path,p.repository_identity,coalesce(q.reserved_base,q.reviewed_base,p.base_revision),c.config_json
          FROM task_workflow_selections s JOIN tasks t ON t.id=s.task_id JOIN projects p ON p.id=t.project_id
+         LEFT JOIN task_workspace_plans q ON q.task_id=t.id AND s.workspace_mode='isolated_worktree'
          JOIN execution_config_revisions c ON c.id=s.execution_config_revision_id
          WHERE s.task_id=?1 AND s.family='single_agent'",
         params![task_id],
@@ -15849,7 +16269,14 @@ pub(crate) fn single_agent_guidance_problem(
         }
     };
     for (approved, current) in approved.iter().zip(&current) {
-        if approved["sha256"] != current["sha256"] {
+        if approved["sha256"] != current["sha256"]
+            && !crate::workspace::reservation::reviewed_guide(
+                connection,
+                task_id,
+                &base_revision,
+                approved["path"].as_str().unwrap_or_default(),
+            )?
+        {
             return Ok(Some(format!(
                 "Guidance file {} changed at the registered commit {base_revision} after the execution configuration was approved; review and save the configuration again",
                 approved["path"].as_str().unwrap_or_default()
@@ -15903,7 +16330,9 @@ pub(crate) fn require_single_agent_workspace_recovery_state(
              WHERE a.id=?1 AND t.lifecycle='in_progress' AND t.archived_at IS NULL
                AND a.id=(SELECT id FROM attempts WHERE task_id=t.id ORDER BY created_at DESC,rowid DESC LIMIT 1)
                AND a.status IN ('workspace_reserved','needs_recovery') AND a.phase='agent_execution'
-               AND a.base_revision=p.base_revision AND a.scope_hash=b.scope_hash
+               AND a.base_revision=CASE WHEN selection.workspace_mode='main_checkout' OR pa.probe_task_id=t.id
+                   THEN p.base_revision ELSE (SELECT reserved_base FROM task_workspace_plans WHERE task_id=t.id) END
+               AND a.scope_hash=b.scope_hash
                AND a.configuration_hash=b.execution_config_hash
                AND b.definition_id=?2 AND b.definition_hash=?3 AND b.definition_state='available'
                AND a.workflow_version=b.definition_id AND a.workflow_hash=b.definition_hash
@@ -15956,6 +16385,7 @@ pub(crate) fn require_single_agent_workspace_recovery_state(
 
 /// Records a claimed attempt's immutable Single agent run: definition,
 /// configuration, profile admission and the human check selection.
+#[cfg(test)]
 pub(crate) fn bind_single_agent_run(
     transaction: &Transaction<'_>,
     bundles: &crate::provider_compatibility::BundleSet,
@@ -15967,6 +16397,17 @@ pub(crate) fn bind_single_agent_run(
     if let Some(problem) = single_agent_admission_problem(transaction, bundles, task_id)? {
         bail!("{problem}")
     }
+    persist_single_agent_run(transaction, task_id, attempt_id, scope_hash, now)
+}
+
+pub(crate) fn persist_single_agent_run(
+    transaction: &Transaction<'_>,
+    task_id: &str,
+    attempt_id: &str,
+    scope_hash: &str,
+    now: &str,
+) -> Result<()> {
+    // The scheduler checks admission before the first write in this same transaction.
     let (project_id, definition_id, config_id, profile_id, checks_json, stored_hash): (
         String,
         String,
@@ -16324,16 +16765,21 @@ pub(crate) fn task_workflow_projection(
             };
             // Only verified integration of this attempt's accepted manifest counts;
             // evidence recorded for an older accepted result must not carry over.
-            let accepted_manifest: Option<String> = connection
+            let accepted_manifest: Option<(String,String)> = connection
                 .query_row(
-                    "SELECT s.manifest_json FROM attempts a JOIN snapshots s ON s.id=a.accepted_snapshot_id
+                    "SELECT s.manifest_json,s.id FROM attempts a JOIN snapshots s ON s.id=a.accepted_snapshot_id
                      WHERE a.id=?1 AND a.status='done'",
                     params![attempt_id],
-                    |row| row.get(0),
+                    |row| Ok((row.get(0)?,row.get(1)?)),
                 )
                 .optional()?;
             let integration_recorded = match accepted_manifest {
-                Some(manifest_json) => {
+                Some((_, snapshot))
+                    if crate::workspace::branch::managed(connection, &attempt_id)? =>
+                {
+                    crate::delivery::dependencies::recorded(connection, &snapshot)?
+                }
+                Some((manifest_json, _)) => {
                     let manifest: crate::snapshot::SnapshotManifest =
                         serde_json::from_str(&manifest_json)?;
                     connection.query_row(
@@ -16485,6 +16931,25 @@ pub(crate) fn accepted_single_agent_checks(
     attempt_id: &str,
     result: &crate::domain::SingleAgentResultDto,
 ) -> Result<Vec<crate::domain::SingleAgentCheckDto>> {
+    let Some(candidate) = result.candidate_hash.as_deref() else {
+        return Ok(Vec::new());
+    };
+    accepted_check_evidence(
+        connection,
+        attempt_id,
+        &result.id,
+        candidate,
+        result.selected_check_revision,
+    )
+}
+
+pub(crate) fn accepted_check_evidence(
+    connection: &Connection,
+    attempt_id: &str,
+    binding: &str,
+    candidate: &str,
+    revision: i64,
+) -> Result<Vec<crate::domain::SingleAgentCheckDto>> {
     let acceptance: Option<(String, Option<String>)> = connection
         .query_row(
             "SELECT ac.check_receipts_json,b.execution_config_hash
@@ -16497,7 +16962,7 @@ pub(crate) fn accepted_single_agent_checks(
                AND r.selected_check_revision=?4 AND ac.decision='accepted'
                AND ac.candidate_hash=r.candidate_hash AND ac.definition_hash=b.definition_hash
                AND ac.profile_binding_hash=r.profile_binding_hash AND ac.criteria_hash=r.criteria_hash",
-            params![result.id, attempt_id, result.candidate_hash, result.selected_check_revision],
+            params![binding, attempt_id, candidate, revision],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()?;
@@ -16523,7 +16988,7 @@ pub(crate) fn accepted_single_agent_checks(
          WHERE s.attempt_id=?1 AND s.revision=?2 ORDER BY c.check_key",
     )?;
     let selected = statement
-        .query_map(params![attempt_id, result.selected_check_revision], |row| {
+        .query_map(params![attempt_id, revision], |row| {
             Ok((
                 crate::domain::SingleAgentCheckDto {
                     check_id: row.get(0)?,
@@ -16559,8 +17024,8 @@ pub(crate) fn accepted_single_agent_checks(
             "shell":check.shell_command,"cwd":check.cwd,"timeout_seconds":timeout_seconds,
         }))?;
         check.scope_hash = json_hash(&serde_json::json!({
-            "family":"single_agent","attempt_id":attempt_id,"candidate_hash":result.candidate_hash,
-            "check_id":check.check_id,"selected_revision":result.selected_check_revision,
+            "family":"single_agent","attempt_id":attempt_id,"candidate_hash":candidate,
+            "check_id":check.check_id,"selected_revision":revision,
             "cwd":check.cwd,"execution_config_hash":configuration_hash,
         }))?;
         // Accepted receipts are history; they never restore execution eligibility.
@@ -16580,9 +17045,9 @@ pub(crate) fn accepted_single_agent_checks(
                 params![
                     receipts_json,
                     attempt_id,
-                    result.candidate_hash,
+                    candidate,
                     check.check_id,
-                    result.selected_check_revision,
+                    revision,
                     check.exact_command_hash,
                     check.scope_hash
                 ],
@@ -16846,6 +17311,39 @@ pub(crate) fn execute_workflow_command_with_app(
     command: &crate::domain::WorkflowCommand,
     app: Option<&crate::operations::Application>,
 ) -> Result<OperationResult> {
+    let deferred = workflow_admission(command);
+    execute_workflow_once(store, command, app, deferred).or_else(|error| {
+        if !deferred {
+            return Err(error);
+        }
+        contended_receipt(
+            store,
+            command.operation_id(),
+            WORKFLOW_COMMAND_RECEIPT,
+            command,
+            error,
+        )
+    })
+}
+
+fn workflow_admission(command: &crate::domain::WorkflowCommand) -> bool {
+    use crate::domain::WorkflowCommand;
+    matches!(
+        command,
+        WorkflowCommand::CreateTask { .. }
+            | WorkflowCommand::ConvertIdea { .. }
+            | WorkflowCommand::AcceptResult { .. }
+            | WorkflowCommand::RequestRework { .. }
+            | WorkflowCommand::AuthorizeCheck { .. }
+    )
+}
+
+fn execute_workflow_once(
+    store: &Store,
+    command: &crate::domain::WorkflowCommand,
+    app: Option<&crate::operations::Application>,
+    deferred: bool,
+) -> Result<OperationResult> {
     use crate::domain::WorkflowCommand;
     let operation_id = command.operation_id();
     if operation_id.trim().is_empty() || operation_id.len() > 128 {
@@ -16902,6 +17400,19 @@ pub(crate) fn execute_workflow_command_with_app(
         )?),
         _ => None,
     };
+    if let WorkflowCommand::AcceptResult { attempt_id, .. } = command {
+        crate::delivery::round::live(store, attempt_id)?;
+    } else if let WorkflowCommand::RequestRework { attempt_id, .. } = command {
+        if let Some(result) = rework_parent_receipt(
+            store,
+            attempt_id,
+            operation_id,
+            WORKFLOW_COMMAND_RECEIPT,
+            &request_hash,
+        )? {
+            return Ok(result);
+        }
+    }
     let (prepared_lesson, checked_checkout) = match command {
         WorkflowCommand::AcceptResult {
             attempt_id,
@@ -16913,21 +17424,23 @@ pub(crate) fn execute_workflow_command_with_app(
         ),
         _ => (None, None),
     };
-    let mut connection = store.lock()?;
-    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    if let Some((stored_hash, result)) = transaction
-        .query_row(
-            "SELECT request_hash,result_json FROM operation_receipts
-             WHERE operation_id=?1 AND actor_key='human_control' AND operation_kind=?2",
-            params![operation_id, WORKFLOW_COMMAND_RECEIPT],
-            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
-        )
-        .optional()?
-    {
-        if stored_hash != request_hash {
-            bail!("operation ID was already used with different input")
-        }
-        return Ok(serde_json::from_str(&result)?);
+    let mut admission;
+    let mut connection;
+    let transaction = if deferred {
+        admission = store.admission_connection()?;
+        admission.transaction()?
+    } else {
+        connection = store.lock()?;
+        connection.transaction_with_behavior(TransactionBehavior::Immediate)?
+    };
+    if let Some(result) = Store::operation_receipt_in(
+        &transaction,
+        operation_id,
+        "human_control",
+        WORKFLOW_COMMAND_RECEIPT,
+        &request_hash,
+    )? {
+        return Ok(serde_json::from_value(result)?);
     }
     let now = Utc::now().to_rfc3339();
     let result = match command {
@@ -17615,7 +18128,7 @@ pub(crate) fn execute_workflow_command_with_app(
                 &request_hash,
                 &decision,
                 feedback,
-                None,
+                false,
                 &now,
             )?;
             let mut staged = result(
@@ -17648,6 +18161,7 @@ pub(crate) fn execute_workflow_command_with_app(
         WorkflowCommand::ConvertIdea {
             idea_id,
             expected_version,
+            starting_branch,
             ..
         } => ideas::convert(
             &transaction,
@@ -17655,9 +18169,11 @@ pub(crate) fn execute_workflow_command_with_app(
             operation_id,
             idea_id,
             *expected_version,
+            starting_branch.as_deref(),
             &now,
         )?,
         WorkflowCommand::CreateTask {
+            starting_branch,
             project_id,
             title,
             description,
@@ -17671,6 +18187,7 @@ pub(crate) fn execute_workflow_command_with_app(
             operation_id,
             TaskDraft {
                 project_id,
+                starting_branch: starting_branch.as_deref(),
                 title,
                 description,
                 acceptance_criteria: acceptance_criteria.as_deref(),
@@ -17736,6 +18253,7 @@ pub(crate) fn execute_workflow_command_with_app(
 
 struct TaskDraft<'a> {
     project_id: &'a str,
+    starting_branch: Option<&'a str>,
     title: &'a str,
     description: &'a str,
     acceptance_criteria: Option<&'a [String]>,
@@ -17785,6 +18303,8 @@ fn create_task_draft(
             .and_then(|choice| choice.trip_team.as_ref())
             .is_none())
     .then_some(&defaults);
+    let choice =
+        crate::workspace::branch::draft_choice(tx, draft.project_id, draft.starting_branch);
     let id = insert_task_rows(
         tx,
         draft.project_id,
@@ -17804,8 +18324,12 @@ fn create_task_draft(
         project_setup::pin_default_trip(tx, &id, now)?;
         1
     };
+    crate::workspace::branch::bind(tx, &id, draft.starting_branch, choice)?;
     let mut created = result(operation_id, "task", id, Some(version), "created");
     created.detail = serde_json::json!({"family": family});
+    if let Some(branch) = draft.starting_branch {
+        created.detail["starting_branch"] = branch.into();
+    }
     Ok(created)
 }
 
@@ -18001,6 +18525,14 @@ pub(crate) fn set_task_workflow(
     }
     transaction.execute("UPDATE task_workflow_selections SET preset=?1,reviewer_profile_revision_id=?2 WHERE task_id=?3",
         params![selection.preset.as_str(),selection.reviewer_profile_revision_id,task_id])?;
+    if selection.workspace_mode == crate::domain::WorkspaceMode::MainCheckout {
+        transaction.execute(
+            "DELETE FROM task_workspace_plans WHERE task_id=?1 AND reserved_base IS NULL",
+            [task_id],
+        )?;
+    } else {
+        crate::workspace::reservation::invalidate_default(transaction, task_id)?;
+    }
     let changed = transaction.execute(
         "UPDATE tasks SET version=version+1,updated_at=?1,
            attention=CASE WHEN lifecycle='ready' THEN 'none' ELSE attention END,
@@ -18057,7 +18589,9 @@ fn decidable_single_agent_result(
              JOIN snapshots s ON s.id=r.snapshot_id AND s.attempt_id=a.id AND s.complete=1
                AND s.manifest_hash=r.candidate_hash
              WHERE t.id=?1 AND a.id=?2 AND t.version=?3 AND r.id=?4 AND r.candidate_hash=?5
-               AND t.archived_at IS NULL AND a.status IN ('running','held','needs_input')
+               AND t.archived_at IS NULL AND (a.status IN ('running','held','needs_input')
+                 OR (a.status='done' AND t.lifecycle='done' AND r.state='accepted'
+                   AND a.accepted_snapshot_id=r.snapshot_id AND a.human_acceptance_at IS NOT NULL))
                AND a.id=(SELECT latest.id FROM attempts latest WHERE latest.task_id=t.id
                  ORDER BY latest.created_at DESC,latest.rowid DESC LIMIT 1)",
             params![
@@ -18098,7 +18632,9 @@ fn decidable_single_agent_result(
     if !allowed_states.contains(&result_state.as_str()) {
         bail!("This result is {result_state}, so that decision is not available")
     }
-    if !matches!(lifecycle.as_str(), "awaiting_review" | "in_progress") {
+    if !matches!(lifecycle.as_str(), "awaiting_review" | "in_progress")
+        && !(lifecycle == "done" && result_state == "accepted")
+    {
         bail!("task state {lifecycle} does not allow a result decision")
     }
     Ok(DecidableResult {
@@ -18196,7 +18732,8 @@ pub(crate) fn single_agent_guidance_changes(
     let Some(config_json) = config_json else {
         return Ok((Vec::new(), None));
     };
-    let config: serde_json::Value = serde_json::from_str(&config_json)?;
+    let mut config: serde_json::Value = serde_json::from_str(&config_json)?;
+    task_guidance(connection, attempt_id, &mut config)?;
     let manifest: crate::snapshot::SnapshotManifest = serde_json::from_str(&manifest_json)?;
     let mut changes = Vec::new();
     for approved in config["guidance"].as_array().into_iter().flatten() {
@@ -18575,6 +19112,7 @@ fn rework_basis(
     connection: &Connection,
     decision: &SingleAgentDecision<'_>,
 ) -> Result<(DecidableResult, serde_json::Value)> {
+    crate::workspace::branch::verify(connection, decision.attempt_id)?;
     let result = decidable_single_agent_result(
         connection,
         decision,
@@ -18609,6 +19147,7 @@ fn accept_single_agent_result(
         (None, Some(_)) => bail!("The guidance changes you reviewed are no longer part of this result; reload it"),
         (None, None) => {}
     }
+    let owner = crate::workspace::branch::prepare_acceptance(transaction, decision.attempt_id)?;
     transaction.execute(
         "INSERT INTO workflow_result_acceptances(id,result_binding_id,operation_id,request_hash,decision,
            expected_task_version,candidate_hash,definition_hash,profile_binding_hash,criteria_hash,
@@ -18650,10 +19189,7 @@ fn accept_single_agent_result(
         bail!("task version is stale")
     }
     transaction.execute("UPDATE role_credentials SET revoked_at=?1 WHERE role_generation_id IN (SELECT id FROM role_generations WHERE attempt_id=?2) AND revoked_at IS NULL", params![now, decision.attempt_id])?;
-    transaction.execute(
-        "UPDATE claims SET state='complete',updated_at=?1 WHERE attempt_id=?2 AND state='running'",
-        params![now, decision.attempt_id],
-    )?;
+    crate::workspace::branch::accept(transaction, decision.attempt_id, now, owner)?;
     Ok(())
 }
 
@@ -18705,6 +19241,9 @@ fn authorize_single_agent_check(
         || identity.scope_hash != decision.scope_hash
     {
         bail!("The check's command, configuration or candidate changed since you reviewed it; reload and review it again")
+    }
+    if decision.decision == CheckAuthorizationDecision::Authorized {
+        identity.require_local()?;
     }
     let id = uuid::Uuid::new_v4().to_string();
     transaction.execute(
@@ -19008,7 +19547,7 @@ fn prepare_next_run_knowledge(
                     candidate_hash: &candidate,
                 },
                 &feedback,
-                None,
+                false,
                 now,
             )?
         }
@@ -19098,6 +19637,64 @@ fn prepare_next_run_knowledge(
     Ok(staged)
 }
 
+pub(crate) fn publication_rework(
+    store: &Store,
+    tx: &Transaction<'_>,
+    target: &crate::snapshot::comparison::Request,
+    operation: &str,
+    request: &str,
+    feedback: &str,
+) -> Result<()> {
+    let now = Utc::now().to_rfc3339();
+    let task = &target.task_id;
+    let parent = &target.attempt_id;
+    let (version,base,config):(i64,String,i64)=tx.query_row(
+        "SELECT t.version,a.base_revision,a.configuration_revision FROM tasks t JOIN attempts a ON a.task_id=t.id
+         WHERE t.id=?1 AND a.id=?2 AND a.accepted_snapshot_id=?3 AND a.candidate_hash=?4
+         AND a.status='done' AND t.lifecycle='done' AND t.archived_at IS NULL
+         AND NOT EXISTS(SELECT 1 FROM attempts WHERE task_id=t.id AND rowid>a.rowid)
+         AND NOT EXISTS(SELECT 1 FROM task_ends WHERE task_id=t.id)
+         AND NOT EXISTS(SELECT 1 FROM recipe_schedule_fires WHERE task_id=t.id AND authorization_id IS NOT NULL)",
+        params![task,parent,target.snapshot_id,target.candidate_hash],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
+    for (reason, sql) in crate::operations::REWORK_PARENT_FENCES {
+        ensure!(
+            !tx.query_row(sql, [parent], |r| r.get::<_, bool>(0))?,
+            "{reason}"
+        );
+    }
+    require_supported_attempt_execution(tx, parent)?;
+    crate::delivery::round::require(tx, parent)?;
+    ensure!(
+        crate::store::provider_failure_hold_in_attempt(tx, parent)?.is_none(),
+        "Resolve the provider hold first."
+    );
+    let child=if task_family(tx,task)?==crate::domain::WorkflowFamily::SingleAgent {
+        let binding:String=tx.query_row("SELECT id FROM workflow_result_bindings WHERE attempt_id=?1 AND snapshot_id=?2 AND state='accepted'",
+            params![parent,target.snapshot_id],|r|r.get(0))?;
+        stage_single_agent_rework(store,tx,operation,request,&SingleAgentDecision{
+            task_id:task,attempt_id:parent,expected_version:version,result_binding_id:&binding,
+            candidate_hash:&target.candidate_hash},feedback,true,&now)?
+    }else{
+        let scope=current_lineage_scope(tx,task,&base,config)?;
+        stage_rework_lineage(tx,&LineageChild{
+            task_id:task,parent_attempt_id:parent,operation_id:operation,phase:"planning",base_revision:&base,
+            scope:&scope,carried_plan_hash:None,carry_plan_approval:false,accepted_snapshot_id:None,
+            source_snapshot_id:&target.snapshot_id,feedback,continuation_kind:"trip_rework",
+            result_binding:&target.snapshot_id,review_binding:None,
+        },&now)?.map(|(child,_)|child)
+    }.context("Review continuation knowledge before requesting changes.")?;
+    ensure!(
+        tx.execute(
+            "UPDATE rework_intents SET state='paused' WHERE new_attempt_id=?1 AND state='reserved'",
+            [&child]
+        )? == 1,
+        "The rework reservation changed."
+    );
+    tx.execute("UPDATE attempts SET status='held' WHERE id=?1", [child])?;
+    tx.execute("UPDATE tasks SET attention='paused' WHERE id=?1", [task])?;
+    Ok(())
+}
+
 fn stage_single_agent_rework(
     store: &Store,
     transaction: &Transaction<'_>,
@@ -19105,11 +19702,11 @@ fn stage_single_agent_rework(
     request_hash: &str,
     decision: &SingleAgentDecision<'_>,
     feedback: &str,
-    reviewer_source: Option<&str>,
+    published: bool,
     now: &str,
 ) -> Result<Option<String>> {
     require_supported_attempt_execution(transaction, decision.attempt_id)?;
-    if reviewer_source.is_none() {
+    {
         let scheduled: bool = transaction.query_row(
             "SELECT EXISTS(SELECT 1 FROM recipe_schedule_fires WHERE task_id=?1 AND authorization_id IS NOT NULL)",
             [decision.task_id], |row| row.get(0),
@@ -19120,21 +19717,30 @@ fn stage_single_agent_rework(
     }
     let scheduled_scope =
         store.require_schedule_preparation_in(transaction, decision.attempt_id)?;
-    let feedback = feedback.trim();
-    if feedback.is_empty() || feedback.len() > MAX_REWORK_FEEDBACK_BYTES {
+    let feedback = if published { feedback } else { feedback.trim() };
+    if feedback.trim().is_empty() || feedback.len() > MAX_REWORK_FEEDBACK_BYTES {
         bail!("Describe the changes you want (at most {MAX_REWORK_FEEDBACK_BYTES} bytes)")
     }
-    if reviewer_source.is_some() {
-        bail!("Independent Single agent repair has been retired.")
-    }
-    let (result, quiescence) = rework_basis(transaction, decision)?;
+    let (result, quiescence) = if published {
+        (
+            decidable_single_agent_result(transaction, decision, &["accepted"])?,
+            single_agent_quiescence(transaction, decision.attempt_id)?,
+        )
+    } else {
+        rework_basis(transaction, decision)?
+    };
+    crate::delivery::round::require(transaction, decision.attempt_id)?;
     let (base_revision, configuration_revision, configuration_hash): (String, i64, Option<String>) =
         transaction.query_row(
-            "SELECT s.snapshot_base,a.configuration_revision,a.configuration_hash FROM attempts a
-             JOIN snapshots s ON s.id=?2 WHERE a.id=?1",
+            "SELECT a.base_revision,a.configuration_revision,a.configuration_hash FROM attempts a
+             JOIN workspaces w ON w.attempt_id=a.id AND w.base_revision=a.base_revision
+             JOIN snapshots s ON s.id=?2 AND s.attempt_id=a.id AND s.complete=1
+             LEFT JOIN task_workspace_plans plan ON plan.task_id=a.task_id
+             WHERE a.id=?1 AND (plan.reserved_base=a.base_revision
+                OR (plan.task_id IS NULL AND s.snapshot_base=a.base_revision))",
             params![decision.attempt_id, result.snapshot_id],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )?;
+        ).context("The Single agent result no longer matches its reserved workspace.")?;
     let scope: (String, String, String) = transaction.query_row(
         "SELECT title,description,acceptance_criteria_json FROM tasks WHERE id=?1",
         params![decision.task_id],
@@ -19154,7 +19760,7 @@ fn stage_single_agent_rework(
             decision.attempt_id,
             "single_agent_rework",
             decision.result_binding_id,
-            reviewer_source,
+            None,
         )?;
         if let Some(scope) = &scheduled_scope {
             let preview = crate::knowledge::knowledge_preview_in(transaction, &knowledge.request)?;
@@ -19173,7 +19779,7 @@ fn stage_single_agent_rework(
                 decision.attempt_id,
                 "single_agent_rework",
                 decision.result_binding_id,
-                reviewer_source,
+                None,
                 &error.to_string(),
                 authorization,
             )?;
@@ -19220,7 +19826,8 @@ fn stage_single_agent_rework(
          SELECT ?1,1,check_id,selected_by,?2 FROM workflow_check_selections WHERE attempt_id=?3 AND revision=?4",
         params![child, now, decision.attempt_id, result.selected_check_revision],
     )?;
-    transaction.execute(
+    if !published {
+        transaction.execute(
         "INSERT INTO workflow_result_acceptances(id,result_binding_id,operation_id,request_hash,decision,
            expected_task_version,candidate_hash,definition_hash,profile_binding_hash,criteria_hash,
            check_receipts_json,feedback,child_attempt_id,created_at)
@@ -19241,10 +19848,11 @@ fn stage_single_agent_rework(
             now
         ],
     )?;
-    transaction.execute(
+        transaction.execute(
         "UPDATE workflow_result_bindings SET state='changes_requested',updated_at=?1 WHERE id=?2 AND state=?3",
         params![now, decision.result_binding_id, result.result_state],
     )?;
+    }
     transaction.execute(
         "UPDATE attempts SET status='rework_staging',updated_at=?1 WHERE id=?2",
         params![now, decision.attempt_id],

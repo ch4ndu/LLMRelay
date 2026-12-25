@@ -37,9 +37,9 @@ redaction cannot recognize every possible secret.
 
 A Single agent writer or TRIP Code Reviewer can propose a short observation
 about one changed file and one selected check. AgentPane looks for a passing
-run on the accepted result. For a separate workspace, **Apply to project**
-must also have completed. Applying leaves changes in the original folder.
-A new workspace based on the earlier commit can still have the old file.
+run on the accepted result. A separate workspace also needs a verified
+delivery. The next task may use a different commit. AgentPane checks
+the file there before including the observation.
 
 When a related task starts, AgentPane selects up to three observations from
 other tasks in the same project. The file must still match when the agent
@@ -114,43 +114,103 @@ rework may need new task notes and schedules may need renewed authorization.
 Archiving a source task or undoing a change can hide the source without
 invalidating the approved statement. Clearing cannot erase prior deliveries.
 
-## Applying a result
+<a id="applying-a-result"></a>
+
+## Delivering a result
 
 Acceptance records the reviewed result. Work in **Original folder** is already
 in the project. For a task in a **Separate workspace**, open the completed
 task and open **Changes → Accepted changes**. To inspect the saved result
 first, choose **View accepted changes**. See [the comparison window](OPERATIONS.md#review-a-saved-result).
 
-1. Wait for other tasks and conversations on this repository to stop. Keep the
-   original checkout on its starting commit, with no staged or local changes.
-2. Choose **Apply to project**. Read the complete file list, including any
-   setup files hidden in the normal comparison. Confirm the destination.
-3. Use **Show in Finder** to inspect the project. AgentPane creates no commit
-   and pushes nothing. **Undo** restores the original contents only if the
-   applied files, checkout, branch and starting commit still match.
+### Local review commits
 
-Apply supports additions, edits and deletions of regular, non-executable
-UTF-8 text files in existing directories. The first implementation requires
-ordinary 0644 permissions, unambiguous ASCII paths, a previewable diff and
-the same filesystem as the private backup. It accepts up to 256 changed
-files, 512 KiB per side and 8 MiB across both sides. Symbolic links, hard
-links, submodules, unsupported modes, binary content and missing directories
-can block the whole result. Use **Save project copy…** or **Save patch…** to keep or
-integrate a result separately.
+Each separate task has its own local branch and worktree. Your active
+checkout can stay on another branch. Review the proposed setup and local
+Git hooks before work starts. If required signing or a hook is unavailable,
+resolve the issue before you queue the task.
+
+The first changed candidate gets a local commit before code review.
+Each changed repair adds one commit. A second reviewer, an unchanged
+retry and final verification use the existing commit. Check the full
+result from the starting commit and the changes since the previous round.
+
+A commit records work. The review, checks and your decision are separate.
+**Accept result** keeps the branch local. You can leave it there. Full
+access for a task does not grant publication or merge permission.
+
+### Publish a pull request
+
+1. In **Project settings → Repository**, choose **Pull request repository**.
+   Select a configured GitHub.com destination and confirm. The target
+   has the same name as the task's starting branch. Its history must
+   include the commit where the task started. You can keep working
+   locally without a remote.
+2. Choose **Review pull request…** on the accepted result. AgentPane
+   contacts GitHub using the GitHub CLI sign-in. Check the account, PR
+   destination and target before continuing.
+3. Review each outgoing commit. An earlier commit can expose a file that
+   a later commit removed. Check repository visibility, the checks that
+   a push can start, the PR title and the description.
+4. Choose **Push and create PR**. AgentPane checks the branch and approval
+   again, pushes the task branch and confirms the remote commit. Then it
+   opens the PR. A push can succeed even if the PR does not open.
+5. Review the PR before you decide whether to merge it. If you request
+   changes, the new commits stay local through verification. Review the
+   new history and choose **Push update to this PR** to publish those commits.
+
+### If publication takes a long time
+
+AgentPane fetches the target history in a private repository. Each fetch
+or push can take up to five minutes. A Git pack file has a 128 MiB limit
+here. A long history can reach it even for a small task. If the service
+cannot inspect the history, keep the result local.
+
+After an interruption, check the branch and PR on GitHub and refresh
+the result. AgentPane can confirm an observed push without sending it
+again. If GitHub refused the push, review the current destination and
+approve another attempt. If a push might still be in flight, seeing the
+previous branch tip alone cannot rule it out. The task stays on hold
+until AgentPane can verify the outcome.
+
+### Merge a pull request
+
+Check the PR number, task commit, target, files, checks, reviews and merge
+method. Choose **Approve and merge** for this exact PR and revision. Your
+decision in AgentPane is separate from any approvals GitHub requires.
+Follow the link to GitHub if a merge queue or repository rule requires
+action there. Refresh to see the confirmed outcome.
+
+When the branch changes, check which branch moved. A different PR head
+requires a new review of that revision. A changed target can affect the
+diff or merge eligibility. AgentPane rechecks the target before submitting
+the merge, but the target can still move while GitHub handles the request.
+AgentPane checks the merged result before releasing dependent work.
+If GitHub squashes or rebases a single commit and AgentPane lacks a
+confirmed merge method, the history cannot distinguish those operations.
+The task stays on hold even after a refresh. Changes to a merged file
+before confirmation can also prevent verification. Inspect the PR and
+its target on GitHub before continuing.
+
+You may still need to update your local starting branch. Your open folder
+and index stay unchanged. To reverse merged work, use a new task and PR.
+
+### File limits
+
+The limit is 256 affected files, 10 MiB per file and 100 MiB in total.
+For binary files and changes too large to display, check the path, sizes,
+modes and file digest. Unsupported file types, ambiguous paths, links and
+Git filters can stop the operation. **Save project copy…** and
+**Save patch…** have separate limits. A text patch may be unavailable
+for a binary result.
 
 ## If delivery stops
 
-**Check project again** rechecks the checkout. Preserve any later edits before
-retrying. AgentPane saves a private backup under the instance’s
-`artifacts/delivery-<operation-id>` directory. The zero-based list in
-`files.json` maps each path to its `before-<index>` backup, if previously
-present. Keep these folders private and intact while investigating a failure.
+Keep the worktree, local branch and AgentPane data intact. Reopen the
+task and check the current operation. A saved request confirms receipt.
+AgentPane checks the local commit, remote branch, PR and merged result
+separately. A lost reply can leave a completed step. If the app confirms
+the push alone, review the remaining PR step before you continue.
 
-Delivery moves one file at a time. An interrupted operation can leave some
-changes in place. Its durable reservation keeps queued work from starting on
-that repository. Archiving the task and relinking its project must also wait.
-Reopen the same task and choose **Continue applying changes** or **Continue undoing changes**. AgentPane
-checks the complete backup, staged files and every destination before moving
-another file. If changes conflict, compare the project and backup. **Stop and keep current files…** explicitly releases the reservation while preserving
-the files exactly as they are. Choose **Manual** under **Start queued tasks** first
-if you still need to reconcile a partial result. Request retries use the saved operation ID.
+Check any unknown outcome before trying again. Restarting or restoring
+a backup cannot reverse a commit, push, PR, merge or hook.

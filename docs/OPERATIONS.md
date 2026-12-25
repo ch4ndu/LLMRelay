@@ -55,9 +55,11 @@ the full result.
 
 Choose **Accept result** when the work meets your request.
 Acceptance records your decision. An **Original folder** task already changed
-the checkout. For a **Separate workspace** task, review **Accepted changes**
-before choosing **Apply to project**. See [delivery and recovery](TASKDECK_LEDGER_DELIVERY.md#applying-a-result)
-for file limits, **Undo** and interrupted deliveries.
+the checkout. For a **Separate workspace** task, open **View accepted
+changes** and choose **Review pull request…**. Review reads the destination
+on GitHub. You can leave the work on this Mac, approve creating a PR or
+inspect an existing PR. See [publication and recovery](TASKDECK_LEDGER_DELIVERY.md#delivering-a-result)
+for the separate approvals, file limits and interrupted operations.
 
 The inline viewer supports UTF-8 text up to 512 KiB per side, 20,000 lines
 and 16 KiB per line. Larger files and binary data retain their file summary.
@@ -138,17 +140,28 @@ first task, use the [README walkthrough](../README.md#create-a-useful-first-task
 
 ## Chats and recordings
 
-**New chats and typing are unavailable.** The terminal cannot verify
-which conversation and account would receive a message. Check
-**Settings → Chat and recordings** for availability. The **Chat** tab
-appears when the data folder contains a chat.
+Check **Settings → Chat and recordings** for availability. **Chat**
+appears for a supported CLI or when you have saved chats. Each chat
+uses its own process and leaves all task places free.
 
-1. Select a chat. If the service can identify the live terminal, you
-   can view and resize it. A chat uses no task slot.
-2. **Pause recording…** leaves the CLI running. **Resume recording…**
+1. Choose **Chat → New chat** and give it a title. Select the project,
+   choose a folder or select **General folder**. Review both consent
+   options, choose **Open chat…** and confirm. Claude uses its
+   normal Mac sign-in.
+   You can change accounts in the CLI. AgentPane keeps the conversation
+   selected. Opening a chat sends no question.
+2. When **Ready to send** appears, review the output and choose
+   **Connect terminal**. Type or paste plain text. Choose **Send**
+   or press **⌘Return**. Each message can cost credits.
+   Wait for the reply before sending again. No tools, commands or raw
+   keystrokes are available. If confirmation is lost, check the output
+   before deciding what to do. AgentPane never sends the message again
+   on its own. Press **Escape** or **⌘.** to disconnect and clear unsent text.
+   Disconnect before managing recordings or closing the chat.
+3. **Pause recording…** leaves the CLI running. **Resume recording…**
    saves new output only. **Saved recording** shows what was kept.
-   A saved copy can include private text echoed to the terminal.
-3. **Close chat…** stops the CLI and keeps the recording. If closure
+   A saved copy can include private text repeated in a reply.
+4. **Close chat…** stops the CLI and keeps the recording. If closure
    could not be verified, the folder stays reserved. Check the reason
    and choose **Retry close…** when safe.
 
@@ -776,7 +789,7 @@ The export omits setup previews, runtime proof challenges, local paths, freeform
 
 Open **Settings → Service and recovery → Start fresh…** or use **Recovery steps → Start fresh…** when the service is unavailable. Check the full paths before continuing. An app opened with `--data-dir` leaves the usual selection alone. Return to the same explicit path to check the recorded outcome.
 
-**Keep old data** is selected initially. Review running work, unapplied results, saved ideas, task drafts, unsent drafts on this Mac, open and closed chats, unconfirmed requests and known backups. An unknown count means AgentPane could not inspect it. If the preview changes, review the new one. A pending request stays with the old folder. Do not send it again just because a reply was lost.
+**Keep old data** is selected initially. Review running work, results awaiting a confirmed merge, saved ideas, task drafts, unsent drafts on this Mac, open and closed chats, unconfirmed requests and known backups. An unknown count means AgentPane could not inspect it. If the preview changes, review the new one. A pending request stays with the old folder. Do not send it again just because a reply was lost.
 
 Confirming asks the service to stop. AgentPane waits for its exit and checks for remaining work. If it cannot verify shutdown, keep the old folder selected. Use a matching version to stop the service and check again. If some work already stopped, check its status before resuming. An incompatible version cannot open the old database. If your last shutdown record predates the process checks, start and quit a compatible build with those checks before trying again. Finish an interrupted switch with the version that began it.
 
@@ -1074,7 +1087,7 @@ reuse old qualification evidence to bypass these checks.
 
 ## Database restore points
 
-This pre-beta build creates schema 4 in an empty workspace. The service checks
+This pre-beta build creates schema 5 in an empty workspace. The service checks
 the instance lock and any interrupted restore before opening the database.
 Use a matching app to inspect earlier data. For an incompatible database,
 review [Start fresh and retained data](#start-fresh-and-retained-data).

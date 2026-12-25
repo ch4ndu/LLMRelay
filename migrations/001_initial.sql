@@ -1,4 +1,4 @@
--- AgentPane database schema 4. The service creates it in a single transaction.
+-- AgentPane database schema 5. The service creates it in a single transaction.
 
 -- Projects, tasks and workspaces
 
@@ -123,6 +123,39 @@ CREATE TABLE workspaces (
     updated_at TEXT NOT NULL
 );
 
+CREATE TABLE delivery_workspaces (
+    workspace_id TEXT PRIMARY KEY REFERENCES workspaces(id),
+    generation TEXT NOT NULL
+);
+
+CREATE TABLE task_branch_owners (
+    attempt_id TEXT PRIMARY KEY REFERENCES attempts(id),
+    task_id TEXT NOT NULL REFERENCES tasks(id),
+    workspace_id TEXT NOT NULL UNIQUE REFERENCES workspaces(id),
+    parent TEXT REFERENCES task_branch_owners(attempt_id),
+    branch TEXT NOT NULL,
+    head TEXT NOT NULL,
+    generation TEXT NOT NULL UNIQUE,
+    state TEXT NOT NULL CHECK(state IN ('reserved','owned','retained'))
+);
+CREATE UNIQUE INDEX one_task_branch_owner ON task_branch_owners(branch) WHERE state='owned';
+CREATE UNIQUE INDEX one_task_branch_reservation ON task_branch_owners(branch) WHERE state='reserved';
+CREATE TRIGGER task_branch_transfer BEFORE UPDATE OF attempt_id,separate_workspace ON claims
+WHEN NEW.attempt_id<>OLD.attempt_id AND EXISTS (
+    SELECT 1 FROM task_branch_owners WHERE attempt_id=OLD.attempt_id
+) AND NOT EXISTS (
+    SELECT 1 FROM task_branch_owners parent JOIN task_branch_owners child ON child.parent=parent.attempt_id
+    JOIN rework_workspace_bindings b ON b.new_attempt_id=child.attempt_id AND b.parent_attempt_id=parent.attempt_id
+    WHERE parent.attempt_id=OLD.attempt_id AND child.attempt_id=NEW.attempt_id
+      AND parent.task_id=OLD.task_id AND child.task_id=NEW.task_id AND OLD.task_id=NEW.task_id
+      AND b.claim_id=OLD.id AND OLD.id=NEW.id AND b.intent_state='materializing'
+      AND parent.workspace_id=b.parent_workspace_id AND child.workspace_id=b.workspace_id
+      AND parent.state='retained' AND child.state='owned' AND parent.branch=child.branch
+      AND parent.head=child.head AND child.head=b.worktree_head
+      AND NEW.repository_identity=OLD.repository_identity AND OLD.state='running' AND NEW.state='running'
+)
+BEGIN SELECT RAISE(ABORT,'task branch transfer requires the verified child'); END;
+
 CREATE TABLE snapshots (
     id TEXT PRIMARY KEY,
     attempt_id TEXT NOT NULL REFERENCES attempts(id),
@@ -157,6 +190,36 @@ CREATE UNIQUE INDEX one_active_freeze_per_attempt
 ON freeze_intents(attempt_id)
 WHERE state IN ('reserved','capturing','recovery_required');
 CREATE INDEX freeze_intents_state ON freeze_intents(state, updated_at);
+
+CREATE TABLE local_review_rounds (
+    freeze_id TEXT PRIMARY KEY REFERENCES freeze_intents(id),
+    attempt_id TEXT NOT NULL REFERENCES attempts(id),
+    draft_id TEXT NOT NULL UNIQUE,
+    draft_json TEXT NOT NULL,
+    parent TEXT NOT NULL,
+    proof TEXT NOT NULL,
+    snapshot_id TEXT REFERENCES snapshots(id),
+    candidate_hash TEXT,
+    commit_oid TEXT,
+    tree TEXT,
+    subject TEXT,
+    changed INTEGER NOT NULL DEFAULT 0,
+    resume_id TEXT UNIQUE,
+    resume_version INTEGER,
+    CHECK ((snapshot_id IS NULL) = (candidate_hash IS NULL))
+);
+CREATE INDEX local_review_attempt ON local_review_rounds(attempt_id);
+
+CREATE VIEW sealed_local_candidates AS
+SELECT DISTINCT r.attempt_id,r.candidate_hash,r.snapshot_id
+FROM local_review_rounds r JOIN freeze_intents f ON f.id=r.freeze_id AND f.state='complete'
+JOIN task_branch_owners o ON o.attempt_id=r.attempt_id AND o.state='owned' AND o.head=r.commit_oid
+JOIN snapshots s ON s.id=r.snapshot_id AND s.attempt_id=r.attempt_id AND s.complete=1
+  AND s.workspace_id=o.workspace_id AND s.candidate_head=o.head AND s.kind='candidate'
+  AND s.manifest_hash=r.candidate_hash AND s.workspace_hash=r.candidate_hash
+WHERE f.result_snapshot_id=r.snapshot_id AND NOT EXISTS (
+    SELECT 1 FROM local_review_rounds p WHERE p.attempt_id=r.attempt_id AND p.snapshot_id IS NULL
+);
 
 CREATE TABLE import_records (
     source_identity TEXT PRIMARY KEY,
@@ -215,6 +278,46 @@ CREATE TABLE task_start_requests (
     version INTEGER NOT NULL,
     branch TEXT,
     scope_hash TEXT NOT NULL
+);
+
+CREATE TABLE project_starting_branches (
+    project_id TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
+    version INTEGER NOT NULL CHECK(version>=0),
+    branch TEXT,
+    checkout_json TEXT NOT NULL CHECK(json_valid(checkout_json))
+);
+
+CREATE TABLE delivery_repositories (
+    project_id TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
+    registration TEXT NOT NULL,
+    repository TEXT NOT NULL,
+    version INTEGER NOT NULL CHECK(version > 0)
+);
+
+CREATE TABLE task_starting_branches (
+    task_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+    branch TEXT,
+    selected_tip TEXT
+);
+
+CREATE TRIGGER task_inherit_starting_branch AFTER INSERT ON tasks BEGIN
+    INSERT INTO task_starting_branches(task_id,branch)
+        SELECT NEW.id,branch FROM project_starting_branches WHERE project_id=NEW.project_id;
+END;
+
+CREATE TABLE task_workspace_plans (
+    task_id TEXT PRIMARY KEY NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    branch TEXT NOT NULL,
+    reviewed_base TEXT NOT NULL,
+    review_json TEXT NOT NULL CHECK(json_valid(review_json)),
+    explicit_review INTEGER NOT NULL CHECK(explicit_review IN (0,1)),
+    reserved_base TEXT
+);
+
+CREATE TABLE workspace_setup_runs (
+    workspace_id TEXT PRIMARY KEY NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+    state TEXT NOT NULL CHECK(state IN ('preparing','ready','failed')),
+    inventory_json TEXT NOT NULL CHECK(json_valid(inventory_json))
 );
 
 CREATE TABLE scheduler_projects (
@@ -1963,6 +2066,12 @@ CREATE TABLE task_recipe_revisions (
     CHECK(preset!='repository_research' OR required_check_ids_json='[]')
 );
 
+CREATE TABLE recipe_starting_branches (
+    revision_id TEXT PRIMARY KEY REFERENCES task_recipe_revisions(id),
+    branch TEXT,
+    selected_tip TEXT
+);
+
 CREATE TABLE task_recipe_bindings (
     task_id TEXT PRIMARY KEY REFERENCES tasks(id),
     project_id TEXT NOT NULL REFERENCES projects(id),
@@ -2417,6 +2526,22 @@ CREATE TABLE operation_receipts (
 CREATE UNIQUE INDEX one_pending_checkout_delivery ON operation_receipts(actor_key)
 WHERE operation_kind='taskdeck_delivery_pending';
 
+CREATE VIEW pending_publications AS
+SELECT actor_key AS task_id, json_extract(result_json,'$.target.project_id') AS project_id
+FROM operation_receipts r
+WHERE operation_kind='pull_request_v5'
+  AND json_extract(result_json,'$.state') IN ('pushing','updating','creating','interrupted','merging','queued')
+  AND NOT EXISTS(SELECT 1 FROM operation_receipts newer
+    WHERE newer.operation_kind='pull_request_v5' AND newer.actor_key=r.actor_key AND newer.rowid>r.rowid);
+
+CREATE TRIGGER pending_publication_end BEFORE INSERT ON task_ends
+WHEN EXISTS(SELECT 1 FROM pending_publications WHERE task_id=NEW.task_id)
+BEGIN SELECT RAISE(ABORT,'Refresh the pending publication before ending this task.'); END;
+
+CREATE TRIGGER pending_publication_destination BEFORE UPDATE ON delivery_repositories
+WHEN EXISTS(SELECT 1 FROM pending_publications WHERE project_id=OLD.project_id)
+BEGIN SELECT RAISE(ABORT,'Refresh the pending publication before changing its destination.'); END;
+
 CREATE TABLE attention_observations (
     id TEXT PRIMARY KEY,
     entity_kind TEXT NOT NULL CHECK(entity_kind IN (
@@ -2654,9 +2779,10 @@ BEGIN UPDATE state_revision SET revision = revision + 1; END;
 
 CREATE TRIGGER delivery_project_relink BEFORE UPDATE OF repository_path,repository_identity ON projects
 WHEN (NEW.repository_path IS NOT OLD.repository_path OR NEW.repository_identity IS NOT OLD.repository_identity)
- AND EXISTS (SELECT 1 FROM operation_receipts WHERE operation_kind='taskdeck_delivery_pending'
+ AND (EXISTS (SELECT 1 FROM operation_receipts WHERE operation_kind='taskdeck_delivery_pending'
     AND json_extract(result_json,'$.target.project_id')=OLD.id)
-BEGIN SELECT RAISE(ABORT,'finish applying or undoing this result before relinking'); END;
+    OR EXISTS(SELECT 1 FROM pending_publications WHERE project_id=OLD.id))
+BEGIN SELECT RAISE(ABORT,'Resolve pending publication before relinking.'); END;
 
 CREATE TRIGGER state_revision_tasks_insert AFTER INSERT ON tasks
 BEGIN UPDATE state_revision SET revision = revision + 1; END;
@@ -2679,10 +2805,11 @@ WHEN OLD.id IS NOT NEW.id OR OLD.project_id IS NOT NEW.project_id OR OLD.title I
 BEGIN UPDATE state_revision SET revision = revision + 1; END;
 
 CREATE TRIGGER delivery_task_archive BEFORE UPDATE OF archived_at ON tasks
-WHEN NEW.archived_at IS NOT NULL AND EXISTS (
+WHEN NEW.archived_at IS NOT NULL AND (EXISTS (
     SELECT 1 FROM operation_receipts WHERE operation_kind='taskdeck_delivery_pending'
     AND json_extract(result_json,'$.target.task_id')=OLD.id)
-BEGIN SELECT RAISE(ABORT,'finish applying or undoing this result before archiving'); END;
+    OR EXISTS(SELECT 1 FROM pending_publications WHERE task_id=OLD.id))
+BEGIN SELECT RAISE(ABORT,'Resolve pending publication before archiving.'); END;
 
 CREATE TRIGGER state_revision_ideas_insert AFTER INSERT ON ideas
 BEGIN UPDATE state_revision SET revision = revision + 1; END;
@@ -2780,6 +2907,20 @@ BEGIN SELECT RAISE(ABORT,'End prevents a new workspace capture'); END;
 CREATE TRIGGER end_new_review BEFORE INSERT ON review_requests
 WHEN EXISTS(SELECT 1 FROM task_end_attempts WHERE attempt_id=NEW.attempt_id)
 BEGIN SELECT RAISE(ABORT,'End prevents a new review'); END;
+CREATE TRIGGER local_review_required BEFORE INSERT ON review_requests
+WHEN NEW.review_kind IN ('code','final') AND NEW.delivery_state IN ('reserved','launching')
+ AND (EXISTS(SELECT 1 FROM task_branch_owners WHERE attempt_id=NEW.attempt_id)
+   OR EXISTS(SELECT 1 FROM local_review_rounds WHERE attempt_id=NEW.attempt_id))
+ AND NOT EXISTS(SELECT 1 FROM sealed_local_candidates s JOIN attempts a ON a.id=s.attempt_id
+     WHERE s.attempt_id=NEW.attempt_id AND s.candidate_hash=NEW.candidate_hash AND a.candidate_hash=s.candidate_hash)
+BEGIN SELECT RAISE(ABORT,'Finish the local commit before reserving a review'); END;
+CREATE TRIGGER local_review_dispatch BEFORE UPDATE OF delivery_state ON review_requests
+WHEN NEW.review_kind IN ('code','final') AND NEW.delivery_state IN ('reserved','launching','delivered')
+ AND (EXISTS(SELECT 1 FROM task_branch_owners WHERE attempt_id=NEW.attempt_id)
+   OR EXISTS(SELECT 1 FROM local_review_rounds WHERE attempt_id=NEW.attempt_id))
+ AND NOT EXISTS(SELECT 1 FROM sealed_local_candidates s JOIN attempts a ON a.id=s.attempt_id
+     WHERE s.attempt_id=NEW.attempt_id AND s.candidate_hash=NEW.candidate_hash AND a.candidate_hash=s.candidate_hash)
+BEGIN SELECT RAISE(ABORT,'Finish the local commit before dispatching a review'); END;
 CREATE TRIGGER end_review_dispatch BEFORE UPDATE OF delivery_state ON review_requests
 WHEN NEW.delivery_state IN ('reserved','launching') AND NEW.delivery_state!=OLD.delivery_state
     AND EXISTS(SELECT 1 FROM task_end_attempts WHERE attempt_id=NEW.attempt_id)
@@ -2831,6 +2972,11 @@ CREATE TRIGGER state_revision_task_start_requests_update AFTER UPDATE ON task_st
 WHEN OLD.task_id IS NOT NEW.task_id OR OLD.start_id IS NOT NEW.start_id
   OR OLD.version IS NOT NEW.version OR OLD.branch IS NOT NEW.branch OR OLD.scope_hash IS NOT NEW.scope_hash
 BEGIN UPDATE state_revision SET revision = revision + 1; END;
+
+CREATE TRIGGER state_revision_workspace_setup_insert AFTER INSERT ON workspace_setup_runs
+BEGIN UPDATE state_revision SET revision=revision+1; END;
+CREATE TRIGGER state_revision_workspace_setup_update AFTER UPDATE ON workspace_setup_runs
+BEGIN UPDATE state_revision SET revision=revision+1; END;
 
 -- A task edit cannot turn an outstanding one-task Start into automatic queue authority.
 CREATE TRIGGER task_start_invalidated AFTER UPDATE OF version, lifecycle, archived_at ON tasks
@@ -2972,22 +3118,70 @@ AND EXISTS (SELECT 1 FROM claims WHERE repository_identity=NEW.repository_identi
             AND separate_workspace IS NOT NULL AND state IN ('reserved','launching','running','unknown','stopping'))
 BEGIN SELECT RAISE(ABORT,'a separate workspace is still active'); END;
 
+-- The reservation stays on the task's selected commit. Only the new worktree starts
+-- at the reviewed snapshot head, which can include commits made by the parent.
+CREATE VIEW rework_workspace_bindings AS
+SELECT ri.id AS intent_id,ri.state AS intent_state,ri.updated_at AS reservation,
+       ri.parent_attempt_id,ri.new_attempt_id,ri.snapshot_id,
+       a.task_id,c.id AS claim_id,c.separate_workspace,parent.id AS parent_workspace_id,
+       w.id AS workspace_id,w.repository_identity,w.path,w.base_revision,w.worktree_head,
+       source.manifest_hash
+FROM rework_intents ri
+JOIN attempts a ON a.id=ri.new_attempt_id AND a.parent_attempt_id=ri.parent_attempt_id
+JOIN attempts previous ON previous.id=ri.parent_attempt_id AND previous.task_id=a.task_id
+JOIN tasks t ON t.id=a.task_id JOIN projects p ON p.id=t.project_id
+JOIN claims c ON c.attempt_id=previous.id AND c.task_id=t.id AND c.state='running'
+JOIN workspaces parent ON parent.attempt_id=previous.id AND parent.state='ready'
+JOIN workspaces w ON w.attempt_id=a.id
+JOIN snapshots source ON source.id=ri.snapshot_id AND source.attempt_id=previous.id
+LEFT JOIN task_workspace_plans plan ON plan.task_id=t.id
+WHERE previous.status='rework_staging' AND a.status='materialization_pending'
+  AND c.repository_identity=p.repository_identity AND parent.repository_identity=c.repository_identity
+  AND w.repository_identity=c.repository_identity AND (c.separate_workspace IS NULL OR c.separate_workspace=parent.id)
+  AND parent.base_revision=previous.base_revision AND a.base_revision=previous.base_revision
+  AND w.base_revision=a.base_revision AND w.worktree_head=source.snapshot_base
+  AND (plan.reserved_base=a.base_revision OR (plan.task_id IS NULL AND a.base_revision=source.snapshot_base))
+  AND source.complete=1 AND (source.kind='candidate' OR
+       (source.kind='accepted' AND previous.accepted_snapshot_id=source.id AND previous.candidate_hash=source.manifest_hash))
+  AND (NOT EXISTS(SELECT 1 FROM task_branch_owners WHERE attempt_id=previous.id)
+       OR EXISTS(SELECT 1 FROM local_review_rounds r
+         JOIN freeze_intents f ON f.id=r.freeze_id AND f.state='complete' AND f.result_snapshot_id=r.snapshot_id
+         JOIN snapshots sealed ON sealed.id=r.snapshot_id AND sealed.attempt_id=previous.id
+           AND sealed.workspace_id=parent.id AND sealed.kind='candidate' AND sealed.complete=1
+         WHERE r.attempt_id=previous.id AND r.commit_oid=source.snapshot_base
+           AND sealed.candidate_head=r.commit_oid AND sealed.manifest_hash=r.candidate_hash
+           AND sealed.workspace_hash=r.candidate_hash AND r.candidate_hash=source.manifest_hash))
+  AND ((source.workspace_id=parent.id AND source.workspace_hash=source.manifest_hash
+        AND source.original_base=a.base_revision AND source.candidate_head=source.snapshot_base)
+       OR (source.workspace_id IS NULL AND source.workspace_hash IS NULL
+           AND source.original_base IS NULL AND source.candidate_head IS NULL))
+  AND json_extract(source.manifest_json,'$.repository_identity')=w.repository_identity
+  AND json_extract(source.manifest_json,'$.snapshot_base')=w.worktree_head
+  AND ((json_extract(source.manifest_json,'$.schema')=2
+        AND json_extract(source.manifest_json,'$.original_base')=a.base_revision
+        AND json_extract(source.manifest_json,'$.candidate_head')=w.worktree_head)
+       OR (json_extract(source.manifest_json,'$.schema')=1 AND w.worktree_head=w.base_revision))
+  AND json_extract(w.policy_json,'$.lineage_snapshot_id')=source.id
+  AND ((json_extract(w.policy_json,'$.workspace_mode')='isolated_worktree'
+        AND json_extract(w.policy_json,'$.workspace_ownership')='owned_worktree'
+        AND w.path!=parent.path AND w.path!=p.repository_path)
+       OR (json_extract(w.policy_json,'$.workspace_mode')='main_checkout'
+           AND json_extract(w.policy_json,'$.workspace_ownership')='borrowed_checkout'
+           AND w.path=parent.path AND c.separate_workspace IS NULL));
+
 CREATE TRIGGER preserve_workspace_reservation BEFORE UPDATE OF separate_workspace,repository_identity,attempt_id,task_id,state ON claims
 WHEN ((NEW.separate_workspace IS NOT NULL OR OLD.separate_workspace IS NOT NULL)
       AND (NEW.repository_identity!=OLD.repository_identity OR NEW.task_id!=OLD.task_id
            OR ((NEW.attempt_id!=OLD.attempt_id OR NEW.separate_workspace IS NOT OLD.separate_workspace)
                AND NOT EXISTS (
                  -- Rework transfers the running claim only when publishing its exact child.
-                 SELECT 1 FROM rework_intents ri JOIN attempts a ON a.id=ri.new_attempt_id
-                 JOIN workspaces w ON w.attempt_id=a.id
-                 JOIN workspaces parent ON parent.attempt_id=ri.parent_attempt_id
-                 JOIN snapshots source ON source.id=ri.snapshot_id AND source.attempt_id=parent.attempt_id
-                 WHERE OLD.state='running' AND NEW.state='running' AND ri.state='materializing'
-                   AND ri.parent_attempt_id=OLD.attempt_id AND ri.new_attempt_id=NEW.attempt_id
-                   AND a.task_id=OLD.task_id AND a.status='materialization_pending'
-                   AND parent.id=OLD.separate_workspace AND w.id=NEW.separate_workspace
-                   AND w.repository_identity=OLD.repository_identity AND w.state='ready'
-                   AND w.path!=parent.path AND source.complete=1 AND w.base_revision=source.snapshot_base
+                 SELECT 1 FROM rework_workspace_bindings b
+                 JOIN workspaces w ON w.id=b.workspace_id
+                 JOIN workspaces parent ON parent.id=b.parent_workspace_id
+                 WHERE OLD.state='running' AND NEW.state='running' AND b.claim_id=OLD.id AND NEW.id=OLD.id
+                   AND b.intent_state='materializing' AND b.parent_attempt_id=OLD.attempt_id AND b.new_attempt_id=NEW.attempt_id
+                   AND b.task_id=OLD.task_id AND parent.id=OLD.separate_workspace AND w.id=NEW.separate_workspace
+                   AND w.repository_identity=OLD.repository_identity AND w.state='ready' AND w.path!=parent.path
                    AND json_extract(w.policy_json,'$.workspace_ownership')='owned_worktree'
                    AND json_extract(w.policy_json,'$.workspace_mode')='isolated_worktree'
                    AND NOT EXISTS (SELECT 1 FROM claims c JOIN workspaces other ON other.attempt_id=c.attempt_id

@@ -1253,7 +1253,7 @@ fn delivery_undone(db: &Connection, project: &str, snapshot: &str) -> Result<boo
     Ok(db.prepare_cached(
         "SELECT coalesce((SELECT json_extract(result_json,'$.state')='undone'
            FROM operation_receipts WHERE actor_key=(SELECT repository_identity FROM projects WHERE id=?1)
-             AND operation_kind='taskdeck_delivery' AND json_extract(result_json,'$.target.snapshot_id')=?2
+             AND operation_kind IN ('taskdeck_delivery','taskdeck_delivery_v5') AND json_extract(result_json,'$.target.snapshot_id')=?2
            ORDER BY rowid DESC LIMIT 1),0)")?.query_row(
         params![project, snapshot],
         |r| r.get(0),
@@ -1530,6 +1530,22 @@ fn current_candidate(
         return Ok(None);
     };
     Ok((item.reference(reference.root_id)? == *reference).then_some(item))
+}
+
+// Charge preparation and publication to one budget, excluding workspace validation.
+pub(crate) fn publish_workspace_lessons(
+    tx: &rusqlite::Transaction<'_>,
+    attempt: &str,
+    mut prepared: Option<PreparedLessons>,
+    workspace_elapsed: Duration,
+) -> Result<()> {
+    if let Some(p) = &mut prepared {
+        p.deadline = p
+            .deadline
+            .checked_add(workspace_elapsed)
+            .unwrap_or(p.deadline);
+    }
+    publish_lessons(tx, attempt, prepared.as_ref())
 }
 
 // Call only after the matching workspace and attempt transitions, before commit.

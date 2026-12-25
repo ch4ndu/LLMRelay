@@ -220,16 +220,16 @@ fn task_check_stopped(connection: &rusqlite::Connection, attempt: &str, run: &st
 const TASK_CHECK_STOP: &str =
     "Full access paused, ended or changed. Review the task before running this check again.";
 
-struct SelectedCommand<'a> {
-    workspace: &'a str,
-    kind: &'a str,
-    executable: Option<String>,
-    arguments: Option<&'a str>,
-    shell: Option<String>,
-    cwd: &'a str,
-    timeout_seconds: i64,
-    revision: i64,
-    relevant_inputs: &'a str,
+pub(crate) struct SelectedCommand<'a> {
+    pub(crate) workspace: &'a str,
+    pub(crate) kind: &'a str,
+    pub(crate) executable: Option<String>,
+    pub(crate) arguments: Option<&'a str>,
+    pub(crate) shell: Option<String>,
+    pub(crate) cwd: &'a str,
+    pub(crate) timeout_seconds: i64,
+    pub(crate) revision: i64,
+    pub(crate) relevant_inputs: &'a str,
 }
 
 fn escapes_root(path: &Path) -> bool {
@@ -246,7 +246,7 @@ fn escapes_root(path: &Path) -> bool {
 
 /// The contained spec of an exact selected command and the hash of its
 /// relevant inputs as they are now in the worktree.
-fn selected_check_spec(command: &SelectedCommand<'_>) -> Result<(CheckSpec, String)> {
+pub(crate) fn selected_check_spec(command: &SelectedCommand<'_>) -> Result<(CheckSpec, String)> {
     let cwd_path = PathBuf::from(command.cwd);
     if escapes_root(&cwd_path) {
         bail!("selected check cwd must remain inside the worktree")
@@ -258,6 +258,7 @@ fn selected_check_spec(command: &SelectedCommand<'_>) -> Result<(CheckSpec, Stri
     }
     let inputs: Vec<String> = serde_json::from_str(command.relevant_inputs)?;
     let mut input_hashes = Vec::new();
+    let mut input_bytes = 0u64;
     for relative in inputs {
         if escapes_root(Path::new(&relative)) {
             bail!("check relevant input escapes the worktree")
@@ -268,7 +269,20 @@ fn selected_check_spec(command: &SelectedCommand<'_>) -> Result<(CheckSpec, Stri
         if metadata.file_type().is_symlink() || !metadata.is_file() {
             bail!("check relevant input must be a regular non-symlink file: {relative}")
         }
-        input_hashes.push(serde_json::json!({"path":relative,"sha256":hex::encode(sha2::Sha256::digest(std::fs::read(path)?))}));
+        input_bytes = input_bytes
+            .checked_add(metadata.len())
+            .context("Check inputs size overflow")?;
+        if input_bytes > crate::snapshot::SNAPSHOT_LIMIT {
+            bail!("Check inputs exceed 100 MiB")
+        }
+        let data = crate::snapshot::read_snapshot_file(&path)
+            .context("Cannot verify a selected check input within the 10 MiB file limit")?;
+        if data.len() as u64 != metadata.len() {
+            bail!("Check input changed while reading it")
+        }
+        input_hashes.push(
+            serde_json::json!({"path":relative,"sha256":hex::encode(sha2::Sha256::digest(data))}),
+        );
     }
     let inputs_hash = crate::store::json_hash(&input_hashes)?;
     let spec = match command.kind {
@@ -400,6 +414,25 @@ pub(crate) enum SingleAgentCheckAuthorization {
     Missing,
 }
 
+pub(crate) fn require_local_check(
+    executable: Option<&str>,
+    arguments: Option<&str>,
+    shell: Option<&str>,
+) -> Result<()> {
+    let arguments: Vec<String> = serde_json::from_str(arguments.unwrap_or("[]"))?;
+    crate::permissions::validate_check_command(executable, &arguments, shell)
+}
+
+impl SingleAgentCheckIdentity {
+    pub(crate) fn require_local(&self) -> Result<()> {
+        require_local_check(
+            self.executable.as_deref(),
+            self.arguments.as_deref(),
+            self.shell.as_deref(),
+        )
+    }
+}
+
 /// The latest human decision for this exact check identity. A later denial
 /// replaces an earlier authorization; a consumed one-time authorization no
 /// longer authorizes another run.
@@ -409,6 +442,9 @@ pub(crate) fn single_agent_check_authorization(
     check_id: &str,
     identity: &SingleAgentCheckIdentity,
 ) -> Result<SingleAgentCheckAuthorization> {
+    if identity.require_local().is_err() {
+        return Ok(SingleAgentCheckAuthorization::Denied);
+    }
     let latest: Option<(String, String, String, Option<String>)> = connection
         .query_row(
             "SELECT id,decision,lifetime,consumed_at FROM workflow_check_authorizations
@@ -749,6 +785,7 @@ impl CheckService {
     ) -> Result<BrowserCheckRun> {
         self.store
             .require_execution_unheld("selected check execution")?;
+        crate::delivery::round::live(&self.store, attempt)?;
         let (
             workspace,
             candidate,
@@ -762,7 +799,8 @@ impl CheckService {
             acceptance,
             relevant,
         ) = {
-            let connection = self.store.lock()?;
+            let reader = self.store.independent_reader()?;
+            let connection = reader.lock()?;
             if let Some(receipt) = browser_receipt {
                 receipt.require_candidate(&connection, attempt)?;
             }
@@ -776,13 +814,19 @@ impl CheckService {
                 params![attempt,check_id],|row|Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?,row.get::<_,i64>(2)?,row.get::<_,String>(3)?,row.get::<_,Option<String>>(4)?,row.get::<_,Option<String>>(5)?,row.get::<_,Option<String>>(6)?,row.get::<_,String>(7)?,row.get::<_,i64>(8)?,row.get::<_,String>(9)?,row.get::<_,String>(10)?))
             ).optional()?.ok_or_else(||anyhow!("selected check is unavailable for the current selection revision"))?
         };
+        require_local_check(
+            executable.as_deref(),
+            arguments.as_deref(),
+            shell.as_deref(),
+        )?;
         let command_identity = serde_json::json!({"kind":&kind,"executable":&executable,"arguments":&arguments,"shell":&shell,"cwd":&cwd});
         let command_hash = crate::store::json_hash(&command_identity)?;
         let scope_hash = crate::store::json_hash(
             &serde_json::json!({"attempt_id":attempt,"candidate_hash":&candidate,"check_id":check_id,"selected_revision":revision,"cwd":&cwd}),
         )?;
         let authority = {
-            let connection = self.store.lock()?;
+            let reader = self.store.independent_reader()?;
+            let connection = reader.lock()?;
             selected_check_authority(
                 &connection,
                 attempt,
@@ -838,8 +882,10 @@ impl CheckService {
     ) -> Result<serde_json::Value> {
         self.store
             .require_execution_unheld("selected check execution")?;
+        crate::delivery::round::live(&self.store, attempt)?;
         let (identity, authorization) = {
-            let connection = self.store.lock()?;
+            let reader = self.store.independent_reader()?;
+            let connection = reader.lock()?;
             let identity = single_agent_check_identity(&connection, attempt, check_id)?
                 .ok_or_else(|| {
                     anyhow!("the selected check is not current for this run's frozen candidate")
@@ -1094,7 +1140,8 @@ impl CheckService {
         if crate::database::hold_active(&self.store)? {
             return Ok(false);
         }
-        let connection = self.store.lock()?;
+        let reader = self.store.independent_reader()?;
+        let connection = reader.lock()?;
         selected_authorized_on(&connection, attempt, check_id)
     }
 
@@ -1161,31 +1208,17 @@ impl CheckService {
             )?;
             bail!("selected check working directory is no longer a contained directory")
         }
-        let mut command = Command::new(&spec.executable);
+        let mut command =
+            match self.check_command(attempt, &workspace, &spec.executable, &check_root) {
+                Ok(command) => command,
+                Err(error) => {
+                    self.finish_unspawned(&id, "precondition_failed", &error.to_string())?;
+                    return Err(error);
+                }
+            };
         command
             .args(&spec.arguments)
             .current_dir(execution_cwd)
-            .env_clear();
-        for (key, value) in std::env::vars_os() {
-            let name = key.to_string_lossy();
-            if matches!(
-                name.as_ref(),
-                "HOME"
-                    | "PATH"
-                    | "SHELL"
-                    | "TMPDIR"
-                    | "USER"
-                    | "LOGNAME"
-                    | "LANG"
-                    | "TERM"
-                    | "SSL_CERT_FILE"
-                    | "SSL_CERT_DIR"
-            ) || name.starts_with("LC_")
-            {
-                command.env(key, value);
-            }
-        }
-        command
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -1505,6 +1538,7 @@ impl CheckService {
         let mut next_inventory = execution_started;
         let mut recorded = HashMap::new();
         let execution = (|| -> Result<_> {
+            let reader = self.store.independent_reader()?;
             loop {
                 stdout.read_available()?;
                 stderr.read_available()?;
@@ -1512,7 +1546,7 @@ impl CheckService {
                     let observed = inventory()?;
                     observe_descendants(pgid, &mut known, &observed);
                     self.record_new_members(&id, &known, &observed, &mut recorded)?;
-                    if task_check_stopped(&*self.store.lock()?, &attempt, &id)? {
+                    if task_check_stopped(&*reader.lock()?, &attempt, &id)? {
                         task_stopped = true;
                         break Ok((child.try_wait()?, false));
                     }
@@ -1636,6 +1670,10 @@ impl CheckService {
         if status.is_none() {
             self.retain_child(child);
         }
+        if crate::workspace::setup::has_private_files(&*self.store.lock()?, &attempt)? {
+            stdout.discard_output();
+            stderr.discard_output();
+        }
         let stdout_output = stdout.captured();
         let stderr_output = stderr.captured();
         let mut capture = PendingCapture {
@@ -1741,8 +1779,8 @@ impl CheckService {
         elapsed: Duration,
         schedule_limit: Option<&ScheduledCheckLimit>,
     ) -> Result<Option<i32>> {
-        let mut connection = self.store.lock()?;
-        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut connection = self.store.admission_connection()?;
+        let tx = connection.transaction()?;
         let mut exit_code = if recovery_required { None } else { exit_code };
         if task_check_stopped(&tx, attempt, id)? {
             evidence["task_access_stop_reason"] = TASK_CHECK_STOP.into();
@@ -1795,8 +1833,8 @@ impl CheckService {
         selected: Option<&SelectedCheckBinding>,
         browser_receipt: Option<CheckLaunchReceipt<'_>>,
     ) -> Result<CheckReservation> {
-        let mut connection = self.store.lock()?;
-        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut connection = self.store.admission_connection()?;
+        let tx = connection.transaction()?;
         if let Some(request) = browser_receipt {
             let receipt = request.launch;
             if let Some(existing) = browser_launch_receipt_in(
@@ -1889,6 +1927,15 @@ impl CheckService {
                 bail!("selected check command or selection revision changed before reservation")
             }
         }
+        if let Some(binding) = selected {
+            if let SelectedCheckAuthority::TaskAccess {
+                grant_id,
+                single_agent,
+            } = &binding.authority
+            {
+                binding.require_task_access(&tx, attempt, grant_id, *single_agent)?;
+            }
+        }
         tx.execute("INSERT INTO check_runs(id,attempt_id,candidate_hash,executable,arguments_json,cwd,status,evidence_json,created_at,suite_name,check_suite_version,launch_state,check_id,selected_check_revision,inputs_hash,acceptance_coverage_json,freshness_state) VALUES(?1,?2,?3,?4,?5,?6,'launch_reserved',?7,?8,?9,?10,'reserved',?11,?12,?13,?14,'reserved')",params![id,attempt,row.1,spec.executable.to_string_lossy(),serde_json::to_string(&spec.arguments)?,cwd.to_string_lossy(),serde_json::json!({"suite":suite,"ownership":"reserved"}).to_string(),Utc::now().to_rfc3339(),suite,spec.suite_version,selected.map(|value|value.check_id.as_str()),selected.map(|value|value.selected_revision),selected.map(|value|value.inputs_hash.as_str()),selected.map(|value|value.acceptance_coverage.as_str()).unwrap_or("[]")])?;
         if let Some(selected) = selected {
             if !single_agent {
@@ -1901,11 +1948,7 @@ impl CheckService {
                 }
             }
             match &selected.authority {
-                SelectedCheckAuthority::TaskAccess {
-                    grant_id,
-                    single_agent,
-                } => {
-                    selected.require_task_access(&tx, attempt, grant_id, *single_agent)?;
+                SelectedCheckAuthority::TaskAccess { grant_id, .. } => {
                     tx.execute(
                         "UPDATE check_runs SET evidence_json=json_set(evidence_json,'$.task_access_grant_id',?1) WHERE id=?2",
                         params![grant_id, id],
@@ -2086,19 +2129,18 @@ impl CheckService {
     }
 
     fn verify_candidate(&self, snapshot: &str, workspace: &str, hash: &str) -> Result<()> {
-        let (manifest, repository, attempt) = {
+        let (manifest, attempt) = {
             let connection = self.store.lock()?;
-            connection.query_row("SELECT s.manifest_json,p.repository_path,s.attempt_id FROM snapshots s JOIN attempts a ON a.id=s.attempt_id JOIN tasks t ON t.id=a.task_id JOIN projects p ON p.id=t.project_id WHERE s.id=?1 AND s.manifest_hash=?2",params![snapshot,hash],|row|Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?,row.get::<_,String>(2)?)))?
+            connection.query_row(
+                "SELECT manifest_json,attempt_id FROM snapshots WHERE id=?1 AND manifest_hash=?2",
+                params![snapshot, hash],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            )?
         };
         let expected: SnapshotManifest = serde_json::from_str(&manifest)?;
-        let mut repository = crate::workspace::inspect(Path::new(&repository))?;
-        repository.head = if expected.original_base.is_empty() {
-            expected.snapshot_base.clone()
-        } else {
-            expected.original_base.clone()
-        };
         let temp = self.root.join(format!("verify-{}", uuid::Uuid::new_v4()));
-        let (mut observed, _) = crate::snapshot::capture(&repository, Path::new(workspace), &temp)?;
+        let (mut observed, _) =
+            crate::snapshot::capture_task(&self.store, &attempt, Path::new(workspace), &temp)?;
         let binding = crate::review::bind_checkout_delta(&self.store, &attempt, &mut observed);
         std::fs::remove_dir_all(&temp)?;
         let observed_hash = binding?;
@@ -2108,6 +2150,47 @@ impl CheckService {
         }
         Ok(())
     }
+    fn check_command(
+        &self,
+        attempt: &str,
+        workspace: &str,
+        executable: &Path,
+        check_root: &Path,
+    ) -> Result<Command> {
+        let (isolated, identity): (bool, String) = self
+            .store
+            .lock()?
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM workspace_setup_runs s WHERE s.workspace_id=w.id),
+                    w.repository_identity
+             FROM workspaces w JOIN attempts a ON a.id=w.attempt_id
+             JOIN tasks t ON t.id=a.task_id JOIN projects p ON p.id=t.project_id
+             WHERE w.attempt_id=?1 AND w.path=?2 AND w.state='ready'
+               AND w.repository_identity=p.repository_identity",
+                params![attempt, workspace],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .context("Check workspace or repository changed before launch")?;
+        let managed = crate::workspace::branch::managed(&*self.store.lock()?, attempt)?;
+        let mut command = if isolated {
+            let mut command =
+                crate::workspace::setup::check_command(Path::new(workspace), executable)?;
+            configure_check_environment(&mut command, true);
+            command
+        } else {
+            local_check_command(
+                Path::new(workspace),
+                executable,
+                &identity,
+                managed.then_some(check_root),
+            )?
+        };
+        if managed || isolated {
+            crate::delivery::close_inherited_descriptors(&mut command)?;
+        }
+        Ok(command)
+    }
+
     fn spawn_reserved_check(
         &self,
         id: &str,
@@ -2117,11 +2200,11 @@ impl CheckService {
         selected: Option<&SelectedCheckBinding>,
     ) -> Result<(Child, i32, String)> {
         let boot_identity = crate::supervisor::system_boot_identity()?;
-        let mut connection = self.store.lock()?;
+        let mut admission = self.store.admission_connection()?;
         if let Some(limit) = schedule_limit {
             limit.require_runtime()?;
         }
-        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = admission.transaction()?;
         let attempt: String = tx.query_row(
             "SELECT attempt_id FROM check_runs WHERE id=?1 AND (?2 IS NULL OR check_id=?2)",
             params![id, selected.map(|binding| &binding.check_id)],
@@ -2130,6 +2213,7 @@ impl CheckService {
         if crate::workflow::end::blocks_attempt(&tx, &attempt)? {
             bail!("End prevents launching a check for this task")
         }
+        crate::workspace::setup::require_ready(&tx, &attempt)?;
         if checks_held(&tx, &attempt)? {
             return Err(ChecksHeld.into());
         }
@@ -2143,18 +2227,28 @@ impl CheckService {
             } = &binding.authority
             {
                 binding.require_task_access(&tx, &attempt, grant_id, *single_agent)?;
-                if *single_agent {
-                    // Single agent acceptance and history both verify the exact
-                    // authorization at reservation. Bind it to this run only.
-                    tx.execute(
+            }
+        }
+        // Keep the original spawn gate across the marker commit and process handoff.
+        let connection = self.store.lock()?;
+        if let Some(binding) = selected.filter(|binding| {
+            matches!(
+                &binding.authority,
+                SelectedCheckAuthority::TaskAccess {
+                    single_agent: true,
+                    ..
+                }
+            )
+        }) {
+            // Single agent acceptance and history both verify the exact
+            // authorization at reservation. Bind it to this run only.
+            tx.execute(
                         "INSERT INTO workflow_check_authorizations(id,attempt_id,check_id,selected_revision,
                            exact_command_hash,scope_hash,decision,lifetime,created_at,consumed_at)
                          SELECT id,attempt_id,check_id,selected_check_revision,?1,?2,'authorized','once',created_at,?3
                          FROM check_runs WHERE id=?4",
                         params![binding.exact_command_hash,binding.scope_hash,Utc::now().to_rfc3339(),id],
                     )?;
-                }
-            }
         }
         let changed = tx.execute(
             "UPDATE check_runs SET launch_state='spawning',launch_boot_identity=?1,
@@ -3086,6 +3180,15 @@ fn trip_selected_authority_on(
     let Some((revision, kind, executable, arguments, shell, cwd)) = row else {
         return Ok(None);
     };
+    if require_local_check(
+        executable.as_deref(),
+        arguments.as_deref(),
+        shell.as_deref(),
+    )
+    .is_err()
+    {
+        return Ok(None);
+    }
     let candidate: String = connection.query_row(
         "SELECT candidate_hash FROM attempts WHERE id=?1",
         params![attempt],
@@ -3184,6 +3287,129 @@ fn selected_check_authority(
             },
         ),
     )
+}
+
+// Ordinary builds retain network access. Protect the linked worktree pointer
+// and the shared refs even in descendants that replace their environment.
+fn local_check_command(
+    root: &Path,
+    executable: &Path,
+    identity: &str,
+    managed_root: Option<&Path>,
+) -> Result<Command> {
+    let repository = crate::workspace::inspect(root)?;
+    if repository.root != root.canonicalize()? || repository.identity != identity {
+        bail!("Cannot protect Git administration for this check. Review the workspace.")
+    }
+    let mut command = Command::new("/usr/bin/sandbox-exec");
+    configure_check_environment(&mut command, managed_root.is_some());
+    let mut policy = if let Some(check_root) = managed_root {
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+        if !cfg!(target_os = "macos")
+            || repository.root != root
+            || !Path::new("/usr/bin/sandbox-exec").is_file()
+        {
+            bail!("Cannot isolate this check. Review the workspace.")
+        }
+        let scratch = check_root.canonicalize()?.join("tmp");
+        std::fs::DirBuilder::new().mode(0o700).create(&scratch)?;
+        let mut bins = Vec::new();
+        for bin in [
+            "/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin",
+            "/Applications/Xcode.app/Contents/Developer/usr/bin",
+            "/Library/Developer/CommandLineTools/usr/bin",
+        ] {
+            let path = Path::new(bin);
+            if path.try_exists()? && path.canonicalize()? == path {
+                let metadata = path.metadata()?;
+                if metadata.is_dir() && metadata.uid() == 0 && metadata.mode() & 0o022 == 0 {
+                    bins.push(path);
+                }
+            }
+        }
+        let mut ancestors = std::collections::BTreeSet::new();
+        for path in bins.iter().copied().chain([
+            root,
+            repository.common_directory.as_path(),
+            scratch.as_path(),
+        ]) {
+            ancestors.extend(path.ancestors().skip(1));
+        }
+        let mut metadata = String::new();
+        for path in ancestors {
+            metadata.push_str(&format!(" (literal {})", serde_json::to_string(path)?));
+        }
+        bins.extend([Path::new("/usr/bin"), Path::new("/bin")]);
+        command
+            .env("PATH", std::env::join_paths(bins)?)
+            .env("TMPDIR", &scratch)
+            .env("XDG_CACHE_HOME", &scratch)
+            .env("CLANG_MODULE_CACHE_PATH", scratch.join("modules"))
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1");
+        format!(
+            r#"(version 1)
+(deny default)
+(import "dyld-support.sb")
+(allow process-fork process-exec sysctl-read)
+(allow file-read* (literal "/private/var/select/sh") (literal "/var") (subpath {scratch}))
+(allow file-read-metadata (literal "/Applications") (literal "/Library")
+    (literal "/opt") (literal "/opt/homebrew") {metadata})
+(allow file-read* (subpath "/usr") (subpath "/bin") (subpath "/sbin")
+    (subpath "/System/Library") (subpath "/Library/Developer")
+    (subpath "/Applications/Xcode.app") (subpath "/opt/homebrew/Cellar")
+    (literal "/dev/null") (literal "/dev/random") (literal "/dev/urandom")
+    (literal "/private/etc/hosts") (literal "/private/etc/resolv.conf")
+    (subpath "/private/etc/ssl") (subpath {root}) (subpath {common}))
+(deny file-read* (regex #"/([.]ssh|[.]aws|[.]gnupg|[.]config/gh|[.]git-credentials|[.]netrc|Library/Keychains)(/|$)"))
+(allow file-write* (subpath {root}) (subpath {scratch}) (literal "/dev/null"))
+(allow network-outbound (remote ip "*:*"))
+(allow mach-lookup (global-name "com.apple.SystemConfiguration.DNSConfiguration"))
+"#,
+            root = serde_json::to_string(root)?,
+            scratch = serde_json::to_string(&scratch)?,
+            common = serde_json::to_string(&repository.common_directory)?,
+        )
+    } else {
+        "(version 1)\n(allow default)\n".to_owned()
+    };
+    policy.push_str(&crate::workspace::git_write_denials(&repository)?);
+    command.args(["-p", &policy]).arg(executable);
+    Ok(command)
+}
+
+fn configure_check_environment(command: &mut Command, isolated_setup: bool) {
+    command.env_clear();
+    if isolated_setup {
+        command.env("PATH", "/usr/bin:/bin");
+    } else {
+        for (key, value) in std::env::vars_os() {
+            let name = key.to_string_lossy();
+            if matches!(
+                name.as_ref(),
+                "HOME"
+                    | "PATH"
+                    | "SHELL"
+                    | "TMPDIR"
+                    | "USER"
+                    | "LOGNAME"
+                    | "LANG"
+                    | "TERM"
+                    | "SSL_CERT_FILE"
+                    | "SSL_CERT_DIR"
+            ) || name.starts_with("LC_")
+            {
+                command.env(key, value);
+            }
+        }
+    }
+    // An empty Git protocol list also refuses file transports in child scripts.
+    // Ordinary package downloads and loopback do not use this Git policy.
+    command
+        .envs(crate::providers::SUPERVISED_GIT_ENV)
+        .env("GIT_CONFIG_COUNT", "1")
+        .env("GIT_CONFIG_KEY_0", "core.hooksPath")
+        .env("GIT_CONFIG_VALUE_0", "/dev/null");
 }
 
 fn spawn_check_process(command: &mut Command) -> std::io::Result<(Child, i32)> {
@@ -3509,13 +3735,10 @@ fn validate_spec(spec: &CheckSpec) -> Result<()> {
     if !spec.executable.is_absolute() || !spec.executable.is_file() {
         bail!("configured check executable must be an existing absolute file")
     }
-    if spec.arguments.len() > 64 || spec.arguments.iter().any(|value| value.len() > 4096) {
-        bail!("configured check arguments exceed bounded limits")
-    }
     if !(1..=3600).contains(&spec.timeout_seconds) {
         bail!("check timeout must be between 1 and 3600 seconds")
     }
-    Ok(())
+    crate::permissions::validate_check_command(spec.executable.to_str(), &spec.arguments, None)
 }
 
 #[cfg(test)]
@@ -3534,6 +3757,188 @@ mod tests {
         let root =
             std::env::temp_dir().join(format!("agentpane-check-{name}-{}", uuid::Uuid::new_v4()));
         (root.clone(), Cleanup(root))
+    }
+
+    #[test]
+    fn managed_check_child_cannot_push_a_local_ref() -> Result<()> {
+        let (root, _cleanup) = temp_root("local-transport");
+        std::fs::create_dir(&root)?;
+        let root = root.canonicalize()?;
+        let mut inherited = Command::new("/bin/sh");
+        inherited
+            .env("SSH_AUTH_SOCK", "fixture")
+            .env("AGENTPANE_ROLE_TOKEN", "fixture")
+            .env("GIT_ALLOW_PROTOCOL", "file");
+        configure_check_environment(&mut inherited, true);
+        assert!(inherited.get_envs().all(|(key, value)| match key.to_str() {
+            Some("SSH_AUTH_SOCK" | "AGENTPANE_ROLE_TOKEN") => value.is_none(),
+            Some("GIT_ALLOW_PROTOCOL") => value.is_some_and(|v| v.is_empty()),
+            _ => true,
+        }));
+        let git = |args: &[&str]| {
+            let mut command = Command::new("git");
+            configure_check_environment(&mut command, false);
+            command.current_dir(&root).args(args).output()
+        };
+        assert!(git(&["init", "-q", "--template=", "-b", "main", "source"])?
+            .status
+            .success());
+        assert!(git(&["init", "-q", "--bare", "--template=", "target.git"])?
+            .status
+            .success());
+        let message = "Create the local check input";
+        assert!(!message.contains(['\n', '\r', ':']));
+        assert!(git(&[
+            "-C",
+            "source",
+            "commit",
+            "--no-gpg-sign",
+            "--allow-empty",
+            "-qm",
+            message,
+        ])?
+        .status
+        .success());
+        let log = git(&["-C", "source", "log", "-1", "--format=%B"])?;
+        assert!(log.status.success());
+        assert_eq!(String::from_utf8(log.stdout)?.trim_end(), message);
+
+        let repository = crate::workspace::inspect(&root.join("source"))?;
+        let worktree = root.join("task");
+        crate::workspace::create_detached_worktree(&repository, &worktree, &repository.head)?;
+        std::fs::write(root.join("account-fixture"), "synthetic")?;
+        std::fs::write(
+            worktree.join("check.sh"),
+            "set -eu\n\
+             test -z \"${SSH_AUTH_SOCK-}${AGENTPANE_ROLE_TOKEN-}\"\n\
+             test -z \"$GIT_ALLOW_PROTOCOL\" && test \"$GIT_PROTOCOL_FROM_USER\" = 0 || exit 4\n\
+             test \"$GIT_NO_LAZY_FETCH:$GIT_TERMINAL_PROMPT:$GIT_OPTIONAL_LOCKS\" = 1:0:0\n\
+             git rev-parse --verify refs/heads/main > build.txt\n\
+             test -s build.txt\n\
+             if test \"$3\" = managed; then\n\
+             test -z \"${HOME-}\" || exit 5\n\
+             if HOME=.. /bin/cat ../account-fixture >/dev/null 2>&1; then exit 6; fi\n\
+             if (exec 3>>.git) 2>/dev/null; then exit 2; fi\n\
+             test -r ../source/.git/config\n\
+             if (exec 3>>../source/.git/config) 2>/dev/null; then exit 7; fi\n\
+             if git update-ref refs/heads/owned HEAD 2>/dev/null; then exit 3; fi\n\
+             if test \"$1\" = build; then\n\
+             printf 'int answer(void) { return 42; }\\n' | clang -x c -c -o \"$TMPDIR/answer.o\" -\n\
+             test -s \"$TMPDIR/answer.o\"\n\
+             fi\n\
+             fi\n\
+             if test \"$1\" = publish; then git push \"$2\" refs/heads/main:refs/heads/review; fi\n",
+        )?;
+        let remote = format!("file://{}", root.join("target.git").display());
+        let pointer = std::fs::read(worktree.join(".git"))?;
+        for (provider, action) in [
+            (false, "build"),
+            (false, "publish"),
+            (true, "build"),
+            (true, "publish"),
+        ] {
+            let mut command = if provider {
+                let process = crate::providers::ProviderProcess {
+                    executable_version: "local-child",
+                    provider: crate::domain::Provider::Codex,
+                    executable: Path::new("/bin/sh"),
+                    arguments: &[],
+                    environment: &[
+                        ("GIT_ALLOW_PROTOCOL".into(), "file".into()),
+                        ("GIT_PROTOCOL_FROM_USER".into(), "1".into()),
+                        ("SSH_AUTH_SOCK".into(), "fixture".into()),
+                    ],
+                    cwd: &worktree,
+                    supervision_executable: Path::new("/bin/false"),
+                };
+                let launch = process.supervised_command(&root.join("anchor"), &[])?;
+                assert!(launch.get_env("SSH_AUTH_SOCK").is_none());
+                // Only exercise the rebuilt environment here. Native tools check their own policy.
+                let mut command = Command::new(process.executable);
+                command.env_clear();
+                for key in [
+                    "PATH",
+                    "GIT_ALLOW_PROTOCOL",
+                    "GIT_PROTOCOL_FROM_USER",
+                    "GIT_NO_LAZY_FETCH",
+                    "GIT_TERMINAL_PROMPT",
+                    "GIT_OPTIONAL_LOCKS",
+                ] {
+                    command.env(key, launch.get_env(key).unwrap());
+                }
+                command
+                    .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                    .env("GIT_CONFIG_NOSYSTEM", "1")
+                    .env("LC_ALL", "C");
+                command
+            } else {
+                let check_root = root.join(action);
+                std::fs::create_dir(&check_root)?;
+                let mut command = local_check_command(
+                    &worktree,
+                    Path::new("/bin/sh"),
+                    &repository.identity,
+                    Some(&check_root),
+                )?;
+                crate::delivery::close_inherited_descriptors(&mut command)?;
+                command
+            };
+            command
+                .current_dir(&worktree)
+                .args(["check.sh", action, &remote])
+                .arg(if provider { "provider" } else { "managed" })
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            let (child, _) = spawn_check_process(&mut command)?;
+            let result = child.wait_with_output()?;
+            if !provider && action == "build" {
+                assert!(
+                    result.status.success(),
+                    "Managed build failed ({}) {}",
+                    result.status,
+                    String::from_utf8_lossy(&result.stderr[..result.stderr.len().min(320)])
+                );
+                assert!(root.join("build/tmp/answer.o").is_file());
+            } else {
+                assert_eq!(result.status.success(), action == "build");
+            }
+            assert_eq!(std::fs::read(worktree.join(".git"))?, pointer);
+            assert_eq!(
+                std::fs::read_to_string(worktree.join("build.txt"))?.trim(),
+                repository.head
+            );
+            if action == "publish" {
+                assert!(String::from_utf8(result.stderr)?.contains("transport 'file' not allowed"));
+            }
+        }
+        assert_eq!(
+            git(&[
+                "-C",
+                "source",
+                "show-ref",
+                "--verify",
+                "--quiet",
+                "refs/heads/owned"
+            ])?
+            .status
+            .code(),
+            Some(1)
+        );
+        assert_eq!(
+            git(&[
+                "-C",
+                "target.git",
+                "show-ref",
+                "--verify",
+                "--quiet",
+                "refs/heads/review"
+            ])?
+            .status
+            .code(),
+            Some(1)
+        );
+        Ok(())
     }
 
     pub(crate) fn seeded_service(root: &Path, check_id: &str) -> (Store, CheckService) {

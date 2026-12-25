@@ -40,7 +40,7 @@ See [permissions and limits](SECURITY.md#full-access-for-this-task).
 | **To do** | Drafts and queued tasks. A number such as **#2 in queue** means the task is queued. Check **Manual** or **Automatic** and any waits on the task. |
 | **In progress** | Work underway, including tasks waiting on a plan, permission or answer. Open the card for the next action. |
 | **Review** | A result is ready for your decision. Review the changes and checks, then accept or request changes. |
-| **Done** | Accepted and cancelled tasks. Check the outcome. Acceptance does not commit, merge or release changes. |
+| **Done** | Accepted and cancelled tasks. Check the outcome. Acceptance keeps separate-workspace results local. Publication and merge need your approval. |
 
 Open a card in any column for the [full task page](#task-page-and-watch).
 To find unfinished edits saved only on this Mac, open **Drafts on this Mac** on the project board. See the
@@ -276,11 +276,12 @@ it in the ticket history without asking the writer to do more work.
 
 For a separate workspace, acceptance keeps the result in AgentPane and leaves
 your original folder untouched. Open the completed task’s **Changes** tab.
-Choose **View accepted changes** to compare files. **Apply to project**
-offers to update a clean original checkout when the result is eligible.
-Inspect the entire file list before confirming. **Undo** is available only
-while the checkout and applied files still match. See
-[delivery limits and recovery](TASKDECK_LEDGER_DELIVERY.md#applying-a-result).
+Choose **View accepted changes** to compare files. A separate task branch
+keeps the work local until you choose **Push and create PR**. Review all
+outgoing commits first. A new revision must pass its own verification.
+Choose **Push update to this PR** to publish that revision. Review the current PR
+before you choose **Approve and merge**. See
+[delivery limits and recovery](TASKDECK_LEDGER_DELIVERY.md#delivering-a-result).
 
 Choose **Save project copy…** outside your projects and AgentPane data to get a new
 folder with the saved project under `Files` and a `Changes.json` record of the
@@ -290,13 +291,16 @@ and removal list unset. The copy includes binary files, executable
 permissions and safe relative links. It excludes Git history. If a link or
 permission cannot be preserved safely, the app stops before publishing the copy.
 
-**Save patch…** writes the full text change, including setup files added since
-the starting commit, to a new file outside your projects and AgentPane data.
+**Save patch…** writes supported text changes to a new file outside
+your projects and AgentPane data. Private setup files stay out of the
+patch and project copy.
 Use your Git app to apply the patch to a clean copy of that commit. If the
 change includes binary files, links, unsupported permission changes or exceeds
 the size limits, AgentPane explains the problem and saves nothing. For an
-original-folder run, the changes are already in that folder. Record integration
-on a dependent ticket only after merging the changes yourself.
+original-folder run, the edits are already in that folder. For a separate
+workspace, a dependent task waits for a confirmed merge and a local
+starting commit that includes the changes. Update the starting branch
+yourself if it is behind the merge.
 
 ### Single agent follow-up
 

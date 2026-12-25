@@ -1,0 +1,139 @@
+use super::*;
+use journal::Record;
+
+pub(super) fn write(db: &Connection, r: &Record) -> Result<()> {
+    let raw = serde_json::to_string(r)?;
+    let saved:Option<String>=db.query_row("SELECT result_json FROM operation_receipts
+        WHERE operation_id=?1 AND actor_key=?2 AND operation_kind='pull_request_v5' AND request_hash=?3",
+        params![r.id,r.target.task_id,r.request],|row|row.get(0)).optional()?;
+    if let Some(saved) = saved {
+        if saved == raw {
+            return Ok(());
+        }
+        let old: Record = serde_json::from_str(&saved)?;
+        ensure!(
+            old.instance == r.instance
+                && old.sequence == r.sequence
+                && old.target == r.target
+                && old.preview == r.preview
+                && old.request == r.request
+                && old.repository == r.repository
+                && old.generation == r.generation
+                && old.repo_node == r.repo_node
+                && old.repo_id == r.repo_id
+                && old.head == r.head
+                && old.target_head == r.target_head
+                && old.progress.len() < r.progress.len()
+                && r.progress.starts_with(&old.progress),
+            "Publication history conflicts with the saved receipt."
+        );
+    }
+    let changed=db.execute("INSERT INTO operation_receipts(operation_id,actor_key,operation_kind,request_hash,result_json,created_at)
+        VALUES(?1,?2,'pull_request_v5',?3,?4,?5) ON CONFLICT(operation_id,actor_key,operation_kind) DO UPDATE SET result_json=excluded.result_json
+        WHERE operation_kind='pull_request_v5' AND actor_key=excluded.actor_key AND request_hash=excluded.request_hash
+        AND result_json!=excluded.result_json",params![r.id,r.target.task_id,r.request,raw,chrono::Utc::now().to_rfc3339()])?;
+    ensure!(changed == 1, "Publication receipt conflict.");
+    // Restored receipts preserve history. Only restore recovery can resolve displaced owners.
+    if r.integration.is_some() && !db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM recovery_records WHERE id='database-restore-hold'
+          AND state='attention_required' AND json_extract(detail_json,'$.kind')='database_restore_hold')",
+        [], |row| row.get::<_, bool>(0),
+    )? {
+        let updated=db.execute("UPDATE claims SET state='complete',updated_at=?1
+            WHERE task_id=?2 AND attempt_id=?3 AND state='running'
+            AND EXISTS(SELECT 1 FROM attempts a JOIN snapshots s ON s.id=a.accepted_snapshot_id
+              JOIN task_branch_owners o ON o.attempt_id=a.id AND o.workspace_id=s.workspace_id
+              WHERE a.id=?3 AND a.task_id=?2 AND a.status='done' AND a.human_acceptance_at IS NOT NULL
+              AND s.id=?4 AND s.attempt_id=a.id AND s.complete=1 AND s.manifest_hash=?5
+              AND a.candidate_hash=?5 AND s.candidate_head=?6 AND o.head=?6 AND o.state='owned' AND o.generation=?7
+              AND NOT EXISTS(SELECT 1 FROM task_ends WHERE task_id=?2))",
+            params![chrono::Utc::now().to_rfc3339(),r.target.task_id,r.target.attempt_id,r.target.snapshot_id,r.target.candidate_hash,r.head,r.generation])?;
+        // A backup can predate the entire attempt. Preserve its receipt without creating a claim.
+        ensure!(updated==1 || db.query_row("SELECT NOT EXISTS(SELECT 1 FROM attempts WHERE id=?2)
+            OR EXISTS(SELECT 1 FROM claims WHERE task_id=?1 AND attempt_id=?2 AND state='complete')",
+            params![r.target.task_id,r.target.attempt_id],|row|row.get::<_,bool>(0))?,"Check the merged task reservation.");
+    }
+    db.execute("UPDATE state_revision SET revision=revision+1", [])?;
+    Ok(())
+}
+
+pub(super) fn staged_rework(db: &Connection, r: &Record) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM rework_intents i JOIN attempts a ON a.id=i.new_attempt_id
+         WHERE i.operation_id=?1 AND i.parent_attempt_id=?2 AND i.snapshot_id=?3
+           AND a.task_id=?4 AND a.parent_attempt_id=i.parent_attempt_id)",
+        params![
+            r.id,
+            r.target.attempt_id,
+            r.target.snapshot_id,
+            r.target.task_id
+        ],
+        |row| row.get::<_, bool>(0),
+    )?)
+}
+
+pub(super) fn history(store: &Store, paths: &InstancePaths) -> Result<Vec<Record>> {
+    let mut entries = journal::entries(paths)?;
+    let mut db = store.lock()?;
+    let tx = db.transaction()?;
+    for r in &mut entries {
+        // Only a committed child and intent establish a local rework.
+        if r.action == "rework" && matches!(r.state.as_str(), "interrupted" | "rework") {
+            let staged = staged_rework(&tx, r)?;
+            if staged && r.state == "interrupted" {
+                r.persist(paths,"rework","Changes requested locally. Resume the paused task to start work. The pull request is unchanged.")?;
+            } else if !staged
+                && (r.state == "interrupted"
+                    || tx.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM attempts WHERE id=?1 AND task_id=?2)",
+                        params![r.target.attempt_id, r.target.task_id],
+                        |row| row.get::<_, bool>(0),
+                    )?)
+                && !tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM rework_intents WHERE operation_id=?1)
+                 OR EXISTS(SELECT 1 FROM attempts WHERE parent_attempt_id=?2)
+                 OR EXISTS(SELECT 1 FROM operation_receipts WHERE operation_id=?1)",
+                    params![r.id, r.target.attempt_id],
+                    |row| row.get::<_, bool>(0),
+                )?
+            {
+                r.persist(paths,"failed","No local revision was saved. Review the pull request again to request changes.")?;
+            }
+        }
+        write(&tx, r)?
+    }
+    let count: i64 = tx.query_row(
+        "SELECT count(*) FROM operation_receipts WHERE operation_kind IN
+        ('pull_request_v5','taskdeck_delivery_pending','taskdeck_delivery_v5')",
+        [],
+        |r| r.get(0),
+    )?;
+    ensure!(
+        count == entries.len() as i64,
+        "Publication records are missing. Keep the original instance."
+    );
+    tx.commit()?;
+    Ok(entries)
+}
+
+pub(crate) fn startup(store: &Store, paths: &InstancePaths) -> Result<()> {
+    if !paths.root.join("pull-requests").try_exists()? {
+        return history(store, paths).map(|_| ());
+    }
+    let _lock = acquire(&paths.artifacts)?;
+    history(store, paths)?;
+    Ok(())
+}
+
+pub(crate) fn require_settled(paths: &InstancePaths) -> Result<()> {
+    let mut seen = std::collections::HashSet::new();
+    ensure!(
+        !paths.root.join("delivery").try_exists()?
+            && !journal::entries(paths)?
+                .iter()
+                .rev()
+                .any(|r| seen.insert(r.target.task_id.clone()) && r.pending()),
+        "Refresh interrupted publication before changing this instance."
+    );
+    Ok(())
+}
