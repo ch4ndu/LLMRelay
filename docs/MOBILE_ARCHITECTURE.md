@@ -83,9 +83,46 @@ changes. Background callbacks request navigation after a fresh Queue read.
 | [Delivery](../contracts/mobile/v1/delivery.yaml) | Reserve the repository for each pending change. A restart preserves the reservation. The Mac can query the recorded operation with phone access disabled. |
 | [Routes](../contracts/mobile/v1/routes.yaml) | The optional listener shares the original pin, grant and limits. Switching addresses preserves unresolved operation IDs. |
 
+## One delivery engine
+
+The phone sends the review ID, action and proof to the Mac. The Rust host
+checks the grant and the current revision, then uses Git and the Mac’s
+signed-in GitHub CLI. The phone never needs a GitHub credential. SwiftUI
+and the companion share the host’s task branch, accepted snapshot, commit
+history, destination checks, operation journal and recovery.
+
+The host applies [additional limits](../contracts/mobile/v1/delivery.yaml)
+to remote approvals, including checks on the Mac’s GitHub account.
+Each approval authorizes one action. Pushing stops at the reviewed commits.
+Opening the pull request, updating it after rework and merging it each
+require a new review.
+
+After a lost reply, the Mac can check the original request without
+sending it again. An unrelated advance on the target branch can still
+leave enough evidence to confirm publication. If the Mac saved the pull
+request ID before losing confirmation, it can verify creation even after
+someone closes or merges that exact pull request. The published commit
+must match the review. The Mac verifies any observed merge separately.
+Approval to open a pull request never authorizes a merge.
+
+If the pull request closes without merging, the Mac reports a pending
+merge as refused. It confirms an update only if the reviewed head reached
+the linked branch. Missing or conflicting evidence keeps a request on hold.
+
+The common Kotlin delivery model describes the host's versioned review.
+It has no dependency on pairing, device APIs or presentation. The mobile
+adapter handles polling, lifecycle and approval. A future Compose desktop
+client can consume this model with its own local authorization and transport.
+Keep changes to Git, provider policy and reconciliation in the Rust host.
+The SwiftUI client continues to use its existing local commands.
+
+The [versioned delivery examples](../contracts/mobile/v1/examples.json)
+cover review, polling, held and ready responses and confirmation. Update
+the Rust and Kotlin contract checks together when the shape changes.
+
 ## Qualification
 
-Run `cargo test --locked --lib mobile::` from the repository root, then
+Run `cargo test --locked --lib -- mobile:: delivery::` at the repository root, then
 the [phone checks](../mobile/README.md). Before enabling real use, verify
 on both phone platforms that wrong, expired and mismatched certificates
 fail before any offer or credential is sent. Exercise camera denial and

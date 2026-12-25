@@ -315,3 +315,127 @@ pub(super) fn prove_history(
         effects,
     })
 }
+
+// Keep stricter observations out of the desktop policy and its persisted digest.
+pub(super) const CONSTRAINED: &str = "query Constrained($repo:ID!, $base:String!, $head:String!, $number:Int!, $linked:Boolean!){
+  viewer{login databaseId}
+  node(id:$repo){... on Repository{
+    id databaseId nameWithOwner visibility viewerPermission isArchived isDisabled isFork mergeCommitAllowed
+    base:ref(qualifiedName:$base){name prefix target{oid}}
+    head:ref(qualifiedName:$head){name prefix target{oid}}
+    pullRequest(number:$number) @include(if:$linked){
+      id fullDatabaseId number state merged isDraft isCrossRepository headRefName baseRefName
+      headRefOid baseRefOid headRepository{id} baseRepository{id} title body
+      mergeable mergeStateStatus reviewDecision autoMergeRequest{enabledAt}
+      isInMergeQueue isMergeQueueEnabled
+      commits(last:1){nodes{commit{oid statusCheckRollup{
+        state contexts(first:50){totalCount pageInfo{hasNextPage} nodes{
+          __typename ... on CheckRun{id status conclusion} ... on StatusContext{id state}
+        }}
+      }}}}
+    }
+  }}
+}";
+
+pub(super) fn green(rollup: &Value) -> bool {
+    let contexts = &rollup["contexts"];
+    let mut ids = std::collections::HashSet::new();
+    rollup["state"] == "SUCCESS"
+        && contexts["pageInfo"]["hasNextPage"] == false
+        && contexts["nodes"].as_array().is_some_and(|nodes| {
+            (1..=50).contains(&nodes.len())
+                && contexts["totalCount"] == nodes.len()
+                && nodes.iter().all(|c| {
+                    c["id"]
+                        .as_str()
+                        .is_some_and(|id| !id.is_empty() && ids.insert(id))
+                        && match c["__typename"].as_str() {
+                            Some("CheckRun") => {
+                                c["status"] == "COMPLETED" && c["conclusion"] == "SUCCESS"
+                            }
+                            Some("StatusContext") => c["state"] == "SUCCESS",
+                            _ => false,
+                        }
+                })
+        })
+}
+
+pub(super) fn constrained(
+    client: &Transport,
+    remote: &Remote,
+    local: &preview::Local,
+    merge: bool,
+) -> Result<String> {
+    let data = client.graph(CONSTRAINED, json!({
+        "repo": remote.node, "base": format!("refs/heads/{}", local.target),
+        "head": format!("refs/heads/{}", local.branch),
+        "number": remote.pr.as_ref().map_or(1, |pr| pr.number), "linked": remote.pr.is_some()
+    }))?.context("Missing repository permissions.")?;
+    let repo = &data["node"];
+    let matches_ref = |value: &Value, name: &str, oid: &str| {
+        value["prefix"] == "refs/heads/" && value["name"] == name && value["target"]["oid"] == oid
+    };
+    ensure!(
+        data["viewer"]["login"] == remote.actor
+            && data["viewer"]["databaseId"] == remote.actor_id
+            && repo["id"] == remote.node
+            && repo["databaseId"] == remote.repo_id
+            && repo["nameWithOwner"] == local.repository
+            && repo["visibility"] == remote.visibility.to_ascii_uppercase()
+            && repo["isArchived"] == false
+            && repo["isDisabled"] == false
+            && repo["isFork"] == false
+            && matches!(
+                repo["viewerPermission"].as_str(),
+                Some("WRITE" | "MAINTAIN" | "ADMIN")
+            )
+            && remote.target == local.base
+            && matches_ref(&repo["base"], &local.target, &local.base)
+            && match &remote.head {
+                Some(head) => matches_ref(&repo["head"], &local.branch, head),
+                None => repo.get("head") == Some(&Value::Null),
+            },
+        "Review repository access and branches."
+    );
+    let p = &repo["pullRequest"];
+    if let Some(pr) = &remote.pr {
+        ensure!(
+            p["id"] == pr.node
+                && github::pull_id(&p["fullDatabaseId"])? == pr.id
+                && p["number"] == pr.number
+                && p["headRepository"]["id"] == remote.node
+                && p["baseRepository"]["id"] == remote.node
+                && p["headRefName"] == local.branch
+                && p["headRefOid"] == pr.head
+                && p["baseRefName"] == local.target
+                && p["baseRefOid"] == local.base
+                && p["state"] == "OPEN"
+                && p["merged"] == false
+                && p["isCrossRepository"] == false
+                && p["title"] == pr.title
+                && p["body"] == pr.body
+                && p.get("autoMergeRequest") == Some(&Value::Null)
+                && p["isInMergeQueue"] == false,
+            "Review the linked pull request."
+        );
+    }
+    if merge {
+        let commits = &p["commits"]["nodes"];
+        ensure!(
+            remote.pr.is_some()
+                && repo["viewerPermission"] == "WRITE"
+                && repo["mergeCommitAllowed"] == true
+                && p["isDraft"] == false
+                && p["isMergeQueueEnabled"] == false
+                && p["reviewDecision"] == "APPROVED"
+                && p["mergeable"] == "MERGEABLE"
+                && p["mergeStateStatus"] == "CLEAN"
+                && p["headRefOid"] == local.head
+                && commits.as_array().is_some_and(|nodes| nodes.len() == 1)
+                && commits[0]["commit"]["oid"] == local.head
+                && green(&commits[0]["commit"]["statusCheckRollup"]),
+            "Review the approved head and all required checks."
+        );
+    }
+    json_hash(&data)
+}

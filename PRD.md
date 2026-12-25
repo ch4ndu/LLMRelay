@@ -175,10 +175,19 @@ I can comment on a reviewed line or have a separate conversation without
 directing a running task. I can save an idea offline, create and start a
 task separately, schedule drafts and pause eligible work.
 
-For eligible accepted results I review the destination and changes before
-each step. Creating a branch, committing, opening a pull request and merging
-an approved pull request each require my confirmation. An uncertain result
-stays visible until checked. I can explicitly switch to a configured
+Before I queue an eligible task I see the starting branch, its current
+commit and the task branch. If the branch moves before I confirm, I review
+it again. When the Mac reserves the worktree, it can use that commit or a
+later one that includes it. A branch rewrite that drops my confirmed
+commit puts the task on hold.
+
+For an eligible accepted result I can inspect each reviewed commit and
+the combined changes. I confirm pushing those commits, opening or updating
+the pull request and merging the approved pull request separately. My phone
+sends each approval to the Mac, which checks the revision and performs the
+action. If I cannot review the complete change on my phone, I finish
+on the Mac.
+An uncertain action stays visible until checked. I can switch to a configured
 Tailscale connection without expanding my permissions.
 
 ## 6. Recover without guessing

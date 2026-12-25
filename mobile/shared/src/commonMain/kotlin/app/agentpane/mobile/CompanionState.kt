@@ -1,5 +1,7 @@
 package app.agentpane.mobile
 
+import app.agentpane.delivery.DeliveryReview
+import kotlin.time.TimeSource
 import kotlin.uuid.Uuid
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -60,7 +62,37 @@ internal class CompanionState(private val owner: MobileState, val binding: Compa
     inline fun <reified I> submit(review: Projection<*>, payload: I): Boolean =
         write(review, companionBody(review.feature, payload))
 
-    fun write(review: Projection<*>, body: CompanionBody): Boolean {
+    val deliveryTask get() = owner.snapshot?.detail?.summary?.takeIf {
+        it.project == route.project && it.task == (route.target as? CompanionTarget.Task)?.task
+    }
+
+    fun matchesDelivery(review: Projection<DeliveryReview>) = online && review.binding == binding &&
+        deliveryTask?.attempt?.value == review.value.attempt && allows(CompanionFeature.REVIEW) && allows(review.feature)
+
+    fun readDelivery(read: DeliveryRead, active: () -> Boolean): Boolean {
+        if (!allows(read.feature) || !allows(CompanionFeature.REVIEW)) return false
+        return owner.perform(binding) { client, received ->
+            if (!read.pending) return@perform
+            if (!active() || read.expired) {
+                read.stop()
+                return@perform
+            }
+            val sent = TimeSource.Monotonic.markNow()
+            val result = client.read(route.project, route.target, companionBody(read.feature, read.request()))
+            currentCoroutineContext().ensureActive()
+            if (online && active()) {
+                read.accept(result, binding, sent)
+                received()
+            } else read.stop()
+        }
+    }
+
+    fun write(
+        review: Projection<*>,
+        body: CompanionBody,
+        valid: () -> Boolean = { true },
+        expired: () -> Boolean = { false },
+    ): Boolean {
         if (!canWrite || review.submitted || review.binding != binding || !allows(body.feature) || review.feature != body.feature ||
             review.project != route.project || review.target != route.target) return false
         val key = CompanionKey(Uuid.random().toString(), route.project, route.target, body.feature)
@@ -68,10 +100,13 @@ internal class CompanionState(private val owner: MobileState, val binding: Compa
         val input = CompanionInput(Mode.WRITE, body = body, key = key,
             projectVersion = review.projectVersion, version = review.version)
         return owner.perform(binding) { client, received ->
-            val receipt = client.send(input, {
-                owner.reserve(item)
+            if (!valid() || expired()) return@perform
+            client.checkWrite(input)
+            fun inScope() = online && valid()
+            val receipt = owner.dispatchCompanion(item, ::inScope, expired) {
                 review.submitted = true
-            }, { current && online })
+                client.send(input, ::inScope)
+            }
             if (current && receipt != null) {
                 if (receipt.state == Outcome.APPLIED || receipt.state == Outcome.PENDING) received()
                 owner.recordCompanion(item, receipt)

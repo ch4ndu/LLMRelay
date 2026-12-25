@@ -1,3 +1,4 @@
+use super::delegation::StartReview;
 use crate::domain::{HumanCommand, OperationResult, PermissionDecision};
 use crate::mobile::access::Scope;
 use crate::mobile::transport::{Action, Change, Decision, Failure};
@@ -326,6 +327,18 @@ impl Binding<'_> {
     }
 }
 
+pub(crate) fn visible_start(review: &StartReview) -> bool {
+    !summary::private(&review.starting_branch)
+}
+
+pub(crate) fn confirm_start(review: &StartReview, scope: &str) -> Result<()> {
+    ensure!(
+        visible_start(review) && review.scope == scope,
+        Failure::Replaced
+    );
+    Ok(())
+}
+
 impl Admission<'_> {
     pub(super) fn actor(&self) -> &str {
         match self {
@@ -359,6 +372,7 @@ impl Admission<'_> {
         &self,
         tx: &Transaction<'_>,
         command: &HumanCommand,
+        start: Option<&StartReview>,
     ) -> Result<(RwLockReadGuard<'_, bool>, Option<Binding<'_>>)> {
         match self {
             Self::Original(context) => Ok((context.admit(tx, command)?, None)),
@@ -393,21 +407,9 @@ impl Admission<'_> {
                                 .all(|id| summary::id(id)),
                         Failure::Invalid
                     ),
-                    (
-                        HumanCommand::StartTask {
-                            task_id,
-                            expected_version,
-                            ..
-                        },
-                        Marker::Start { scope_hash },
-                    ) => {
-                        let next = expected_version.checked_add(1).context(Failure::Invalid)?;
-                        ensure!(
-                            call.app.dispatch_enabled()
-                                && *scope_hash
-                                    == super::task_access::start_scope_hash(tx, task_id, next)?,
-                            Failure::Replaced
-                        );
+                    (HumanCommand::StartTask { .. }, Marker::Start { scope_hash }) => {
+                        ensure!(call.app.dispatch_enabled(), Failure::Blocked);
+                        confirm_start(start.context(Failure::Replaced)?, scope_hash)?;
                     }
                     (HumanCommand::StartTask { .. } | HumanCommand::AddTaskComment { .. }, _) => {
                         return Err(Failure::Invalid.into())

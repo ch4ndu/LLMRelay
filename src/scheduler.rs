@@ -655,6 +655,14 @@ fn evaluate_ready_task(
         match selected {
             Ok(Some(base)) => task.base_revision = base,
             Ok(None) => {}
+            Err(error)
+                if task.start.is_some()
+                    && error
+                        .downcast_ref::<rusqlite::Error>()
+                        .is_some_and(|e| !matches!(e, rusqlite::Error::QueryReturnedNoRows)) =>
+            {
+                return Err(error);
+            }
             Err(error) => {
                 return Ok(blocked_scheduler_evaluation(
                     &task,
@@ -1343,6 +1351,61 @@ fn audit_scheduler_decision(
     Ok(())
 }
 
+fn reservation_contention(error: &anyhow::Error) -> bool {
+    error.is::<crate::workspace::branch::TaskBranchOccupied>()
+        || (error.is::<crate::workspace::reservation::ReservationWrite>()
+            && error
+                .downcast_ref::<rusqlite::Error>()
+                .and_then(|e| e.sqlite_error_code())
+                == Some(rusqlite::ErrorCode::DatabaseBusy))
+}
+
+fn start_was_claimed(db: &Connection, task: &str, operation: &str) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM audit_events e
+            JOIN attempts a ON a.id=e.entity_id
+            JOIN claims c ON c.attempt_id=a.id AND c.task_id=a.task_id
+            WHERE e.operation_id=?1 AND e.event_code='workspace.dispatch_intent'
+              AND e.actor_kind='service' AND e.entity_kind='attempt' AND a.task_id=?2
+        )",
+        params![operation, task],
+        |row| row.get(0),
+    )?)
+}
+
+#[test]
+fn selected_start_requires_the_same_dispatch_and_claim() -> Result<()> {
+    let occupied = anyhow::Error::new(crate::workspace::branch::TaskBranchOccupied);
+    assert!(reservation_contention(&occupied));
+    assert!(!reservation_contention(&anyhow!(occupied.to_string())));
+    assert!(!reservation_contention(
+        &std::io::Error::other("inspection failed").into()
+    ));
+    let (root, app, _, _) = crate::server::web_operation_tests::server_test_application();
+    let db = app.store.lock()?;
+    crate::workflow::record_workspace_dispatch_intent(
+        &db,
+        "attempt",
+        crate::workflow::WorkspaceDispatchIntent::Automatic,
+        "start",
+        "now",
+    )?;
+    assert!(!start_was_claimed(&db, "task", "start")?);
+    db.execute(
+        "INSERT INTO claims(id,task_id,attempt_id,repository_identity,state,created_at,updated_at)
+         VALUES('claim','task','attempt','server-boundary-project','released','now','now')",
+        [],
+    )?;
+    assert!(start_was_claimed(&db, "task", "start")?);
+    assert!(!start_was_claimed(&db, "other", "start")?);
+    assert!(!start_was_claimed(&db, "task", "other")?);
+    drop(db);
+    drop(app);
+    std::fs::remove_dir_all(root)?;
+    Ok(())
+}
+
 impl Scheduler {
     pub fn new(store: Store, artifacts: PathBuf) -> Self {
         Self {
@@ -1369,6 +1432,30 @@ impl Scheduler {
 
     pub fn claim_next(&self) -> Result<Option<DispatchPlan>> {
         Ok(self.claim_next_with_decision()?.plan)
+    }
+
+    fn contended_start(
+        &self,
+        stale: Transaction<'_>,
+        task: &ReadyTask,
+        error: anyhow::Error,
+    ) -> Result<SchedulerClaimOutcome> {
+        let Some(start) = task.start.as_ref().filter(|_| !task.has_task_access) else {
+            return Err(error);
+        };
+        // Release the WAL snapshot before waiting for the writer. Never replay admission.
+        stale.rollback()?;
+        let mut db = self.store.admission_connection()?;
+        let proof = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let claimed = start_was_claimed(&proof, &task.task_id, &start.id)?;
+        proof.rollback()?;
+        if !claimed {
+            return Err(error);
+        }
+        Ok(SchedulerClaimOutcome {
+            plan: None,
+            decision: None,
+        })
     }
 
     pub(crate) fn claim_next_with_decision(&self) -> Result<SchedulerClaimOutcome> {
@@ -1441,7 +1528,14 @@ impl Scheduler {
             if task.has_task_access {
                 grant = Some(task_access::checked_grant(&transaction, id)?);
             }
-            crate::workspace::reservation::reserve(&transaction, id, &task.base_revision)?;
+            if let Err(error) =
+                crate::workspace::reservation::reserve(&transaction, id, &task.base_revision)
+            {
+                if !reservation_contention(&error) {
+                    return Err(error);
+                }
+                return self.contended_start(transaction, task, error);
+            }
             Some((policy, profiles))
         } else {
             None
@@ -1457,11 +1551,19 @@ impl Scheduler {
                     )?;
                 }
                 SchedulerMutation::BacklogNeedsInput => {
-                    transaction.execute(
+                    if let Err(error) = transaction.execute(
                         "UPDATE tasks SET lifecycle='backlog',attention='needs_input',ready_at=NULL,
                              updated_at=?1,version=version+?3 WHERE id=?2",
                         params![now, task_id, evaluation.task.start.is_some()],
-                    )?;
+                    ) {
+                        // The winner may already have created the branch during evaluation.
+                        if evaluation.decision.reason_code == "scheduler.start_baseline_stale"
+                            && error.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy)
+                        {
+                            return self.contended_start(transaction, &evaluation.task, error.into());
+                        }
+                        return Err(error.into());
+                    }
                 }
                 SchedulerMutation::QueuedCapacity => {
                     // Rewriting updated_at alone would invalidate History cursors.
@@ -1976,8 +2078,9 @@ impl Scheduler {
         {
             bail!("Workspace setup changed before publication.");
         }
-        let held =
-            plan.single_step || !task_access::dispatch_allowed_in(&transaction, &plan.attempt_id)?;
+        let held = plan.single_step
+            || !task_access::dispatch_allowed_in(&transaction, &plan.attempt_id)?
+            || start::workspace_held(&transaction, &plan.attempt_id, &plan.workspace_id)?;
         let workspace_elapsed = workspace_started.elapsed();
         let workspace_changed = transaction.execute(
             "UPDATE workspaces SET state='ready',updated_at=?1 WHERE id=?2 AND attempt_id=?3 AND state='reserved'",
@@ -3232,10 +3335,19 @@ pub(crate) fn record_workspace_reservation_recovery_in(
         "UPDATE attempts SET status='needs_recovery',updated_at=?1 WHERE id=?2",
         params![now, attempt_id],
     )?;
+    // Generic Cancel shares pause_requested with Pause. Only a failed Cancel
+    // that produced this task revision can yield to recovery.
     transaction.execute(
         "UPDATE tasks SET attention='needs_recovery',version=version+CASE WHEN attention='needs_recovery' THEN 0 ELSE 1 END,updated_at=?1 WHERE id=?2
+           AND attention NOT IN ('paused','restart_parked','resume_failed')
+           AND (attention <> 'pause_requested' OR (
+               EXISTS(SELECT 1 FROM controls WHERE attempt_id=?3 AND kind='cancel'
+                   AND state='recovery_required' AND expected_version=tasks.version-1)
+               AND NOT EXISTS(SELECT 1 FROM controls WHERE attempt_id=?3 AND kind='pause_now'
+                   AND state NOT IN ('rejected','finished','cancelled','superseded'))
+           ))
            AND NOT EXISTS(SELECT 1 FROM task_ends WHERE task_id=?2)",
-        params![now, task_id],
+        params![now, task_id, attempt_id],
     )?;
     let detail = serde_json::json!({
         "kind":"workspace_reservation",
@@ -3607,7 +3719,8 @@ fn promote_workspace_reservation_in(
         == Some(true)
         || lifecycle == "validation"
         || !crate::workflow::workspace_automatic_dispatch_allowed(transaction, attempt_id)?
-        || !task_access::dispatch_allowed_in(transaction, attempt_id)?;
+        || !task_access::dispatch_allowed_in(transaction, attempt_id)?
+        || start::workspace_held(transaction, attempt_id, workspace_id)?;
     let workspace_elapsed = workspace_started.elapsed();
     let workspace_changed = transaction.execute(
         "UPDATE workspaces SET state='ready',updated_at=?1 WHERE id=?2 AND attempt_id=?3

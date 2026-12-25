@@ -123,6 +123,14 @@ fn policy_sample() -> Value {
 
 #[test]
 fn publication_merge_policy_requires_complete_current_evidence() -> Result<()> {
+    let mut rollup = json!({"state":"SUCCESS","contexts":{"totalCount":1,"pageInfo":{"hasNextPage":false},
+        "nodes":[{"__typename":"CheckRun","id":"one","status":"COMPLETED","conclusion":"SUCCESS"}]}});
+    assert!(merge::green(&rollup));
+    rollup["contexts"]["totalCount"] = json!(2);
+    assert!(!merge::green(&rollup));
+    rollup["contexts"]["totalCount"] = json!(1);
+    rollup["contexts"]["nodes"][0]["status"] = Value::Null;
+    assert!(!merge::green(&rollup));
     let mut p = policy_sample();
     assert!(merge::evaluate(&p)?.hold.is_none());
     p["baseRef"]["branchProtectionRule"] = json!({"requiresApprovingReviews":true,"requiredApprovingReviewCount":1,
@@ -166,6 +174,38 @@ pub(super) fn fixture_api(bare: &Path, endpoint: &str, input: Option<&Value>) ->
             json!({"id":7,"node_id":"repo7","full_name":"Owner/Project","visibility":"private",
             "permissions":{"push":true},"archived":false,"disabled":false,"allow_merge_commit":true}),
         ),
+        ("graphql", Some(query)) if query["query"] == merge::CONSTRAINED => {
+            let base = git(bare, &["rev-parse", "refs/heads/main"]);
+            let head = git(
+                bare,
+                &[
+                    "for-each-ref",
+                    "--format=%(objectname)",
+                    &format!("refs/heads/{branch}"),
+                ],
+            );
+            let mut node = json!({"id":"repo7","databaseId":7,"nameWithOwner":"Owner/Project","visibility":"PRIVATE",
+                "isArchived":false,"isDisabled":false,"isFork":false,"mergeCommitAllowed":true,"viewerPermission":"WRITE",
+                "base":{"name":"main","prefix":"refs/heads/","target":{"oid":base}},"head":null});
+            if !head.is_empty() {
+                node["head"] = json!({"name":branch,"prefix":"refs/heads/","target":{"oid":head}});
+            }
+            if saved.exists() {
+                let mut pr: Value = serde_json::from_slice(&fs::read(&saved)?)?;
+                pr.as_object_mut().unwrap().extend(json!({"id":"pr11","fullDatabaseId":PR_ID.to_string(),
+                    "state":"OPEN","merged":false,"isDraft":false,"isCrossRepository":false,
+                    "headRefName":branch,"baseRefName":"main","baseRefOid":base,"headRefOid":head,
+                    "headRepository":{"id":"repo7"},"baseRepository":{"id":"repo7"},"autoMergeRequest":null,
+                    "mergeable":"MERGEABLE","mergeStateStatus":"CLEAN","reviewDecision":"APPROVED",
+                    "isInMergeQueue":false,"isMergeQueueEnabled":false,
+                    "commits":{"nodes":[{"commit":{"oid":head,"statusCheckRollup":{"state":"SUCCESS",
+                        "contexts":{"totalCount":1,"pageInfo":{"hasNextPage":false},
+                            "nodes":[{"__typename":"StatusContext","id":"unit","state":"SUCCESS"}]}}}}]}})
+                    .as_object().unwrap().clone());
+                node["pullRequest"] = pr;
+            }
+            Ok(json!({"data":{"node":node,"viewer":{"login":"owner","databaseId":9}}}))
+        }
         ("graphql", Some(query))
             if query["query"] == merge::POLICY || query["query"] == merge::MERGE =>
         {
@@ -226,9 +266,14 @@ pub(super) fn fixture_api(bare: &Path, endpoint: &str, input: Option<&Value>) ->
                 .starts_with("mutation Create") =>
         {
             let data = &query["variables"]["input"];
+            let (title, body) = if data["title"] == "Task changes" {
+                ("Task changes", "")
+            } else {
+                ("Reviewed change", "Ready for review")
+            };
             assert_eq!(
                 data,
-                &json!({"repositoryId":"repo7","headRefName":branch,"baseRefName":"main","title":"Reviewed change","body":"Ready for review","maintainerCanModify":false})
+                &json!({"repositoryId":"repo7","headRefName":branch,"baseRefName":"main","title":title,"body":body,"maintainerCanModify":false})
             );
             assert!(!saved.exists());
             let head = git(bare, &["rev-parse", &format!("refs/heads/{branch}")]);
@@ -237,6 +282,10 @@ pub(super) fn fixture_api(bare: &Path, endpoint: &str, input: Option<&Value>) ->
                 "head":{"ref":branch,"sha":head,"repo":repo},"base":{"ref":"main","sha":base,"repo":repo},
                 "user":{"login":"owner","id":9},"html_url":"https://github.com/Owner/Project/pull/3"});
             fs::write(saved, serde_json::to_vec(&pr)?)?;
+            ensure!(
+                !bare.join("lose-create-reply").exists(),
+                "Lost creation reply."
+            );
             Ok(created(&data["headRefName"]))
         }
         (name, None) if name == search => {
@@ -346,7 +395,7 @@ fn publication_requires_remote_base_exact_leases_and_independent_pr_confirmation
     let branch = workspace::branch::task_name("task");
     let initial = client.observe("main", &branch)?;
     for timeout in [Duration::ZERO, Duration::from_secs(300)] {
-        let mut started = false;
+        let mut launch = git::Launch::default();
         let allowed = std::cell::Cell::new(true);
         let result = git::capture_while(
             client.git.private_git(&client.root)?.arg("--version"),
@@ -355,9 +404,38 @@ fn publication_requires_remote_base_exact_leases_and_independent_pr_confirmation
             4096,
             timeout,
             || allowed.replace(false),
-            &mut started,
+            &mut launch,
         );
-        assert!(started && result.is_err());
+        assert!(launch.started && result.is_err());
+    }
+    for permitted in [false, true] {
+        let gate = |spawn: &mut dyn FnMut() -> Result<()>| {
+            ensure!(permitted, "Revoked.");
+            spawn()
+        };
+        let guard = git::Gate {
+            handoff: &gate,
+            running: &|| true,
+        };
+        let mut launch = git::Launch {
+            gate: Some(&guard),
+            started: false,
+        };
+        let result = git::capture_while(
+            std::process::Command::new("/bin/cat").arg("-"),
+            &client.root,
+            b"staged",
+            4096,
+            Duration::from_secs(5),
+            || true,
+            &mut launch,
+        );
+        assert_eq!(launch.started, permitted);
+        if permitted {
+            assert_eq!(result?, (true, b"staged".to_vec()));
+        } else {
+            assert_eq!(result.unwrap_err().to_string(), "Revoked.");
+        }
     }
     assert!(client.fetch("main", &base, &first, || true).is_err());
     assert_eq!(client.refs("main", &branch)?.1, None);
@@ -450,8 +528,13 @@ fn publication_requires_remote_base_exact_leases_and_independent_pr_confirmation
         assert_eq!(request(&app, path, cancel)?["result"]["state"], "recorded");
         assert!(stopped.load(std::sync::atomic::Ordering::Acquire));
         assert!(matches!(
-            client.push(&branch, &first, None, || !stopped
-                .load(std::sync::atomic::Ordering::Acquire))?,
+            client.push(
+                &branch,
+                &first,
+                None,
+                || !stopped.load(std::sync::atomic::Ordering::Acquire),
+                None
+            )?,
             transport::Push::NotSent
         ));
         assert_eq!(client.refs("main", &branch)?.1, None);
@@ -477,7 +560,7 @@ fn publication_requires_remote_base_exact_leases_and_independent_pr_confirmation
         assert_eq!(journal::entries(&paths)?.len(), 1);
     }
     assert!(matches!(
-        client.push(&branch, &first, None, || true)?,
+        client.push(&branch, &first, None, || true, None)?,
         transport::Push::Sent
     ));
     app.store.lock()?.execute(
@@ -542,21 +625,24 @@ fn publication_requires_remote_base_exact_leases_and_independent_pr_confirmation
     );
     record.save(&app, "creating", "Pull request outcome unconfirmed.")?;
     assert!(client
-        .open("repo7", &branch, "main", "Partial", "Body")
+        .open("repo7", &branch, "main", "Partial", "Body", None)
         .is_err());
     assert_eq!(pull::decision(Some(&record), &pushed, &first).2, None);
-    assert!(client
-        .open("repo7", &branch, "main", "Refused", "Body")?
-        .is_none());
+    assert!(matches!(
+        client.open("repo7", &branch, "main", "Refused", "Body", None)?,
+        github::Mutation::Refused
+    ));
     record.save(&app, "pushed", "GitHub refused creation.")?;
     assert_eq!(
         pull::decision(Some(&record), &pushed, &first).2,
         Some("open")
     );
     record.save(&app, "creating", "Pull request outcome unconfirmed.")?;
-    let (id, number, node) = client
-        .open("repo7", &branch, "main", "Title", "Body")?
-        .context("Expected PR.")?;
+    let github::Mutation::Reply((id, number, node)) =
+        client.open("repo7", &branch, "main", "Title", "Body", None)?
+    else {
+        bail!("Expected PR.")
+    };
     assert_eq!(id, PR_ID);
     assert_eq!(pull::decision(Some(&record), &pushed, &first).2, None);
     pushed.pr = Some(github::Pull {
@@ -594,7 +680,7 @@ fn publication_requires_remote_base_exact_leases_and_independent_pr_confirmation
     assert_eq!(client.refs("main", &branch)?.1.as_ref(), Some(&first));
     for stale in [None, Some(base.as_str())] {
         assert!(matches!(
-            client.push(&branch, &second, stale, || true)?,
+            client.push(&branch, &second, stale, || true, None)?,
             transport::Push::Rejected
         ));
         assert_eq!(client.refs("main", &branch)?.1.as_ref(), Some(&first));
@@ -642,12 +728,12 @@ fn publication_requires_remote_base_exact_leases_and_independent_pr_confirmation
     assert!(reconcile::require_settled(&paths).is_err());
     assert_eq!(pull::decision(Some(&record), &pushed, &second).2, None);
     assert!(matches!(
-        client.push(&branch, &second, Some(&first), || true)?,
+        client.push(&branch, &second, Some(&first), || true, None)?,
         transport::Push::Sent
     ));
     assert_eq!(client.refs("main", &branch)?.1, Some(second.clone()));
     assert!(matches!(
-        client.push(&branch, &first, Some(&second), || true)?,
+        client.push(&branch, &first, Some(&second), || true, None)?,
         transport::Push::NotSent
     ));
     assert_eq!(client.refs("main", &branch)?.1.as_ref(), Some(&second));

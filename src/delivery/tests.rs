@@ -41,6 +41,11 @@ fn local_review_recovers_created_object_and_promoted_ref_once() -> Result<()> {
 }
 
 #[test]
+fn constrained_delivery_requires_fresh_explicit_steps() -> Result<()> {
+    accepted_delivery("portable")
+}
+
+#[test]
 fn local_review_stops_on_hook_edits() -> Result<()> {
     accepted_delivery("round-hook")
 }
@@ -51,7 +56,7 @@ fn required_signing_holds_before_task_setup() -> Result<()> {
 }
 
 fn accepted_delivery(case: &str) -> Result<()> {
-    let named = matches!(case, "round" | "round-hook");
+    let named = matches!(case, "round" | "round-hook" | "portable");
     let with_hook = matches!(case, "hook" | "round-hook");
     let temp = std::env::temp_dir().join(format!("agentpane-b1-{}", Uuid::new_v4()));
     fs::create_dir(&temp)?;
@@ -141,7 +146,7 @@ wait "$!"
     )?;
     let registration = workspace::branch::registration_input(&repo)?;
     workspace::branch::register(&*store.lock()?, "project", registration)?;
-    if case == "round" {
+    if matches!(case, "round" | "portable") {
         let bare = paths.artifacts.join("publication-fixture.git");
         ensure!(
             workspace::workspace_git_command(&temp)?
@@ -324,6 +329,13 @@ wait "$!"
             assert_eq!(workspace::head(&source)?, repo.head);
             assert_eq!(fs::read(&index)?, primary);
             assert_eq!(fs::read_to_string(&sample)?, "protected\n");
+            drop(app);
+            fs::remove_dir_all(temp)?;
+            return Ok(());
+        }
+        if case == "portable" {
+            app.reviews.freeze("attempt", "candidate")?;
+            publish_accepted(&app, &source, &workspace::head(&task_root)?, true)?;
             drop(app);
             fs::remove_dir_all(temp)?;
             return Ok(());
@@ -532,7 +544,7 @@ wait "$!"
         fs::remove_file(packed_lock)?;
         registered()?;
         round::live(&recovered.store, "attempt")?;
-        let before_merge = publish_accepted(&recovered, &source, &head)?;
+        let before_merge = publish_accepted(&recovered, &source, &head, false)?;
         assert_eq!(workspace::head(&source)?, repo.head);
         assert_eq!(fs::read(&index)?, primary);
         fs::write(task_root.join("nested/new.txt"), "staged only\n")?;
@@ -626,7 +638,12 @@ wait "$!"
     Ok(())
 }
 
-fn publish_accepted(app: &Application, source: &Path, head: &str) -> Result<PathBuf> {
+fn publish_accepted(
+    app: &Application,
+    source: &Path,
+    head: &str,
+    portable: bool,
+) -> Result<PathBuf> {
     let bare = app.paths.artifacts.join("publication-fixture.git");
     let branch = workspace::branch::task_name("task");
     let remote_head = || {
@@ -744,6 +761,228 @@ fn publish_accepted(app: &Application, source: &Path, head: &str) -> Result<Path
     assert_eq!(target["snapshot_id"], accepted["snapshot_id"]);
     assert_eq!(target["candidate_hash"], accepted["manifest_hash"]);
     assert!(target.get("index").is_none());
+    let selected: Request = serde_json::from_value(target.clone())?;
+    let guard = Guard(app, true);
+    if portable {
+        use service::{Action::*, Capability, Outcome};
+        let sample: Value =
+            serde_json::from_str(include_str!("../../contracts/mobile/v1/examples.json"))?;
+        let example = &sample["deliveryReady"]["value"]["review"];
+        let mut inventory = service::Inventory::default();
+        inventory.add(&guard, "sample.txt", None, Some(b""))?;
+        let empty = serde_json::to_value(&inventory)?;
+        assert_eq!(
+            empty["changes"][0],
+            json!({"path":"sample.txt","before":null,"after":0})
+        );
+        assert_eq!(empty["bodies"], json!([""]));
+        for (path, bytes) in [
+            (".hidden", b"text".as_slice()),
+            ("visible.txt", b"hidden"),
+            ("bad", b"\0"),
+        ] {
+            assert!(service::Inventory::default()
+                .add(&guard, path, Some(bytes), None)
+                .is_err());
+        }
+        assert!(inventory
+            .add(&guard, "large.txt", None, Some(&vec![b'"'; 16384]))
+            .is_err());
+        let mut identified_open = None;
+        for (action, permit) in [
+            (Push, true),
+            (Open, false),
+            (Open, true),
+            (Merge, false),
+            (Merge, true),
+        ] {
+            let capability = if action == Merge {
+                Capability::Merge
+            } else {
+                Capability::Publish
+            };
+            let approval = service::preview(app, selected.clone(), capability, &guard)?;
+            assert_eq!(approval.action(), action);
+            let review = serde_json::to_value(approval.review(&"a".repeat(64))?)?;
+            assert_eq!(
+                review.as_object().unwrap().len(),
+                example.as_object().unwrap().len()
+            );
+            assert!(example
+                .as_object()
+                .unwrap()
+                .keys()
+                .all(|key| review.get(key).is_some()));
+            assert_eq!(review["head"], head);
+            assert_eq!(review["changes"], review["commits"][0]["files"]);
+            assert_eq!(review["bodies"].as_array().unwrap().len(), 2);
+            let stale = approval.clone();
+            let reservation = service::reserve(app, approval, Uuid::new_v4())?;
+            let link = reservation.admission()(&*app.store.lock()?, &guard)?;
+            assert!(acquire(&app.paths.artifacts).is_err());
+            let expected = if permit {
+                Outcome::Applied
+            } else {
+                Outcome::Refused
+            };
+            if action == Open && permit {
+                fs::write(bare.join("lose-create-reply"), "")?;
+                assert_eq!(reservation.execute(app, &guard)?, Outcome::Unknown);
+                reconcile::startup(&app.store, &app.paths)?;
+                assert_eq!(service::recover(app, &link, true)?, Outcome::Unknown);
+                assert!(service::preview(app, selected.clone(), capability, &guard).is_err());
+                let saved_pr = fs::read(bare.join("fixture-pr.json"))?;
+                let preview = || {
+                    request(
+                        app,
+                        "/api/delivery/preview",
+                        json!({"target":target,"live":true,"title":null,"body":null,"method":null}),
+                    )
+                };
+                let refresh = |prior: &str| -> Result<Value> {
+                    let view = preview()?;
+                    assert_eq!(view["actions"], json!(["refresh"]));
+                    Ok(json!({"kind":"pull_request",
+                        "operation_id":Uuid::new_v4().to_string(),"target":target,"action":"refresh",
+                        "preview":view["preview"],"title":view["title"],"body":view["body"],
+                        "method":view["method"],"prior":prior,"feedback":null}))
+                };
+                let main = "refs/heads/main";
+                let base = git(&bare, &["rev-parse", main])?;
+                let advanced = git(
+                    &bare,
+                    &[
+                        "commit-tree",
+                        &format!("{base}^{{tree}}"),
+                        "-p",
+                        &base,
+                        "-m",
+                        "Advance the publication target",
+                    ],
+                )?;
+                git(&bare, &["update-ref", main, &advanced, &base])?;
+                let check_outcome = app.record_uncertain_delivery(&link)?;
+                let stale_refresh = refresh(&link.id)?;
+                let before = serde_json::to_value(journal::entries(&app.paths)?)?;
+                let mut edited: Value = serde_json::from_slice(&saved_pr)?;
+                edited["body"] = json!("Edited on GitHub");
+                fs::write(bare.join("fixture-pr.json"), serde_json::to_vec(&edited)?)?;
+                let held = preview()?;
+                assert_eq!(held["state"], "blocked");
+                assert_eq!(held["actions"], json!([]));
+                assert!(held["preview"].is_null());
+                let path = "/api/delivery/command";
+                assert!(request(app, path, stale_refresh).is_err());
+                assert_eq!(serde_json::to_value(journal::entries(&app.paths)?)?, before);
+                assert!(check_outcome().is_err());
+                fs::write(bare.join("fixture-pr.json"), &saved_pr)?;
+                let command = refresh(&link.id)?;
+                let receipt = request(app, path, command.clone())?;
+                assert_eq!(request(app, path, command)?, receipt);
+                assert_eq!(check_outcome()?[0]["state"], "applied");
+                let observed = journal::entries(&app.paths)?.pop().unwrap();
+                assert_eq!(observed.action, "refresh");
+                assert_eq!(observed.target_head, advanced);
+                assert_eq!(git(&bare, &["rev-parse", main])?, advanced);
+                assert_eq!(fs::read(bare.join("fixture-pr.json"))?, saved_pr);
+                assert!(app
+                    .pending_delivery_link(&selected.task_id, &link.id)?
+                    .is_none());
+                reconcile::require_settled(&app.paths)?;
+                git(&bare, &["update-ref", main, &base, &advanced])?;
+
+                // Reuse the linked PR to model interrupted writes followed by an unmerged close.
+                let mut closed: Value = serde_json::from_slice(&saved_pr)?;
+                closed["state"] = json!("closed");
+                fs::write(bare.join("fixture-pr.json"), serde_json::to_vec(&closed)?)?;
+                for (action, state, old_tip, outcome) in [
+                    ("open", "creating", head, Outcome::Applied),
+                    ("update", "updating", base.as_str(), Outcome::Applied),
+                    ("merge", "merging", head, Outcome::Refused),
+                ] {
+                    let mut pending = journal::entries(&app.paths)?.pop().unwrap();
+                    pending.prior = Some(pending.id.clone());
+                    pending.id = Uuid::new_v4().to_string();
+                    pending.sequence += 1;
+                    pending.progress.clear();
+                    pending.target_head = base.clone();
+                    pending.action = action.into();
+                    pending.method = (action == "merge").then(|| "merge".into());
+                    pending.published = Some(old_tip.to_owned());
+                    pending.request = json_hash(&(&pending.id, action))?;
+                    pending.save(app, state, "Awaiting confirmation.")?;
+                    let mut marker = json!(link);
+                    marker["id"] = json!(pending.id);
+                    marker["prior"] = json!(pending.prior);
+                    marker["action"] = json!(action);
+                    marker["request"] = json!(pending.request);
+                    marker["preview"] = json!(pending.preview);
+                    marker["remote_head"] = json!(old_tip);
+                    if action != "open" {
+                        marker["pull"] = json!([pending.pr_id, pending.number, pending.pr_node]);
+                    }
+                    let linked: service::Link = serde_json::from_value(marker)?;
+                    let readback = (action != "merge")
+                        .then(|| app.record_uncertain_delivery(&linked))
+                        .transpose()?;
+                    assert_eq!(service::recover(app, &linked, true)?, Outcome::Unknown);
+                    assert!(reconcile::require_settled(&app.paths).is_err());
+                    if readback.is_some() {
+                        edited["state"] = json!("closed");
+                        fs::write(bare.join("fixture-pr.json"), serde_json::to_vec(&edited)?)?;
+                        let held = preview()?;
+                        assert_eq!(held["state"], "interrupted");
+                        assert_eq!(held["actions"], json!([]));
+                        assert_eq!(held.get("preview"), Some(&Value::Null));
+                        fs::write(bare.join("fixture-pr.json"), serde_json::to_vec(&closed)?)?;
+                    }
+                    request(app, path, refresh(&linked.id)?)?;
+                    let mut next = journal::entries(&app.paths)?.pop().unwrap();
+                    assert_eq!(next.state, "closed");
+                    assert_eq!(service::recover(app, &linked, true)?, outcome);
+                    if let Some(readback) = readback {
+                        assert_eq!(readback()?[0]["state"], "applied");
+                    }
+                    reconcile::require_settled(&app.paths)?;
+                    next.published = Some(base.clone());
+                    assert_eq!(linked.refresh_outcome(&pending, &next)?, Outcome::Unknown);
+                    if action == "open" {
+                        identified_open = Some((linked, pending));
+                    }
+                }
+                fs::write(bare.join("fixture-pr.json"), &saved_pr)?;
+            } else {
+                assert_eq!(reservation.execute(app, &Guard(app, permit))?, expected);
+            }
+            reconcile::startup(&app.store, &app.paths)?;
+            assert_eq!(service::recover(app, &link, true)?, expected);
+            assert!(service::reserve(app, stale, Uuid::new_v4()).is_err());
+            assert_eq!(remote_head()?, head);
+            assert_eq!(
+                bare.join("fixture-pr.json").exists(),
+                action == Merge || action == Open && permit
+            );
+        }
+        // Reuse the verified integration as the alternate observation after creation.
+        let (linked, mut pending) = identified_open.context("Missing acknowledged Open")?;
+        let mut merged = journal::entries(&app.paths)?.pop().unwrap();
+        assert_eq!(merged.state, "merged");
+        merged.action = "refresh".into();
+        assert_eq!(linked.refresh_outcome(&pending, &merged)?, Outcome::Unknown);
+        merged.prior = Some(pending.id.clone());
+        assert_eq!(linked.refresh_outcome(&pending, &merged)?, Outcome::Applied);
+        let proof = merged.integration.take();
+        assert_eq!(linked.refresh_outcome(&pending, &merged)?, Outcome::Unknown);
+        merged.integration = proof;
+        pending.pr_node = Some("another-pr".into());
+        assert_eq!(linked.refresh_outcome(&pending, &merged)?, Outcome::Unknown);
+        pending.pr_id = None;
+        pending.number = None;
+        pending.pr_node = None;
+        assert_eq!(linked.refresh_outcome(&pending, &merged)?, Outcome::Unknown);
+        return Ok(before_merge);
+    }
+    assert!(service::preview(app, selected, service::Capability::Publish, &guard).is_err());
     let read_query = json!({"target":target,"title":"Reviewed change","body":"Ready for review","method":null,"live":true});
     let preview_path = "/api/delivery/preview";
     let command_path = "/api/delivery/command";
@@ -1050,4 +1289,44 @@ fn containment_refuses_partial_full_and_relocated_reverts() -> Result<()> {
     .is_err());
     fs::remove_dir_all(root)?;
     Ok(())
+}
+
+struct Guard<'a>(&'a Application, bool);
+
+impl service::Policy for Guard<'_> {
+    fn allowed(&self) -> bool {
+        true
+    }
+    fn visible_path(&self, _: &str) -> bool {
+        true
+    }
+    fn visible_image(&self, s: &str) -> bool {
+        s != "hidden"
+    }
+    fn evidence(&self, _: &Connection, _: &Request) -> Result<service::Evidence> {
+        Ok(service::Evidence {
+            key: "fixture".into(),
+            checks: vec!["Unit tests".into()],
+        })
+    }
+    fn available(
+        &self,
+        _: &Connection,
+        _: &service::Repository,
+        _: Option<&service::Link>,
+    ) -> Result<()> {
+        Ok(())
+    }
+}
+
+impl service::Worker for Guard<'_> {
+    fn deadline(&self) -> std::time::Instant {
+        std::time::Instant::now() + Duration::from_secs(5)
+    }
+
+    fn handoff(&self, launch: &mut dyn FnMut(&Connection) -> Result<()>) -> Result<()> {
+        assert!(acquire(&self.0.paths.artifacts).is_err());
+        ensure!(self.1, "Revoked.");
+        launch(&*self.0.store.lock()?)
+    }
 }

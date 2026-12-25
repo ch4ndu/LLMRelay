@@ -138,14 +138,21 @@ impl Transport {
         Ok(())
     }
 
-    pub fn api(&self, endpoint: &str) -> Result<Value> {
-        self.response(endpoint, None)?
+    pub fn api(&self, endpoint: &str, allowed: &dyn Fn() -> bool) -> Result<Value> {
+        self.response(endpoint, None, &mut git::Launch::default(), allowed)?
             .context("Missing GitHub response.")
     }
 
-    pub fn response(&self, endpoint: &str, input: Option<&Value>) -> Result<Option<Value>> {
+    pub fn response(
+        &self,
+        endpoint: &str,
+        input: Option<&Value>,
+        launch: &mut git::Launch<'_>,
+        allowed: &dyn Fn() -> bool,
+    ) -> Result<Option<Value>> {
         #[cfg(test)]
         if let Some(simulated) = self.simulated {
+            launch.run(|| Ok(()))?;
             return simulated(
                 self.bare.as_deref().context("Missing fixture.")?,
                 endpoint,
@@ -169,8 +176,16 @@ impl Transport {
         } else {
             Vec::new()
         };
-        let (success, bytes) = git::capture(cmd.arg(endpoint), &self.root, &data, 2 * 1024 * 1024)
-            .context("Check GitHub CLI sign-in and repository access.")?;
+        let (success, bytes) = git::capture_while(
+            cmd.arg(endpoint),
+            &self.root,
+            &data,
+            2 * 1024 * 1024,
+            Duration::from_secs(20),
+            allowed,
+            launch,
+        )
+        .context("Check GitHub CLI sign-in and repository access.")?;
         if input.is_none() {
             ensure!(success, "Check GitHub CLI sign-in and repository access.");
             return Ok(Some(serde_json::from_slice(&bytes)?));
@@ -209,7 +224,8 @@ impl Transport {
     }
 
     fn remote(&self, args: &[&str], refs: &[&str], allowed: impl Fn() -> bool) -> Result<Vec<u8>> {
-        let (success, bytes) = self.remote_output(args, refs, allowed, &mut false)?;
+        let (success, bytes) =
+            self.remote_output(args, refs, allowed, &mut git::Launch::default())?;
         ensure!(
             success,
             "GitHub did not confirm the requested Git operation."
@@ -222,7 +238,7 @@ impl Transport {
         args: &[&str],
         refs: &[&str],
         allowed: impl Fn() -> bool,
-        started: &mut bool,
+        launch: &mut git::Launch<'_>,
     ) -> Result<(bool, Vec<u8>)> {
         let mut cmd = self.git.private_git(&self.root)?;
         cmd.args([
@@ -264,19 +280,29 @@ impl Transport {
             128 * 1024 * 1024,
             timeout,
             allowed,
-            started,
+            launch,
         )
         .context("GitHub did not confirm the requested Git operation.")
     }
 
+    #[cfg(test)]
     pub fn refs(&self, target: &str, branch: &str) -> Result<(String, Option<String>)> {
+        self.refs_while(target, branch, &|| true)
+    }
+
+    pub fn refs_while(
+        &self,
+        target: &str,
+        branch: &str,
+        allowed: &dyn Fn() -> bool,
+    ) -> Result<(String, Option<String>)> {
         ensure!(
             workspace::branch::valid(target) && task_branch(branch),
             "Invalid branch."
         );
         let a = format!("refs/heads/{target}");
         let b = format!("refs/heads/{branch}");
-        let out = self.remote(&["ls-remote", "--refs"], &[&a, &b], || true)?;
+        let out = self.remote(&["ls-remote", "--refs"], &[&a, &b], allowed)?;
         let mut base = None;
         let mut head = None;
         for line in std::str::from_utf8(&out)?.lines() {
@@ -376,6 +402,7 @@ impl Transport {
         head: &str,
         old: Option<&str>,
         allowed: impl Fn() -> bool,
+        gate: Option<&git::Gate<'_>>,
     ) -> Result<Push> {
         ensure!(oid(head) && task_branch(branch), "Invalid task branch.");
         if let Some(previous) = old {
@@ -392,7 +419,10 @@ impl Transport {
             }
         }
         let reference = format!("refs/heads/{branch}");
-        let mut started = false;
+        let mut launch = git::Launch {
+            gate,
+            started: false,
+        };
         let result = self.remote_output(
             &[
                 "push",
@@ -403,9 +433,9 @@ impl Transport {
             ],
             &[&format!("{head}:{reference}")],
             allowed,
-            &mut started,
+            &mut launch,
         );
-        if !started {
+        if !launch.started {
             return Ok(Push::NotSent);
         }
         let (success, report) = result?;

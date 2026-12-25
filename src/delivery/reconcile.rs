@@ -13,6 +13,23 @@ pub(super) fn write(db: &Connection, r: &Record) -> Result<()> {
         let old: Record = serde_json::from_str(&saved)?;
         ensure!(
             old.instance == r.instance
+                && old.id == r.id
+                && old.prior == r.prior
+                && old.action == r.action
+                && old.method == r.method
+                && old.registration == r.registration
+                && old.branch == r.branch
+                && old.target_branch == r.target_branch
+                && old.base == r.base
+                && old.actor == r.actor
+                && old.actor_id == r.actor_id
+                && old.visibility == r.visibility
+                && old.text_hash == r.text_hash
+                && old.pr_id.is_none_or(|id| r.pr_id == Some(id)
+                    && old.pr_node == r.pr_node
+                    && old.number == r.number)
+                && (old.published == r.published || r.published.as_ref() == Some(&r.head))
+                && old.can_advance_to(r)
                 && old.sequence == r.sequence
                 && old.target == r.target
                 && old.preview == r.preview
@@ -136,4 +153,33 @@ pub(crate) fn require_settled(paths: &InstancePaths) -> Result<()> {
         "Refresh interrupted publication before changing this instance."
     );
     Ok(())
+}
+
+pub(super) fn verified(app: &Application) -> Result<Vec<Record>> {
+    ensure!(
+        !app.paths.root.join("delivery").try_exists()?,
+        "Check legacy delivery history."
+    );
+    let entries = journal::entries(&app.paths)?;
+    let reader = app.store.independent_reader()?;
+    let mut db = reader.lock()?;
+    let tx = db.transaction()?;
+    let count: usize = tx.query_row(
+        "SELECT count(*) FROM operation_receipts WHERE operation_kind IN
+        ('pull_request_v5','taskdeck_delivery_pending','taskdeck_delivery_v5')",
+        [],
+        |r| r.get(0),
+    )?;
+    ensure!(count == entries.len(), "Check publication history.");
+    let mut statement = tx.prepare("SELECT result_json FROM operation_receipts
+        WHERE operation_id=?1 AND actor_key=?2 AND operation_kind='pull_request_v5' AND request_hash=?3")?;
+    for r in &entries {
+        let saved: String =
+            statement.query_row(params![r.id, r.target.task_id, r.request], |row| row.get(0))?;
+        ensure!(
+            saved == serde_json::to_string(r)?,
+            "Refresh publication history."
+        );
+    }
+    Ok(entries)
 }

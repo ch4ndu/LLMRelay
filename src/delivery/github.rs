@@ -3,6 +3,12 @@ use transport::Transport;
 
 const CREATE: &str = "mutation Create($input:CreatePullRequestInput!){createPullRequest(input:$input){pullRequest{id fullDatabaseId number headRefName baseRefName repository{id}}}}";
 
+pub(super) enum Mutation<T> {
+    NotSent,
+    Refused,
+    Reply(T),
+}
+
 #[derive(Serialize, PartialEq, Clone)]
 pub(super) struct Remote {
     pub repo_id: u64,
@@ -56,17 +62,26 @@ pub(super) fn pull_id(value: &Value) -> Result<u64> {
 
 impl Transport {
     pub fn observe(&self, target: &str, branch: &str) -> Result<Remote> {
+        self.observe_while(target, branch, &|| true)
+    }
+
+    pub fn observe_while(
+        &self,
+        target: &str,
+        branch: &str,
+        allowed: &dyn Fn() -> bool,
+    ) -> Result<Remote> {
         ensure!(
             task_branch(branch) && workspace::branch::valid(target),
             "Invalid publication branch."
         );
-        let user = self.api("user")?;
+        let user = self.api("user", allowed)?;
         let actor = user["login"]
             .as_str()
             .filter(|s| login(s))
             .context("Check GitHub CLI sign-in.")?;
         let actor_id = number(&user["id"])?;
-        let repo = self.api(&format!("repos/{}", self.repository))?;
+        let repo = self.api(&format!("repos/{}", self.repository), allowed)?;
         let repo_id = number(&repo["id"])?;
         let visibility = repo["visibility"]
             .as_str()
@@ -88,13 +103,16 @@ impl Transport {
         .filter(|(_, key)| repo[*key] == true)
         .map(|(name, _)| name.to_owned())
         .collect();
-        let (base, head) = self.refs(target, branch)?;
+        let (base, head) = self.refs_while(target, branch, allowed)?;
         let owner = self.repository.split_once('/').context("Missing owner.")?.0;
-        let list = self.api(&format!(
-            "repos/{}/pulls?state=all&head={owner}%3A{}&per_page=2",
-            self.repository,
-            branch.replace('/', "%2F")
-        ))?;
+        let list = self.api(
+            &format!(
+                "repos/{}/pulls?state=all&head={owner}%3A{}&per_page=2",
+                self.repository,
+                branch.replace('/', "%2F")
+            ),
+            allowed,
+        )?;
         let items = list.as_array().context("Check pull requests.")?;
         ensure!(
             items.len() <= 1,
@@ -175,17 +193,19 @@ impl Transport {
         target: &str,
         title: &str,
         body: &str,
-    ) -> Result<Option<(u64, u64, String)>> {
+        gate: Option<&git::Gate<'_>>,
+    ) -> Result<Mutation<(u64, u64, String)>> {
         ensure!(
             task_branch(branch)
                 && workspace::branch::valid(target)
                 && valid_text(title, body, None),
             "Review the pull request."
         );
-        let Some(response)=self.graph(CREATE,
-            json!({"input":{"repositoryId":repository_id,"headRefName":branch,"baseRefName":target,"title":title,"body":body,"maintainerCanModify":false}}))?
-        else {
-            return Ok(None);
+        let response = match self.mutate(CREATE,
+            json!({"input":{"repositoryId":repository_id,"headRefName":branch,"baseRefName":target,"title":title,"body":body,"maintainerCanModify":false}}), gate)? {
+            Mutation::Reply(response) => response,
+            Mutation::Refused => return Ok(Mutation::Refused),
+            Mutation::NotSent => return Ok(Mutation::NotSent),
         };
         let response = &response["createPullRequest"]["pullRequest"];
         ensure!(
@@ -194,7 +214,7 @@ impl Transport {
                 && response["baseRefName"] == target,
             "Confirm the created pull request."
         );
-        Ok(Some((
+        Ok(Mutation::Reply((
             pull_id(&response["fullDatabaseId"])?,
             number(&response["number"])?,
             node(&response["id"])?,
@@ -202,9 +222,45 @@ impl Transport {
     }
 
     pub fn graph(&self, query: &'static str, variables: Value) -> Result<Option<Value>> {
+        ensure!(query.starts_with("query "), "Expected an observation.");
+        self.graph_response(query, variables, &mut git::Launch::default())
+    }
+
+    pub fn mutate(
+        &self,
+        query: &'static str,
+        variables: Value,
+        gate: Option<&git::Gate<'_>>,
+    ) -> Result<Mutation<Value>> {
+        ensure!(
+            matches!(query, CREATE | merge::MERGE),
+            "Unsupported mutation."
+        );
+        let mut launch = git::Launch {
+            gate,
+            started: false,
+        };
+        let result = self.graph_response(query, variables, &mut launch);
+        if !launch.started {
+            return Ok(Mutation::NotSent);
+        }
+        Ok(match result? {
+            None => Mutation::Refused,
+            Some(data) => Mutation::Reply(data),
+        })
+    }
+
+    fn graph_response(
+        &self,
+        query: &'static str,
+        variables: Value,
+        launch: &mut git::Launch<'_>,
+    ) -> Result<Option<Value>> {
         let Some(mut reply) = self.response(
             "graphql",
             Some(&json!({"query":query,"variables":variables})),
+            launch,
+            &|| true,
         )?
         else {
             return Ok(None);

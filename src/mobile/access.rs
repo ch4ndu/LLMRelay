@@ -287,6 +287,7 @@ impl Enabled {
 
 #[derive(Default)]
 pub(super) struct Access {
+    pub(super) reviews: super::delivery::Reviews,
     enabled: Option<Enabled>,
     revoked: VecDeque<(String, Verifier)>,
     error: Option<Failure>,
@@ -302,6 +303,7 @@ impl Access {
             enabled.enrollment = None;
             if let Some(device) = enabled.device.take() {
                 *device.scope.active.write().map_err(|_| Failure::Blocked)? = false;
+                self.reviews.lock().map_err(|_| Failure::Blocked)?.take();
                 self.revoked
                     .push_front((device.scope.grant, device.verifier));
                 self.revoked.truncate(8);

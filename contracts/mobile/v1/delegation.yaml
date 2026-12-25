@@ -1,7 +1,7 @@
 version: 1
 path: POST /mobile/v1/companion
 envelope: companion.yaml
-entry: DelegationScreen(state: CompanionState)
+entry: 'DelegationScreen(state: CompanionState)'
 permissions: |
   Monitor and the exact feature are required on the selected project.
   Draft, start, schedule and control are independent. Read again after a change.
@@ -20,7 +20,7 @@ examples:
   startPreview: |
     {"mode":"read","project":"project","target":{"kind":"task","task":"task"},"body":{"feature":"start","payload":{"kind":"inspect"}}}
   startProjection: |
-    {"project":"project","target":{"kind":"task","task":"task"},"feature":"start","projectVersion":4,"version":2,"value":{"capacity":{"project":"Sample","paused":true,"active":0,"limit":2,"automaticHeld":false,"checksHeld":false},"title":"Review search","description":"Review filters","editable":false,"lifecycle":"backlog","family":"single_agent","configuration":2,"team":[{"role":"Writer","provider":"codex","model":"sample","effort":"medium"}],"parallel":false,"pending":false,"criteria":1,"finish":["Check search"],"recipe":"Review","number":3,"checks":1,"isolated":true,"scope":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}
+    {"project":"project","target":{"kind":"task","task":"task"},"feature":"start","projectVersion":4,"version":2,"value":{"capacity":{"project":"Sample","paused":true,"active":0,"limit":2,"automaticHeld":false,"checksHeld":false},"title":"Review search","description":"Review filters","editable":false,"lifecycle":"backlog","family":"single_agent","configuration":2,"team":[{"role":"Writer","provider":"codex","model":"sample","effort":"medium"}],"parallel":false,"pending":false,"criteria":1,"finish":["Check search"],"recipe":"Review","number":3,"checks":1,"isolated":true,"startingBranch":"main","startingCommit":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","taskBranch":"agentpane/task-0123456789abcdefabcd","scope":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}
   start: |
     {"mode":"write","key":{"operation":"9afd046d-e186-4968-b6fc-cd244e5743fe","project":"project","target":{"kind":"task","task":"task"},"feature":"start"},"projectVersion":4,"version":2,"body":{"feature":"start","payload":{"kind":"start","scope":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}}
 payloads:
@@ -64,9 +64,13 @@ rules: |
   Task draft and start share the preview shape. Omitted description or finish
   indicates hidden content. Editable permits title and description changes
   on an unstarted backlog task. No workflow, team, ordering or access changes.
-  Only Start may return scope. Echo it unchanged for the next-version check.
-  The Mac rechecks setup, dispatch and folder policy. Capacity reflects visible
-  project claims, other projects can consume places. Approval rules still apply.
+  Only an eligible Start returns scope, startingBranch, startingCommit and
+  taskBranch together. Display all three source fields. Send only the scope
+  unchanged. The Mac rechecks setup, dispatch and the reviewed source before
+  queuing. A changed tip needs a fresh review. After confirmation the branch
+  can advance until worktree reservation. Use the Mac for setup, hooks,
+  original-folder work and Full access. Capacity counts visible project
+  claims. Other projects can consume places. Approval rules still apply.
   Queue returns capacity, tasks, more and impact. Omitted impact disables the
   switch during restore or when more than 100 affected tasks prevent full
   review. Echo impact to bind the affected set. The switch governs automatic

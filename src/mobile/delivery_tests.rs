@@ -1,185 +1,152 @@
 use super::*;
+use crate::delivery::service::Worker;
 use crate::mobile::{
-    companion::Target,
+    companion::{self, Input},
     companion_tests::{call, intent},
-    receipts,
+    receipts::Intent,
     tests::scope,
 };
 use crate::server::web_operation_tests::server_test_application;
 
-fn plan(step: Step) -> Plan {
-    Plan {
-        step,
-        repo: "team/sample".into(),
-        repository: "repo-ID".into(),
-        branch: "agentpane/task".into(),
-        target: "main".into(),
-        base: "a".repeat(40),
-        head: "b".repeat(40),
-        tree: "c".repeat(40),
-        pull: "pull-ID".into(),
-        number: 8,
-        account: "developer".into(),
-        source: "d".repeat(64),
-        proof: "e".repeat(64),
+fn examples() -> Result<Value> {
+    Ok(serde_json::from_str(include_str!(
+        "../../contracts/mobile/v1/examples.json"
+    ))?)
+}
+
+#[cfg(target_os = "macos")]
+impl Application {
+    pub(crate) fn record_uncertain_delivery(
+        &self,
+        link: &Link,
+    ) -> Result<impl Fn() -> Result<Value> + '_> {
+        let mut grant = scope();
+        grant
+            .config
+            .features
+            .extend([Feature::Publish, Feature::Review]);
+        let mut write = intent(
+            &grant,
+            Feature::Publish,
+            Target::Task {
+                task: link.target.task_id.clone(),
+            },
+        )?;
+        (write.project_version, write.version) = check_target(
+            &*self.store.lock()?,
+            &grant,
+            &write.key.project,
+            &write.key.target,
+            write.key.feature,
+        )?;
+        let marker = admin::marker(&write, self.service_boot_id(), link)?;
+        call(self, &grant, &write).enqueue_with(
+            |_| Ok(marker),
+            |_| Ok(Outcome::Uncertain),
+            |run| {
+                run();
+                Ok(())
+            },
+        )?;
+        Ok(move || readback(self, Some(&write.id)))
     }
 }
 
-#[test]
-fn only_canonical_github_origins_and_closed_requests() -> Result<()> {
-    for origin in [
-        "https://github.com/team/sample.git",
-        "git@github.com:team/sample",
-    ] {
-        assert_eq!(publication::repository(origin)?, "team/sample");
+#[tokio::test]
+async fn companion_delivery_examples_are_closed_and_poll_never_starts_work() -> Result<()> {
+    let sample = examples()?;
+    for name in ["deliveryReview", "deliveryPoll", "deliveryConfirm"] {
+        let input: Input = serde_json::from_value(sample[name].clone())?;
+        assert_eq!(serde_json::to_value(input)?, sample[name]);
+        let mut extra = sample[name].clone();
+        extra["body"]["payload"]["repository"] = json!("other/repo");
+        assert!(serde_json::from_value::<Input>(extra).is_err());
     }
-    for origin in [
-        "https://user@github.com/team/sample",
-        "https://github.com/team/sample?x",
-        "git@github.com:team/../sample",
-        "https://github.com/team/a%2Fb",
-        "https://github.com.evil/team/sample",
-    ] {
-        assert!(publication::repository(origin).is_err());
-    }
-    assert!(
-        serde_json::from_value::<Request>(json!({"kind":"preview","repo":"other/project"}))
-            .is_err()
-    );
-    Ok(())
-}
-
-#[test]
-fn publish_cannot_merge_or_read_without_review() -> Result<()> {
     let (root, app, ..) = server_test_application();
-    let mut scope = scope();
-    scope.config.features.push(Feature::Publish);
-    let key = intent(
-        &scope,
-        Feature::Publish,
-        Target::Task {
-            task: "task".into(),
-        },
-    )?;
-    let request = || Request::Confirm {
-        step: Step::Merge,
-        source: "a".repeat(64),
-        proof: "b".repeat(64),
+    let mut grant = scope();
+    grant.config.features.push(Feature::Publish);
+    let poll = |scope: &Scope| {
+        companion::dispatch(
+            &app,
+            scope,
+            &|| Ok(()),
+            serde_json::from_value(sample["deliveryPoll"].clone())?,
+        )
     };
-    let error = handle(&call(&app, &scope, &key), request()).unwrap_err();
     assert_eq!(
-        error.downcast_ref::<Failure>(),
+        poll(&grant).unwrap_err().downcast_ref::<Failure>(),
         Some(&Failure::Unauthorized)
     );
-    scope
-        .config
-        .features
-        .extend([Feature::Review, Feature::Merge]);
-    let error = handle(&call(&app, &scope, &key), request()).unwrap_err();
-    assert_eq!(error.downcast_ref::<Failure>(), Some(&Failure::Invalid));
-    assert!(key.existing(&app, &scope)?.is_none());
-    let db = app.store.lock()?;
-    let rejection = publication::source(&db, "project", "task")
-        .err()
-        .context("Unaccepted task was admitted")?;
-    assert!(matches!(
-        rejection.downcast_ref::<rusqlite::Error>(),
-        Some(rusqlite::Error::QueryReturnedNoRows)
-    ));
-    drop(db);
-    std::fs::remove_dir_all(root)?;
-    Ok(())
-}
-
-#[test]
-fn merge_requires_exact_head_tree_and_all_checks() {
-    let plan = plan(Step::Merge);
-    let mut r = json!({"id":plan.repository,"nameWithOwner":plan.repo,"mergeCommitAllowed":true,"viewerPermission":"WRITE",
-        "ref":{"name":plan.branch,"target":{"oid":plan.head,"tree":{"oid":plan.tree},
-            "parents":{"totalCount":1,"nodes":[{"oid":plan.base}]},"message":headline(&plan.branch)}}});
-    let mut pr = json!({"number":8,"id":plan.pull,"url":"https://github.com/team/sample/pull/8",
-        "title":headline(&plan.branch),"isCrossRepository":false,"headRepository":{"id":plan.repository},
-        "baseRepository":{"id":plan.repository},"headRefName":plan.branch,"baseRefName":"main",
-        "headRefOid":plan.head,"commits":{"totalCount":1,"nodes":[{"commit":{"oid":plan.head,
-            "tree":{"oid":plan.tree},"message":headline(&plan.branch),"parents":{"totalCount":1,"nodes":[{"oid":plan.base}]},
-            "statusCheckRollup":{"state":"SUCCESS","contexts":{"totalCount":1,
-                "nodes":[{"id":"check","status":"COMPLETED","conclusion":"SUCCESS"}]}}}}]},
-        "state":"OPEN","merged":false,"isDraft":false,"autoMergeRequest":null,
-        "reviewDecision":"APPROVED","mergeable":"MERGEABLE","mergeStateStatus":"CLEAN"});
-    assert!(plan.commit_matches(&r) && plan.pull_matches(&pr) && mergeable(&r, &pr));
-    let (_, input) = plan.mutation(&r, &Content::default());
-    assert_eq!(input["expectedHeadOid"], plan.head);
-    pr["mergeable"] = json!("CONFLICTING");
-    assert!(!mergeable(&r, &pr));
-    pr["mergeable"] = json!("MERGEABLE");
-    pr["commits"]["nodes"][0]["commit"]["statusCheckRollup"]["contexts"]["totalCount"] = json!(2);
-    assert!(!mergeable(&r, &pr));
-    pr["headRefOid"] = json!("f".repeat(40));
-    assert!(!plan.pull_matches(&pr));
-    r["ref"]["target"]["tree"]["oid"] = json!("f".repeat(40));
-    assert!(!plan.commit_matches(&r));
-}
-
-#[test]
-fn uncertain_delivery_blocks_other_grants_until_exact_readback() -> Result<()> {
-    let (root, app, ..) = server_test_application();
-    let mut scope = scope();
-    scope
-        .config
-        .features
-        .extend([Feature::Publish, Feature::Review]);
-    let key = intent(
-        &scope,
+    grant.config.features.push(Feature::Review);
+    app.store
+        .lock()?
+        .execute("UPDATE tasks SET version=7", [])?;
+    let write = intent(
+        &grant,
         Feature::Publish,
         Target::Task {
             task: "task".into(),
         },
     )?;
-    let plan = plan(Step::Branch);
-    let marker = json!({"repo":plan.repo,"branch":plan.branch,"plan":plan,"step":"branch","boot":"earlier","proof":plan.proof});
-    let result = json!({"operation_id":key.id,"entity_id":key.id,"entity_kind":"mobile_job","state":"mobile_pending",
-        "detail":{"mobile":{"key":key.key,"actor":key.actor,"marker":marker}}});
-    app.store.lock()?.execute("INSERT INTO operation_receipts(operation_id,actor_key,operation_kind,request_hash,result_json,created_at)
-        VALUES(?1,?2,?3,?4,?5,'earlier')",rusqlite::params![key.id,key.actor,receipts::KIND,key.hash,result.to_string()])?;
-    assert_eq!(readback(&app, None)?[0]["state"], "unknown");
-    assert_eq!(key.existing(&app, &scope)?.unwrap()["state"], "UNCERTAIN");
-    let other = json!({"repo":"TEAM/Sample"});
-    let mut remote = json!({"id":plan.repository,"nameWithOwner":plan.repo,"ref":{"name":plan.branch,"target":{"oid":plan.head}}});
-    assert!(admin::settle(&app, &key.id, &plan, &remote).is_err());
-    assert!(admin::reserve(&*app.store.lock()?, &other).is_err());
-    remote["ref"]["target"]["oid"] = json!(plan.base);
-    admin::settle(&app, &key.id, &plan, &remote)?;
-    assert_eq!(key.existing(&app, &scope)?.unwrap()["state"], "APPLIED");
-    admin::reserve(&*app.store.lock()?, &other)?;
-    assert!(!admin::available(&*app.store.lock()?, &plan)?);
+    let mut read = call(&app, &grant, &write);
+    let wrong_action = Request::Approve {
+        id: Uuid::new_v4(),
+        action: Action::Merge,
+        proof: "a".repeat(64),
+    };
+    assert_eq!(
+        handle(&read, wrong_action)
+            .unwrap_err()
+            .downcast_ref::<Failure>(),
+        Some(&Failure::Invalid)
+    );
+    read.intent = None;
+    let id = serde_json::from_value(sample["deliveryReady"]["value"]["id"].clone())?;
+    let selection = Selection::new(&read, id, (1, 7));
+    let generation = Uuid::new_v4();
+    assert_ne!(
+        selection.proof(generation, "same")?,
+        selection.proof(Uuid::new_v4(), "same")?
+    );
+    assert_eq!(poll(&grant)?["value"], held(id, "stale"));
+    let cache = app.mobile.access.lock().unwrap().reviews.clone();
+    *cache.lock().unwrap() = Some(Entry {
+        selection,
+        generation,
+        expires: Instant::now() + READ_LIMIT,
+        phase: Phase::Pending,
+        timer: None,
+    });
+    discard(&cache, Uuid::new_v4());
+    assert_eq!(poll(&grant)?, sample["deliveryPending"]);
+    cache.lock().unwrap().as_mut().unwrap().expires = Instant::now();
+    assert_eq!(poll(&grant)?["value"], held(id, "stale"));
+    assert!(cache.lock().unwrap().is_none());
+    let request = serde_json::from_value(sample["deliveryReview"].clone())?;
+    assert_eq!(
+        companion::dispatch(&app, &grant, &|| Ok(()), request)?,
+        sample["deliveryPending"]
+    );
+    app.mobile.jobs.wait()?;
+    assert_eq!(poll(&grant)?, sample["deliveryHeld"]);
+    let review = &sample["deliveryReady"]["value"]["review"];
+    assert_eq!(
+        read.read(|_, _, _| Ok(ready(id, 180000, review)))?,
+        sample["deliveryReady"]
+    );
+    app.store
+        .lock()?
+        .execute("UPDATE tasks SET version=8", [])?;
+    assert_eq!(poll(&grant)?["value"], held(id, "stale"));
+    assert!(cache.lock().unwrap().is_none());
+    assert_eq!(app.mobile.jobs.count()?, 0);
+    *grant.active.write().unwrap() = false;
+    assert!(poll(&grant).is_err());
     std::fs::remove_dir_all(root)?;
     Ok(())
 }
 
-#[test]
-fn delivery_rejects_hidden_paths_and_either_private_image() -> Result<()> {
-    use base64::{engine::general_purpose::STANDARD, Engine};
-    let private = br#"{"token":"example"}"#.to_vec();
-    let mut content = Content::default();
-    for (path, old, new) in [
-        ("credentials.json", None, Some(b"{}".to_vec())),
-        ("config.json", None, Some(private.clone())),
-        ("deleted.json", Some(private.clone()), None),
-        ("changed.json", Some(private), Some(b"{}".to_vec())),
-    ] {
-        assert!(content.add(path, old, new).is_err());
-    }
-    assert!(
-        content.changes.is_empty() && content.additions.is_empty() && content.deletions.is_empty()
-    );
-    let bytes = b"\texact\nlast";
-    content.add("file.txt", None, Some(bytes.to_vec()))?;
-    assert_eq!(content.changes[0]["after"], "\texact\nlast");
-    assert_eq!(content.additions[0]["contents"], STANDARD.encode(bytes));
-    Ok(())
-}
-
-fn accepted(db: &Connection) -> Result<Source> {
+fn accepted(db: &Connection) -> Result<publication::Source> {
     db.execute_batch(
         "UPDATE tasks SET lifecycle='done';
          UPDATE attempts SET status='done',phase='awaiting_human_review',human_acceptance_at='2026-01-03',
@@ -217,6 +184,19 @@ fn accepted(db: &Connection) -> Result<Source> {
              json_object('review_request_id',id,'review_kind',review_kind,'candidate_hash',candidate_hash),created_at,updated_at
            FROM review_requests WHERE id='last';"
     )?;
+    db.execute_batch(
+        "INSERT INTO claims(id,task_id,attempt_id,repository_identity,state,created_at,updated_at)
+           VALUES('claim','task','attempt','server-boundary-project','running','now','now');",
+    )?;
+    let head = "b".repeat(40);
+    db.execute(
+        "UPDATE snapshots SET snapshot_base=?1,candidate_head=?1,
+        manifest_json=json_set(manifest_json,'$.candidate_head',?1)",
+        [&head],
+    )?;
+    db.execute("INSERT INTO task_branch_owners(attempt_id,task_id,workspace_id,branch,head,generation,state)
+        VALUES('attempt','task','workspace',?1,?2,'generation','owned')",
+        rusqlite::params![crate::workspace::branch::task_name("task"),head])?;
     publication::source(db, "project", "task")
 }
 
@@ -225,24 +205,11 @@ fn latest_run_and_identical_refreeze_block_preview_and_confirmation() -> Result<
     let (root, app, ..) = server_test_application();
     let db = app.store.lock()?;
     let saved = accepted(&db)?;
-    let source = json_hash(&saved)?;
-    let view = Review {
-        plan: plan(Step::Branch),
-        remote: json!({"repository":{"defaultBranchRef":{"target":{"oid":saved.base}}}}),
-        content: Content::default(),
-        ready: true,
-    };
-    let preview = projection(&saved, &view, Feature::Publish, true)?;
-    assert_eq!(
-        preview["reviews"],
-        json!([
-            "Code · Changes requested",
-            "Final · Needs rework",
-            "Final · Approved"
-        ])
-    );
-    current(&db, "project", "task", &source)?;
+    assert_eq!(saved.evidence()?.checks, vec!["Unit tests"]);
     for change in [
+        "UPDATE task_branch_owners SET head=lower(hex(zeroblob(20)))",
+        "UPDATE claims SET state='complete'",
+        "UPDATE role_results SET consumed_at=NULL",
         "INSERT INTO check_runs(id,attempt_id,candidate_hash,executable,arguments_json,cwd,status,created_at,check_id,selected_check_revision)
          VALUES('newer','attempt','another','fixture','[]','.','finished','2026-01-03','check',2)",
         "UPDATE check_runs SET inputs_hash=NULL",
@@ -253,7 +220,6 @@ fn latest_run_and_identical_refreeze_block_preview_and_confirmation() -> Result<
         db.execute_batch("SAVEPOINT evidence")?;
         db.execute(change, [])?;
         assert!(publication::source(&db,"project","task").is_err());
-        assert!(current(&db,"project","task",&source).is_err());
         db.execute_batch("ROLLBACK TO evidence; RELEASE evidence")?;
     }
     drop(db);
@@ -261,202 +227,172 @@ fn latest_run_and_identical_refreeze_block_preview_and_confirmation() -> Result<
     Ok(())
 }
 
-fn pending_mutation(app: &Application, plan: &Plan) -> Result<Job> {
-    let mut scope = scope();
-    scope
+fn push() -> Result<Link> {
+    let link: Link = serde_json::from_value(json!({
+        "id":Uuid::new_v4(), "action":"push",
+        "target":{"project_id":"project","task_id":"task","attempt_id":"attempt",
+            "snapshot_id":Uuid::new_v4(),"candidate_hash":"d".repeat(64)},
+        "repository":{"name":"team/sample","id":12,"node":"repo-node"},
+        "branch":crate::workspace::branch::task_name("task"),"head":"b".repeat(40),
+        "prior":null,"request":"c".repeat(64),"preview":"e".repeat(64),
+        "remote_head":null,"pull":null,"destination":"f".repeat(64)
+    }))?;
+    link.validate()?;
+    Ok(link)
+}
+
+#[test]
+fn exact_receipt_guards_handoff_and_lost_reply_replays_without_a_review() -> Result<()> {
+    let (root, app, ..) = server_test_application();
+    let mut grant = scope();
+    grant
         .config
         .features
         .extend([Feature::Publish, Feature::Review]);
-    let intent = intent(
-        &scope,
+    let mut confirm = examples()?["deliveryConfirm"].clone();
+    confirm["version"] = json!(1);
+    let Input::Write { key, body, .. } = serde_json::from_value(confirm.clone())? else {
+        unreachable!()
+    };
+    let write = Intent::new(&grant, &key, 1, 1, json_hash(&(&key, 1, 1, &body))?)?;
+    let call = call(&app, &grant, &write);
+    let link = push()?;
+    let marker = admin::marker(&write, app.service_boot_id(), &link)?;
+    let selected = Selection::new(&call, Uuid::new_v4(), (1, 1));
+    let replay = |grant: &Scope| {
+        companion::dispatch(
+            &app,
+            grant,
+            &|| Ok(()),
+            serde_json::from_value(confirm.clone())?,
+        )
+    };
+    let mut work = None;
+    call.enqueue_with(
+        |_| Ok(marker),
+        move |job| {
+            let guard = Guard { app:&job.app, scope:&job.scope, selection:&selected, deadline:job.deadline,
+                reading:None, job:Some(job) };
+            assert!(!guard.visible_path("credentials.json"));
+            assert!(!guard.visible_image(r#"{"token":"example"}"#));
+            let launch = || guard.handoff(&mut |db| guard.available(db, &link.repository, Some(&link)));
+            launch()?;
+            job.app.store.lock()?.execute("UPDATE tasks SET version=2", [])?;
+            assert!(launch().is_err());
+            job.app.store.lock()?.execute("UPDATE tasks SET version=1", [])?;
+            *job.scope.active.write().unwrap() = false;
+            assert!(launch().is_err());
+            *job.scope.active.write().unwrap() = true;
+            job.app.store.lock()?.execute_batch(
+                "SAVEPOINT drift;
+                 UPDATE operation_receipts SET result_json=json_set(result_json,'$.detail.mobile.marker.link.action','merge')
+                 WHERE operation_kind='mobile_companion';")?;
+            assert!(launch().is_err());
+            job.app.store.lock()?.execute_batch("ROLLBACK TO drift; RELEASE drift")?;
+            Ok(Outcome::Uncertain)
+        },
+        |run| { work = Some(run); Ok(()) },
+    )?;
+    assert_eq!(replay(&grant)?["state"], "PENDING");
+    app.require_delivery_available("elsewhere")?;
+    assert!(app.require_delivery_available("task").is_err());
+    let mut replacement = grant.clone();
+    replacement.grant = Uuid::new_v4().to_string();
+    assert!(replay(&replacement).is_err());
+    work.unwrap()();
+    assert_eq!(replay(&grant)?["state"], "UNCERTAIN");
+    assert_eq!(readback(&app, None)?[0]["step"], "push");
+    assert!(readback(&app, Some(&write.id)).is_err());
+    assert!(app.require_delivery_available("task").is_err());
+    std::fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
+fn prior_boot_requires_complete_history_and_reservations_survive_renames() -> Result<()> {
+    let (root, app, ..) = server_test_application();
+    let mut grant = scope();
+    grant
+        .config
+        .features
+        .extend([Feature::Publish, Feature::Review]);
+    let write = intent(
+        &grant,
         Feature::Publish,
         Target::Task {
             task: "task".into(),
         },
     )?;
-    let marker =
-        json!({"repo":plan.repo,"proof":plan.proof,"branch":plan.branch,"guardedInput":true});
-    let result = json!({"operation_id":intent.id,"entity_kind":"mobile_job","entity_id":intent.id,
-        "state":"mobile_pending","detail":{"mobile":{"key":intent.key,"actor":intent.actor,"marker":marker}}});
-    app.store.lock()?.execute(
-        "INSERT INTO operation_receipts(operation_id,actor_key,operation_kind,request_hash,result_json,created_at)
-         VALUES(?1,?2,?3,?4,?5,'now')",
-        rusqlite::params![intent.id,intent.actor,receipts::KIND,intent.hash,result.to_string()])?;
-    Ok(Job {
-        app: app.clone(),
-        scope,
-        intent,
-        deadline: Instant::now() + Duration::from_secs(30),
-    })
-}
-
-#[derive(Default)]
-struct RecordingPipe {
-    observed: Vec<u8>,
-    capacity: usize,
+    let link = push()?;
+    let marker = admin::marker(&write, &Uuid::new_v4().to_string(), &link)?;
+    call(&app, &grant, &write).enqueue_with(
+        |_| Ok(marker),
+        |_| Ok(Outcome::Uncertain),
+        |run| {
+            run();
+            Ok(())
+        },
+    )?;
+    let mut repo = link.repository;
+    let blocked = |repo: &Repository| admin::available(&*app.store.lock()?, repo, "other", None);
+    repo.name = "renamed/project".into();
+    repo.node = "new-node".into();
+    assert!(blocked(&repo).is_err());
+    repo.id = 20;
+    blocked(&repo)?;
+    repo.node = "repo-node".into();
+    assert!(blocked(&repo).is_err());
+    repo.node = "another-node".into();
+    repo.name = "TEAM/Sample".into();
+    assert!(blocked(&repo).is_err());
+    let conflict = app.paths.root.join("delivery");
+    std::fs::create_dir(&conflict)?;
+    assert!(readback(&app, Some(&write.id)).is_err());
+    std::fs::remove_dir(&conflict)?;
+    assert_eq!(readback(&app, Some(&write.id))?[0]["state"], "refused");
+    app.require_delivery_available("task")?;
+    blocked(&repo)?;
+    std::fs::remove_dir_all(root)?;
+    Ok(())
 }
 
 #[test]
-fn missing_plan_proves_nondelivery_only_for_guarded_input_after_restart() -> Result<()> {
+fn old_missing_plan_proves_nondelivery_only_for_guarded_input_after_restart() -> Result<()> {
     let (root, app, ..) = server_test_application();
-    let job = pending_mutation(&app, &plan(Step::Branch))?;
-    let id = &job.intent.id;
-    app.store.lock()?.execute(
-        "UPDATE operation_receipts SET result_json=json_remove(
-           json_set(result_json,'$.detail.mobile.marker.boot','earlier'),
-           '$.detail.mobile.marker.guardedInput') WHERE operation_id=?1",
-        [id],
+    let mut grant = scope();
+    grant
+        .config
+        .features
+        .extend([Feature::Publish, Feature::Review]);
+    let write = intent(
+        &grant,
+        Feature::Publish,
+        Target::Task {
+            task: "task".into(),
+        },
     )?;
-    assert!(readback(&app, Some(id)).is_err());
-    assert_eq!(
-        job.intent.existing(&app, &job.scope)?.unwrap()["state"],
-        "UNCERTAIN"
-    );
+    let marker = json!({"boot":Uuid::new_v4(),"repo":"team/sample","step":"branch",
+        "branch":"agentpane/0123456789ab-00000000-0000-4000-8000-000000000001"});
+    call(&app, &grant, &write).enqueue_with(
+        |_| Ok(marker),
+        |_| Ok(Outcome::Uncertain),
+        |run| {
+            run();
+            Ok(())
+        },
+    )?;
+    assert!(readback(&app, Some(&write.id)).is_err());
+    assert!(app.require_delivery_available("task").is_err());
+    assert_eq!(write.existing(&app, &grant)?.unwrap()["state"], "UNCERTAIN");
+    let repo = push()?.repository;
+    assert!(admin::available(&*app.store.lock()?, &repo, "other", None).is_err());
     app.store.lock()?.execute(
         "UPDATE operation_receipts SET result_json=json_set(
            result_json,'$.detail.mobile.marker.guardedInput',json('true')) WHERE operation_id=?1",
-        [id],
+        [&write.id],
     )?;
-    assert_eq!(readback(&app, Some(id))?[0]["state"], "refused");
-    std::fs::remove_dir_all(root)?;
-    Ok(())
-}
-
-impl Write for RecordingPipe {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        if self.capacity == 0 {
-            return Err(ErrorKind::WouldBlock.into());
-        }
-        let n = bytes.len().min(self.capacity);
-        self.observed.extend_from_slice(&bytes[..n]);
-        Ok(n)
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-#[test]
-fn no_mutation_bytes_before_authorization_and_durable_plan() -> Result<()> {
-    let (root, app, ..) = server_test_application();
-    let mut plan = plan(Step::Branch);
-    plan.source = json_hash(&accepted(&*app.store.lock()?)?)?;
-    let job = pending_mutation(&app, &plan)?;
-    let mut release = Release::Unstarted;
-    let mut pipe = Some(RecordingPipe {
-        capacity: 32,
-        ..Default::default()
-    });
-    let mut remaining = br#"{"contents":"c2FtcGxl"}"#.as_slice();
-    let attempt =
-        |pipe: &mut Option<RecordingPipe>, remaining: &mut &[u8], release: &mut Release| {
-            write_input(
-                pipe,
-                remaining,
-                Some(&mut Mutation {
-                    job: &job,
-                    plan: &plan,
-                    release,
-                }),
-            )
-        };
-    *job.scope.active.write().unwrap() = false;
-    assert!(attempt(&mut pipe, &mut remaining, &mut release).is_err());
-    *job.scope.active.write().unwrap() = true;
-    app.store
-        .lock()?
-        .execute("UPDATE attempts SET human_acceptance_at='replacement'", [])?;
-    assert!(attempt(&mut pipe, &mut remaining, &mut release).is_err());
-    app.store
-        .lock()?
-        .execute("UPDATE attempts SET human_acceptance_at='2026-01-03'", [])?;
-    app.store.lock()?.execute_batch(
-        "CREATE TEMP TRIGGER prevent_launch BEFORE UPDATE ON operation_receipts
-         BEGIN SELECT RAISE(ABORT,'journal unavailable'); END;",
-    )?;
-    assert!(attempt(&mut pipe, &mut remaining, &mut release).is_err());
-    assert!(pipe.as_ref().unwrap().observed.is_empty());
-    assert!(matches!(release.failure(), Outcome::Refused));
-    app.store
-        .lock()?
-        .execute_batch("DROP TRIGGER prevent_launch")?;
-    pipe.as_mut().unwrap().capacity = 0;
-    attempt(&mut pipe, &mut remaining, &mut release)?;
-    admin::check_launch(&*app.store.lock()?, &job, &plan)?;
-    assert!(pipe.as_ref().unwrap().observed.is_empty());
-    assert!(matches!(release.failure(), Outcome::Refused));
-    std::fs::remove_dir_all(root)?;
-    Ok(())
-}
-
-#[test]
-fn partial_mutation_stops_on_revocation_or_source_change_and_remains_uncertain() -> Result<()> {
-    for revoke in [true, false] {
-        let (root, app, ..) = server_test_application();
-        let mut plan = plan(Step::Branch);
-        plan.source = json_hash(&accepted(&*app.store.lock()?)?)?;
-        let job = pending_mutation(&app, &plan)?;
-        let mut release = Release::Unstarted;
-        let bytes = br#"{"contents":"c2FtcGxl","expectedHeadOid":"example"}"#;
-        let mut remaining = bytes.as_slice();
-        let capacity = if revoke { 22 } else { bytes.len() - 1 };
-        let mut pipe = Some(RecordingPipe {
-            capacity,
-            ..Default::default()
-        });
-        let mut mutation = Mutation {
-            job: &job,
-            plan: &plan,
-            release: &mut release,
-        };
-        write_input(&mut pipe, &mut remaining, Some(&mut mutation))?;
-        admin::check_launch(&*app.store.lock()?, &job, &plan)?;
-        if revoke {
-            *job.scope.active.write().unwrap() = false;
-        } else {
-            app.store
-                .lock()?
-                .execute("UPDATE attempts SET human_acceptance_at='replacement'", [])?;
-        }
-        assert!(write_input(&mut pipe, &mut remaining, Some(&mut mutation)).is_err());
-        assert_eq!(pipe.take().unwrap().observed, &bytes[..capacity]);
-        assert!(matches!(release.failure(), Outcome::Uncertain));
-        assert!(!admin::available(&*app.store.lock()?, &plan)?);
-        std::fs::remove_dir_all(root)?;
-    }
-    Ok(())
-}
-
-#[test]
-fn complete_input_still_needs_exact_readback() -> Result<()> {
-    let (root, app, ..) = server_test_application();
-    let mut plan = plan(Step::Branch);
-    plan.source = json_hash(&accepted(&*app.store.lock()?)?)?;
-    let job = pending_mutation(&app, &plan)?;
-    let mut release = Release::Unstarted;
-    let mut observed = Vec::new();
-    let mut pipe = Some(&mut observed);
-    let bytes = br#"{"query":"fixture"}"#;
-    let mut remaining = bytes.as_slice();
-    let mut mutation = Mutation {
-        job: &job,
-        plan: &plan,
-        release: &mut release,
-    };
-    write_input(&mut pipe, &mut remaining, Some(&mut mutation))?;
-    assert_eq!(remaining, b"}");
-    write_input(&mut pipe, &mut remaining, Some(&mut mutation))?;
-    assert!(pipe.is_none());
-    assert_eq!(observed.as_slice(), bytes);
-    assert!(matches!(release.failure(), Outcome::Uncertain));
-    let remote = json!({"id":plan.repository,"nameWithOwner":plan.repo,
-        "ref":{"name":plan.branch,"target":{"oid":plan.base}}});
-    admin::settle(&app, &job.intent.id, &plan, &remote)?;
-    assert_eq!(
-        job.intent.existing(&app, &job.scope)?.unwrap()["state"],
-        "APPLIED"
-    );
+    assert_eq!(readback(&app, Some(&write.id))?[0]["state"], "refused");
+    app.require_delivery_available("task")?;
     std::fs::remove_dir_all(root)?;
     Ok(())
 }

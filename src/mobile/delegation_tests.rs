@@ -84,9 +84,224 @@ fn start_preview_does_not_offer_original_folder_or_an_attempted_task() -> Result
     let original = preview("original")?;
     assert_eq!(original["value"]["isolated"], false);
     assert!(original["value"].get("scope").is_none());
+    {
+        let db = app.store.lock()?;
+        assert!(start_text_visible(&db, "original")?);
+        db.execute(
+            "UPDATE tasks SET acceptance_criteria_json=json_array('password') WHERE id='original'",
+            [],
+        )?;
+        assert!(!start_text_visible(&db, "original")?);
+    }
+    assert!(preview("original")?["value"].get("finish").is_none());
     let attempted = preview("task")?;
     assert!(attempted["value"].get("scope").is_none());
     assert!(attempted["value"].get("description").is_none());
+    std::fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
+fn selected_start_rejects_an_advanced_saved_branch_without_pinning_the_scheduler() -> Result<()> {
+    use crate::snapshot::gitlink_tests::git;
+    use crate::workspace::{branch, reservation};
+
+    let (root, app, ..) = server_test_application();
+    let repo = root.canonicalize()?.join("source");
+    std::fs::create_dir(&repo)?;
+    git(&repo, &["init", "-q", "-b", "main"]);
+    for key in ["user.name", "user.email"] {
+        let value = git(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")),
+            &["config", key],
+        );
+        git(&repo, &["config", key, &value]);
+    }
+    let advance = |message: &str| {
+        git(
+            &repo,
+            &[
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "--allow-empty",
+                "-qm",
+                message,
+            ],
+        );
+        assert_eq!(git(&repo, &["log", "-1", "--format=%B"]), message);
+    };
+    advance("Create the original baseline");
+    let source = crate::workspace::inspect_for_registration(&repo)?;
+    let mut db = app.store.admission_connection()?;
+    db.execute("UPDATE projects SET repository_path=?1,repository_identity=?2,base_revision=?3 WHERE id='project'",
+        params![repo.to_str(), source.identity, source.head])?;
+    branch::register(&db, "project", branch::registration_input(&source)?)?;
+    db.execute(
+        "INSERT INTO tasks(id,project_id,title,lifecycle,created_at,updated_at)
+        VALUES('draft','project','Review','backlog','now','now')",
+        [],
+    )?;
+    let tx = db.transaction()?;
+    reservation::queue(&tx, "draft")?;
+    tx.commit()?;
+    let before = workflow::delegation::review_start(&db, "draft", 1)?;
+    assert_eq!(before.starting_branch, "main");
+    assert_eq!(before.starting_commit, source.head);
+    assert_eq!(before.task_branch, branch::task_name("draft"));
+    let queued = workflow::task_access::start_scope_hash(&db, "draft", 2)?;
+    advance("Advance the reviewed branch");
+    let mut current = workflow::delegation::review_start(&db, "draft", 1)?;
+    assert_ne!(current.starting_commit, before.starting_commit);
+    assert_eq!(
+        failure(workflow::mobile::confirm_start(&current, &before.scope).unwrap_err()),
+        Failure::Replaced
+    );
+    workflow::mobile::confirm_start(&current, &current.scope)?;
+    assert_eq!(
+        workflow::task_access::start_scope_hash(&db, "draft", 2)?,
+        queued
+    );
+    let confirmed = &current.starting_commit;
+    let tx = db.transaction()?;
+    let queue = reservation::prepare_reviewed_start(&tx, "draft")?;
+    let reviewed = queue.scope()?;
+    assert_eq!(queue.persist(&tx, "draft")?, "main");
+    tx.commit()?;
+    assert_eq!(reservation::scope(&db, "draft")?.0, reviewed);
+    assert!(db.query_row(
+        "SELECT p.reviewed_base=?1 AND b.selected_tip=?1 AND b.branch=p.branch
+            AND p.explicit_review=0 AND p.reserved_base IS NULL
+         FROM task_workspace_plans p JOIN task_starting_branches b USING(task_id)
+         WHERE p.task_id='draft'",
+        [confirmed],
+        |row| row.get::<_, bool>(0),
+    )?);
+    let admitted = workflow::task_access::start_scope_hash(&db, "draft", 2)?;
+    assert_ne!(admitted, queued);
+    assert_eq!(
+        workflow::delegation::review_start(&db, "draft", 1)?.scope,
+        current.scope
+    );
+
+    let assert_history_hold = || {
+        let error = reservation::selected_base(&db, "draft").unwrap_err();
+        assert!(
+            error.to_string().contains("branch or history changed"),
+            "{error:#}"
+        );
+    };
+    git(
+        &repo,
+        &["update-ref", "refs/heads/main", &source.head, confirmed],
+    );
+    assert_history_hold();
+    advance("Create a sibling without the confirmed commit");
+    assert_history_hold();
+    git(&repo, &["update-ref", "refs/heads/main", confirmed]);
+    advance("Advance beyond the confirmed commit");
+    let descendant = crate::workspace::head(&repo)?;
+    assert_eq!(
+        workflow::task_access::start_scope_hash(&db, "draft", 2)?,
+        admitted
+    );
+    let tx = db.transaction()?;
+    reservation::reserve(&tx, "draft", &descendant)?;
+    tx.commit()?;
+    assert_eq!(reservation::selected_base(&db, "draft")?, Some(descendant));
+    assert!(reservation::prepare_reviewed_start(&db, "draft").is_err());
+    current.starting_branch = "feature/password".into();
+    assert!(!workflow::mobile::visible_start(&current));
+    assert_eq!(
+        failure(workflow::mobile::confirm_start(&current, &current.scope).unwrap_err()),
+        Failure::Replaced
+    );
+
+    // Seed only the accepted dependency boundary. No merge receipt is supplied:
+    // live admission must still demand it, while a pending Start compares stored inputs.
+    db.execute_batch(
+        "UPDATE tasks SET lifecycle='done' WHERE id='task';
+         UPDATE attempts SET status='done',human_acceptance_at='now',accepted_snapshot_id='accepted'
+            WHERE id='attempt';
+         INSERT INTO workspaces(id,attempt_id,repository_identity,path,base_revision,worktree_head,policy_json,state,created_at,updated_at)
+            SELECT 'w','attempt',repository_identity,repository_path,base_revision,base_revision,'{}','ready','now','now'
+            FROM projects WHERE id='project';
+         INSERT INTO delivery_workspaces(workspace_id,generation) VALUES('w','generation');
+         INSERT INTO tasks(id,project_id,title,lifecycle,created_at,updated_at) VALUES
+            ('pending','project','Pending','ready','now','now'),('other','project','Other','ready','now','now');",
+    )?;
+    let manifest = crate::snapshot::SnapshotManifest {
+        schema: 2,
+        original_base: source.head.clone(),
+        snapshot_base: source.head.clone(),
+        candidate_head: source.head.clone(),
+        repository_identity: source.identity.clone(),
+        entries: vec![],
+        total_bytes: 0,
+        baseline_snapshot_id: None,
+        task_changed_paths: vec![],
+    };
+    let digest = crate::store::json_hash(&manifest)?;
+    db.execute("INSERT INTO snapshots(id,attempt_id,kind,snapshot_base,manifest_hash,manifest_json,complete,created_at,workspace_id)
+        VALUES('accepted','attempt','accepted',?1,?2,?3,1,'now','w')",
+        params![source.head, digest, serde_json::to_string(&manifest)?])?;
+    let tx = db.transaction()?;
+    reservation::queue(&tx, "pending")?;
+    tx.commit()?;
+    let independent = workflow::task_access::start_scope_hash(&db, "pending", 1)?;
+    db.execute("INSERT INTO task_dependencies(task_id,depends_on_task_id,integration_commit,integration_manifest_hash,created_at)
+        VALUES('pending','task',?1,?2,'now')", params![source.head, digest])?;
+    assert!(crate::delivery::dependencies::required(&db, "pending")?);
+    let error = workflow::delegation::review_start(&db, "pending", 1)
+        .err()
+        .expect("live preview requires merge evidence");
+    assert!(
+        error
+            .to_string()
+            .contains("Confirm integration of the accepted dependency"),
+        "{error:#}"
+    );
+    let hash = workflow::task_access::start_scope_hash(&db, "pending", 1)?;
+    assert_ne!(independent, hash);
+    db.execute(
+        "INSERT INTO task_start_requests(task_id,start_id,version,branch,scope_hash)
+        VALUES('pending','selected',1,'main',?1)",
+        [&hash],
+    )?;
+    git(&repo, &["update-ref", "refs/heads/main", confirmed]);
+    assert_eq!(
+        workflow::task_access::start_scope_hash(&db, "pending", 1)?,
+        hash
+    );
+    let state = workflow::state(&app.store)?;
+    assert!(state.start_requests.iter().any(|s| s.task_id == "pending"));
+    assert!(state
+        .decisions
+        .iter()
+        .any(|d| d.subject.task_id.as_deref() == Some("other")
+            && d.reason_code == "scheduler.queue_paused"));
+    let outcome = app.scheduler.claim_next_with_decision()?;
+    assert!(outcome.plan.is_none());
+    let decision = outcome.decision.unwrap();
+    assert_eq!(decision.subject.task_id.as_deref(), Some("pending"));
+    assert_eq!(decision.reason_code, "scheduler.start_baseline_stale");
+    assert!(decision
+        .primary_blocker
+        .unwrap()
+        .message
+        .unwrap()
+        .contains("branch or history changed"));
+    assert!(db.query_row("SELECT lifecycle='backlog' AND attention='needs_input'
+        AND NOT EXISTS(SELECT 1 FROM attempts WHERE task_id='pending') FROM tasks WHERE id='pending'",
+        [], |row| row.get::<_, bool>(0))?);
+    assert!(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM audit_events WHERE entity_id='other'
+        AND event_code='decision.explanation.changed'
+        AND json_extract(detail_json,'$.explanation.reason_code')='scheduler.queue_paused')",
+        [],
+        |row| row.get::<_, bool>(0)
+    )?);
+    drop(db);
     std::fs::remove_dir_all(root)?;
     Ok(())
 }
@@ -227,6 +442,56 @@ fn resume_cannot_convert_prepare_only_into_automatic_dispatch() -> Result<()> {
     assert_eq!(inspect()?["value"]["canResume"], false);
     record(workflow::WorkspaceDispatchIntent::Automatic, "start")?;
     assert_eq!(inspect()?["value"]["canResume"], true);
+    std::fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
+fn workspace_recovery_cannot_clear_a_pause_or_an_independent_hold() -> Result<()> {
+    let (root, app, ..) = server_test_application();
+    let mut db = app.store.lock()?;
+    let tx = db.transaction()?;
+    tx.execute_batch(
+        "INSERT INTO workspaces(id,attempt_id,repository_identity,path,base_revision,worktree_head,policy_json,state,created_at,updated_at)
+         VALUES('w','attempt','server-boundary-project','workspace','base','base','{}','reserved','now','now');
+         INSERT INTO claims(id,task_id,attempt_id,repository_identity,state,created_at,updated_at)
+         VALUES('claim','task','attempt','server-boundary-project','unknown','now','now');
+         UPDATE tasks SET attention='pause_requested',version=3 WHERE id='task';
+         INSERT INTO controls(id,attempt_id,kind,state,expected_version,payload_json,created_at,updated_at)
+         VALUES('cancel','attempt','cancel','recovery_required',1,'{}','now','now'),
+               ('pause','attempt','pause_now','requested',2,'{}','now','now');",
+    )?;
+    crate::scheduler::record_workspace_reservation_recovery_in(
+        &tx,
+        "attempt",
+        Some("task"),
+        "w",
+        "uncertain workspace",
+        json!({}),
+    )?;
+    assert!(tx.query_row(
+        "SELECT attention='pause_requested' AND version=3 FROM tasks WHERE id='task'",
+        [],
+        |row| row.get::<_, bool>(0),
+    )?);
+    tx.rollback()?;
+    let held = || workflow::start::workspace_held(&db, "attempt", "w");
+    db.execute_batch(
+        "INSERT INTO recovery_records(id,attempt_id,state,detail_json,created_at,updated_at)
+        VALUES('reservation','attempt','attention_required',
+        json_object('kind','workspace_reservation','workspace_id','w'),'now','now')",
+    )?;
+    assert!(!held()?);
+    assert!(workflow::start::workspace_held(&db, "attempt", "other")?);
+    db.execute("UPDATE tasks SET attention='paused' WHERE id='task'", [])?;
+    assert!(held()?);
+    db.execute_batch(
+        "UPDATE tasks SET attention='none' WHERE id='task';
+        INSERT INTO recovery_records(id,state,detail_json,created_at,updated_at)
+        VALUES('database-restore-hold','attention_required','{}','now','now')",
+    )?;
+    assert!(held()?);
+    drop(db);
     std::fs::remove_dir_all(root)?;
     Ok(())
 }

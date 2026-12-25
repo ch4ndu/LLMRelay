@@ -19,7 +19,7 @@ enum MobileFeature: String, CaseIterable {
         case .start: return "Start tasks in separate workspaces"
         case .schedule: return "Manage schedules that create drafts"
         case .control: return "Pause or resume work and confirm recovery"
-        case .publish: return "Publish branches and open pull requests"
+        case .publish: return "Push commits and open or update pull requests"
         case .merge: return "Merge approved pull requests"
         }
     }
@@ -40,7 +40,7 @@ enum MobileFeature: String, CaseIterable {
         case .start: return "Starting a task can run code and use provider credits."
         case .schedule: return "Schedules can create repeated drafts. Each draft needs a separate start."
         case .control: return "Resuming can run code. Holding the queue leaves active processes running."
-        case .publish: return "The Mac uses its GitHub CLI account to publish code to github.com. Confirm each branch, commit and pull request separately."
+        case .publish: return "The Mac uses its GitHub CLI account to publish code to github.com. One approval pushes all reviewed commits together. Approve opening or updating the pull request separately. Merging requires separate Merge access."
         case .merge: return "Merging changes the target branch on GitHub."
         }
     }

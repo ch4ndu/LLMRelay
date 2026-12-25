@@ -19,10 +19,16 @@ import kotlinx.serialization.json.jsonObject
 internal inline fun <reified T> companionBody(feature: CompanionFeature, payload: T) =
     CompanionBody(feature, requestJson.encodeToJsonElement(payload).jsonObject)
 
+internal fun deliveryProjection(response: JsonObject): Projection<JsonObject> =
+    requestJson.decodeFromJsonElement<Projection<JsonObject>>(response).also {
+        require(requestJson.encodeToJsonElement(it) == response)
+    }
+
 internal class CompanionClient(private val client: MobileClient) {
     suspend fun read(project: ProjectId, target: CompanionTarget, body: CompanionBody): Projection<JsonObject> {
         val response = client.companion(CompanionInput(Mode.READ, project, target, body)).value()
-        val projection = replyJson.decodeFromJsonElement<Projection<JsonObject>>(response)
+        val projection = if (body.feature in Destination.DELIVERY.features) deliveryProjection(response)
+            else replyJson.decodeFromJsonElement<Projection<JsonObject>>(response)
         require(projection.project == project && projection.target == target && projection.feature == body.feature)
         return projection
     }
@@ -35,20 +41,18 @@ internal class CompanionClient(private val client: MobileClient) {
         return receipt(response.value(), key)
     }
 
-    private fun receipt(value: JsonObject, key: CompanionKey) =
-        replyJson.decodeFromJsonElement<CompanionReceipt>(value).also { require(it.key == key) }
+    private fun receipt(value: JsonObject, key: CompanionKey): CompanionReceipt {
+        val json = if (key.feature in Destination.DELIVERY.features) requestJson else replyJson
+        return json.decodeFromJsonElement<CompanionReceipt>(value).also { require(it.key == key) }
+    }
 
-    suspend fun send(
-        input: CompanionInput,
-        persist: suspend () -> Unit,
-        current: () -> Boolean,
-    ): CompanionReceipt? {
-        val key = checkNotNull(input.key)
+    fun checkWrite(input: CompanionInput) {
         require(input.mode == Mode.WRITE)
         if (!client.fits(input)) throw Rejected(Failure.INVALID)
-        persist()
-        currentCoroutineContext().ensureActive()
-        if (!current()) return null
+    }
+
+    suspend fun send(input: CompanionInput, current: () -> Boolean): CompanionReceipt? {
+        val key = checkNotNull(input.key)
         try {
             val reply = client.companion(input)
             if (reply.grant != null && reply.error in setOf(Failure.REPLACED, Failure.INVALID, Failure.UNSUPPORTED)) {

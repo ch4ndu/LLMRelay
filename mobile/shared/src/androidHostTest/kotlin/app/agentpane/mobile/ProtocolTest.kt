@@ -7,10 +7,14 @@ import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlin.time.Duration.Companion.seconds
+import kotlin.time.TestTimeSource
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.decodeFromJsonElement
 import kotlinx.serialization.json.encodeToJsonElement
 import kotlinx.serialization.json.jsonObject
@@ -18,6 +22,113 @@ import kotlinx.serialization.json.jsonObject
 class ProtocolTest {
     private val examples = checkNotNull(javaClass.getResourceAsStream("/examples.json")).bufferedReader().use {
         replyJson.parseToJsonElement(it.readText()).jsonObject
+    }
+
+    @Test
+    fun deliveryUsesTheSameReadPollAndApprovalAsTheHost() {
+        fun projection(name: String) = deliveryProjection(examples.getValue(name).jsonObject)
+        val pending = projection("deliveryPending")
+        val id = assertIs<DeliveryResult.Pending>(deliveryResult(pending.value)).id
+        fun input(request: DeliveryRequest) = CompanionInput(
+            Mode.READ, pending.project, pending.target, companionBody(pending.feature, request),
+        )
+        assertEquals(examples.getValue("deliveryReview"), requestJson.encodeToJsonElement(input(DeliveryRequest.Review(id))))
+        assertEquals(examples.getValue("deliveryPoll"), requestJson.encodeToJsonElement(input(DeliveryRequest.Poll(id))))
+        val held = assertIs<DeliveryResult.Held>(deliveryResult(projection("deliveryHeld").value))
+        assertEquals(id, held.id)
+        assertEquals(DeliveryHold.REVIEW_ON_MAC, held.reason)
+        val ready = projection("deliveryReady")
+        val result = assertIs<DeliveryResult.Ready>(deliveryResult(ready.value))
+        assertEquals(id, result.id)
+        val review = result.review
+        assertEquals("first\n", review.bodies[checkNotNull(review.commits.first().files.single().after)])
+        val sample = examples.getValue("deliveryConfirm")
+        val key = requestJson.decodeFromJsonElement<CompanionKey>(sample.jsonObject.getValue("key"))
+        val approval = DeliveryRequest.Approve(id, review.action, review.proof)
+        val write = CompanionInput(Mode.WRITE, key = key, projectVersion = ready.projectVersion, version = ready.version,
+            body = companionBody<DeliveryRequest>(ready.feature, approval))
+        assertEquals(sample, requestJson.encodeToJsonElement(write))
+    }
+
+    @Test
+    fun deliveryRejectsUnknownFieldsWrongTypesAndInconsistentReviews() {
+        val sample = examples.getValue("deliveryReady").jsonObject
+        val extra = "extra" to JsonPrimitive(true)
+        assertFailsWith<IllegalArgumentException> { deliveryProjection(JsonObject(sample + extra)) }
+        val value = sample.getValue("value").jsonObject
+        assertFailsWith<IllegalArgumentException> { deliveryResult(JsonObject(value + extra)) }
+        val review = value.getValue("review").jsonObject
+        val valid = JsonObject(review + ("repository" to JsonPrimitive("team/-tools")) +
+            ("snapshot" to JsonPrimitive("ABCDEF01-0000-4000-8000-000000000001")))
+        val ready = assertIs<DeliveryResult.Ready>(deliveryResult(JsonObject(value + ("review" to valid))))
+        assertEquals("team/-tools", ready.review.repository)
+        for (invalid in listOf(
+            review + extra, review - "remoteHead", review + ("version" to JsonPrimitive(2)),
+            review + ("version" to JsonPrimitive("1")), review + ("state" to JsonPrimitive("open")),
+            review + ("proof" to JsonPrimitive("invalid")),
+            review + ("repository" to JsonPrimitive("-team/tools")),
+            review + ("repository" to JsonPrimitive("team-/tools")),
+            review + ("repository" to JsonPrimitive("a".repeat(40) + "/tools")),
+            review + ("repository" to JsonPrimitive("team/" + "a".repeat(101))),
+            review + ("repository" to JsonPrimitive("team/tools.GiT")),
+            review + ("repository" to JsonPrimitive("team/tools.")),
+            review + ("branch" to JsonPrimitive("agentpane/task-0123456789abcdefabcD")),
+            review + ("branch" to JsonPrimitive("agentpane/task")),
+            review + ("snapshot" to JsonPrimitive("00000000-0000-0000-0000-000000000000")),
+            review + ("snapshot" to JsonPrimitive("00000000000040008000000000000001")),
+            review + ("changes" to JsonArray(emptyList())),
+        )) {
+            assertFailsWith<IllegalArgumentException> {
+                deliveryResult(JsonObject(value + ("review" to JsonObject(invalid))))
+            }
+        }
+    }
+
+    @Test
+    fun expiredReviewReleasesOnlyAnUnsentReservation() = runBlocking {
+        val input = requestJson.decodeFromJsonElement<CompanionInput>(examples.getValue("deliveryConfirm"))
+        val key = checkNotNull(input.key)
+        val features = listOf("monitor", "review", "publish")
+        val pair = Pairing(Endpoint("10.0.0.1", 8443, "a".repeat(64)), Identity("mac", "boot"),
+            Grant(GrantId("delivery"), Secret("b".repeat(64)), features))
+        val clock = TestTimeSource()
+        var saved = PhoneState(pair)
+        val platform = object : MobilePlatform() {
+            override val storage = object : SecureStorage {
+                override suspend fun load() = saved
+                override suspend fun save(state: PhoneState) {
+                    saved = state
+                    clock += 1.seconds
+                }
+            }
+        }
+        platform.setForeground(true)
+        val owner = MobileState(platform)
+        owner.restore(saved)
+        val page = Page(features, listOf(Project(key.project, "Shared")), 0, 0, 0, emptyList())
+        owner.acceptRead(owner.beginRead(), Snapshot(Selection(), page, null, Feature.supported(features), clock.markNow()))
+        owner.open(CompanionRoute(Destination.DELIVERY, key.project, key.target))
+        val state = CompanionState(owner, checkNotNull(owner.binding))
+        val item = SavedOperation(pair.host, pair.grant.grant, key)
+        val deadline = clock.markNow() + 1.seconds
+        owner.dispatchCompanion(item, { state.online }, { deadline.hasPassedNow() }) {
+            error("Expired review reached transport")
+        }
+        assertTrue(deadline.hasPassedNow())
+        assertTrue(saved.requests.isEmpty())
+        assertTrue(state.canWrite)
+
+        val next = item.copy(key = key.copy(operation = "bb34e32d-a710-4d51-8114-643ebc5806a3"))
+        val later = clock.markNow() + 2.seconds
+        assertFailsWith<java.io.IOException> {
+            owner.dispatchCompanion(next, { state.online }, { later.hasPassedNow() }) {
+                assertEquals(next, saved.requests.single())
+                clock += 1.seconds
+                throw java.io.IOException()
+            }
+        }
+        assertEquals(next, saved.requests.single())
+        assertFalse(state.canWrite)
     }
 
     @Test

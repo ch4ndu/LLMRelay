@@ -56,6 +56,9 @@ lanes:
   delivery:
     features: [publish, merge]
     host: src/mobile/delivery.rs
+    engine: src/delivery/service.rs
+    contract: delivery.yaml
+    model: app.agentpane.delivery.DeliveryReview
     phone: Delivery.kt and DeliveryState.kt
     entry: 'DeliveryScreen(state: CompanionState)'
     route: DELIVERY
@@ -87,7 +90,7 @@ rust:
     or call.target.task() and intent.version. Return call.command(command,
     |tx| { /* re-resolve reviewed evidence in tx */ Ok(Marker::Checked) }).
     Marker and Side live in crate::workflow::mobile. The closure runs with
-    grant and immediate transaction held. Do not relock. Return Replaced for
+    the grant and transaction held. Do not relock. Return Replaced for
     stale review. It must be side-effect free. The transaction stores the
     result, audit, actor and detail.mobile together. The phone sees only the
     receipt. Read back feature data separately. Allowed human commands follow.
@@ -106,10 +109,11 @@ rust:
     Task Control permits Control with action pause_after_role or continue
     (held paused task) and empty object payload, or ResolveRecovery with
     confirm_quiescent on an exact prior-boot session, subject to live proof.
-    Task Start permits StartTask only. Preview and recompute
-    crate::workflow::task_access::start_scope_hash(db,task,version+1), compare
-    to reviewed hash and return Marker::Start { scope_hash }. All other
-    delegation commands return Marker::Checked after lane checks.
+    Task Start permits StartTask only. Use an independent reader for preview.
+    The deferred Start transaction binds the same QueueReview used to reserve
+    the worktree. Check the observed branch, commit and task branch against
+    the reviewed scope before writing. Hold the grant through commit. Record
+    Marker::Start { scope_hash }. Other delegation commands use Marker::Checked.
   jobs: |
     For chat, publish and merge use call.enqueue(|tx| { /* verify, reserve */
     Ok(nonsecret_marker) }, move |job| { /* perform once */ Ok(Outcome::Applied) }).
@@ -120,13 +124,15 @@ rust:
     and job.deadline. Before each irreversible handoff use job.handoff(|db|
     { /* revalidate specific ownership and spawn without waiting */ ... }).
     Never reacquire store or grant inside. Release both before communicating.
-    Use job.check() between bounded waits. On revocation, drain or deadline
-    stop and reap owned processes. No retained HTTP peer. Three slots maximum,
-    120 s outer deadline. Callback owns process timeouts and cleanup. Return
-    Refused only on proven nondelivery, Uncertain on ambiguity. A worker error
-    or missing worker leaves uncertainty. No automatic retry. One conversation
-    row per epoch, one private process group per turn. Delivery reserves one
-    unresolved intent per repository across grants and restarts in prepare.
+    Three slots maximum. Check the job's 120 second deadline, revocation
+    and drain before launch. Chat stops and reaps its private process group
+    on cancellation. Once a delivery mutation launches the engine supervises
+    it to completion or its own timeout. Do not kill it solely because the
+    phone deadline expired. Keep no HTTP peer in the worker.
+    Use Refused only for proven refusal and Uncertain for ambiguous results.
+    Never automatically retry. Delivery reserves the repository across
+    grants and restarts. See delivery.yaml for the review worker, per-action
+    approval, canonical journal link and recovery.
   receipts: |
     operation_receipts.operation_kind = mobile_companion. Actor is derived
     from grant, project and feature. intent.id includes that actor and wire
@@ -185,7 +191,7 @@ native: |
   Both native transports use mobilePaths. Route lane extends Endpoint and
   authenticated enrollment last. Preserve binding equality and pinned clients.
 desktop: |
-  Native /desktop/mobile only. Delivery lane replaces delivery::readback(app:
+  Native /desktop/mobile only. Use delivery::readback(app:
   &Application, operation: Option<&str>) -> anyhow::Result<Value>. None lists
   local records. Some(intent.id) checks that exact saved outcome by bounded
   readback only. Request {"kind":"deliveries"} or {"kind":"checkoutcome",

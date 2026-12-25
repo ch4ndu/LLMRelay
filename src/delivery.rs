@@ -34,6 +34,7 @@ pub(crate) mod reconcile;
 mod remote_tests;
 pub(crate) mod round;
 mod runners;
+pub(crate) mod service;
 pub(crate) use runners::close_inherited_descriptors;
 #[cfg(all(test, target_os = "macos"))]
 mod tests;

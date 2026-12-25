@@ -2671,7 +2671,15 @@ fn execute_human_once(
     {
         return Ok(serde_json::from_value(result)?);
     }
-    let admission = mobile.map(|m| m.admit(&transaction, command)).transpose()?;
+    // Start has a deferred transaction. Acquire the grant after its Git reads
+    // and retain it from the first write through the receipt commit.
+    let mut admission = if matches!(command, HumanCommand::StartTask { .. }) {
+        None
+    } else {
+        mobile
+            .map(|m| m.admit(&transaction, command, None))
+            .transpose()?
+    };
     let now = Utc::now().to_rfc3339();
     let mut publication = None;
     let mut result = match command {
@@ -3457,7 +3465,14 @@ fn execute_human_once(
                     crate::trip::require_task_profiles_activated(&transaction, task_id, runtime)?;
                 }
             }
-            let queue = crate::workspace::reservation::prepare_queue(&transaction, task_id)?;
+            let queue = if starting && matches!(mobile, Some(mobile::Admission::Companion { .. })) {
+                Some(crate::workspace::reservation::prepare_reviewed_start(
+                    &transaction,
+                    task_id,
+                )?)
+            } else {
+                crate::workspace::reservation::prepare_queue(&transaction, task_id)?
+            };
             let access = if starting || matches!(command, HumanCommand::AuthorizeTaskAccess { .. })
             {
                 Some(task_access::Scope::reviewed(
@@ -3470,6 +3485,16 @@ fn execute_human_once(
             } else {
                 None
             };
+            if let (true, Some(context)) = (starting, mobile) {
+                let review = queue
+                    .as_ref()
+                    .zip(access.as_ref())
+                    .map(|(queue, access)| {
+                        delegation::StartReview::bind(&transaction, task_id, queue, access)
+                    })
+                    .transpose()?;
+                admission = Some(context.admit(&transaction, command, review.as_ref())?);
+            }
             if single {
                 admit_single_agent_ready(
                     &transaction,

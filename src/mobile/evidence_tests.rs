@@ -442,3 +442,132 @@ fn feedback_stays_on_one_publication_even_when_the_snapshot_is_reused() -> Resul
     fs::remove_dir_all(root)?;
     Ok(())
 }
+
+#[test]
+fn accepted_trip_feedback_uses_the_sealed_parent_and_the_accepted_copy() -> Result<()> {
+    let (root, app, ..) = server_test_application();
+    let mut scope = scope();
+    scope
+        .config
+        .features
+        .extend([Feature::Review, Feature::Feedback]);
+    let prior = Uuid::new_v4().to_string();
+    let candidate = Uuid::new_v4().to_string();
+    let accepted = Uuid::new_v4().to_string();
+    let db = app.store.lock()?;
+    db.execute_batch(
+        "INSERT INTO workspaces(id,attempt_id,repository_identity,path,base_revision,worktree_head,policy_json,state,created_at,updated_at)
+           VALUES('w','attempt','server-boundary-project','unused','base','second','{}','ready','now','now');
+         INSERT INTO task_branch_owners(attempt_id,task_id,workspace_id,branch,head,generation,state)
+           VALUES('attempt','task','w','task-branch','second','generation','owned');
+         UPDATE tasks SET lifecycle='done' WHERE id='task';"
+    )?;
+    for (id, parent, head, text) in [
+        (&prior, "base", "first", "old\n"),
+        (&candidate, "first", "second", "new\n"),
+    ] {
+        // Only the accepted copy has bytes for the second round.
+        let dir = app
+            .paths
+            .artifacts
+            .join("snapshots")
+            .join(if id == &candidate { &accepted } else { id });
+        fs::create_dir_all(&dir)?;
+        let path = dir.join("answer");
+        fs::write(&path, text)?;
+        let manifest = SnapshotManifest {
+            schema: 2,
+            original_base: "base".into(),
+            candidate_head: head.into(),
+            snapshot_base: head.into(),
+            repository_identity: "server-boundary-project".into(),
+            baseline_snapshot_id: None,
+            task_changed_paths: vec![],
+            total_bytes: text.len() as u64,
+            entries: vec![SnapshotEntry {
+                path: "answer".into(),
+                kind: "file".into(),
+                bytes: text.len() as u64,
+                mode: fs::metadata(path)?.permissions().mode(),
+                deleted: false,
+                hash: Some(hex::encode(Sha256::digest(text.as_bytes()))),
+                symlink_target: None,
+            }],
+        };
+        let hash = json_hash(&manifest)?;
+        db.execute("INSERT INTO snapshots(id,attempt_id,kind,snapshot_base,manifest_hash,manifest_json,complete,
+            created_at,original_base,candidate_head,workspace_id,workspace_hash)
+            VALUES(?1,'attempt','candidate',?2,?3,?4,1,'now','base',?2,'w',?3)",
+            params![id,head,hash,serde_json::to_string(&manifest)?])?;
+        db.execute("INSERT INTO freeze_intents(id,attempt_id,kind,state,result_snapshot_id,created_at,updated_at)
+            VALUES(?1,'attempt','candidate','complete',?2,'now','now')",params![head,id])?;
+        db.execute("INSERT INTO local_review_rounds(freeze_id,attempt_id,draft_id,draft_json,parent,proof,
+            snapshot_id,candidate_hash,commit_oid,changed) VALUES(?1,'attempt',?1,'{}',?2,'proof',?3,?4,?1,1)",
+            params![head,parent,id,hash])?;
+    }
+    db.execute("INSERT INTO snapshots(id,attempt_id,kind,snapshot_base,manifest_hash,manifest_json,complete,
+        created_at,original_base,candidate_head,workspace_id,workspace_hash)
+        SELECT ?1,attempt_id,'accepted',snapshot_base,manifest_hash,manifest_json,complete,
+        created_at,original_base,candidate_head,workspace_id,workspace_hash FROM snapshots WHERE id=?2",
+        params![accepted,candidate])?;
+    db.execute(
+        "UPDATE attempts SET candidate_hash=(SELECT manifest_hash FROM snapshots WHERE id=?1),
+        accepted_snapshot_id=?1,status='done',human_acceptance_at='now' WHERE id='attempt'",
+        [&accepted],
+    )?;
+    drop(db);
+    let read = |feature: &str, payload: Value| {
+        dispatch(
+            &app,
+            &scope,
+            &|| Ok(()),
+            serde_json::from_value(json!({
+                "mode":"read","target":{"kind":"task","task":"task"},"project":"project","body":{"feature":feature,"payload":payload}
+            }))?,
+        )
+    };
+    let listing = read(
+        "review",
+        json!({"kind":"files","revision":"","prior":prior,"search":"","offset":0}),
+    )?;
+    let file = &listing["value"]["items"][0]["file"];
+    let lines = read("feedback", json!({"kind":"lines","file":file,"offset":0}))?;
+    assert_eq!(lines["value"]["lines"][0]["left"], "old");
+    assert_eq!(lines["value"]["lines"][0]["right"], "new");
+    let write = intent(
+        &scope,
+        Feature::Feedback,
+        Target::Task {
+            task: "task".into(),
+        },
+    )?;
+    let receipt = handle(
+        &call(&app, &scope, &write),
+        Request::Comment {
+            file: serde_json::from_value(file.clone())?,
+            range: LineRange {
+                side: LineSide::Old,
+                first: 1,
+                last: 1,
+                hunk: "1".into(),
+            },
+            text: "Keep this line".into(),
+        },
+    )?;
+    assert_eq!(receipt["state"], "APPLIED");
+    let history = read(
+        "feedback",
+        json!({"kind":"comments","file":file,"offset":0}),
+    )?;
+    assert_eq!(history["value"]["items"][0]["text"], "Keep this line");
+    app.store.lock()?.execute(
+        "UPDATE freeze_intents SET state='abandoned' WHERE id='first'",
+        [],
+    )?;
+    assert_eq!(
+        failure(read("review", json!({"kind":"lines","file":file,"offset":0})).unwrap_err()),
+        Failure::Replaced
+    );
+    fs::remove_dir_all(root)?;
+    Ok(())
+}

@@ -88,8 +88,41 @@ pub(super) fn capture(
         limit,
         Duration::from_secs(20),
         || true,
-        &mut false,
+        &mut Launch::default(),
     )
+}
+
+pub(super) struct Gate<'a> {
+    pub handoff: &'a dyn Fn(&mut dyn FnMut() -> Result<()>) -> Result<()>,
+    pub running: &'a dyn Fn() -> bool,
+}
+
+#[derive(Default)]
+pub(super) struct Launch<'a> {
+    pub gate: Option<&'a Gate<'a>>,
+    pub started: bool,
+}
+
+impl Launch<'_> {
+    pub fn run<T>(&mut self, start: impl FnOnce() -> Result<T>) -> Result<T> {
+        let mut start = Some(start);
+        let mut child = None;
+        let mut spawn = || {
+            child = Some(start.take().context("Launch already attempted.")?()?);
+            Ok(())
+        };
+        let result = match self.gate {
+            Some(gate) => (gate.handoff)(&mut spawn),
+            None => spawn(),
+        };
+        // Even an error releasing the guard cannot undo a successful spawn.
+        if let Some(child) = child {
+            self.started = true;
+            return Ok(child);
+        }
+        result?;
+        bail!("Launch withheld.")
+    }
 }
 
 pub(super) fn capture_while(
@@ -99,7 +132,7 @@ pub(super) fn capture_while(
     limit: u64,
     timeout: Duration,
     allowed: impl Fn() -> bool,
-    started: &mut bool,
+    launch: &mut Launch<'_>,
 ) -> Result<(bool, Vec<u8>)> {
     let mut data = temporary(dir)?;
     data.write_all(input)?;
@@ -112,13 +145,17 @@ pub(super) fn capture_while(
     // Git also writes loose objects and packs. The response has its own smaller bound.
     super::runners::isolate_descriptors(command, limit.max(PACK))?;
     ensure!(allowed(), "Git operation stopped before launch.");
-    let mut child = command
-        .spawn()
-        .context("Cannot start the reviewed Git client.")?;
-    *started = true;
+    let mut child = launch.run(|| {
+        command
+            .spawn()
+            .context("Cannot start the reviewed Git client.")
+    })?;
     let deadline = Instant::now() + timeout;
     let success = loop {
-        if Instant::now() >= deadline || !allowed() {
+        if Instant::now() >= deadline
+            || !allowed()
+            || launch.gate.is_some_and(|gate| !(gate.running)())
+        {
             super::runners::stop(&mut child)?;
             bail!("Git stopped or timed out. Refresh before continuing.");
         }

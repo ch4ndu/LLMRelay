@@ -1060,18 +1060,31 @@ fn current(db: &Connection, task: &str, saved: &Reviewed) -> Result<Candidate> {
 pub(crate) struct QueueReview {
     review: Review,
     pub(crate) base: String,
-    saved: bool,
+    write: QueueWrite,
+}
+
+enum QueueWrite {
+    Keep,
+    Save { explicit: bool },
 }
 
 impl QueueReview {
+    pub(crate) fn plain_branch(&self) -> Option<&str> {
+        (self.review.copies.is_empty()
+            && self.review.commands.is_empty()
+            && !self.review.delivery_copy
+            && hooks(&self.review).is_empty())
+        .then_some(self.review.branch.as_str())
+    }
+
     pub(crate) fn scope(&self) -> Result<String> {
         json_hash(&self.review)
     }
 
     pub(crate) fn persist(self, tx: &Transaction<'_>, task: &str) -> Result<String> {
-        if !self.saved {
+        if let QueueWrite::Save { explicit } = self.write {
             super::branch::record(tx, task, &self.review.branch, &self.review.base)?;
-            save(tx, task, &self.review, false)?;
+            save(tx, task, &self.review, explicit)?;
         }
         Ok(self.review.branch)
     }
@@ -1086,7 +1099,7 @@ pub(crate) fn prepare_queue(db: &Connection, task: &str) -> Result<Option<QueueR
         return Ok(Some(QueueReview {
             base: selected.review.base,
             review: existing.review,
-            saved: true,
+            write: QueueWrite::Keep,
         }));
     }
     let selected = candidate(db, task, &[], &[], false, None)?;
@@ -1097,8 +1110,35 @@ pub(crate) fn prepare_queue(db: &Connection, task: &str) -> Result<Option<QueueR
     Ok(Some(QueueReview {
         base: selected.review.base.clone(),
         review: selected.review,
-        saved: false,
+        write: QueueWrite::Save { explicit: false },
     }))
+}
+
+pub(crate) fn prepare_reviewed_start(db: &Connection, task: &str) -> Result<QueueReview> {
+    let mut queue = prepare_queue(db, task)?.context("Choose an isolated task workspace.")?;
+    ensure!(
+        queue.plain_branch().is_some(),
+        "Review workspace setup before queuing this task."
+    );
+    if matches!(queue.write, QueueWrite::Keep) {
+        let explicit = db
+            .query_row(
+                "SELECT p.explicit_review FROM task_workspace_plans p
+             JOIN task_starting_branches b ON b.task_id=p.task_id
+             WHERE p.task_id=?1 AND p.reserved_base IS NULL
+               AND b.branch=p.branch AND b.selected_tip=p.reviewed_base",
+                [task],
+                |row| row.get::<_, bool>(0),
+            )
+            .optional()?
+            .context("Review the selected branch before starting this task.")?;
+        // Hash and persist the same ancestry baseline. Later descendants remain eligible.
+        if queue.review.base != queue.base {
+            queue.review.base.clone_from(&queue.base);
+            queue.write = QueueWrite::Save { explicit };
+        }
+    }
+    Ok(queue)
 }
 
 #[cfg(test)]
@@ -1136,15 +1176,22 @@ pub(crate) fn selected_base(db: &Connection, task: &str) -> Result<Option<String
     Ok(Some(current(db, task, &plan)?.review.base))
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("Could not reserve the reviewed workspace revision.")]
+pub(crate) struct ReservationWrite;
+
 pub(crate) fn reserve(tx: &Transaction<'_>, task: &str, selected: &str) -> Result<()> {
     if let Some(base) = selected_base(tx, task)? {
         ensure!(
             base == selected
-                && tx.execute(
-                    "UPDATE task_workspace_plans SET reserved_base=?2 WHERE task_id=?1
+                && tx
+                    .execute(
+                        "UPDATE task_workspace_plans SET reserved_base=?2 WHERE task_id=?1
              AND (reserved_base IS NULL OR reserved_base=?2)",
-                    params![task, base],
-                )? == 1,
+                        params![task, base],
+                    )
+                    .context(ReservationWrite)?
+                    == 1,
             "The branch changed during preparation. Refresh and retry."
         );
     }

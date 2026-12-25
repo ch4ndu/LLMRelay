@@ -5,17 +5,17 @@ use preview::Local;
 use std::sync::atomic::Ordering;
 use transport::Transport;
 
-struct Review {
-    policy: Option<merge::Policy>,
+pub(super) struct Review {
+    pub policy: Option<merge::Policy>,
     integration: Option<merge::Integration>,
-    local: Local,
-    client: Transport,
-    remote: Remote,
-    view: Value,
+    pub local: Local,
+    pub client: Transport,
+    pub remote: Remote,
+    pub view: Value,
     interrupted_hook: bool,
 }
 
-fn latest<'a>(history: &'a [Record], task: &str) -> Option<&'a Record> {
+pub(super) fn latest<'a>(history: &'a [Record], task: &str) -> Option<&'a Record> {
     history.iter().rev().find(|r| r.target.task_id == task)
 }
 
@@ -194,9 +194,20 @@ pub(super) fn confirmed_closed(previous: &Record, remote: &Remote) -> bool {
         && remote.head.as_ref().is_none_or(|head| head == &pr.head)
 }
 
-fn review(app: &Application, q: &Query, history: &[Record]) -> Result<Review> {
+pub(super) fn review(
+    app: &Application,
+    q: &Query,
+    history: &[Record],
+    portable: Option<(&mut service::Inventory, &dyn service::Policy)>,
+) -> Result<Review> {
     let t = &q.target;
     let local = preview::local(app, t)?;
+    let policy = portable.as_ref().map(|(_, policy)| *policy);
+    let allowed = || !app.is_draining() && policy.is_none_or(|p| p.allowed());
+    ensure!(
+        allowed() && (policy.is_none() || local.trip && local.hook.is_none()),
+        "Review this result locally."
+    );
     let p = latest(history, &t.task_id);
     if let Some(r) = p {
         ensure!(
@@ -248,7 +259,7 @@ fn review(app: &Application, q: &Query, history: &[Record]) -> Result<Review> {
         local.hook.is_none() || client.git.hook_client.is_some(),
         "Review pre-push hook support in the installed Git client."
     );
-    let remote = client.observe(&local.target, &local.branch)?;
+    let remote = client.observe_while(&local.target, &local.branch, &allowed)?;
     ensure!(
         p.is_none_or(|r| r.repo_id == remote.repo_id
             && r.repo_node == remote.node
@@ -296,7 +307,11 @@ fn review(app: &Application, q: &Query, history: &[Record]) -> Result<Review> {
             "Cannot confirm the interrupted pre-push check stopped. Restart the Mac and refresh."
         );
     }
-    let (files, mut commits) = preview::inventory(&client, &local, &remote, || !app.is_draining())?;
+    ensure!(
+        policy.is_none() || local.base == remote.target,
+        "Review the changed base."
+    );
+    let (files, mut commits) = preview::inventory(&client, &local, &remote, allowed, portable)?;
     let (mut state, mut reason, action) = decision(p, &remote, &local.head);
     if action == Some("update") {
         ensure!(
@@ -491,7 +506,31 @@ pub(super) fn preview(app: &Application, q: &Query) -> Result<Value> {
         );
     }
     if q.live {
-        return Ok(review(app, q, &history)?.view);
+        let mut current = review(app, q, &history, None)?;
+        let Some(prior) = latest(&history, &q.target.task_id).filter(|p| p.pending()) else {
+            return Ok(current.view);
+        };
+        if !current.view["actions"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|v| v == "refresh"))
+        {
+            return Ok(current.view);
+        }
+        if let Some(link) = app.pending_delivery_link(&prior.target.task_id, &prior.id)? {
+            // Review already verified the prior's immutable task and destination identities.
+            let mut observed = prior.clone();
+            observed.target_head.clone_from(&current.remote.target);
+            observed.text_hash = json_hash(&(&current.view["title"], &current.view["body"]))?;
+            let (state, _) = current.apply_observation(&mut observed);
+            observed.state = state.into();
+            if link.observed_outcome(prior, &observed)? == service::Outcome::Unknown {
+                current.view["state"] = json!("interrupted");
+                current.view["reason"] = json!("The target or linked pull request does not match the original approval. Check GitHub, then refresh the pull request.");
+                current.view["actions"] = json!([]);
+                current.view["preview"] = Value::Null;
+            }
+        }
+        return Ok(current.view);
     }
     let local = preview::local(app, &q.target)?;
     let prior = latest(&history, &q.target.task_id);
@@ -619,13 +658,65 @@ impl Review {
         Ok(passed)
     }
 
+    fn apply_observation(&self, r: &mut Record) -> (&'static str, &'static str) {
+        let observed = &self.remote;
+        if let Some(proof) = &self.integration {
+            r.method = Some(proof.method.clone());
+            r.integration = Some(proof.clone());
+            (
+                "merged",
+                "Confirmed the observed merge and its changes on the target.",
+            )
+        } else if observed
+            .pr
+            .as_ref()
+            .is_some_and(|pr| !pr.open && pr.merged.is_none())
+        {
+            if observed.head.is_some() {
+                r.published.clone_from(&observed.head);
+            }
+            (
+                "closed",
+                "The pull request closed without merging. The local result is retained.",
+            )
+        } else if self.interrupted_hook {
+            (
+                "failed",
+                "Interrupted pre-push check cleared. Review before approving another push.",
+            )
+        } else {
+            r.published.clone_from(&observed.head);
+            if let Some(pr) = &observed.pr {
+                r.number = Some(pr.number);
+                r.pr_id = Some(pr.id);
+                r.pr_node = Some(pr.node.clone());
+                ("open", "Confirmed the existing pull request.")
+            } else {
+                ("pushed", "Confirmed the published task branch.")
+            }
+        }
+    }
+
     fn perform(
         &self,
         app: &Application,
         c: &Command,
         r: &mut Record,
         stop: &AtomicBool,
+        execution: Option<&service::Execution<'_>>,
+        previous: Option<&Record>,
     ) -> Result<()> {
+        let launch = |spawn: &mut dyn FnMut() -> Result<()>| {
+            execution
+                .context("Missing approval.")?
+                .launch(app, self, stop, spawn)
+        };
+        let running = || !stop.load(Ordering::Acquire) && !app.is_draining();
+        let constrained = execution.map(|_| git::Gate {
+            handoff: &launch,
+            running: &running,
+        });
+        let gate = constrained.as_ref();
         let mut observed = self.remote.clone();
         if c.action == "merge" || c.action == "rework" {
             self.check(app, &c.target, &observed, stop)?;
@@ -694,15 +785,27 @@ impl Review {
                     "Stopped before requesting a merge. Review the current pull request again.",
                 );
             }
-            let Some(data) = self.client.graph(
+            let data = match self.client.mutate(
                 merge::MERGE,
                 json!({"input":{"pullRequestId":r.pr_node,"expectedHeadOid":r.head,
                 "mergeMethod":method.to_ascii_uppercase()}}),
-            )?
-            else {
-                r.save(app,"failed","GitHub refused the merge. Refresh to inspect the pull request before approving again.")?;
-                self.check(app, &c.target, &observed, stop)?;
-                return r.save(app,"open","GitHub refused the merge. Review access and requirements before approving again.");
+                gate,
+            )? {
+                github::Mutation::Reply(data) => data,
+                github::Mutation::NotSent => {
+                    return r.save(
+                        app,
+                        "open",
+                        "Stopped before requesting a merge. Review the current pull request again.",
+                    )
+                }
+                github::Mutation::Refused => {
+                    if execution.is_none() {
+                        r.save(app,"failed","GitHub refused the merge. Refresh to inspect the pull request before approving again.")?;
+                        self.check(app, &c.target, &observed, stop)?;
+                    }
+                    return r.save(app,"open","GitHub refused the merge. Review access and requirements before approving again.");
+                }
             };
             let result = &data["mergePullRequest"]["pullRequest"];
             ensure!(
@@ -759,47 +862,21 @@ impl Review {
         }
         if c.action == "refresh" {
             self.check(app, &c.target, &observed, stop)?;
-            if let Some(proof) = &self.integration {
-                r.method = Some(proof.method.clone());
-                r.integration = Some(proof.clone());
-                return r.save(
-                    app,
-                    "merged",
-                    "Confirmed the observed merge and its changes on the target.",
-                );
-            }
-            if observed
-                .pr
-                .as_ref()
-                .is_some_and(|pr| !pr.open && pr.merged.is_none())
-            {
-                if observed.head.is_some() {
-                    r.published = observed.head;
+            let (state, reason) = self.apply_observation(r);
+            if let Some(prior) = previous.filter(|p| p.pending()) {
+                if let Some(link) = app.pending_delivery_link(&prior.target.task_id, &prior.id)? {
+                    r.state = state.into();
+                    ensure!(
+                        link.refresh_outcome(prior, r)? != service::Outcome::Unknown,
+                        "The observation does not confirm the approved delivery. Check the target and pull request before refreshing again."
+                    );
                 }
-                return r.save(
-                    app,
-                    "closed",
-                    "The pull request closed without merging. The local result is retained.",
-                );
             }
-            if self.interrupted_hook {
-                return r.save(
-                    app,
-                    "failed",
-                    "Interrupted pre-push check cleared. Review before approving another push.",
-                );
-            }
-            r.published = observed.head;
-            if let Some(pr) = observed.pr {
-                r.number = Some(pr.number);
-                r.pr_id = Some(pr.id);
-                r.pr_node = Some(pr.node);
-                return r.save(app, "open", "Confirmed the existing pull request.");
-            }
-            return r.save(app, "pushed", "Confirmed the published task branch.");
+            return r.save(app, state, reason);
         }
         if c.action != "open" {
             if let Some(bytes) = &self.local.hook {
+                ensure!(execution.is_none(), "Review the pre-push hook locally.");
                 if !self.hook(bytes, stop, app, r)? {
                     return r.save(
                         app,
@@ -840,9 +917,7 @@ impl Review {
                     "Stopped before sending the push. Review again to continue.",
                 );
             }
-            match self.client.push(&r.branch, &r.head, observed.head.as_deref(), || {
-                !stop.load(Ordering::Acquire) && !app.is_draining()
-            })? {
+            match self.client.push(&r.branch, &r.head, observed.head.as_deref(), running, gate)? {
                 transport::Push::Sent => {}
                 transport::Push::NotSent => return r.save(
                     app, "failed", "Push did not start. Check Git and review again before approving.",
@@ -867,6 +942,9 @@ impl Review {
                 "pushed",
                 "Confirmed the published branch. The pull request is not yet confirmed.",
             )?;
+            if execution.is_some() {
+                return Ok(());
+            }
         }
         self.check(app, &c.target, &observed, stop)?;
         r.save(
@@ -884,15 +962,29 @@ impl Review {
                 "Branch pushed. Creation stopped before sending the request.",
             );
         }
-        let Some((id, n, node)) =
-            self.client
-                .open(&r.repo_node, &r.branch, &r.target_branch, &c.title, &c.body)?
-        else {
-            return r.save(
-                app,
-                "pushed",
-                "Branch pushed. GitHub rejected creation. Review before trying again.",
-            );
+        let (id, n, node) = match self.client.open(
+            &r.repo_node,
+            &r.branch,
+            &r.target_branch,
+            &c.title,
+            &c.body,
+            gate,
+        )? {
+            github::Mutation::Reply(pull) => pull,
+            github::Mutation::NotSent => {
+                return r.save(
+                    app,
+                    "pushed",
+                    "Branch pushed. Creation stopped before sending the request.",
+                )
+            }
+            github::Mutation::Refused => {
+                return r.save(
+                    app,
+                    "pushed",
+                    "Branch pushed. GitHub rejected creation. Review before trying again.",
+                )
+            }
         };
         r.pr_id = Some(id);
         r.pr_node = Some(node.clone());
@@ -918,6 +1010,15 @@ impl Review {
 }
 
 pub(super) fn execute(app: &Application, c: Command) -> Result<Value> {
+    run(app, c, None).map(|(receipt, _)| receipt)
+}
+
+pub(super) fn run(
+    app: &Application,
+    c: Command,
+    constrained: Option<service::Execution<'_>>,
+) -> Result<(Value, service::Outcome)> {
+    use service::Outcome;
     let receipt = json!({"result":{"operation_id":c.operation_id,"entity_kind":"pull_request","entity_id":c.target.task_id,
         "state":"recorded","version":null,"detail":{"target":c.target,"action":c.action,"preview":c.preview}}});
     let request = json_hash(&c)?;
@@ -951,10 +1052,19 @@ pub(super) fn execute(app: &Application, c: Command) -> Result<Value> {
             ],
         )?;
         running.cancelled.store(true, Ordering::Release);
-        return Ok(receipt);
+        return Ok((receipt, Outcome::Unknown));
     }
-    let _lock = acquire(&app.paths.artifacts)?;
-    let history = reconcile::history(&app.store, &app.paths)?;
+    let execution = constrained.as_ref();
+    let _desktop_lock = if execution.is_none() {
+        Some(acquire(&app.paths.artifacts)?)
+    } else {
+        None
+    };
+    let history = if execution.is_some() {
+        reconcile::verified(app)?
+    } else {
+        reconcile::history(&app.store, &app.paths)?
+    };
     if let Some(old) = history
         .iter()
         .find(|r| r.id.eq_ignore_ascii_case(&c.operation_id))
@@ -963,7 +1073,14 @@ pub(super) fn execute(app: &Application, c: Command) -> Result<Value> {
             old.id == c.operation_id && old.request == request,
             "Operation identity changed."
         );
-        return Ok(receipt);
+        let outcome = match execution {
+            Some(execution) => execution.outcome(old)?,
+            None => Outcome::Unknown,
+        };
+        return Ok((receipt, outcome));
+    }
+    if execution.is_none() && c.action != "refresh" {
+        app.require_delivery_available(&c.target.task_id)?;
     }
     let previous = latest(&history, &c.target.task_id);
     ensure!(
@@ -977,15 +1094,30 @@ pub(super) fn execute(app: &Application, c: Command) -> Result<Value> {
         method: c.method.clone(),
         live: true,
     };
-    let review = review(app, &q, &history)?;
-    ensure!(
-        review.view["actions"]
-            .as_array()
-            .is_some_and(|a| a.iter().any(|v| v.as_str() == Some(c.action.as_str())))
-            && review.view["preview"] == c.preview
-            && review.view["method"] == json!(c.method),
-        "Review the current GitHub destination and revision."
-    );
+    let mut inventory = service::Inventory::default();
+    let portable = execution.map(|e| (&mut inventory, e.worker as &dyn service::Policy));
+    let review = match review(app, &q, &history, portable) {
+        Ok(review) => review,
+        Err(_) if execution.is_some() => return Ok((receipt, Outcome::Refused)),
+        Err(error) => return Err(error),
+    };
+    if let Some(execution) = execution {
+        if execution
+            .validate(app, &history, &review, inventory)
+            .is_err()
+        {
+            return Ok((receipt, Outcome::Refused));
+        }
+    } else {
+        ensure!(
+            review.view["actions"]
+                .as_array()
+                .is_some_and(|a| a.iter().any(|v| v.as_str() == Some(c.action.as_str())))
+                && review.view["preview"] == c.preview
+                && review.view["method"] == json!(c.method),
+            "Review the current GitHub destination and revision."
+        );
+    }
     let local = &review.local;
     let remote = &review.remote;
     let mut record = Record {
@@ -1048,8 +1180,29 @@ pub(super) fn execute(app: &Application, c: Command) -> Result<Value> {
         cancelled: stop.clone(),
         view,
     });
-    let outcome = review.perform(app, &c, &mut record, &stop);
+    let outcome = review.perform(app, &c, &mut record, &stop, execution, previous);
     *active()? = None;
+    if let Some(execution) = execution {
+        let status = match outcome {
+            Ok(()) => execution.outcome(&record)?,
+            Err(_) if record.state.is_empty() => {
+                let state = match c.action.as_str() {
+                    "create" | "update" => "failed",
+                    "open" => "pushed",
+                    "merge" => "open",
+                    _ => bail!("Unsupported approval."),
+                };
+                record.save(
+                    app,
+                    state,
+                    "Stopped before sending the request. Review the current result again.",
+                )?;
+                execution.outcome(&record)?
+            }
+            Err(_) => Outcome::Unknown,
+        };
+        return Ok((receipt, status));
+    }
     if c.action == "rework" && record.state == "interrupted" {
         reconcile::history(&app.store, &app.paths)?;
     }
@@ -1060,5 +1213,5 @@ pub(super) fn execute(app: &Application, c: Command) -> Result<Value> {
     {
         outcome?;
     }
-    Ok(receipt)
+    Ok((receipt, Outcome::Unknown))
 }

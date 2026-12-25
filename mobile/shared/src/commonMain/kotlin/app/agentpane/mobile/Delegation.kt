@@ -267,13 +267,19 @@ private fun TaskPreview(work: DelegationState, data: WorkPreview) {
                     }
                 }
             } else if (data.scope != null) {
-                val effect = "Queue this task once, even in Manual. The Mac checks setup, agents, dependencies and capacity. Work may wait. A separate workspace uses the saved commit without local edits. Provider charges may apply. Existing approvals still apply. This grants no new tool access."
+                val source = "Starting branch  ${data.startingBranch}\nCommit  ${data.startingCommit}\nTask branch  ${data.taskBranch}"
+                val effect = "Queue this task once, even in Manual. The Mac checks the starting commit when you confirm. " +
+                    "If the branch advances while queued, the Mac may use a newer commit when it reserves the separate workspace. " +
+                    "The Mac leaves out local edits and records review commits on the task branch. " +
+                    "It checks setup, agents, dependencies and capacity. Work may wait. " +
+                    "Provider charges may apply. Existing approvals still apply. This grants no new tool access."
+                Text(source)
                 Caption(effect)
                 Button(enabled = work.state.canWrite, onClick = {
                     work.propose(data, WorkRequest.Start(data.scope), "Queue task",
-                        "${data.title} · ${data.family.label} · configuration ${data.configuration}\n${data.team.joinToString("\n") { it.label() }}\n$effect")
+                        "${data.title} · ${data.family.label} · configuration ${data.configuration}\n${data.team.joinToString("\n") { it.label() }}\n$source\n$effect")
                 }) { Text("Queue task") }
-            } else if (!data.pending) Text("Start unavailable. Check setup, folder and holds on the Mac.")
+            } else if (!data.pending) Text("Start unavailable. Review the folder, setup files, commands, hooks and holds on the Mac.")
         }
     }
 }

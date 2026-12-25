@@ -173,7 +173,7 @@ impl Workers {
         Ok(self.active.lock().map_err(|_| Failure::Blocked)?.len())
     }
 
-    fn contains(&self, id: &str) -> Result<bool> {
+    pub(super) fn contains(&self, id: &str) -> Result<bool> {
         Ok(self
             .active
             .lock()
@@ -192,14 +192,14 @@ impl Workers {
     }
 }
 
-struct Slot {
+pub(super) struct Slot {
     runtime: Arc<super::Runtime>,
     id: String,
     _permit: tokio::sync::OwnedSemaphorePermit,
 }
 
 impl Slot {
-    fn reserve(app: &Application, id: String) -> Result<Self> {
+    pub(super) fn reserve(app: &Application, id: String) -> Result<Self> {
         // Idle shutdown checks quiescence with intake locked.
         let _intake = app.intake_lock.lock().map_err(|_| Failure::Blocked)?;
         let permit = app
@@ -249,6 +249,7 @@ pub(crate) struct Job {
     pub scope: Scope,
     pub intent: Intent,
     pub deadline: Instant,
+    delivery_receipt: Option<String>,
 }
 
 impl Job {
@@ -269,8 +270,8 @@ impl Job {
         let pending: bool = db.query_row(
             "SELECT EXISTS(SELECT 1 FROM operation_receipts
             WHERE operation_id=?1 AND actor_key=?2 AND operation_kind=?3 AND request_hash=?4
-            AND json_extract(result_json,'$.state')='mobile_pending')",
-            params![self.intent.id, self.intent.actor, KIND, self.intent.hash],
+            AND json_extract(result_json,'$.state')='mobile_pending' AND (?5 IS NULL OR result_json=?5))",
+            params![self.intent.id, self.intent.actor, KIND, self.intent.hash, self.delivery_receipt],
             |r| r.get(0),
         )?;
         ensure!(pending && Instant::now() < self.deadline, Failure::Blocked);
@@ -287,13 +288,14 @@ impl Job {
         let updated = self.app.store.lock()?.execute(
             "UPDATE operation_receipts SET result_json=json_set(result_json,'$.state',?5)
              WHERE operation_id=?1 AND actor_key=?2 AND operation_kind=?3 AND request_hash=?4
-             AND json_extract(result_json,'$.state')='mobile_pending'",
+             AND json_extract(result_json,'$.state')='mobile_pending' AND (?6 IS NULL OR result_json=?6)",
             params![
                 self.intent.id,
                 self.intent.actor,
                 KIND,
                 self.intent.hash,
-                state
+                state,
+                self.delivery_receipt
             ],
         )?;
         Ok(updated)
@@ -329,7 +331,7 @@ impl Call<'_> {
             Failure::Invalid
         );
         let slot = Slot::reserve(self.app, intent.id.clone())?;
-        {
+        let delivery_receipt = {
             let mut db = self.app.store.lock()?;
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let _grant = intent.admit(self.app, self.scope, &tx)?;
@@ -350,14 +352,17 @@ impl Call<'_> {
                 detail: json!({}),
             };
             intent.bind(&mut result, marker)?;
+            let raw = serde_json::to_string(&result)?;
             tx.execute("INSERT INTO operation_receipts(operation_id,actor_key,operation_kind,request_hash,result_json,created_at)
                 VALUES(?1,?2,?3,?4,?5,?6)", params![intent.id,intent.actor,KIND,intent.hash,
-                serde_json::to_string(&result)?, chrono::Utc::now().to_rfc3339()])?;
+                raw, chrono::Utc::now().to_rfc3339()])?;
             (self.check_peer)()?;
             ensure!(!self.app.is_draining(), Failure::Blocked);
             tx.commit().map_err(|_| Failure::Unknown)?;
-        }
+            matches!(intent.key.feature, Feature::Publish | Feature::Merge).then_some(raw)
+        };
         let job = Arc::new(Job {
+            delivery_receipt,
             app: self.app.clone(),
             scope: self.scope.clone(),
             intent: intent.clone(),
@@ -371,7 +376,7 @@ impl Call<'_> {
             } else {
                 run(&worker).unwrap_or(Outcome::Uncertain)
             };
-            if worker.finish(outcome).is_err() {
+            if !matches!(worker.finish(outcome), Ok(1)) {
                 tracing::warn!("Mobile job outcome could not be recorded");
             }
         }));

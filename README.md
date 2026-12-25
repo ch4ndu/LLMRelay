@@ -168,6 +168,7 @@ any data folders or backups.
 | [Tasks and workflows](docs/WORKFLOWS.md) | Change an unstarted task, follow reviews and request rework. |
 | [Permissions](docs/SECURITY.md#what-you-are-allowing) | Understand file access, approvals and provider limits. |
 | [Operations](docs/OPERATIONS.md) | Inspect sessions, search history, back up and recover. |
+| [Android and iPhone](mobile/README.md) | Pair a phone, guide a task, review changes and confirm delivery. |
 | [Building](docs/BUILDING.md) | Build, test and package AgentPane from source. |
 | [Current progress and limits](docs/NEXT_MILESTONE_PLAN.md) | See what still needs verification. |
 | [Architecture plan](docs/MULTI_WORKFLOW_PLAN.md) | Read the original TRIP and Single agent design. |

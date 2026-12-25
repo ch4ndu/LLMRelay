@@ -80,27 +80,60 @@ task-specific actions.
   the pinned build. Local restrictions can prevent sign-in or execution.
   Account changes, provider costs and loss of history are possible.
 - **Manage work** can save an idea on the phone without sending it.
-  Reconnect to create a draft with a saved configuration. Starting an
-  eligible task requires a separate review and confirmation. Schedules
+  Reconnect to create a draft with a saved configuration. Before you
+  select **Queue task**, check the starting branch, current commit and
+  task branch. If the branch moves before confirmation, review it again.
+  After queuing, the branch can advance until the Mac reserves the worktree.
+  Use the Mac for setup, original-folder tasks and Full access. Schedules
   create drafts and begin paused. Pausing automatic starts leaves running
   work and explicit starts alone. A task pause waits for a role boundary.
-  Use the Mac for unsupported recovery or missing usage details.
-- **Delivery** requires review plus the relevant publish or merge grant.
-  On the Mac, use a standard checkout with a matching GitHub origin and
-  an authenticated GitHub CLI. Select a normally accepted, independently
-  verified isolated TRIP result. The original checkout and default branch
-  must still match its base. The saved manifest must cover the base and
-  fit within 256 entries and 4 MiB. Only small text results qualify, up to
-  16 changed files and 32 KiB of encoded changes including paths, before
-  and after content and JSON overhead. Check the account,
-  destination, checks and changes before each remote action. Create the
-  branch, publish one accepted commit and open the pull request separately.
-  Review on GitHub. Phone merge requires exactly the GitHub `WRITE` role,
-  approval, a clean PR with green checks and a separate confirmation.
-  Accounts with `MAINTAIN` or `ADMIN` can publish but must merge elsewhere.
-  The target can still move after the final
-  check. After an uncertain result use **Check outcome** on the Mac.
-  If the result cannot be confirmed, the repository stays blocked.
+  Use the Mac for recovery or missing usage details.
+
+If setup stops before the worktree exists, open **Project settings → Workspaces**
+on the Mac. **Check workspace and retry** checks the saved branch and commit
+again. If a worktree that already owned the task branch goes missing, the
+task stays on hold. Check the existing branch and recover the missing work
+before continuing.
+
+### Deliver a reviewed task
+
+On the Mac, sign in to the GitHub CLI and select the repository for
+delivery. In **Mobile access**, enable **Inspect reports, checks and
+saved changes** plus **Push commits and open or update pull requests** or
+**Merge approved pull requests**. Open **Delivery** on a normally
+accepted, verified TRIP task in a separate worktree.
+
+1. Choose **Check publication**. Verify the GitHub account, repository
+   visibility, task branch, target and checks. Read the combined diff and
+   each outgoing commit. A file deleted in a later commit can still be
+   published in an earlier one.
+2. Confirm **Push commits**. Choose **Check publication** again, review the
+   title and description and confirm **Open pull request**. After rework,
+   review the new commits and confirm **Update pull request**.
+3. Review the pull request on GitHub. Choose **Check merge** on the phone.
+   Confirm **Merge pull request** to send your approval to the Mac.
+   The Mac rechecks the pull request and asks GitHub to merge the reviewed
+   commit using the Mac's signed-in GitHub CLI. Keep the Mac awake and
+   connected. The phone needs no GitHub credentials.
+
+For a merge requested from a phone, AgentPane requires the Mac's GitHub
+account to have exactly the `WRITE` role, a clean and approved pull request
+and green checks. With `MAINTAIN` or `ADMIN`, you can still request
+publication from the phone. Review merge eligibility directly on the Mac.
+The target can move after the last check.
+
+Reviews expire within three minutes. If the phone directs you to the Mac,
+finish there. A phone review requires a stable base, no pre-push hook,
+a saved manifest within 256 entries and 4 MiB, and up to 16 ordinary
+text paths. All commits and the combined diff must fit 32 KiB of encoded
+changes, counting identical file contents once.
+
+If an outcome is uncertain, check the original request. Refresh GitHub in
+the Mac delivery view with **Refresh pull request** and **Check PR outcome**
+when available. Then use **Mobile access → Check outcome**.
+The phone cannot publish to the same repository while a change is unresolved.
+Older branch and commit operations still support outcome checks. Finish
+those publications on the Mac.
 
 ### Widgets
 
@@ -156,10 +189,13 @@ grant separately and verify the result on the Mac.
    and check that replacing the result invalidates the old confirmation.
 4. With provider spending authorized, try a new conversation, continue
    and interrupt it. Verify no task received the conversation.
-5. Save an offline idea, reconnect, draft, start and pause an eligible
-   task. Confirm a schedule creates only a draft.
-6. Only on an authorized disposable repository, check each delivery step
-   and confirm that an unapproved PR or changed head blocks merge.
+5. Save an offline idea, reconnect and draft a task. Advance its starting
+   branch before confirmation and check that a fresh review is required.
+   Start and pause an eligible task. Confirm a schedule creates only a draft.
+6. On an authorized disposable repository, include a reverted edit and
+   verify that both commits are visible. Confirm push, open and update
+   separately. Check that a large change requires the Mac and that an
+   unapproved pull request or changed head blocks merge.
 7. Switch to Tailscale while a receipt is pending. Verify that a wrong
    peer fails, the request never repeats and revocation ends both routes.
 

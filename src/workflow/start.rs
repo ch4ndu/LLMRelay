@@ -20,6 +20,22 @@ pub(crate) fn restore_held(db: &Connection) -> Result<bool> {
     )?)
 }
 
+// Recovering a workspace only resolves that reservation. A later pause,
+// restore or independent recovery still prevents automatic dispatch.
+pub(crate) fn workspace_held(db: &Connection, attempt: &str, workspace: &str) -> Result<bool> {
+    Ok(restore_held(db)?
+        || db.query_row(
+            "SELECT t.attention IN ('paused','pause_requested','restart_parked','resume_failed')
+            OR EXISTS(SELECT 1 FROM recovery_records r
+                WHERE r.attempt_id=a.id AND r.state='attention_required'
+                AND (json_extract(r.detail_json,'$.kind') IS NOT 'workspace_reservation'
+                    OR json_extract(r.detail_json,'$.workspace_id') IS NOT ?2))
+         FROM attempts a JOIN tasks t ON t.id=a.task_id WHERE a.id=?1",
+            params![attempt, workspace],
+            |row| row.get::<_, bool>(0),
+        )?)
+}
+
 pub(crate) fn invalidate_restored(tx: &Transaction<'_>, now: &str) -> Result<()> {
     tx.execute("UPDATE task_workflow_selections SET admission_state='draft',admitted_task_version=NULL,
         updated_at=?1 WHERE family='single_agent' AND task_id IN (SELECT task_id FROM task_start_requests)",[now])?;
@@ -102,7 +118,7 @@ pub(super) fn record(
     operation_id: &str,
     branch: Option<&str>,
 ) -> Result<()> {
-    let scope = task_access::reviewed_start_hash(tx, task, reviewed)?;
+    let scope = task_access::reviewed_start_hash(tx, task, &reviewed)?;
     tx.execute(
         "INSERT INTO task_start_requests(task_id,start_id,version,scope_hash,branch) VALUES(?1,?2,?3,?4,?5)",
         params![task, operation_id, version, scope, branch],
@@ -172,6 +188,7 @@ impl Request {
         }
         let unstarted: bool = db.query_row(
             "SELECT attention IN ('none','queued_capacity','needs_input','blocked')
+             AND EXISTS(SELECT 1 FROM task_workspace_plans WHERE task_id=t.id AND reserved_base IS NULL)
              AND NOT EXISTS(SELECT 1 FROM attempts WHERE task_id=t.id)
              AND NOT EXISTS(SELECT 1 FROM task_access_grants WHERE task_id=t.id AND state IN ('queued','active'))
              FROM tasks t WHERE id=?1",

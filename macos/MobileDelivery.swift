@@ -2,13 +2,15 @@ import SwiftUI
 
 private struct DeliveryRecord: Decodable, Identifiable, Sendable {
     enum Step: String, Decodable {
-        case branch, commit, pull, merge
+        case branch, commit, pull, push, open, update, merge
 
         var label: String {
             switch self {
             case .branch: return "Create branch"
             case .commit: return "Publish commit"
-            case .pull: return "Open pull request"
+            case .pull, .open: return "Open pull request"
+            case .push: return "Push reviewed commits"
+            case .update: return "Update pull request"
             case .merge: return "Merge pull request"
             }
         }
@@ -20,7 +22,7 @@ private struct DeliveryRecord: Decodable, Identifiable, Sendable {
         var label: String {
             switch self {
             case .applied: return "Confirmed"
-            case .refused: return "Refused before sending"
+            case .refused: return "Request refused"
             case .pending: return "Pending"
             case .unknown: return "Outcome unknown"
             }
@@ -38,7 +40,7 @@ private struct DeliveryRecord: Decodable, Identifiable, Sendable {
             && operation.dropFirst(7).allSatisfy { $0.isHexDigit && $0.isASCII }
             && UUID(uuidString: request)?.uuidString.lowercased() == request
             && repo.range(of: #"^[a-zA-Z0-9-]{1,39}/[a-zA-Z0-9_.-]{1,100}$"#, options: .regularExpression) != nil
-            && branch.range(of: #"^agentpane/[0-9a-f]{12}-[0-9a-f-]{36}$"#, options: .regularExpression) != nil
+            && branch.range(of: #"^agentpane/(task-[0-9a-f]{20}|[0-9a-f]{12}-[0-9a-f-]{36})$"#, options: .regularExpression) != nil
     }
 }
 
@@ -99,7 +101,7 @@ struct MobileDelivery: View {
                 if loading { ProgressView().controlSize(.small) }
                 Button("Refresh list") { load(nil) }.disabled(loading)
             }
-            Text("Check outcome reads GitHub once. It never sends a change again. An unknown result blocks delivery to that repository.")
+            Text("Check outcome reads the saved request without sending it again. For a recent request, select Refresh pull request on this Mac and then Check PR outcome if available. An unknown outcome blocks phone delivery to that repository.")
                 .foregroundColor(studio.muted)
             if !message.isEmpty { Text(message).foregroundColor(studio.colors.warning) }
             if let rows {
@@ -110,6 +112,10 @@ struct MobileDelivery: View {
                     Text(verbatim: "\(row.step.label) · \(row.repo)").font(.headline)
                     Text(verbatim: row.branch).textSelection(.enabled)
                     Text(row.state.label)
+                    if !row.branch.hasPrefix("agentpane/task-") {
+                        Text("You can check this earlier request on GitHub. You cannot continue the earlier delivery from your phone.")
+                            .foregroundColor(studio.muted)
+                    }
                     Text(verbatim: row.request).font(.caption).textSelection(.enabled)
                     if row.unresolved {
                         Button("Check outcome") { load(row.operation) }
@@ -133,7 +139,7 @@ struct MobileDelivery: View {
                 guard !Task.isCancelled, current(), selected == revision else { return }
                 message = check == nil
                     ? "The list could not refresh. Check the service connection. Earlier results may be out of date."
-                    : "The outcome could not be confirmed. Check GitHub and refresh the list. Do not repeat the request."
+                    : "The outcome could not be confirmed. Check the pull request on this Mac or the earlier branch on GitHub. Do not repeat the request."
             }
             check = nil
         }

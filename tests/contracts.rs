@@ -16460,6 +16460,13 @@ fn session_recovery_explorer_fresh_route_rebinds_only_current_decision() {
     );
 }
 
+const CLEAR_STARTING_BRANCH_ON_CLAIM: &str = "
+    CREATE TRIGGER clear_starting_branch AFTER INSERT ON claims
+    WHEN NEW.task_id = 'TASK_ID'
+    BEGIN
+        UPDATE task_starting_branches SET branch=NULL WHERE task_id=NEW.task_id;
+    END;";
+
 #[test]
 fn session_recovery_workspace_reservation_reconciles_or_cancels_the_complete_tuple() {
     let reserve_workspace = |fixture: &Fixture, name: &str| {
@@ -16940,69 +16947,56 @@ fn session_recovery_workspace_reservation_reconciles_or_cancels_the_complete_tup
         roles_for(Provider::Claude),
     );
     first_inspection.execute(
-        "UPDATE projects SET repository_identity='fixture-identity-after-reservation'
+        "UPDATE projects SET repository_identity='fixture-identity-before-admission'
          WHERE id=?1",
         params![inspection_project],
     );
-    let inspection_error = scheduler(&first_inspection, first_inspection.root.join("artifacts"))
-        .claim_next()
-        .unwrap_err()
-        .to_string();
-    assert!(inspection_error.contains("repository identity changed after reservation"));
-    let inspection_attempt = first_inspection.scalar::<String>(&format!(
-        "SELECT id FROM attempts WHERE task_id='{inspection_task}'"
-    ));
-    let inspection_workspace = first_inspection.scalar::<String>(&format!(
-        "SELECT id FROM workspaces WHERE attempt_id='{inspection_attempt}'"
-    ));
-    first_inspection.assert_scalar::<String>(
-        &format!("SELECT state FROM workspaces WHERE id='{inspection_workspace}'"),
-        "recovery_required".into(),
-    );
-    first_inspection.assert_scalar::<String>(
-        &format!("SELECT state FROM claims WHERE attempt_id='{inspection_attempt}'"),
-        "unknown".into(),
-    );
-    first_inspection.assert_scalar::<String>(
-        &format!("SELECT status FROM attempts WHERE id='{inspection_attempt}'"),
-        "needs_recovery".into(),
-    );
-    first_inspection.assert_scalar::<String>(
-        &format!("SELECT attention FROM tasks WHERE id='{inspection_task}'"),
-        "needs_recovery".into(),
-    );
-    first_inspection.assert_scalar::<String>(
-        &format!(
-            "SELECT json_extract(detail_json,'$.workspace_id') FROM recovery_records WHERE attempt_id='{inspection_attempt}'"
-        ),
-        inspection_workspace.clone(),
-    );
-    first_inspection.assert_scalar::<String>(
-        &format!(
-            "SELECT json_extract(detail_json,'$.observed_filesystem.stage') FROM recovery_records WHERE attempt_id='{inspection_attempt}'"
-        ),
-        "repository_identity".into(),
-    );
-    first_inspection.assert_scalar::<String>(
-        &format!(
-            "SELECT json_extract(detail_json,'$.observed_filesystem.expected_repository_identity') FROM recovery_records WHERE attempt_id='{inspection_attempt}'"
-        ),
-        "fixture-identity-after-reservation".into(),
-    );
-    let observed_identity = first_inspection.scalar::<String>(&format!(
-        "SELECT json_extract(detail_json,'$.observed_filesystem.observed_repository_identity') FROM recovery_records WHERE attempt_id='{inspection_attempt}'"
-    ));
-    assert_ne!(observed_identity, "fixture-identity-after-reservation");
-    assert!(workflow::state(&first_inspection.store)
-        .unwrap()
-        .continuation_actions
-        .iter()
-        .any(|action| {
+    let assert_baseline_hold = |fixture: &Fixture, task: &str| {
+        assert!(scheduler(fixture, fixture.root.join("artifacts"))
+            .claim_next()
+            .unwrap()
+            .is_none());
+        fixture.assert_scalar(
+            &format!("SELECT lifecycle||':'||attention FROM tasks WHERE id='{task}'"),
+            "backlog:needs_input".to_owned(),
+        );
+        // Backlog projection recomputes readiness. The audit retains the admission blocker.
+        let recorded = fixture.scalar::<String>(&format!(
+            "SELECT json_extract(detail_json,'$.explanation') FROM audit_events
+             WHERE event_code='decision.explanation.changed' AND entity_kind='task'
+               AND entity_id='{task}' ORDER BY created_at DESC,rowid DESC LIMIT 1"
+        ));
+        let decision: agentpane::domain::DecisionExplanation =
+            serde_json::from_str(&recorded).unwrap();
+        assert_eq!(decision.subject.task_id.as_deref(), Some(task));
+        assert_eq!(decision.reason_code, "scheduler.start_baseline_stale");
+        let state = workflow::state(&fixture.store).unwrap();
+        assert!(state.decisions.iter().any(|current| {
+            current.subject.task_id.as_deref() == Some(task)
+                && current.reason_code == "task.backlog_readiness"
+        }));
+        assert!(!state.continuation_actions.iter().any(|action| {
             matches!(
                 &action.kind,
                 agentpane::domain::ContinuationActionKind::RecoverWorkspaceReservation
-            ) && action.binding["workspace_id"] == inspection_workspace
+            ) && action.binding["task_id"] == task
         }));
+        fixture.assert_scalar(
+            &format!("SELECT COUNT(*) FROM attempts WHERE task_id='{task}'"),
+            0_i64,
+        );
+        fixture.assert_scalar("SELECT COUNT(*) FROM claims", 0_i64);
+        fixture.assert_scalar("SELECT COUNT(*) FROM workspaces", 0_i64);
+        fixture.assert_scalar("SELECT COUNT(*) FROM recovery_records", 0_i64);
+        decision
+    };
+    let held = assert_baseline_hold(&first_inspection, &inspection_task);
+    assert_eq!(
+        held.primary_blocker
+            .as_ref()
+            .and_then(|blocker| blocker.message.as_deref()),
+        Some("The project folder changed. Validate and relink it in Project settings.")
+    );
 
     let missing = Fixture::new("workspace-missing-repository-hold").with_synthetic_claude();
     let missing_project = add_project_with_provider(
@@ -17028,27 +17022,17 @@ fn session_recovery_workspace_reservation_reconciles_or_cancels_the_complete_tup
             missing_project
         ],
     );
-    assert!(scheduler(&missing, missing.root.join("artifacts"))
-        .claim_next()
-        .unwrap()
-        .is_none());
-    assert_eq!(
-        workflow::state(&missing.store)
-            .unwrap()
-            .decisions
-            .iter()
-            .find(|decision| decision.subject.task_id.as_deref() == Some(missing_task.as_str()))
-            .unwrap()
-            .reason_code,
-        "scheduler.start_baseline_stale"
-    );
-    missing.assert_scalar::<i64>(
-        &format!("SELECT COUNT(*) FROM attempts WHERE task_id='{missing_task}'"),
-        0,
-    );
-    missing.assert_scalar::<i64>("SELECT COUNT(*) FROM claims", 0);
-    missing.assert_scalar::<i64>("SELECT COUNT(*) FROM workspaces", 0);
-    missing.assert_scalar::<i64>("SELECT COUNT(*) FROM recovery_records", 0);
+    assert_baseline_hold(&missing, &missing_task);
+
+    let corrupt = Fixture::new("workspace-corrupt-index-hold");
+    let repository = corrupt.repository("corrupt");
+    let project = add_project(&corrupt, repository.clone(), "corrupt-index");
+    let task = create_task(&corrupt, &project, "corrupt-index-task", 1);
+    let index = repository.join(".git/index");
+    let original_index = std::fs::read(&index).unwrap();
+    std::fs::write(&index, "corrupt index").unwrap();
+    assert_baseline_hold(&corrupt, &task);
+    std::fs::write(index, original_index).unwrap();
 
     let inspection_error = Fixture::new("workspace-first-inspection-error").with_synthetic_claude();
     let inspection_error_repository = inspection_error.repository("inspect-error");
@@ -17065,17 +17049,28 @@ fn session_recovery_workspace_reservation_reconciles_or_cancels_the_complete_tup
         1,
         roles_for(Provider::Claude),
     );
-    // Admission reads only committed objects, so a corrupt index passes it and
-    // fails the `git status` that post-reservation inspection runs.
-    let index = inspection_error_repository.join(".git/index");
-    let original_index = std::fs::read(&index).unwrap();
-    std::fs::write(&index, "corrupt index").unwrap();
     let app = single_agent_application(&inspection_error);
-    let error = scheduler(&inspection_error, app.paths.artifacts.clone())
-        .claim_next()
-        .unwrap_err()
-        .to_string();
-    assert!(error.contains("registered repository inspection failed after reservation"));
+    let starting_branch = inspection_error.scalar::<String>(&format!(
+        "SELECT branch FROM task_starting_branches WHERE task_id='{inspection_error_task}'"
+    ));
+    inspection_error
+        .execute_batch(&CLEAR_STARTING_BRANCH_ON_CLAIM.replace("TASK_ID", &inspection_error_task));
+    let failed = scheduler(&inspection_error, app.paths.artifacts.clone()).claim_next();
+    inspection_error.execute_batch("DROP TRIGGER clear_starting_branch");
+    assert_eq!(
+        inspection_error
+            .connection()
+            .execute(
+                "UPDATE task_starting_branches SET branch=?1 WHERE task_id=?2 AND branch IS NULL",
+                params![starting_branch, inspection_error_task],
+            )
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        failed.unwrap_err().to_string(),
+        "registered base revision drifted before dispatch"
+    );
     let inspection_error_attempt = inspection_error.scalar::<String>(&format!(
         "SELECT min(id) FROM attempts WHERE task_id='{inspection_error_task}' HAVING count(*)=1"
     ));
@@ -17103,13 +17098,29 @@ fn session_recovery_workspace_reservation_reconciles_or_cancels_the_complete_tup
         &format!(
             "SELECT json_extract(detail_json,'$.observed_filesystem.stage') FROM recovery_records WHERE id='{recovery_id}'"
         ),
-        "repository_inspection".into(),
+        "repository_base_revision".into(),
     );
-    let inspection_failure = inspection_error.scalar::<String>(&format!(
-        "SELECT json_extract(detail_json,'$.observed_filesystem.inspection_error') FROM recovery_records WHERE id='{recovery_id}'"
-    ));
-    assert!(!inspection_failure.is_empty());
-    std::fs::write(index, original_index).unwrap();
+    let branch_owner = format!(
+        "SELECT branch FROM task_branch_owners
+        WHERE task_id='{inspection_error_task}' AND attempt_id='{inspection_error_attempt}'
+        AND workspace_id='{workspace_id}'"
+    );
+    let reserved_branch =
+        inspection_error.scalar::<String>(&format!("{branch_owner} AND state='reserved'"));
+    let assert_no_task_ref = || {
+        let status = Command::new("git")
+            .current_dir(&inspection_error_repository)
+            .args([
+                "show-ref",
+                "--verify",
+                "--quiet",
+                &format!("refs/heads/{reserved_branch}"),
+            ])
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(1));
+    };
+    assert_no_task_ref();
     let destination = app
         .paths
         .artifacts
@@ -17172,6 +17183,15 @@ fn session_recovery_workspace_reservation_reconciles_or_cancels_the_complete_tup
         0_i64,
     );
     assert_eq!(support_attempts(), support_before);
+    inspection_error.assert_scalar(
+        &format!("{branch_owner} AND state='retained'"),
+        reserved_branch.clone(),
+    );
+    inspection_error.assert_scalar(
+        &format!("SELECT branch FROM task_starting_branches WHERE task_id='{draft_id}'"),
+        starting_branch,
+    );
+    assert_no_task_ref();
     assert!(!destination.try_exists().unwrap());
     let socket_dir = app.paths.socket_dir.clone();
     drop(app);
@@ -73854,16 +73874,24 @@ fn completed_review_late_exit_settles_only_its_exact_recovery() {
 
 #[test]
 fn workspace_recovery_preserves_prepare_and_automatic_dispatch_intent() {
+    #[derive(Debug, PartialEq)]
+    enum Recovery {
+        Restart,
+        Retry,
+        NeverCreated,
+        MissingOwned,
+    }
     for (family, prepare, recovery, legacy) in [
-        ("trip", true, false, false),
-        ("trip", true, true, false),
-        ("single_agent", true, false, false),
-        ("single_agent", true, true, false),
-        ("single_agent", false, false, false),
-        ("single_agent", false, true, false),
-        ("single_agent", false, false, true),
+        ("trip", true, Recovery::Restart, false),
+        ("trip", true, Recovery::Retry, false),
+        ("single_agent", true, Recovery::Restart, false),
+        ("single_agent", true, Recovery::NeverCreated, false),
+        ("single_agent", true, Recovery::MissingOwned, false),
+        ("single_agent", false, Recovery::Restart, false),
+        ("single_agent", false, Recovery::Retry, false),
+        ("single_agent", false, Recovery::Restart, true),
     ] {
-        let label = format!("recovered-intent-{family}-{prepare}-{recovery}-{legacy}");
+        let label = format!("recovered-intent-{family}-{prepare}-{recovery:?}-{legacy}");
         let (fixture, project, task, version) = if family == "single_agent" {
             let (fixture, repository) = single_agent_fixture(&label);
             let setup = admitted_single_agent_project(&fixture, &repository);
@@ -73894,30 +73922,74 @@ fn workspace_recovery_preserves_prepare_and_automatic_dispatch_intent() {
             )
             .unwrap();
         }
-        let plan = claim(&fixture, fixture.root.join("artifacts"));
-        assert_eq!(plan.task_id, task);
+        let retry = recovery != Recovery::Restart;
+        let mut removed = None;
+        let (attempt_id, workspace_id, workspace_path) = if recovery == Recovery::NeverCreated {
+            seed_supported_capabilities(&fixture);
+            let original = fixture.scalar::<String>(&format!(
+                "SELECT branch FROM task_starting_branches WHERE task_id='{task}'"
+            ));
+            fixture.execute_batch(&CLEAR_STARTING_BRANCH_ON_CLAIM.replace("TASK_ID", &task));
+            let failed = scheduler(&fixture, fixture.root.join("artifacts")).claim_next();
+            fixture.execute_batch("DROP TRIGGER clear_starting_branch");
+            assert_eq!(fixture.connection().execute(
+                "UPDATE task_starting_branches SET branch=?1 WHERE task_id=?2 AND branch IS NULL",
+                params![original, task],
+            ).unwrap(), 1);
+            assert_eq!(
+                failed.unwrap_err().to_string(),
+                "registered base revision drifted before dispatch"
+            );
+            let (attempt, workspace, path): (String, String, String) = fixture.connection().query_row(
+                "SELECT o.attempt_id,o.workspace_id,w.path FROM task_branch_owners o
+                 JOIN workspaces w ON w.id=o.workspace_id AND w.attempt_id=o.attempt_id
+                 JOIN claims c ON c.attempt_id=o.attempt_id AND c.task_id=o.task_id
+                 JOIN recovery_records r ON r.attempt_id=o.attempt_id
+                 WHERE o.task_id=?1 AND o.state='reserved' AND c.state='unknown'
+                   AND w.state='recovery_required' AND r.state='attention_required'
+                   AND json_extract(r.detail_json,'$.observed_filesystem.stage')='repository_base_revision'",
+                [&task], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)),
+            ).unwrap();
+            let path = PathBuf::from(path);
+            assert!(!path.try_exists().unwrap());
+            (attempt, workspace, path)
+        } else {
+            let plan = claim(&fixture, fixture.root.join("artifacts"));
+            assert_eq!(plan.task_id, task);
+            if recovery == Recovery::MissingOwned {
+                let branch = workspace::inspect(&plan.workspace_path)
+                    .unwrap()
+                    .branch
+                    .unwrap();
+                let tip = workspace::head(&plan.workspace_path).unwrap();
+                let claim_id = fixture.scalar::<String>(&format!(
+                    "SELECT id FROM claims WHERE attempt_id='{}'",
+                    plan.attempt_id
+                ));
+                run(
+                    &plan.repository_path,
+                    &[
+                        "worktree",
+                        "remove",
+                        "--force",
+                        plan.workspace_path.to_str().unwrap(),
+                    ],
+                );
+                assert!(!plan.workspace_path.try_exists().unwrap());
+                removed = Some((plan.repository_path.clone(), branch, tip, claim_id));
+            }
+            rewind_workspace_publication(&fixture, &plan, retry);
+            (plan.attempt_id, plan.workspace_id, plan.workspace_path)
+        };
         fixture.assert_scalar(
-            &format!("SELECT json_extract(detail_json,'$.intent') FROM audit_events WHERE event_code='workspace.dispatch_intent' AND entity_id='{}'", plan.attempt_id),
+            &format!("SELECT json_extract(detail_json,'$.intent') FROM audit_events WHERE event_code='workspace.dispatch_intent' AND entity_id='{attempt_id}'"),
             if prepare { "prepare_only" } else { "automatic" }.to_owned(),
         );
         if legacy {
-            fixture.execute("DELETE FROM audit_events WHERE event_code='workspace.dispatch_intent' AND entity_id=?1", params![plan.attempt_id]);
+            fixture.execute("DELETE FROM audit_events WHERE event_code='workspace.dispatch_intent' AND entity_id=?1", params![attempt_id]);
         }
-        if family == "single_agent" && prepare && recovery {
-            run(
-                &plan.repository_path,
-                &[
-                    "worktree",
-                    "remove",
-                    "--force",
-                    plan.workspace_path.to_str().unwrap(),
-                ],
-            );
-            assert!(!plan.workspace_path.exists());
-        }
-        rewind_workspace_publication(&fixture, &plan, recovery);
         let sessions: i64 = fixture.scalar("SELECT COUNT(*) FROM sessions");
-        if recovery {
+        if retry {
             let app = if family == "single_agent" {
                 single_agent_application(&fixture)
             } else {
@@ -73932,35 +74004,77 @@ fn workspace_recovery_preserves_prepare_and_automatic_dispatch_intent() {
             let command = HumanCommand::RetryWorkspaceReservation {
                 operation_id: "retry-prepared-workspace".into(),
                 task_id: task.clone(),
-                attempt_id: plan.attempt_id.clone(),
-                workspace_id: plan.workspace_id.clone(),
+                attempt_id: attempt_id.clone(),
+                workspace_id: workspace_id.clone(),
                 expected_version: fixture
                     .scalar(&format!("SELECT version FROM tasks WHERE id='{task}'")),
             };
             let result = app.execute_human_command(&command).unwrap();
             assert_eq!(
-                result.state, "workspace_reservation_recovered",
-                "{label}: {result:?}"
-            );
-            assert_eq!(
                 serde_json::to_value(app.execute_human_command(&command).unwrap()).unwrap(),
-                serde_json::to_value(result).unwrap()
+                serde_json::to_value(&result).unwrap()
             );
+            if let Some((repository, branch, tip, claim_id)) = removed {
+                assert_eq!(
+                    result.state, "workspace_recovery_required",
+                    "{label}: {result:?}"
+                );
+                assert!(
+                    result.detail["reason"]
+                        .as_str()
+                        .unwrap()
+                        .starts_with("The reserved workspace could not be verified:"),
+                    "{result:?}"
+                );
+                assert!(!workspace_path.try_exists().unwrap());
+                assert_eq!(
+                    output(
+                        &repository,
+                        &["rev-parse", "--verify", &format!("refs/heads/{branch}")]
+                    )
+                    .trim(),
+                    tip
+                );
+                fixture.assert_scalar(&format!(
+                    "SELECT count(*) FROM task_branch_owners o
+                     JOIN claims c ON c.attempt_id=o.attempt_id AND c.task_id=o.task_id
+                     JOIN workspaces w ON w.id=o.workspace_id AND w.attempt_id=o.attempt_id
+                     WHERE o.task_id='{task}' AND o.attempt_id='{attempt_id}' AND o.workspace_id='{workspace_id}'
+                       AND o.branch='{branch}' AND o.head='{tip}' AND o.state='owned'
+                       AND c.id='{claim_id}' AND c.state='unknown' AND w.state='recovery_required'"
+                ), 1_i64);
+            } else {
+                assert_eq!(
+                    result.state, "workspace_reservation_recovered",
+                    "{label}: {result:?}"
+                );
+            }
+            if recovery == Recovery::NeverCreated {
+                fixture.assert_scalar(&format!(
+                    "SELECT state FROM task_branch_owners WHERE task_id='{task}' AND attempt_id='{attempt_id}' AND workspace_id='{workspace_id}'"
+                ), "owned".to_owned());
+            }
         } else {
             let restarted = Store::open(&fixture.database).unwrap();
             assert_eq!(
                 Scheduler::new(restarted, fixture.root.join("artifacts"))
                     .reconcile_unknown()
                     .unwrap(),
-                vec![plan.attempt_id.clone()],
+                vec![attempt_id.clone()],
                 "{label}"
             );
         }
         let held = prepare || legacy;
-        assert!(plan.workspace_path.join("fixture.txt").is_file(), "{label}");
+        let expected = if recovery == Recovery::MissingOwned {
+            "needs_recovery:needs_recovery:recovery_required:unknown"
+        } else if held {
+            "held:paused:ready:running"
+        } else {
+            "running:none:ready:running"
+        };
         fixture.assert_scalar(
-            &format!("SELECT a.status||':'||t.attention||':'||w.state||':'||c.state FROM attempts a JOIN tasks t ON t.id=a.task_id JOIN workspaces w ON w.attempt_id=a.id JOIN claims c ON c.attempt_id=a.id WHERE a.id='{}'", plan.attempt_id),
-            if held { "held:paused:ready:running" } else { "running:none:ready:running" }.to_owned(),
+            &format!("SELECT a.status||':'||t.attention||':'||w.state||':'||c.state FROM attempts a JOIN tasks t ON t.id=a.task_id JOIN workspaces w ON w.attempt_id=a.id JOIN claims c ON c.attempt_id=a.id WHERE a.id='{attempt_id}'"),
+            expected.to_owned(),
         );
         fixture.assert_scalar(
             &format!("SELECT queue_paused FROM projects WHERE id='{project}'"),
@@ -73968,12 +74082,13 @@ fn workspace_recovery_preserves_prepare_and_automatic_dispatch_intent() {
         );
         fixture.assert_scalar("SELECT COUNT(*) FROM sessions", sessions);
         fixture.assert_scalar(
-            &format!(
-                "SELECT COUNT(*) FROM role_generations WHERE attempt_id='{}'",
-                plan.attempt_id
-            ),
+            &format!("SELECT COUNT(*) FROM role_generations WHERE attempt_id='{attempt_id}'"),
             0_i64,
         );
+        if recovery == Recovery::MissingOwned {
+            continue;
+        }
+        assert!(workspace_path.join("fixture.txt").is_file(), "{label}");
         if held {
             let command = HumanCommand::Control {
                 operation_id: "continue-recovered-workspace".into(),
@@ -79914,6 +80029,17 @@ fn selected_start_claims_only_the_sixth_task_in_manual_and_automatic_queues() ->
         assert_eq!(plan.task_id, task);
         assert_eq!(plan.state, "ready");
         assert!(!plan.single_step);
+        fixture.assert_scalar(
+            &format!(
+                "SELECT count(*) FROM audit_events e
+                JOIN attempts a ON a.id=e.entity_id
+                JOIN claims c ON c.attempt_id=a.id AND c.task_id=a.task_id
+                WHERE e.event_code='workspace.dispatch_intent' AND e.operation_id='sixth'
+                AND e.entity_kind='attempt' AND a.task_id='{task}' AND a.id='{}'",
+                plan.attempt_id
+            ),
+            1_i64,
+        );
         if private {
             assert_eq!(
                 std::fs::read_to_string(plan.workspace_path.join("local.properties"))?,
@@ -80130,6 +80256,8 @@ fn selected_start_rechecks_the_waiting_task_before_using_a_free_slot() -> anyhow
     make_ready(&fixture, &first, version)?;
     let busy = app.scheduler.claim_next()?.unwrap();
     let (task, draft) = single_agent_task(&fixture, &setup);
+    let original = workspace::inspect(&repository)?.branch.unwrap();
+    let base = workspace::head(&repository)?;
     let start: HumanCommand = serde_json::from_value(serde_json::json!({
         "kind":"start_task","operation_id":"waiting","task_id":task,"expected_version":draft
     }))?;
@@ -80159,20 +80287,65 @@ fn selected_start_rechecks_the_waiting_task_before_using_a_free_slot() -> anyhow
     assert!(workflow::state(&fixture.store)?.start_requests.is_empty());
     assert!(app.scheduler.claim_next()?.is_none());
 
+    fixture.assert_scalar(
+        &format!("SELECT lifecycle FROM tasks WHERE id='{task}'"),
+        "backlog".to_owned(),
+    );
+    let attempts = format!("SELECT count(*) FROM attempts WHERE task_id='{task}'");
+    fixture.assert_scalar(&attempts, 0_i64);
     let version = fixture.scalar(&format!("SELECT version FROM tasks WHERE id='{task}'"));
+    let review = workspace::preview_setup(
+        &fixture.store,
+        workspace::SetupRequest {
+            task_id: task.clone(),
+            expected_version: version,
+            starting_branch: Some(original.clone()),
+            files: vec![],
+            commands: vec![],
+        },
+    )?;
+    assert_eq!(review["eligible"], true, "{review}");
+    assert_eq!(review["branch"], original);
+    assert_eq!(review["base_revision"], base);
+    let saved = app.execute_human_command(&HumanCommand::ApproveWorkspaceSetup {
+        operation_id: "save-original-branch".into(),
+        task_id: task.clone(),
+        expected_version: version,
+        starting_branch: Some(original.clone()),
+        review_key: review["review_key"].as_str().unwrap().into(),
+        files: vec![],
+        commands: vec![],
+        allow_commit_hooks: false,
+    })?;
     app.execute_human_command(&HumanCommand::StartTask {
         operation_id: "reviewed-again".into(),
         task_id: task.clone(),
-        expected_version: version,
+        expected_version: saved.version.unwrap(),
     })?;
-    // Moving to another branch can leave HEAD at the very same commit.
     run(&repository, &["checkout", "-b", "after-start"]);
-    assert!(app.scheduler.claim_next()?.is_none());
-    assert!(workflow::state(&fixture.store)?.start_requests.is_empty());
+    std::fs::write(repository.join("editor.txt"), "editor only\n")?;
+    commit_workspace_input(&repository, "editor.txt", "Advance the editor branch");
+    let editor = workspace::head(&repository)?;
+    assert_ne!(editor, base);
+    let plan = app
+        .scheduler
+        .claim_next()?
+        .expect("the reviewed task starts");
+    assert_eq!(plan.task_id, task);
+    assert_eq!(plan.state, "ready");
+    assert_eq!(plan.base_revision, base);
+    assert_eq!(workspace::head(&plan.workspace_path)?, base);
     fixture.assert_scalar(
-        &format!("SELECT count(*) FROM attempts WHERE task_id='{task}'"),
-        0_i64,
+        &format!("SELECT branch FROM task_workspace_plans WHERE task_id='{task}'"),
+        original,
     );
+    assert_eq!(
+        workspace::inspect(&repository)?.branch.as_deref(),
+        Some("after-start")
+    );
+    assert_eq!(workspace::head(&repository)?, editor);
+    assert!(workflow::state(&fixture.store)?.start_requests.is_empty());
+    fixture.assert_scalar(&attempts, 1_i64);
     Ok(())
 }
 

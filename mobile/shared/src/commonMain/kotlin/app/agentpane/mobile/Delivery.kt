@@ -3,8 +3,12 @@ package app.agentpane.mobile
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
@@ -12,6 +16,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -20,42 +25,71 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
+import app.agentpane.delivery.DeliveryAction
+import app.agentpane.delivery.DeliveryChange
+import app.agentpane.delivery.DeliveryReview
+import kotlinx.coroutines.delay
+
+private val DeliveryAction.label get() = when (this) {
+    DeliveryAction.PUSH -> "Push commits"
+    DeliveryAction.OPEN -> "Open pull request"
+    DeliveryAction.UPDATE -> "Update pull request"
+    DeliveryAction.MERGE -> "Merge pull request"
+}
+
+private val DeliveryAction.effect get() = when (this) {
+    DeliveryAction.PUSH -> "Publish these commits to the task branch. Opening a pull request needs separate approval."
+    DeliveryAction.OPEN -> "Create a pull request with the reviewed title and body. The target branch stays unchanged."
+    DeliveryAction.UPDATE -> "Push these new commits to the task branch and update the existing pull request."
+    DeliveryAction.MERGE -> "Create a merge commit on the shared target branch."
+}
+
+private val DeliveryHold.message get() = when (this) {
+    DeliveryHold.REVIEW_ON_MAC -> "This phone cannot show the complete review safely. Review the changes on the Mac."
+    DeliveryHold.UNAVAILABLE -> "No action is available. Check the task and GitHub access on the Mac."
+    DeliveryHold.PENDING_OUTCOME -> "An earlier change is unresolved. Use Check outcome in Mobile access on the Mac before trying again."
+    DeliveryHold.STALE -> "The review expired or changed. Check again for a new review."
+}
 
 @Composable
 internal fun DeliveryScreen(state: CompanionState) {
     val features = Destination.DELIVERY.features.filter(state::allows)
-    if (state.route.target !is CompanionTarget.Task || features.isEmpty() || !state.allows(CompanionFeature.REVIEW)) {
+    val task = state.deliveryTask
+    if (task == null || features.isEmpty() || !state.allows(CompanionFeature.REVIEW)) {
         Panel("Delivery unavailable") {
             Text("Open an accepted task with access to saved changes and permission to publish or merge.")
         }
         return
     }
     val requests = state.operations.filter { it.key.feature in features }
-    var feature by remember(state.binding) { mutableStateOf(features.first()) }
-    var review by remember(state.binding) { mutableStateOf<Projection<DeliveryReview>?>(null) }
-    var attempted by remember(state.binding) { mutableStateOf(false) }
-    var confirm by remember(state.binding, review) { mutableStateOf(false) }
-    fun refresh() {
-        if (!state.online || state.busy) return
-        review = null
-        attempted = true
-        val selected = feature
-        state.read<DeliveryRequest, DeliveryReview>(selected, DeliveryRequest.Preview) {
-            if (selected == feature && state.online) review = it
+    var selected by remember(state.binding) { mutableStateOf<DeliveryRead?>(null) }
+    val read = selected
+    var confirm by remember(read) { mutableStateOf(false) }
+    DisposableEffect(read) {
+        onDispose {
+            if (selected === read) selected = null
+            read?.stop()
         }
     }
-    val applied = requests.filter { it.state == Outcome.APPLIED }.map { it.key.operation }
-    var refreshed by remember(state.binding) { mutableStateOf(applied) }
-    LaunchedEffect(applied, state.busy, state.online) {
-        if (!state.busy && state.online) {
-            if (applied.any { it !in refreshed }) refresh()
-            refreshed = applied
+    LaunchedEffect(read, read?.ready, read?.sending) {
+        if (read == null) return@LaunchedEffect
+        fun active() = selected === read && state.online && state.deliveryTask == read.task
+        while (active() && !read.expired && read.hold == null) {
+            if (read.sending) {
+                if (!state.busy && read.ready?.submitted == true) {
+                    selected = null
+                    return@LaunchedEffect
+                }
+                if (!state.busy) break
+            } else if (read.pending && !state.busy) {
+                if (!state.readDelivery(read, ::active)) break
+            } else if (read.ready?.let { !state.matchesDelivery(it) } == true) break
+            delay(read.nextWakeMs())
         }
+        read.stop(read.hold ?: DeliveryHold.STALE)
     }
 
-    val shown = review
-    val value = shown?.value
-    val action = value?.confirmation(feature)
+    val shown = read?.ready?.takeIf { read.task == task && !read.sending && !read.expired && state.matchesDelivery(it) }
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(16.dp),
@@ -63,31 +97,33 @@ internal fun DeliveryScreen(state: CompanionState) {
     ) {
         item {
             Panel("GitHub delivery") {
-                Caption("Only accepted, verified work from a separate workspace can be sent. The Mac checks GitHub using its current account.")
-                if (CompanionFeature.MERGE in features) {
-                    Caption("Phone merge requires exactly WRITE access on GitHub. Accounts with MAINTAIN or ADMIN cannot merge from the phone.")
-                }
-                if (!state.online && !state.busy) Text("Reconnect to the Mac to check this task.")
+                Caption("The Mac checks the accepted task and GitHub destination. Each change needs your approval.")
                 features.forEach { choice ->
-                    OutlinedButton(enabled = state.online && !state.busy, onClick = {
-                        if (choice != feature) {
-                            feature = choice
-                            review = null
-                        }
-                        refresh()
-                    }) {
+                    OutlinedButton(
+                        enabled = state.online && !state.busy && read?.sending != true &&
+                            !(read?.pending == true && read.feature == choice),
+                        modifier = Modifier.heightIn(min = 48.dp),
+                        onClick = {
+                            if (selected === read && state.online && !state.busy && read?.sending != true &&
+                                state.deliveryTask == task) selected = DeliveryRead(choice, task)
+                        },
+                    ) {
                         Text(if (choice == CompanionFeature.PUBLISH) "Check publication" else "Check merge")
                     }
                 }
-                if (state.busy) Caption("Waiting for the Mac…")
-                else if (attempted && shown == null && state.online && requests.none { it.unresolved }) {
-                    Caption("No current preview. Check acceptance, repository access, saved files and checks on the Mac. Then check again.")
+                when {
+                    !state.online -> Caption("Reconnect to the Mac and check again.")
+                    read?.hold != null -> read.hold?.let { Caption(it.message) }
+                    read?.sending == true -> Caption("Checking the request with the Mac…")
+                    read?.pending == true -> Caption(if (read.feature == CompanionFeature.MERGE)
+                        "Checking merge on the Mac…" else "Checking publication on the Mac…")
                 }
             }
         }
         items(requests, key = { "request/" + it.key.operation }) { request ->
             Panel(request.key.feature.label) {
-                Text(request.label())
+                Text(if (request.state == Outcome.APPLIED) "The Mac confirmed this change. Check again for the next step."
+                    else request.label())
                 Caption(request.key.operation)
                 if (request.unresolved) {
                     Caption("Use Check outcome in Mobile access on the Mac. Do not repeat this request.")
@@ -96,49 +132,49 @@ internal fun DeliveryScreen(state: CompanionState) {
                 }
             }
         }
-        if (value != null) {
+        if (read != null && shown != null) {
+            val value = shown.value
             item { DeliverySummary(value) }
-            items(value.changes, key = { "file/" + it.path }) { change ->
-                Panel(change.path) {
-                    FileText("Before", change.before)
-                    FileText("After", change.after)
-                }
-            }
+            inventory(value)
             item {
                 Panel("Next step") {
-                    when {
-                        value.pull?.state == PullState.MERGED -> Text("GitHub reports this pull request was merged.")
-                        value.pull?.state == PullState.CLOSED -> Text("This pull request is closed.")
-                        value.base != value.currentBase -> Text("The target changed. Review a new result on the Mac.")
-                        !value.available -> Text("The delivery record is missing, changed or unresolved. Check Mobile access on the Mac.")
-                        value.step.feature != feature -> Text("This step needs ${value.step.feature.label}. Check that permission separately.")
-                        action == null -> Text("Check GitHub account access, checks, reviews and branch rules, then refresh.")
-                        else -> {
-                            Text(value.step.effect)
-                            Button(enabled = state.canWrite, onClick = { confirm = true }) { Text(value.step.action) }
-                        }
-                    }
+                    Text(value.action.effect)
+                    Button(enabled = state.canWrite, onClick = {
+                        if (selected === read && state.canWrite && state.matchesDelivery(shown) &&
+                            read.approval(shown) != null) confirm = true
+                    }) { Text(value.action.label) }
                 }
             }
         }
     }
-    if (confirm && shown != null && value != null && action != null) {
+    if (confirm && read != null && shown != null) {
+        val value = shown.value
         AlertDialog(
             onDismissRequest = { confirm = false },
-            title = { Text("${value.step.action}?") },
+            title = { Text("${value.action.label}?") },
             text = {
-                Text("${value.repo} · @${value.account}\n${value.branch} → ${value.target}\n" +
-                    "${value.head.ifEmpty { value.base }}\n${value.step.effect}")
+                Text(buildString {
+                    appendLine(value.action.effect)
+                    appendLine("${value.repository} · ${value.visibility} · @${value.account}")
+                    appendLine("${value.branch} → ${value.target}")
+                    appendLine(value.head)
+                    value.pullUrl?.let { appendLine(it) }
+                    if (value.action == DeliveryAction.OPEN) {
+                        appendLine(value.title)
+                        append(value.body.ifEmpty { "Empty pull request body" })
+                    }
+                }, modifier = Modifier.verticalScroll(rememberScrollState()))
             },
             dismissButton = { TextButton(onClick = { confirm = false }) { Text("Cancel") } },
             confirmButton = {
                 Button(enabled = state.canWrite, onClick = {
-                    confirm = false
-                    if (state.submit<DeliveryRequest>(shown, action)) {
-                        review = null
-                        attempted = false
+                    if (confirm && selected === read) {
+                        confirm = false
+                        read.submit(state, shown) {
+                            selected === read && state.deliveryTask == task && (read.ready === shown || read.expired)
+                        }
                     }
-                }) { Text(value.step.action) }
+                }) { Text(value.action.label) }
             },
         )
     }
@@ -146,26 +182,53 @@ internal fun DeliveryScreen(state: CompanionState) {
 
 @Composable
 private fun DeliverySummary(value: DeliveryReview) {
-    Panel(value.repo) {
+    Panel(value.action.label) {
+        Text("${value.repository} · ${value.visibility}")
         Text("GitHub account · @${value.account}")
         Text("${value.branch} → ${value.target}")
-        Caption("Accepted snapshot · ${value.snapshot}\n${value.hash}")
-        value.reviews.forEach { Caption(it) }
-        Text("${value.checks.size} required Mac checks passed")
-        value.checks.forEach { Caption("Passed · $it") }
-        Caption("Base · ${value.base}\nCurrent target · ${value.currentBase}")
-        Text(if (value.head.isEmpty() || value.head == value.base) "Proposed commit" else "One published commit")
+        Caption("Task head · ${value.head}")
+        Caption("Remote task head · ${value.remoteHead ?: "No published branch"}")
+        Caption("Base · ${value.base}\nTarget head · ${value.targetHead}")
+        Caption("Attempt · ${value.attempt}\nSnapshot · ${value.snapshot}\nCandidate · ${value.candidate}")
+        value.pullUrl?.let { Text(it) }
+        value.method?.let { Text("Merge method · $it") }
+        Section("Pull request title")
         Text(value.title)
-        if (value.head.isNotEmpty()) Caption("Branch head · ${value.head}")
-        Caption("File tree · ${value.tree}")
-        value.pull?.let { pull ->
-            Text(pull.url)
-            Text("Pull request · ${pull.state.name.lowercase()}")
-            Text(if (pull.green) "GitHub checks passed" else "GitHub checks have not all passed")
-            Text(if (pull.approved) "Review approved" else "Approval not confirmed")
-            Text("Conflicts · ${pull.conflicts.name.lowercase()}")
+        Section("Pull request body")
+        if (value.body.isEmpty()) Caption("Empty body") else Text(value.body)
+        Section("Reviews")
+        value.reviews.forEach { Caption(it) }
+        Section("Checks")
+        value.checks.forEach { Caption(it) }
+    }
+}
+
+private fun LazyListScope.inventory(value: DeliveryReview) {
+    item { Section("Effective changes · ${value.changes.size} files") }
+    files("effective", value.changes, value.bodies)
+    val series = when (value.action) {
+        DeliveryAction.OPEN, DeliveryAction.MERGE -> "Published commits"
+        DeliveryAction.PUSH, DeliveryAction.UPDATE -> "Outgoing commits"
+    }
+    item { Section("$series · oldest first") }
+    value.commits.forEachIndexed { index, entry ->
+        item(key = entry.commit) {
+            Panel("Commit ${index + 1} of ${value.commits.size}") {
+                Text(entry.subject)
+                Caption(entry.commit)
+                Caption("Parent · ${entry.parent}")
+            }
         }
-        Caption("All ${value.changes.size} changed files follow. Compare each full file before confirming.")
+        files(entry.commit, entry.files, value.bodies)
+    }
+}
+
+private fun LazyListScope.files(group: String, changes: List<DeliveryChange>, bodies: List<String>) {
+    items(changes, key = { "$group/${it.path}" }) { change ->
+        Panel(change.path) {
+            FileText("Before", change.before?.let { bodies[it] })
+            FileText("After", change.after?.let { bodies[it] })
+        }
     }
 }
 

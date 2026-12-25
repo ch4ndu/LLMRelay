@@ -94,9 +94,10 @@ pub(super) fn handle(call: &Call<'_>, request: Request) -> Result<Value> {
         (Schedule, None, Request::Schedules { offset }) => {
             call.read(|db, _, _| schedules(db, call.project, offset))
         }
-        (Draft | Start, Some(task), Request::Inspect {}) => {
+        (Draft, Some(task), Request::Inspect {}) => {
             call.read(|db, _, version| inspect(db, call, task, version))
         }
+        (Start, Some(task), Request::Inspect {}) => inspect_start(call, task),
         (Draft, None, Request::Create { template }) => {
             let command = HumanCommand::CreateDraftFromRecipe {
                 operation_id: call.write()?.id.clone(),
@@ -118,11 +119,7 @@ pub(super) fn handle(call: &Call<'_>, request: Request) -> Result<Value> {
                 expected_version: intent.version,
             };
             call.command(command, |tx| {
-                let preview = inspect(tx, call, task, intent.version)?;
-                ensure!(
-                    preview["scope"].as_str() == Some(scope.as_str()),
-                    Failure::Replaced
-                );
+                ensure!(start_text_visible(tx, task)?, Failure::Replaced);
                 Ok(Marker::Start {
                     scope_hash: scope.clone(),
                 })
@@ -230,6 +227,32 @@ fn safe_title(value: &str) -> bool {
 
 fn safe_description(value: &str) -> bool {
     value.is_empty() || (summary::text(value) && !summary::private(value))
+}
+
+fn visible_criteria(raw: Option<String>) -> Result<Option<Vec<String>>> {
+    Ok(raw
+        .map(|raw| serde_json::from_str::<Vec<String>>(&raw))
+        .transpose()?
+        .filter(|items| items.len() <= 32 && items.iter().all(|s| safe_description(s))))
+}
+
+// A matching host scope alone does not prove the phone could display the request.
+fn start_text_visible(db: &Connection, task: &str) -> Result<bool> {
+    let text: Option<(String, String, String)> = db
+        .query_row(
+            "SELECT title,description,acceptance_criteria_json FROM tasks WHERE id=?1
+           AND length(CAST(title AS BLOB))<=512 AND length(CAST(description AS BLOB))<=8192
+           AND length(CAST(acceptance_criteria_json AS BLOB))<=65536",
+            [task],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+    let Some((title, description, criteria)) = text else {
+        return Ok(false);
+    };
+    Ok(safe_title(&title)
+        && safe_description(&description)
+        && visible_criteria(Some(criteria))?.is_some())
 }
 
 fn present(mut value: Value) -> Value {
@@ -458,6 +481,33 @@ fn schedules(db: &Connection, project: &str, offset: u32) -> Result<Value> {
     Ok(json!({"capacity":capacity(db,project)?,"schedules":items,"more":more}))
 }
 
+fn inspect_start(call: &Call<'_>, task: &str) -> Result<Value> {
+    ensure!(call.intent.is_none(), Failure::Invalid);
+    let (versions, preview) = {
+        let reader = call.app.store.independent_reader()?;
+        let mut db = reader.lock()?;
+        let tx = db.transaction()?;
+        let versions = super::companion::check_target(
+            &tx,
+            call.scope,
+            call.project,
+            call.target,
+            call.feature,
+        )?;
+        (versions, inspect(&tx, call, task, versions.1)?)
+    };
+    call.read(|db, project_version, version| {
+        ensure!(versions == (project_version, version), Failure::Replaced);
+        if preview.get("scope").is_some() {
+            ensure!(
+                call.app.dispatch_enabled() && !workflow::start::restore_held(db)?,
+                Failure::Blocked
+            );
+        }
+        Ok(preview)
+    })
+}
+
 fn inspect(db: &Connection, call: &Call<'_>, task: &str, version: i64) -> Result<Value> {
     let mut statement = db.prepare(
         "SELECT CASE WHEN length(CAST(t.title AS BLOB))<=512 THEN t.title ELSE 'Title hidden' END,
@@ -502,15 +552,9 @@ fn inspect(db: &Connection, call: &Call<'_>, task: &str, version: i64) -> Result
         && (lifecycle == "backlog" || (call.feature == Feature::Start && lifecycle == "ready"));
     let visible =
         unstarted && safe_title(&title) && description.as_deref().is_some_and(safe_description);
-    let criteria = row
-        .get::<_, Option<String>>(14)?
-        .filter(|_| visible)
-        .map(|raw| serde_json::from_str::<Vec<String>>(&raw))
-        .transpose()?
-        .filter(|items| items.len() <= 32 && items.iter().all(|s| safe_description(s)));
+    let criteria = visible_criteria(row.get::<_, Option<String>>(14)?.filter(|_| visible))?;
     let editable = call.feature == Feature::Draft && visible && !workflow::start::restore_held(db)?;
-    let scope = if call.feature == Feature::Start
-        && visible
+    let review = if call.feature == Feature::Start
         && config.is_some()
         && criteria.is_some()
         && team.len() == (if family == "trip" { 6 } else { 1 })
@@ -521,20 +565,25 @@ fn inspect(db: &Connection, call: &Call<'_>, task: &str, version: i64) -> Result
             task,
             &call.app.store.compatibility_bundles,
         )? {
-        Some(workflow::task_access::start_scope_hash(
-            db,
-            task,
-            version.checked_add(1).context(Failure::Blocked)?,
-        )?)
+        match workflow::delegation::review_start(db, task, version) {
+            Ok(review) => Some(review).filter(workflow::mobile::visible_start),
+            Err(error) => match error.downcast_ref::<rusqlite::Error>() {
+                None | Some(rusqlite::Error::QueryReturnedNoRows) => None,
+                Some(_) => return Err(error),
+            },
+        }
     } else {
         None
     };
+    let review = review.as_ref();
     Ok(present(
         json!({"capacity":capacity(db,call.project)?,"title":summary::title(title),
         "description":description.filter(|_| visible),"editable":editable,"lifecycle":summary::title(lifecycle),
         "family":family,"team":team,"configuration":config,"parallel":row.get::<_,bool>(7)?,
         "pending":row.get::<_,bool>(9)?,"criteria":row.get::<_,i64>(10)?,"finish":criteria,
         "number":row.get::<_,Option<i64>>(11)?,"recipe":row.get::<_,Option<String>>(12)?.map(summary::title),
-        "checks":row.get::<_,i64>(13)?,"isolated":isolated,"scope":scope}),
+        "checks":row.get::<_,i64>(13)?,"isolated":isolated,
+        "scope":review.map(|r| &r.scope),"startingBranch":review.map(|r| &r.starting_branch),
+        "startingCommit":review.map(|r| &r.starting_commit),"taskBranch":review.map(|r| &r.task_branch)}),
     ))
 }

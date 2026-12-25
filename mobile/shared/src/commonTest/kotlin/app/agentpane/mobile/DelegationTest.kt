@@ -130,6 +130,23 @@ class DelegationTest {
     }
 
     @Test
+    fun queueNeedsTheReviewedBranchesAndCommitAndOnlyEchoesScope() {
+        val token = "a".repeat(64)
+        fun preview(commit: String?) = WorkPreview(
+            WorkCapacity("Sample", true, 0, 2, false, false), "Request", "Description", false,
+            "backlog", WorkFamily.SINGLE, listOf(WorkAgent("Writer", "codex", "sample", "medium")),
+            1, false, false, 1, listOf("Check"), null, null, 0, true, token,
+            "release/2", commit, "agentpane/task-" + "b".repeat(20),
+        )
+        assertFailsWith<IllegalArgumentException> { preview(null) }
+        assertFailsWith<IllegalArgumentException> { preview("abc") }
+        val review = preview("c".repeat(40))
+        val body = companionBody<WorkRequest>(CompanionFeature.START, WorkRequest.Start(checkNotNull(review.scope)))
+        assertEquals(setOf("kind", "scope"), body.payload.keys)
+        assertEquals(JsonPrimitive(token), body.payload["scope"])
+    }
+
+    @Test
     fun schedulesSendWholeUtcSecondsAndNeverExecutionAuthority() {
         val anchor = checkNotNull(scheduleAnchor("2027-01-01T00:00:00Z"))
         assertEquals(1798761600000L, anchor)

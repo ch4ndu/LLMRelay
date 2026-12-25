@@ -1,6 +1,5 @@
 use super::*;
 use crate::snapshot::comparison::{read, View};
-use crate::workflow::progression::PROJECTED_CANDIDATE;
 
 #[derive(Serialize, PartialEq)]
 pub(super) struct Publication {
@@ -11,6 +10,8 @@ pub(super) struct Publication {
     baseline: String,
     base_hash: Option<String>,
     prior_binding: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    local_freeze: Option<String>,
     pub active: bool,
 }
 
@@ -26,37 +27,70 @@ fn current(db: &Connection, task: &str, prior: &str) -> Result<Option<Publicatio
         prior.is_empty() || uuid::Uuid::parse_str(prior).is_ok(),
         Failure::Invalid
     );
-    let sql = format!(
-        "WITH source AS (
-            SELECT a.*,COALESCE(b.family,'trip') family,({PROJECTED_CANDIDATE}) projected
+    // TRIP may copy a sealed candidate into a different accepted snapshot.
+    // Single agent accepts the candidate itself. Neither changes the original base.
+    let sql = "WITH source AS (
+            SELECT a.*,COALESCE(b.family,'trip') family
             FROM attempts a LEFT JOIN workflow_run_bindings b ON b.attempt_id=a.id
             WHERE a.task_id=?1 ORDER BY a.created_at DESC,a.rowid DESC LIMIT 1
          )
-         SELECT a.id,CASE WHEN a.family='single_agent' THEN r.id ELSE json_extract(a.projected,'$.freeze_id') END,
+         SELECT a.id,CASE WHEN a.family='single_agent' THEN r.id ELSE f.id END,
             s.id,s.manifest_hash,COALESCE(json_extract(w.policy_json,'$.baseline_snapshot_id'),a.base_revision),
-            a.candidate_hash IS NOT NULL,
+            a.candidate_hash IS NOT NULL AND a.status!='needs_recovery'
+              AND (a.family!='single_agent' OR r.state!='review_changes_requested')
+              AND NOT EXISTS(SELECT 1 FROM recovery_records WHERE state='attention_required'
+                AND (attempt_id=a.id OR id='database-restore-hold')),
             (SELECT base.manifest_hash FROM snapshots base JOIN attempts owner ON owner.id=base.attempt_id
                 WHERE base.id=json_extract(w.policy_json,'$.baseline_snapshot_id') AND owner.task_id=?1
                   AND base.kind='baseline' AND base.complete=1),
-            (SELECT json_array(i.id,i.operation_id,i.new_attempt_id,p.id,b.manifest_hash)
+            COALESCE(
+              (SELECT json_array(cur.freeze_id,cur.parent,prev.freeze_id,prev.attempt_id,b.manifest_hash)
+               FROM local_review_rounds cur
+               JOIN local_review_rounds prev ON prev.commit_oid=cur.parent AND prev.changed=1
+               JOIN task_branch_owners owner ON owner.attempt_id=prev.attempt_id AND owner.task_id=?1
+               JOIN freeze_intents pf ON pf.id=prev.freeze_id AND pf.attempt_id=prev.attempt_id
+                 AND pf.kind='candidate' AND pf.state='complete' AND pf.result_snapshot_id=prev.snapshot_id
+               JOIN snapshots b ON b.id=prev.snapshot_id AND b.attempt_id=prev.attempt_id AND b.complete=1
+                 AND b.workspace_id=owner.workspace_id AND b.kind='candidate' AND b.manifest_hash=prev.candidate_hash
+                 AND b.workspace_hash=b.manifest_hash AND b.candidate_head=prev.commit_oid AND b.snapshot_base=b.candidate_head
+               WHERE cur.attempt_id=a.id AND cur.snapshot_id=c.id AND cur.candidate_hash=c.manifest_hash
+                 AND cur.commit_oid=c.candidate_head AND cur.changed=1 AND prev.rowid<cur.rowid AND b.id=?2
+               ORDER BY prev.rowid DESC LIMIT 1),
+              (SELECT json_array(i.id,i.operation_id,i.new_attempt_id,p.id,b.manifest_hash)
                 FROM snapshots b JOIN attempts p ON p.id=b.attempt_id AND p.task_id=?1
                 JOIN rework_intents i ON i.snapshot_id=b.id AND i.parent_attempt_id=p.id
                 JOIN attempts child ON child.id=i.new_attempt_id AND child.task_id=?1
                 WHERE b.id=?2 AND b.complete=1 AND b.manifest_hash=p.candidate_hash
-                  AND p.status='reworked' AND i.state='completed' ORDER BY i.rowid DESC LIMIT 1)
-         FROM source a JOIN workspaces w ON w.attempt_id=a.id
+                  AND p.status='reworked' AND i.state='completed' ORDER BY i.rowid DESC LIMIT 1)),
+            CASE WHEN a.family='single_agent' AND EXISTS(
+                SELECT 1 FROM task_branch_owners WHERE attempt_id=a.id) THEN f.id END
+         FROM source a JOIN workspaces w ON w.attempt_id=a.id AND w.base_revision=a.base_revision
+         JOIN freeze_intents f ON f.rowid=(SELECT rowid FROM freeze_intents
+            WHERE attempt_id=a.id AND kind='candidate' AND state='complete' ORDER BY rowid DESC LIMIT 1)
+         JOIN snapshots c ON c.id=f.result_snapshot_id AND c.attempt_id=a.id AND c.workspace_id=w.id
+            AND c.kind='candidate' AND c.complete=1 AND c.workspace_hash=c.manifest_hash
+            AND c.original_base=a.base_revision AND c.snapshot_base=c.candidate_head
          LEFT JOIN workflow_result_bindings r ON r.id=(SELECT id FROM workflow_result_bindings
             WHERE attempt_id=a.id ORDER BY created_at DESC,rowid DESC LIMIT 1)
-         JOIN snapshots s ON s.attempt_id=a.id AND s.workspace_id=w.id AND s.complete=1 AND
-            s.id=CASE WHEN a.family='single_agent' THEN r.snapshot_id
-             ELSE COALESCE(a.accepted_snapshot_id,json_extract(a.projected,'$.snapshot_id')) END
+         JOIN snapshots s ON s.attempt_id=a.id AND s.workspace_id=w.id AND s.complete=1
+            AND s.id=COALESCE(a.accepted_snapshot_id,c.id) AND s.manifest_hash=c.manifest_hash
+            AND s.original_base=c.original_base AND s.candidate_head=c.candidate_head
+            AND s.snapshot_base=c.snapshot_base AND s.workspace_hash=s.manifest_hash
          WHERE (a.candidate_hash IS NULL OR a.candidate_hash=s.manifest_hash)
          AND ((a.family='single_agent' AND r.state NOT IN ('superseded','changes_requested')
-            AND r.candidate_hash=s.manifest_hash AND a.candidate_hash=r.candidate_hash)
-            OR (a.family='trip' AND json_extract(a.projected,'$.freeze_id') IS NOT NULL
-                AND json_extract(a.projected,'$.manifest_hash')=s.manifest_hash))");
+            AND r.snapshot_id=c.id AND s.id=c.id AND r.role_generation_id=f.source_role_generation_id
+            AND r.candidate_hash=s.manifest_hash AND a.candidate_hash=r.candidate_hash
+            AND (r.state='accepted')=(a.accepted_snapshot_id IS NOT NULL))
+            OR (a.family='trip' AND (a.accepted_snapshot_id IS NULL OR
+                (s.kind='accepted' AND s.manifest_hash=a.candidate_hash))))
+         AND (NOT EXISTS(SELECT 1 FROM task_branch_owners WHERE attempt_id=a.id)
+            OR EXISTS(SELECT 1 FROM sealed_local_candidates sealed
+              JOIN local_review_rounds round ON round.freeze_id=f.id AND round.attempt_id=sealed.attempt_id
+                AND round.snapshot_id=sealed.snapshot_id AND round.candidate_hash=sealed.candidate_hash
+                AND round.commit_oid=c.candidate_head
+              WHERE sealed.attempt_id=a.id AND sealed.snapshot_id=c.id AND sealed.candidate_hash=c.manifest_hash))";
     let result = db
-        .query_row(&sql, [task, prior], |row| {
+        .query_row(sql, [task, prior], |row| {
             Ok(Publication {
                 attempt: row.get(0)?,
                 publication: row.get(1)?,
@@ -66,6 +100,7 @@ fn current(db: &Connection, task: &str, prior: &str) -> Result<Option<Publicatio
                 active: row.get(5)?,
                 base_hash: row.get(6)?,
                 prior_binding: row.get(7)?,
+                local_freeze: row.get(8)?,
             })
         })
         .optional()?;
@@ -87,7 +122,7 @@ fn compare(
         View::Comparison
     } else {
         ensure!(
-            source.active && summary::id(prior) && !prior.contains(['/', '\\']),
+            summary::id(prior) && !prior.contains(['/', '\\']),
             Failure::Invalid
         );
         View::SinceReview(prior.into())

@@ -1,5 +1,6 @@
 use crate::domain::{HumanCommand, OperationResult, WorkspaceMode};
-use anyhow::Result;
+use crate::workspace::{branch, reservation};
+use anyhow::{Context, Result};
 use rusqlite::Connection;
 
 // Recipe outcomes have null detail on desktop. Only companion receipts need a marker.
@@ -33,7 +34,6 @@ pub(crate) fn can_request_start(
     {
         return Ok(false);
     }
-    // Preview stored evidence only. StartTask still owns live preparation and launch gates.
     let ready = || -> Result<bool> {
         super::start::require_available(db, task)?;
         super::validate_ready_scope(db, task)?;
@@ -57,4 +57,47 @@ pub(crate) fn can_request_start(
         Err(error) if error.is::<rusqlite::Error>() => Err(error),
         Err(_) => Ok(false),
     }
+}
+
+pub(crate) struct StartReview {
+    pub(crate) scope: String,
+    pub(crate) starting_branch: String,
+    pub(crate) starting_commit: String,
+    pub(crate) task_branch: String,
+}
+
+impl StartReview {
+    pub(super) fn bind(
+        db: &Connection,
+        task: &str,
+        queue: &reservation::QueueReview,
+        access: &super::task_access::Scope,
+    ) -> Result<Self> {
+        let starting_branch = queue
+            .plain_branch()
+            .filter(|name| branch::valid(name))
+            .context("Review workspace setup before queuing this task.")?;
+        let task_branch = branch::task_name(task);
+        // Confirmation requires this exact tip. Dispatch may use a descendant.
+        let scope = crate::store::json_hash(&(
+            "reviewed_start_v1",
+            super::task_access::reviewed_start_hash(db, task, access)?,
+            starting_branch,
+            &queue.base,
+            &task_branch,
+        ))?;
+        Ok(Self {
+            scope,
+            starting_branch: starting_branch.into(),
+            starting_commit: queue.base.clone(),
+            task_branch,
+        })
+    }
+}
+
+pub(crate) fn review_start(db: &Connection, task: &str, version: i64) -> Result<StartReview> {
+    let queue = reservation::prepare_reviewed_start(db, task)?;
+    let next = version.checked_add(1).context("Task version overflow")?;
+    let access = super::task_access::Scope::reviewed(db, task, next, true, Some(&queue))?;
+    StartReview::bind(db, task, &queue, &access)
 }

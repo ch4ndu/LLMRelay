@@ -141,11 +141,23 @@ internal class WorkPreview(
     val checks: Int,
     val isolated: Boolean,
     val scope: String?,
+    val startingBranch: String? = null,
+    val startingCommit: String? = null,
+    val taskBranch: String? = null,
 ) {
     init {
         require(!editable || (description != null && lifecycle == "backlog"))
-        require(scope == null || (scope.isNotBlank() && isolated && !pending && description != null &&
-            configuration != null && team.isNotEmpty() && finish?.size == criteria && lifecycle in setOf("ready", "backlog")))
+        if (scope == null) {
+            require(startingBranch == null && startingCommit == null && taskBranch == null)
+        } else {
+            require(scope.matches(Regex("[0-9a-f]{64}")) && isolated && !pending && !editable && description != null &&
+                configuration != null && team.size == (if (family == WorkFamily.TRIP) 6 else 1) &&
+                finish?.size == criteria && lifecycle in setOf("ready", "backlog"))
+            require(!startingBranch.isNullOrBlank() && startingBranch.length <= 255 &&
+                startingBranch.all { it.isLetterOrDigit() || it in "-._/" })
+            require(startingCommit != null && startingCommit.matches(Regex("[0-9a-f]{40}([0-9a-f]{24})?")))
+            require(taskBranch != null && taskBranch.matches(Regex("agentpane/task-[0-9a-f]{20}")))
+        }
     }
 }
 

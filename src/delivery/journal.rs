@@ -145,9 +145,12 @@ pub(super) fn entries(paths: &InstancePaths) -> Result<Vec<Record>> {
     }
     records.sort_by_key(|r| r.sequence);
     let mut latest = std::collections::HashMap::new();
+    let mut operations = std::collections::HashSet::new();
     for (i, r) in records.iter().enumerate() {
         ensure!(
-            r.sequence == i as u64 && latest.insert(&r.target.task_id, &r.id) == r.prior.as_ref(),
+            r.sequence == i as u64
+                && operations.insert(r.id.to_ascii_lowercase())
+                && latest.insert(&r.target.task_id, &r.id) == r.prior.as_ref(),
             "Publication history is incomplete. Keep the original instance."
         );
     }
@@ -155,6 +158,32 @@ pub(super) fn entries(paths: &InstancePaths) -> Result<Vec<Record>> {
 }
 
 impl Record {
+    // A restored database may precede several durable journal writes.
+    pub fn can_advance_to(&self, next: &Self) -> bool {
+        match (
+            self.action.as_str(),
+            self.state.as_str(),
+            next.state.as_str(),
+        ) {
+            ("create" | "update", "interrupted", "interrupted" | "failed")
+            | ("create", "interrupted" | "failed", "pushing" | "pushed" | "creating" | "open")
+            | ("create", "pushing", "failed" | "pushed" | "creating" | "open")
+            | ("create" | "open", "creating", "creating" | "pushed" | "open")
+            | ("create", "pushed", "creating" | "open")
+            | ("update", "interrupted" | "failed", "updating" | "open")
+            | ("update", "updating", "failed" | "open")
+            | ("merge", "merging", "queued" | "failed" | "open" | "merged")
+            | ("merge", "failed", "open")
+            | ("rework", "interrupted", "failed" | "rework") => true,
+            // After a successful hook the initial pre-push checkpoint and
+            // a later rejected push can both be stored as failed.
+            ("create" | "update", "failed", "failed") | ("create", "pushed", "pushed") => {
+                next.progress.len() >= self.progress.len() + 2
+            }
+            _ => false,
+        }
+    }
+
     pub fn pending(&self) -> bool {
         matches!(
             self.state.as_str(),
@@ -162,6 +191,8 @@ impl Record {
         )
     }
     pub fn persist(&mut self, paths: &InstancePaths, state: &str, reason: &str) -> Result<()> {
+        // A failed first save is already a persistence attempt, even before directory creation.
+        self.state = state.into();
         let dir = paths.root.join("pull-requests");
         if !dir.try_exists()? {
             directory(&dir)?
@@ -174,7 +205,6 @@ impl Record {
             self.instance == key && operation(&self.id),
             "Publication storage changed."
         );
-        self.state = state.into();
         self.reason = reason.into();
         self.progress.push(reason.into());
         ensure!(

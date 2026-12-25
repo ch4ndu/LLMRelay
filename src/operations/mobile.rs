@@ -7,6 +7,22 @@ use anyhow::{ensure, Result};
 use serde_json::Value;
 
 impl Application {
+    pub(crate) fn require_delivery_available(&self, task: &str) -> Result<()> {
+        let pending = self.store.lock()?.query_row(
+            "SELECT EXISTS(SELECT 1 FROM operation_receipts WHERE operation_kind=?1
+             AND json_extract(result_json,'$.detail.mobile.key.feature') IN ('publish','merge')
+             AND json_extract(result_json,'$.detail.mobile.key.target.task')=?2
+             AND json_extract(result_json,'$.state') IN ('mobile_pending','mobile_uncertain'))",
+            rusqlite::params![crate::mobile::receipts::KIND, task],
+            |row| row.get::<_, bool>(0),
+        )?;
+        ensure!(
+            !pending,
+            "Check outcome in Mobile access for this task first."
+        );
+        Ok(())
+    }
+
     pub(crate) fn cancel_switched_mobile_guidance(&self, intent: &str) -> Result<()> {
         // The replacement is already reserved. Admission rejects both an open
         // switch and a newer generation, including between this write and transfer.

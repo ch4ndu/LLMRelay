@@ -15,6 +15,11 @@ pub(super) struct Scope {
     single: bool,
 }
 
+enum WorkspaceSource<'a> {
+    Review(Option<&'a crate::workspace::reservation::QueueReview>),
+    PendingStart,
+}
+
 impl Scope {
     fn load(db: &Connection, task: &str, ready_version: i64) -> Result<Self> {
         Self::reviewed(db, task, ready_version, false, None)
@@ -26,6 +31,22 @@ impl Scope {
         ready_version: i64,
         manual_start: bool,
         queued: Option<&crate::workspace::reservation::QueueReview>,
+    ) -> Result<Self> {
+        Self::build(
+            db,
+            task,
+            ready_version,
+            manual_start,
+            WorkspaceSource::Review(queued),
+        )
+    }
+
+    fn build(
+        db: &Connection,
+        task: &str,
+        ready_version: i64,
+        manual_start: bool,
+        source: WorkspaceSource<'_>,
     ) -> Result<Self> {
         // Exclude mutable progress and queue metadata. Changes to the request,
         // checked team, verification commands or source checkout invalidate access.
@@ -90,11 +111,17 @@ impl Scope {
             },
             task,
         )?;
-        let (workspace, inspected_base) = match queued {
-            Some(review) => (review.scope()?, Some(review.base.clone())),
-            None => crate::workspace::reservation::scope(db, task)?,
+        let (workspace, inspected_base) = match source {
+            WorkspaceSource::Review(Some(review)) => (review.scope()?, Some(review.base.clone())),
+            WorkspaceSource::Review(None) | WorkspaceSource::PendingStart => {
+                crate::workspace::reservation::scope(db, task)?
+            }
         };
-        if crate::delivery::dependencies::required(db, task)? {
+        // Pending Start compares stored inputs. The scheduler checks the live branch
+        // and dependency evidence together so drift holds only this task.
+        if matches!(source, WorkspaceSource::Review(_))
+            && crate::delivery::dependencies::required(db, task)?
+        {
             let root:String=db.query_row("SELECT repository_path FROM projects p JOIN tasks t ON t.project_id=p.id WHERE t.id=?1",
                 [task],|r|r.get(0))?;
             let repo = crate::workspace::inspect_for_registration(std::path::Path::new(&root))?;
@@ -187,11 +214,11 @@ impl Scope {
 }
 
 pub(crate) fn start_scope_hash(db: &Connection, task: &str, version: i64) -> Result<String> {
-    let scope = Scope::reviewed(db, task, version, true, None)?;
-    reviewed_start_hash(db, task, scope)
+    let scope = Scope::build(db, task, version, true, WorkspaceSource::PendingStart)?;
+    reviewed_start_hash(db, task, &scope)
 }
 
-pub(super) fn reviewed_start_hash(db: &Connection, task: &str, scope: Scope) -> Result<String> {
+pub(super) fn reviewed_start_hash(db: &Connection, task: &str, scope: &Scope) -> Result<String> {
     let reviewed: String = db.query_row(
         "SELECT json_array(t.knowledge_selection_json,
              (SELECT json_group_array(json_array(depends_on_task_id,integration_commit,
@@ -201,7 +228,7 @@ pub(super) fn reviewed_start_hash(db: &Connection, task: &str, scope: Scope) -> 
         [task],
         |row| row.get(0),
     )?;
-    json_hash(&("start_task", scope.hash, reviewed))
+    json_hash(&("start_task", &scope.hash, reviewed))
 }
 
 pub(super) fn projection(

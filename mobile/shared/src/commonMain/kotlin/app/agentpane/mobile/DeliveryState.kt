@@ -1,98 +1,141 @@
 package app.agentpane.mobile
 
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import app.agentpane.delivery.DeliveryAction
+import app.agentpane.delivery.DeliveryReview
+import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.Duration.Companion.seconds
+import kotlin.time.TimeMark
+import kotlin.time.TimeSource
+import kotlin.uuid.Uuid
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.decodeFromJsonElement
+import kotlinx.serialization.json.encodeToJsonElement
 
 @Serializable
 internal sealed interface DeliveryRequest {
-    @Serializable @SerialName("preview")
-    data object Preview : DeliveryRequest
+    @Serializable @SerialName("review")
+    class Review(val id: String) : DeliveryRequest
 
-    @Serializable @SerialName("confirm")
-    data class Confirm(val step: DeliveryStep, val source: String, val proof: String) : DeliveryRequest
+    @Serializable @SerialName("poll")
+    class Poll(val id: String) : DeliveryRequest
+
+    @Serializable @SerialName("approve")
+    class Approve(val id: String, val action: DeliveryAction, val proof: String) : DeliveryRequest
 }
 
 @Serializable
-internal enum class DeliveryStep(val feature: CompanionFeature, val action: String, val effect: String) {
-    @SerialName("branch")
-    BRANCH(CompanionFeature.PUBLISH, "Create branch", "Create the task branch at the base commit. No files will change yet."),
-    @SerialName("commit")
-    COMMIT(CompanionFeature.PUBLISH, "Publish commit", "Send the files shown below to GitHub as one commit on the task branch."),
-    @SerialName("pull")
-    PULL(CompanionFeature.PUBLISH, "Open pull request", "Ask to merge the task branch into the target. This leaves both branches unchanged."),
-    @SerialName("merge")
-    MERGE(CompanionFeature.MERGE, "Merge pull request", "Merge this commit into the target branch on GitHub. This changes the shared project."),
+internal enum class DeliveryHold {
+    @SerialName("review_on_mac") REVIEW_ON_MAC,
+    @SerialName("unavailable") UNAVAILABLE,
+    @SerialName("pending_outcome") PENDING_OUTCOME,
+    @SerialName("stale") STALE,
 }
 
 @Serializable
-internal data class DeliveryChange(val path: String, val before: String? = null, val after: String? = null) {
-    init {
-        require(path.isNotEmpty() && (before != null || after != null) && before != after)
+internal sealed interface DeliveryResult {
+    val id: String
+
+    @Serializable @SerialName("pending")
+    class Pending(override val id: String) : DeliveryResult
+
+    @Serializable @SerialName("held")
+    class Held(override val id: String, val reason: DeliveryHold) : DeliveryResult
+
+    @Serializable @SerialName("ready")
+    class Ready(override val id: String, val validForMs: Long, val review: DeliveryReview) : DeliveryResult {
+        init { require(validForMs in 1L..180_000L) }
     }
 }
 
-@Serializable
-internal enum class PullState { OPEN, CLOSED, MERGED }
+private val deliveryJson = Json { classDiscriminator = "phase" }
 
-@Serializable
-internal enum class DeliveryConflict { YES, NO, UNKNOWN }
-
-@Serializable
-internal data class DeliveryPull(
-    val url: String,
-    val state: PullState,
-    val green: Boolean,
-    val approved: Boolean,
-    val clean: Boolean,
-    val conflicts: DeliveryConflict,
-) {
-    val eligible get() = state == PullState.OPEN && green && approved && clean && conflicts == DeliveryConflict.NO
+internal fun deliveryResult(value: JsonObject): DeliveryResult {
+    val result = deliveryJson.decodeFromJsonElement<DeliveryResult>(value)
+    // JSON tree decoders also accept quoted numbers. Require the exact wire types.
+    require(deliveryJson.encodeToJsonElement(result) == value)
+    return result
 }
 
-@Serializable
-internal data class DeliveryReview(
-    val repo: String,
-    val account: String,
-    val branch: String,
-    val target: String,
-    val base: String,
-    val currentBase: String,
-    val tree: String,
-    val snapshot: String,
-    val hash: String,
-    val head: String,
-    val title: String,
-    val reviews: List<String>,
-    val checks: List<String>,
-    val changes: List<DeliveryChange>,
-    val step: DeliveryStep,
-    val source: String,
-    val proof: String,
-    val available: Boolean,
-    val ready: Boolean,
-    val pull: DeliveryPull? = null,
+internal val DeliveryAction.feature get() =
+    if (this == DeliveryAction.MERGE) CompanionFeature.MERGE else CompanionFeature.PUBLISH
+
+internal class DeliveryRead(
+    val feature: CompanionFeature,
+    val task: Task,
+    private val clock: TimeSource = TimeSource.Monotonic,
 ) {
-    init {
-        val oid = Regex("[0-9a-f]{40}")
-        require(listOf(base, currentBase, tree).all(oid::matches))
-        require(listOf(source, proof, hash).all { Regex("[0-9a-f]{64}").matches(it) })
-        require(checks.size in 1..32 && reviews.size in 1..64 && changes.size in 1..16)
-        require(changes.map { it.path }.distinct().size == changes.size)
-        require(branch.startsWith("agentpane/") && target.isNotBlank() && account.isNotBlank())
-        require((step == DeliveryStep.MERGE) == (pull != null))
-        if (pull != null) {
-            val prefix = "https://github.com/$repo/pull/"
-            require(pull.url.startsWith(prefix) && pull.url.removePrefix(prefix).toLongOrNull()?.let { it > 0 } == true)
+    val id = Uuid.random().toString()
+    private var deadline: TimeMark = clock.markNow() + 120.seconds
+    private var versions: Pair<Long, Long>? = null
+    private var scope: CompanionBinding? = null
+    var ready by mutableStateOf<Projection<DeliveryReview>?>(null)
+        private set
+    var hold by mutableStateOf<DeliveryHold?>(null)
+        private set
+    var sending by mutableStateOf(false)
+        private set
+    val pending get() = ready == null && hold == null && !sending
+    val expired get() = deadline.hasPassedNow()
+
+    fun nextWakeMs() = (-deadline.elapsedNow()).inWholeMilliseconds.coerceIn(1L, 1_000L)
+
+    fun request(): DeliveryRequest = if (versions == null) DeliveryRequest.Review(id) else DeliveryRequest.Poll(id)
+
+    fun stop(reason: DeliveryHold = DeliveryHold.STALE) {
+        ready = null
+        hold = reason
+        sending = false
+    }
+
+    fun accept(result: Projection<JsonObject>, binding: CompanionBinding, sent: TimeMark) {
+        if (!pending) return
+        val pair = result.projectVersion to result.version
+        if (expired || (scope != null && scope != binding) ||
+            result.project != binding.route.project || result.target != binding.route.target ||
+            result.feature != feature || feature !in binding.features || CompanionFeature.REVIEW !in binding.features ||
+            binding.route.destination != Destination.DELIVERY || result.target !is CompanionTarget.Task ||
+            task.project != result.project || task.task != result.target.task ||
+            (versions != null && versions != pair)) return stop()
+        val value = try {
+            deliveryResult(result.value)
+        } catch (_: IllegalArgumentException) {
+            return stop(DeliveryHold.REVIEW_ON_MAC)
         }
-        when (step) {
-            DeliveryStep.BRANCH -> require(head.isEmpty())
-            DeliveryStep.COMMIT -> require(head == base)
-            DeliveryStep.PULL, DeliveryStep.MERGE -> require(oid.matches(head) && head != base)
+        if (value.id != id || expired) return stop()
+        scope = binding
+        versions = pair
+        when (value) {
+            is DeliveryResult.Pending -> Unit
+            is DeliveryResult.Held -> stop(value.reason)
+            is DeliveryResult.Ready -> {
+                if (value.review.action.feature != feature || task.attempt?.value != value.review.attempt) return stop()
+                // Charge the whole round trip against the host's remaining lifetime.
+                deadline = sent + value.validForMs.milliseconds
+                if (expired) return stop()
+                ready = Projection(result.project, result.target, feature, result.projectVersion, result.version,
+                    value.review, binding)
+            }
         }
     }
 
-    fun confirmation(feature: CompanionFeature): DeliveryRequest.Confirm? {
-        if (!ready || !available || step.feature != feature || currentBase != base || pull?.eligible == false) return null
-        return DeliveryRequest.Confirm(step, source, proof)
+    fun approval(shown: Projection<DeliveryReview>): DeliveryRequest.Approve? {
+        if (ready !== shown || sending || expired || shown.submitted) return null
+        return DeliveryRequest.Approve(id, shown.value.action, shown.value.proof)
+    }
+
+    fun submit(state: CompanionState, shown: Projection<DeliveryReview>, current: () -> Boolean): Boolean {
+        val approval = approval(shown) ?: return false
+        fun valid() = current() && state.matchesDelivery(shown)
+        if (!valid() || !state.canWrite) return false
+        sending = true
+        val started = state.write(shown, companionBody<DeliveryRequest>(feature, approval), ::valid, expired = { expired })
+        if (!started) sending = false
+        return started
     }
 }

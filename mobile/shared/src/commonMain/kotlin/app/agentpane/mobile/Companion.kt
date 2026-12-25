@@ -23,7 +23,7 @@ internal enum class CompanionFeature(val label: String) {
     @SerialName("start") START("Start tasks"),
     @SerialName("schedule") SCHEDULE("Draft schedules"),
     @SerialName("control") CONTROL("Work controls"),
-    @SerialName("publish") PUBLISH("Publish branches and pull requests"),
+    @SerialName("publish") PUBLISH("Push commits and open or update pull requests"),
     @SerialName("merge") MERGE("Merge pull requests");
 
     companion object {

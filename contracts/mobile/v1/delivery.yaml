@@ -2,62 +2,75 @@ version: 1
 route: POST /mobile/v1/companion
 target: task
 permissions: |
-  Monitor and Review plus Publish for branch, commit and pull. Monitor and
-  Review plus Merge for merge. Preview with the feature to be confirmed.
-  Each change needs its own explicit confirmation and operation UUID.
-  Never send a path, URL, command, repository, branch or file content.
-read: |
-  {"mode":"read","project":"project","target":{"kind":"task","task":"task"},"body":{"feature":"publish","payload":{"kind":"preview"}}}
-projection: |
-  {"project":"project","target":{"kind":"task","task":"task"},"feature":"publish","projectVersion":1,"version":7,"value":{"repo":"team/sample","account":"developer","branch":"agentpane/0123456789ab-00000000-0000-4000-8000-000000000001","target":"main","base":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","currentBase":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","tree":"cccccccccccccccccccccccccccccccccccccccc","snapshot":"00000000-0000-4000-8000-000000000001","hash":"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd","head":"","title":"Apply accepted result 0123456789ab-00000000-0000-4000-8000-000000000001","reviews":["Code · Approved","Final · Approved"],"checks":["Unit tests"],"changes":[{"path":"file","before":"old","after":"new"}],"step":"branch","source":"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee","proof":"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff","available":true,"ready":true}}
-write: |
-  {"mode":"write","key":{"operation":"43ed91db-59a6-429f-805e-60660d35bcfe","project":"project","target":{"kind":"task","task":"task"},"feature":"publish"},"projectVersion":1,"version":7,"body":{"feature":"publish","payload":{"kind":"confirm","step":"branch","source":"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee","proof":"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"}}}
+  Monitor and Review plus Publish for push, open or update.
+  Monitor and Review plus Merge for a separately confirmed merge.
+  Each operation needs a fresh preview and its own operation UUID.
+  Send only the review ID, offered action and proof with the scoped intent.
+  The client cannot choose a remote, ref, file, pull URL, executable or method.
+examples: |
+  The delivery entries in examples.json use the inner companion envelopes.
+  Start with deliveryReview using a new UUID. Read deliveryPending, then
+  poll that same ID with deliveryPoll until deliveryReady or deliveryHeld.
+  Approve only the current projection as in deliveryConfirm. After a lost
+  write reply use companion status with the original key. Never retry a write.
+review: |
+  The host reads Git and GitHub on a bounded worker. A preview stays in memory
+  for the current pairing, boot, project, task, versions and feature. A new
+  review replaces the previous one. validForMs is remaining time, capped at
+  180000 ms. Discard it when stale or no longer connected.
+  Pending and held responses have no action. A held reason is review_on_mac,
+  unavailable, pending_outcome or stale. No backend text is shown.
+  The version 1 review contains repository, visibility, account, task branch,
+  target, base, targetHead, head, remoteHead, attempt, snapshot and candidate.
+  The branch is agentpane/task- followed by 20 lowercase hexadecimal digits.
+  The snapshot is a nonzero UUID with hyphens. Repository is owner/name.
+  The owner has 1–39 ASCII letters, digits or hyphens, with no hyphen at
+  either end. The name has 1–100 ASCII letters, digits, periods, underscores
+  or hyphens. Disallow a leading or trailing period and a .git suffix
+  in any letter case. A leading hyphen in the name is allowed.
+  Inspect title and body, pullUrl and method where present, checks, reviews,
+  changes and the ordered commits with their files. Indices before and after
+  refer to the same zero-based bodies array. Null means missing. An empty
+  string in the table represents an existing empty file. Reject missing or
+  conflicting data, unknown versions, invalid indices and unexpected actions.
+  The target head must equal the base and the reviewed head must differ
+  from the base. An update starts at the published head. Its outgoing
+  commits must never revisit the base or repeat a revision.
 steps:
-  branch: Create a new reference at the verified base without force.
-  commit: Use the recorded branch and expected base for one accepted commit.
-  pull: Open one same-repository pull request. Never merge on creation.
-  merge: Merge only that pull request with the expected reviewed head.
-pullProjection: |
-  Only step merge includes pull, for example
-  {"url":"https://github.com/team/sample/pull/8","state":"OPEN","green":true,"approved":true,"clean":true,"conflicts":"NO"}
-  State is OPEN, CLOSED or MERGED. Conflicts is YES, NO or UNKNOWN.
-  Head is empty before branch creation. Missing file sides are JSON null
-  in the projection. Empty strings are existing empty files.
+  ready: Push the reviewed worktree commits. The pull request is a separate approval.
+  pushed: Open the pull request with the displayed title and body.
+  revised: Update the existing pull request with the new reviewed commits.
+  open: Merge the reviewed head into the displayed target using the merge method.
 scope: |
-  Latest normally accepted isolated TRIP result, no waivers, original HEAD
-  and default branch at base, verified saved manifest, final review and
-  current required checks. A canonical github.com origin and matching push
-  destination are mandatory. Standard checkout only, SHA-1 object IDs,
-  up to 256 entries and 4 MiB saved content. Up to 16 nonprivate ordinary
-  ASCII file changes, complete before and after images within 32 KiB.
-  Reject the entire change set if mobile review hides a changed path or
-  any line on either side, including a deletion. Preserve eligible bytes.
-  Use the latest run per required check. Require current inputs, coverage,
-  revision and candidate with no later candidate freeze or superseding result.
-  No links, submodules, mode changes or changed hidden paths. Unsupported
-  results block the entire preview. Merge needs WRITE, an approved clean
-  open PR, complete green rollup (1–50 contexts) and no auto-merge.
-  Re-read the exact task and remote projection before sending. Bind proof
-  to grant, host boot, project, task, account, repository and delivery step.
-  Persist the delivery plan before releasing any mutation bytes. Revalidate
-  grant, versions, source and pending receipt for each nonblocking write,
-  including a separate final byte and close. Wait outside the locks.
-  GitHub checks expected head on commit and merge. A base change after
-  the final read cannot be atomically excluded by the merge API.
+  Use the host's current accepted isolated TRIP result, normal approval,
+  current final evidence and required checks. No waiver, fork, pre-push hook
+  or moved target. Publish requires WRITE, MAINTAIN or ADMIN. Merge requires
+  WRITE, an approved clean open pull request with no queue or auto-merge and
+  a complete successful rollup of 1–50 contexts.
+  Keep the saved manifest within 256 entries and 4 MiB. Inspect all outgoing
+  commits including later reversions, plus the effective change. The combined
+  inventory allows 16 paths and 32 KiB encoded with each full text stored once.
+  Hidden content, unsupported text, binary data, links, mode changes or an
+  incomplete inventory require review on the Mac. If all changes cancel out,
+  hold the review on the Mac too. Never offer partial approval.
+  The host repeats the review, policy and identity checks before acting.
+  It records intent before handoff and validates permission through launch.
+  Once launched, a transfer may finish after the phone disconnects or loses
+  access. A target change after the final check cannot be excluded atomically.
 recovery: |
-  Use companion.yaml status only. Each pending receipt reserves the
-  repository across grants and service restarts. No automatic retry.
-  Worker creation failure returns REFUSED only after durable recording.
-  The Mac lists up to 160 entries with unresolved first. At most 128 can
-  be outstanding. Check outcome asks only about the saved operation.
-  An absent remote result after possible handoff remains unresolved.
-  Even a partial write counts as possible disclosure. Only a matching
-  readback establishes application. Earlier receipts without a plan and
-  without the guardedInput marker cannot prove nondelivery after restart.
+  The host links a mobile receipt to an exact delivery journal operation.
+  A recorded request alone never proves delivery. Pending work reserves its
+  repository for phone actions and its task for desktop mutations. Use the
+  Mac delivery view to refresh GitHub when needed. Then use Check outcome
+  in Mobile access. Neither lookup resends a mutation. Only a verified
+  result or proven absence of handoff clears an unresolved request.
+  Older branch, commit, pull and merge requests support outcome checks.
+  Finish legacy publications on the Mac. A legacy receipt without a guarded
+  input marker cannot prove nondelivery from restart alone.
 desktopList: |
   {"kind":"deliveries"}
 desktopRead: |
   {"kind":"checkoutcome","operation":"mobile-eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"}
 desktopReply: |
-  {"host":{"instance":"mac","boot":"boot-1"},"deliveries":[{"operation":"mobile-eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee","request":"43ed91db-59a6-429f-805e-60660d35bcfe","repo":"team/sample","branch":"agentpane/0123456789ab-00000000-0000-4000-8000-000000000001","step":"branch","state":"unknown"}]}
+  {"host":{"instance":"mac","boot":"boot-1"},"deliveries":[{"operation":"mobile-eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee","request":"43ed91db-59a6-429f-805e-60660d35bcfe","repo":"team/sample","branch":"agentpane/task-0123456789abcdefabcd","step":"push","state":"unknown"}]}
 desktopStates: [pending, unknown, applied, refused]

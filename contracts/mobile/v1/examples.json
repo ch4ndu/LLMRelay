@@ -1,4 +1,91 @@
 {
+  "deliveryReview": {"mode":"read","project":"project","target":{"kind":"task","task":"task"},"body":{"feature":"publish","payload":{"kind":"review","id":"73d1771a-58e9-464e-b035-98c00d3a10dc"}}},
+  "deliveryPoll": {"mode":"read","project":"project","target":{"kind":"task","task":"task"},"body":{"feature":"publish","payload":{"kind":"poll","id":"73d1771a-58e9-464e-b035-98c00d3a10dc"}}},
+  "deliveryPending": {"project":"project","target":{"kind":"task","task":"task"},"feature":"publish","projectVersion":1,"version":7,"value":{"id":"73d1771a-58e9-464e-b035-98c00d3a10dc","phase":"pending"}},
+  "deliveryReady": {
+    "project": "project",
+    "target": {
+      "kind": "task",
+      "task": "task"
+    },
+    "feature": "publish",
+    "projectVersion": 1,
+    "version": 7,
+    "value": {
+      "id": "73d1771a-58e9-464e-b035-98c00d3a10dc",
+      "phase": "ready",
+      "review": {
+        "version": 1,
+        "repository": "team/sample",
+        "visibility": "private",
+        "account": "developer",
+        "branch": "agentpane/task-0123456789abcdefabcd",
+        "target": "main",
+        "base": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "targetHead": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "head": "cccccccccccccccccccccccccccccccccccccccc",
+        "remoteHead": null,
+        "snapshot": "00000000-0000-4000-8000-000000000001",
+        "candidate": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        "title": "Task changes",
+        "body": "",
+        "pullUrl": null,
+        "method": null,
+        "checks": [
+          "Unit tests"
+        ],
+        "reviews": [
+          "Code review approved",
+          "Fresh final review approved"
+        ],
+        "commits": [
+          {
+            "commit": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "parent": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "subject": "Record task changes for review",
+            "files": [
+              {
+                "path": "sample.txt",
+                "before": 0,
+                "after": 1
+              }
+            ]
+          },
+          {
+            "commit": "cccccccccccccccccccccccccccccccccccccccc",
+            "parent": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "subject": "Record task changes for review",
+            "files": [
+              {
+                "path": "sample.txt",
+                "before": 1,
+                "after": 2
+              }
+            ]
+          }
+        ],
+        "changes": [
+          {
+            "path": "sample.txt",
+            "before": 0,
+            "after": 2
+          }
+        ],
+        "state": "ready",
+        "action": "push",
+        "proof": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        "bodies": [
+          "old\n",
+          "first\n",
+          "new\n"
+        ],
+        "attempt": "attempt"
+      },
+      "validForMs": 180000
+    }
+  },
+  "deliveryHeld": {"project":"project","target":{"kind":"task","task":"task"},"feature":"publish","projectVersion":1,"version":7,"value":{"id":"73d1771a-58e9-464e-b035-98c00d3a10dc","phase":"held","reason":"review_on_mac"}},
+  "deliveryConfirm": {"mode":"write","key":{"operation":"43ed91db-59a6-429f-805e-60660d35bcfe","project":"project","target":{"kind":"task","task":"task"},"feature":"publish"},"projectVersion":1,"version":7,"body":{"feature":"publish","payload":{"kind":"approve","id":"73d1771a-58e9-464e-b035-98c00d3a10dc","action":"push","proof":"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"}}},
   "routeOffer": {
     "version": 1, "host": {"instance":"mac","boot":"boot-1"},
     "address": "192.168.1.10", "port": 8443,

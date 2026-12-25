@@ -3,6 +3,7 @@ use crate::snapshot::SnapshotManifest;
 use transport::Transport;
 
 pub(super) struct Local {
+    pub trip: bool,
     pub repo: RepositoryInfo,
     pub head: String,
     pub base: String,
@@ -231,6 +232,7 @@ pub(super) fn local(app: &Application, t: &Request) -> Result<Local> {
         vec!["Single agent result accepted by the user".into()]
     };
     Ok(Local {
+        trip: family == "trip",
         repo: owner.repo,
         head: expected,
         branch: owner.name,
@@ -254,6 +256,7 @@ fn files(
     from: &str,
     to: &str,
     excluded: &setup::Exclusions,
+    mut portable: Option<(&mut service::Inventory, &dyn service::Policy)>,
 ) -> Result<Vec<Value>> {
     let data = client.git.run(
         &client.root,
@@ -274,6 +277,10 @@ fn files(
     let mut files = Vec::new();
     let mut total = 0usize;
     while let Some(header) = parts.next().filter(|h| !h.is_empty()) {
+        ensure!(
+            portable.as_ref().is_none_or(|(_, policy)| policy.allowed()),
+            "Review stopped."
+        );
         let fields = std::str::from_utf8(header)?
             .trim_start_matches(':')
             .split_whitespace()
@@ -298,6 +305,12 @@ fn files(
                 matches!(mode, "100644" | "100755") && oid(id),
                 "Unsupported file mode."
             );
+            if portable.is_some() {
+                ensure!(
+                    mode == "100644",
+                    "Review executable or mode changes locally."
+                );
+            }
             let bytes = git::output(
                 client
                     .git
@@ -305,7 +318,11 @@ fn files(
                     .args(["cat-file", "blob", id]),
                 &client.root,
                 &[],
-                crate::snapshot::FILE_LIMIT + 1,
+                if portable.is_some() {
+                    32769
+                } else {
+                    crate::snapshot::FILE_LIMIT + 1
+                },
             )
             .context("Check the reviewed file and keep each version within 10 MiB.")?;
             excluded.check_file(path, &bytes)?;
@@ -313,6 +330,9 @@ fn files(
         };
         let before = read(fields[0], fields[2])?;
         let after = read(fields[1], fields[3])?;
+        if let Some((inventory, policy)) = &mut portable {
+            inventory.add(*policy, path, before.as_deref(), after.as_deref())?;
+        }
         let size = before
             .as_ref()
             .map_or(0, Vec::len)
@@ -344,11 +364,24 @@ pub(super) fn inventory(
     local: &Local,
     remote: &github::Remote,
     allowed: impl Fn() -> bool,
+    mut portable: Option<(&mut service::Inventory, &dyn service::Policy)>,
 ) -> Result<(Vec<Value>, Vec<Value>)> {
-    client.fetch(&local.target, &remote.target, &local.base, allowed)?;
+    client.fetch(&local.target, &remote.target, &local.base, &allowed)?;
+    ensure!(allowed(), "Review stopped.");
     client.import(&local.repo, &local.base, &local.head)?;
     let mut commits = Vec::new();
+    let mut outgoing = remote.head.is_none() || remote.head.as_ref() == Some(&local.head);
     for rev in &local.rounds {
+        ensure!(allowed(), "Review stopped.");
+        if portable.is_some() {
+            ensure!(
+                rev.manifest.baseline_snapshot_id.is_none()
+                    && (1..=256).contains(&rev.manifest.entries.len())
+                    && rev.manifest.total_bytes <= 4 * 1024 * 1024
+                    && serde_json::to_vec(&rev.manifest)?.len() <= 262144,
+                "Review the full manifest locally."
+            );
+        }
         let subject = "Record task changes for review";
         client
             .git
@@ -356,12 +389,22 @@ pub(super) fn inventory(
         client
             .git
             .verify_tree(&client.root, &rev.tree, &rev.manifest)?;
-        let delta = files(client, &rev.parent, &rev.commit, &local.excluded)?;
+        let collect = portable
+            .as_mut()
+            .filter(|_| outgoing)
+            .map(|(inventory, policy)| (&mut **inventory, *policy));
+        let delta = files(client, &rev.parent, &rev.commit, &local.excluded, collect)?;
+        if outgoing {
+            if let Some((inventory, _)) = &mut portable {
+                inventory.commit(&rev.parent, &rev.commit, subject)?;
+            }
+        }
+        outgoing |= remote.head.as_ref() == Some(&rev.commit);
         ensure!(!delta.is_empty(), "An empty commit is not a task change.");
         commits
             .push(json!({"commit":rev.commit,"parent":rev.parent,"subject":subject,"files":delta}));
     }
-    let effective = files(client, &local.base, &local.head, &local.excluded)?;
+    let effective = files(client, &local.base, &local.head, &local.excluded, portable)?;
     if remote.pr.as_ref().is_some_and(|pr| pr.merged.is_some()) {
         return Ok((effective, commits));
     }

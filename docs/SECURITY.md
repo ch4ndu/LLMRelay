@@ -275,9 +275,15 @@ also required for comments, publication and merge. Keep alert previews off
 on shared screens. Widget counts may remain visible until the OS refreshes.
 Chat sends the reviewed text to the current Mac CLI account and may incur
 costs. Publication and merge use the Mac's GitHub CLI authority. Check
-the destination and identity for each action. Revocation cannot retract
-requests already handed off. Use **Check outcome** on the Mac after an
-uncertain delivery. Never repeat a remote change to test whether it ran.
+the account, destination and every outgoing commit. A later commit can
+remove text that an earlier one would still publish.
+
+A phone approval authorizes one push, pull request creation, update or
+merge. The service checks the review, grant and pending request again
+at process launch. Revocation can prevent launch. It cannot retract an
+operation already handed to Git or the GitHub CLI. After an uncertain
+result, refresh GitHub in the Mac delivery view and use **Check outcome**
+in **Mobile access**. Never repeat a change to test whether it ran.
 
 Notification activation revalidates the immutable episode against current
 service state and the saved target fingerprint. It grants navigation only.

@@ -161,11 +161,19 @@ pub(super) fn tip(repo: &RepositoryInfo, name: &str) -> Result<String> {
     local(repo)?.remove(name).context(MISSING)
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("The intended task branch is already in use. Keep the existing work and create a separate draft.")]
+pub(crate) struct TaskBranchOccupied;
+
 pub(super) fn vacant(repo: &RepositoryInfo, task: &str) -> Result<()> {
     let name = task_name(task);
-    ensure!(task_tip(&repo.root, &repo.common_directory, &name)?.0.is_none()
-        && owners(&repo.root,&name)?==0,
-        "The intended task branch is already in use. Keep the existing work and create a separate draft.");
+    ensure!(
+        task_tip(&repo.root, &repo.common_directory, &name)?
+            .0
+            .is_none()
+            && owners(&repo.root, &name)? == 0,
+        TaskBranchOccupied
+    );
     Ok(())
 }
 

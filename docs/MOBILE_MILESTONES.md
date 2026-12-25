@@ -10,7 +10,7 @@ See [architecture](MOBILE_ARCHITECTURE.md) and the [phone setup guide](../mobile
 | Mobile 3 | Check missed activity, decision history, local alerts and a widget. | Explicit review markers, best-effort checks and expiring counts. |
 | Mobile 4 | Inspect scoped reports, checks, diffs and selected output. | Grant saved work and output separately. |
 | Mobile 5 | Start a separate conversation and comment on saved lines. | Neither action sends Manager guidance. |
-| Mobile 6 | Draft, start and supervise tasks, schedule drafts and deliver an approved result. | Separate grants and confirmations for publication and merge. |
+| Mobile 6 | Draft, start and supervise tasks, schedule drafts and deliver an approved result. | Review the starting revision and the task branch. Confirm push, open, update and merge separately. |
 | Mobile 2 | Reach the same Mac over Tailscale. | Select the tunnel explicitly. Both routes share one grant. |
 
 The implementation covers these slices. Before rollout, verify both phone

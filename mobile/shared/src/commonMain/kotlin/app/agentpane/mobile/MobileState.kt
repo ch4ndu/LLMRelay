@@ -583,11 +583,24 @@ internal class MobileState(private val platform: MobilePlatform) {
 
     private fun pageHasProject(project: ProjectId) = snapshot?.page?.projects?.any { it.project == project } == true
 
-    internal suspend fun reserve(item: SavedOperation) {
+    internal suspend fun dispatchCompanion(
+        item: SavedOperation,
+        current: () -> Boolean,
+        expired: () -> Boolean,
+        send: suspend () -> CompanionReceipt?,
+    ): CompanionReceipt? {
         require(item.belongsTo(stored.pairing) && requests.none { it.belongsTo(stored.pairing) && it.unresolved })
         require(requests.size < 128)
         save(stored.copy(requests = requests + item))
         notice = "Result unknown. Check request status before trying again."
+        currentCoroutineContext().ensureActive()
+        if (!ready || !current() || !item.belongsTo(stored.pairing) || requests.lastOrNull() !== item) return null
+        if (!expired()) return send()
+
+        // Only this reservation, before entering transport, is known to be unsent.
+        save(stored.copy(requests = requests.dropLast(1)))
+        notice = "The review expired before this phone sent the request. Check again for a new review."
+        return null
     }
 
     internal suspend fun recordCompanion(item: SavedOperation, receipt: CompanionReceipt) {
