@@ -243,7 +243,7 @@ struct TicketWorkflow: Equatable {
     func summary(_ execution: J) -> String {
         var result = single ? "Single agent" : "TRIP team"
         result += main ? " · Original folder" : " · Separate workspace"
-        if !main && allowParallel { result += " · Can run alongside another task" }
+        if !main { result += allowParallel ? " · May run alongside other tasks" : " · Run alone in this project" }
         if single {
             if let row = execution.writers.first(where: { $0["current_revision"].id == profile }),
                row["display_name"].present { result += "\n" + row["display_name"].text }
@@ -509,7 +509,10 @@ struct TicketQueueState {
         case "task.project_ready", "scheduler.project_readiness_stale":
             return (needsTeam ? teamSetupHint : "Review this task’s team before starting.", .workflow)
         case "task.start_baseline_current", "scheduler.start_baseline_stale":
-            if task.isolatedTask { return ("Review the starting branch and inputs in Workspace setup.", .workflow) }
+            if task.isolatedTask {
+                let reason = decision["primary_blocker"]["message"]
+                return (reason.present ? reason.text : "Check the starting branch and inputs in task details.", .workflow)
+            }
             return ("Review the project folder and starting commit", .project)
         case "task.valid_scope":
             return (task.single && task["acceptance_criteria"].items.isEmpty
@@ -531,16 +534,25 @@ struct TicketQueueState {
         case "scheduler.run_paused": return ("Automatic starts paused", nil)
         case "scheduler.start_limit": return ("Automatic start limit reached", nil)
         case "scheduler.failure_limit": return ("Too many tasks failed in a row", nil)
-        case "scheduler.project_capacity_full": return ("Waiting for a free slot in this project", nil)
-        case "scheduler.delivery_pending": return ("Check the previous pull request in Changes first.", nil)
+        case "scheduler.project_capacity_full", "scheduler.global_capacity_full", "scheduler.manager_capacity_full",
+             "scheduler.repository_claim_active", "scheduler.delivery_pending":
+            let blocker = decision["primary_blocker"]
+            if blocker["code"].text == code && blocker["message"].present { return (blocker["message"].text, nil) }
+            switch code {
+            case "scheduler.project_capacity_full": return ("Waiting for a free project task place", nil)
+            case "scheduler.global_capacity_full": return ("Waiting for a free app task place", nil)
+            case "scheduler.manager_capacity_full": return ("Waiting for a Manager session", nil)
+            case "scheduler.delivery_pending": return ("Check the pending pull request in Changes.", nil)
+            default: return ("Waiting for conflicting repository work to finish", nil)
+            }
         case "scheduler.original_queue_wait":
             let message = decision["primary_blocker"]["message"].text
             return (message.isEmpty ? "Waiting for the earlier task in this folder." : message, nil)
-        case "scheduler.repository_claim_active": return ("Waiting for another task in this repository to finish", nil)
-        case "scheduler.global_capacity_full", "scheduler.manager_capacity_full": return ("Waiting for a free agent", nil)
         case "scheduler.ready_for_admission", "scheduler.awaiting_admission":
             return (task["attention"] == "run_next_requested" ? "Preparing this task" : "Checking whether this task can start", nil)
         default:
+            let blocker = decision["primary_blocker"]
+            if blocker["code"].text == code && blocker["message"].present { return (blocker["message"].text, .decisions) }
             return decision.isNull ? ("Refresh to check this task", .refresh) : ("Check the hold in Decisions", .decisions)
         }
     }
@@ -556,6 +568,7 @@ private struct TicketScope {
     let project: J
     let task: J
     let execution: J
+    let workspacePlan: J
 
     init(_ model: DesktopModel) {
         self.model = model
@@ -566,6 +579,7 @@ private struct TicketScope {
         project = model.project
         task = model.task
         execution = model.state.workflowForProject(model.projectID)
+        workspacePlan = model.state.workspacePlan(for: model.task)
     }
 
     var current: Bool {
@@ -580,6 +594,7 @@ private struct TicketScope {
 
     func changeStart(_ action: TaskStartAction, reviewedStart: J, detail: String) {
         guard current, execution == model.state.workflowForProject(project.id),
+              workspacePlan == model.state.workspacePlan(for: task),
               reviewedStart == model.state.startRequest(for: task.id) else {
             model.showError(DesktopError.stale.localizedDescription)
             return
@@ -588,7 +603,8 @@ private struct TicketScope {
     }
 
     func prepareTask(fullAccess: Bool = false) {
-        guard current, execution == model.state.workflowForProject(project.id) else {
+        guard current, execution == model.state.workflowForProject(project.id),
+              workspacePlan == model.state.workspacePlan(for: task) else {
             model.showError(DesktopError.stale.localizedDescription)
             return
         }
@@ -626,7 +642,7 @@ private struct TicketScope {
         let title = turnOn ? "Start queued tasks automatically?" : "Choose when tasks start?"
         let effect = turnOn
             ? "Eligible tasks in this project can start now and use credits. This includes future queued tasks. Drafts stay drafts. Run limits and final checks still apply."
-            : "Ordinary queued tasks will wait for you. Running work continues. Individual starts, approved checks and tasks with Full access can still run. Individual starts use a slot but don’t count toward the automatic start limit."
+            : "Ordinary queued tasks will wait for you. Running work continues. Individual starts, approved checks and tasks with Full access can still run. Individual starts need app and project places and don’t count toward the automatic start limit."
         return TicketRequest(command, title, "\(queueSummary)\n\(effect)")
     }
 
@@ -681,7 +697,7 @@ private struct TicketScope {
             case "profile_pending" where command["kind"] != "create_task":
                 model.showError("This task needs access checks. Open the task and choose Queue task to continue.")
             case "start_baseline_stale":
-                model.showError("Draft saved. Review the starting branch and changed inputs in Workspace setup before queueing.")
+                model.showError("Draft saved. Check the starting branch and changed inputs in task details before queueing.")
             case "selection_changed_make_ready_again", "admission_invalidated":
                 model.showError("Task returned to Drafts. Review the changes before choosing Queue task again.")
             default: break
@@ -1377,6 +1393,7 @@ struct TicketsView: View {
         guard let form = model.makeForm(.ticket, taskID: taskID) else { return }
         var draft = TicketDraft(edit, scope: TicketScope(model), form: form)
         if edit == .create {
+            draft.workflow.allowParallel = saved == nil
             if let saved {
                 draft.title = saved.fields["title"].text
                 draft.description = saved.fields["description"].text
@@ -1913,6 +1930,8 @@ private struct TicketEditor: View {
                 if !plan.isNull { Text(verbatim: plan.workspaceRunSummary).textSelection(.enabled) }
                 if draft.task.mainCheckout {
                     Text("Save the switch to a separate workspace, then review the starting branch in Details → Workspace setup before queueing.")
+                } else if plan["reserved_base"].present {
+                    Text("This task keeps its reserved starting commit. You can’t change its starting branch in Workspace setup.")
                 } else {
                     Text("Save your edits or discard the local draft if you have no changes. Then open Workspace setup in Details or Workflow to review or change the starting branch.")
                 }
@@ -2230,7 +2249,10 @@ private struct TicketEditor: View {
                     .font(.callout).foregroundColor(.secondary)
             }
             if !draft.workflow.main {
-                Toggle("Allow this task to run alongside another task", isOn: $draft.workflow.allowParallel)
+                RunAloneChoice(parallel: Binding(get: { draft.workflow.allowParallel }, set: {
+                    draft.workflow.allowParallel = $0
+                    fullAccess = false
+                }))
             }
         }
         workspaceSummary
@@ -2251,7 +2273,7 @@ private struct TicketEditor: View {
         let project = scope.project
         let occupied = scope.visibleTasks.first {
             $0.id != draft.task.id && $0["project_id"].text == project.id && !$0.finished &&
-                (!$0["active_attempt"].isNull || $0["lifecycle"] == "ready")
+                !$0["active_attempt"].isNull && !model.state.parkedTask($0)
         }
         let automatic: String
         if draft.workflow.main && project["queue_paused"].flag {
@@ -2266,12 +2288,12 @@ private struct TicketEditor: View {
                 .textSelection(.enabled)
             if draft.workflow.main {
                 Text(originalFolderWarning)
-                Text("This task waits for other tasks to finish. To run another task alongside it, choose Separate workspace and allow parallel work on that task.")
+                Text("This task waits for the project to be idle. A separate workspace may join it later if Run alone is off and there is room.")
                 if !folderSummary.isEmpty { Text(verbatim: folderSummary).font(.caption) }
             } else {
-                Text("AgentPane checks the latest local commit on the reviewed branch when it reserves a workspace. Local edits stay in the original folder.")
+                Text("The reviewed branch’s committed files are the default. Your editor and staging area stay unchanged.")
                 if draft.edit == .create {
-                    Text("Choose Save for later to select optional files and the setup script in Workspace setup before queueing.")
+                    Text("Choose Save for later, then Workspace setup to review staged or working versions, private copies and the setup script before queueing.")
                 }
             }
             if draft.workflow.allowParallel {
@@ -2898,10 +2920,10 @@ private struct TicketCheckout: View {
             lines.append(tripReviewTerms)
         }
         lines.append("Project · " + scope.project["repository_path"].text)
-        lines.append(scope.model.state.workspacePlan(for: task).workspaceRunSummary)
-        lines.append("AgentPane checks the latest local commit on this branch at reservation.")
+        lines.append(scope.workspacePlan.workspaceRunSummary)
+        lines.append(scope.workspacePlan.reservationNotice)
         lines.append("Access · Usual prompts. Start does not grant Full access.")
-        lines.append("Start requests only this task. It can use provider credits as soon as checks pass and a slot opens.")
+        lines.append("Start requests only this task. It can use credits once the app, project and provider have room and checks pass.")
         let local = task.single
             ? scope.execution.localWriter(profile: selection.profile, configuration: selection.configuration) != nil
             : scope.project.hasLocalTeamChecks
@@ -3008,7 +3030,7 @@ private struct TicketCheckout: View {
         let issue = task.startIssue(in: scope.model.state, project: scope.project)
         let scheduler = TicketQueueState(task: task, project: scope.project, decisions: scope.model.state["decisions"].items)
         if let check = scope.agentCheck {
-            Text(verbatim: writerTestStatus(check, project: scope.project, decisions: scope.model.state["decisions"].items))
+            Text(verbatim: writerTestStatus(check, project: scope.project, state: scope.model.state))
             Button("View agent check") {
                 guard scope.current else { scope.model.showError(DesktopError.stale.localizedDescription); return }
                 scope.model.openOverview(.decisions, revision: scope.revision.text, project: scope.project.id, task: check.id)
@@ -3087,12 +3109,12 @@ private struct TicketCheckout: View {
     }
 
     private func prepare() {
-        guard scope.current, canPrepare else {
+        guard scope.current, canPrepare, scope.workspacePlan == scope.model.state.workspacePlan(for: task) else {
             scope.model.showError(DesktopError.stale.localizedDescription)
             return
         }
         let command = task.taskCommand("control", ["action": "run_next"])
-        let detail = scope.model.state.workspacePlan(for: task).workspaceRunSummary +
+        let detail = task.taskConcurrency + "\n" + scope.model.state.workspacePlan(for: task).workspaceRunSummary +
             "\nCreate a separate workspace and run any approved setup, then pause. The queue stays in Manual. Choose Continue in Decisions to run the agent and use provider quota."
         scope.submit(TicketRequest(command, prepareLabel, detail))
     }

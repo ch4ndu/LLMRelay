@@ -407,7 +407,10 @@ Refreshing never repeats a model call.
   task from a different branch, choose it before you queue the task. To
   revise a saved choice, [review workspace setup](#workspace-setup).
   The app keeps each saved choice when you change the project default.
-  Parallel work requires your permission and available capacity.
+  New separate tasks can run alongside other work when you allow it and
+  there’s room. Choose **Run alone** to make a task wait for the project
+  and keep other tasks in that project waiting while it runs. Review
+  [task and session limits](WORKFLOWS.md#service-rules-for-parallel-work-and-review).
   Review [pull requests and exports](TASKDECK_LEDGER_DELIVERY.md#delivering-a-result)
   when you’re ready to share the result.
 - **Original folder** lets a compatible agent or TRIP team work directly in the
@@ -708,9 +711,10 @@ refreshed task; a failed reservation stays in the task's history.
 
 ### Workspace setup
 
-For a separate workspace, save a draft and open **Workspace setup**.
-Review the selected local branch. Leave files and commands empty to work
-from the commit alone. AgentPane reads committed instructions, setup scripts
+For a separate workspace, save a draft and open the task from **Queue**.
+Under **Workspace setup**, choose **Edit starting branch and setup…**
+or **Review changes…**. Leave unfinished edits, setup files and commands
+empty to work from the commit alone. AgentPane reads committed instructions, setup scripts
 and ignore rules from that branch. It does not switch your editor's branch
 or fetch changes from a remote.
 
@@ -722,7 +726,41 @@ missing, the history changed or an input needs approval, review the
 starting point again. Once reserved, the task keeps that commit through
 restarts and rework.
 
-1. Open **Choose setup files and script…**. Select each ignored file
+#### Include unfinished edits
+
+The task starts from the commit unless you add edits. To share work
+from the current checkout, select that branch and review the differences.
+In **Workspace setup**, review the starting branch and choose
+**Preview setup**. Under **Staged and working versions**, find the file
+and choose **Preview this version**. If you changed a file after
+staging it, choose one version.
+
+- **Staged** uses the version you added to Git’s index.
+- **Working file** uses the version currently on disk. This can include
+  changes made after staging. A selected deletion starts the task
+  without that file.
+
+Read the diff using **Next** and **Previous**, or check the binary
+details. **Cancel preview** leaves the version out. To share it with
+the task, choose **Include this version**. You can include up to 64 files.
+Choose **Remove selection** before switching versions. Use **Review
+and save…** to check the selections, then **Save workspace setup**.
+Unselected versions stay out of the task. Ignored files, links, protected
+project instructions and files outside the review limits are unavailable here.
+If the project has local commit hooks, start from committed files.
+
+If the branch, a selected version or its eligibility changes, review
+the starting point again. You can always use the commit alone.
+
+AgentPane records your selections in a local input commit on the task
+branch. Reviews compare the agent's work to that starting point. Your
+original files and staging stay in place. Keep secrets out of the input
+commit. It stays in the branch history even if the agent removes a file.
+Before a PR, [review what you will share](TASKDECK_LEDGER_DELIVERY.md#publish-a-pull-request).
+
+#### Choose private setup files and scripts
+
+1. In **Private setup copies**, choose **Add file** or use the suggestions. Select each ignored file
    individually. **Skip copies** clears the list and keeps the script choice.
    Each task agent, including reviewers and parallel implementers, can
    read these files. Your approval also covers private copies for

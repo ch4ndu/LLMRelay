@@ -1,7 +1,8 @@
+use super::overlay;
 use super::{
     checkout_identity, inspect_for_registration, read_only_git_command, setup, RepositoryInfo,
 };
-use crate::domain::{TaskDto, WorkspaceMode, WorkspacePlan};
+use crate::domain::{TaskDto, WorkspaceEdit, WorkspaceMode, WorkspacePlan};
 use crate::store::{json_hash, Store};
 use anyhow::{ensure, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
@@ -17,6 +18,8 @@ use std::process::{Command, Stdio};
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Request {
+    #[serde(default)]
+    pub edits: Vec<WorkspaceEdit>,
     pub task_id: String,
     #[serde(default, deserialize_with = "crate::domain::supplied_branch")]
     pub starting_branch: Option<String>,
@@ -29,9 +32,11 @@ pub struct Request {
 
 #[derive(Serialize, Deserialize, PartialEq)]
 pub(super) struct Review {
-    branch: String,
-    base: String,
-    checkout: Value,
+    pub(super) branch: String,
+    pub(super) base: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    input: Option<overlay::Input>,
+    pub(super) checkout: Value,
     policy: String,
     pub(super) inputs: BTreeMap<String, String>,
     pub(super) copies: Vec<setup::CopyInput>,
@@ -53,7 +58,13 @@ fn saved(db: &Connection, task: &str) -> Result<Option<Reviewed>> {
     row.map(|(branch, base, raw, reserved)| {
         let review: Review = serde_json::from_str(&raw)?;
         ensure!(
-            review.branch == branch && review.base == base,
+            review.branch == branch
+                && review.base == base
+                && review.input.as_ref().is_none_or(|input| {
+                    input.parent == base
+                        && input.valid()
+                        && reserved.as_ref().is_none_or(|pin| pin == &input.commit)
+                }),
             "Refresh and review the workspace again."
         );
         Ok(Reviewed { review, reserved })
@@ -97,7 +108,7 @@ fn can_review(db: &Connection, task: &str, version: i64) -> Result<bool> {
         params![task, version], |r| r.get::<_, bool>(0))?)
 }
 
-pub(super) fn project(db: &Connection, task: &str) -> Result<(RepositoryInfo, String)> {
+pub(crate) fn project(db: &Connection, task: &str) -> Result<(RepositoryInfo, String)> {
     let id: String = db.query_row("SELECT project_id FROM tasks WHERE id=?1", [task], |r| {
         r.get(0)
     })?;
@@ -116,6 +127,34 @@ fn registered_project(db: &Connection, project: &str) -> Result<(RepositoryInfo,
         repo.root == Path::new(&path) && repo.identity == identity,
         "The project folder changed. Validate and relink it in Project settings."
     );
+    Ok((repo, reference))
+}
+
+const BASE_CHANGED: &str =
+    "The project's starting commit changed or is unavailable. Choose Validate and relink in Project settings.";
+
+fn registered_commit_available(repo: &RepositoryInfo, reference: &str) -> bool {
+    // HEAD was already resolved as a commit. A different registered object must resolve to itself.
+    reference == repo.head
+        || (reference.len() == repo.head.len()
+            && reference.bytes().all(|byte| byte.is_ascii_hexdigit())
+            && super::resolve_commit(repo, reference).is_ok_and(|oid| oid == reference))
+}
+
+pub(crate) fn starting_project(
+    db: &Connection,
+    project: &str,
+    task: &str,
+) -> Result<(RepositoryInfo, String)> {
+    let single =
+        crate::workflow::task_family(db, task)? == crate::domain::WorkflowFamily::SingleAgent;
+    let (repo, reference) = match registered_project(db, project) {
+        Err(error) if single && error.is::<super::NoCommit>() => anyhow::bail!(BASE_CHANGED),
+        result => result?,
+    };
+    if single {
+        ensure!(registered_commit_available(&repo, &reference), BASE_CHANGED);
+    }
     Ok((repo, reference))
 }
 
@@ -196,7 +235,7 @@ fn guidance(db: &Connection, task: &str, project: &str) -> Result<BTreeSet<Strin
         .collect()
 }
 
-fn relevant(path: &str, guides: &BTreeSet<String>) -> bool {
+pub(super) fn relevant(path: &str, guides: &BTreeSet<String>) -> bool {
     let lower = path.to_ascii_lowercase();
     let leaf = lower.rsplit('/').next().unwrap_or_default();
     guides.contains(path)
@@ -302,6 +341,7 @@ pub(super) fn bounded_output(command: &mut Command, limit: u64) -> Result<Vec<u8
 }
 
 pub(crate) fn bounded_status(command: &mut Command, limit: u64) -> Result<std::process::Output> {
+    use std::io::ErrorKind;
     use std::os::fd::AsRawFd;
     use std::time::{Duration, Instant};
 
@@ -321,20 +361,33 @@ pub(crate) fn bounded_status(command: &mut Command, limit: u64) -> Result<std::p
         let deadline = Instant::now() + Duration::from_secs(20);
         while Instant::now() < deadline {
             match unsafe { libc::poll(&mut event, 1, 100) } {
-                -1 => return Err(std::io::Error::last_os_error().into()),
+                -1 => {
+                    let error = std::io::Error::last_os_error();
+                    if error.kind() == ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return Err(error.into());
+                }
                 0 => continue,
                 _ => {}
             }
-            let n = pipe.read(&mut buffer)?;
+            let n = match pipe.read(&mut buffer) {
+                Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+                result => result?,
+            };
             if n == 0 {
-                if let Some(status) = child.try_wait()? {
-                    return Ok(std::process::Output {
-                        status,
-                        stdout: bytes,
-                        stderr: Vec::new(),
-                    });
+                match child.try_wait() {
+                    Ok(Some(status)) => {
+                        return Ok(std::process::Output {
+                            status,
+                            stdout: bytes,
+                            stderr: Vec::new(),
+                        });
+                    }
+                    Ok(None) => std::thread::sleep(Duration::from_millis(2)),
+                    Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+                    Err(error) => return Err(error.into()),
                 }
-                std::thread::sleep(Duration::from_millis(2));
                 continue;
             }
             ensure!(
@@ -622,6 +675,13 @@ fn tree(
         &["ls-tree", "-rltz", revision, "--"],
         16 * 1024 * 1024,
     )?;
+    tree_inventory(&output, guides)
+}
+
+pub(crate) fn tree_inventory(
+    output: &[u8],
+    guides: &BTreeSet<String>,
+) -> Result<(BTreeMap<String, String>, u64)> {
     let mut total = 0u64;
     let mut content = 0u64;
     let mut paths = BTreeSet::new();
@@ -814,6 +874,7 @@ impl Inspection {
             .insert("AgentPane/task-policy".into(), policy.clone());
         Ok(Candidate {
             review: Review {
+                input: None,
                 checkout: self.checkout,
                 branch: self.branch,
                 base: self.head,
@@ -879,7 +940,7 @@ fn candidate(
         db.query_row("SELECT project_id FROM tasks WHERE id=?1", [task], |r| {
             r.get(0)
         })?;
-    let (repo, reference) = registered_project(db, &project)?;
+    let (repo, reference) = starting_project(db, &project, task)?;
     let choice = super::branch::selected(db, task, &repo, requested, explicit)?;
     inspect_candidate(
         db, task, &project, repo, reference, choice, files, commands, explicit,
@@ -900,7 +961,7 @@ fn inspect_candidate(
     explicit: bool,
 ) -> Result<Inspection> {
     let checkout = checkout_identity(&repo)?;
-    super::branch::vacant(&repo, task)?;
+    super::branch::available(db, &repo, task, &head)?;
     ensure!(
         explicit || super::is_ancestor(&repo, &reference, &head)?,
         "The branch history changed. Review workspace setup before queuing."
@@ -1036,8 +1097,16 @@ fn current(db: &Connection, task: &str, saved: &Reviewed) -> Result<Candidate> {
         .iter()
         .map(|f| f.path.clone())
         .collect::<Vec<_>>();
-    let candidate = candidate(db, task, &files, &old.commands, true, None)?;
+    let mut candidate = candidate(db, task, &files, &old.commands, true, None)?;
     let (repo, _) = project(db, task)?;
+    if let Some(input) = &old.input {
+        ensure!(
+            candidate.review.base == input.parent,
+            "The selected starting commit moved. Review the edits again."
+        );
+        reviewed_edits(&repo, old, input)?;
+        candidate.review.input = Some(input.clone());
+    }
     ensure!(
         candidate.review.branch == old.branch
             && checkout_identity(&repo)? == candidate.review.checkout
@@ -1116,10 +1185,24 @@ pub(crate) fn invalidate_default(tx: &Transaction<'_>, task: &str) -> Result<()>
     Ok(())
 }
 
-pub(crate) fn scope(db: &Connection, task: &str) -> Result<(String, Option<String>)> {
+pub(crate) fn scope(
+    db: &Connection,
+    task: &str,
+    require_saved: bool,
+) -> Result<(String, Option<String>)> {
     if let Some(plan) = saved(db, task)? {
+        if require_saved
+            && (plan.reserved.is_some() || super::branch::returned_parent(db, task)?.is_some())
+        {
+            let selected = current(db, task, &plan)?;
+            return Ok((json_hash(&plan.review)?, Some(selected.review.base)));
+        }
         return Ok((json_hash(&plan.review)?, None));
     }
+    ensure!(
+        !require_saved,
+        "Review workspace setup before starting again."
+    );
     let selected = candidate(db, task, &[], &[], false, None)?;
     Ok((json_hash(&selected.review)?, Some(selected.review.base)))
 }
@@ -1129,36 +1212,127 @@ pub(crate) fn selected_base(db: &Connection, task: &str) -> Result<Option<String
         return Ok(None);
     }
     let plan = saved(db, task)?.context("Review workspace setup before queuing this task.")?;
-    if let Some(pin) = plan.reserved {
-        require_source(db, task, &pin)?;
-        return Ok(Some(pin));
+    if let Some(pin) = &plan.reserved {
+        if !db.query_row(
+            "SELECT lifecycle IN ('backlog','ready') FROM tasks WHERE id=?1",
+            [task],
+            |r| r.get::<_, bool>(0),
+        )? {
+            require_source(db, task, pin)?;
+            return Ok(Some(pin.clone()));
+        }
     }
     Ok(Some(current(db, task, &plan)?.review.base))
 }
 
-pub(crate) fn reserve(tx: &Transaction<'_>, task: &str, selected: &str) -> Result<()> {
+pub(crate) fn reserve(tx: &Transaction<'_>, task: &str, selected: &str) -> Result<String> {
     if let Some(base) = selected_base(tx, task)? {
+        let pin = input(tx, task)?.map_or_else(|| base.clone(), |i| i.commit);
         ensure!(
             base == selected
                 && tx.execute(
                     "UPDATE task_workspace_plans SET reserved_base=?2 WHERE task_id=?1
              AND (reserved_base IS NULL OR reserved_base=?2)",
-                    params![task, base],
+                    params![task, pin],
                 )? == 1,
             "The branch changed during preparation. Refresh and retry."
         );
+        return Ok(pin);
     }
+    Ok(selected.into())
+}
+
+pub(crate) fn input(db: &Connection, task: &str) -> Result<Option<overlay::Input>> {
+    Ok(saved(db, task)?.and_then(|p| p.review.input))
+}
+
+fn reviewed_edits(
+    repo: &RepositoryInfo,
+    review: &Review,
+    input: &overlay::Input,
+) -> Result<overlay::Selection> {
+    let edits = input
+        .files
+        .iter()
+        .map(|v| v.edit.clone())
+        .collect::<Vec<_>>();
+    let current = overlay::read(repo, review, &edits, false)?;
+    ensure!(
+        current.versions == input.files,
+        "Selected edits changed. Review workspace setup again."
+    );
+    Ok(current)
+}
+
+pub(crate) fn materialize_input(db: &Connection, attempt: &str) -> Result<()> {
+    let Some((task, base)) = pin_binding(db, attempt)? else {
+        return Ok(());
+    };
+    let plan = saved(db, &task)?.context("Missing workspace plan.")?;
+    let Some(input) = &plan.review.input else {
+        return Ok(());
+    };
+    ensure!(
+        input.commit == base,
+        "The selected input reservation changed."
+    );
+    let check = || -> Result<RepositoryInfo> {
+        ensure!(db.query_row("SELECT EXISTS(SELECT 1 FROM task_branch_owners o
+            JOIN workspaces w ON w.id=o.workspace_id AND w.attempt_id=o.attempt_id
+            JOIN claims c ON c.attempt_id=o.attempt_id AND c.task_id=o.task_id
+            WHERE o.attempt_id=?1 AND o.task_id=?2 AND o.state='reserved' AND o.parent IS NULL
+              AND w.base_revision=?3 AND w.worktree_head=?3 AND o.head=?3
+              AND w.state IN ('reserved','unknown','recovery_required') AND c.state IN ('reserved','unknown')
+              AND NOT EXISTS(SELECT 1 FROM delivery_workspaces WHERE workspace_id=w.id)
+              AND NOT EXISTS(SELECT 1 FROM task_access_grants g WHERE g.attempt_id=o.attempt_id AND g.state!='active')
+              AND NOT EXISTS(SELECT 1 FROM controls x WHERE x.attempt_id=o.attempt_id
+                 AND x.kind IN ('pause_now','cancel') AND x.state NOT IN ('rejected','finished','cancelled','superseded'))
+              AND NOT EXISTS(SELECT 1 FROM task_ends WHERE task_id=o.task_id))",
+            params![attempt,task,base],|r|r.get::<_,bool>(0))?
+            && saved(db,&task)?.is_some_and(|current|current.review==plan.review),
+            "The selected input reservation changed.");
+        super::branch::before_materialization(db, attempt)?;
+        checked_source(db, &task, &base, &input.parent)
+    };
+    let repo = check()?;
+    let selection = reviewed_edits(&repo, &plan.review, input)?;
+    crate::delivery::round::input_commit(
+        &repo,
+        storage(db)?,
+        &commit_key(db, &task)?,
+        &selection,
+        input.time,
+        Some(input),
+        || {
+            let current = check()?;
+            reviewed_edits(&current, &plan.review, input)?;
+            Ok(())
+        },
+    )?;
+    ensure!(
+        crate::workflow::task_access::dispatch_allowed_in(db, attempt)?,
+        "Task access changed. Review the task before preparing the workspace."
+    );
     Ok(())
 }
 
 pub(crate) fn require_source(db: &Connection, task: &str, base: &str) -> Result<()> {
+    checked_source(db, task, base, base).map(drop)
+}
+
+fn checked_source(
+    db: &Connection,
+    task: &str,
+    base: &str,
+    existing: &str,
+) -> Result<RepositoryInfo> {
     let plan = saved(db, task)?.context("The task has no reviewed workspace.")?;
     let (repo, _) = project(db, task)?;
     ensure!(
         plan.reserved.as_deref() == Some(base)
             && super::branch::choice(db, task)?.as_deref() == Some(plan.review.branch.as_str())
             && checkout_identity(&repo)? == plan.review.checkout
-            && super::commit_exists(&repo, base)?
+            && super::commit_exists(&repo, existing)?
             && plan.review.policy == policy(db, task)?,
         "The workspace, agent settings or checks changed. Review this task before continuing."
     );
@@ -1185,7 +1359,7 @@ pub(crate) fn require_source(db: &Connection, task: &str, base: &str) -> Result<
         ensure!(plan.review.inputs.get("AgentPane/agents") == Some(&agents(db, task)?),
             "The approved agents changed. Review task permissions before continuing.");
     }
-    Ok(())
+    Ok(repo)
 }
 
 pub(crate) fn reviewed_guide(db: &Connection, task: &str, base: &str, path: &str) -> Result<bool> {
@@ -1355,8 +1529,16 @@ fn explicit_candidate(
     candidate(db, task, files, commands, true, requested)
 }
 
-fn review_key(task: &str, version: i64, review: &Review) -> Result<String> {
-    json_hash(&("workspace_setup_v1", task, version, review))
+fn review_key(
+    task: &str,
+    version: i64,
+    review: &Review,
+    edits: &[overlay::Version],
+) -> Result<String> {
+    if edits.is_empty() {
+        return json_hash(&("workspace_setup_v1", task, version, review));
+    }
+    json_hash(&("workspace_edits_v1", task, version, review, edits))
 }
 
 pub fn preview(store: &Store, request: Request) -> Result<Value> {
@@ -1375,7 +1557,7 @@ pub fn preview(store: &Store, request: Request) -> Result<Value> {
     let mut response = json!({
         "task_id":task, "version":version, "branch":name, "base_revision":name.as_deref().and_then(|b|super::branch::tip(&repo,b).ok()),
         "review_key":"", "eligible":false, "reason":"", "free_bytes":0, "required_bytes":0,
-        "files":[], "commands":[], "inputs":[], "changes":[], "commit_hooks":[]
+        "files":[], "commands":[], "inputs":[], "changes":[], "commit_hooks":[], "edit_choices":[]
     });
     let selected = match explicit_candidate(
         &db,
@@ -1401,8 +1583,34 @@ pub fn preview(store: &Store, request: Request) -> Result<Value> {
         "The branch moved. Preview the workspace again."
     );
     let mut changes = Vec::new();
+    let (choices, versions) = if !hooks(review).is_empty() {
+        let reason =
+            "Selected edits require a workspace without local commit hooks. Use a committed start.";
+        if !request.edits.is_empty() {
+            response["reason"] = json!(reason);
+            return Ok(response);
+        }
+        changes.push(reason.into());
+        (vec![], vec![])
+    } else {
+        match overlay::read(&repo, review, &request.edits, true) {
+            Ok(selection) => (selection.choices, selection.versions),
+            Err(_) => {
+                let reason = "Check out the exact starting branch and commit, resolve index conflicts and review fewer edits. Committed-only setup remains available.";
+                if !request.edits.is_empty() {
+                    response["reason"] = json!(reason);
+                    return Ok(response);
+                }
+                changes.push(reason.into());
+                (vec![], vec![])
+            }
+        }
+    };
+    if !versions.is_empty() {
+        changes.push("A separate local input commit will contain exactly these versions. Publishing it requires additional permission and matching files on the remote target.".into());
+    }
     if let Some(old) = saved(&db, task)? {
-        changes = changed(&old.review, review);
+        changes.extend(changed(&old.review, review));
         if old.review.base != review.base {
             changes.push("The starting commit changed.".into());
         }
@@ -1424,7 +1632,8 @@ pub fn preview(store: &Store, request: Request) -> Result<Value> {
     Ok(json!({
         "task_id":task, "version":version, "branch":review.branch, "base_revision":review.base,
         "eligible":eligible, "reason":reason, "free_bytes":selected.free, "required_bytes":selected.required,
-        "review_key":review_key(task, version, review)?, "files":files, "commands":review.commands,
+        "review_key":review_key(task, version, review,&versions)?, "edit_choices":choices,
+        "files":files, "commands":review.commands,
         "inputs":inputs, "changes":changes, "commit_hooks":hooks(review)
     }))
 }
@@ -1434,6 +1643,7 @@ pub(crate) fn approve(
     task: &str,
     version: i64,
     key: &str,
+    edits: &[WorkspaceEdit],
     files: &[String],
     commands: &[String],
     requested: Option<&str>,
@@ -1443,17 +1653,50 @@ pub(crate) fn approve(
         ordinary(tx, task)? && can_review(tx, task, version)?,
         "This task can no longer be prepared. Refresh the task."
     );
-    let selected = explicit_candidate(tx, task, files, commands, requested)?;
-    let review = &selected.review;
+    let mut selected = explicit_candidate(tx, task, files, commands, requested)?;
+    let review = &mut selected.review;
+    let (repo, _) = project(tx, task)?;
+    let selection = if edits.is_empty() {
+        None
+    } else {
+        Some(overlay::read(&repo, review, edits, false)?)
+    };
+    let versions = selection
+        .as_ref()
+        .map_or(&[][..], |s| s.versions.as_slice());
     ensure!(
-        selected.free >= selected.required && review_key(task, version, review)? == key,
+        selected.free >= selected.required && review_key(task, version, review, versions)? == key,
         "Workspace inputs or free space changed. Preview the workspace again."
     );
-    super::branch::record(tx, task, &review.branch, &review.base)?;
     ensure!(
         allow_commit_hooks == !hooks(review).is_empty(),
         "Review and allow exactly the listed local commit hooks."
     );
+    if let Some(selection) = selection {
+        review.input = Some(crate::delivery::round::input_commit(
+            &repo,
+            storage(tx)?,
+            review
+                .inputs
+                .get("AgentPane/local-commit")
+                .context("Review commit identity.")?,
+            &selection,
+            chrono::Utc::now().timestamp(),
+            None,
+            || Ok(()),
+        )?);
+        let (current, _) = project(tx, task)?;
+        ensure!(
+            checkout_identity(&current)? == review.checkout,
+            "The project checkout changed."
+        );
+        reviewed_edits(
+            &current,
+            review,
+            review.input.as_ref().context("Missing input review.")?,
+        )?;
+    }
+    super::branch::record(tx, task, &review.branch, &review.base)?;
     save(tx, task, review, true)?;
     tx.execute(
         "UPDATE task_access_grants SET state='revoked' WHERE task_id=?1 AND state='queued'",
@@ -1474,7 +1717,6 @@ pub(crate) fn projection(db: &Connection, tasks: &[TaskDto]) -> Result<Vec<Works
         {
             continue;
         }
-        let plan = saved(db, &task.id)?;
         let can_review = can_review(db, &task.id, task.version)?;
         let mut row = WorkspacePlan {
             task_id: task.id.clone(),
@@ -1490,16 +1732,41 @@ pub(crate) fn projection(db: &Connection, tasks: &[TaskDto]) -> Result<Vec<Works
                 .optional()?,
             reviewed_base: String::new(),
             reserved_base: None,
+            fresh_plan_parent: None,
+            edits: vec![],
+            edits_status: String::new(),
+            commit_required: false,
             files: vec![],
             commands: vec![],
             can_review,
             needs_review: false,
             reason: String::new(),
         };
+        let plan = match saved(db, &task.id) {
+            Ok(plan) => plan,
+            Err(error) if error.is::<rusqlite::Error>() => return Err(error),
+            Err(_) => {
+                row.needs_review = true;
+                row.reason =
+                    "The saved workspace plan is invalid. Review workspace setup again.".into();
+                rows.push(row);
+                continue;
+            }
+        };
         if let Some(plan) = &plan {
             row.branch.clone_from(&plan.review.branch);
             row.reviewed_base.clone_from(&plan.review.base);
             row.reserved_base.clone_from(&plan.reserved);
+            if let Some(input) = &plan.review.input {
+                row.edits = input.files.iter().map(|file| file.edit.clone()).collect();
+                row.commit_required = true;
+                row.edits_status = if row.task_head.is_some() {
+                    format!("Selected input {} from {}", input.commit, input.parent)
+                } else {
+                    "Selected versions require a separate local input commit before work starts."
+                        .into()
+                };
+            }
             row.files = plan
                 .review
                 .copies
@@ -1508,15 +1775,56 @@ pub(crate) fn projection(db: &Connection, tasks: &[TaskDto]) -> Result<Vec<Works
                 .collect();
             row.commands.clone_from(&plan.review.commands);
         }
-        if row.reserved_base.is_none() {
-            let observed = repositories.entry(&task.project_id).or_insert_with(|| {
-                project(db, &task.id)
-                    .ok()
-                    .and_then(|(repo, _)| super::branch::local(&repo).ok().map(|refs| (repo, refs)))
-            });
+        let pending = matches!(task.lifecycle.as_str(), "backlog" | "ready");
+        let returned = if pending {
+            super::branch::returned_parent(db, &task.id)?
+        } else {
+            None
+        };
+        if pending && (returned.is_some() || row.reserved_base.is_some()) {
+            if returned.is_some()
+                && task.active_attempt.is_none()
+                && !can_review
+                && !row.commit_required
+                && row.reserved_base.is_some()
+                && row.reserved_base == row.task_head
+                && plan
+                    .as_ref()
+                    .is_some_and(|plan| current(db, &task.id, plan).is_ok())
+            {
+                row.fresh_plan_parent = returned;
+            } else {
+                row.needs_review = true;
+                row.reason = "Check the retained task copy and starting branch. Restore the reviewed state or create a separate draft.".into();
+            }
+        } else if row.reserved_base.is_none() {
+            let observed = match repositories.entry(&task.project_id) {
+                std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    let repo = match project(db, &task.id) {
+                        Ok((repo, reference)) => super::branch::local(&repo)
+                            .ok()
+                            .map(|refs| (repo, reference, refs, None)),
+                        Err(error) if error.is::<rusqlite::Error>() => return Err(error),
+                        Err(_) => None,
+                    };
+                    entry.insert(repo)
+                }
+            };
+            if let Some((repo, reference, _, valid)) = observed.as_mut() {
+                if task.workflow.as_ref().is_some_and(|selection| {
+                    selection.family == crate::domain::WorkflowFamily::SingleAgent
+                }) && !*valid.get_or_insert_with(|| registered_commit_available(repo, reference))
+                {
+                    row.needs_review = true;
+                    row.reason = BASE_CHANGED.into();
+                    rows.push(row);
+                    continue;
+                }
+            }
             if let Some((repo, tip)) = observed
                 .as_ref()
-                .and_then(|(repo, refs)| refs.get(&row.branch).map(|tip| (repo, tip)))
+                .and_then(|(repo, _, refs, _)| refs.get(&row.branch).map(|tip| (repo, tip)))
             {
                 let observed = observed_hooks
                     .entry(&task.project_id)
@@ -1537,6 +1845,9 @@ pub(crate) fn projection(db: &Connection, tasks: &[TaskDto]) -> Result<Vec<Works
                 } else if let Some(plan) = &plan {
                     let changed = checkout_identity(repo).ok().as_ref()
                         != Some(&plan.review.checkout)
+                        || (row.commit_required
+                            && (tip != &row.reviewed_base
+                                || repo.branch.as_ref() != Some(&row.branch)))
                         || policy(db, &task.id)? != plan.review.policy
                         || plan.review.inputs.get("AgentPane/agents")
                             != Some(&agents(db, &task.id)?)

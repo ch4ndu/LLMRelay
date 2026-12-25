@@ -147,6 +147,16 @@ pub(crate) fn bind_checkout_delta(
         manifest.task_changed_paths =
             crate::snapshot::task_changed_paths(&serde_json::from_str(&json)?, manifest)?;
         manifest.baseline_snapshot_id = Some(baseline.to_owned());
+    } else if let Some(input) = crate::workspace::reservation::input(&connection, &task)? {
+        let id = policy["baseline_snapshot_id"]
+            .as_str()
+            .ok_or_else(|| anyhow!("Missing selected input baseline."))?;
+        if input.commit != manifest.original_base {
+            bail!("The selected input commit changed.")
+        }
+        let baseline = crate::workspace::overlay::baseline(&connection, &task, id, &input.commit)?;
+        manifest.task_changed_paths = crate::snapshot::task_changed_paths(&baseline, manifest)?;
+        manifest.baseline_snapshot_id = Some(id.to_owned());
     }
     crate::store::json_hash(manifest)
 }
@@ -633,6 +643,7 @@ impl ReviewService {
         if transaction.execute("UPDATE freeze_intents SET state='complete',result_snapshot_id=?1,updated_at=?2 WHERE id=?3 AND state='capturing'",params![persisted_id,now,freeze_id])? != 1 {
             bail!("Single agent capture intent changed before publication")
         }
+        crate::scheduler::run_controls::settle_places(&transaction)?;
         transaction.commit()?;
         drop(connection);
         crate::delivery::round::release_copy(
@@ -1116,16 +1127,22 @@ impl ReviewService {
     }
 
     pub fn materialize_rework(&self, snapshot_id: &str, destination: &Path) -> Result<()> {
-        let (manifest_json, repository_path, base, head): (String, String, String, String) = {
+        let (manifest_json, repository_path, base, head, task): (
+            String,
+            String,
+            String,
+            String,
+            String,
+        ) = {
             let connection = self.store.lock()?;
             connection
                 .query_row(
-                    "SELECT s.manifest_json,p.repository_path,a.base_revision,s.snapshot_base
+                    "SELECT s.manifest_json,p.repository_path,a.base_revision,s.snapshot_base,a.task_id
                  FROM snapshots s JOIN attempts a ON a.id=s.attempt_id
                  JOIN tasks t ON t.id=a.task_id JOIN projects p ON p.id=t.project_id
                  WHERE s.id=?1 AND s.complete=1 AND s.kind IN ('accepted','candidate')",
                     [snapshot_id],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?,row.get(4)?)),
                 )
                 .optional()?
                 .ok_or_else(|| anyhow!("unknown rework snapshot"))?
@@ -1143,6 +1160,29 @@ impl ReviewService {
             || !crate::workspace::is_ancestor(&repository, &base, &head)?
         {
             bail!("The rework snapshot does not descend from the reserved commit.")
+        }
+        let reader = self.store.independent_reader()?;
+        let selected = crate::workspace::reservation::input(&*reader.lock()?, &task)?;
+        if let Some(input) = selected {
+            let id = manifest
+                .baseline_snapshot_id
+                .as_deref()
+                .ok_or_else(|| anyhow!("Missing selected input."))?;
+            let baseline =
+                crate::workspace::overlay::baseline(&*reader.lock()?, &task, id, &input.commit)?;
+            if input.commit != base
+                || uuid::Uuid::parse_str(id)?.to_string() != id
+                || crate::snapshot::task_changed_paths(&baseline, &manifest)?
+                    != manifest.task_changed_paths
+            {
+                bail!("The rework input or reviewed changes differ from the saved selection.")
+            }
+            crate::snapshot::verify_saved(
+                &baseline,
+                &crate::store::json_hash(&baseline)?,
+                &self.snapshots_root.join(id),
+                None,
+            )?;
         }
         crate::workspace::create_detached_worktree(&repository, destination, &head)?;
         crate::snapshot::materialize(

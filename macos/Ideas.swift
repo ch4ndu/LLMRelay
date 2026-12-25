@@ -311,7 +311,7 @@ extension DesktopModel {
         let project = state.row("projects", visibleProjectID)
         let owner = project["archived"].flag ? "" : project.id
         openIdea(paste ? ["paste": "", "project_id": owner.isEmpty ? .null : .string(owner)]
-                       : ["rows": [.ideaEdit(projectID: owner)]])
+                       : ["rows": [.ideaEdit(projectID: owner)]], newRow: !paste)
     }
 
     func saveIdeas(_ form: DesktopForm, action: IdeaAction, review: String, origin: DesktopBinding) {
@@ -908,6 +908,13 @@ struct IdeaEditor: View {
             }
             selectors(projects, origin: origin)
             if !owner.isNull && !selection.isNull && !main {
+                RunAloneChoice(parallel: Binding(get: { selection["allow_parallel"].flag }, set: { value in
+                    fullAccess = false
+                    update(0) { item in
+                        item["selection"]["allow_parallel"] = .bool(value)
+                        item["selection"] = item["selection"].ideaSelection
+                    }
+                }))
                 StartingBranchPicker(model: model, project: owner, choices: $branches,
                                      name: text("startingBranch"), inheritDefault: true)
                 Text("The branch is saved when you create a task. Save for later keeps the idea without a branch.")
@@ -962,7 +969,13 @@ struct IdeaEditor: View {
             RunWithMenu(model: model, project: owner, current: selection, allowLater: true) { choice in
                 guard model.editingIdea == form else { model.showError(DesktopError.stale.localizedDescription); return }
                 fullAccess = false
-                update(0) { $0["selection"] = choice }
+                var selected = choice
+                if model.newIdeaRowID == first.id, selection.isNull,
+                   selected["workspace_mode"] == "isolated_worktree", selected.fields["allow_parallel"] == nil {
+                    selected["allow_parallel"] = true
+                }
+                if !selected.isNull { model.newIdeaRowID = nil }
+                update(0) { $0["selection"] = selected }
             }
         }
         if selection.isNull {
@@ -1030,16 +1043,6 @@ struct IdeaEditor: View {
         })) {
             Text("Separate workspace").tag(false)
             Text("Original folder").tag(true)
-        }
-        if !main {
-            Toggle("Allow this task to run alongside another task", isOn: Binding(
-                get: { selection["allow_parallel"].flag }, set: { value in
-                    fullAccess = false
-                    update(0) { item in
-                        item["selection"]["allow_parallel"] = .bool(value)
-                        item["selection"] = item["selection"].ideaSelection
-                    }
-                }))
         }
     }
 
@@ -1214,6 +1217,6 @@ struct IdeaEditor: View {
         let mode = owner["queue_paused"].flag
             ? "Manual · Queue task waits for you."
             : "Automatic · Queued work can start immediately."
-        return mode + " Start requests only this task and keeps the mode. Work uses the usual prompts and can use credits and a task slot."
+        return mode + " Start requests only this task and keeps the mode. Work needs room in the app and project, uses the usual prompts and can use credits."
     }
 }

@@ -136,14 +136,54 @@ fn scope(db: &Connection, task: &str, affected: &[EndDependent]) -> Result<Strin
 
 pub(super) fn projection(db: &Connection, task: &str) -> Result<TaskEndDto> {
     let mut record = db.query_row(
-        "WITH accepted_branch AS (
+        "WITH RECURSIVE accepted_branch AS (
             SELECT o.task_id FROM task_branch_owners o JOIN claims c ON c.attempt_id=o.attempt_id
             JOIN attempts a ON a.id=o.attempt_id AND a.task_id=o.task_id AND a.status='done'
             JOIN snapshots s ON s.id=a.accepted_snapshot_id AND s.attempt_id=a.id AND s.complete=1
             JOIN sealed_local_candidates r ON r.attempt_id=a.id AND r.candidate_hash=s.manifest_hash
             WHERE o.task_id=?1 AND o.state='owned' AND c.task_id=o.task_id AND c.state='running'
               AND s.workspace_id=o.workspace_id AND s.candidate_head=o.head AND s.manifest_hash=a.candidate_hash
-              AND a.human_acceptance_at IS NOT NULL)
+              AND a.human_acceptance_at IS NOT NULL),
+         -- Request changes can carry the parent's review snapshot into the child.
+         review_lineage(attempt_id,source_id,successor) AS (
+            SELECT a.id,NULL,NULL FROM attempts a JOIN tasks t ON t.id=a.task_id
+            JOIN task_branch_owners o ON o.attempt_id=a.id AND o.task_id=t.id AND o.state='owned'
+            JOIN claims c ON c.attempt_id=a.id AND c.task_id=t.id AND c.state='running'
+            WHERE t.id=?1 AND t.lifecycle IN ('in_progress','awaiting_review','ending')
+              AND a.status='running' AND a.human_acceptance_at IS NULL
+              AND a.rowid=(SELECT max(rowid) FROM attempts WHERE task_id=t.id)
+              AND NOT EXISTS(SELECT 1 FROM operation_receipts WHERE actor_key=t.id
+                  AND operation_kind='pull_request_v5')
+            UNION
+            SELECT parent.id,i.snapshot_id,child.id FROM review_lineage l
+            JOIN rework_intents i ON i.new_attempt_id=l.attempt_id AND i.state='completed'
+            JOIN attempts child ON child.id=i.new_attempt_id AND child.parent_attempt_id=i.parent_attempt_id
+            JOIN attempts parent ON parent.id=i.parent_attempt_id AND parent.task_id=child.task_id
+            JOIN task_branch_owners prior ON prior.attempt_id=parent.id AND prior.state='retained'
+            JOIN task_branch_owners next ON next.attempt_id=child.id AND next.parent=parent.id
+              AND next.task_id=prior.task_id AND next.branch=prior.branch
+            JOIN workspaces w ON w.id=next.workspace_id AND w.worktree_head=prior.head
+            WHERE parent.task_id=?1 AND parent.status='reworked' AND parent.human_acceptance_at IS NULL
+              AND parent.accepted_snapshot_id=i.snapshot_id
+              AND json_extract(CASE WHEN json_valid(i.result_json) THEN i.result_json END,'$.claim_transferred')=1
+         ),
+         reviewed AS (
+            SELECT a.id,l.successor,s.id AS snapshot FROM review_lineage l JOIN attempts a ON a.id=l.attempt_id
+            JOIN task_branch_owners o ON o.attempt_id=a.id AND o.task_id=a.task_id
+            JOIN snapshots s ON s.id=a.accepted_snapshot_id AND s.attempt_id=a.id AND s.kind='accepted'
+              AND s.complete=1 AND s.workspace_id=o.workspace_id AND s.candidate_head=o.head
+              AND s.original_base=a.base_revision AND s.workspace_hash=s.manifest_hash
+              AND s.manifest_hash=a.candidate_hash
+            JOIN local_review_rounds r ON r.attempt_id=a.id AND r.commit_oid=o.head AND r.candidate_hash=a.candidate_hash
+            JOIN freeze_intents f ON f.id=r.freeze_id AND f.state='complete' AND f.result_snapshot_id=r.snapshot_id
+            JOIN snapshots candidate ON candidate.id=r.snapshot_id AND candidate.kind='candidate'
+              AND candidate.attempt_id=a.id AND candidate.complete=1 AND candidate.workspace_id=o.workspace_id
+              AND candidate.candidate_head=o.head AND candidate.manifest_hash=r.candidate_hash
+              AND candidate.workspace_hash=r.candidate_hash
+            WHERE a.phase='awaiting_human_review' AND (l.source_id=s.id OR (l.source_id IS NULL
+              AND EXISTS(SELECT 1 FROM tasks WHERE id=?1 AND lifecycle IN ('awaiting_review','ending'))))
+              AND NOT EXISTS(SELECT 1 FROM local_review_rounds WHERE attempt_id=a.id AND snapshot_id IS NULL)
+         )
          SELECT t.version,e.phase,e.reason,e.choice,e.end_id,e.draft_id,
             (SELECT id FROM attempts WHERE task_id=t.id ORDER BY created_at DESC,rowid DESC LIMIT 1),
             (SELECT count(*) FROM workspaces w JOIN attempts a ON a.id=w.attempt_id WHERE a.task_id=t.id),
@@ -156,8 +196,10 @@ pub(super) fn projection(db: &Connection, task: &str) -> Result<TaskEndDto> {
                  THEN 'Use Project setup to manage this check.'
                  WHEN (t.lifecycle='done' OR EXISTS(SELECT 1 FROM workflow_result_bindings b JOIN attempts a
                     ON a.id=b.attempt_id WHERE a.task_id=t.id AND b.state='accepted')
-                    OR EXISTS(SELECT 1 FROM attempts WHERE task_id=t.id AND
-                    (human_acceptance_at IS NOT NULL OR accepted_snapshot_id IS NOT NULL)))
+                    OR EXISTS(SELECT 1 FROM attempts a WHERE a.task_id=t.id AND a.human_acceptance_at IS NOT NULL)
+                    OR EXISTS(SELECT 1 FROM attempts a WHERE a.task_id=t.id AND a.accepted_snapshot_id IS NOT NULL
+                      AND NOT EXISTS(SELECT 1 FROM reviewed r WHERE r.snapshot=a.accepted_snapshot_id
+                        AND (r.id=a.id OR (r.successor=a.id AND a.phase!='awaiting_human_review')))))
                     AND NOT EXISTS(SELECT 1 FROM accepted_branch)
                     AND NOT EXISTS(SELECT 1 FROM rework_intents ri
                       JOIN attempts child ON child.id=ri.new_attempt_id AND child.task_id=t.id
@@ -424,7 +466,7 @@ fn fence(tx: &Transaction<'_>, task: &str, now: &str) -> Result<()> {
     Ok(())
 }
 
-#[derive(PartialEq)]
+#[derive(PartialEq, serde::Serialize)]
 struct Generation {
     kind: String,
     id: String,
@@ -443,8 +485,21 @@ struct Generation {
 }
 
 fn generations(db: &Connection, task: &str) -> Result<Vec<Generation>> {
+    task_generations(db, task, false)
+}
+
+pub(crate) fn cleanup_evidence(db: &Connection, task: &str) -> Result<String> {
+    let actors = task_generations(db, task, true)?;
+    for actor in &actors {
+        actor.check_exit(None)?;
+    }
+    json_hash(&actors)
+}
+
+fn task_generations(db: &Connection, task: &str, all: bool) -> Result<Vec<Generation>> {
     let mut query = db.prepare(
-        "WITH owned AS (SELECT attempt_id FROM task_end_attempts WHERE task_id=?1),
+        "WITH owned AS (SELECT attempt_id FROM task_end_attempts WHERE task_id=?1 AND NOT ?2
+                        UNION SELECT id FROM attempts WHERE task_id=?1 AND ?2),
           actors AS (SELECT s.* FROM sessions s JOIN role_generations g ON g.id=s.role_generation_id
                      JOIN owned o ON o.attempt_id=g.attempt_id)
          SELECT 'session',id,transcript_epoch,process_identity_json,recovery_root_pid,recovery_process_group_id,
@@ -459,7 +514,7 @@ fn generations(db: &Connection, task: &str) -> Result<Vec<Generation>> {
             FROM check_runs WHERE attempt_id IN (SELECT attempt_id FROM owned)
          ORDER BY 1,2,3")?;
     let mut rows = query
-        .query_map([task], |r| {
+        .query_map(params![task, all], |r| {
             Ok(Generation {
                 kind: r.get(0)?,
                 id: r.get(1)?,
@@ -528,6 +583,10 @@ impl Generation {
     }
 
     fn verify(&self, boot: &str, inventory: &[(u32, i32, String)]) -> Result<()> {
+        self.check_exit(Some((boot, inventory)))
+    }
+
+    fn check_exit(&self, live: Option<(&str, &[(u32, i32, String)])>) -> Result<()> {
         let exit: Value = serde_json::from_str(self.exit.as_deref().unwrap_or("null"))?;
         if self.members.is_empty()
             && self.root.is_none()
@@ -550,7 +609,8 @@ impl Generation {
             return Ok(());
         }
         let recorded = self.boot.as_deref().context("Missing launch boot")?;
-        if crate::supervisor::boot_identity_proves_reboot(recorded, boot) {
+        let boot = live.map_or(recorded, |(boot, _)| boot);
+        if live.is_some() && crate::supervisor::boot_identity_proves_reboot(recorded, boot) {
             if let Some(raw) = &self.anchor {
                 let anchor: ProcessGenerationAnchor = serde_json::from_str(raw)?;
                 if anchor.boot_identity != recorded {
@@ -568,16 +628,18 @@ impl Generation {
         {
             bail!("Missing process birth evidence")
         }
-        crate::recovery::verify_generation_absent_evidence(
-            &self.kind,
-            &self.id,
-            &self.members,
-            self.group,
-            Some(&anchor),
-            Some(recorded),
-            boot,
-            inventory,
-        )?;
+        if let Some((_, inventory)) = live {
+            crate::recovery::verify_generation_absent_evidence(
+                &self.kind,
+                &self.id,
+                &self.members,
+                self.group,
+                Some(&anchor),
+                Some(recorded),
+                boot,
+                inventory,
+            )?;
+        }
         if !self.settled {
             bail!("Output is not settled")
         }
@@ -971,8 +1033,8 @@ fn ownership_hold(db: &Connection, task: &str) -> Result<Option<String>> {
             OR EXISTS(SELECT 1 FROM freeze_intents WHERE attempt_id IN owned AND state IN ('reserved','capturing','recovery_required'))
             OR EXISTS(SELECT 1 FROM rework_intents WHERE (new_attempt_id IN owned OR parent_attempt_id IN owned)
                 AND state IN ('materializing','recovery_required') AND id NOT IN (SELECT id FROM failed_rework))
-            OR EXISTS(SELECT 1 FROM operation_receipts WHERE operation_kind='taskdeck_delivery_pending'
-                AND actor_key=(SELECT p.repository_identity FROM tasks t JOIN projects p ON p.id=t.project_id WHERE t.id=?1))
+            OR EXISTS(SELECT 1 FROM delivery_holds WHERE repository_identity IS NULL OR
+                repository_identity=(SELECT p.repository_identity FROM tasks t JOIN projects p ON p.id=t.project_id WHERE t.id=?1))
             THEN 'A permission, message, review or workspace operation is unsettled. Check delivery and recovery before retrying End.'
           WHEN EXISTS(SELECT 1 FROM recovery_records r WHERE r.state='attention_required'
              AND r.id NOT IN (SELECT recovery_id FROM failed_workspace)
@@ -1211,8 +1273,13 @@ fn advance(app: &Application, pending: &PendingEnd) -> Result<Option<Value>> {
     if let (Stop::Quiet, Some(snapshot)) = (&stop, &before) {
         if let Err(error) = snapshot.verify_folders(&app.paths.artifacts) {
             stop = Stop::Held(error.to_string());
-        } else if let Err(error) = crate::delivery::round::check_end(&*app.store.lock()?, task) {
-            stop = Stop::Held(error.to_string());
+        } else {
+            let db = app.store.lock()?;
+            if let Err(error) = crate::delivery::round::check_end(&db, task)
+                .and_then(|()| crate::workspace::branch::verify_transfers_for_end(&db, task))
+            {
+                stop = Stop::Held(error.to_string());
+            }
         }
     }
     let mut db = app.store.lock()?;

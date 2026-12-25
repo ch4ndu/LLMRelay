@@ -1031,6 +1031,9 @@ fn command_features(features: &[String], command: &HumanCommand) -> Result<bool,
             | HumanCommand::SetStartingBranch { .. }
             | crate::domain::HumanCommand::SetDeliveryRepository { .. }
             | HumanCommand::ResumeReviewCommit { .. }
+            | HumanCommand::CleanupWorkspace { .. }
+            | HumanCommand::SetCapacity { .. }
+            | HumanCommand::SetProviderCapacity { .. }
     ) {
         return Err(human_command_error_response(
             command.operation_id(),
@@ -2298,7 +2301,7 @@ pub(crate) mod web_operation_tests {
     async fn serve_refuses_other_schema_before_creating_runtime_files() -> Result<()> {
         use std::os::unix::fs::DirBuilderExt;
 
-        for version in [1, 2, 3, 4, 6] {
+        for version in [1, 2, 3, 4, 5, 7] {
             let root =
                 std::env::temp_dir().join(format!("agentpane-schema-{}", uuid::Uuid::new_v4()));
             let paths = InstancePaths::resolve(Some(root))?;
@@ -2437,14 +2440,7 @@ pub(crate) mod web_operation_tests {
         AttachmentBinding,
         AttachmentBinding,
     ) {
-        let root = std::env::temp_dir().join(format!(
-            "agentpane-server-cmux-boundary-{}",
-            uuid::Uuid::new_v4()
-        ));
-        std::fs::create_dir_all(&root).unwrap();
-        let paths = InstancePaths::resolve(Some(root.clone())).unwrap();
-        paths.create().unwrap();
-        let store = Store::open(&paths.database).unwrap();
+        let (root, paths, store) = server_test_store();
         let connection = store.lock().unwrap();
         connection.execute_batch(
             "INSERT INTO projects(id,display_name,repository_path,repository_identity,base_revision,created_at,updated_at)
@@ -2462,7 +2458,19 @@ pub(crate) mod web_operation_tests {
         (root, app, target, other)
     }
 
-    fn server_test_repository(
+    fn server_test_store() -> (std::path::PathBuf, InstancePaths, Store) {
+        let root = std::env::temp_dir().join(format!(
+            "agentpane-server-cmux-boundary-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let paths = InstancePaths::resolve(Some(root.clone())).unwrap();
+        paths.create().unwrap();
+        let store = Store::open(&paths.database).unwrap();
+        (root, paths, store)
+    }
+
+    pub(crate) fn server_test_repository(
         root: &std::path::Path,
         files: usize,
     ) -> crate::workspace::RepositoryInfo {
@@ -2475,20 +2483,13 @@ pub(crate) mod web_operation_tests {
             )
             .unwrap();
         }
-        for arguments in [
-            "init -q",
-            "add -- .",
-            "-c user.name=Fixture -c user.email=fixture@example.invalid -c commit.gpgsign=false -c core.hooksPath=/dev/null commit -qm fixture",
-        ] {
+        let git = |arguments: &[&str]| {
             let mut command = std::process::Command::new("git");
-            command.current_dir(&path).args(arguments.split_whitespace());
-            for variable in [
-                "GIT_AUTHOR_NAME",
-                "GIT_AUTHOR_EMAIL",
-                "GIT_COMMITTER_NAME",
-                "GIT_COMMITTER_EMAIL",
-            ] {
-                command.env_remove(variable);
+            command.current_dir(&path).args(arguments);
+            for (key, _) in std::env::vars_os() {
+                if key.as_encoded_bytes().starts_with(b"GIT_") {
+                    command.env_remove(key);
+                }
             }
             let output = command.output().unwrap();
             assert!(
@@ -2496,7 +2497,29 @@ pub(crate) mod web_operation_tests {
                 "{}",
                 String::from_utf8_lossy(&output.stderr)
             );
+            String::from_utf8(output.stdout).unwrap()
+        };
+        git(&["init", "-q", "-b", "main"]);
+        let message = "fixture";
+        assert!(!message.contains(['\n', '\r', ':']));
+        let mut commit = vec![
+            "-c",
+            "user.useConfigOnly=true",
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "commit",
+            "-qm",
+            message,
+        ];
+        if files == 0 {
+            commit.push("--allow-empty");
+        } else {
+            git(&["add", "--", "."]);
         }
+        git(&commit);
+        assert_eq!(git(&["log", "-1", "--format=%B"]).trim(), message);
         crate::workspace::inspect(&path).unwrap()
     }
 
@@ -2606,7 +2629,7 @@ pub(crate) mod web_operation_tests {
         };
         let mut headers = HeaderMap::new();
         headers.insert(protocol::HTTP_HEADER, HeaderValue::from_static(
-            r#"{"generation":5,"client_kind":"browser","required_features":["http_operational_v1"]}"#));
+            r#"{"generation":6,"client_kind":"browser","required_features":["http_operational_v1"]}"#));
         headers.insert(
             header::HOST,
             HeaderValue::from_static("server-boundary.test"),
@@ -2843,8 +2866,12 @@ pub(crate) mod web_operation_tests {
         {
             let db = app.store.lock()?;
             db.execute(
-                "UPDATE projects SET repository_path=?1,repository_identity=?2 WHERE id='project'",
-                params![repository.root.to_string_lossy(), repository.identity],
+                "UPDATE projects SET repository_path=?1,repository_identity=?2,base_revision=?3 WHERE id='project'",
+                params![repository.root.to_string_lossy(), repository.identity, repository.head],
+            )?;
+            db.execute(
+                "UPDATE attempts SET base_revision=?1 WHERE id='attempt'",
+                [&repository.head],
             )?;
             db.execute(
                 "INSERT INTO workspaces(id,attempt_id,repository_identity,path,base_revision,worktree_head,
@@ -2854,8 +2881,8 @@ pub(crate) mod web_operation_tests {
             )?;
             db.execute(
                 "INSERT INTO snapshots(id,attempt_id,kind,snapshot_base,manifest_hash,manifest_json,
-                   complete,created_at,workspace_id,workspace_hash)
-                 VALUES('saved','attempt','checkpoint',?1,?2,?3,1,'now','workspace',?2)",
+                   complete,created_at,workspace_id,workspace_hash,original_base,candidate_head)
+                 VALUES('saved','attempt','checkpoint',?1,?2,?3,1,'now','workspace',?2,?1,?1)",
                 params![repository.head, hash, serde_json::to_string(&manifest)?],
             )?;
         }
@@ -3619,7 +3646,31 @@ pub(crate) mod web_operation_tests {
     async fn checked_legacy_import_distinguishes_stale_preview_and_unreadable_committed_receipt() {
         use serde_json::json;
 
-        let (root, app, _, _) = server_test_application();
+        // Previous-CLI setup proofs belong to the synthetic dispatch fixture.
+        let (root, app, repository) = tokio::task::spawn_blocking(|| {
+            let (root, paths, store) = server_test_store();
+            let repository = server_test_repository(&root, 1);
+            let db = store.lock().unwrap();
+            db.execute(
+                "INSERT INTO projects(id,display_name,repository_path,repository_identity,base_revision,created_at,updated_at)
+                 VALUES('project','project',?1,?2,?3,'now','now')",
+                params![repository.root.to_string_lossy(), repository.identity, repository.head],
+            ).unwrap();
+            crate::workspace::branch::register(
+                &db,
+                "project",
+                crate::workspace::branch::registration_input(&repository).unwrap(),
+            )
+            .unwrap();
+            drop(db);
+            let executable = std::env::current_exe().unwrap();
+            let hooks = crate::providers::install_hook_assets(&paths, &executable).unwrap();
+            let app = Application::new_with_synthetic_dispatch_for_tests(paths, store, executable, hooks)
+                .unwrap();
+            (root, app, repository)
+        })
+        .await
+        .unwrap();
         let source = root.join("legacy-task.md");
         std::fs::write(
             &source,
@@ -3739,6 +3790,12 @@ updated: 2026-01-01T00:00:00Z
             knowledge_response_json(response).await["result"]["operation_id"],
             "legacy-op"
         );
+        let tip: String = state.app.store.lock().unwrap().query_row(
+            "SELECT selected_tip FROM task_starting_branches WHERE task_id='legacy-task' AND branch='main'",
+            [],
+            |row| row.get(0),
+        ).unwrap();
+        assert_eq!(tip, repository.head);
         state
             .app
             .store
@@ -3781,7 +3838,7 @@ updated: 2026-01-01T00:00:00Z
         let (root, app, _, _) = server_test_application();
         let (state, mut headers, _shutdown) = browser_state(app);
         headers.insert(HeaderName::from_static(protocol::HTTP_HEADER), HeaderValue::from_static(
-            r#"{"generation":5,"client_kind":"browser","required_features":["http_operational_v1","project_knowledge_v1"]}"#));
+            r#"{"generation":6,"client_kind":"browser","required_features":["http_operational_v1","project_knowledge_v1"]}"#));
         let actor = KnowledgeUserActor {
             user_id: "human_control".into(),
         };
@@ -3975,7 +4032,7 @@ updated: 2026-01-01T00:00:00Z
         );
         let mut headers = headers;
         headers.insert(HeaderName::from_static(protocol::HTTP_HEADER), HeaderValue::from_static(
-            r#"{"generation":5,"client_kind":"browser","required_features":["http_operational_v1","project_knowledge_v1"]}"#));
+            r#"{"generation":6,"client_kind":"browser","required_features":["http_operational_v1","project_knowledge_v1"]}"#));
         let response = api_knowledge_preview(
             State(state.clone()),
             make_request(headers.clone(), " ".repeat(32 * 1024 + 1)),
@@ -4150,7 +4207,7 @@ updated: 2026-01-01T00:00:00Z
         .entity_id;
         let (state, mut headers, _shutdown) = browser_state(app);
         headers.insert(HeaderName::from_static(protocol::HTTP_HEADER), HeaderValue::from_static(
-            r#"{"generation":5,"client_kind":"browser","required_features":["http_operational_v1","project_knowledge_v1"]}"#));
+            r#"{"generation":6,"client_kind":"browser","required_features":["http_operational_v1","project_knowledge_v1"]}"#));
         let store = &state.app.store;
         let operation_id = "revalidate-oversized";
         let draft = serde_json::json!({"kind":"mutate","request":{
@@ -4447,7 +4504,7 @@ updated: 2026-01-01T00:00:00Z
 
         let (state, mut headers, _shutdown) = browser_state(app);
         headers.insert(HeaderName::from_static(protocol::HTTP_HEADER), HeaderValue::from_static(
-            r#"{"generation":5,"client_kind":"browser","required_features":["http_operational_v1","project_knowledge_v1"]}"#));
+            r#"{"generation":6,"client_kind":"browser","required_features":["http_operational_v1","project_knowledge_v1"]}"#));
         let persisted = || {
             state
                 .app
@@ -4585,7 +4642,7 @@ updated: 2026-01-01T00:00:00Z
         let before = snapshot();
         let (state, mut headers, _) = browser_state(app.clone());
         headers.insert(protocol::HTTP_HEADER, HeaderValue::from_static(
-            r#"{"generation":5,"client_kind":"browser","required_features":["http_operational_v1","task_interactions_v1"]}"#,
+            r#"{"generation":6,"client_kind":"browser","required_features":["http_operational_v1","task_interactions_v1"]}"#,
         ));
         let mut sample = crate::domain::PermissionCoverageSample {
             request_id: "preview-request".into(),
@@ -5162,7 +5219,7 @@ updated: 2026-01-01T00:00:00Z
         let (root, app, _, _) = server_test_application();
         let (state, mut headers, _) = browser_state(app);
         headers.insert(protocol::HTTP_HEADER, HeaderValue::from_static(
-            r#"{"generation":5,"client_kind":"browser","required_features":["http_operational_v1"]}"#,
+            r#"{"generation":6,"client_kind":"browser","required_features":["http_operational_v1"]}"#,
         ));
         let command = HumanCommand::RequestRecipeScheduleOccurrenceStop {
             operation_id: "typed-stop".into(),
@@ -5205,7 +5262,7 @@ updated: 2026-01-01T00:00:00Z
             StatusCode::ACCEPTED
         );
         headers.insert(protocol::HTTP_HEADER, HeaderValue::from_str(&serde_json::json!({
-            "generation":5,"client_kind":"browser",
+            "generation":6,"client_kind":"browser",
             "required_features":["http_operational_v1",protocol::SCHEDULE_OCCURRENCE_STOP_INTENT_FEATURE]
         }).to_string()).unwrap());
         assert_eq!(
@@ -5603,7 +5660,7 @@ updated: 2026-01-01T00:00:00Z
             protocol::HTTP_HEADER,
             HeaderValue::from_str(
                 &serde_json::json!({
-                    "generation": 5,
+                    "generation": 6,
                     "client_kind": "browser",
                     "required_features": ["http_operational_v1", protocol::HISTORY_VIEW_FEATURE],
                 })
@@ -5682,7 +5739,7 @@ updated: 2026-01-01T00:00:00Z
             protocol::HTTP_HEADER,
             HeaderValue::from_str(
                 &serde_json::json!({
-                    "generation": 5,
+                    "generation": 6,
                     "client_kind": "browser",
                     "required_features": ["http_operational_v1", protocol::PROVIDER_VALIDATION_FEATURE],
                 })

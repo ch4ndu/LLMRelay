@@ -109,6 +109,7 @@ fn workspace_setup_reviews_exact_inputs_and_blocks_private_snapshot_bytes() -> R
         reservation::preview(
             &store,
             reservation::Request {
+                edits: vec![],
                 starting_branch: None,
                 task_id: "task".into(),
                 expected_version: version,
@@ -161,6 +162,7 @@ fn workspace_setup_reviews_exact_inputs_and_blocks_private_snapshot_bytes() -> R
     assert_eq!(before["commit_hooks"], serde_json::json!([]));
     assert!(!before.to_string().contains("private-fixture-value"));
     let approve = |key: &str| HumanCommand::ApproveWorkspaceSetup {
+        edits: vec![],
         allow_commit_hooks: false,
         starting_branch: None,
         operation_id: "approve".into(),
@@ -246,6 +248,7 @@ fn workspace_setup_reviews_exact_inputs_and_blocks_private_snapshot_bytes() -> R
     let skipped = workflow::execute(
         &store,
         &HumanCommand::ApproveWorkspaceSetup {
+            edits: vec![],
             starting_branch: None,
             operation_id: "skip".into(),
             allow_commit_hooks: false,
@@ -266,6 +269,7 @@ fn workspace_setup_reviews_exact_inputs_and_blocks_private_snapshot_bytes() -> R
     workflow::execute(
         &store,
         &HumanCommand::ApproveWorkspaceSetup {
+            edits: vec![],
             starting_branch: None,
             operation_id: "reselect".into(),
             allow_commit_hooks: false,

@@ -92,7 +92,7 @@ impl Scope {
         )?;
         let (workspace, inspected_base) = match queued {
             Some(review) => (review.scope()?, Some(review.base.clone())),
-            None => crate::workspace::reservation::scope(db, task)?,
+            None => crate::workspace::reservation::scope(db, task, manual_start)?,
         };
         if crate::delivery::dependencies::required(db, task)? {
             let root:String=db.query_row("SELECT repository_path FROM projects p JOIN tasks t ON t.project_id=p.id WHERE t.id=?1",
@@ -201,6 +201,9 @@ pub(super) fn reviewed_start_hash(db: &Connection, task: &str, scope: Scope) -> 
         [task],
         |row| row.get(0),
     )?;
+    if let Some(parent) = crate::workspace::branch::returned_parent(db, task)? {
+        return json_hash(&("start_task", scope.hash, reviewed, parent));
+    }
     json_hash(&("start_task", scope.hash, reviewed))
 }
 

@@ -942,10 +942,15 @@ fn verify_lesson_evidence(
         ],
     )?;
     assert_eq!(delivery()?, None);
-    assert!(store.lock()?.execute(
+    let refusal = store.lock()?.execute(
         "INSERT INTO claims(id,task_id,attempt_id,repository_identity,state,created_at,updated_at)
           VALUES('racing','task','attempt',?1,'reserved','now','now')",
-          [&candidate.repository_identity]).unwrap_err().to_string().contains("finish applying"));
+        [&candidate.repository_identity],
+    ).unwrap_err();
+    assert_eq!(
+        refusal.to_string(),
+        "Resolve the pending publication or merge first."
+    );
     {
         let db = store.lock()?;
         let assert_publication_hold = || {

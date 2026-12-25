@@ -1265,7 +1265,7 @@ impl Store {
     #[cfg(test)]
     pub(crate) fn provider_check_capacity_available(&self, provider: Provider) -> Result<bool> {
         let connection = self.lock()?;
-        session_capacity_available(&connection, &provider.to_string(), false, None, None)
+        Ok(session_wait(&connection, &provider.to_string(), None, None, None)?.is_none())
     }
 
     pub(crate) fn request_expired_provider_check_stop(
@@ -2390,11 +2390,15 @@ fn record_main_checkout_proof_in(
 }
 
 #[derive(Debug)]
-pub(crate) struct RoleResumeCapacityError;
+pub(crate) struct RoleResumeCapacityError(String);
 
 impl std::fmt::Display for RoleResumeCapacityError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("role capacity is full for exact resume")
+        write!(
+            formatter,
+            "role capacity is full for exact resume. {}",
+            self.0
+        )
     }
 }
 
@@ -2483,11 +2487,11 @@ pub(crate) fn require_failure_stop_continuation_ready(
 
 // Raised only before issuing a launch permit or creating a native session.
 #[derive(Debug)]
-pub(crate) struct RoleLaunchCapacityError;
+pub(crate) struct RoleLaunchCapacityError(String);
 
 impl std::fmt::Display for RoleLaunchCapacityError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("role capacity is full; retry when an active session exits")
+        write!(formatter, "role capacity is full. {}", self.0)
     }
 }
 
@@ -5884,10 +5888,19 @@ impl Store {
     ) -> Result<Option<serde_json::Value>> {
         let mut connection = self.admission_connection()?;
         let transaction = connection.transaction()?;
+        let version: i64 = transaction.query_row("PRAGMA data_version", [], |row| row.get(0))?;
         if binding.role == RoleKind::FinalReviewer
             || crate::workflow::report_reminder_binding(&transaction, &binding.session_id, None)?
                 .as_ref()
                 != Some(binding)
+        {
+            return Ok(None);
+        }
+        // Readiness can inspect Git. Take the writer only after that check, and
+        // defer this turn if another connection changed the validated snapshot.
+        transaction.commit()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if transaction.query_row("PRAGMA data_version", [], |row| row.get::<_, i64>(0))? != version
         {
             return Ok(None);
         }
@@ -7496,6 +7509,7 @@ impl Store {
                 &now,
             )?;
         }
+        crate::scheduler::run_controls::settle_places(&transaction)?;
         transaction.commit()?;
         Ok(true)
     }
@@ -8887,8 +8901,8 @@ impl Store {
         }
         require_no_provider_failure_hold(&transaction, attempt_id, role, &lane_id)?;
         require_failure_stop_released(&transaction, attempt_id)?;
-        if !role_capacity_available(&transaction, &provider, role, None, None)? {
-            return Err(RoleLaunchCapacityError.into());
+        if let Some(reason) = role_wait(&transaction, &provider, role, attempt_id, None, None)? {
+            return Err(RoleLaunchCapacityError(reason).into());
         }
         let held:bool=transaction.query_row("SELECT EXISTS(SELECT 1 FROM attempts a JOIN tasks t ON t.id=a.task_id WHERE a.id=?1 AND (t.attention IN ('pause_requested','needs_recovery','restart_parked') OR (t.attention='resume_failed' AND NOT ?3) OR EXISTS(SELECT 1 FROM controls c WHERE c.attempt_id=a.id AND c.kind IN ('pause_now','pause_after_role','cancel') AND c.state='requested') OR (?2='manager' AND EXISTS(SELECT 1 FROM controls c WHERE c.attempt_id=a.id AND c.kind='setup_manager_change' AND c.state='held')) OR EXISTS(SELECT 1 FROM controls c WHERE c.attempt_id=a.id AND c.kind IN ('manager_stop','manager_change') AND c.state NOT IN ('finished','cancelled','superseded','rejected')) OR EXISTS(SELECT 1 FROM restart_candidates rc WHERE rc.attempt_id=a.id AND rc.state NOT IN ('resumed','released_fresh_dispatch','cancelled'))))",params![attempt_id,role.to_string(),admitted_under_hold],|row|row.get(0))?;
         if held {
@@ -9044,8 +9058,8 @@ impl Store {
         require_no_provider_failure_hold(&transaction, &attempt_id, role, &old_lane)?;
         require_failure_stop_released(&transaction, &attempt_id)?;
         let provider = config.provider.to_string();
-        if !role_capacity_available(&transaction, &provider, role, None, None)? {
-            bail!("role capacity is full")
+        if let Some(reason) = role_wait(&transaction, &provider, role, &attempt_id, None, None)? {
+            return Err(RoleLaunchCapacityError(reason).into());
         }
         let held:bool=transaction.query_row("SELECT EXISTS(SELECT 1 FROM tasks WHERE id=?1 AND (attention IN ('pause_requested','needs_recovery') OR (attention='paused' AND NOT ?2))) OR EXISTS(SELECT 1 FROM controls c WHERE c.attempt_id=?3 AND c.kind IN ('manager_stop','manager_change') AND c.state NOT IN ('finished','cancelled','superseded','rejected') AND (c.kind!='manager_change' OR c.state!='switching' OR json_extract(c.payload_json,'$.switch_intent_id') IS NOT ?4))",params![task_id,held_validation,attempt_id,intent_id],|row|row.get(0))?;
         if held {
@@ -9613,14 +9627,15 @@ impl Store {
         }
         require_no_provider_failure_hold(&transaction, &attempt_id, config.role, &context.lane_id)?;
         let provider = config.provider.to_string();
-        if !role_capacity_available(
+        if let Some(reason) = role_wait(
             &transaction,
             &provider,
             config.role,
+            &attempt_id,
             None,
             Some(&context.permit_id),
         )? {
-            bail!("role capacity filled before authoritative reservation")
+            bail!("role capacity filled before authoritative reservation. {reason}")
         }
         let generation:i64=transaction.query_row("SELECT COALESCE(MAX(generation),0)+1 FROM role_generations WHERE attempt_id=?1 AND role=?2",params![attempt_id,config.role.to_string()],|row|row.get(0))?;
         if let Some(fresh_resume_rejection) = fresh_resume_rejection {
@@ -12245,14 +12260,14 @@ impl Store {
             }
             bail!("validation launch is already reserved; inspect its recorded session instead of launching again")
         }
-        if !role_capacity_available(
+        if let Some(reason) = session_wait(
             &transaction,
             &request.provider.to_string(),
-            request.role,
+            (request.role == RoleKind::Manager).then_some(request.role),
             None,
             None,
         )? {
-            bail!("role capacity is full for capability validation")
+            bail!("role capacity is full for capability validation. {reason}")
         }
         transaction.execute(
             "INSERT INTO projects(id, display_name, repository_path, repository_identity, base_revision, queue_paused, created_at, updated_at)
@@ -12387,7 +12402,7 @@ impl Store {
         if !native_calls_authorized {
             bail!("model checks were not approved for this validation batch")
         }
-        if !session_capacity_available(&transaction, &provider, false, None, None)? {
+        if session_wait(&transaction, &provider, None, None, None)?.is_some() {
             return Ok(false);
         }
         transaction.execute(
@@ -14007,8 +14022,15 @@ impl Store {
             bail!("resume role changed")
         }
         require_no_session_provider_failure_hold(&transaction, session_id)?;
-        if !role_capacity_available(&transaction, &provider, role, Some(session_id), None)? {
-            bail!("role capacity is full for exact resume")
+        if let Some(reason) = role_wait(
+            &transaction,
+            &provider,
+            role,
+            &attempt,
+            Some(session_id),
+            None,
+        )? {
+            return Err(RoleResumeCapacityError(reason).into());
         }
         let conflict: bool = transaction.query_row(
             "SELECT EXISTS(SELECT 1 FROM role_generations other WHERE other.attempt_id=?1 AND other.id!=?2 AND other.status IN ('launch_reserved','running','stopping') AND ((other.role=?3 AND (?3!='implementer' OR other.lane_id=(SELECT lane_id FROM role_generations WHERE id=?2))) OR (?3='implementer' AND other.role IN ('explorer','plan_reviewer','code_reviewer','final_verifier')) OR (?3 IN ('explorer','plan_reviewer','code_reviewer','final_verifier') AND other.role='implementer'))) OR EXISTS(SELECT 1 FROM check_runs WHERE attempt_id=?1 AND status IN ('launch_reserved','running','recovery_required')) OR EXISTS(SELECT 1 FROM freeze_intents WHERE attempt_id=?1 AND state IN ('reserved','capturing','recovery_required')) OR EXISTS(SELECT 1 FROM controls WHERE attempt_id=?1 AND kind IN ('pause_now','pause_after_role','cancel') AND state IN ('requested','draining')) OR (?3='manager' AND EXISTS(SELECT 1 FROM controls WHERE attempt_id=?1 AND kind='setup_manager_change' AND state='held')) OR EXISTS(SELECT 1 FROM controls WHERE attempt_id=?1 AND kind IN ('manager_stop','manager_change') AND state NOT IN ('finished','cancelled','superseded','rejected'))",
@@ -14508,8 +14530,8 @@ impl Store {
             }
         }
         require_no_session_provider_failure_hold(&tx, session_id)?;
-        if !role_capacity_available(&tx, &provider, role, Some(session_id), None)? {
-            return Err(RoleResumeCapacityError.into());
+        if let Some(reason) = role_wait(&tx, &provider, role, &attempt, Some(session_id), None)? {
+            return Err(RoleResumeCapacityError(reason).into());
         }
         if let Some(receipt) = browser_receipt {
             let receipt = receipt.launch;
@@ -16569,16 +16591,16 @@ impl Store {
         if compiled != policy_hash {
             bail!("This release compiles a different Single agent policy than the run bound; request rework under current authority")
         }
-        if !local_check
-            && !session_capacity_available(
+        if !local_check {
+            if let Some(reason) = session_wait(
                 &connection,
                 &provider.to_string(),
-                false,
+                None,
                 resumed_session,
                 None,
-            )?
-        {
-            return Err(RoleLaunchCapacityError.into());
+            )? {
+                return Err(RoleLaunchCapacityError(reason).into());
+            }
         }
         drop(connection);
         let repository = crate::workspace::inspect(Path::new(&repository_path))?;
@@ -16757,14 +16779,14 @@ impl Store {
                 bail!("The task, its writer session or transcript changed since you reviewed it; reload before resuming")
             }
         }
-        if !session_capacity_available(
+        if let Some(reason) = session_wait(
             &transaction,
             &context.provider.to_string(),
-            false,
+            None,
             Some(&target.session_id),
             None,
         )? {
-            return Err(RoleLaunchCapacityError.into());
+            return Err(RoleLaunchCapacityError(reason).into());
         }
         let (prior_exit, prior_boot, prior_anchor, prior_root, prior_group, hook_boundary, prior_version, prior_key): (
             Option<String>,
@@ -17009,14 +17031,14 @@ impl Store {
         if !bound {
             bail!("the run's profile binding changed before the writer was reserved")
         }
-        if !session_capacity_available(
+        if let Some(reason) = session_wait(
             &transaction,
             &context.provider.to_string(),
-            false,
+            None,
             None,
             None,
         )? {
-            return Err(RoleLaunchCapacityError.into());
+            return Err(RoleLaunchCapacityError(reason).into());
         }
         let (definition_id, definition_hash): (String, String) = transaction.query_row(
             "SELECT definition_id,definition_hash FROM workflow_run_bindings WHERE attempt_id=?1",
@@ -17143,7 +17165,7 @@ fn existing_schedule_reservation_in(
     Ok(true)
 }
 
-pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 5;
+pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 6;
 pub(crate) const APPLICATION_ID: i64 = 0x4150_4e45; // APNE
 
 /// Reads the durable state cursor. It is committed state only when the
@@ -22779,57 +22801,151 @@ fn require_default_integration_launch(connection: &Connection, attempt_id: &str)
     Ok(request_id)
 }
 
-pub(crate) fn role_capacity_available(
-    connection: &rusqlite::Connection,
-    provider: &str,
-    role: RoleKind,
-    excluded_session: Option<&str>,
-    excluded_permit: Option<&str>,
-) -> Result<bool> {
-    session_capacity_available(
-        connection,
-        provider,
-        role == RoleKind::Manager,
-        excluded_session,
-        excluded_permit,
-    )
+pub(crate) struct SessionCounts {
+    pub limit: i64,
+    pub manager_limit: i64,
+    pub active: i64,
+    pub managers: i64,
+    global: i64,
+    global_managers: i64,
+    worker_provider: bool,
+    unbound: bool,
 }
 
-/// Validation-owned sessions occupy the same global and provider slots as
-/// workflow roles, including while reserved, stopping or uncertain.
-pub(crate) fn session_capacity_available(
-    connection: &rusqlite::Connection,
+// A permit becomes a session in one transaction. Exclude only the authority being transferred.
+pub(crate) fn session_counts(
+    connection: &Connection,
     provider: &str,
-    manager: bool,
     excluded_session: Option<&str>,
     excluded_permit: Option<&str>,
-) -> Result<bool> {
-    let (global, provider_active, provider_managers): (i64, i64, i64) =
-        connection.query_row(
-            "SELECT COUNT(*),
-                    COALESCE(SUM(CASE WHEN occupied.provider=?1 THEN 1 ELSE 0 END),0),
-                    COALESCE(SUM(CASE WHEN occupied.provider=?1 AND occupied.role='manager' THEN 1 ELSE 0 END),0)
-             FROM (
-               SELECT s.provider AS provider,rg.role AS role
-               FROM sessions s LEFT JOIN role_generations rg ON rg.id=s.role_generation_id
-               WHERE s.status IN ('launch_reserved','running','interrupt_requested','recovery_required')
-                 AND (?2 IS NULL OR s.id!=?2)
-               UNION ALL
-               SELECT CASE WHEN lp.switch_intent_id IS NULL
-                         THEN json_extract(rs.config_json,'$.provider')
-                         ELSE json_extract(si.config_json,'$.provider') END AS provider,
-                      lp.role AS role
-               FROM launch_permits lp
-               JOIN attempts a ON a.id=lp.attempt_id
-               LEFT JOIN role_settings rs ON rs.task_id=a.task_id AND rs.role=lp.role
-                 AND rs.revision=lp.settings_revision
-               LEFT JOIN switch_intents si ON si.id=lp.switch_intent_id
-               WHERE lp.state='issued' AND (?3 IS NULL OR lp.id!=?3)
-             ) occupied",
-            params![provider, excluded_session, excluded_permit],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )?;
-    Ok(global < 4 && provider_active < 2 && (!manager || provider_managers < 1))
+) -> Result<SessionCounts> {
+    Ok(connection.query_row(
+        "SELECT p.session_limit,p.manager_limit,count(o.provider) FILTER (WHERE o.provider=?1),
+            count(*) FILTER (WHERE o.provider=?1 AND o.role='manager'),
+            count(o.session_id)+count(o.permit_id),count(*) FILTER (WHERE o.role='manager'),
+            count(*) FILTER (WHERE o.role='manager' AND EXISTS(
+                SELECT 1 FROM trip_attempt_profiles w WHERE w.attempt_id=o.attempt_id
+                AND w.role!='manager' AND json_extract(CASE WHEN json_valid(w.profile_json)
+                    THEN w.profile_json END,'$.provider')=?1))>0,
+            count(*) FILTER (WHERE o.permit_id IS NOT NULL AND
+                (o.provider IS NULL OR o.provider NOT IN (SELECT provider FROM provider_capacity)))>0
+         FROM provider_capacity p LEFT JOIN occupied_sessions o
+           ON (?2 IS NULL OR o.session_id IS NOT ?2) AND (?3 IS NULL OR o.permit_id IS NOT ?3)
+         WHERE p.provider=?1 GROUP BY p.provider",
+        params![provider, excluded_session, excluded_permit],
+        |r| Ok(SessionCounts {
+            limit: r.get(0)?, manager_limit: r.get(1)?, active: r.get(2)?, managers: r.get(3)?,
+            global: r.get(4)?, global_managers: r.get(5)?, worker_provider: r.get(6)?, unbound: r.get(7)?,
+        }),
+    )?)
+}
+
+pub(crate) fn role_wait(
+    db: &Connection,
+    provider: &str,
+    role: RoleKind,
+    attempt: &str,
+    session: Option<&str>,
+    permit: Option<&str>,
+) -> Result<Option<String>> {
+    let wait = session_wait(db, provider, Some(role), session, permit)?;
+    if wait.is_some() || role != RoleKind::Manager {
+        return Ok(wait);
+    }
+    if db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM launch_permits WHERE attempt_id=?1 AND role='manager'
+         AND state='issued' AND id IS NOT ?2)",
+        params![attempt, permit],
+        |r| r.get::<_, bool>(0),
+    )? {
+        return Ok(Some(
+            "This attempt already has a pending Manager launch.".into(),
+        ));
+    }
+    worker_wait(db, provider, WorkerProfiles::Attempt(attempt))
+}
+
+pub(crate) enum WorkerProfiles<'a> {
+    Task(&'a str),
+    Attempt(&'a str),
+}
+
+// Before reservation use reviewed settings. After reservation only the attempt's
+// frozen profiles can identify a worker on a different provider.
+pub(crate) fn worker_wait(
+    db: &Connection,
+    manager: &str,
+    profiles: WorkerProfiles<'_>,
+) -> Result<Option<String>> {
+    let (attempt, task) = match profiles {
+        WorkerProfiles::Attempt(id) => (Some(id), None),
+        WorkerProfiles::Task(id) => (None, Some(id)),
+    };
+    let full: Option<Option<String>> = db
+        .query_row(
+            "WITH workers(provider) AS (
+            SELECT json_extract(CASE WHEN json_valid(profile_json) THEN profile_json END,'$.provider') FROM trip_attempt_profiles
+            WHERE attempt_id=?1 AND role!='manager'
+            UNION
+            SELECT json_extract(r.config_json,'$.provider') FROM role_settings r
+            WHERE r.task_id=?2 AND r.role!='manager' AND r.revision=(
+                SELECT max(revision) FROM role_settings WHERE task_id=r.task_id AND role=r.role)
+         )
+         SELECT p.provider FROM workers w LEFT JOIN provider_capacity p ON w.provider=p.provider
+         WHERE (?1 IS NOT NULL AND p.provider IS NULL) OR (p.provider!=?3 AND
+             (SELECT count(*) FROM occupied_sessions o WHERE o.provider=p.provider)>=p.session_limit)
+         ORDER BY p.provider LIMIT 1",
+            params![attempt, task, manager],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(full.map(|provider| match provider {
+        None => "Check the saved worker profiles. A provider is missing or unsupported.".into(),
+        Some(provider) => format!("The Manager needs a worker place on {provider}. All its sessions are occupied or reserved."),
+    }))
+}
+
+// Only workflow workers can take the last place needed by a Manager. Single agent
+// and provider checks compete for ordinary places even before the first worker starts.
+pub(crate) fn session_wait(
+    connection: &Connection,
+    provider: &str,
+    role: Option<RoleKind>,
+    excluded_session: Option<&str>,
+    excluded_permit: Option<&str>,
+) -> Result<Option<String>> {
+    let c = session_counts(connection, provider, excluded_session, excluded_permit)?;
+    let manager = role == Some(RoleKind::Manager);
+    let fresh = role.is_none();
+    Ok(if c.unbound {
+        Some("Resolve the launch reservation with an unknown provider.".into())
+    } else if manager && c.manager_limit == 0 {
+        Some(format!(
+            "{provider} is set to workers only. Raise its Manager limit in Settings."
+        ))
+    } else if manager && c.managers >= c.manager_limit {
+        Some(format!(
+            "{provider} has {} Managers active or reserved. The Manager limit is {}.",
+            c.managers, c.manager_limit
+        ))
+    } else if c.global >= 4 {
+        Some("All four agent sessions are occupied or reserved across projects.".into())
+    } else if c.active >= c.limit {
+        Some(format!(
+            "{provider} has {} sessions active or reserved. The session limit is {}.",
+            c.active, c.limit
+        ))
+    } else if c.global == 3 && (manager || (fresh && c.global_managers > 0)) {
+        Some("The last app session place is reserved for a workflow worker.".into())
+    } else if c.active + 1 == c.limit
+        && (manager || (fresh && (c.managers > 0 || c.worker_provider)))
+    {
+        Some(format!(
+            "The last {provider} session place is reserved for a workflow worker."
+        ))
+    } else {
+        None
+    })
 }
 
 pub(crate) fn require_capability_record_contract_in(

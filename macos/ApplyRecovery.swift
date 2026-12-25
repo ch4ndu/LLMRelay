@@ -8,6 +8,12 @@ extension J {
         } ?? .null
     }
 
+    func matchesDeliveryRecord(_ record: J) -> Bool {
+        self["target"].sameDeliveryTarget(record["target"]) &&
+            matches(record, "operation_id", "state") &&
+            (self["head"].isNull || record["commit"].isNull || self["head"] == record["commit"])
+    }
+
     var acceptedDeliveryTarget: J {
         let attempt = self["active_attempt"]
         guard isolatedTask, self["lifecycle"] == "done", attempt["status"] == "done",
@@ -67,20 +73,21 @@ extension SavedMutation {
 
     func deliveryStatus(in state: J, preview: J?) -> String {
         guard let target = deliveryInspectionTarget else { return "Review this request in its original workspace." }
-        let current: J
-        if let preview, preview["operation_id"].present { current = preview }
-        else { current = state.delivery(for: target) }
+        let record = state.delivery(for: target)
+        let current = preview ?? record
+        if let preview, !preview.matchesDeliveryRecord(record) {
+            let reason = preview["reason"].present ? preview["reason"].text + "\n" : ""
+            return reason + "Couldn’t match the local preview to the recorded operation. Check the original task in Changes. Nothing was resent."
+        }
         if let deliveryScope, deliveryScope["action"] == "cancel" {
             guard let prior = deliveryScope.fields["prior"], prior.deliveryUUID,
-                  current["target"].sameDeliveryTarget(target), current["operation_id"] == prior,
-                  current.matches(state.delivery(for: target), "operation_id", "state") else {
+                  current["target"].sameDeliveryTarget(target), current["operation_id"] == prior else {
                 return "Stop request unconfirmed. Check the original operation in Changes. Nothing was resent."
             }
             return (["Original operation · " + prior.text, "Its status does not confirm the stop request. Nothing was resent."] +
                     current.deliveryStatusLines).joined(separator: "\n")
         }
-        guard current["operation_id"].text == operationID, current["target"].sameDeliveryTarget(target),
-              current.matches(state.delivery(for: target), "operation_id", "state") else {
+        guard current["operation_id"].text == operationID, current["target"].sameDeliveryTarget(target) else {
             return "The service has not confirmed this request ID. Inspect the original task before removing the local record. Nothing was resent."
         }
         return (["The operation ID matches this saved result. Nothing was resent."] + current.deliveryStatusLines)

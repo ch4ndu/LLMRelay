@@ -89,7 +89,10 @@ pub(crate) fn authenticated(
     if request.method == "POST"
         && (matches!(
             request.path.as_str(),
-            "/api/workspace/preview" | "/api/workspace/branches" | "/api/workspace/rounds"
+            "/api/workspace/preview"
+                | "/api/workspace/branches"
+                | "/api/workspace/rounds"
+                | "/api/workspace/cleanup-preview"
         ) || (request.path == "/api/command"
             && matches!(
                 request.body["kind"].as_str(),
@@ -98,6 +101,9 @@ pub(crate) fn authenticated(
                         | "set_delivery_repository"
                         | "set_starting_branch"
                         | "resume_review_commit"
+                        | "cleanup_workspace"
+                        | "set_capacity"
+                        | "set_provider_capacity"
                 )
             )))
     {
@@ -106,6 +112,32 @@ pub(crate) fn authenticated(
         }
         if let Err(response) = require_feature(features, protocol::WORKSPACE_SETUP_FEATURE) {
             return response;
+        }
+        if request.path == "/api/workspace/cleanup-preview" {
+            let input = match typed(request.body) {
+                Ok(input) => input,
+                Err(response) => return response,
+            };
+            return read_result(
+                crate::workspace::cleanup::preview(app, input),
+                StatusCode::CONFLICT,
+            );
+        }
+        if request.body["kind"] == "cleanup_workspace"
+            && !crate::workspace::cleanup::valid_command(&request.body)
+        {
+            return invalid_request();
+        }
+        if request.body["kind"] == "set_capacity"
+            && (request.body.as_object().is_none_or(|body| body.len() != 5)
+                || request.body.get("project_id").is_none())
+        {
+            return invalid_request();
+        }
+        if request.body["kind"] == "set_provider_capacity"
+            && request.body.as_object().is_none_or(|body| body.len() != 6)
+        {
+            return invalid_request();
         }
         if request.path == "/api/workspace/rounds" {
             let input = match typed(request.body) {
@@ -158,6 +190,9 @@ pub(crate) fn authenticated(
             Ok(
                 command @ (crate::domain::HumanCommand::ApproveWorkspaceSetup { .. }
                 | crate::domain::HumanCommand::ResumeReviewCommit { .. }
+                | crate::domain::HumanCommand::CleanupWorkspace { .. }
+                | crate::domain::HumanCommand::SetCapacity { .. }
+                | crate::domain::HumanCommand::SetProviderCapacity { .. }
                 | crate::domain::HumanCommand::SetStartingBranch { .. }
                 | crate::domain::HumanCommand::SetDeliveryRepository { .. }),
             ) => execute_command(app, &command),
@@ -409,6 +444,9 @@ fn post_json(
             let command = typed(body)?;
             if matches!(command, crate::domain::HumanCommand::ApproveWorkspaceSetup { .. }
                 | crate::domain::HumanCommand::ResumeReviewCommit { .. }
+                | crate::domain::HumanCommand::CleanupWorkspace { .. }
+                | crate::domain::HumanCommand::SetCapacity { .. }
+                | crate::domain::HumanCommand::SetProviderCapacity { .. }
                 | crate::domain::HumanCommand::SetStartingBranch { .. } | crate::domain::HumanCommand::SetDeliveryRepository { .. }) {
                 return Err(unsupported());
             }

@@ -647,6 +647,8 @@ impl Workspace {
                 Some("No recorded app creation for this database. Keep it.")
             } else if self.database.summary.as_ref().is_some_and(|s| s.unresolved) {
                 Some("Resolve pending work, including checkout delivery, before deletion.")
+            } else if self.database.summary.as_ref().is_some_and(|s| s.parked) {
+                Some("Keep this database with its retained workspaces, branches and pull requests.")
             } else if self.host.service_state != "active" && !self.ownership_ready {
                 Some("Cannot verify ownership and completed checkout delivery. Keep the folder.")
             } else if self.bytes.is_none()
@@ -710,7 +712,7 @@ impl Session<'_> {
                     && op.required_close_version.is_none(),
                 "The completed workspace change has outstanding effects."
             );
-            if matches!(op.version, 1..=4) {
+            if matches!(op.version, 1..=5) {
                 return Ok(None);
             }
         }

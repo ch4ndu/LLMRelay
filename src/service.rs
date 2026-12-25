@@ -22,7 +22,7 @@ mod removal;
 pub(crate) mod reset;
 mod reset_state;
 #[cfg(test)]
-mod reset_tests;
+pub(crate) mod reset_tests;
 pub(crate) mod shutdown;
 
 const RECORD_LIMIT: u64 = 64 * 1024;

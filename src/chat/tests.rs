@@ -20,6 +20,28 @@ fn insert_chat(db: &rusqlite::Connection, id: &str, folder: &str) -> Result<()> 
 }
 
 #[test]
+fn chat_text_requires_the_verified_version_for_each_executable() {
+    let older = "4c40d6fb7cbac09dd86f1eeacf57c87f658b4a59d55a9c0c99fd9a43c5303a30";
+    let newer = "3d2258f595959d3fc8034b80c91dde095774637dbaddc791b21f5013c35e1763";
+    let v357 = b"2.1.357 (Claude Code)\n";
+    let v358 = b"2.1.358 (Claude Code)\n";
+    assert!(launch::matches_version(Some(older), v357));
+    assert!(launch::matches_version(Some(newer), v358));
+    assert!(!launch::matches_version(Some(older), v358));
+    assert!(!launch::matches_version(Some(newer), v357));
+    assert!(!launch::matches_version(None, v358));
+    assert!(!launch::matches_version(Some(&"0".repeat(64)), v358));
+    assert!(!launch::matches_version(
+        Some(newer),
+        b"2.1.359 (Claude Code)\n"
+    ));
+    assert!(!launch::matches_version(
+        Some(newer),
+        b"2.1.358 (Claude Code)\n\n"
+    ));
+}
+
+#[test]
 fn chat_open_requires_the_review_and_text_consent_in_the_journal() {
     let mut body = json!({"kind":"open","operation_id":uuid::Uuid::new_v4(),"expected_version":1,
         "title":"Personal","path":null,"project_id":null,"allow_limited":true});
@@ -672,7 +694,7 @@ fn chat_original_claim_and_delivery_exclusions_work_in_both_directions() -> Resu
         .execute(delivery, [])
         .unwrap_err()
         .to_string()
-        .contains("applying"));
+        .contains("publication or merge"));
     assert!(db
         .execute("UPDATE projects SET repository_path='/new'", [])
         .is_err());
@@ -686,6 +708,23 @@ fn chat_original_claim_and_delivery_exclusions_work_in_both_directions() -> Resu
     )?;
     assert!(protection::check_lease(&db, "other").is_err());
     db.execute("UPDATE claims SET state='released'", [])?;
+    db.execute("UPDATE chats SET state='closed'", [])?;
+    db.execute(
+        "INSERT INTO operation_receipts VALUES('push','other','pull_request_v5','hash',
+        json_object('sequence',0,'state','pushing','target',json_object('project_id','p')),'now')",
+        [],
+    )?;
+    assert!(db
+        .execute("UPDATE claims SET state='reserved' WHERE id='claim'", [])
+        .is_err());
+    insert_chat(&db, "pending", "/repo")?;
+    assert!(protection::check_lease(&db, "pending").is_err());
+    db.execute(
+        "UPDATE operation_receipts SET result_json=json_set(result_json,'$.state','open')
+        WHERE operation_id='push'",
+        [],
+    )?;
+    protection::check_lease(&db, "pending")?;
     db.execute("UPDATE chats SET state='closed'", [])?;
     db.execute(delivery, [])?;
     insert_chat(&db, "third", "/repo")?;

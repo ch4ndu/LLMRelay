@@ -81,7 +81,7 @@ impl Observation {
         self.version == CLOSE_VERSION
             && self.stopped.is_some()
             && self.seal.is_some()
-            && matches!(self.schema, Some(1..=5))
+            && matches!(self.schema, Some(1..=6))
     }
 
     pub fn owner_exited(&self, live: &[(u32, i32, String)]) -> bool {
@@ -222,7 +222,7 @@ pub(super) fn verify(
                 && evidence.seal == db.seal
                 && matches!(
                     (db.state, db.schema),
-                    ("compatible", Some(5)) | ("incompatible", Some(1..=4))
+                    ("compatible", Some(6)) | ("incompatible", Some(1..=5))
                 )
                 && evidence.schema == db.schema,
             "The saved shutdown no longer matches this database. Quit a compatible version first."
@@ -295,10 +295,10 @@ pub(super) fn check_children(
             OR coalesce(json_extract(evidence_json,'$.descendants_remained_after_kill'),0)!=0
             OR (recovery_root_pid IS NOT NULL AND NOT EXISTS(
                 SELECT 1 FROM check_processes p WHERE p.check_id=check_runs.id)))
-         OR EXISTS(SELECT 1 FROM claims WHERE state IN ('reserved','launching','running','unknown','stopping'))
+         OR EXISTS(SELECT 1 FROM occupied_claims)
          OR EXISTS(SELECT 1 FROM launch_permits WHERE state='issued')
          OR EXISTS(SELECT 1 FROM trip_setup_permits WHERE state='issued')
-         OR EXISTS(SELECT 1 FROM operation_receipts WHERE operation_kind='taskdeck_delivery_pending')
+         OR EXISTS(SELECT 1 FROM delivery_holds)
          OR EXISTS(SELECT 1 FROM permission_requests WHERE state='pending' OR delivery_state IN ('reserved','unknown'))
          OR EXISTS(SELECT 1 FROM resume_invocations WHERE state NOT IN ('exited','proven_nondelivery'))
          OR EXISTS(SELECT 1 FROM provider_validation_invocations WHERE state IN ('pending','reserved','running','delivery_unknown','cancel_requested'))
@@ -335,7 +335,11 @@ pub(super) fn check_children(
             "A recorded child or process group may still be running."
         );
     }
-    verify_check_births(&db, system_boot)
+    let mut parked = db.prepare("SELECT task_id FROM parked_claims")?;
+    for task in parked.query_map([], |row| row.get::<_, String>(0))? {
+        crate::workflow::end::cleanup_evidence(&db, &task?)?;
+    }
+    check_births(&db, system_boot, true)
 }
 
 // Retiring an old presentation on startup does not observe its external exit.
@@ -354,11 +358,20 @@ pub(super) fn unverified_retirement(db: &rusqlite::Connection) -> Result<bool> {
 // Sampling a check's group and pipes cannot exclude a detached descendant.
 // Only a verified reboot retires that risk for a delivered check.
 pub(crate) fn verify_check_births(db: &rusqlite::Connection, system_boot: &str) -> Result<()> {
+    check_births(db, system_boot, false)
+}
+
+pub(super) fn check_births(
+    db: &rusqlite::Connection,
+    system_boot: &str,
+    keeping_parked: bool,
+) -> Result<()> {
     let mut births = db.prepare(&format!(
-        "SELECT launch_boot_identity,recovery_anchor_json FROM check_runs c WHERE NOT ({})",
+        "SELECT launch_boot_identity,recovery_anchor_json FROM check_runs c WHERE NOT ({})
+         AND NOT (?1 AND EXISTS(SELECT 1 FROM parked_claims p WHERE p.attempt_id=c.attempt_id))",
         crate::recovery::CHECK_UNSPAWNED
     ))?;
-    let mut checks = births.query([])?;
+    let mut checks = births.query([keeping_parked])?;
     while let Some(row) = checks.next()? {
         let boot: Option<String> = row.get(0)?;
         let anchor: Option<String> = row.get(1)?;

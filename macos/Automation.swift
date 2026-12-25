@@ -551,7 +551,9 @@ private struct ProjectNotes: View {
                 open(original.entry, original.revisionID)
             }) { saved, submitted in
                 guard var current = draft, current.id == opened.id else { return }
-                guard validEntry(saved, project: scope.project), saved["latest_draft_id"].identifier else {
+                guard validEntry(saved, project: scope.project), saved["latest_draft_id"].identifier,
+                      saved["archived_at"] == J.null, saved["approved_revision_id"] == opened.entry["approved_revision_id"],
+                      saved["latest_draft_id"] != saved["approved_revision_id"] else {
                     scope.model.showError("We couldn’t confirm whether the note was saved. Refresh your notes before trying again.")
                     return
                 }
@@ -607,12 +609,18 @@ private struct ProjectNotes: View {
                 if revision.identifier {
                     Button("Back to notes", action: closeReview).desktopAction(.navigation)
                     NoteDetail(scope: scope, entryID: entry, revisionID: revision, refresh: refresh,
-                               mode: .manage(open: open, edit: { draft = ProjectNoteEdit($0) }))
+                               mode: .manage(open: open, edit: { detail in
+                                   guard scope.current, draft == nil, scope.model.lessonDraft == nil,
+                                         detail["project"] == scope.project, detail["entry"]["id"] == entry,
+                                         detail["revision"]["id"] == revision, detail["entry"]["archived_at"] == J.null
+                                   else { scope.model.showError(DesktopError.stale.localizedDescription); return }
+                                   draft = ProjectNoteEdit(detail)
+                               }))
                 } else {
                     Text("Project notes").font(studio.title).accessibilityAddTraits(.isHeader)
-                    Text("Choose a note to review its sources and versions, or create a new draft.")
+                    Text("Choose a note, then Edit as new draft. Saving a draft leaves the approved version and existing attachments unchanged.")
                     Label("Approve a version, then attach it in Task notes. Notes grant no extra access.", systemImage: "lock")
-                    Text("To draft a guide, open Memory → Lessons and compare verified sources from at least two independent tasks.")
+                    Text("For suggestions, open Memory → Lessons → Repeated lessons. Draft a project note from one verified lesson or compare independent sources to draft a guide.")
                         .font(.callout)
                 }
             }.id([entry.text, revision.text])
@@ -646,8 +654,14 @@ private struct NoteDetail: View {
                 Text(verbatim: revision["title"].text).font(studio.title).accessibilityAddTraits(.isHeader)
                 noteText([revision["category"].text, revision["tags"].stringList, revision["author"].actorName,
                           revision["created_at"].localTime].filter { !$0.isEmpty }.joined(separator: " · "))
-                noteText(revision["statement"].text)
                 Text(status(entry)).font(.headline)
+                if case .manage(_, let edit) = mode, entry["archived_at"].isNull {
+                    Button("Edit as new draft") { edit(detail) }.desktopAction(.primary)
+                        .disabled(scope.model.busy || scope.model.pending != nil || scope.model.readOnly)
+                    Text("Save a draft to review your changes. Only separate approval changes the version available for future attachments.")
+                        .font(.callout)
+                }
+                noteText(revision["statement"].text)
                 Divider()
                 StudioDisclosure("Version details") {
                     noteText("Entry \(entry.id) · version \(entry["version"].digits)\nRevision \(revisionID.text)\nContent \(revision["content_hash"].text)").font(.caption)
@@ -669,8 +683,8 @@ private struct NoteDetail: View {
                     } else {
                         Text("This version is no longer available. Choose the approved version again.")
                     }
-                case .manage(let open, let edit):
-                    if entry["archived_at"].isNull { maintenance(detail, open: open, edit: edit) }
+                case .manage(let open, _):
+                    if entry["archived_at"].isNull { maintenance(detail, open: open) }
                     history(entry, open: open)
                 }
             }
@@ -774,11 +788,10 @@ private struct NoteDetail: View {
         }
     }
 
-    @ViewBuilder private func maintenance(_ detail: J, open: @escaping (J, J) -> Void, edit: @escaping (J) -> Void) -> some View {
+    @ViewBuilder private func maintenance(_ detail: J, open: @escaping (J, J) -> Void) -> some View {
         let entry = detail["entry"], observation = detail["observation"], revision = detail["revision"]
         let target = "\(revision["title"].text)\nEntry \(entry.id) · version \(entry["version"].digits)\nRevision \(revisionID.text)"
         HStack {
-            Button("Edit as new draft") { edit(detail) }.desktopAction(.secondary)
             Button("Recheck sources…") {
                 let request: J = ["kind": "revalidate", "project_id": scope.project["id"], "operation_id": .string(UUID().uuidString),
                     "entry_id": entryID, "revision_id": revisionID, "expected_version": entry["version"],
@@ -1039,7 +1052,7 @@ private struct NoteDraft: View {
     var body: some View {
         AutomationScroll {
             Text(guide ? "Guide draft" : (draft.entry.isNull ? "New note" : "New draft of this note")).font(.headline)
-            Text("Save a draft, review its sources, then approve a version to make it available.")
+            Text("Review the linked sources and save a draft. Approval is separate. Existing attachments keep their original version.")
             Label("Only the version you attach is shared with an agent. Leave out passwords and tokens.", systemImage: "lock")
             VStack(alignment: .leading, spacing: 8) {
                 Text("Note title").fontWeight(.semibold)

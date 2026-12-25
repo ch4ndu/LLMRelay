@@ -221,11 +221,14 @@ pub(super) fn prove(
         .iter()
         .map(|r| (r.parent.as_str(), r.commit.as_str()))
         .collect();
-    prove_history(c, &rounds, remote, approved)
+    let proof = prove_history(c, local.source(), &rounds, remote, approved)?;
+    local.check_input(c, &proof.parent)?;
+    Ok(proof)
 }
 
 pub(super) fn prove_history(
     c: &Transport,
+    source: &str,
     rounds: &[(&str, &str)],
     remote: &Remote,
     approved: Option<(&str, &str)>,
@@ -276,7 +279,7 @@ pub(super) fn prove_history(
         "The merged target or changes differ from approval."
     );
     c.git
-        .run(&c.root, &["merge-base", "--is-ancestor", base, &parent])?;
+        .run(&c.root, &["merge-base", "--is-ancestor", source, &parent])?;
     let mut effects = Vec::new();
     let mut parts = std::str::from_utf8(&expected)?.split_terminator('\0');
     while let Some(header) = parts.next() {

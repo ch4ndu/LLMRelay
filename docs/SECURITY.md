@@ -113,9 +113,12 @@ progress, save results and stop or resume work.
 | Approve a TRIP plan | Accepts the proposed approach. Implementation authorization is a separate step. |
 | Allow work in the original folder | Lets the selected writer work in your actual checkout, subject to protected paths. |
 | Accept a result | Records your decision. Edits in the original folder are already in place. |
+| Select unfinished edits | Shares exactly the versions you approve with the task. The input commit remains in the branch history. Review it again before sharing that history with a remote. |
 | Local review commits | AgentPane records each changed revision on the task branch. Approved checks and commit hooks can read selected setup files. |
 | Push and create PR | Publishes every listed local commit, including earlier versions, and opens a PR. Publishing an update requires its own approval. |
 | Approve and merge | Requests a merge for the reviewed PR, head and method. GitHub can require reviews or other checks. |
+| Delete task workspaces | Removes the reviewed files and worktree registrations. Local branches and any remote work stay in place. |
+| Discard accepted result | Ends delivery of this result and removes its reviewed copies. A dependent still needs a verified merge. |
 
 AgentPane restricts Git transport in supervised task sessions and project
 checks. The provider check must cover the same launch configuration.
@@ -142,6 +145,27 @@ Opening a live review contacts GitHub. Check the exact repository, visibility,
 account and target branch before sharing commits. Previous versions of files
 can be recovered from those commits. Updating a branch can start checks on
 GitHub. A merge also changes the target branch for everyone.
+
+An isolated task can free its place while its branch remains reserved.
+Closing a terminal window does not prove that its process stopped. An
+unknown process still counts against the limit. A chat has a separate
+limit but can block a conflicting folder or publication.
+
+While making Git changes, AgentPane checks the physical repository
+and uses a short exclusive lock on its common Git directory. Within
+one AgentPane data folder, a pending publication also holds conflicting
+work across restarts. A pending merge can block another clone targeting
+the same remote branch. Open the original data folder to check the
+outcome. Another installation cannot resolve that request. Avoid
+publishing the same work from two installations. Editors and other Git
+clients can still move a branch. Refresh and review any changed target.
+
+Before cleanup, close editors, shells and other programs using the task
+copies. AgentPane checks ownership, recorded exits, open files, file
+identities and contents. These are point-in-time checks. Another program
+running as you can still change files. Keep a separate copy of important
+work. A backup of app data cannot undo a worktree deletion. An interrupted
+cleanup keeps its progress outside the database for review.
 
 Use only repositories and commands you are comfortable giving a coding agent.
 The app does not require blanket administrator access. Approval for one project
@@ -544,7 +568,7 @@ The disabled feature list participates in the capability identity. Codex 0.170.0
 
 ## Database restore confidentiality and authority
 
-AgentPane checks its SQLite application ID (`APNE`) and schema version 5. A matching
+AgentPane checks its SQLite application ID (`APNE`) and schema version 6. A matching
 version alone cannot identify an AgentPane
 database. Startup and restore reject incompatible databases. [Start fresh](OPERATIONS.md#start-fresh-and-retained-data)
 requires a verified shutdown. Keep preserves the previous database, drafts
@@ -678,7 +702,7 @@ more work.
 
 ## Local transport compatibility gate
 
-Protocol generation 5 and feature declarations supplement authentication.
+Protocol generation 6 and feature declarations supplement authentication.
 AgentPane uses private local sockets. An incompatible request is refused before
 the service dispatches the operation.
 The control socket admits the OS peer and checks managed-process ancestry before

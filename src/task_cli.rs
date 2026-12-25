@@ -2273,7 +2273,15 @@ mod tests {
                 request: &bare,
             })?,
             serde_json::to_vec(&RoleFrame {
+                generation: 4,
+                request: &bare,
+            })?,
+            serde_json::to_vec(&RoleFrame {
                 generation: 5,
+                request: &bare,
+            })?,
+            serde_json::to_vec(&RoleFrame {
+                generation: 7,
                 request: &bare,
             })?,
         ] {
@@ -2293,6 +2301,19 @@ mod tests {
         Ok(())
     }
 
+    fn unknown_context_frame() -> Vec<u8> {
+        let mut frame = serde_json::to_vec(&RoleFrame {
+            generation: crate::protocol::GENERATION,
+            request: RoleRequest {
+                credential: "unknown".into(),
+                operation: RoleOperation::Context,
+            },
+        })
+        .unwrap();
+        frame.push(b'\n');
+        frame
+    }
+
     #[tokio::test]
     async fn first_frame_timeout_releases_admission_for_the_next_connection() {
         let (root, app) = test_application();
@@ -2308,11 +2329,7 @@ mod tests {
         ));
         let _parked = UnixStream::connect(&socket).await.unwrap();
         let mut next = UnixStream::connect(&socket).await.unwrap();
-        next.write_all(
-            b"{\"generation\":4,\"request\":{\"credential\":\"unknown\",\"kind\":\"context\"}}\n",
-        )
-        .await
-        .unwrap();
+        next.write_all(&unknown_context_frame()).await.unwrap();
         let mut reader = BufReader::new(next);
         let mut line = String::new();
         assert!(tokio::time::timeout(
@@ -2351,11 +2368,7 @@ mod tests {
         let disconnected = UnixStream::connect(&socket).await.unwrap();
         drop(disconnected);
         let mut next = UnixStream::connect(&socket).await.unwrap();
-        next.write_all(
-            b"{\"generation\":4,\"request\":{\"credential\":\"unknown\",\"kind\":\"context\"}}\n",
-        )
-        .await
-        .unwrap();
+        next.write_all(&unknown_context_frame()).await.unwrap();
         let mut reader = BufReader::new(next);
         let mut line = String::new();
         tokio::time::timeout(

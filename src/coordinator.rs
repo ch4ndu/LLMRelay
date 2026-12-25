@@ -1060,7 +1060,13 @@ fn single_agent_decision(
             return Ok(waiting(
                 "workflow.single_agent.preparing_workspace",
                 DecisionOwner::Service,
-                "AgentPane is preparing the run's worktree.",
+                if attempt.status == "materialization_pending" {
+                    stage_reason
+                        .as_deref()
+                        .unwrap_or("Waiting to prepare the workspace for requested changes.")
+                } else {
+                    "AgentPane is preparing the run's worktree."
+                },
             ))
         }
         "held" if attempt.attention == "paused" && human_action.is_some() => {
@@ -1087,7 +1093,32 @@ fn single_agent_decision(
         }
     }
     let ready = |code: &str| ready_attempt_decision(attempt, Vec::new(), code);
-    Ok(match single_agent_step(connection, bundles, &attempt.id)? {
+    let step = single_agent_step(connection, bundles, &attempt.id)?;
+    if matches!(step, SingleAgentStep::Dispatch | SingleAgentStep::Resume) {
+        let provider: Option<String> = connection
+            .query_row(
+                "SELECT r.provider FROM workflow_run_profiles rp
+             JOIN agent_profile_revisions r ON r.id=rp.profile_revision_id
+             WHERE rp.attempt_id=?1 ORDER BY rp.slot_key='single_agent' DESC LIMIT 1",
+                [&attempt.id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(provider) = provider {
+            if let Some(reason) =
+                crate::store::session_wait(connection, &provider, None, None, None)?
+            {
+                return Ok(capacity_decision(
+                    attempt,
+                    Vec::new(),
+                    &provider,
+                    "single_agent",
+                    reason,
+                ));
+            }
+        }
+    }
+    Ok(match step {
         SingleAgentStep::Dispatch => ready("coordinator.single_agent.start_writer"),
         SingleAgentStep::Resume => ready("coordinator.single_agent.resume_writer"),
         SingleAgentStep::StopWriter(_) => ready("coordinator.single_agent.stop_writer"),
@@ -1418,6 +1449,7 @@ fn evaluate_attempt_owner(connection: &Connection, attempt: &Attempt) -> Result<
             )
             .optional()?;
         if let Some(rework_state) = rework_state {
+            let wait = crate::scheduler::run_controls::wait_reason(connection, &attempt.task_id)?;
             return Ok(blocked_attempt_decision(
                 attempt,
                 "workflow.rework_materialization_pending",
@@ -1425,7 +1457,7 @@ fn evaluate_attempt_owner(connection: &Connection, attempt: &Attempt) -> Result<
                 DecisionEvidenceState::Pending,
                 DecisionOwner::Service,
                 serde_json::json!({"status":attempt.status,"rework_state":rework_state}),
-                None,
+                wait,
                 prerequisites,
                 serde_json::json!({"action":"held","attempt_id":attempt.id,"for":"rework_materialization","state":rework_state}),
                 AttemptDecisionFlow::Skip,
@@ -1435,6 +1467,14 @@ fn evaluate_attempt_owner(connection: &Connection, attempt: &Attempt) -> Result<
         }
     }
     if matches!(attempt.status.as_str(), "held" | "needs_recovery") {
+        let message = if attempt.status == "held" && connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM rework_intents WHERE new_attempt_id=?1 AND state='paused')",
+            [&attempt.id], |row| row.get::<_,bool>(0))? {
+            crate::scheduler::run_controls::wait_reason(connection, &attempt.task_id)?
+                .map(|reason| format!("Changes are paused. Continue to queue the repair. {reason}"))
+        } else {
+            None
+        };
         return Ok(blocked_attempt_decision(
             attempt,
             if attempt.status == "needs_recovery" {
@@ -1446,7 +1486,7 @@ fn evaluate_attempt_owner(connection: &Connection, attempt: &Attempt) -> Result<
             DecisionEvidenceState::Pending,
             DecisionOwner::Human,
             serde_json::json!({"status":attempt.status,"phase":attempt.phase}),
-            None,
+            message,
             prerequisites,
             serde_json::json!({"action":"held","attempt_id":attempt.id,"status":attempt.status}),
             AttemptDecisionFlow::Skip,
@@ -3205,6 +3245,29 @@ fn provider_hold_wait(attempt_id: &str, held: &ProviderFailureHeld) -> serde_jso
     })
 }
 
+fn capacity_decision(
+    attempt: &Attempt,
+    prerequisites: Vec<DecisionPrerequisite>,
+    provider: &str,
+    role: &str,
+    reason: String,
+) -> AttemptDecision {
+    blocked_attempt_decision(
+        attempt,
+        "workflow.provider_capacity",
+        DecisionDisposition::RetryDeferred,
+        DecisionEvidenceState::Pending,
+        DecisionOwner::Service,
+        serde_json::json!({"provider":provider,"role":role}),
+        Some(reason),
+        prerequisites,
+        waiting(attempt, "provider_capacity"),
+        AttemptDecisionFlow::Skip,
+        None,
+        Vec::new(),
+    )
+}
+
 fn role_dispatch_decision(
     connection: &Connection,
     attempt: &Attempt,
@@ -3212,6 +3275,33 @@ fn role_dispatch_decision(
     role: RoleKind,
     ready_reason: &str,
 ) -> Result<AttemptDecision> {
+    let Some((provider, wait)) = role_capacity_for_attempt(connection, attempt, role)? else {
+        return Ok(blocked_attempt_decision(
+            attempt,
+            "workflow.role_capacity_unobserved",
+            DecisionDisposition::Held,
+            DecisionEvidenceState::Unknown,
+            DecisionOwner::Service,
+            serde_json::json!({"role":role,"evaluated":false}),
+            Some(format!(
+                "Check the saved {role} profile. Its provider is missing or unsupported."
+            )),
+            prerequisites,
+            waiting(attempt, "provider_capacity"),
+            AttemptDecisionFlow::Skip,
+            None,
+            Vec::new(),
+        ));
+    };
+    if let Some(reason) = wait {
+        return Ok(capacity_decision(
+            attempt,
+            prerequisites,
+            &provider,
+            &role.to_string(),
+            reason,
+        ));
+    }
     if role == RoleKind::Manager {
         return Ok(blocked_attempt_decision(
             attempt,
@@ -3233,27 +3323,10 @@ fn role_dispatch_decision(
             Vec::new(),
         ));
     }
-    let Some((provider, capacity_available)) =
-        role_capacity_for_attempt(connection, attempt, role)?
-    else {
-        return Ok(unknown_phase_decision(
-            attempt,
-            prerequisites,
-            "workflow.role_capacity_unobserved",
-        ));
-    };
     let mut prerequisites = prerequisites;
     prerequisites.push(attempt_prerequisite(
-        if capacity_available {
-            "workflow.provider_capacity_available"
-        } else {
-            "workflow.provider_capacity"
-        },
-        if capacity_available {
-            DecisionEvidenceState::Satisfied
-        } else {
-            DecisionEvidenceState::Pending
-        },
+        "workflow.provider_capacity_available",
+        DecisionEvidenceState::Satisfied,
         DecisionOwner::Service,
         serde_json::json!({"provider":provider,"role":role}),
         None,
@@ -3284,12 +3357,13 @@ fn role_capacity_for_attempt(
     connection: &Connection,
     attempt: &Attempt,
     role: RoleKind,
-) -> Result<Option<(String, bool)>> {
+) -> Result<Option<(String, Option<String>)>> {
     let role_name = role.to_string();
     let provider = connection
         .query_row(
-            "SELECT json_extract(profile_json,'$.provider') FROM trip_attempt_profiles
-             WHERE attempt_id=?1 AND role=?2",
+            "SELECT p.provider FROM trip_attempt_profiles a JOIN provider_capacity p
+             ON p.provider=json_extract(CASE WHEN json_valid(a.profile_json) THEN a.profile_json END,'$.provider')
+             WHERE a.attempt_id=?1 AND a.role=?2",
             params![attempt.id, role_name],
             |row| row.get::<_, String>(0),
         )
@@ -3299,7 +3373,7 @@ fn role_capacity_for_attempt(
     };
     Ok(Some((
         provider.clone(),
-        crate::store::role_capacity_available(connection, &provider, role, None, None)?,
+        crate::store::role_wait(connection, &provider, role, &attempt.id, None, None)?,
     )))
 }
 
@@ -6232,8 +6306,11 @@ fn retry_one_rework(
     let id = {
         let connection = app.store.lock()?;
         let mut statement = connection.prepare(&format!(
-            "SELECT new_attempt_id FROM rework_intents
-             WHERE state IN ('reserved','materializing') AND {} ORDER BY created_at",
+            "SELECT new_attempt_id FROM rework_intents i
+             WHERE state IN ('reserved','materializing') AND {}
+               AND NOT EXISTS(SELECT 1 FROM parked_claims p JOIN task_place_waits w ON w.task_id=p.task_id
+                 WHERE p.attempt_id=i.parent_attempt_id AND w.reason IS NOT NULL)
+             ORDER BY created_at",
             coordinator_hold_absent("new_attempt_id")
         ))?;
         let candidates = statement.query_map([], |row| row.get::<_, String>(0))?;
@@ -8136,6 +8213,7 @@ fn consume_completed_handoff(
             now
         ],
     )?;
+    crate::scheduler::run_controls::settle_places(&transaction)?;
     transaction.commit()?;
     Ok(true)
 }
@@ -8992,6 +9070,7 @@ fn continue_ownership_disposes_only_captured_control_and_workspace() {
     connection.execute_batch(
         "CREATE TABLE projects(id TEXT PRIMARY KEY, repository_path TEXT);
          CREATE TABLE tasks(id TEXT PRIMARY KEY, project_id TEXT, attention TEXT, version INTEGER, updated_at TEXT);
+         CREATE TABLE task_ends(task_id TEXT PRIMARY KEY);
          CREATE TABLE attempts(id TEXT PRIMARY KEY, task_id TEXT, status TEXT, created_at TEXT, updated_at TEXT);
          CREATE TABLE controls(id TEXT PRIMARY KEY, attempt_id TEXT, kind TEXT, state TEXT, payload_json TEXT, updated_at TEXT);
          CREATE TABLE claims(id TEXT PRIMARY KEY, attempt_id TEXT, state TEXT, updated_at TEXT);

@@ -1,0 +1,1730 @@
+use super::{branch, read_only_git_command, reservation, setup};
+use crate::domain::{HumanCommand, OperationResult};
+use crate::{config::InstancePaths, service::ownership, store::Store};
+use crate::{delivery, operations::Application, store::json_hash};
+use anyhow::{ensure, Context, Result};
+use ownership::ReviewedEntry;
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+const HOLD: &str = "Cannot confirm workspace ownership. Keep the task copy and check recovery.";
+
+#[derive(Debug, Default)]
+pub struct Inventory {
+    pub known_files: usize,
+    pub known_bytes: u64,
+    pub extra_files: usize,
+    pub extra_directories: usize,
+    pub extra_bytes: u64,
+    pub requires_review: bool,
+    pub(crate) fingerprint: String,
+    owner: String,
+}
+
+fn verified_owner(db: &Connection, paths: &InstancePaths, attempt: &str) -> Result<branch::Owner> {
+    ensure!(
+        db.path().map(Path::new) == Some(paths.database.as_path())
+            && paths.database == paths.root.join("state/agentpane.sqlite3")
+            && paths.artifacts == paths.root.join("artifacts")
+            && paths.root.canonicalize()? == paths.root,
+        HOLD
+    );
+    let (task, _) = reservation::pin_binding(db, attempt)?.context(HOLD)?;
+    ensure!(reservation::ordinary(db, &task)?, HOLD);
+    let root = paths.artifacts.join("worktrees").join(attempt);
+    ensure!(
+        root.parent() == Some(paths.artifacts.join("worktrees").as_path())
+            && root.file_name().is_some_and(|name| name == attempt)
+            && root.canonicalize()? == root
+            && db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM workspaces w WHERE w.attempt_id=?1 AND w.path=?2
+                 AND json_extract(w.policy_json,'$.workspace_ownership')='owned_worktree'
+                 AND NOT EXISTS(SELECT 1 FROM projects p WHERE p.repository_path=w.path
+                    OR instr(p.repository_path,w.path||'/')=1 OR instr(w.path,p.repository_path||'/')=1))",
+                rusqlite::params![attempt, root.to_str()], |row| row.get::<_,bool>(0))?,
+        HOLD
+    );
+    let owner = branch::cleanup_owner(db, attempt)?;
+    let (project, _) = reservation::project(db, &task)?;
+    ownership::verify_task_origin(paths, &project, &root, &owner.proof)?;
+    Ok(owner)
+}
+
+/// Compare a fresh inventory with an earlier observation. Neither grants deletion.
+pub fn review(
+    store: &Store,
+    paths: &InstancePaths,
+    attempt: &str,
+    previous: Option<&Inventory>,
+) -> Result<Inventory> {
+    let reader = store.independent_reader()?;
+    let db = &*reader.lock()?;
+    let owner = verified_owner(db, paths, attempt).context(HOLD)?;
+    ensure!(previous.is_none_or(|old| old.owner == owner.proof), HOLD);
+    let private = setup::exclusions(db, attempt)?;
+    let files = reservation::bounded_output(
+        read_only_git_command(&owner.repo.root)?.args([
+            "ls-tree",
+            "-rz",
+            "--name-only",
+            &owner.head,
+            "--",
+        ]),
+        16 * 1024 * 1024,
+    )?;
+    let mut known = BTreeSet::new();
+    for path in std::str::from_utf8(&files)?.split_terminator('\0') {
+        ensure!(
+            known.len() < 8192 && known.insert(path.to_owned()),
+            "Check the committed workspace file list."
+        );
+    }
+    let mut current = ownership::task_inventory(&owner.repo.root, &known, &private.paths)?;
+    let after = verified_owner(db, paths, attempt).context(HOLD)?;
+    ensure!(
+        after.proof == owner.proof
+            && after.head == owner.head
+            && after.repo.branch == owner.repo.branch,
+        HOLD
+    );
+    current.owner = owner.proof;
+    current.fingerprint =
+        crate::store::json_hash(&(owner.head, owner.repo.branch, current.fingerprint))?;
+    current.requires_review = current.extra_files != 0
+        || current.extra_directories != 0
+        || previous.is_some_and(|old| old.fingerprint != current.fingerprint);
+    Ok(current)
+}
+
+const BUSY: &str =
+    "Close files and terminals, finish active work and check recovery before cleanup.";
+const CHANGED: &str = "The reviewed task copy changed. Keep it and review cleanup again.";
+const LIMIT: u64 = 32 * 1024 * 1024;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Query {
+    pub task_id: String,
+    pub expected_version: i64,
+}
+
+pub(crate) fn valid_command(body: &Value) -> bool {
+    body.as_object().is_some_and(|o| o.len() == 6)
+        && body["kind"] == "cleanup_workspace"
+        && matches!(
+            body["action"].as_str(),
+            Some("discard" | "delete" | "retry")
+        )
+        && body["expected_version"].as_i64().is_some_and(|v| v > 0)
+        && body["review_key"]
+            .as_str()
+            .is_some_and(|key| key.len() == 64 && key.bytes().all(|c| c.is_ascii_hexdigit()))
+        && [("operation_id", 128), ("task_id", 256)]
+            .iter()
+            .all(|(key, limit)| {
+                body[*key].as_str().is_some_and(|v| {
+                    !v.trim().is_empty() && v.len() <= *limit && !v.chars().any(char::is_control)
+                })
+            })
+}
+
+pub(crate) fn summaries(db: &Connection) -> Result<Vec<Value>> {
+    let mut statement = db.prepare(
+        "SELECT t.id,t.project_id,t.version,count(*),c.state,c.reason,
+        c.bytes,c.remaining_count,t.lifecycle IN ('done','cancelled')
+          AND NOT EXISTS(SELECT 1 FROM delivery_holds WHERE repository_identity=p.repository_identity OR repository_identity IS NULL)
+        FROM tasks t JOIN projects p ON p.id=t.project_id JOIN task_branch_owners o ON o.task_id=t.id
+        LEFT JOIN workspace_cleanup c ON c.task_id=t.id
+        GROUP BY t.id ORDER BY t.id",
+    )?;
+    let rows = statement.query_map([], |r| {
+        let count: usize = r.get(3)?;
+        let state: Option<String> = r.get(4)?;
+        let remaining = r.get::<_,Option<usize>>(7)?.unwrap_or(count);
+        Ok(json!({"task_id":r.get::<_,String>(0)?,"project_id":r.get::<_,String>(1)?,
+            "version":r.get::<_,i64>(2)?,"workspace_count":count,"remaining_count":remaining,
+            "state":state.as_deref().unwrap_or("workspace_retained"),
+            "reason":r.get::<_,Option<String>>(5)?.as_deref().unwrap_or("Task copies are retained. Review after acceptance or End."),
+            "bytes":r.get::<_,Option<i64>>(6)?,"can_review":remaining>0 && r.get::<_,bool>(8)?}))
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CopyPlan {
+    attempt: String,
+    generation: String,
+    physical: String,
+    proof: String,
+    root: PathBuf,
+    admin: PathBuf,
+    head: String,
+    branch: String,
+    inventory: String,
+    count: usize,
+    unexpected: Vec<String>,
+    entries: Vec<ReviewedEntry>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Plan {
+    task: String,
+    instance: String,
+    project: Value,
+    version: i64,
+    disposition: String,
+    delivery: String,
+    actors: String,
+    dependents: Vec<Value>,
+    copies: Vec<CopyPlan>,
+    operations: Vec<(String, String, bool)>,
+}
+
+impl Plan {
+    fn key(&self) -> Result<String> {
+        let identities = self
+            .copies
+            .iter()
+            .map(|c| {
+                (
+                    &c.attempt,
+                    &c.generation,
+                    &c.physical,
+                    &c.proof,
+                    &c.root,
+                    &c.admin,
+                    &c.head,
+                    &c.branch,
+                    &c.inventory,
+                    c.count,
+                )
+            })
+            .collect::<Vec<_>>();
+        json_hash(&(
+            &self.task,
+            &self.instance,
+            &self.project,
+            self.version,
+            &self.disposition,
+            &self.delivery,
+            &self.actors,
+            &self.dependents,
+            identities,
+        ))
+    }
+
+    fn check_branch(&self, db: &Connection) -> Result<String> {
+        let (repo, _) = reservation::project(db, &self.task)?;
+        let current = self.copies.last().context(HOLD)?;
+        let (head, storage) =
+            branch::task_tip(&repo.root, &repo.common_directory, &current.branch)?;
+        ensure!(
+            super::checkout_identity(&repo)? == self.project
+                && current.branch == branch::task_name(&self.task)
+                && head.as_ref() == Some(&current.head),
+            HOLD
+        );
+        for copy in &self.copies {
+            ensure!(
+                copy.branch == current.branch
+                    && super::is_ancestor(&repo, &copy.head, &current.head)?,
+                HOLD
+            );
+        }
+        Ok(storage)
+    }
+
+    fn compact(&mut self) {
+        for copy in &mut self.copies {
+            copy.unexpected.clear();
+            copy.entries
+                .retain(|e| e.entry.path == copy.root || e.entry.path == copy.admin);
+        }
+    }
+}
+
+#[derive(Default, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+struct Progress {
+    plan: String,
+    next: usize,
+    intent: bool,
+    complete: bool,
+}
+
+fn frozen(root: &Path, admin: &Path, check_use: bool) -> Result<Vec<ReviewedEntry>> {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut entries = ownership::freeze_tree(root, deadline, check_use)?;
+    entries.extend(ownership::freeze_tree(admin, deadline, check_use)?);
+    Ok(entries)
+}
+
+pub(super) struct TransferBaseline {
+    before: String,
+    reviewed: String,
+    after: String,
+    entries: String,
+}
+
+impl TransferBaseline {
+    pub(super) fn save(&self, db: &Connection, parent: &str) -> Result<()> {
+        db.execute(
+            "UPDATE cleanup_baselines SET fingerprint=?1,entries_json=?2
+             WHERE attempt_id=?3 AND fingerprint=?4 AND entries_json=?5
+               AND snapshot_id IN (SELECT snapshot_id FROM sealed_local_candidates WHERE attempt_id=?3)",
+            params![self.after, self.entries, parent, self.before, self.reviewed],
+        )?;
+        Ok(())
+    }
+}
+
+fn fingerprints(entries: &[ReviewedEntry]) -> Result<String> {
+    let mut hashes = BTreeMap::new();
+    for item in entries {
+        hashes.insert(json_hash(&item.entry.path)?, json_hash(item)?);
+    }
+    Ok(serde_json::to_string(&hashes)?)
+}
+
+pub(super) fn registration_file(path: &Path) -> Option<ReviewedEntry> {
+    let deadline = Instant::now() + Duration::from_secs(1);
+    let mut files = ownership::freeze_tree(path, deadline, false).ok()?;
+    files
+        .pop()
+        .filter(|v| !v.entry.directory && v.entry.path == path)
+}
+
+pub(super) fn transfer_logs(admin: &Path) -> Result<Vec<ReviewedEntry>> {
+    let dir = admin.join("logs");
+    if absent(&dir)? {
+        return Ok(Vec::new());
+    }
+    let entries = ownership::freeze_tree(&dir, Instant::now() + Duration::from_secs(1), false)?;
+    ensure!(
+        entries.iter().all(|v| {
+            if v.entry.directory {
+                v.entry.path == dir
+            } else {
+                v.entry.path == dir.join("HEAD")
+            }
+        }),
+        CHANGED
+    );
+    Ok(entries)
+}
+
+pub(super) struct TransferLog {
+    before: Vec<ReviewedEntry>,
+    after: Vec<ReviewedEntry>,
+}
+
+pub(super) fn verify_transfer_log(
+    owner: &branch::Owner,
+    before: Vec<ReviewedEntry>,
+    writer: &[u8],
+    message: &str,
+) -> Result<TransferLog> {
+    let after = transfer_logs(&owner.admin)?;
+    if before != after {
+        let log = after.iter().find(|v| !v.entry.directory).context(CHANGED)?;
+        let bytes = delivery::regular(&log.entry.path, 1024 * 1024)?;
+        ensure!(
+            log.entry.digest == Some(reservation::digest(&bytes)),
+            CHANGED
+        );
+        let offset = if let Some(old) = before.iter().find(|v| !v.entry.directory) {
+            let prefix = bytes.get(..old.entry.bytes as usize).context(CHANGED)?;
+            ensure!(
+                old.entry.same_file(&log.entry)
+                    && old.mode == log.mode
+                    && old.entry.digest == Some(reservation::digest(prefix))
+                    && (prefix.is_empty() || prefix.ends_with(b"\n")),
+                CHANGED
+            );
+            prefix.len()
+        } else {
+            0
+        };
+        ensure!(
+            before
+                .iter()
+                .filter(|v| v.entry.directory)
+                .all(|v| after.contains(v)),
+            CHANGED
+        );
+        let ident = std::str::from_utf8(writer)?
+            .strip_suffix('\n')
+            .context(CHANGED)?;
+        let (who_time, zone) = ident.rsplit_once(' ').context(CHANGED)?;
+        let (who, start) = who_time.rsplit_once(' ').context(CHANGED)?;
+        let line = std::str::from_utf8(&bytes[offset..])?;
+        let prefix = format!("{} {} {who} ", owner.head, owner.head);
+        let suffix = format!(" {zone}\t{message}\n");
+        let stamp = line
+            .strip_prefix(prefix.as_str())
+            .and_then(|rest| rest.strip_suffix(suffix.as_str()))
+            .context(CHANGED)?;
+        let time = stamp.parse::<i64>()?;
+        ensure!(
+            stamp == time.to_string()
+                && time >= start.parse::<i64>()?
+                && time <= chrono::Utc::now().timestamp(),
+            CHANGED
+        );
+    }
+    Ok(TransferLog { before, after })
+}
+
+pub(super) fn transferred(
+    owner: &branch::Owner,
+    previous: ReviewedEntry,
+    head_entry: ReviewedEntry,
+    marker_entry: ReviewedEntry,
+    record: &str,
+    log: TransferLog,
+) -> Result<TransferBaseline> {
+    let head = owner.admin.join("HEAD");
+    let marker = owner.admin.join("agentpane-transfer");
+    let mut entries = frozen(&owner.repo.root, &owner.admin, false)?;
+    let after = json_hash(&entries)?;
+    let hashes = fingerprints(&entries)?;
+    // Reverse only the verified transfer writes before comparing with the sealed inventory.
+    let logs = owner.admin.join("logs");
+    ensure!(
+        entries
+            .iter()
+            .filter(|e| e.entry.path.starts_with(&logs))
+            .eq(log.after.iter()),
+        CHANGED
+    );
+    if let Some(first) = log.after.first() {
+        let start = entries.iter().position(|e| e == first).context(CHANGED)?;
+        entries.splice(start..start + log.after.len(), log.before);
+    }
+    let index = entries
+        .iter()
+        .position(|v| v.entry.path == marker)
+        .context(CHANGED)?;
+    ensure!(
+        entries.remove(index) == marker_entry
+            && marker_entry.entry.digest == Some(reservation::digest(record.as_bytes())),
+        CHANGED
+    );
+    let detached = entries
+        .iter_mut()
+        .find(|v| v.entry.path == head)
+        .context(CHANGED)?;
+    ensure!(
+        *detached == head_entry
+            && previous.entry.path == head
+            && !previous.entry.directory
+            && detached.entry.digest
+                == Some(reservation::digest(format!("{}\n", owner.head).as_bytes())),
+        CHANGED
+    );
+    *detached = previous;
+    Ok(TransferBaseline {
+        before: json_hash(&entries)?,
+        reviewed: fingerprints(&entries)?,
+        after,
+        entries: hashes,
+    })
+}
+
+// Only a positive match to the final reviewed physical files permits automatic removal.
+pub(crate) fn remember_candidate(
+    db: &Connection,
+    attempt: &str,
+    snapshot: &str,
+    admin: &Path,
+) -> Result<()> {
+    let root: String = db.query_row(
+        "SELECT path FROM workspaces WHERE attempt_id=?1",
+        [attempt],
+        |r| r.get(0),
+    )?;
+    db.execute(
+        "DELETE FROM cleanup_baselines WHERE attempt_id=?1",
+        [attempt],
+    )?;
+    if let Ok(entries) = frozen(Path::new(&root), admin, false) {
+        db.execute(
+            "INSERT INTO cleanup_baselines VALUES(?1,?2,?3,?4)",
+            params![
+                attempt,
+                snapshot,
+                json_hash(&entries)?,
+                fingerprints(&entries)?
+            ],
+        )?;
+    }
+    Ok(())
+}
+
+fn inspect_copy(
+    db: &Connection,
+    paths: &InstancePaths,
+    attempt: &str,
+    dependents: &[Value],
+) -> Result<CopyPlan> {
+    let owner = verified_owner(db, paths, attempt)?;
+    let root = &owner.repo.root;
+    let private = setup::exclusions(db, attempt)?;
+    for dependent in dependents {
+        private.check_value(dependent)?;
+    }
+    let tree = reservation::bounded_output(
+        read_only_git_command(root)?.args(["ls-tree", "-rz", &owner.head, "--"]),
+        16 * 1024 * 1024,
+    )?;
+    let mut tracked = BTreeMap::new();
+    for line in std::str::from_utf8(&tree)?.split_terminator('\0') {
+        let (fields, name) = line.split_once('\t').context(CHANGED)?;
+        ensure!(
+            tracked.len() < 8192
+                && (fields.starts_with("100644 blob ") || fields.starts_with("100755 blob "))
+                && !name.chars().any(char::is_control)
+                && tracked.insert(name, fields.starts_with("100755")).is_none(),
+            CHANGED
+        );
+    }
+    let names: Vec<_> = tracked.keys().copied().collect();
+    let blobs = super::committed_files_within(root, &owner.head, &names, LIMIT as usize)?
+        .context(CHANGED)?;
+    ensure!(blobs.len() == names.len(), CHANGED);
+    let mut expected = BTreeMap::new();
+    let mut directories: BTreeSet<&Path> = BTreeSet::new();
+    for (name, bytes) in names.into_iter().zip(blobs) {
+        expected.insert(name, hex::encode(Sha256::digest(bytes.context(CHANGED)?)));
+    }
+    for name in tracked
+        .keys()
+        .copied()
+        .chain(private.paths.iter().map(String::as_str))
+    {
+        directories.extend(Path::new(name).ancestors().skip(1));
+    }
+    let mut unexpected = Vec::new();
+    if !super::index_matches_base(root, &owner.head)? {
+        unexpected.push("Staged changes in the Git index".to_owned());
+    }
+    let rounds = db.prepare("SELECT freeze_id FROM local_review_rounds WHERE attempt_id=?1 AND snapshot_id IS NOT NULL")?
+        .query_map([attempt], |r| r.get::<_,String>(0))?.collect::<rusqlite::Result<BTreeSet<_>>>()?;
+    let entries = frozen(root, &owner.admin, true)?;
+    let baseline = db
+        .query_row(
+            "SELECT b.entries_json FROM cleanup_baselines b
+        JOIN snapshots s ON s.id=b.snapshot_id WHERE b.attempt_id=?1 AND s.attempt_id=?1
+        AND s.candidate_head=?2 AND s.complete=1",
+            params![attempt, owner.head],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?;
+    let mut fingerprints: BTreeMap<String, String> = baseline
+        .as_deref()
+        .map(serde_json::from_str)
+        .transpose()?
+        .unwrap_or_default();
+    for item in &entries {
+        let entry = &item.entry;
+        let changed = baseline.is_some()
+            && fingerprints.remove(&json_hash(&entry.path)?).as_ref() != Some(&json_hash(item)?);
+        if let Ok(relative) = entry.path.strip_prefix(root) {
+            let name = relative.to_str().context(CHANGED)?;
+            if name.is_empty() || name == ".git" {
+                continue;
+            }
+            if !private.paths.contains(name) {
+                private.check(name.as_bytes())?;
+            }
+            ensure!(
+                !name.chars().any(char::is_control)
+                    && !name
+                        .split('/')
+                        .any(|s| s.eq_ignore_ascii_case(".git") || s.eq_ignore_ascii_case("git~1")),
+                HOLD
+            );
+            if entry.directory {
+                if changed || !directories.contains(relative) {
+                    unexpected.push(format!("{name}/"));
+                }
+            } else if let Some(digest) = expected.remove(name) {
+                if changed
+                    || entry.digest.as_ref() != Some(&digest)
+                    || tracked[name] != (item.mode & 0o111 != 0)
+                {
+                    unexpected.push(name.to_owned());
+                }
+            } else if changed || !private.paths.contains(name) {
+                unexpected.push(name.to_owned());
+            }
+        } else {
+            let name = entry
+                .path
+                .strip_prefix(&owner.admin)?
+                .to_str()
+                .context(HOLD)?;
+            let (dir, leaf) = name.split_once('/').unwrap_or((name, ""));
+            let round = dir
+                .strip_prefix("agentpane-review-")
+                .is_some_and(|id| rounds.contains(id));
+            ensure!(
+                if entry.directory {
+                    matches!(name, "" | "logs" | "refs") || (round && leaf.is_empty())
+                } else {
+                    matches!(
+                        name,
+                        "HEAD"
+                            | "index"
+                            | "ORIG_HEAD"
+                            | "commondir"
+                            | "gitdir"
+                            | "logs/HEAD"
+                            | "agentpane-owner"
+                            | "agentpane-attached"
+                            | "agentpane-transfer"
+                            | "agentpane-review"
+                            | "delivery.lock"
+                    ) || (round
+                        && matches!(
+                            leaf,
+                            "record" | "index-before" | "index-after" | "index-displaced"
+                        ))
+                },
+                "Unexpected Git registration content. Keep this task copy."
+            );
+            if !name.is_empty()
+                && (changed || name == "ORIG_HEAD" || (name == "delivery.lock" && entry.bytes != 0))
+            {
+                unexpected.push(format!("Git registration: {name}"));
+            }
+        }
+    }
+    unexpected.extend(
+        expected
+            .keys()
+            .map(|name| format!("Missing tracked file: {name}")),
+    );
+    if baseline.is_none()
+        || !fingerprints.is_empty()
+        || !db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM cleanup_baselines WHERE attempt_id=?1 AND fingerprint=?2)",
+            params![attempt, json_hash(&entries)?],
+            |r| r.get::<_, bool>(0),
+        )?
+    {
+        unexpected.push(
+            "File identities, contents or Git bookkeeping differ from the last verified review."
+                .into(),
+        );
+    }
+    private.check_value(&json!(&unexpected))?;
+    ensure!(
+        unexpected.len() <= 4096,
+        "Too many changes for safe review. Keep this copy."
+    );
+    let after = verified_owner(db, paths, attempt)?;
+    ensure!(
+        after.proof == owner.proof && after.head == owner.head && after.admin == owner.admin,
+        HOLD
+    );
+    Ok(CopyPlan {
+        attempt: attempt.into(),
+        generation: db.query_row(
+            "SELECT generation FROM task_branch_owners WHERE attempt_id=?1",
+            [attempt],
+            |r| r.get(0),
+        )?,
+        physical: delivery::generation(db, attempt, false)?,
+        proof: owner.proof,
+        root: owner.repo.root,
+        admin: owner.admin,
+        head: owner.head,
+        branch: owner.name,
+        inventory: json_hash(&(&entries, &unexpected))?,
+        count: entries.len(),
+        unexpected,
+        entries,
+    })
+}
+
+fn absent(path: &Path) -> Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(false),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(true),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn directory(paths: &InstancePaths, create: bool) -> Result<PathBuf> {
+    let dir = ownership::retirement_directory(paths)?;
+    if absent(&dir)? {
+        if !create {
+            return Ok(dir);
+        }
+        fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        fs::File::open(dir.parent().context(HOLD)?)?.sync_all()?;
+    }
+    let m = fs::symlink_metadata(&dir)?;
+    ensure!(
+        dir.canonicalize()? == dir
+            && m.is_dir()
+            && m.mode() & 0o077 == 0
+            && m.uid() == unsafe { libc::geteuid() },
+        HOLD
+    );
+    Ok(dir)
+}
+
+fn instance(paths: &InstancePaths) -> Result<String> {
+    let m = fs::symlink_metadata(&paths.root)?;
+    let state = fs::symlink_metadata(&paths.state)?;
+    ensure!(
+        paths.state.canonicalize()? == paths.state && paths.root.canonicalize()? == paths.root,
+        HOLD
+    );
+    json_hash(&(paths.root_key(), m.dev(), m.ino(), state.dev(), state.ino()))
+}
+
+fn save(path: &Path, data: &impl Serialize) -> Result<()> {
+    let bytes = serde_json::to_vec(data)?;
+    ensure!(
+        bytes.len() <= LIMIT as usize,
+        "Too many entries for safe cleanup."
+    );
+    crate::config::atomic_write_mode(path, &bytes, Some(0o600))
+}
+
+fn intent_path(paths: &InstancePaths, task: &str) -> Result<PathBuf> {
+    Ok(directory(paths, false)?.join(format!("{}.plan", json_hash(&task)?)))
+}
+
+fn saved(paths: &InstancePaths, task: &str) -> Result<Option<Plan>> {
+    let file = intent_path(paths, task)?;
+    if absent(&file)? {
+        return Ok(None);
+    }
+    let plan: Plan = serde_json::from_slice(&delivery::regular(&file, LIMIT)?)?;
+    ensure!(
+        plan.task == task && plan.instance == instance(paths)? && !plan.copies.is_empty(),
+        HOLD
+    );
+    Ok(Some(plan))
+}
+
+impl CopyPlan {
+    fn record(&self, paths: &InstancePaths) -> Result<PathBuf> {
+        Ok(directory(paths, false)?.join(json_hash(&self.generation)?))
+    }
+
+    fn progress(&self, paths: &InstancePaths, key: &str) -> Result<Progress> {
+        let path = self.record(paths)?;
+        if absent(&path)? {
+            return Ok(Progress {
+                plan: key.into(),
+                ..Default::default()
+            });
+        }
+        let progress: Progress = serde_json::from_slice(&delivery::regular(&path, 4096)?)?;
+        ensure!(
+            progress.plan == key
+                && progress.next <= self.count
+                && (!progress.complete || (!progress.intent && progress.next == self.count)),
+            HOLD
+        );
+        Ok(progress)
+    }
+
+    fn verify_recorded_owner(
+        &self,
+        db: &Connection,
+        paths: &InstancePaths,
+        task: &str,
+        repository: &str,
+    ) -> Result<()> {
+        ownership::retained_generation(paths, &self.root, &self.proof)?;
+        ensure!(
+            self.root == paths.artifacts.join("worktrees").join(&self.attempt)
+                && self
+                    .root
+                    .file_name()
+                    .is_some_and(|n| n == self.attempt.as_str())
+                && self
+                    .entries
+                    .iter()
+                    .all(|e| e.entry.path.starts_with(&self.root)
+                        || e.entry.path.starts_with(&self.admin))
+                && db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM task_branch_owners o JOIN workspaces w
+                ON o.workspace_id=w.id AND w.attempt_id=o.attempt_id
+                JOIN delivery_workspaces d ON d.workspace_id=w.id
+                WHERE o.task_id=?1 AND o.attempt_id=?2 AND o.generation=?3 AND d.generation=?4
+                AND o.head=?5 AND o.branch=?6 AND w.path=?7 AND w.repository_identity=?8
+                AND o.state IN ('owned','retained'))",
+                    params![
+                        task,
+                        self.attempt,
+                        self.generation,
+                        self.physical,
+                        self.head,
+                        self.branch,
+                        self.root.to_str(),
+                        repository
+                    ],
+                    |r| r.get::<_, bool>(0)
+                )?,
+            HOLD
+        );
+        Ok(())
+    }
+
+    fn verify_binding(&self, db: &Connection, paths: &InstancePaths, task: &str) -> Result<()> {
+        let (repo, _) = reservation::project(db, task)?;
+        self.verify_recorded_owner(db, paths, task, &repo.identity)?;
+        ensure!(
+            self.admin.parent() == Some(repo.common_directory.join("worktrees").as_path()),
+            HOLD
+        );
+        for root in [&self.root, &self.admin] {
+            self.entries
+                .iter()
+                .find(|item| item.entry.path == *root && item.entry.directory)
+                .context(HOLD)?
+                .check_parent()?;
+        }
+        Ok(())
+    }
+
+    fn remaining(&self, mut progress: Progress) -> Result<Progress> {
+        ensure!(
+            self.entries.len() == self.count
+                && json_hash(&(&self.entries, &self.unexpected))? == self.inventory,
+            HOLD
+        );
+        if progress.intent {
+            let next = self.entries.get(progress.next).context(HOLD)?;
+            next.check_parent()?;
+            if absent(&next.entry.path)? {
+                progress.next += 1;
+            }
+            progress.intent = false;
+        }
+        let mut current = Vec::new();
+        for root in [&self.root, &self.admin] {
+            if !absent(root)? {
+                let deadline = Instant::now() + Duration::from_secs(30);
+                let observed = ownership::Entry::inspect(root, false, deadline)?;
+                ensure!(
+                    self.entries[progress.next..]
+                        .iter()
+                        .any(|e| e.entry.same_file(&observed)),
+                    HOLD
+                );
+                current.extend(ownership::freeze_tree(root, deadline, true)?);
+            }
+        }
+        ensure!(current == self.entries[progress.next..], CHANGED);
+        Ok(progress)
+    }
+
+    fn remove(&self, paths: &InstancePaths, key: &str, reviewed: &Progress) -> Result<()> {
+        let mut progress = self.remaining(self.progress(paths, key)?)?;
+        ensure!(&progress == reviewed, CHANGED);
+        if progress.complete {
+            return Ok(());
+        }
+        let file = self.record(paths)?;
+        let deadline = Instant::now() + Duration::from_secs(120);
+        while let Some(item) = self.entries.get(progress.next) {
+            progress.intent = true;
+            save(&file, &progress)?;
+            if item.entry.path.starts_with(&self.admin) {
+                ensure!(absent(&self.root)?, HOLD);
+            }
+            item.unlink(deadline)?;
+            #[cfg(test)]
+            if item.entry.path == self.root && branch::INTERRUPT_AFTER.get() == "workspace-root" {
+                branch::INTERRUPT_AFTER.set("");
+                anyhow::bail!("Interrupted after removing the reviewed task root.");
+            }
+            progress.next += 1;
+            progress.intent = false;
+            save(&file, &progress)?;
+        }
+        ensure!(absent(&self.root)? && absent(&self.admin)?, HOLD);
+        progress.complete = true;
+        save(&file, &progress)
+    }
+}
+
+fn scope(db: &Connection, paths: &InstancePaths, task: &str, version: i64) -> Result<Plan> {
+    ensure!(
+        reservation::ordinary(db, task)? && !crate::workflow::start::restore_held(db)?,
+        HOLD
+    );
+    let ended: bool = db.query_row("SELECT t.lifecycle='cancelled' FROM tasks t
+        JOIN projects p ON p.id=t.project_id
+        WHERE t.id=?1 AND t.version=?2 AND (
+          (t.lifecycle='cancelled' AND EXISTS(SELECT 1 FROM task_ends WHERE task_id=t.id
+            AND phase='ended' AND version=t.version))
+          OR (t.lifecycle='done' AND EXISTS(SELECT 1 FROM attempts a JOIN snapshots s ON s.id=a.accepted_snapshot_id
+            JOIN task_branch_owners o ON o.attempt_id=a.id AND o.workspace_id=s.workspace_id
+            WHERE a.task_id=t.id AND a.status='done' AND a.human_acceptance_at IS NOT NULL
+            AND o.state='owned' AND o.head=s.candidate_head AND s.complete=1 AND s.manifest_hash=a.candidate_hash)))
+        AND NOT EXISTS(SELECT 1 FROM chat_project_leases WHERE repository_identity=p.repository_identity)
+        AND NOT EXISTS(SELECT 1 FROM occupied_claims claims WHERE repository_identity=p.repository_identity
+          AND NOT (task_id=t.id AND state='running' AND t.lifecycle='done' AND EXISTS(
+            SELECT 1 FROM task_branch_owners o WHERE o.attempt_id=claims.attempt_id AND o.state='owned')))
+        AND NOT EXISTS(SELECT 1 FROM parked_claims sibling
+          JOIN workspaces other ON other.attempt_id=sibling.attempt_id
+          JOIN attempts a ON a.task_id=t.id JOIN workspaces target ON target.attempt_id=a.id
+          WHERE sibling.task_id<>t.id AND (other.path=target.path
+            OR instr(other.path,target.path||'/')=1 OR instr(target.path,other.path||'/')=1))
+        AND NOT EXISTS(SELECT 1 FROM cmux_task_workspaces WHERE task_id=t.id AND state IN ('opening','open','unknown'))
+        AND NOT EXISTS(SELECT 1 FROM cmux_session_surfaces s JOIN cmux_task_workspaces m ON m.id=s.task_workspace_id
+          WHERE m.task_id=t.id AND s.surface_state IN ('opening','open','unknown'))
+        AND NOT EXISTS(SELECT 1 FROM task_access_grants WHERE task_id=t.id AND state IN ('queued','active'))
+        AND NOT EXISTS(SELECT 1 FROM recovery_records r JOIN attempts a ON a.id=r.attempt_id
+          WHERE a.task_id=t.id AND r.state='attention_required')
+        AND NOT EXISTS(SELECT 1 FROM rework_intents i JOIN attempts a ON a.id=i.parent_attempt_id
+          WHERE a.task_id=t.id AND i.state IN ('reserved','materializing','recovery_required'))
+        AND NOT EXISTS(SELECT 1 FROM delivery_holds WHERE repository_identity=p.repository_identity OR repository_identity IS NULL)
+        AND NOT EXISTS(SELECT 1 FROM workspace_cleanup WHERE task_id=t.id AND remaining_count=0)",
+        params![task,version], |r| r.get(0)).context(BUSY)?;
+    let (delivery, merged) = delivery::reconcile::cleanup_binding(db, paths, task)?;
+    ensure!(!(ended && merged), HOLD);
+    let disposition = if ended {
+        "ended"
+    } else if merged {
+        "merged"
+    } else {
+        "discarded"
+    };
+    let claim: (String,String,String) = db.query_row("SELECT c.id,c.attempt_id,c.state FROM claims c
+        JOIN task_branch_owners o ON o.attempt_id=c.attempt_id AND o.task_id=c.task_id
+        JOIN workspaces w ON w.id=o.workspace_id AND w.repository_identity=c.repository_identity
+        WHERE c.task_id=?1 AND c.state=?2 AND (c.separate_workspace IS NULL OR c.separate_workspace=w.id)
+        ORDER BY o.rowid DESC LIMIT 1", params![task,if ended {"cancelled"} else if merged {"complete"} else {"running"}],
+        |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).context(BUSY)?;
+    let actors = json_hash(&(
+        claim,
+        crate::workflow::end::cleanup_evidence(db, task).context(BUSY)?,
+    ))?;
+    let dependents = db
+        .prepare(
+            "SELECT t.id,t.title FROM task_dependencies d JOIN tasks t ON t.id=d.task_id
+        WHERE d.depends_on_task_id=?1 ORDER BY t.id",
+        )?
+        .query_map([task], |r| {
+            Ok(json!({"task_id":r.get::<_,String>(0)?,"title":r.get::<_,String>(1)?}))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let project = super::checkout_identity(&reservation::project(db, task)?.0)?;
+    Ok(Plan {
+        task: task.into(),
+        instance: instance(paths)?,
+        project,
+        version,
+        disposition: disposition.into(),
+        delivery,
+        actors,
+        dependents,
+        copies: Vec::new(),
+        operations: Vec::new(),
+    })
+}
+
+struct Review {
+    plan: Plan,
+    positions: Vec<Progress>,
+    action: &'static str,
+    key: String,
+    storage: String,
+}
+
+fn prepare(db: &Connection, paths: &InstancePaths, q: &Query) -> Result<Review> {
+    let mut plan = scope(db, paths, &q.task_id, q.expected_version)?;
+    let attempts = db
+        .prepare(
+            "SELECT w.attempt_id FROM workspaces w JOIN attempts a ON a.id=w.attempt_id
+        WHERE a.task_id=?1 AND a.setup_operation_id IS NULL ORDER BY w.rowid",
+        )?
+        .query_map([&q.task_id], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    ensure!(!attempts.is_empty() && attempts.len() <= 256, HOLD);
+    let previous = saved(paths, &q.task_id)?;
+    let retry = previous.is_some();
+    if let Some(old) = previous {
+        ensure!(
+            old.task == plan.task
+                && old.project == plan.project
+                && old.disposition == plan.disposition
+                && old.version == plan.version
+                && old.actors == plan.actors
+                && old.delivery == plan.delivery
+                && old.dependents == plan.dependents
+                && old.copies.iter().map(|c| &c.attempt).eq(attempts.iter()),
+            CHANGED
+        );
+        plan = old;
+    } else {
+        for attempt in attempts {
+            plan.copies
+                .push(inspect_copy(db, paths, &attempt, &plan.dependents)?);
+        }
+    }
+    let id = plan.key()?;
+    let stored: Option<String> = db
+        .query_row(
+            "SELECT intent FROM workspace_cleanup
+        WHERE task_id=?1 AND intent IS NOT NULL",
+            [&q.task_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    ensure!(stored.as_ref().is_none_or(|key| retry && key == &id), HOLD);
+    let mut positions = Vec::new();
+    for copy in &plan.copies {
+        crate::operations::require_schedule_member_effects_quiescent_in(db, &copy.attempt)?;
+        copy.verify_binding(db, paths, &plan.task)?;
+        ensure!(retry || absent(&copy.record(paths)?)?, HOLD);
+        let progress = copy.progress(paths, &id)?;
+        positions.push(if retry {
+            copy.remaining(progress)?
+        } else {
+            progress
+        });
+    }
+    let storage = plan.check_branch(db)?;
+    let action = if retry {
+        "retry"
+    } else if plan.disposition == "discarded" {
+        "discard"
+    } else {
+        "delete"
+    };
+    let key = json_hash(&(id, &positions, action, &storage))?;
+    ensure!(
+        serde_json::to_vec(&plan)?.len() <= LIMIT as usize,
+        "Too many files for safe cleanup."
+    );
+    Ok(Review {
+        plan,
+        positions,
+        action,
+        key,
+        storage,
+    })
+}
+
+fn locked<T>(app: &Application, run: impl FnOnce(&mut Connection) -> Result<T>) -> Result<T> {
+    let _publication = crate::snapshot::comparison::delivery::acquire(&app.paths.artifacts)?;
+    let _root = app.store.try_root_preparation_guard()?;
+    let _intake = app
+        .intake_lock
+        .try_lock()
+        .map_err(|_| anyhow::anyhow!(BUSY))?;
+    let _rework = app
+        .rework_lock
+        .try_lock()
+        .map_err(|_| anyhow::anyhow!(BUSY))?;
+    ensure!(
+        !app.is_draining()
+            && app
+                .delivery_runner
+                .try_lock()
+                .is_ok_and(|active| active.is_none()),
+        BUSY
+    );
+    run(&mut app.store.admission_connection()?)
+}
+
+impl Review {
+    fn view(&self) -> Result<Value> {
+        let mut total = 0_u64;
+        let mut workspaces = Vec::new();
+        for (copy, progress) in self.plan.copies.iter().zip(&self.positions) {
+            let bytes = copy.entries[progress.next..]
+                .iter()
+                .try_fold(0_u64, |sum, e| {
+                    sum.checked_add(e.entry.bytes).context(CHANGED)
+                })?;
+            total = total.checked_add(bytes).context(CHANGED)?;
+            workspaces.push(json!({"attempt_id":copy.attempt,"path":copy.root,"bytes":bytes,
+                "state":if progress.complete {"workspace_cleaned"} else {"workspace_retained"},
+                "reason":if progress.complete {"Already removed."} else {"Includes this copy and its Git registration."},
+                "unexpected":copy.unexpected}));
+        }
+        let mut lost = vec![
+            "Remaining task copies, private setup files, ignored output and uncommitted edits."
+                .to_owned(),
+        ];
+        if self.plan.disposition == "discarded" {
+            lost.push("Discard this accepted result. Dependent tasks remain blocked.".into());
+        }
+        let body = json!({"task_id":self.plan.task,"version":self.plan.version,"review_key":self.key,
+            "state":"workspace_retained","reason":"Review every listed copy and any additional files before removal.",
+            "actions":[self.action],"bytes":total,"workspaces":workspaces,"dependents":self.plan.dependents,
+            "kept":["Original folder, local branch and commits, reports, checks, decisions, pull request history and any pushed work."],
+            "lost":lost});
+        ensure!(
+            serde_json::to_vec(&body)?.len() <= 512 * 1024,
+            "Too many changes for safe review."
+        );
+        Ok(body)
+    }
+}
+
+pub fn preview(app: &Application, q: Query) -> Result<Value> {
+    ensure!(
+        q.expected_version > 0 && !q.task_id.trim().is_empty() && q.task_id.len() <= 256,
+        HOLD
+    );
+    locked(app, |db| {
+        let tx = db.transaction()?;
+        ensure!(
+            tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM tasks WHERE id=?1 AND version=?2)",
+                params![q.task_id, q.expected_version],
+                |r| r.get::<_, bool>(0)
+            )?,
+            CHANGED
+        );
+        match prepare(&tx, &app.paths, &q).and_then(|review| review.view()) {
+            Ok(view) => Ok(view),
+            Err(error) => {
+                let reason = error
+                    .downcast_ref::<&'static str>()
+                    .copied()
+                    .unwrap_or(BUSY);
+                Ok(
+                    json!({"task_id":q.task_id,"version":q.expected_version,"review_key":null,
+                    "state":"cleanup_held","reason":reason,"actions":[],"bytes":null,
+                    "workspaces":[],"kept":["Keep the task copies until verification succeeds."],
+                    "lost":[],"dependents":[]}),
+                )
+            }
+        }
+    })
+}
+
+fn status(
+    db: &Connection,
+    task: &str,
+    state: &str,
+    reason: &str,
+    intent: Option<&str>,
+) -> Result<()> {
+    db.execute("INSERT INTO workspace_cleanup(task_id,state,reason,remaining_count,bytes,intent)
+        VALUES(?1,?2,?3,CASE WHEN ?4 THEN 0 ELSE (SELECT count(*) FROM task_branch_owners WHERE task_id=?1) END,
+        CASE WHEN ?4 THEN 0 END,?5) ON CONFLICT(task_id) DO UPDATE SET state=excluded.state,
+        reason=excluded.reason,remaining_count=excluded.remaining_count,bytes=excluded.bytes,
+        intent=coalesce(excluded.intent,workspace_cleanup.intent)",
+        params![task,state,reason,matches!(state,"workspace_cleaned"|"result_discarded"),intent])?;
+    db.execute("UPDATE state_revision SET revision=revision+1", [])?;
+    Ok(())
+}
+
+fn finish(db: &Connection, plan: &Plan, key: &str) -> Result<&'static str> {
+    let (state, reason) = match plan.disposition.as_str() {
+        "discarded" => ("result_discarded","The accepted result was explicitly discarded without integration. Dependents remain blocked."),
+        "merged" => ("workspace_cleaned","Removed the task copies after verified integration. The branch and merge evidence remain."),
+        "ended" => ("workspace_cleaned","Removed the ended task copies. The branch remains and dependents stay blocked."),
+        _ => anyhow::bail!(HOLD),
+    };
+    status(db, &plan.task, state, reason, Some(key))?;
+    let now = chrono::Utc::now().to_rfc3339();
+    db.execute(
+        "UPDATE claims SET state='complete',updated_at=?2 WHERE task_id=?1 AND state='running'",
+        params![plan.task, now],
+    )?;
+    if plan.disposition == "ended" {
+        ensure!(
+            db.execute(
+                "UPDATE task_ends SET version=version+1,updated_at=?3
+                 WHERE task_id=?1 AND phase='ended' AND version=?2
+                 AND EXISTS(SELECT 1 FROM tasks WHERE id=?1 AND version=?2 AND lifecycle='cancelled')",
+                params![plan.task, plan.version, now],
+            )? == 1,
+            CHANGED
+        );
+    }
+    ensure!(
+        db.execute(
+            "UPDATE tasks SET version=version+1,updated_at=?3,
+        lifecycle=CASE WHEN ?4 THEN 'cancelled' ELSE lifecycle END WHERE id=?1 AND version=?2",
+            params![plan.task, plan.version, now, state == "result_discarded"]
+        )? == 1,
+        CHANGED
+    );
+    Ok(state)
+}
+
+fn receipt(
+    db: &Connection,
+    operation: &str,
+    request: &str,
+    task: &str,
+    version: i64,
+    state: &str,
+    require_existing: bool,
+) -> Result<OperationResult> {
+    let result = OperationResult {
+        operation_id: operation.into(),
+        entity_kind: "task".into(),
+        entity_id: task.into(),
+        version: Some(version),
+        state: state.into(),
+        detail: if state == "cleanup_held" {
+            json!({"reason":CHANGED})
+        } else {
+            json!({})
+        },
+    };
+    if let Some(old) =
+        Store::operation_receipt_in(db, operation, "human_control", "human_command", request)?
+    {
+        ensure!(old == serde_json::to_value(&result)?, HOLD);
+    } else {
+        ensure!(!require_existing, HOLD);
+        db.execute(
+            "INSERT INTO operation_receipts VALUES(?1,'human_control','human_command',?2,?3,?4)",
+            params![
+                operation,
+                request,
+                serde_json::to_string(&result)?,
+                chrono::Utc::now().to_rfc3339()
+            ],
+        )?;
+    }
+    Ok(result)
+}
+
+fn apply(
+    db: &Connection,
+    paths: &InstancePaths,
+    mut review: Review,
+    operation: Option<(&str, &str)>,
+) -> Result<&'static str> {
+    let plan = &mut review.plan;
+    let repo = reservation::project(db, &plan.task)?.0;
+    let _write = crate::snapshot::comparison::delivery::repository_lock(&repo.common_directory)?;
+    let key = plan.key()?;
+    directory(paths, true)?;
+    let path = intent_path(paths, &plan.task)?;
+    if review.action == "retry" {
+        ensure!(
+            saved(paths, &plan.task)?.context(HOLD)?.key()? == key,
+            CHANGED
+        );
+    } else {
+        ensure!(absent(&path)?, CHANGED);
+    }
+    if let Some((id, hash)) = operation {
+        ensure!(
+            !plan.operations.iter().any(|(prior, _, _)| prior == id),
+            CHANGED
+        );
+        plan.operations.push((id.into(), hash.into(), false));
+    }
+    save(&path, plan)?;
+    ensure!(saved(paths, &plan.task)?.context(HOLD)?.key()? == key, HOLD);
+    status(db, &plan.task, "cleanup_held", BUSY, Some(&key))?;
+    ensure!(plan.check_branch(db)? == review.storage, CHANGED);
+    for (index, (copy, progress)) in plan.copies.iter().zip(&review.positions).enumerate() {
+        copy.verify_binding(db, paths, &plan.task)?;
+        if copy.remove(paths, &key, progress).is_err() {
+            db.execute(
+                "UPDATE workspace_cleanup SET remaining_count=?2 WHERE task_id=?1",
+                params![plan.task, plan.copies.len() - index],
+            )?;
+            return Ok("cleanup_held");
+        }
+    }
+    verify_complete(db, paths, plan, &key)?;
+    if let Some((_, _, complete)) = plan.operations.last_mut() {
+        *complete = true;
+    }
+    plan.compact();
+    save(&intent_path(paths, &plan.task)?, plan)?;
+    finish(db, plan, &key)
+}
+
+pub(crate) fn execute(app: &Application, command: &HumanCommand) -> Result<OperationResult> {
+    let HumanCommand::CleanupWorkspace {
+        operation_id,
+        task_id,
+        expected_version,
+        action,
+        review_key,
+    } = command
+    else {
+        anyhow::bail!(HOLD)
+    };
+    ensure!(valid_command(&serde_json::to_value(command)?), CHANGED);
+    let request = json_hash(command)?;
+    if let Some(prior) =
+        app.store
+            .operation_receipt(operation_id, "human_control", "human_command", &request)?
+    {
+        return Ok(serde_json::from_value(prior)?);
+    }
+    locked(app, |db| {
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(prior) = Store::operation_receipt_in(
+            &tx,
+            operation_id,
+            "human_control",
+            "human_command",
+            &request,
+        )? {
+            return Ok(serde_json::from_value(prior)?);
+        }
+        let q = Query {
+            task_id: task_id.clone(),
+            expected_version: *expected_version,
+        };
+        let current = prepare(&tx, &app.paths, &q);
+        let state = match current {
+            Ok(review)
+                if review.key == *review_key
+                    && review.action == action.as_str()
+                    && review.view().is_ok() =>
+            {
+                apply(&tx, &app.paths, review, Some((operation_id, &request)))
+                    .map_err(crate::trip::outcome_unknown)?
+            }
+            _ => "cleanup_held",
+        };
+        let version = tx.query_row("SELECT version FROM tasks WHERE id=?1", [task_id], |r| {
+            r.get(0)
+        })?;
+        let result = receipt(&tx, operation_id, &request, task_id, version, state, false)
+            .map_err(crate::trip::outcome_unknown)?;
+        tx.commit()
+            .map_err(|e| crate::trip::outcome_unknown(e.into()))?;
+        Ok(result)
+    })
+}
+
+pub(crate) fn automatic(app: &Application) -> Result<()> {
+    let next = app
+        .store
+        .lock()?
+        .query_row(
+            "SELECT t.id,t.version FROM tasks t
+        JOIN operation_receipts r ON r.actor_key=t.id AND r.operation_kind='pull_request_v5'
+        WHERE t.lifecycle='done' AND json_extract(r.result_json,'$.state')='merged'
+        AND NOT EXISTS(SELECT 1 FROM workspace_cleanup WHERE task_id=t.id)
+        AND EXISTS(SELECT 1 FROM task_branch_owners WHERE task_id=t.id AND state='owned')
+        ORDER BY t.id LIMIT 1",
+            [],
+            |r| {
+                Ok(Query {
+                    task_id: r.get(0)?,
+                    expected_version: r.get(1)?,
+                })
+            },
+        )
+        .optional()?;
+    let Some(q) = next else { return Ok(()) };
+    locked(app, |db| {
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        match prepare(&tx, &app.paths, &q) {
+            Ok(review)
+                if review.plan.disposition == "merged"
+                    && review.action == "delete"
+                    && review.plan.copies.iter().all(|c| c.unexpected.is_empty())
+                    && review.view().is_ok() =>
+            {
+                apply(&tx, &app.paths, review, None)?;
+            }
+            _ => status(
+                &tx,
+                &q.task_id,
+                "workspace_retained",
+                "Review changes or resolve active work before removing task copies.",
+                None,
+            )?,
+        }
+        tx.commit()?;
+        Ok(())
+    })
+}
+
+pub(super) fn paths_for(db: &Connection) -> Result<InstancePaths> {
+    let path = Path::new(db.path().context(HOLD)?);
+    let paths =
+        InstancePaths::for_workspace_review(path.parent().and_then(Path::parent).context(HOLD)?)?;
+    ensure!(paths.database == path, HOLD);
+    Ok(paths)
+}
+
+pub(crate) fn require_live(db: &Connection, task: &str) -> Result<()> {
+    ensure!(!db.query_row("SELECT EXISTS(SELECT 1 FROM workspace_cleanup WHERE task_id=?1 AND intent IS NOT NULL)",
+        [task], |r| r.get::<_,bool>(0))?, HOLD);
+    let path = Path::new(db.path().context(HOLD)?);
+    if !path.ends_with("state/agentpane.sqlite3") {
+        return Ok(());
+    }
+    ensure!(
+        absent(&intent_path(&paths_for(db)?, task)?)?,
+        "This task has a cleanup record. Check its retained history."
+    );
+    Ok(())
+}
+
+fn verify_complete(db: &Connection, paths: &InstancePaths, plan: &Plan, key: &str) -> Result<()> {
+    ensure!(
+        plan.instance == instance(paths)? && plan.key()? == key,
+        HOLD
+    );
+    plan.check_branch(db)?;
+    for copy in &plan.copies {
+        copy.verify_binding(db, paths, &plan.task)?;
+        ensure!(
+            copy.progress(paths, key)?.complete && absent(&copy.root)? && absent(&copy.admin)?,
+            HOLD
+        );
+    }
+    Ok(())
+}
+
+pub(crate) fn require_merge_history(db: &Connection, task: &str, generation: &str) -> Result<()> {
+    let row: Option<(String, String)> = db
+        .query_row(
+            "SELECT state,intent FROM workspace_cleanup
+        WHERE task_id=?1 AND intent IS NOT NULL",
+            [task],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((state, key)) = row else {
+        return Ok(());
+    };
+    ensure!(
+        matches!(state.as_str(), "cleanup_held" | "workspace_cleaned"),
+        "Finish cleanup recovery before using this result."
+    );
+    let paths = paths_for(db)?;
+    let plan = saved(&paths, task)?.context(HOLD)?;
+    ensure!(
+        plan.key()? == key
+            && plan.disposition == "merged"
+            && plan
+                .copies
+                .last()
+                .is_some_and(|copy| copy.generation == generation)
+            && delivery::reconcile::cleanup_history(db, &paths, task)?
+                == (plan.delivery.clone(), true),
+        HOLD
+    );
+    for copy in &plan.copies {
+        if state == "workspace_cleaned" {
+            ensure!(copy.progress(&paths, &key)?.complete, HOLD);
+        }
+        ownership::retained_generation(&paths, &copy.root, &copy.proof)?;
+    }
+    Ok(())
+}
+
+fn reconcile(db: &Connection, paths: &InstancePaths, task: &str) -> Result<()> {
+    let current: Option<(String, Option<String>)> = db
+        .query_row(
+            "SELECT state,intent FROM workspace_cleanup WHERE task_id=?1",
+            [task],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some(plan) = saved(paths, task)? else {
+        ensure!(
+            current.is_none_or(|(state, key)| key.is_none() && state == "workspace_retained"),
+            HOLD
+        );
+        return Ok(());
+    };
+    let key = plan.key()?;
+    let final_state = match plan.disposition.as_str() {
+        "discarded" => "result_discarded",
+        "merged" | "ended" => "workspace_cleaned",
+        _ => anyhow::bail!(HOLD),
+    };
+    let mut retired_repository = None;
+    if let Some((state, intent)) = current {
+        if let Some(id) = &intent {
+            ensure!(id == &key, HOLD);
+        }
+        if matches!(state.as_str(), "workspace_cleaned" | "result_discarded") {
+            ensure!(state == final_state && intent.is_some(), HOLD);
+            // A settled retirement verifies history only. No live path can authorize an effect here.
+            retired_repository = Some(db.query_row(
+                "SELECT p.repository_identity FROM workspace_cleanup c
+                 JOIN tasks t ON t.id=c.task_id JOIN projects p ON p.id=t.project_id
+                 WHERE c.task_id=?1 AND c.remaining_count=0 AND t.version>?2
+                 AND t.lifecycle=CASE WHEN ?3='merged' THEN 'done' ELSE 'cancelled' END
+                 AND (?3!='ended' OR EXISTS(SELECT 1 FROM task_ends e
+                    WHERE e.task_id=t.id AND e.phase='ended' AND e.version=t.version))",
+                params![task, plan.version, plan.disposition],
+                |r| r.get::<_, String>(0),
+            )?);
+        }
+    }
+    let mut complete = true;
+    for copy in &plan.copies {
+        if let Some(repository) = &retired_repository {
+            copy.verify_recorded_owner(db, paths, task, repository)?;
+        } else {
+            copy.verify_binding(db, paths, task)?;
+        }
+        complete &= copy.progress(paths, &key)?.complete;
+    }
+    for (operation, request, finished) in &plan.operations {
+        let (state, version) = if *finished {
+            ensure!(complete, HOLD);
+            (final_state, plan.version.checked_add(1).context(HOLD)?)
+        } else {
+            ("cleanup_held", plan.version)
+        };
+        receipt(
+            db,
+            operation,
+            request,
+            task,
+            version,
+            state,
+            retired_repository.is_some(),
+        )?;
+    }
+    if retired_repository.is_some() {
+        ensure!(complete, HOLD);
+        return Ok(());
+    }
+    if !complete {
+        status(
+            db,
+            task,
+            "cleanup_held",
+            "Review the remaining task copies before retrying interrupted cleanup.",
+            Some(&key),
+        )?;
+        return Ok(());
+    }
+    verify_complete(db, paths, &plan, &key)?;
+    let (delivery, merged) = delivery::reconcile::cleanup_history(db, paths, task)?;
+    ensure!(
+        plan.delivery == delivery && merged == (plan.disposition == "merged"),
+        HOLD
+    );
+    finish(db, &plan, &key)?;
+    Ok(())
+}
+
+pub(crate) fn startup(store: &Store, paths: &InstancePaths) -> Result<()> {
+    if store.restore_hold()?.is_some() {
+        return Ok(());
+    }
+    let mut db = store.lock()?;
+    let tasks = db.prepare("SELECT DISTINCT task_id FROM task_branch_owners UNION SELECT task_id FROM workspace_cleanup")?
+        .query_map([], |r| r.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    for task in tasks {
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        reconcile(&tx, paths, &task)?;
+        tx.commit()?;
+    }
+    Ok(())
+}
+
+pub(crate) fn reference(db: &Connection, path: &str) -> Result<bool> {
+    let owner = db
+        .query_row(
+            "SELECT o.task_id,o.attempt_id FROM workspaces w JOIN task_branch_owners o
+        ON o.workspace_id=w.id LEFT JOIN delivery_workspaces d ON d.workspace_id=w.id
+        WHERE w.path=?1 AND (d.workspace_id IS NOT NULL OR o.state!='reserved')",
+            [path],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+        )
+        .optional()?;
+    let Some((task, attempt)) = owner else {
+        return Ok(Path::new(path).is_dir());
+    };
+    let paths = paths_for(db)?;
+    if let Some(plan) = saved(&paths, &task)? {
+        let key = plan.key()?;
+        ensure!(
+            plan.copies
+                .iter()
+                .any(|copy| copy.attempt == attempt && copy.root == Path::new(path)),
+            HOLD
+        );
+        verify_complete(db, &paths, &plan, &key)?;
+        ensure!(
+            db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM workspace_cleanup WHERE task_id=?1
+            AND remaining_count=0 AND intent=?2)",
+                params![task, key],
+                |r| r.get::<_, bool>(0)
+            )?,
+            HOLD
+        );
+    } else {
+        require_live(db, &task)?;
+        verified_owner(db, &paths, &attempt)?;
+    }
+    Ok(true)
+}
+
+pub(crate) fn parked(db: &Connection, claim: &str) -> Result<String> {
+    let (attempt, task, generation, proof, source): (String,String,String,String,String) = db.query_row(
+        "SELECT a.id,t.id,o.generation,place.proof,
+            json_object('task_id',t.id,'attempt_id',a.id,'base_revision',a.base_revision,
+                'workspace_mode','isolated_worktree','workspace_identity',c.repository_identity,
+                'candidate',json_object('snapshot_id',s.snapshot_id,'manifest_hash',s.candidate_hash,
+                    'candidate_head',o.head))
+         FROM claims c
+         JOIN attempts a ON a.id=c.attempt_id AND a.task_id=c.task_id JOIN tasks t ON t.id=a.task_id
+         JOIN task_branch_owners o ON o.attempt_id=a.id AND o.task_id=t.id AND o.state='owned'
+         JOIN sealed_local_candidates s ON s.attempt_id=a.id AND s.candidate_hash=a.candidate_hash
+         JOIN parkable_claims place ON place.id=c.id AND place.generation=o.generation
+           AND (c.parked_generation IS NULL OR c.parked_generation=place.proof)
+         WHERE c.id=?1 AND c.state='running' AND (t.lifecycle='awaiting_review' OR
+           (t.lifecycle='done' AND a.status='done' AND a.human_acceptance_at IS NOT NULL
+             AND EXISTS(SELECT 1 FROM snapshots accepted WHERE accepted.id=a.accepted_snapshot_id
+               AND accepted.attempt_id=a.id AND accepted.complete=1 AND accepted.workspace_id=o.workspace_id
+               AND accepted.manifest_hash=s.candidate_hash AND accepted.candidate_head=o.head)))
+         AND NOT EXISTS(SELECT 1 FROM task_ends WHERE task_id=t.id)
+         AND NOT EXISTS(SELECT 1 FROM cmux_task_workspaces WHERE task_id=t.id AND state IN ('opening','open','unknown'))",
+        [claim], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)))?;
+    require_live(db, &task)?;
+    for (reason, sql) in crate::operations::REWORK_PARENT_FENCES {
+        ensure!(
+            !db.query_row(sql, [&attempt], |r| r.get::<_, bool>(0))?,
+            "{reason}"
+        );
+    }
+    let paths = paths_for(db)?;
+    let owner = verified_owner(db, &paths, &attempt)?;
+    crate::workflow::progression::checked_source(
+        db,
+        &serde_json::from_str(&source)?,
+        &paths.artifacts,
+        false,
+    )?;
+    setup::exclusions(db, &attempt)?;
+    let actors = crate::workflow::end::cleanup_evidence(db, &task)?;
+    json_hash(&(
+        claim,
+        attempt,
+        task,
+        generation,
+        owner.proof,
+        owner.head,
+        actors,
+        proof,
+        source,
+    ))
+}
+
+pub(crate) fn restore(db: &Connection, paths: &InstancePaths) -> Result<()> {
+    let tasks = db
+        .prepare("SELECT DISTINCT task_id FROM task_branch_owners")?
+        .query_map([], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for task in tasks {
+        if absent(&intent_path(paths, &task)?)? {
+            continue;
+        }
+        db.execute_batch("SAVEPOINT reconcile_retirement")?;
+        if reconcile(db, paths, &task).is_err() {
+            db.execute_batch("ROLLBACK TO reconcile_retirement")?;
+        }
+        db.execute_batch("RELEASE reconcile_retirement")?;
+    }
+    Ok(())
+}
+
+fn displaced_identity(root: &Path, admin: &Path) -> Result<String> {
+    let mut files = Vec::new();
+    for path in [
+        root.to_owned(),
+        admin.to_owned(),
+        root.join(".git"),
+        admin.join("gitdir"),
+        admin.join("commondir"),
+        admin.join("agentpane-owner"),
+        admin.join("agentpane-attached"),
+        admin.join("HEAD"),
+    ] {
+        files.push(ownership::Entry::inspect(
+            &path,
+            true,
+            Instant::now() + Duration::from_secs(2),
+        )?);
+    }
+    json_hash(&files)
+}
+
+pub(crate) fn capture_reference(db: &Connection, entry: &mut Value) -> Result<()> {
+    if entry["generation"].is_null() {
+        return Ok(());
+    }
+    if entry["physical"].is_null() {
+        ensure!(entry["owner_state"] == "reserved", HOLD);
+        return Ok(());
+    }
+    let paths = paths_for(db)?;
+    let path = entry["path"].as_str().context(HOLD)?;
+    let task = entry["task"].as_str().context(HOLD)?;
+    if let Some(plan) = saved(&paths, task)? {
+        let key = plan.key()?;
+        verify_complete(db, &paths, &plan, &key)?;
+        ensure!(reference(db, path)?, HOLD);
+        entry["retired"] = key.into();
+    } else {
+        let owner = verified_owner(db, &paths, entry["attempt_id"].as_str().context(HOLD)?)?;
+        let identity = displaced_identity(&owner.repo.root, &owner.admin)?;
+        entry["identity"] = identity.into();
+        entry["admin"] = json!(owner.admin);
+    }
+    Ok(())
+}
+
+pub(crate) fn verify_displaced(paths: &InstancePaths, entry: &Value) -> Result<()> {
+    let root = Path::new(entry["path"].as_str().context(HOLD)?);
+    if let Some(key) = entry["retired"].as_str() {
+        let plan = saved(paths, entry["task"].as_str().context(HOLD)?)?.context(HOLD)?;
+        ensure!(plan.key()? == key, HOLD);
+        let copy = plan
+            .copies
+            .iter()
+            .find(|c| {
+                c.root == root
+                    && entry["generation"] == c.generation
+                    && entry["physical"] == c.physical
+                    && entry["attempt_id"] == c.attempt
+            })
+            .context(HOLD)?;
+        ensure!(
+            copy.progress(paths, key)?.complete && absent(root)? && absent(&copy.admin)?,
+            HOLD
+        );
+        ownership::retained_generation(paths, root, &copy.proof)?;
+    } else if let Some(identity) = entry["identity"].as_str() {
+        let admin = Path::new(entry["admin"].as_str().context(HOLD)?);
+        ensure!(displaced_identity(root, admin)? == identity, HOLD);
+    } else {
+        ensure!(
+            root.is_dir() && (entry["generation"].is_null() || entry["physical"].is_null()),
+            HOLD
+        );
+    }
+    Ok(())
+}

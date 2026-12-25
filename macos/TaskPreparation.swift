@@ -184,8 +184,9 @@ extension PreparationScope {
             "Starts when eligible, even in Manual mode. Work, checks, resumes and reviewer-requested repairs can use credits without asking again.",
             "Agents checked locally will be assessed on this task. Missing evidence can pause work for your review.",
             "Separate workspace · " + access["folder"].text,
+            task.taskConcurrency,
             state.workspacePlan(for: task).workspaceRunSummary,
-            "AgentPane checks the latest local commit on this branch at reservation.",
+            state.workspacePlan(for: task).reservationNotice,
             usesClaude ? "Project · " + project["repository_path"].text : "",
             writer == nil ? tripReviewTerms : "",
             authority + " Agents can run commands within their existing restrictions. The Mac and provider still control network access.",
@@ -231,8 +232,11 @@ extension PreparationScope {
                 : "Automatic starts are on. Work can use credits once access checks pass and other tasks finish."
             effects = "Allow \(agent) to edit the original folder for this task.\n\n\(originalFolderWarning)\n\n\(starts)"
         } else {
-            effects += "\n\n" + state.workspacePlan(for: task).workspaceRunSummary
-            effects += "\n\nAgentPane checks the latest local commit on this branch at reservation. Local edits stay in the original folder. The first real task can use provider credits. Missing evidence can pause work for your review."
+            let plan = state.workspacePlan(for: task)
+            effects += "\n\n" + task.taskConcurrency + "\n" + plan.workspaceRunSummary
+            effects += plan["fresh_plan_parent"].present ? "\n\n" + plan.reservationNotice :
+                "\n\nAgentPane checks this branch and any selected versions at reservation. Unselected edits stay in the original folder."
+            effects += " The first real task can use provider credits. Missing evidence can pause work for your review."
         }
         if writer == nil { effects += "\n\n" + tripReviewTerms }
         if let notice = roles["manager"]?.managerWatchNotice { effects += "\n\n" + notice }
@@ -257,6 +261,7 @@ final class TaskPreparation: ObservableObject {
     var projectRoles: [String: TicketRole] { roles }
     private let identity: DesktopIdentity
     private let folder: [String]
+    private let freshPlan: J
     private let roles: [String: TicketRole]
     private let writer: TicketRole?
     private let configurationID: String
@@ -455,8 +460,10 @@ final class TaskPreparation: ObservableObject {
 
     init(identity: DesktopIdentity, project: J, task: J,
          writer: TicketRole?, configuration: String, profile: String, main: Bool, fullAccess: Bool = false,
-         setupRoles: [String: TicketRole]? = nil, paidTests: Bool = false, replacement: ReplacementCheck? = nil) {
+         setupRoles: [String: TicketRole]? = nil, paidTests: Bool = false, replacement: ReplacementCheck? = nil,
+         workspacePlan: J = .null) {
         self.identity = identity
+        self.freshPlan = workspacePlan["fresh_plan_parent"].present ? workspacePlan : .null
         self.replacement = replacement
         self.projectSetup = setupRoles != nil
         self.paidTests = setupRoles != nil && paidTests
@@ -542,6 +549,10 @@ final class TaskPreparation: ObservableObject {
             }
             return (task["version"] == version || pickedUp) && workflow["family"] == "trip" &&
                 PreparationScope.team(task, in: project) == roles
+        }
+        let plan = model.state.workspacePlan(for: task)
+        if !freshPlan.isNull || plan["fresh_plan_parent"].present {
+            guard plan == freshPlan, plan.freshPlanMatches(task) else { return false }
         }
         guard task["version"] == version, task["lifecycle"] == "backlog", task["active_attempt"].isNull,
               task["workspace_mode"].text == (main ? "main_checkout" : "isolated_worktree") else { return false }
@@ -1073,7 +1084,8 @@ extension DesktopModel {
         }
         preparation = TaskPreparation(identity: identity, project: project, task: task, writer: writer,
                                       configuration: configuration, profile: profile,
-                                      main: task["workspace_mode"] == "main_checkout", fullAccess: fullAccess)
+                                      main: task["workspace_mode"] == "main_checkout", fullAccess: fullAccess,
+                                      workspacePlan: state.workspacePlan(for: task))
         preparation?.advance(self)
     }
 

@@ -272,12 +272,13 @@ func writerEvidence(_ state: J, admission: J, task: J, writer: J) -> J? {
     }
 }
 
-func writerTestStatus(_ task: J, project: J, decisions: [J]) -> String {
+func writerTestStatus(_ task: J, project: J, state: J) -> String {
     let run = task["workflow"]["run"]
     switch task["lifecycle"].text {
     case "ready":
+        if let reason = state.taskWait(task) { return reason }
         if task["attention"] == "run_next_requested" { return "Preparing the agent check…" }
-        let queue = TicketQueueState(task: task, project: project, decisions: decisions)
+        let queue = TicketQueueState(task: task, project: project, decisions: state["decisions"].items)
         if queue.canPrepare {
             return "Check queued. Approved checks can run with manual starts. To resume, open Project setup."
         }
@@ -298,6 +299,7 @@ func writerTestStatus(_ task: J, project: J, decisions: [J]) -> String {
         if ["blocked", "needs_action", "review_blocked"].contains(run["stage"].text) {
             return "Review the request on this check before continuing."
         }
+        if task["progress"]["waiting_reason"].present { return task["progress"]["waiting_reason"].text }
         if run["stage"] == "waiting_to_start" && task["active_attempt"]["status"] == "held" {
             return "Check ready. To resume, open Project setup. Starting can use credits."
         }
@@ -449,6 +451,7 @@ struct InlineSetupTools: View {
             }
             if let item, !item.version.isEmpty {
                 StudioDisclosure("Version and compatibility") {
+                    item.modeDetails(choice)
                     InstallationFacts(item: item, choice: choice)
                 }
             }
@@ -621,7 +624,8 @@ private struct ProviderInspection: View {
                 inspections.checkLocalTools(model: model)
             }.desktopAction(.primary).disabled(model.readOnly || inspections.checking.count == providerIDs.count)
         }
-        facts("Use Project setup to check the exact model, effort and permissions. Eligible roles can start in a separate workspace without a paid test. Real tasks can use credits. Original folder requires separate verification.")
+        facts("Single agent uses one writer. TRIP uses a Manager and a team. Project setup checks the exact model, effort and permissions for each role.")
+        facts("Eligible roles can start in a separate workspace from a saved commit without a paid test. Original folder uses your working files and requires separate verification. Starting a task or approving a live test can use provider credits.")
         ForEach(providerIDs, id: \.self) { provider in
             ProviderRow(model: model, provider: provider)
         }
@@ -931,6 +935,12 @@ private extension ProviderObservation {
         return support + (installation[mode + "_requires_worktree"].flag ? " · Separate workspace only" : " · Original folder needs separate verification")
     }
 
+    @ViewBuilder func modeDetails(_ choice: ModelChoice) -> some View {
+        Text(verbatim: "Single agent · " + modeStatus("writer", choice: choice))
+        Text(verbatim: "TRIP · " + modeStatus("trip", choice: choice))
+        if let issue = managerTerminalIssue(installation) { Text(verbatim: issue) }
+    }
+
     var firstUseSummary: String {
         var scopes = installation.mapsFirstUse("writer") ? ["Single agent"] : []
         let roles = setupRoles.filter { installation.mapsFirstUse("trip:" + $0) }
@@ -971,6 +981,15 @@ private struct ProviderRow: View {
     @EnvironmentObject private var inspections: ProviderInspections
     let provider: String
 
+    private var cliHelp: String {
+        switch provider {
+        case "codex": return "Sign in through the codex CLI on this Mac. Check the current account with codex login status in Terminal."
+        case "claude": return "Sign in through the claude CLI on this Mac. Claude Chat uses that sign-in separately from task checks. Sending a message may use credits or quota."
+        case "agy": return "Open the agy CLI in Terminal to sign in on this Mac. Checking Gemini quota may contact Google. A quota reading alone doesn’t verify a task role."
+        default: return "Use the tool’s normal CLI sign-in on this Mac."
+        }
+    }
+
     var body: some View {
         let choice = ModelChoice(provider: provider)
         let name = providerName(provider)
@@ -1008,6 +1027,13 @@ private struct ProviderRow: View {
                     .accessibilityLabel("Check " + name + " locally")
                     .help("Checks this Mac without starting a model session.")
             }
+            facts(cliHelp)
+            if let item, !item.version.isEmpty {
+                item.modeDetails(choice)
+                if model.state.providerRow(.string(provider))["manager_limit"] == 0 {
+                    facts("Workers only under Task limits. New Managers must wait.")
+                }
+            }
             if let error = inspections.failures[provider] {
                 Text(verbatim: error).foregroundColor(studio.colors.bad).fixedSize(horizontal: false, vertical: true)
             }
@@ -1035,14 +1061,9 @@ private struct InstallationFacts: View {
                 Text(verbatim: "Installed · " + item.version)
                 Text(verbatim: item.signIn)
                 facts("Local settings · \(choice.model.trimmed) · \(choice.effort.trimmed.readable) effort")
-                Text(verbatim: "Single agent · " + item.modeStatus("writer", choice: choice))
-                Text(verbatim: "TRIP · " + item.modeStatus("trip", choice: choice))
                 facts(item.firstUseSummary)
                 if installation["writer_requires_worktree"].flag || installation["trip_requires_worktree"].flag {
-                    facts("AgentPane creates and manages a separate workspace from the saved commit. Your local edits stay in the original folder.")
-                }
-                if let issue = managerTerminalIssue(installation), installation["trip_unavailable_reason"].isNull {
-                    Text(verbatim: issue).foregroundColor(studio.colors.warning)
+                    facts("Separate workspaces start from a saved commit. Only edits selected in Workspace setup are included. Original files stay unchanged.")
                 }
             }
             if item.agy["runtime"] == "interactive_role_tools_observed" {
@@ -1164,24 +1185,21 @@ private struct ProviderCapacity: View {
                 Text("Capacity unavailable. Choose Refresh to check again.")
             } else {
                 Text(verbatim: "Occupied globally · \(countText(capacity["occupied_global"])) of \(countText(capacity["global_processes"]))   ·   Reservations \(countText(capacity["issued_reservations"]))")
-                ProviderCapacityRows(capacity: capacity)
-                facts("The service sets these limits. " + capacity["policy"].text)
+                ProviderCapacityRows(state: model.state)
+                facts("Change session and Manager limits for all projects in Settings → Task limits.")
             }
         }.studioCard()
     }
 }
 
 struct ProviderCapacityRows: View {
-    let capacity: J
+    let state: J
 
     var body: some View {
         ForEach(providerIDs, id: \.self) { name in
-            HStack {
-                Text(verbatim: providerName(name)).frame(width: 160, alignment: .leading)
-                Text(verbatim: "Invocations \(countText(capacity["occupied_by_provider"][name])) of \(countText(capacity["active_invocations_per_provider"]))")
-                Spacer()
-                Text(verbatim: "Managers \(countText(capacity["occupied_managers_by_provider"][name])) of \(countText(capacity["managers_per_provider"]))")
-            }
+            let row = state.providerRow(.string(name))
+            Text(verbatim: row.isNull ? providerName(name) + " · Limits unavailable" : row.sessionUsage)
+                .fixedSize(horizontal: false, vertical: true)
         }
     }
 }
@@ -1248,7 +1266,7 @@ struct ProjectVerificationHistory: View {
                 let task = writerProbeTask(model.state, project: project, admission: admission,
                                            writer: writer["current_revision"], config: config)
                 if !task.isNull {
-                    facts(writerTestStatus(task, project: project, decisions: model.state["decisions"].items))
+                    facts(writerTestStatus(task, project: project, state: model.state))
                     Button("View agent check") {
                         guard model.projectID == project.id else { return model.showError(DesktopError.stale.localizedDescription) }
                         model.openOverview(.decisions, revision: snapshot, project: project.id, task: task.id)

@@ -388,7 +388,7 @@ private struct ServiceDiagnostics: View {
             }
         }
         StudioDisclosure("Capacity and technical details") {
-            ResourceSummary(resources: model.state["resources"])
+            ResourceSummary(state: model.state)
         }.studioCard()
         StudioDisclosure("Recent service events") {
             serviceEvents
@@ -439,9 +439,10 @@ private struct ServiceDiagnostics: View {
 
 private struct ResourceSummary: View {
     @Environment(\.studio) private var studio
-    let resources: J
+    let state: J
 
     var body: some View {
+        let resources = state["resources"]
         let capacity = resources["capacity"]
         let processes = resources["processes"].items
         VStack(alignment: .leading, spacing: 6) {
@@ -449,11 +450,7 @@ private struct ResourceSummary: View {
                 .foregroundColor(studio.muted)
             Text("Sessions \(resources["active_sessions"].metric) · Checks \(resources["running_checks"].metric) · Queued guidance \(resources["queued_guidance"].metric) · Active controls \(resources["active_controls"].metric)")
             Text("Occupied \(capacity["occupied_global"].metric) of \(capacity["global_processes"].metric) · Reservations \(capacity["issued_reservations"].metric)")
-            ForEach(["codex", "claude", "agy"], id: \.self) { provider in
-                let occupied = capacity["occupied_by_provider"][provider].metric
-                let managers = capacity["occupied_managers_by_provider"][provider].metric
-                Text("\(provider == "agy" ? "Antigravity" : provider.capitalized) · Invocations \(occupied)/\(capacity["active_invocations_per_provider"].metric) · Managers \(managers)/\(capacity["managers_per_provider"].metric)")
-            }
+            ProviderCapacityRows(state: state)
             Text(verbatim: capacity["policy"].text).foregroundColor(studio.muted)
             if processes.isEmpty {
                 Text("No process samples available.")

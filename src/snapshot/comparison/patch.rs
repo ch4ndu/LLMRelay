@@ -110,6 +110,10 @@ fn append(out: &mut String, change: &Change<'_>, before: &str, after: &str) -> R
         return Ok(());
     }
     writeln!(out, "--- {a}\n+++ {b}")?;
+    append_hunk(out, before, after)
+}
+
+pub(crate) fn append_hunk(out: &mut String, before: &str, after: &str) -> Result<()> {
     // One hunk, retaining three context lines at either end. Byte equality and
     // LF-only splitting preserve CRLF, Unicode spelling and missing final LFs.
     let old: Vec<_> = before.split_inclusive('\n').collect();

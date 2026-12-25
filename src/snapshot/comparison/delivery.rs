@@ -23,8 +23,7 @@ pub(crate) fn lesson_delivery(
         return Ok(None);
     };
     if db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM operation_receipts
-          WHERE actor_key=?1 AND operation_kind='taskdeck_delivery_pending')",
+        "SELECT EXISTS(SELECT 1 FROM delivery_holds WHERE repository_identity=?1 OR repository_identity IS NULL)",
         [&repository],
         |row| row.get::<_, bool>(0),
     )? {
@@ -51,6 +50,25 @@ impl Drop for DeliveryLock {
     fn drop(&mut self) {
         let _ = FileExt::unlock(&self.0);
     }
+}
+
+pub(crate) fn repository_lock(common: &Path) -> Result<DeliveryLock> {
+    use std::os::unix::fs::MetadataExt;
+
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY | libc::O_CLOEXEC)
+        .open(common)?;
+    file.try_lock_exclusive()
+        .context("Another Git operation owns this repository. Refresh after it finishes.")?;
+    let lock = DeliveryLock(file);
+    let pinned = lock.0.metadata()?;
+    let current = std::fs::symlink_metadata(common)?;
+    anyhow::ensure!(
+        current.is_dir() && pinned.dev() == current.dev() && pinned.ino() == current.ino(),
+        "The Git directory changed. Verify the repository."
+    );
+    Ok(lock)
 }
 
 pub(crate) fn acquire(artifacts: &Path) -> Result<DeliveryLock> {

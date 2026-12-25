@@ -368,6 +368,9 @@ struct DesktopRequest: Codable, Equatable {
         if path == "/api/chat/read" { return body.validChatRead }
         if path == "/api/delivery/repositories" { return body.fields.count == 1 && body["project_id"].deliveryIdentifier }
         if path == "/api/delivery/preview" { return body.validDeliveryQuery }
+        if path == "/api/workspace/cleanup-preview" {
+            return body.fields.count == 2 && body["task_id"].boundedIdentifier && (body["expected_version"].number ?? 0) > 0
+        }
         if path == "/api/workspace/preview" { return body.validWorkspaceQuery }
         if path == "/api/workspace/rounds" { return body.validRoundsQuery }
         if path == "/api/workspace/branches" { return body.fields.count == 1 && body["project_id"].boundedIdentifier }
@@ -394,8 +397,13 @@ struct DesktopRequest: Codable, Equatable {
         else { throw DesktopError.unsupported }
         let input = kind == "workflow" ? body["command"] : body
         guard input["selection"].fields["starting_branch"] == nil, input["selection"].fields["allow_commit_hooks"] == nil,
+              body.fields["edits"] == nil || approvesWorkspace, body["command"].fields["edits"] == nil,
+              body.fields["allow_input"] == nil || isDelivery, body["command"].fields["allow_input"] == nil,
               body.fields["allow_commit_hooks"] == nil || approvesWorkspace,
               body["command"].fields["allow_commit_hooks"] == nil,
+              !body["kind"].oneOf("set_capacity", "set_provider_capacity") || setsCapacity,
+              !body["command"]["kind"].oneOf("set_capacity", "set_provider_capacity"),
+              kind != "cleanup_workspace" || cleansWorkspace, body["command"]["kind"] != "cleanup_workspace",
               kind != "resume_review_commit" || resumesReviewCommit,
               body["command"]["kind"] != "resume_review_commit",
               body.fields["starting_branch"] == nil || (path == "/api/command" && (kind == "create_task" || approvesWorkspace)),
@@ -442,9 +450,18 @@ struct DesktopRequest: Codable, Equatable {
             if approvesWorkspace {
                 let hooks = body.fields["allow_commit_hooks"]
                 guard hooks == nil || (hooks == true && body["starting_branch"].validStartingBranch),
-                      body.fields.count == (body.fields["starting_branch"] == nil ? 7 : 8) + (hooks == nil ? 0 : 1),
+                      body.fields.count == (body.fields["starting_branch"] == nil ? 7 : 8) +
+                        (hooks == nil ? 0 : 1) + (body.fields["edits"] == nil ? 0 : 1),
                       body["operation_id"].boundedIdentifier, body["task_id"].boundedIdentifier,
                       body["review_key"].validWorkspaceKey, body.workspaceQuery.validWorkspaceQuery else { throw DesktopError.invalid }
+                return
+            }
+            if setsCapacity {
+                guard body.validCapacityCommand else { throw DesktopError.invalid }
+                return
+            }
+            if cleansWorkspace {
+                guard body.validCleanupCommand else { throw DesktopError.invalid }
                 return
             }
             if resumesReviewCommit {
@@ -793,7 +810,8 @@ struct NativeClient: Sendable {
             }
             let id = body["operation_id"]
             let exact = id.present && id.text == request.operationID
-            if request.approvesWorkspace || request.resumesReviewCommit || request.isDelivery || request.setsRepository || request.branchChoice != nil {
+            if request.setsCapacity || request.cleansWorkspace || request.approvesWorkspace || request.resumesReviewCommit ||
+                request.isDelivery || request.setsRepository || request.branchChoice != nil {
                 guard id.matchesIdentifier(.string(request.operationID)), body["error"].present,
                       body["outcome_unknown"] == false,
                       body.fields["terminal_refusal"] == nil || body["terminal_refusal"].isBool else { throw DesktopError.uncertain }
@@ -957,6 +975,7 @@ private extension DesktopRequest {
     func readMatches(_ value: J) -> Bool {
         if path == "/api/workspace/branches", let body { return isRead && value.matchesBranches(body) }
         if path == "/api/workspace/rounds", let body { return isRead && value.matchesRounds(body) }
+        if path == "/api/workspace/cleanup-preview", let body { return isRead && value.matchesCleanupPreview(body) }
         if path == "/api/workspace/preview", let body { return value.matchesWorkspacePreview(body) }
         if path == "/api/chat/read", let body { return value.chatChunk(for: body) != nil }
         if path == "/api/chat/limits" { return value.validChatPreview }
@@ -1080,7 +1099,7 @@ private extension DesktopRequest {
         let result = path == "/api/knowledge/command" ? response : response["result"]
         guard !result["outcome_unknown"].flag, result["error"].isNull else { throw DesktopError.uncertain }
         if startAction != nil || ideaCommand != nil || endsTask || redirectsDependency || chatCommand || approvesWorkspace ||
-            resumesReviewCommit || branchChoice != nil {
+            setsCapacity || cleansWorkspace || resumesReviewCommit || branchChoice != nil {
             guard response.fields["outcome_unknown"] == nil || response["outcome_unknown"] == false,
                   result.fields["outcome_unknown"] == nil || result["outcome_unknown"] == false,
                   response.fields["operation_id"] == nil || response["operation_id"].matchesIdentifier(.string(operationID))
@@ -1097,7 +1116,9 @@ private extension DesktopRequest {
         let valid: Bool
         switch path {
         case "/api/chat/command": valid = matchesChatReceipt(result)
-        case "/api/command": valid = (!(resumesReviewCommit || setsRepository) || response.fields.count == 1) && commandMatches(body, result)
+        case "/api/command":
+            valid = (!(setsCapacity || cleansWorkspace || resumesReviewCommit || setsRepository) || response.fields.count == 1)
+                && commandMatches(body, result)
         case "/api/knowledge/command": valid = knowledgeMatches(body, result)
         case "/api/delivery/command": valid = response.matchesDeliveryReceipt(body)
         case "/api/ledger/memory":
@@ -1244,6 +1265,21 @@ private extension DesktopRequest {
                 (command.fields["starting_branch"] == nil || detail["branch"].sameBranch(command["starting_branch"])) &&
                 detail["review_key"].validWorkspaceKey &&
                 detail["review_key"].text.utf8.elementsEqual(command["review_key"].text.utf8)
+        case "set_provider_capacity":
+            return setsCapacity && command == body && command.validCapacityCommand && type == "provider_capacity" &&
+                result["operation_id"].matchesIdentifier(command["operation_id"]) &&
+                entity.matchesIdentifier(command["provider"]) && advanced && state == "saved"
+        case "set_capacity":
+            let owner: J = command["project_id"].isNull ? "global" : command["project_id"]
+            return setsCapacity && command == body && command.validCapacityCommand && type == "capacity" &&
+                result["operation_id"].matchesIdentifier(command["operation_id"]) && entity.matchesIdentifier(owner) &&
+                advanced && state == "saved"
+        case "cleanup_workspace":
+            return cleansWorkspace && command == body && task && command.validCleanupCommand &&
+                result["operation_id"].matchesIdentifier(command["operation_id"]) && entity.matchesIdentifier(command["task_id"]) &&
+                (version.number ?? -1) >= (command["expected_version"].number ?? 0) &&
+                state.oneOf("workspace_cleaned", "workspace_retained", "cleanup_held", "result_discarded") &&
+                (state != "result_discarded" || command["action"].oneOf("discard", "retry"))
         case "end_task", "retry_end_task":
             guard endsTask, command == body, task, entity.matchesIdentifier(command["task_id"]), advanced,
                   state == "end_requested", EndChoice(rawValue: detail["choice"].text) != nil else { return false }
@@ -1674,16 +1710,16 @@ extension J {
     func matchesIdentifier(_ expected: J) -> Bool {
         expected.boundedIdentifier && text.utf8.elementsEqual(expected.text.utf8)
     }
-}
-
-private extension J {
-    var isDigest: Bool { text.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil }
-    var localBinding: Bool { self["authority"] == "first_use" && self["first_use_id"].present && self["capability_key"].isDigest }
 
     var boundedIdentifier: Bool {
         !text.isEmpty && text.utf8.count <= 128
             && text.rangeOfCharacter(from: CharacterSet.whitespacesAndNewlines.union(.controlCharacters)) == nil
     }
+}
+
+private extension J {
+    var isDigest: Bool { text.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil }
+    var localBinding: Bool { self["authority"] == "first_use" && self["first_use_id"].present && self["capability_key"].isDigest }
 
     var validCheckpointRequest: Bool {
         fields.count == 4 && self["kind"] == "snapshot_freeze" && self["snapshot_kind"] == "checkpoint"
@@ -1735,6 +1771,7 @@ private extension J {
             }
         }
         let projects = Set(self["projects"].items.map(\.id))
+        guard validCleanupSummaries, validCapacity else { throw DesktopError.invalid }
         if let records = fields["task_end"] {
             guard case .array(let rows) = records else { throw DesktopError.invalid }
             let tasks = Dictionary(uniqueKeysWithValues: self["tasks"].items.map { ($0.id, $0) })
@@ -1905,7 +1942,7 @@ extension DesktopRequest {
         case "/api/command":
             switch kind {
             case "end_task", "retry_end_task", "redirect_dependency", "approve_workspace_setup", "set_starting_branch",
-                 "resume_review_commit": return .inspect
+                 "set_capacity", "set_provider_capacity", "cleanup_workspace", "resume_review_commit": return .inspect
             case "add_project", "register_project", "relink_project", "update_project_settings", "upsert_check_suite", "remove_check_suite",
                  "set_queue_paused", "set_run_controls", "create_task", "update_task", "archive", "restore", "delete_draft_task", "make_ready",
                  "start_task", "withdraw_start", "add_dependency", "remove_dependency", "set_role_settings", "activate_task_profile",
@@ -2026,6 +2063,28 @@ private extension DesktopRequest {
             return Self.reviewDigest(pins)
         }
         if conflictsWithEnd(in: snapshot) { return nil }
+        if setsCapacity, let body {
+            let owner = body["project_id"]
+            guard body.validCapacityCommand, taskID.isEmpty, owner.text.utf8.elementsEqual(projectID.utf8),
+                  body["expected_version"] == snapshot["capacity"]["version"],
+                  let scope = snapshot.capacityReviewScope(body), !WorkspaceIndex(snapshot).restoreHeld else { return nil }
+            if kind == "set_provider_capacity" {
+                guard !snapshot.providerRow(body["provider"]).matches(body, "limit", "manager_limit") else { return nil }
+            } else if snapshot.taskLimitRow(owner)["limit"] == body["limit"] { return nil }
+            return Self.reviewDigest(scope + [body])
+        }
+        if cleansWorkspace, let body {
+            let task = snapshot.row("tasks", taskID), project = snapshot.row("projects", projectID)
+            let summary = snapshot.cleanupSummary(task)
+            guard body.validCleanupCommand, task["id"].matchesIdentifier(body["task_id"]),
+                  task["version"] == body["expected_version"], task["project_id"].matchesIdentifier(project["id"]),
+                  task.isolatedTask, task["title"].present, project.has("repository_identity", "repository_path", "display_name"),
+                  summary["can_review"].flag, !WorkspaceIndex(snapshot).restoreHeld else { return nil }
+            return Self.reviewDigest([body, summary, project["id"], project["version"], project["display_name"],
+                                      project["repository_identity"], project["repository_path"], task["title"],
+                                      task["lifecycle"], task["task_access"], task["active_attempt"]["id"],
+                                      snapshot.workspacePlan(for: task), snapshot.delivery(for: task.acceptedDeliveryTarget)])
+        }
         if resumesReviewCommit, let body {
             let task = snapshot.row("tasks", taskID), project = snapshot.row("projects", projectID)
             guard body.validReviewCommitCommand, task["id"].matchesIdentifier(body["task_id"]),
@@ -2039,11 +2098,13 @@ private extension DesktopRequest {
         if isDelivery, let body {
             let task = snapshot.row("tasks", taskID), project = snapshot.row("projects", projectID)
             let target = body["target"]
-            guard snapshot.workspacePlan(for: task)["task_branch"].validTaskBranch,
+            let plan = snapshot.workspacePlan(for: task)
+            guard let action = DeliveryAction(rawValue: body["action"].text) else { return nil }
+            let sharesInput = action.publishesInput && !plan["edits"].items.isEmpty
+            guard plan["task_branch"].validTaskBranch, body["allow_input"].flag == sharesInput,
                   task.acceptedDeliveryTarget.sameDeliveryTarget(target), target["project_id"].matchesIdentifier(project["id"]),
                   project.has("repository_identity", "repository_path"), project["version"].nonnegative,
                   !snapshot.agentCheckTaskIDs.contains(taskID), snapshot["deliveries"].isArray, task["archived"] == false,
-                  let action = DeliveryAction(rawValue: body["action"].text),
                   action.handlesExistingOperation || !WorkspaceIndex(snapshot).restoreHeld,
                   snapshot.taskEnd(for: task)?.hasIntent != true else { return nil }
             return Self.reviewDigest([body, project["repository_identity"], project["repository_path"], project["version"],
@@ -2144,8 +2205,10 @@ private extension DesktopRequest {
                 && execution.isEmpty { return nil }
             pins += [ticket["id"], ticket["version"], ticket["lifecycle"], ticket["archived"], ticket["workspace_mode"],
                      ticket["workflow"], ticket["role_overrides"], ticket["role_settings"], ticket["active_attempt"]["id"]]
-            if approvesWorkspace || queuesTask || startAction == .start {
-                pins.append(snapshot.workspacePlan(for: ticket))
+            let plan = snapshot.workspacePlan(for: ticket)
+            if approvesWorkspace || queuesTask || startAction == .start ||
+                (startAction == .withdraw && plan.fields["fresh_plan_parent"] != nil) {
+                pins.append(plan)
             }
             if approvesWorkspace {
                 guard snapshot.canReviewWorkspace(ticket), ticket["id"].matchesIdentifier(command["task_id"]),
@@ -2208,7 +2271,7 @@ fileprivate enum FormJournalPhase: String, Codable {
 // Inspect only envelope keys before decoding a request or repairing a form transition.
 private struct JournalHeader: Decodable {
     enum Kind { case pending, forms }
-    static let current = 5
+    static let current = 6
     let kind: Kind
     let generation: Int
 
@@ -2342,8 +2405,15 @@ struct SavedMutation: Codable, Equatable {
                   ticketReview?.count == 32 else { throw DesktopError.storage }
         }
         if request?.isDelivery == true { throw DesktopError.storage }
-        if let request, request.resumesReviewCommit {
-            guard let command = request.body, command.validReviewCommitCommand, !projectID.isEmpty,
+        if let request, request.setsCapacity {
+            guard let body = request.body, body.validCapacityCommand, taskID.isEmpty,
+                  body["project_id"].text.utf8.elementsEqual(projectID.utf8), body["operation_id"].text == operationID,
+                  ticketReview?.count == 32, formID == nil, formPhase == nil, draftVersion == nil,
+                  schedulePaused == nil, runtimeReview == nil, paneGeneration == nil else { throw DesktopError.storage }
+        }
+        if let request, request.resumesReviewCommit || request.cleansWorkspace {
+            guard let command = request.body, request.cleansWorkspace ? command.validCleanupCommand : command.validReviewCommitCommand,
+                  !projectID.isEmpty,
                   command["task_id"].matchesIdentifier(.string(taskID)), command["operation_id"].matchesIdentifier(.string(operationID)),
                   ticketReview?.count == 32, formID == nil, formPhase == nil, draftVersion == nil,
                   schedulePaused == nil, runtimeReview == nil, paneGeneration == nil else { throw DesktopError.storage }
@@ -2414,6 +2484,8 @@ struct SavedMutation: Codable, Equatable {
             self.title = title
             if request.setsStartingBranch, let branch = request.branchChoice {
                 self.detail = "Starting branch · " + branch.text + "\nCheck the project default before making another request."
+            } else if request.cleansWorkspace {
+                self.detail = "Check task workspace storage and the original operation before deciding. Cleanup cannot be resent."
             } else if request.resumesReviewCommit {
                 self.detail = "Check Local review commits on this task. The request cannot be resent."
             } else if request.approvesWorkspace {
@@ -2424,7 +2496,8 @@ struct SavedMutation: Codable, Equatable {
                 self.detail = detail
             }
         }
-        let retainRequest = request.recovery != .inspect || request.setsRepository || request.setsStartingBranch || request.resumesReviewCommit
+        let retainRequest = request.recovery != .inspect || request.setsRepository || request.setsStartingBranch ||
+            request.resumesReviewCommit || request.cleansWorkspace || request.setsCapacity
         self.request = retainRequest ? request : nil
         requestHash = retainRequest ? Data(SHA256.hash(data: payload)) : nil
         let command = request.body ?? .null
@@ -2444,7 +2517,8 @@ struct SavedMutation: Codable, Equatable {
         ticketReview = review
         if (request.startAction != nil || request.queuesTask || request.ideaCommand != nil || request.draftIntake ||
             request.endsTask || request.redirectsDependency || request.chatCommand || request.approvesWorkspace || request.isDelivery ||
-            request.resumesReviewCommit || request.setsRepository || request.branchChoice != nil || request.kind == "remove_dependency") && ticketReview == nil {
+            request.setsCapacity || request.cleansWorkspace || request.resumesReviewCommit || request.setsRepository || request.branchChoice != nil ||
+            request.kind == "remove_dependency") && ticketReview == nil {
             throw DesktopError.stale
         }
         if request.kind == "history_pane_open" {
@@ -2474,9 +2548,17 @@ struct SavedMutation: Codable, Equatable {
 
     fileprivate func matchesTaskScope(_ command: DesktopRequest, in snapshot: J) -> Bool {
         guard command.endsTask || command.redirectsDependency || command.approvesWorkspace || command.isDelivery ||
-                command.setsRepository || command.setsStartingBranch || command.resumesReviewCommit, let ticketReview,
+                command.setsRepository || command.setsStartingBranch || command.resumesReviewCommit ||
+                command.cleansWorkspace || command.setsCapacity, let ticketReview,
               command.operationID == operationID, snapshot["incarnation"].text == identity.incarnation else { return false }
         return command.ticketReview(in: snapshot, projectID: projectID, taskID: taskID) == ticketReview
+    }
+
+    fileprivate func matchesCapacityOwner(in snapshot: J) -> Bool {
+        guard let request, request.setsCapacity, let body = request.body, let ticketReview,
+              snapshot["incarnation"].text == identity.incarnation,
+              let scope = snapshot.capacityReviewScope(body) else { return false }
+        return DesktopRequest.reviewDigest(scope + [body]) == ticketReview
     }
 
     fileprivate func matchesChatScope(_ command: DesktopRequest, in snapshot: J) -> Bool {
@@ -2800,6 +2882,10 @@ struct DesktopForm: Codable, Equatable, Identifiable {
             return request.validIdeaCommand && command["kind"] == "save_ideas" &&
                 command["ideas"] == .array(fields.selectedIdeas)
         case .ticket:
+            if command["kind"].oneOf("create_task", "set_task_workflow") {
+                guard command["selection"]["allow_parallel"].flag == fields["parallel"].flag,
+                      !fields["main"].flag || !fields["parallel"].flag else { return false }
+            }
             if scope.taskID.isEmpty {
                 guard project, command["kind"] == "create_task" else { return false }
                 if fields["main"].flag {
@@ -3343,6 +3429,7 @@ final class ActiveDeliveryStop: ObservableObject {
                 let stop = DeliveryReview(comparison: delivery.comparison, draft: delivery.draft,
                                           preview: active, action: .cancel).command
                 guard active["operation_id"].text == saved.operationID, active["actions"] == ["cancel"],
+                      active["selected_input"] == delivery.preview["selected_input"],
                       ["repository", "branch", "target_branch", "base", "head"].allSatisfy({ key in
                           active[key].isNull || active[key].text.utf8.elementsEqual(delivery.preview[key].text.utf8)
                       }),
@@ -3398,6 +3485,7 @@ struct DesktopConfirmation: Identifiable {
     fileprivate var chatPreview: J?
     fileprivate var workspacePreview: J?
     fileprivate var commitPreview: J?
+    fileprivate var cleanupPreview: J?
     fileprivate var delivery: DeliveryReview?
 
     var approvesWorkspace: Bool { workspacePreview != nil }
@@ -3409,11 +3497,12 @@ struct DesktopConfirmation: Identifiable {
         }
     }
     var requiresExplicitConfirmation: Bool {
+        if case .remove(let saved) = action, saved.request?.cleansWorkspace == true { return true }
         if authorizesReviewerReplacement || chatDestructive || forceStop || approvesWorkspace ||
-            commitPreview != nil || reviewsStartingBranch || reviewsDelivery || authorizesTaskAccess { return true }
+            cleanupPreview != nil || commitPreview != nil || reviewsStartingBranch || reviewsDelivery || authorizesTaskAccess { return true }
         switch action {
         case .send(let request, _, _, _, _):
-            return request.setsRepository || (request.kind == "make_ready" && request.body?["checkout_authorization"].isNull == true) ||
+            return request.setsCapacity || request.setsRepository || (request.kind == "make_ready" && request.body?["checkout_authorization"].isNull == true) ||
                 request.kind == "set_queue_paused"
         case .recover(let saved):
             return saved.request?.startAction == .start || saved.request?.queuesTask == true ||
@@ -3437,7 +3526,7 @@ struct DesktopConfirmation: Identifiable {
         switch action {
         case .discardDraft, .remove: return true
         case .send(let request, _, _, _, _):
-            return request.endsTask || changesDependency || chatDestructive || request.ticketCommand?["kind"] == "delete_draft_task"
+            return request.cleansWorkspace || request.endsTask || changesDependency || chatDestructive || request.ticketCommand?["kind"] == "delete_draft_task"
                 || ["cmux_discard_unknown", "force_stop_exact_process"].contains(request.kind)
                 || (request.path == "/api/ledger/memory" && request.body?["change"]["action"] == "clear")
                 || request.isDelivery
@@ -3741,6 +3830,7 @@ final class DesktopModel: ObservableObject {
     @Published private(set) var confirmedForm: DesktopForm.Confirmation?
     @Published private var localForms: [DesktopForm] = []
     @Published private(set) var editingIdeaID: UUID?
+    var newIdeaRowID: String?
     private var formsKey: String?
     private var originals: [UUID: DesktopForm] = [:]
     private var writing: [UUID: DesktopForm] = [:]
@@ -4006,7 +4096,7 @@ final class DesktopModel: ObservableObject {
 
     var editingIdea: DesktopForm? { ideaForms.first { $0.id == editingIdeaID } }
 
-    func openIdea(_ fields: J, resuming form: DesktopForm? = nil) {
+    func openIdea(_ fields: J, resuming form: DesktopForm? = nil, newRow: Bool = false) {
         if let issue = quickAddBlock { showError(issue); return }
         guard fields.validIdeaForm, form == nil || (form?.fields == fields && ideaForms.contains(where: { $0 == form }))
         else { showError(DesktopError.stale.localizedDescription); return }
@@ -4016,6 +4106,7 @@ final class DesktopModel: ObservableObject {
         ticketFilters.taskList = .ideas
         ticketFilters.needsAttention = false
         guard let active = form ?? makeForm(.idea) else { return }
+        newIdeaRowID = newRow && form == nil ? fields["rows"].items.first?.id : nil
         editingIdeaID = active.id
         if form == nil { saveForm(active, fields: fields) }
     }
@@ -4698,6 +4789,9 @@ final class DesktopModel: ObservableObject {
                 target["project_id"].text == projectID && target["task_id"].text == taskID &&
                 target["attempt_id"] == task["active_attempt"]["id"] && target["candidate_hash"].present &&
                 target["candidate_hash"] == task["active_attempt"]["candidate_hash"] && DecisionContext(self).acceptedResult
+            let returned = page == .decisions && target["project_id"].text == projectID &&
+                target["task_id"].text == taskID && task["lifecycle"] == "backlog" &&
+                snapshot.workspacePlan(for: task)["fresh_plan_parent"].matchesIdentifier(target["attempt_id"])
             clearTarget()
             if !answered && !accepted {
                 if !hasDraft && terminalOwner.isEmpty {
@@ -4712,10 +4806,18 @@ final class DesktopModel: ObservableObject {
                     taskID = ""
                     sessionID = ""
                 }
-                showError("The item you opened changed. Review the current list before continuing.")
+                if returned {
+                    receipt("The task is back in Drafts. Review it before choosing Queue task.")
+                } else {
+                    showError("The item you opened changed. Review the current list before continuing.")
+                }
             }
         }
-        if !snapshot["chat"]["available"].flag, let confirmation, case .send(let request, _, _, _, _) = confirmation.action,
+        if let confirmation, case .send(let request, let saved, _, _, _) = confirmation.action,
+           request.setsCapacity && !saved.matchesTaskScope(request, in: snapshot) {
+            self.confirmation = nil
+            showError("Task limits, session limits or the project changed. Review the latest settings. No change was sent.")
+        } else if !snapshot["chat"]["available"].flag, let confirmation, case .send(let request, _, _, _, _) = confirmation.action,
            request.chatCommand, request.kind == "open" {
             self.confirmation = nil
         } else if let retainedReview, retainedReview.id == confirmation?.id, retainedReview.binding == binding {
@@ -4810,7 +4912,9 @@ final class DesktopModel: ObservableObject {
     func openLessonDraft(projectID: String, sources: [J], guide: Bool) {
         let identities = sources.map(\.lessonIdentity)
         guard self.projectID == projectID, !project.isNull, page == .ledger || page == .inbox,
-              J.array(identities).validLessonSelection, !guide || identities.count >= 2
+              !busy, !readOnly, pending == nil, confirmation == nil, lessonDraft == nil,
+              sources.allSatisfy({ $0.lessonDetail && $0["availability"] == "available" }),
+              J.array(identities).validLessonSelection, guide ? identities.count >= 2 : identities.count == 1
         else { showError(DesktopError.stale.localizedDescription); return }
         guard select(.automation, project: projectID, task: taskID, session: "") else { return }
         lessonDraft = LessonDraftRequest(projectID: projectID, sources: identities, guide: guide)
@@ -4825,7 +4929,8 @@ final class DesktopModel: ObservableObject {
         let response = try await read("/api/ledger/lessons", body: [
             "project_id": .string(request.projectID), "view": "compare", "entries": .array(request.sources)
         ])
-        guard lessonDraft == request else { throw CancellationError() }
+        guard !Task.isCancelled, lessonDraft == request, page == .automation, projectID == request.projectID
+        else { throw CancellationError() }
         let sources = response["items"].items
         if request.guide {
             let support = Set(sources.filter { $0["exposure"] == "none" }.map { $0["task_id"].text })
@@ -5410,10 +5515,103 @@ final class DesktopModel: ObservableObject {
         if !terminalOwner.isEmpty { return "Finish typing in the terminal first." }
         if !storageAvailable || !formsAvailable { return "Check local request and draft storage first." }
         if hasOpenWork || ChangesWindow.editing != nil || taskQueueEditIssue != nil ||
-            preparation != nil || preparingCreation != nil || addProjectRequest != nil {
+            workspaceSetup != nil || preparation != nil || preparingCreation != nil || addProjectRequest != nil {
             return "Finish open edits and preparations before continuing."
         }
         return nil
+    }
+
+    var capacityBlock: String? {
+        if readOnly || reconnecting { return "Reconnect and refresh before changing limits." }
+        if workspaceIndex.restoreHeld { return "Review the restore hold in Diagnostics first." }
+        if pending != nil { return "Check the saved request before changing limits." }
+        if !storageAvailable || !formsAvailable { return "Check local request and draft storage first." }
+        if !terminalOwner.isEmpty { return "Finish typing in the terminal first." }
+        if hasOpenWork || preparation != nil || ChangesWindow.editing != nil {
+            return "Finish open edits or preparation before changing limits."
+        }
+        return nil
+    }
+
+    func reviewProviderCapacity(_ provider: J, version: J, limit: Int64, managerLimit: Int64) {
+        let row = state.providerRow(provider)
+        let command: J = ["kind": "set_provider_capacity", "operation_id": .string(UUID().uuidString),
+                          "expected_version": version, "provider": provider, "limit": .int(limit), "manager_limit": .int(managerLimit)]
+        guard version == state["capacity"]["version"], row.providerLimitsValid else {
+            showError("Provider settings changed. Refresh and review the current session limits.")
+            return
+        }
+        guard command.validCapacityCommand, !row.matches(command, "limit", "manager_limit") else {
+            showError("Choose a different limit of 1–4 sessions. Managers can use zero or more sessions but must leave at least one for workers.")
+            return
+        }
+        let sessions = limit == 1 ? "1 session" : "\(limit) sessions"
+        let roles = managerLimit == 0 ? "Workers only. New Managers must wait." :
+            "Up to \(managerLimit) \(managerLimit == 1 ? "Manager" : "Managers"). At least one session stays available for workers."
+        submit("/api/command", body: command, confirm: "Change provider limits",
+               detail: row.sessionUsage + "\nAll projects combined · " + sessions + ". " + roles +
+                   "\nCurrent work continues. Eligible automatic work may start and use credits. Task limits, permissions and automatic start settings stay unchanged.")
+    }
+
+    func reviewCapacity(_ owner: J, version: J, limit: Int64) {
+        let row = state.taskLimitRow(owner)
+        let project = state.row("projects", owner.text)
+        guard (1...4).contains(limit), version == state["capacity"]["version"], let old = row["limit"].number, old != limit,
+              state.capacityScope(owner) != nil else {
+            showError("Task limits or project settings changed. Refresh and review the latest limits.")
+            return
+        }
+        let scope = owner.isNull ? "All projects combined" : project["display_name"].text + "\n" + project["repository_path"].text
+        let command: J = ["kind": "set_capacity", "operation_id": .string(UUID().uuidString),
+                          "expected_version": version, "project_id": owner, "limit": .int(limit)]
+        let effect = limit < old ? "Current work continues. New work waits until there is room." :
+            "Eligible work may start immediately and use credits."
+        submit("/api/command", body: command, confirm: "Change task limit",
+               detail: scope + "\n" + row.placeUsage + "\nChange the limit from \(old) to \(limit). " + effect +
+                   "\nAutomatic start settings, permissions and provider limits stay unchanged.")
+    }
+
+    var cleanupBlock: String? {
+        if let issue = endEditBlock { return issue }
+        if reconnecting || preparation != nil || workspaceSetup != nil || activeDeliveryStop != nil {
+            return "Finish reconnection, preparation or delivery before cleanup."
+        }
+        return nil
+    }
+
+    func cleanupPreview(for summary: J) async throws -> J {
+        let task = state.row("tasks", summary["task_id"].text)
+        guard !task.isNull, summary["can_review"].flag, state.cleanupSummary(task) == summary,
+              !busy, confirmation == nil else { throw DesktopError.stale }
+        let preview = try await read("/api/workspace/cleanup-preview", body: [
+            "task_id": task["id"], "expected_version": task["version"]
+        ])
+        guard state.cleanupSummary(task) == summary, !busy, confirmation == nil,
+              preview.matchesCleanupSummary(summary) ||
+                (preview["state"] == "cleanup_held" && preview["workspaces"].items.isEmpty)
+        else { throw DesktopError.stale }
+        return preview
+    }
+
+    func reviewCleanup(_ preview: J, action: String, title: String, reviewedExtras: Bool) {
+        let command = task.taskCommand("cleanup_workspace", [
+            "operation_id": .string(UUID().uuidString), "review_key": preview["review_key"], "action": .string(action)
+        ])
+        guard cleanupBlock == nil, !preview.hasUnexpectedFiles || reviewedExtras,
+              preview.permitsCleanup(command, summary: state.cleanupSummary(task)) else {
+            showError(cleanupBlock ?? DesktopError.stale.localizedDescription)
+            return
+        }
+        var warning = "This action can permanently delete files across all listed attempts."
+        if action == "discard" {
+            warning += " You permanently lose the ability to publish this result. The dependent tasks listed below stay blocked."
+        } else if action == "retry" {
+            warning += " Retry continues the previous cleanup. It cannot restore a discarded result."
+        }
+        if preview.hasUnexpectedFiles { warning += " This includes the unexpected entries you reviewed." }
+        stage("/api/command", body: command, confirm: title,
+              detail: warning + "\n\n" + preview.cleanupDetails(task: task, project: project),
+              cleanupPreview: preview, onSuccess: nil)
     }
 
     func reviewDelivery(_ review: DeliveryReview) {
@@ -5642,6 +5840,7 @@ final class DesktopModel: ObservableObject {
                        paneGeneration: String? = nil,
                        form: DesktopForm? = nil, validate: ((J) -> Bool)? = nil,
                        chatPreview: J? = nil, workspacePreview: J? = nil, commitPreview: J? = nil, delivery: DeliveryReview? = nil,
+                       cleanupPreview: J? = nil,
                        preparationRun: TaskPreparation? = nil, approvedStep: Bool = false, writerControl: WriterControl? = nil,
                        onSuccess: ((J) -> Void)?) {
         guard let identity, !state.isNull, !readOnly, !busy, confirmation == nil else { return }
@@ -5651,6 +5850,12 @@ final class DesktopModel: ObservableObject {
         guard request.isDelivery == (delivery != nil),
               !(request.isDelivery || request.setsRepository) || (!approvedStep && form == nil && preparationRun == nil)
         else { showError(DesktopError.unsupported.localizedDescription); return }
+        guard request.cleansWorkspace == (cleanupPreview != nil),
+              cleanupPreview == nil || (form == nil && !approvedStep && preparationRun == nil &&
+                cleanupPreview?.permitsCleanup(body, summary: state.cleanupSummary(task)) == true) else {
+            showError(DesktopError.stale.localizedDescription)
+            return
+        }
         guard request.resumesReviewCommit == (commitPreview != nil),
               commitPreview == nil || (form == nil && !approvedStep && preparationRun == nil &&
                 commitPreview?.permitsReviewCommit(task, in: state) == true &&
@@ -5687,13 +5892,17 @@ final class DesktopModel: ObservableObject {
             }
             try validateSelection(request)
             var owner = preparationRun?.projectID ?? projectID
+            if request.setsCapacity {
+                guard form == nil, !approvedStep, preparationRun == nil else { throw DesktopError.unsupported }
+                owner = body["project_id"].text
+            }
             if let idea = request.ideaCommand {
                 guard (idea["kind"] == "save_ideas") == (form?.scope.kind == .idea),
                       (idea["kind"] == "delete_idea") != approvedStep else { throw DesktopError.unsupported }
                 owner = state.row("ideas", idea["idea_id"].text)["project_id"].text
             }
             var saved = try SavedMutation(identity: identity, revision: binding.revision,
-                                          projectID: owner, taskID: request.ideaCommand == nil && !request.setsStartingBranch && !request.setsRepository
+                                          projectID: owner, taskID: request.ideaCommand == nil && !request.setsStartingBranch && !request.setsRepository && !request.setsCapacity
                                             ? (preparationRun?.taskID ?? taskID) : "",
                                           request: request, title: confirm,
                                           detail: recoveryDetail ?? detail, snapshot: state,
@@ -5710,6 +5919,7 @@ final class DesktopModel: ObservableObject {
             review.chatPreview = chatPreview
             review.workspacePreview = workspacePreview
             review.commitPreview = commitPreview
+            review.cleanupPreview = cleanupPreview
             review.delivery = delivery
             preparationRun?.requestID = review.id
             if approvedStep && (form != nil || request.startAction != nil || request.ideaCommand != nil ||
@@ -5897,6 +6107,12 @@ final class DesktopModel: ObservableObject {
     }
 
     private func validateSelection(_ request: DesktopRequest) throws {
+        if request.setsCapacity {
+            guard let owner = request.body?["project_id"], capacityBlock == nil,
+                  (page == .overview && settingsSection == .capacity) ||
+                  (request.kind == "set_capacity" && page == .board && owner.matchesIdentifier(project["id"]) && workspaceProjectID == projectID)
+            else { throw DesktopError.stale }
+        }
         if request.setsStartingBranch || request.setsRepository {
             guard page == .projects, !hasOpenWork, preparation == nil, terminalOwner.isEmpty,
                   !request.setsRepository || deliveryClient != nil,
@@ -5908,6 +6124,11 @@ final class DesktopModel: ObservableObject {
         }
         if request.approvesWorkspace {
             guard let draft = workspaceSetup, draft.matches(request, model: self) else { throw DesktopError.stale }
+        }
+        if request.cleansWorkspace {
+            guard [.inbox, .tickets, .history, .decisions].contains(page), cleanupBlock == nil,
+                  request.body?["task_id"] == task["id"], task["project_id"] == project["id"],
+                  request.body?["expected_version"] == task["version"] else { throw DesktopError.stale }
         }
         if request.resumesReviewCommit {
             guard reviewCommitBlock == nil, request.body?["task_id"] == task["id"],
@@ -6020,6 +6241,22 @@ final class DesktopModel: ObservableObject {
             do {
                 let snapshot = try await client.read("/api/state")
                 var inspectionStatus: String?
+                if saved.request?.setsCapacity == true, let command = saved.request?.body {
+                    inspectionStatus = "Check the original limits. The saved change is unconfirmed. Nothing was resent."
+                    if saved.identity == client.identity, saved.matchesCapacityOwner(in: snapshot) {
+                        inspectionStatus = snapshot.capacityUsage(command) +
+                            ". The current limit cannot confirm this operation. Nothing was resent."
+                    }
+                }
+                if saved.request?.cleansWorkspace == true {
+                    let owner = snapshot.row("tasks", saved.taskID)
+                    let summary = snapshot.cleanupSummary(owner)
+                    inspectionStatus = "Cleanup is unconfirmed. Inspect the original task. Nothing was resent."
+                    if saved.identity == client.identity, owner["project_id"].matchesIdentifier(.string(saved.projectID)),
+                       !summary.isNull {
+                        inspectionStatus = summary.cleanupStatus + "\nThis does not confirm the saved operation. Nothing was resent."
+                    }
+                }
                 if saved.request?.resumesReviewCommit == true {
                     let owner = snapshot.row("tasks", saved.taskID)
                     let plan = snapshot.workspacePlan(for: owner)
@@ -6072,6 +6309,10 @@ final class DesktopModel: ObservableObject {
                         " Nothing was resent."
                 } else if saved.withdrawnDraft(in: snapshot) {
                     message = "The task is back in Drafts. Resend the original withdrawal to check its receipt. Nothing was resent."
+                } else if saved.identity == identity, let request = saved.request, request.kind == "progression",
+                          let body = request.body, body["action"] == "fresh_plan", owner["project_id"].text == saved.projectID,
+                          snapshot.workspacePlan(for: owner)["fresh_plan_parent"].matchesIdentifier(body["attempt_id"]) {
+                    message = "The task shows a fresh plan from this run. Check History for the decision before clearing the request. Nothing was resent."
                 } else if saved.request?.ideaOutcomeVisible(in: snapshot) == true {
                     message = "The original version is no longer available. Resend the saved request to check its receipt. No task will start."
                 } else if saved.request?.startAction == .start, owner["project_id"].text == saved.projectID,
@@ -6113,7 +6354,8 @@ final class DesktopModel: ObservableObject {
 
     func reviewRemoval() {
         guard let pending, !busy, !readOnly, storageAvailable, confirmation == nil, !state.isNull else { return }
-        if (pending.deliveryInspectionTarget != nil || pending.request?.setsRepository == true || pending.request?.resumesReviewCommit == true) &&
+        if (pending.deliveryInspectionTarget != nil || pending.request?.cleansWorkspace == true || pending.request?.setsCapacity == true ||
+            pending.request?.setsRepository == true || pending.request?.resumesReviewCommit == true) &&
             (checkedRequest != pending.id || checkedRevision != binding.revision) {
             showError("Check request status before removing the local record.")
             return
@@ -6125,6 +6367,7 @@ final class DesktopModel: ObservableObject {
     }
 
     func cancelConfirmation() {
+        confirmation?.delivery?.draft.allowInput = false
         if let review = confirmation, preparation?.requestID == review.id {
             stopPreparation()
         }
@@ -6322,6 +6565,19 @@ final class DesktopModel: ObservableObject {
                         try await client.recheckStartingBranch(request, projectID: saved.projectID)
                         guard self.binding == review.binding, self.identity == saved.identity else { throw DesktopError.stale }
                     }
+                    if request.setsCapacity {
+                        try self.validateSelection(request)
+                        guard saved.matchesTaskScope(request, in: current) else { throw DesktopError.stale }
+                    }
+                    if request.cleansWorkspace {
+                        guard let preview = review.cleanupPreview, let command = request.body,
+                              self.cleanupBlock == nil, saved.matchesTaskScope(request, in: current),
+                              let digest = DesktopRequest.reviewDigest([preview]) else { throw DesktopError.stale }
+                        let latest = try await client.read("/api/workspace/cleanup-preview", body: command.cleanupQuery)
+                        guard self.binding == review.binding, self.identity == saved.identity, self.cleanupBlock == nil,
+                              latest.permitsCleanup(command, summary: current.cleanupSummary(self.task)),
+                              DesktopRequest.reviewDigest([latest]) == digest else { throw DesktopError.stale }
+                    }
                     if request.resumesReviewCommit {
                         guard let proposal = review.commitPreview, let command = request.body,
                               self.reviewCommitBlock == nil, saved.matchesTaskScope(request, in: current),
@@ -6352,7 +6608,8 @@ final class DesktopModel: ObservableObject {
                         // Free space can fluctuate. Recheck sufficiency and pin all other reviewed inputs.
                         var expected = preview
                         expected["free_bytes"] = checked["free_bytes"]
-                        guard checked == expected, checked.workspaceApprovalIssue == nil,
+                        guard let digest = DesktopRequest.reviewDigest([expected]), DesktopRequest.reviewDigest([checked]) == digest,
+                              checked.coversEdits(draft.query), checked.workspaceApprovalIssue == nil,
                               self.binding == review.binding, draft.matches(request, model: self) else { throw DesktopError.stale }
                     }
                     if request.queuesTask || request.startAction != nil || request.creationCommand?["starting_branch"].present == true ||
@@ -6377,7 +6634,7 @@ final class DesktopModel: ObservableObject {
                     try Task.checkCancellation()
                     do {
                         let checkEdits = request.kind == "authorize_task_access" || request.endsTask ||
-                            request.redirectsDependency || request.approvesWorkspace || request.resumesReviewCommit
+                            request.redirectsDependency || request.approvesWorkspace || request.resumesReviewCommit || request.cleansWorkspace
                         let version = request.isDelivery ? self.task["version"].number : (checkEdits ? request.body?["expected_version"].number : nil)
                         try await self.journal.save(saved, form: form, accessVersion: version)
                     } catch {
@@ -6389,11 +6646,21 @@ final class DesktopModel: ObservableObject {
                     }
                     try Task.checkCancellation()
                     if review.writerControl != nil || review.setupPermission != nil || review.stopRecovery != nil ||
-                        review.reviewsDelivery || request.setsRepository || request.resumesReviewCommit {
+                        review.reviewsDelivery || request.setsRepository || request.resumesReviewCommit ||
+                        request.cleansWorkspace || request.setsCapacity {
                         do {
                             if request.setsRepository {
                                 guard saved.matchesTaskScope(request, in: self.state), self.page == .projects,
                                       !self.hasOpenWork else { throw DesktopError.stale }
+                            }
+                            if request.setsCapacity {
+                                try self.validateSelection(request)
+                                guard self.identity == saved.identity, saved.matchesTaskScope(request, in: self.state)
+                                else { throw DesktopError.stale }
+                            }
+                            if request.cleansWorkspace {
+                                guard self.identity == saved.identity, self.cleanupBlock == nil,
+                                      saved.matchesTaskScope(request, in: self.state) else { throw DesktopError.stale }
                             }
                             if request.resumesReviewCommit {
                                 guard self.reviewCommitBlock == nil, saved.matchesTaskScope(request, in: self.state)
@@ -6468,6 +6735,10 @@ final class DesktopModel: ObservableObject {
                     _ = try await self.deliver(request, saved: saved, client: client, review: review, validate: nil, success: nil)
                 case .remove(let saved):
                     guard self.pending == saved else { throw DesktopError.stale }
+                    if saved.request?.cleansWorkspace == true || saved.request?.setsCapacity == true {
+                        guard self.checkedRequest == saved.id, self.checkedRevision == self.binding.revision,
+                              self.binding == review.binding else { throw DesktopError.stale }
+                    }
                     try await self.release(saved)
                     self.message = "Removed the local record. This did not change the service or confirm delivery."
                 }
@@ -6493,6 +6764,14 @@ final class DesktopModel: ObservableObject {
                         : "Request unconfirmed. Check its status and the accepted result. Nothing will be resent."
                     delivery.draft.invalidate(note)
                     self.showError(note)
+                } else if case .send(let request, _, _, _, _) = review.action, request.setsCapacity {
+                    self.showError(self.pending == nil
+                        ? problem.localizedDescription + " Refresh and review the current limits before changing them."
+                        : "Limit change unconfirmed. Check request status before changing it again. Nothing will be resent.")
+                } else if review.cleanupPreview != nil {
+                    self.showError(self.pending == nil
+                        ? problem.localizedDescription + " Refresh the task and review its workspaces again."
+                        : "Cleanup is unconfirmed. Check request status and inspect task storage. Nothing will be resent.")
                 } else if review.commitPreview != nil {
                     self.showError(self.pending == nil
                         ? problem.localizedDescription + " Refresh Local review commits and review the proposal again."
@@ -6665,7 +6944,9 @@ final class DesktopModel: ObservableObject {
                 latest = try await client.read("/api/state")
                 let summary = latest.delivery(for: target)
                 guard let observedID, observedID.deliveryUUID, summary["operation_id"] == observedID,
-                      !summary["state"].oneOf("merged", "rework") || summary["commit"] == delivery.preview["head"],
+                      summary["commit"].isNull || delivery.preview["head"].isNull || summary["commit"] == delivery.preview["head"],
+                      !summary["state"].oneOf("merged", "rework") ||
+                        (summary["commit"].validWorkspaceCommit && summary["commit"] == delivery.preview["head"]),
                       latest["incarnation"].text == saved.identity.incarnation,
                       latest.row("projects", saved.projectID).matches(project, "repository_identity", "repository_path")
                 else { throw DesktopError.uncertain }
@@ -6675,7 +6956,12 @@ final class DesktopModel: ObservableObject {
                 if summary["state"] == "merged" || (stillOwned && summary["state"] != "rework") {
                     status = try await client.read("/api/delivery/preview", body: target.localDeliveryQuery)
                     guard status.excludesPrivateInputs(of: state.workspacePlan(for: task)),
-                          status.matches(summary, "state", "operation_id") else { throw DesktopError.uncertain }
+                          status["selected_input"] == delivery.preview["selected_input"],
+                          status.matchesDeliveryRecord(summary),
+                          ["repository", "branch", "target_branch", "base", "head", "pr_url"].allSatisfy({ key in
+                              let reviewed = delivery.preview[key]
+                              return reviewed.isNull || status[key].isNull || reviewed.text.utf8.elementsEqual(status[key].text.utf8)
+                          }) else { throw DesktopError.uncertain }
                     if status["state"] == "merged" {
                         guard status.matches(delivery.preview, "repository", "pr_number", "pr_url", "pr_head"),
                               status["pr_head"] == summary["commit"], status["merged_commit"].validWorkspaceCommit,
@@ -6704,11 +6990,14 @@ final class DesktopModel: ObservableObject {
             if stopping {
                 receipt("Stop requested. Work may have continued. Original operation · " + status.deliveryLabel)
             } else if status["state"] == "rework" {
-                receipt("Changes requested locally. Review the task before starting work. The PR has not been updated.")
+                let owner = latest.row("tasks", saved.taskID)
+                let next = latest.taskWait(owner) ?? "Review the task for the next step."
+                receipt("Changes requested locally. The PR has not been updated. " + next)
             } else if status["state"] == "merged" {
                 receipt("Merge confirmed · " + status["merged_commit"].text + ". Your checkout is unchanged.")
             } else {
-                receipt("Request recorded. Current status · " + status.deliveryLabel + ". Review progress in Changes.")
+                let reason = status["reason"].present ? status["reason"].text : "Review progress in Changes."
+                receipt("Request recorded. Current status · " + status.deliveryLabel + ". " + reason)
             }
             return nil
         }
@@ -6718,6 +7007,8 @@ final class DesktopModel: ObservableObject {
             catch DesktopError.changed { throw DesktopError.changed }
             catch { throw DesktopError.uncertain }
             guard review.binding == binding, identity == saved.identity, let preview = review.workspacePreview,
+                  latest["incarnation"].text == saved.identity.incarnation,
+                  latest.row("projects", saved.projectID).matches(project, "repository_identity", "repository_path"),
                   request.confirmedWorkspace(result, preview: preview, in: latest, projectID: saved.projectID)
             else { throw DesktopError.uncertain }
             try apply(latest, selectInitial: false)
@@ -6748,6 +7039,50 @@ final class DesktopModel: ObservableObject {
             }
             receipt(status)
             success?(response)
+            return nil
+        }
+        if request.setsCapacity, let body = request.body {
+            let owner = body["project_id"]
+            let latest = try await client.read("/api/state")
+            guard binding == review.binding, identity == saved.identity, latest["incarnation"].text == saved.identity.incarnation,
+                  saved.matchesCapacityOwner(in: latest),
+                  latest["capacity"]["version"] == result["version"],
+                  request.kind == "set_provider_capacity"
+                    ? latest.providerRow(body["provider"]).matches(body, "limit", "manager_limit")
+                    : latest.taskLimitRow(owner)["limit"] == body["limit"]
+            else { throw DesktopError.uncertain }
+            try apply(latest, selectInitial: false)
+            let refreshed = binding
+            try await release(saved, resolution: .confirmed)
+            if binding == refreshed && identity == saved.identity {
+                let name = owner.isNull ? "All projects combined" : latest.row("projects", owner.text)["display_name"].text
+                receipt(name + " · " + latest.capacityUsage(body) + ". Current work continues.")
+            }
+            return nil
+        }
+        if request.cleansWorkspace {
+            let latest = try await client.read("/api/state")
+            let owner = latest.row("tasks", saved.taskID)
+            let summary = latest.cleanupSummary(owner)
+            guard review.binding == binding, identity == saved.identity, latest["incarnation"].text == saved.identity.incarnation,
+                  owner["id"].matchesIdentifier(result["entity_id"]), owner["version"] == result["version"],
+                  owner["project_id"].matchesIdentifier(.string(saved.projectID)),
+                  latest.row("projects", saved.projectID).matches(project, "repository_path", "repository_identity"),
+                  !summary.isNull,
+                  result["state"] != "workspace_cleaned" || (summary["remaining_count"] == 0 && summary["bytes"] == 0)
+            else { throw DesktopError.uncertain }
+            try apply(latest, selectInitial: false)
+            let refreshed = binding
+            try await release(saved, resolution: .confirmed)
+            guard binding == refreshed, identity == saved.identity else { return nil }
+            switch result["state"].text {
+            case "workspace_cleaned": receipt("Task workspace cleanup completed.")
+            case "result_discarded":
+                receipt("Result discarded. You can no longer publish it. Check task storage for remaining workspaces.")
+            case "workspace_retained", "cleanup_held":
+                message = "Cleanup incomplete. " + summary["reason"].text + " Review task storage before continuing."
+            default: throw DesktopError.uncertain
+            }
             return nil
         }
         if request.endsTask || request.redirectsDependency {
@@ -6793,6 +7128,7 @@ final class DesktopModel: ObservableObject {
                 guard created["id"].matchesIdentifier(result["entity_id"]), created["project_id"].text == saved.projectID,
                       created["version"] == result["version"], created["lifecycle"] == "backlog",
                       latest.confirmsStartingBranch(command, task: created),
+                      latest.workspacePlan(for: created)["edits"].items.isEmpty,
                       latest.startRequest(for: created.id).isNull,
                       recovery != nil || state.row("tasks", created.id).isNull,
                       original.isNull ? recovery != nil : created.matchesConvertedIdea(original)
@@ -6877,6 +7213,8 @@ final class DesktopModel: ObservableObject {
                 guard review.binding == binding, identity == saved.identity,
                       created["id"].matchesIdentifier(result["entity_id"]), created["project_id"].matchesIdentifier(command["project_id"]),
                       let version = created["version"].number, let confirmed = result["version"].number, version >= confirmed,
+                      version != confirmed || latest.workspacePlan(for: created)["edits"].items.isEmpty,
+                      version != confirmed || created["workflow"]["allow_parallel"].flag == command["selection"]["allow_parallel"].flag,
                       latest.confirmsStartingBranch(command, task: created) else { throw DesktopError.uncertain }
             }
         }
@@ -6885,6 +7223,8 @@ final class DesktopModel: ObservableObject {
         try await release(saved, resolution: heldReview ? .refused : .confirmed, creation: creation) {
             if request.kind == "replace_reviewer" {
                 receipt("Independent review reserved. The coordinator handles dispatch. Check review history for delivery.")
+            } else if request.kind == "progression" && result["state"] == "queue_required_without_file_carryover" {
+                receipt("Returned to Drafts without copying files. Review the task and choose Queue task separately.")
             } else if response["result"]["outcome"] == "closed_without_start" {
                 receipt("The request was closed without starting any provider checks.")
             } else if result["state"].oneOf("workspace_recovery_stale", "workspace_recovery_required") {

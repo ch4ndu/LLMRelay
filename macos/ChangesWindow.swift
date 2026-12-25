@@ -32,6 +32,7 @@ struct ChangeTarget {
     let request: J
     let title: String
     let main: Bool
+    let hasSelectedInput: Bool
     let single: Bool
     let resultID: String
     let reviewScope: DesktopForm.Scope?
@@ -41,7 +42,9 @@ struct ChangeTarget {
 
     private static func comparisonSource(_ plan: J) -> [String] {
         guard plan["task_branch"].validTaskBranch else { return [] }
-        return [plan["task_branch"].text, plan["reserved_base"].text] + plan["files"].items.map(\.text)
+        let source = [plan["task_branch"].text, plan["reserved_base"].text] + plan["files"].items.map(\.text)
+        guard !plan["edits"].items.isEmpty else { return source }
+        return source + [plan["reviewed_base"].text, plan["branch"].text, plan.editSummary]
     }
 
     init?(_ context: DecisionContext) {
@@ -50,7 +53,9 @@ struct ChangeTarget {
         inspectionOnly = false
         resultID = context.run["result"].id
         reviewScope = DesktopForm.Scope.review(identity: identity, project: context.project, task: context.task)
-        source = Self.comparisonSource(context.state.workspacePlan(for: context.task))
+        let plan = context.state.workspacePlan(for: context.task)
+        hasSelectedInput = !plan["edits"].items.isEmpty
+        source = Self.comparisonSource(plan)
         let publication = context.attempt["candidate_publication"]
         key = context.key + [context.snapshot.id, context.attempt["candidate_hash"].text, resultID,
                              publication.id, publication["completed_at"].text, publication["snapshot_id"].text,
@@ -74,7 +79,9 @@ struct ChangeTarget {
         single = false
         main = context.main
         title = context.task["title"].text
-        source = Self.comparisonSource(context.state.workspacePlan(for: context.task))
+        let plan = context.state.workspacePlan(for: context.task)
+        hasSelectedInput = !plan["edits"].items.isEmpty
+        source = Self.comparisonSource(plan)
         key = context.key + ["progression", view["revision"].text, saved["kind"].text, saved.id,
                              saved["manifest_hash"].text, view["candidate"]["snapshot_id"].text,
                              view["workspace_mode"].text, context.project["base_revision"].text,
@@ -95,6 +102,7 @@ struct ChangeTarget {
         let previous = sincePrevious ? rows[index - 1]["snapshot_id"].text : nil
         let previousCommit = sincePrevious ? rows[index - 1]["commit"].text : nil
         roundComparison = (round["commit"].text, rounds["base"].text, previous, previousCommit)
+        hasSelectedInput = !plan["edits"].items.isEmpty
         source = Self.comparisonSource(plan)
         key = [identity.instanceKey, identity.incarnation, project.id, task.id, round["attempt_id"].text,
                "local-review", project["repository_identity"].text, project["repository_path"].text,
@@ -393,6 +401,7 @@ struct TaskChanges: View {
             }
             if !compact {
                 Text(context.main ? "Compared with your folder when work began." :
+                    comparison.target.hasSelectedInput ? "Agent changes compared with the selected input commit. Setup copies are excluded." :
                     "Compared with the starting commit. Setup files already present are hidden.")
                     .font(.callout).foregroundColor(studio.muted)
             }
@@ -407,6 +416,7 @@ struct AcceptedChanges: View {
     var body: some View {
         if context.acceptedResult, let target = ChangeTarget(context) {
             AcceptedReceipt(context: context, target: target).id(target.key)
+            TaskCleanup(model: context.model, task: context.task)
         }
     }
 }
@@ -430,6 +440,18 @@ private struct AcceptedReceipt: View {
 
     private var model: DesktopModel { context.model }
 
+    private var changedFilesOnly: Bool { comparison.target.hasSelectedInput }
+
+    private var copyLabel: String { changedFilesOnly ? "Save changed files" : "Save project copy" }
+
+    private var copyHelp: String {
+        let scope = changedFilesOnly
+            ? "Save changed files creates a Files folder with the full contents of added and modified files. Changes.json lists removals. Unchanged files and private setup copies stay out. The comparison must be verified."
+            : "Save project copy creates a new folder with the entire accepted project in Files. Changes.json lists confirmed removals. Task branches require a verified comparison. Older results may list unverified absences."
+        let baseline = changedFilesOnly ? "Selected input commit" : "Starting commit"
+        return scope + " Keep the copy private.\n\nSave patch works for text changes. Neither export changes your project or confirms a merge. Dependent tasks need verified changes on their starting branch.\n\n\(baseline) \(startingCommit)"
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: studio.gap) {
             let outcome = context.attempt["progression"]
@@ -440,10 +462,13 @@ private struct AcceptedReceipt: View {
                      "Acceptance keeps this result separate. Your checkout stays unchanged. Pushing and creating a pull request require separate permission.")
                 let plan = model.state.workspacePlan(for: context.task)
                 if !plan.isNull { Text(verbatim: plan.workspaceRunSummary).font(.callout).textSelection(.enabled) }
+                if changedFilesOnly {
+                    Text("Both exports cover agent changes since the selected input commit. Changed files may still contain parts of your selected edits. Unchanged files and private setup copies stay out. Keep exports private.")
+                }
                 DeliveryStatus(model: model, task: context.task)
                 Text(verbatim: comparison.summary).font(.callout).foregroundColor(studio.muted)
                 PreviewStatus(comparison: comparison)
-                if !context.main && comparison.setupCount > 0 {
+                if !context.main && !changedFilesOnly && comparison.setupCount > 0 {
                     Text("Copies and patches include setup files already in the saved result. Turn on Show setup files already present to review them. Private ignored setup inputs stay excluded.")
                 }
             }
@@ -454,13 +479,14 @@ private struct AcceptedReceipt: View {
             if !context.main {
                 HStack {
                     let unavailable = destination != nil || model.busy || model.readOnly || model.managedDataDirectory == nil
-                    Button("Save project copy…") { chooseFolder() }.desktopAction(.secondary)
+                    Button(copyLabel + "…") { chooseFolder() }.desktopAction(.secondary)
                         .disabled(unavailable || (requiresComparison && !comparison.verified))
                     Button("Save patch…") { chooseDestination() }.desktopAction(.secondary).disabled(unavailable || !comparison.verified)
-                    DesktopHelp("Save accepted work", "Save project copy creates a new folder with the entire accepted project in Files. Changes.json lists confirmed removals. Task branches require a verified comparison. Older results may list unverified absences. Keep the copy private.\n\nSave patch works for text changes. Neither export changes your project or confirms a merge. Dependent tasks need verified changes on their starting branch.\n\nStarting commit \(startingCommit)")
+                    DesktopHelp("Save accepted work", copyHelp)
                 }
                 if requiresComparison && !comparison.verified && !comparison.loading {
-                    Text("Check the accepted files in View accepted changes before saving a copy.").foregroundColor(studio.colors.warning)
+                    Text(changedFilesOnly ? "Check the agent changes in View accepted changes before saving changed files." :
+                         "Check the accepted files in View accepted changes before saving a copy.").foregroundColor(studio.colors.warning)
                 }
                 if model.managedDataDirectory == nil {
                     Text("Reconnect to AgentPane so it can verify its data folder before saving.").foregroundColor(studio.muted)
@@ -471,7 +497,8 @@ private struct AcceptedReceipt: View {
                         Text(verbatim: progress)
                     }
                 } else if let saved {
-                    Text(verbatim: (copying ? "Project copy saved to " : "Patch saved to ") + saved.path).textSelection(.enabled)
+                    let copyStatus = changedFilesOnly ? "Changed files saved to " : "Project copy saved to "
+                    Text(verbatim: (copying ? copyStatus : "Patch saved to ") + saved.path).textSelection(.enabled)
                     Button("Show in Finder") {
                         NSWorkspace.shared.activateFileViewerSelecting([copying ? saved.appendingPathComponent("Files") : saved])
                     }.desktopAction(.navigation)
@@ -479,7 +506,8 @@ private struct AcceptedReceipt: View {
                     Text(verbatim: status).foregroundColor(studio.colors.warning)
                 }
                 if !unsupported.isEmpty {
-                    StudioDisclosure("Files that need a full copy (\(unsupported.count))") {
+                    let heading = changedFilesOnly ? "Changes the patch can’t include" : "Files that need a full copy"
+                    StudioDisclosure("\(heading) (\(unsupported.count))") {
                         ForEach(Array(unsupported.enumerated()), id: \.offset) { _, file in
                             Text(verbatim: file["path"].text + " · " + issue(file["reason"].text))
                                 .frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled)
@@ -505,9 +533,12 @@ private struct AcceptedReceipt: View {
 
     private func chooseFolder() {
         let panel = NSOpenPanel()
-        panel.title = "Save a separate project copy"
-        panel.message = "Choose a location outside all Git projects and AgentPane’s data folder. The new folder includes all saved files, even unchanged ones. Keep it private."
-        panel.prompt = "Save project copy"
+        panel.title = changedFilesOnly ? "Save changed files" : "Save a separate project copy"
+        let scope = changedFilesOnly
+            ? "The Files folder includes only files added or modified since the selected input commit. Changes.json lists removals."
+            : "The new folder includes all saved files, even unchanged ones."
+        panel.message = "Choose a location outside all Git projects and AgentPane’s data folder. \(scope) Keep it private."
+        panel.prompt = copyLabel
         panel.canChooseFiles = false
         panel.canChooseDirectories = true
         panel.canCreateDirectories = false
@@ -586,7 +617,8 @@ private struct AcceptedReceipt: View {
                     _ = try currentTarget()
                     let page = try await model.acceptedFiles(target, index: index)
                     _ = try currentTarget()
-                    progress = "Saving copy · \(index + Int64(page["entries"].items.count)) of \(page["entry_count"].number ?? 0)"
+                    let label = changedFilesOnly ? "Saving changed files" : "Saving copy"
+                    progress = "\(label) · \(index + Int64(page["entries"].items.count)) of \(page["entry_count"].number ?? 0)"
                     return page
                 } verify: {
                     _ = try currentTarget()
@@ -601,10 +633,12 @@ private struct AcceptedReceipt: View {
             guard response["baseline"].text == baseline else { throw DesktopError.stale }
             if response["kind"] == "blocked" {
                 unsupported = response["files"].items
+                let suggestion = changedFilesOnly ? "Choose Save changed files for full file contents and a list of removals." :
+                    "Choose Save project copy to get all the files."
                 switch response["reason"].text {
                 case "no_changes": status = "There are no changes to save."
-                case "too_large": status = "This result is too large for a patch. Choose Save project copy to get all the files."
-                default: status = "A text patch can’t include every change. Choose Save project copy to get all the files."
+                case "too_large": status = "This result is too large for a patch. " + suggestion
+                default: status = "A text patch can’t include every change. " + suggestion
                 }
                 return
             }
@@ -729,7 +763,7 @@ private struct ComparisonRange: View {
             }
             if let round = original.target.roundComparison, original.target.isCurrent(model) {
                 let source = round.previousCommit.map { "Previous commit · " + $0 + "\nPrevious snapshot · " + (round.previous ?? "") }
-                    ?? ("Starting commit · " + round.base)
+                    ?? ((original.target.hasSelectedInput ? "Selected input commit · " : "Starting commit · ") + round.base)
                 Text(verbatim: source + "\nLocal review commit · " + round.commit)
                     .font(.callout.monospaced()).textSelection(.enabled).padding(8)
             }
@@ -874,6 +908,15 @@ private struct ChangesView: View {
                             }
                     }
                 }.padding(.horizontal, studio.inset).padding(.vertical, studio.compact ? 4 : 8)
+                let plan = model.state.workspacePlan(for: model.state.row("tasks", target.request["task_id"].text))
+                if !plan["edits"].items.isEmpty {
+                    StudioDisclosure("Agent changes · Review selected starting versions") {
+                        ScrollView {
+                            Text(verbatim: plan.workspaceSummary).font(.callout).textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }.frame(maxHeight: 130)
+                    }
+                }
                 PreviewStatus(comparison: comparison)
                 if !target.inspectionOnly && comparison.previous == nil {
                     ReviewSaveStatus(model: model, target: target).font(.callout)
@@ -949,7 +992,8 @@ private struct ChangesView: View {
                 if setupCount > 0 {
                     Text("Turn on Show setup files already present to see the full Git comparison.")
                 }
-                let source = comparison.previous != nil ? "Previous snapshot" : (target.main ? "Starting snapshot" : "Base commit")
+                let base = target.hasSelectedInput ? "Selected input commit" : "Base commit"
+                let source = comparison.previous != nil ? "Previous snapshot" : (target.main ? "Starting snapshot" : base)
                 Text(verbatim: "\(source) \(listing["baseline"].text)\nResult \(target.request["candidate_hash"].text)")
                     .font(.caption.monospaced()).foregroundColor(studio.muted).textSelection(.enabled)
             }
@@ -1065,7 +1109,8 @@ private struct ChangesView: View {
         } else if listing.isNull {
             ProgressView("Comparing saved files…")
         } else if files.isEmpty {
-            Text(comparison.previous == nil ? "No changes from the starting version." : "No changes from the previous snapshot.")
+            let unchanged = target.hasSelectedInput ? "No changes from the selected input commit." : "No changes from the starting version."
+            Text(comparison.previous == nil ? unchanged : "No changes from the previous snapshot.")
         } else if searching {
             ProgressView("Searching listed files…")
         } else if file.isNull {
@@ -1105,6 +1150,8 @@ private struct ChangesView: View {
                             Text("Inspect the file at the recorded commits with a Git viewer before deciding.")
                         } else if target.main {
                             Text("Check the original file separately before deciding. It may have changed since capture.")
+                        } else if target.hasSelectedInput {
+                            Text("Check both versions in a suitable viewer. After acceptance, Save changed files includes added and modified files. Changes.json lists removals.")
                         } else {
                             Text("Check both versions in a suitable viewer. After acceptance, Save project copy includes the saved result.")
                         }

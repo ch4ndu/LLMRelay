@@ -2,7 +2,7 @@ use crate::operations::CheckedOperationRefused;
 use crate::store::Store;
 use anyhow::{anyhow, bail, Context, Result};
 use chrono::{DateTime, Utc};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -259,7 +259,38 @@ pub fn apply(
         Err(error) => (None, Err(error)),
     };
     let mut connection = store.admission_connection()?;
-    let transaction = connection.transaction()?;
+    let project_state = |db: &Connection| {
+        db.query_row(
+            "SELECT p.version, json_array(p.repository_path,p.repository_identity,p.internal_purpose,
+                                         b.version,b.branch,b.checkout_json)
+             FROM projects p LEFT JOIN project_starting_branches b ON b.project_id=p.id
+             WHERE p.id=?1",
+            [project_id],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+        )
+        .optional()
+    };
+    let source_key = |source: &Path| format!("{project_id}::{}", source.to_string_lossy());
+    // Pin Git against one read snapshot. The branch registration can change
+    // independently of the project version.
+    let pinned = match &preview {
+        Ok(source) if source.source_hash == expected_source_hash => {
+            let read = connection.transaction()?;
+            let imported = read.query_row(
+                "SELECT EXISTS(SELECT 1 FROM import_records WHERE source_identity=?1)",
+                [source_key(&source.source)],
+                |row| row.get::<_, bool>(0),
+            )?;
+            project_state(&read)?
+                .filter(|(version, _)| !imported && *version == expected_project_version)
+                .map(|(_, registration)| {
+                    let choice = crate::workspace::branch::draft_choice(&read, project_id, None);
+                    (registration, choice)
+                })
+        }
+        _ => None,
+    };
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     // Check again under the write transaction even if preview failed: a
     // concurrent import may have committed while the source was still valid.
     if let Some(receipt) = import_receipt(&transaction, operation_id)? {
@@ -273,20 +304,14 @@ pub fn apply(
         )))
     }
     let visible_source = preview.source.to_string_lossy().into_owned();
-    let source_identity = format!("{project_id}::{visible_source}");
+    let source_identity = source_key(&preview.source);
     let preview_json = serde_json::to_value(&preview)?;
     let canonical_hash = request_hash_for(&visible_source)?;
     let request_hash = match submitted_hash {
         Some(submitted) => format!("{canonical_hash}:{submitted}"),
         None => canonical_hash,
     };
-    let current_version: i64 = transaction
-        .query_row(
-            "SELECT version FROM projects WHERE id=?1",
-            params![project_id],
-            |row| row.get(0),
-        )
-        .optional()?
+    let (current_version, registration) = project_state(&transaction)?
         .ok_or_else(|| CheckedOperationRefused::new(anyhow!("unknown project")))?;
     if current_version != expected_project_version {
         bail!(CheckedOperationRefused::new(anyhow!(
@@ -319,7 +344,11 @@ pub fn apply(
         &store.compatibility_bundles,
     )
     .map_err(CheckedOperationRefused::new)?;
-    let choice = crate::workspace::branch::draft_choice(&transaction, project_id, None);
+    let Some((_, choice)) = pinned.filter(|(before, _)| before == &registration) else {
+        bail!(CheckedOperationRefused::new(anyhow!(
+            "project state changed during import; preview again"
+        )))
+    };
     let task_id = preview.frontmatter["id"].clone();
     if transaction.query_row(
         "SELECT EXISTS(SELECT 1 FROM tasks WHERE id=?1)",

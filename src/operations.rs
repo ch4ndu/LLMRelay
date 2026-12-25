@@ -25,7 +25,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{mpsc, Arc, Mutex, RwLock, Weak};
 
 mod context_delivery;
 
@@ -134,6 +134,7 @@ fn schedule_timing(
 struct DrainProgress {
     captured: Option<Vec<String>>,
     checks: crate::checks::CheckInterruptProgress,
+    stop_replies: Vec<Weak<mpsc::SyncSender<serde_json::Value>>>,
 }
 
 enum BrowserLaunchDispatch {
@@ -280,6 +281,8 @@ impl Application {
             );
         }
         crate::delivery::reconcile::startup(&store, &paths)?;
+        crate::workspace::cleanup::startup(&store, &paths)?;
+        crate::scheduler::run_controls::refresh_places(&store)?;
         let schedule_clocks = Arc::new(Mutex::new(HashMap::new()));
         store.schedule_preparation_clocks = Some(schedule_clocks.clone());
         let permission_boot_id = Arc::new(uuid::Uuid::new_v4().to_string());
@@ -756,6 +759,14 @@ impl Application {
     }
 
     pub fn begin_drain(&self) -> Result<serde_json::Value> {
+        self.initiate_drain(false)
+    }
+
+    pub(crate) fn drain_for_stop(&self) -> Result<serde_json::Value> {
+        self.initiate_drain(true)
+    }
+
+    fn initiate_drain(&self, wait_for_observation: bool) -> Result<serde_json::Value> {
         self.request_drain();
         // Close dispatch first, then capture only after any in-flight intake commits.
         {
@@ -778,6 +789,21 @@ impl Application {
             Ok(guard) => guard,
             Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
             Err(std::sync::TryLockError::WouldBlock) => {
+                if wait_for_observation
+                    && check_interrupts.as_ref().is_ok_and(Vec::is_empty)
+                    && !progress.checks.pending()
+                {
+                    // Register before releasing progress so the shutdown owner
+                    // cannot finish its observation between contention and handoff.
+                    let (sender, reply) = mpsc::sync_channel(1);
+                    let sender = Arc::new(sender);
+                    progress.stop_replies.retain(|tx| tx.strong_count() != 0);
+                    progress.stop_replies.push(Arc::downgrade(&sender));
+                    drop(progress);
+                    return reply
+                        .recv_timeout(std::time::Duration::from_secs(3))
+                        .context("drain is waiting for the current coordinator operation");
+                }
                 bail!("drain is waiting for the current coordinator operation")
             }
         };
@@ -857,9 +883,15 @@ impl Application {
         };
         let active_checks = self.checks.active_status()?;
         let active_chats = crate::chat::active(&*self.store.lock()?)?;
-        Ok(
-            serde_json::json!({"draining":true,"new_dispatch":false,"desired_running_captured":desired_running,"active":active,"active_checks":active_checks,"active_chats":active_chats,"interrupt_requested":interrupted,"already_interrupt_requested":already_interrupt_requested,"check_interrupt_requested":interrupted_checks,"unknown":unknown,"process_inventory":process_inventory}),
-        )
+        let reply = serde_json::json!({"draining":true,"new_dispatch":false,"desired_running_captured":desired_running,"active":active,"active_checks":active_checks,"active_chats":active_chats,"interrupt_requested":interrupted,"already_interrupt_requested":already_interrupt_requested,"check_interrupt_requested":interrupted_checks,"unknown":unknown,"process_inventory":process_inventory});
+        for sender in progress
+            .stop_replies
+            .drain(..)
+            .filter_map(|tx| tx.upgrade())
+        {
+            let _ = sender.try_send(reply.clone());
+        }
+        Ok(reply)
     }
 
     pub fn drain_status(&self) -> Result<serde_json::Value> {
@@ -901,8 +933,12 @@ impl Application {
         self.reconcile_schedule_execution_limits()?;
         self.store
             .require_execution_unheld("coordinator execution")?;
+        crate::scheduler::run_controls::refresh_places(&self.store)?;
         if let Some(action) = crate::workflow::end::advance_one(self)? {
             return Ok(action);
+        }
+        if let Err(error) = crate::workspace::cleanup::automatic(self) {
+            tracing::warn!(%error, "Task copies retained. Review cleanup before retrying.");
         }
         let ticked = if let Some(action) = self.settle_one_provider_check()? {
             Ok(action)
@@ -2253,6 +2289,7 @@ impl Application {
             tx.commit()?;
             return Ok(RestartAdmissionStart::Finished(result));
         }
+        crate::scheduler::run_controls::reacquire(&tx, &facts.attempt_id)?;
         let (prior_transcript_epoch, resume_count): (String, i64) = tx.query_row(
             "SELECT transcript_epoch,resume_count FROM sessions WHERE id=?1",
             rusqlite::params![session],
@@ -2513,14 +2550,15 @@ impl Application {
         let typed_capacity = resume
             .as_ref()
             .err()
-            .is_some_and(|error| error.downcast_ref::<RoleResumeCapacityError>().is_some());
+            .and_then(|error| error.downcast_ref::<RoleResumeCapacityError>())
+            .filter(|_| unchanged_preflight);
         let (state, reason, delivery) = if exact_success {
             (
                 "resumed",
                 "exact native resume is running".to_owned(),
                 "running",
             )
-        } else if typed_capacity && unchanged_preflight {
+        } else if let Some(capacity) = typed_capacity {
             candidate_result.restart.capacity_deferrals = candidate_result
                 .restart
                 .capacity_deferrals
@@ -2536,10 +2574,7 @@ impl Application {
             }
             (
                 "queued_capacity",
-                format!(
-                    "role capacity is full for exact resume; retry deferred until {}",
-                    due.to_rfc3339()
-                ),
+                format!("{capacity} Retry deferred until {}", due.to_rfc3339()),
                 "not_attempted_capacity",
             )
         } else {
@@ -5279,6 +5314,9 @@ impl Application {
     }
 
     fn execute_human_command_inner(&self, command: &HumanCommand) -> Result<OperationResult> {
+        if matches!(command, HumanCommand::CleanupWorkspace { .. }) {
+            return crate::workspace::cleanup::execute(self, command);
+        }
         if matches!(
             command,
             HumanCommand::EndTask { .. }
@@ -5977,10 +6015,20 @@ impl Application {
             child_policy["lineage_snapshot_id"] = snapshot.clone().into();
             child_policy["rework_start_snapshot_id"] = snapshot.clone().into();
         } else {
+            let baseline = child_policy.get("baseline_snapshot_id").cloned();
             child_policy = serde_json::json!({
                 "lineage_snapshot_id":snapshot, "no_auto_commit":true, "no_auto_merge":true,
                 "workspace_mode":"isolated_worktree", "workspace_ownership":"owned_worktree"
             });
+            let reader = self.store.independent_reader()?;
+            let db = reader.lock()?;
+            if let Some(input) = crate::workspace::reservation::input(&db, &task)? {
+                let id = baseline
+                    .and_then(|v| v.as_str().map(str::to_owned))
+                    .context("Missing selected input baseline.")?;
+                crate::workspace::overlay::baseline(&db, &task, &id, &input.commit)?;
+                child_policy["baseline_snapshot_id"] = id.into();
+            }
         }
         let now = chrono::Utc::now().to_rfc3339();
         let reservation = |db: &rusqlite::Connection, state: &str| -> Result<ReworkReservation> {
@@ -6060,6 +6108,10 @@ impl Application {
             if rework_parent_blocker(&transaction, &parent)?.is_some() {
                 return Ok(ReworkPreparation::Deferred);
             }
+            if crate::scheduler::run_controls::wait_reason(&transaction, &task)?.is_some() {
+                return Ok(ReworkPreparation::Deferred);
+            }
+            crate::scheduler::run_controls::reacquire(&transaction, &parent)?;
             let parent_pin = if borrowed {
                 crate::workflow::validate_workspace_checkout(&transaction, &task, &child_policy)?;
                 None

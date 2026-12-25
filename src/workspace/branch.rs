@@ -164,28 +164,164 @@ pub(super) fn tip(repo: &RepositoryInfo, name: &str) -> Result<String> {
 pub(super) fn vacant(repo: &RepositoryInfo, task: &str) -> Result<()> {
     let name = task_name(task);
     ensure!(task_tip(&repo.root, &repo.common_directory, &name)?.0.is_none()
-        && owners(&repo.root,&name)?==0,
+        && owners(&repo.root,&repo.common_directory,&name)?==0,
         "The intended task branch is already in use. Keep the existing work and create a separate draft.");
     Ok(())
 }
 
+const FRESH_HOLD: &str =
+    "Keep the existing task copy. Review its branch and delivery history or create a separate draft.";
+
+fn fresh_binding(db: &Connection, parent: &str, claim: &str) -> Result<(String, String, String)> {
+    crate::operations::require_schedule_member_effects_quiescent_in(db, parent)?;
+    crate::delivery::require_local_write(db, parent)?;
+    db.query_row(
+        "SELECT o.task_id,o.head,c.id FROM task_branch_owners o
+         JOIN attempts a ON a.id=o.attempt_id AND a.task_id=o.task_id
+         JOIN workspaces w ON w.id=o.workspace_id AND w.attempt_id=a.id
+         JOIN claims c ON c.attempt_id=a.id AND c.task_id=a.task_id AND c.repository_identity=w.repository_identity
+         WHERE a.id=?1 AND o.state='owned' AND c.state=?2 AND w.state='ready'
+           AND (c.separate_workspace IS NULL OR c.separate_workspace=w.id)
+           AND o.head=a.base_revision AND o.head=w.worktree_head AND o.head=w.base_revision
+           AND a.human_acceptance_at IS NULL AND a.accepted_snapshot_id IS NULL AND a.candidate_hash IS NULL
+           AND NOT EXISTS(SELECT 1 FROM local_review_rounds WHERE attempt_id=a.id)
+           AND NOT EXISTS(SELECT 1 FROM snapshots WHERE attempt_id=a.id AND kind='candidate')
+           AND NOT EXISTS(SELECT 1 FROM launch_permits WHERE attempt_id=a.id AND state='issued')
+           AND NOT EXISTS(SELECT 1 FROM claims other WHERE other.attempt_id=a.id AND other.id<>c.id)
+           AND NOT EXISTS(SELECT 1 FROM task_ends WHERE task_id=o.task_id)
+           AND NOT EXISTS(SELECT 1 FROM workspace_setup_runs WHERE workspace_id=w.id AND state='preparing')
+           AND NOT EXISTS(SELECT 1 FROM review_requests WHERE attempt_id=a.id AND delivery_state='reserved')
+           AND NOT EXISTS(SELECT 1 FROM operation_receipts WHERE actor_key=o.task_id AND operation_kind='pull_request_v5')
+           AND NOT EXISTS(SELECT 1 FROM cmux_task_workspaces WHERE task_id=o.task_id AND state IN ('opening','open','unknown'))",
+        params![parent,claim], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)),
+    ).context(FRESH_HOLD)
+}
+
+fn fresh_checks(db: &Connection, parent: &str, claim: &str) -> Result<()> {
+    let (task, base, _) = fresh_binding(db, parent, claim)?;
+    crate::workflow::end::cleanup_evidence(db, &task)?;
+    super::cleanup::require_live(db, &task)?;
+    if db
+        .path()
+        .is_some_and(|path| Path::new(path).ends_with("state/agentpane.sqlite3"))
+    {
+        crate::delivery::reconcile::cleanup_history(db, &super::cleanup::paths_for(db)?, &task)?;
+    }
+    reservation::require_source(db, &task, &base)?;
+    require_fresh_tip(db, &task, &base)
+}
+
+fn require_fresh_tip(db: &Connection, task: &str, base: &str) -> Result<()> {
+    let (repo, _) = reservation::project(db, task)?;
+    ensure!(
+        reservation::input(db, task)?.is_none()
+            && selected(db, task, &repo, None, false)?.1 == base,
+        FRESH_HOLD
+    );
+    Ok(())
+}
+
+pub(crate) fn require_fresh_plan(db: &Connection, attempt: &str) -> Result<()> {
+    if let Some(owner) = prepare_acceptance(db, attempt)? {
+        fresh_checks(db, attempt, "running")?;
+        verify_fresh_origin(db, attempt, &owner)?;
+    }
+    Ok(())
+}
+
+fn verify_fresh_origin(db: &Connection, attempt: &str, owner: &Owner) -> Result<()> {
+    setup::require_ready(db, attempt)?;
+    if db
+        .path()
+        .is_some_and(|path| Path::new(path).ends_with("state/agentpane.sqlite3"))
+    {
+        crate::service::ownership::verify_task_origin(
+            &super::cleanup::paths_for(db)?,
+            &reservation::project(db, &owner.task)?.0,
+            &owner.repo.root,
+            &owner.proof,
+        )?;
+    }
+    Ok(())
+}
+
+// The return remains part of history even when the retained copy can no longer be verified.
+pub(crate) fn returned_parent(db: &Connection, task: &str) -> Result<Option<String>> {
+    Ok(db.query_row(
+        "SELECT a.id FROM tasks t JOIN attempts a ON a.task_id=t.id
+         JOIN task_workflow_selections s ON s.task_id=t.id
+         WHERE t.id=?1 AND t.archived_at IS NULL AND t.lifecycle IN ('backlog','ready')
+           AND s.family='trip' AND s.workspace_mode='isolated_worktree'
+           AND a.id=(SELECT id FROM attempts WHERE task_id=t.id ORDER BY created_at DESC,rowid DESC LIMIT 1)
+           AND NOT EXISTS(SELECT 1 FROM attempts later WHERE later.task_id=t.id AND later.rowid>a.rowid)
+           AND a.status='cancelled' AND EXISTS(SELECT 1 FROM trip_progression_decisions d
+             WHERE d.task_id=t.id AND d.attempt_id=a.id AND d.action='fresh_plan' AND d.gate='planning')",
+        [task], |r| r.get(0),
+    ).optional()?)
+}
+
+pub(super) fn available(
+    db: &Connection,
+    repo: &RepositoryInfo,
+    task: &str,
+    head: &str,
+) -> Result<()> {
+    let Some(parent) = returned_parent(db, task)? else {
+        ensure!(!db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM task_workspace_plans WHERE task_id=?1 AND reserved_base IS NOT NULL)",
+            [task], |r| r.get::<_,bool>(0),
+        )?, FRESH_HOLD);
+        return vacant(repo, task);
+    };
+    ensure!(!parent.trim().is_empty() && parent.len() <= 256 && db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM task_branch_owners o JOIN attempts a ON a.id=o.attempt_id
+         WHERE o.task_id=?1 AND o.attempt_id=?2 AND o.state='owned' AND o.head=?3
+           AND NOT EXISTS(SELECT 1 FROM attempts WHERE task_id=?1 AND status NOT IN ('cancelled','done','failed'))
+           AND NOT EXISTS(SELECT 1 FROM task_branch_owners WHERE parent=a.id OR (task_id=?1 AND state='reserved'))
+           AND NOT EXISTS(SELECT 1 FROM claims WHERE task_id=?1 AND state IN ('reserved','launching','running','unknown','stopping'))
+           AND NOT EXISTS(SELECT 1 FROM task_access_grants WHERE task_id=?1 AND state='active'))",
+        params![task,parent,head], |r| r.get::<_,bool>(0),
+    )?, FRESH_HOLD);
+    verify_returned_copy(db, &parent)
+}
+
+fn verify_returned_copy(db: &Connection, parent: &str) -> Result<()> {
+    fresh_checks(db, parent, "cancelled")?;
+    let owner = prepare_acceptance(db, parent)?.context(FRESH_HOLD)?;
+    verify_fresh_origin(db, parent, &owner)
+}
+
 pub(crate) fn before_materialization(db: &Connection, attempt: &str) -> Result<()> {
+    crate::delivery::require_local_write(db, attempt)?;
+    let fresh = fresh_parent(db, attempt)?;
     let row: Option<(String, String, String)> = db
         .query_row(
             "SELECT o.task_id,p.branch,p.reserved_base FROM task_branch_owners o
           JOIN task_workspace_plans p ON p.task_id=o.task_id
-          WHERE o.attempt_id=?1 AND o.state='reserved' AND o.parent IS NULL",
-            [attempt],
+          WHERE o.attempt_id=?1 AND o.state='reserved' AND o.parent IS ?2",
+            params![attempt, fresh],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()?;
+    ensure!(fresh.is_none() || row.is_some(), FRESH_HOLD);
     if let Some((task, name, base)) = row {
+        super::cleanup::require_live(db, &task)?;
         let (repo, _) = reservation::project(db, &task)?;
+        let tip = saved_tip(&repo, &name)?;
+        let current = if let Some(input) = reservation::input(db, &task)? {
+            input.commit == base && input.parent == tip
+        } else {
+            super::is_ancestor(&repo, &base, &tip)?
+        };
         ensure!(
-            super::is_ancestor(&repo, &base, &saved_tip(&repo, &name)?)?,
+            current,
             "The starting branch changed before the workspace could be prepared."
         );
-        vacant(&repo, &task)?;
+        if let Some(parent) = fresh {
+            verify_returned_copy(db, &parent)?;
+        } else {
+            vacant(&repo, &task)?;
+        }
     }
     Ok(())
 }
@@ -400,6 +536,42 @@ pub(crate) fn use_recipe(db: &Connection, task: &str, revision: &str) -> Result<
 const CHANGED: &str =
     "Task branch ownership changed. Keep both workspaces and review the task before continuing.";
 
+pub(crate) fn fresh_parent(db: &Connection, attempt: &str) -> Result<Option<String>> {
+    Ok(db.query_row(
+        "SELECT p.id FROM attempts a JOIN attempts p ON p.id=a.parent_attempt_id AND p.task_id=a.task_id
+         JOIN task_branch_owners o ON o.attempt_id=p.id AND o.task_id=p.task_id
+         WHERE a.id=?1 AND p.status='cancelled' AND p.base_revision=a.base_revision
+           AND EXISTS(SELECT 1 FROM trip_progression_decisions d WHERE d.attempt_id=p.id
+              AND d.task_id=p.task_id AND d.action='fresh_plan' AND d.gate='planning')
+           AND NOT EXISTS(SELECT 1 FROM rework_intents WHERE new_attempt_id=a.id)",
+        [attempt], |r| r.get(0),
+    ).optional()?)
+}
+
+pub(crate) fn verify_fresh_recovery(db: &Connection, attempt: &str) -> Result<()> {
+    let Some(parent) = fresh_parent(db, attempt)? else {
+        return Ok(());
+    };
+    let (task, base, state): (String, String, String) = db.query_row(
+        "SELECT a.task_id,a.base_revision,o.state FROM attempts a
+         JOIN task_branch_owners o ON o.attempt_id=a.id AND o.task_id=a.task_id
+         WHERE a.id=?1 AND o.parent=?2 AND o.head=a.base_revision
+           AND ?2=(SELECT id FROM attempts WHERE task_id=a.task_id AND rowid<a.rowid ORDER BY rowid DESC LIMIT 1)
+           AND NOT EXISTS(SELECT 1 FROM attempts WHERE task_id=a.task_id AND rowid>a.rowid)",
+        params![attempt,parent], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)),
+    ).context(FRESH_HOLD)?;
+    if state == "reserved" {
+        return fresh_checks(db, &parent, "cancelled");
+    }
+    // After transfer the parent is detached. Verify the recorded transfer, never reattach it.
+    ensure!(
+        state == "owned" && cleanup_owner(db, &parent)?.state == "retained",
+        FRESH_HOLD
+    );
+    crate::operations::require_schedule_member_effects_quiescent_in(db, &parent)?;
+    require_fresh_tip(db, &task, &base)
+}
+
 pub(crate) fn reserve(db: &Connection, attempt: &str, parent: Option<&str>) -> Result<()> {
     let Some((task,workspace,head)) = db.query_row(
         "SELECT a.task_id,w.id,w.worktree_head FROM attempts a JOIN workspaces w ON w.attempt_id=a.id
@@ -424,6 +596,19 @@ pub(crate) fn reserve(db: &Connection, attempt: &str, parent: Option<&str>) -> R
                 AND b.new_attempt_id=?3 AND b.intent_state='materializing')",
             params![parent,task,attempt],|r| r.get::<_,bool>(0))?,CHANGED);
     }
+    let fresh = fresh_parent(db, attempt)?;
+    if let Some(previous) = &fresh {
+        ensure!(parent.is_none(), CHANGED);
+        let (source, base, _) = fresh_binding(db, previous, "cancelled")?;
+        ensure!(source == task && base == head, FRESH_HOLD);
+    } else if parent.is_none() {
+        ensure!(!db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM task_branch_owners WHERE task_id=?1 AND state='owned')",
+            [&task], |r| r.get::<_, bool>(0),
+        )?, FRESH_HOLD);
+    }
+    let parent = parent.or(fresh.as_deref());
+    super::cleanup::require_live(db, &task)?;
     db.execute("INSERT INTO task_branch_owners(attempt_id,task_id,workspace_id,parent,branch,head,generation,state)
         VALUES(?1,?2,?3,?4,?5,?6,?7,'reserved') ON CONFLICT(attempt_id) DO NOTHING",
         params![attempt,task,workspace,parent,task_name(&task),head,uuid::Uuid::new_v4().to_string()])?;
@@ -555,7 +740,7 @@ fn ref_storage(common: &Path, name: &str) -> Result<(Option<String>, String)> {
     Ok((loose, key))
 }
 
-fn task_tip(root: &Path, common: &Path, name: &str) -> Result<(Option<String>, String)> {
+pub(super) fn task_tip(root: &Path, common: &Path, name: &str) -> Result<(Option<String>, String)> {
     ensure!(
         name.strip_prefix(PREFIX)
             .is_some_and(|suffix| suffix.len() == 20
@@ -584,7 +769,7 @@ pub(crate) fn registered(root: &Path, common: &Path, admin: &Path, head: &str) -
     );
     let oid = task_tip(root, common, name)?.0.context(CHANGED)?;
     ensure!(
-        owners(root, name)? == 1
+        owners(root, common, name)? == 1
             && absent(&admin.join("HEAD.lock"))?
             && absent(&admin.join("agentpane-transfer"))?,
         CHANGED
@@ -603,16 +788,83 @@ fn attachment(proof: &str, oid: &str, admin: &Path, reference: &str) -> Result<S
     crate::store::json_hash(&(proof, oid, file.dev(), file.ino(), reference))
 }
 
-fn owners(root: &Path, name: &str) -> Result<usize> {
+fn owners(root: &Path, common: &Path, name: &str) -> Result<usize> {
     let bytes = reservation::bounded_output(
         read_only_git_command(root)?.args(["worktree", "list", "--porcelain"]),
         1024 * 1024,
     )?;
-    let line = format!("branch refs/heads/{name}");
-    Ok(std::str::from_utf8(&bytes)?
-        .lines()
-        .filter(|s| s.eq_ignore_ascii_case(&line))
-        .count())
+    let entries = std::str::from_utf8(&bytes)?
+        .strip_suffix("\n\n")
+        .context(CHANGED)?;
+    let mut seen = BTreeSet::new();
+    let mut linked = BTreeSet::new();
+    let mut found = false;
+    let mut count = 0;
+    for (index, record) in entries.split("\n\n").enumerate() {
+        let mut lines = record.split('\n');
+        let path = lines
+            .next()
+            .and_then(|s| s.strip_prefix("worktree "))
+            .context(CHANGED)?;
+        ensure!(
+            path.starts_with('/')
+                && path
+                    .split('/')
+                    .skip(1)
+                    .all(|part| !matches!(part, "" | "." | ".."))
+                && !path.chars().any(char::is_control)
+                && seen.insert(folded_name(path)),
+            CHANGED
+        );
+        found |= root.as_os_str() == path;
+        if index != 0 {
+            linked.insert(path);
+        }
+        let head = lines.next().context(CHANGED)?;
+        if index == 0 && head == "bare" {
+            ensure!(lines.next().is_none(), CHANGED);
+            continue;
+        }
+        let oid = head.strip_prefix("HEAD ").context(CHANGED)?;
+        ensure!(
+            matches!(oid.len(), 40 | 64) && oid.bytes().all(|b| b.is_ascii_hexdigit()),
+            CHANGED
+        );
+        let state = lines.next().context(CHANGED)?;
+        if state != "detached" {
+            let branch = state.strip_prefix("branch refs/heads/").context(CHANGED)?;
+            ensure!(
+                !branch.is_empty() && !branch.chars().any(char::is_control),
+                CHANGED
+            );
+            count += usize::from(folded_name(branch) == name);
+        }
+        for line in lines {
+            ensure!(
+                matches!(line.split(' ').next(), Some("locked" | "prunable"))
+                    && !line.chars().any(char::is_control),
+                CHANGED
+            );
+        }
+    }
+    ensure!(found, CHANGED);
+
+    // Git 2.33 lacks -z. A literal newline can forge fields or even a whole record.
+    let registrations = common.join("worktrees");
+    if !absent(&registrations)? {
+        ensure!(registrations.canonicalize()? == registrations, CHANGED);
+        for entry in fs::read_dir(registrations)? {
+            let entry = entry?;
+            ensure!(!linked.is_empty() && entry.file_type()?.is_dir(), CHANGED);
+            let backlink = read_record(&entry.path().join("gitdir"))?;
+            ensure!(
+                linked.remove(backlink.strip_suffix("/.git\n").context(CHANGED)?),
+                CHANGED
+            );
+        }
+    }
+    ensure!(linked.is_empty(), CHANGED);
+    Ok(count)
 }
 
 #[cfg(test)]
@@ -648,6 +900,7 @@ fn mutation(root: &Path, args: &[&str]) -> Result<()> {
 }
 
 pub(crate) struct Owner {
+    transfer_baseline: Option<super::cleanup::TransferBaseline>,
     ref_storage: Option<String>,
     generation: String,
     pub(crate) task: String,
@@ -713,7 +966,14 @@ impl Owner {
                 JOIN snapshots s ON s.id=r.snapshot_id AND s.attempt_id=r.parent_attempt_id
                 JOIN task_branch_owners o ON o.attempt_id=s.attempt_id AND o.workspace_id=s.workspace_id
                 WHERE r.new_attempt_id=?1 AND r.parent_attempt_id=?2 AND s.complete=1
-                  AND s.workspace_hash=s.manifest_hash AND s.original_base=?3 AND s.candidate_head=?4",
+                  AND s.workspace_hash=s.manifest_hash AND s.original_base=?3 AND s.candidate_head=?4
+                UNION ALL
+                SELECT 'fresh_plan',d.operation_id,o.generation FROM trip_progression_decisions d
+                JOIN task_branch_owners o ON o.attempt_id=d.attempt_id AND o.task_id=d.task_id
+                JOIN attempts p ON p.id=o.attempt_id AND p.task_id=o.task_id
+                WHERE p.id=?2 AND p.status='cancelled' AND d.action='fresh_plan' AND d.gate='planning'
+                  AND p.base_revision=?3 AND o.head=?4 AND ?3=?4
+                  AND NOT EXISTS(SELECT 1 FROM rework_intents WHERE new_attempt_id=?1)",
                 params![attempt,previous,base,initial],
                 |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?)))?)
         } else {
@@ -727,7 +987,7 @@ impl Owner {
             |r| r.get(0),
         )?;
         let proof = crate::store::json_hash(&(
-            "task_branch_v5",
+            "task_branch_v6",
             physical,
             &token,
             attempt,
@@ -743,7 +1003,13 @@ impl Owner {
         let marker = admin.join("agentpane-owner");
         if fresh {
             ensure!(repo.branch.is_none() && state == "reserved", CHANGED);
-            persist(&marker, &proof)?;
+            ensure!(
+                owners(&repo.root, &repo.common_directory, &name)? <= 1,
+                CHANGED
+            );
+            persist(&marker, &proof).context(
+                "Could not save workspace ownership. Keep the task copy and check recovery.",
+            )?;
         }
         ensure!(read_record(&marker)? == proof, CHANGED);
         let ref_storage = if repo.branch.is_some() {
@@ -757,6 +1023,7 @@ impl Owner {
             None
         };
         Ok(Self {
+            transfer_baseline: None,
             ref_storage,
             generation: token,
             task,
@@ -790,6 +1057,10 @@ impl Owner {
 
     fn transfer_to(&self, child: &Self) -> Result<String> {
         self.check_ref()?;
+        self.transfer_record(child)
+    }
+
+    fn transfer_record(&self, child: &Self) -> Result<String> {
         crate::store::json_hash(&(
             &self.proof,
             &child.proof,
@@ -815,7 +1086,7 @@ impl Owner {
         ensure!(
             read_record(&head)? == format!("ref: {}\n", self.reference())
                 && absent(&self.admin.join("HEAD.lock"))?
-                && owners(&self.repo.root, &self.name)? == 1,
+                && owners(&self.repo.root, &self.repo.common_directory, &self.name)? == 1,
             CHANGED
         );
         attachment(&self.proof, &self.head, &self.admin, &self.reference())
@@ -861,9 +1132,13 @@ impl Owner {
     }
 
     pub(crate) fn verify(&self) -> Result<()> {
+        ensure!(self.state == "owned", CHANGED);
+        self.verify_attached()
+    }
+
+    fn verify_attached(&self) -> Result<()> {
         ensure!(
-            self.state == "owned"
-                && absent(&self.admin.join("agentpane-transfer"))?
+            absent(&self.admin.join("agentpane-transfer"))?
                 && self.repo.branch.as_deref() == Some(self.name.as_str())
                 && read_record(&self.admin.join("agentpane-attached"))? == self.attached()?,
             CHANGED
@@ -886,17 +1161,28 @@ pub(crate) fn stage(store: &crate::store::Store, attempt: &str, fresh: bool) -> 
     let reader = store.independent_reader()?;
     let db = &*reader.lock()?;
     let owner = Owner::load(db, attempt, fresh)?;
+    if fresh || owner.repo.branch.is_none() {
+        crate::service::ownership::record_branch(
+            &reservation::project(db, &owner.task)?.0,
+            &owner.repo.root,
+            &owner.proof,
+            fresh,
+        )
+        .context("Could not save workspace ownership. Keep this copy and check recovery.")?;
+    }
     if owner.state == "owned" {
-        return owner.verify();
+        owner.verify()?;
+        return super::overlay::freeze(store, db, attempt, &owner);
     }
     ensure!(owner.state == "reserved", CHANGED);
-    if owner.parent.is_none() {
+    if owner.parent.is_none() || fresh_parent(db, attempt)?.is_some() {
         let key = attachment_key(db, attempt)?;
         let attached = attach_files(db, attempt)?;
         let mut connection = store.admission_connection()?;
         let tx = connection.transaction()?;
         settle_attachment(&tx, attempt, &key, &attached)?;
         tx.commit()?;
+        super::overlay::freeze(store, db, attempt, &attached)?;
     } else {
         verify_preparation(db, attempt)?;
     }
@@ -971,27 +1257,38 @@ pub(crate) fn transferred(db: &Connection, attempt: &str) -> Result<bool> {
 }
 
 pub(crate) fn attachment_key(db: &Connection, attempt: &str) -> Result<String> {
+    let fresh = fresh_parent(db, attempt)?;
+    let previous = fresh
+        .as_deref()
+        .map(|parent| fresh_binding(db, parent, "cancelled"))
+        .transpose()?;
     Ok(db.query_row("SELECT json_array(t.version,t.lifecycle,t.attention,a.status,w.id,w.path,
         w.state,w.base_revision,w.worktree_head,w.repository_identity,o.branch,o.head,o.generation,
         o.parent,p.generation,p.head,p.state,d.generation,c.id,c.state,c.attempt_id,c.separate_workspace,
-        q.reserved_base,q.review_json,w.policy_json,s.state,s.inventory_json)
+        q.reserved_base,q.review_json,w.policy_json,s.state,s.inventory_json,?3)
         FROM task_branch_owners o JOIN attempts a ON a.id=o.attempt_id AND a.task_id=o.task_id
         JOIN tasks t ON t.id=o.task_id JOIN workspaces w ON w.id=o.workspace_id
         JOIN delivery_workspaces d ON d.workspace_id=w.id
         JOIN task_workspace_plans q ON q.task_id=t.id
         LEFT JOIN task_branch_owners p ON p.attempt_id=o.parent
         LEFT JOIN workspace_setup_runs s ON s.workspace_id=w.id
-        JOIN claims c ON c.attempt_id=coalesce(o.parent,o.attempt_id) AND c.task_id=t.id
+        JOIN claims c ON c.attempt_id=CASE WHEN o.parent=?2 THEN o.attempt_id ELSE coalesce(o.parent,o.attempt_id) END AND c.task_id=t.id
             AND c.repository_identity=w.repository_identity
-        WHERE o.attempt_id=?1 AND o.state='reserved' AND ((o.parent IS NULL AND c.state IN ('reserved','unknown','running')) OR
-            (p.state='owned' AND p.head=o.head AND c.state='running'))",
-        [attempt], |r| r.get(0))?)
+        WHERE o.attempt_id=?1 AND o.state='reserved' AND ((?2 IS NULL AND o.parent IS NULL AND c.state IN ('reserved','unknown','running')) OR
+            (p.state='owned' AND p.head=o.head AND ((?2 IS NULL AND c.state='running') OR
+              (o.parent=?2 AND c.state IN ('reserved','unknown') AND w.state IN ('reserved','recovery_required','unknown')
+               AND a.status IN ('workspace_reserved','needs_recovery') AND w.base_revision=o.head
+               AND (c.separate_workspace IS NULL OR c.separate_workspace=w.id)))))",
+        params![attempt,fresh,previous.map(|(_,_,claim)| claim)], |r| r.get(0))?)
 }
 
 pub(crate) fn attach_files(db: &Connection, attempt: &str) -> Result<Owner> {
     ensure!(db.is_autocommit() && managed(db, attempt)?, CHANGED);
     let owner = Owner::load(db, attempt, false)?;
     ensure!(owner.state == "reserved", CHANGED);
+    let _write =
+        crate::snapshot::comparison::delivery::repository_lock(&owner.repo.common_directory)?;
+    crate::delivery::require_local_write(db, attempt)?;
     let reference = owner.reference();
     let root = &owner.repo.root;
     let marker = owner.admin.join("agentpane-attached");
@@ -1011,7 +1308,14 @@ pub(crate) fn attach_files(db: &Connection, attempt: &str) -> Result<Owner> {
             CHANGED
         );
     }
+    let mut detached = None;
     if let Some(parent) = &owner.parent {
+        let fresh = fresh_parent(db, attempt)?;
+        if let Some(previous) = &fresh {
+            ensure!(previous == parent, CHANGED);
+            fresh_checks(db, parent, "cancelled")?;
+            attachment_key(db, attempt)?;
+        }
         let old = Owner::load(db, parent, false)?;
         crate::delivery::round::check_marker(db, parent, &old.admin)?;
         ensure!(!crate::delivery::round::unfinished(db, parent)?, CHANGED);
@@ -1020,11 +1324,21 @@ pub(crate) fn attach_files(db: &Connection, attempt: &str) -> Result<Owner> {
             CHANGED
         );
         let transfer = old.admin.join("agentpane-transfer");
+        let mut previous = None;
         if absent(&transfer)? {
             old.verify()?;
             ensure!(owner.repo.branch.is_none(), CHANGED);
+            // Fresh planning has no sealed candidate inventory to advance.
+            if fresh.is_none() {
+                previous = super::cleanup::registration_file(&old.admin.join("HEAD"));
+            }
             persist(&transfer, &old.transfer_to(&owner)?)?;
         }
+        let marker = previous
+            .as_ref()
+            .and_then(|_| super::cleanup::registration_file(&transfer));
+        let mut detached_head = None;
+        let mut transfer_log = None;
         ensure!(read_record(&transfer)? == old.transfer_to(&owner)?, CHANGED);
         if old.repo.branch.is_some() {
             ensure!(
@@ -1032,25 +1346,52 @@ pub(crate) fn attach_files(db: &Connection, attempt: &str) -> Result<Owner> {
                     && old.attached()? == read_record(&old.admin.join("agentpane-attached"))?,
                 CHANGED
             );
+            let message = format!("agentpane-transfer {}", old.transfer_to(&owner)?);
+            let before = super::cleanup::transfer_logs(&old.admin);
+            let writer = reservation::bounded_output(
+                read_only_git_command(&old.repo.root)?.args(["var", "GIT_COMMITTER_IDENT"]),
+                4096,
+            );
             mutation(
                 &old.repo.root,
-                &["update-ref", "--no-deref", "HEAD", &old.head, &old.head],
+                &[
+                    "update-ref",
+                    "--no-deref",
+                    "-m",
+                    &message,
+                    "HEAD",
+                    &old.head,
+                    &old.head,
+                ],
             )?;
+            detached_head = super::cleanup::registration_file(&old.admin.join("HEAD"));
+            if let (Ok(logs), Ok(writer)) = (before, writer) {
+                transfer_log =
+                    super::cleanup::verify_transfer_log(&old, logs, &writer, &message).ok();
+            }
         }
         ensure!(
             read_record(&old.admin.join("HEAD"))? == format!("{}\n", old.head),
             CHANGED
         );
-        ensure!(read_record(&transfer)? == old.transfer_to(&owner)?, CHANGED);
+        let record = old.transfer_to(&owner)?;
+        ensure!(read_record(&transfer)? == record, CHANGED);
         crate::service::ownership::record_branch(
             &reservation::project(db, &owner.task)?.0,
             &old.repo.root,
+            &old.proof,
+            false,
         )?;
+        if let (Some(before), Some(after), Some(marker), Some(log)) =
+            (previous, detached_head, marker, transfer_log)
+        {
+            detached = Some((old, before, after, marker, record, log));
+        }
     } else if owner.repo.branch.is_none() {
         ensure!(
             owner.repo.branch.is_none()
                 && absent(&owner.admin.join("agentpane-transfer"))?
-                && owners(&owner.repo.root, &owner.name)? == 0,
+                && owners(&owner.repo.root, &owner.repo.common_directory, &owner.name)? == 0,
             CHANGED
         );
         let log = owner.repo.common_directory.join("logs").join(&reference);
@@ -1093,7 +1434,7 @@ pub(crate) fn attach_files(db: &Connection, attempt: &str) -> Result<Owner> {
     owner.check_ref()?;
     if owner.repo.branch.is_none() {
         ensure!(
-            owners(&owner.repo.root, &owner.name)? == 0
+            owners(&owner.repo.root, &owner.repo.common_directory, &owner.name)? == 0
                 && read_record(&owner.admin.join("HEAD"))? == format!("{}\n", owner.head),
             CHANGED
         );
@@ -1112,8 +1453,13 @@ pub(crate) fn attach_files(db: &Connection, attempt: &str) -> Result<Owner> {
         crate::config::atomic_write_mode(&marker, owner.attached()?.as_bytes(), Some(0o600))?;
     }
     ensure!(read_record(&marker)? == owner.attached()?, CHANGED);
-    crate::service::ownership::record_branch(&reservation::project(db, &owner.task)?.0, root)?;
-    let current = Owner::load(db, attempt, false)?;
+    crate::service::ownership::record_branch(
+        &reservation::project(db, &owner.task)?.0,
+        root,
+        &owner.proof,
+        false,
+    )?;
+    let mut current = Owner::load(db, attempt, false)?;
     ensure!(
         current.proof == owner.proof
             && current.head == owner.head
@@ -1121,6 +1467,12 @@ pub(crate) fn attach_files(db: &Connection, attempt: &str) -> Result<Owner> {
             && read_record(&marker)? == current.attached()?,
         CHANGED
     );
+    drop(_write);
+    if let Some((old, before, after, marker, record, log)) = detached {
+        // Missing inventory holds automatic deletion, never the verified transfer.
+        current.transfer_baseline =
+            super::cleanup::transferred(&old, before, after, marker, &record, log).ok();
+    }
     Ok(current)
 }
 
@@ -1151,6 +1503,9 @@ pub(crate) fn settle_attachment(
         CHANGED
     );
     check_attachment(db, attempt, owner)?;
+    if let (Some(parent), Some(baseline)) = (&owner.parent, &owner.transfer_baseline) {
+        baseline.save(db, parent)?;
+    }
     let retained = db.execute(
         "UPDATE task_branch_owners SET state='retained' WHERE state='owned'
         AND attempt_id=(SELECT parent FROM task_branch_owners WHERE attempt_id=?1)",
@@ -1171,6 +1526,57 @@ pub(crate) fn verify(db: &Connection, attempt: &str) -> Result<()> {
     prepare_acceptance(db, attempt).map(drop)
 }
 
+pub(crate) fn verify_transfers_for_end(db: &Connection, task: &str) -> Result<()> {
+    let mut parents = db.prepare(
+        "SELECT attempt_id FROM task_branch_owners WHERE task_id=?1 AND state='retained'",
+    )?;
+    for attempt in parents.query_map([task], |row| row.get::<_, String>(0))? {
+        cleanup_owner(db, &attempt?)?;
+    }
+    Ok(())
+}
+
+pub(super) fn cleanup_owner(db: &Connection, attempt: &str) -> Result<Owner> {
+    let owner = Owner::load(db, attempt, false)?;
+    ensure!(!crate::delivery::round::unfinished(db, attempt)?, CHANGED);
+    crate::delivery::round::check_marker(db, attempt, &owner.admin)?;
+    if owner.state == "retained" && owner.repo.branch.is_some() {
+        ensure!(
+            db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM task_ends e JOIN task_end_attempts a
+            ON a.task_id=e.task_id WHERE e.task_id=?1 AND e.phase='ended' AND a.attempt_id=?2
+            AND NOT EXISTS(SELECT 1 FROM task_branch_owners WHERE parent=?2))",
+                params![owner.task, attempt],
+                |r| r.get::<_, bool>(0)
+            )?,
+            CHANGED
+        );
+        owner.verify_attached()?;
+    } else if owner.state == "retained" {
+        let child: String = db.query_row(
+            "SELECT attempt_id FROM task_branch_owners WHERE parent=?1 AND state IN ('owned','retained')
+             GROUP BY parent HAVING count(*)=1", [attempt], |r| r.get(0),
+        )?;
+        let next = Owner::load(db, &child, false)?;
+        ensure!(
+            owner.repo.branch.is_none()
+                && owner.task == next.task
+                && read_record(&owner.admin.join("HEAD"))? == format!("{}\n", owner.head)
+                && absent(&owner.admin.join("HEAD.lock"))?
+                && read_record(&owner.admin.join("agentpane-transfer"))?
+                    == owner.transfer_record(&next)?,
+            CHANGED
+        );
+        ensure!(
+            owners(&owner.repo.root, &owner.repo.common_directory, &owner.name)? == 1,
+            CHANGED
+        );
+    } else {
+        owner.verify()?;
+    }
+    Ok(owner)
+}
+
 pub(crate) fn verify_active(db: &Connection, attempt: &str) -> Result<()> {
     if managed(db,attempt)? && db.query_row(
         "SELECT EXISTS(SELECT 1 FROM task_branch_owners o JOIN workspaces w ON w.id=o.workspace_id
@@ -1188,6 +1594,7 @@ pub(crate) fn prepare_acceptance(db: &Connection, attempt: &str) -> Result<Optio
         return Ok(None);
     }
     let owner = Owner::load(db, attempt, false)?;
+    super::cleanup::require_live(db, &owner.task)?;
     owner.verify()?;
     crate::delivery::round::check_marker(db, attempt, &owner.admin)?;
     Ok(Some(owner))
@@ -1219,5 +1626,6 @@ pub(crate) fn accept(
           AND s.original_base=w.base_revision AND s.candidate_head=o.head AND s.snapshot_base=o.head)",
         params![attempt,owner.generation,owner.head,owner.name,owner.task,owner.repo.root.to_str(),owner.repo.identity],
         |r| r.get::<_,bool>(0))?, "The accepted result no longer matches the owned task branch.");
+    crate::scheduler::run_controls::settle_places(db)?;
     Ok(())
 }

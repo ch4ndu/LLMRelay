@@ -54,9 +54,7 @@ struct WorkspaceIndex {
         let projects = Dictionary(state["projects"].items.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         let sessions = state["active_sessions"].items
         let attempts = Dictionary(grouping: sessions, by: { $0["attempt_id"].text })
-        let draftDecisions = Dictionary(grouping: state["decisions"].items.filter {
-            $0["reason_code"] == "task.backlog_readiness"
-        }, by: { $0["subject"]["task_id"].text })
+        let decisions = Dictionary(grouping: state["decisions"].items, by: { $0["subject"]["task_id"].text })
         let items = state["attention"].items
         let actions = Dictionary(grouping: items.filter { !$0.isAutomaticWait }, by: { $0["target"]["task_id"].text })
         let starts = Dictionary(grouping: state["start_requests"].items, by: { $0["task_id"].text })
@@ -75,12 +73,18 @@ struct WorkspaceIndex {
             let related = (attempts[attemptID] ?? []).filter {
                 !attemptID.isEmpty && $0["task_id"].text == task.id && $0["setup_operation_id"].isNull
             }
-            return WorkspaceTicket(task: task, project: projects[task["project_id"].text] ?? .null,
+            let project = projects[task["project_id"].text] ?? .null
+            let evidence = decisions[task.id] ?? []
+            let decision = TicketQueueState(task: task, project: project, decisions: evidence).decision
+            let blocker = decision["primary_blocker"]
+            let wait = blocker["code"] == decision["reason_code"] && blocker["message"].present ? blocker["message"].text : nil
+            return WorkspaceTicket(task: task, project: project,
                                    sessions: related, action: actions[task.id]?.first ?? .null,
-                                   draftDecision: draftDecisions[task.id]?.first ?? .null, access: access[task["project_id"].text],
+                                   draftDecision: evidence.first { $0["reason_code"] == "task.backlog_readiness" } ?? .null,
+                                   access: access[task["project_id"].text], waitReason: wait,
                                    start: starts[task.id]?.first ?? .null,
                                    end: ends[task.id]?.first.flatMap { TaskEnd($0, task: task) },
-                                   deliveries: deliveries[task.id] ?? [])
+                                   deliveries: deliveries[task.id] ?? [], parked: state.parkedTask(task))
         }
         byProject = Dictionary(grouping: tickets, by: { $0.project.id })
         runningProjects = Set(tickets.filter { $0.liveCount > 0 }.map { $0.project.id })
@@ -96,6 +100,7 @@ struct WorkspaceTicket: Identifiable {
     let task: J
     let project: J
     let sessions: [J]
+    let parked: Bool
     let lane: TicketLane
     let status: String
     let lastActivity: Date?
@@ -157,7 +162,8 @@ struct WorkspaceTicket: Identifiable {
     }
 
     init(task: J, project: J, sessions: [J], action: J, draftDecision: J = .null, access: TeamAccess? = nil,
-         start: J = .null, end: TaskEnd? = nil, deliveries: [J] = []) {
+         waitReason: String? = nil, start: J = .null, end: TaskEnd? = nil, deliveries: [J] = [], parked: Bool = false) {
+        self.parked = parked
         self.task = task
         self.project = project
         self.sessions = sessions
@@ -166,13 +172,27 @@ struct WorkspaceTicket: Identifiable {
             lane = end.phase == .stopping ? .running : end.phase == .ended ? .done : .attention
             status = end.phase.label
         } else if classification.0 == .done, task.acceptedDeliveryTarget.deliveryTargetValid {
-            lane = .done
             let target = task.acceptedDeliveryTarget
-            status = deliveries.first { $0["target"].sameDeliveryTarget(target) }?.deliveryLabel ?? "Accepted locally"
+            let delivery = deliveries.first { $0["target"].sameDeliveryTarget(target) } ?? .null
+            if delivery["state"] == "rework" {
+                lane = .queued
+                status = waitReason ?? (delivery["reason"].present ? delivery["reason"].text : "Changes requested · Waiting for repair")
+            } else {
+                lane = .done
+                status = (delivery.isNull ? "Accepted locally" : delivery.deliveryLabel) + (parked ? " · Place free" : "")
+            }
+        } else if parked && classification.0 == .running {
+            lane = .queued
+            status = waitReason ?? (task["progress"]["waiting_reason"].present ? task["progress"]["waiting_reason"].text : "Waiting · Workspace reserved")
         } else {
             lane = classification.0
-            status = lane == .queued && start["version"] == task["version"] && start["reason"].present
-                ? "Start requested · " + start["reason"].text : classification.1
+            if lane == .queued, start["version"] == task["version"], start["reason"].present {
+                status = "Start requested · " + start["reason"].text
+            } else if lane == .queued, let waitReason {
+                status = task["task_access"]["state"] == "active" ? "Full access · " + waitReason : waitReason
+            } else {
+                status = classification.1
+            }
         }
         let progress = task["progress"]
         let times = [progress["last_meaningful_at"], progress["waiting_since"],
@@ -208,7 +228,7 @@ struct WorkspaceTicket: Identifiable {
         switch attention {
         case "paused": return (.attention, "Paused")
         case "pause_requested": return (.running, "Pausing")
-        case "queued_capacity": return (.queued, "Waiting for a free slot")
+        case "queued_capacity": return (.queued, task["progress"]["waiting_reason"].present ? task["progress"]["waiting_reason"].text : "Waiting for capacity")
         case "run_next_requested": return (.queued, "Preparing")
         case "needs_input": return (.attention, "Needs your input")
         case "needs_human_review": return (.attention, "Your review")

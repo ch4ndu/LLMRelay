@@ -208,8 +208,8 @@ or establish a real upstream outage.
 
 ## Fresh database and restore checks
 
-This pre-beta build creates schema 5 from `migrations/001_initial.sql`.
-Exercise startup, recovery and reopen on disposable folders. Keep a schema 4
+This pre-beta build creates schema 6 from `migrations/001_initial.sql`.
+Exercise startup, recovery and reopen on disposable folders. Keep a schema 5
 build and its stopped folder. Check that each version refuses the other
 folder before changing its files. Preserve unsent drafts and verify that
 switching back never resends pending requests. There is no migration.
@@ -250,7 +250,7 @@ and fixture checks alone cannot qualify a new profile for release.
 
 ## Matched local clients
 
-Build and distribute the native app with its matching CLI. The service negotiates generation 5 and its features on the private socket. For a version mismatch, check that the app and service came from the same build. See [local protocol recovery](OPERATIONS.md#local-client-protocol-compatibility).
+Build and distribute the native app with its matching CLI. The service negotiates generation 6 and its features on the private socket. For a version mismatch, check that the app and service came from the same build. See [local protocol recovery](OPERATIONS.md#local-client-protocol-compatibility).
 
 ## Claude writer diagnostic
 

@@ -20,6 +20,12 @@ impl From<&fs::Metadata> for Identity {
     }
 }
 
+impl Identity {
+    pub(super) fn restored(device: u64, inode: u64) -> Self {
+        Self { device, inode }
+    }
+}
+
 #[derive(Serialize)]
 pub(super) struct Database {
     pub state: &'static str,

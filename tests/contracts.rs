@@ -118,9 +118,31 @@ mod provider_cli;
 // Observation tests require the shared synthetic HOME to be socket-free.
 static SYNTHETIC_CODEX_HOME_LOCK: Mutex<()> = Mutex::new(());
 
+fn fixture_git_identity() -> &'static [(&'static str, String); 2] {
+    static IDENTITY: OnceLock<[(&str, String); 2]> = OnceLock::new();
+    IDENTITY.get_or_init(|| {
+        ["user.name", "user.email"].map(|key| {
+            let result = Command::new("git")
+                .current_dir(env!("CARGO_MANIFEST_DIR"))
+                .args(["config", "--null", "--get", key])
+                .output()
+                .expect("read configured Git identity");
+            assert!(result.status.success(), "Git {key} must be configured");
+            let value = std::str::from_utf8(&result.stdout)
+                .ok()
+                .and_then(|value| value.strip_suffix('\0'))
+                .filter(|value| !value.trim().is_empty())
+                .unwrap_or_else(|| panic!("invalid Git {key}"));
+            (key, value.to_owned())
+        })
+    })
+}
+
 fn install_synthetic_codex_home() {
     static HOME: OnceLock<PathBuf> = OnceLock::new();
     let home = HOME.get_or_init(|| {
+        // Resolve repository and global identity before replacing HOME.
+        fixture_git_identity();
         let home = std::env::temp_dir().join(format!(
             "agentpane-synthetic-codex-home-{}",
             std::process::id()
@@ -2491,9 +2513,7 @@ impl Fixture {
     fn repository(&self, name: &str) -> PathBuf {
         let path = self.root.join(name);
         std::fs::create_dir(&path).unwrap();
-        run(&path, &["init", "-q"]);
-        run(&path, &["config", "user.name", "AgentPane Test Fixture"]);
-        run(&path, &["config", "user.email", "fixture@example.invalid"]);
+        init_fixture_repository(&path);
         std::fs::write(
             path.join("fixture.txt"),
             "base
@@ -2614,14 +2634,29 @@ impl Drop for Fixture {
     }
 }
 
+fn init_fixture_repository(path: &std::path::Path) {
+    run(path, &["init", "-q"]);
+    run(path, &["config", "--local", "user.useConfigOnly", "true"]);
+    for (key, value) in fixture_git_identity() {
+        let result = Command::new("git")
+            .current_dir(path)
+            .args(["config", "--local", *key, value.as_str()])
+            .output()
+            .expect("configure fixture Git identity");
+        assert!(
+            result.status.success(),
+            "could not configure fixture Git {key}"
+        );
+    }
+}
+
 fn run(cwd: &std::path::Path, args: &[&str]) {
-    assert!(Command::new("git")
-        .args(args)
-        .current_dir(cwd)
-        .status()
-        .unwrap()
-        .success());
+    let mut git = Command::new("git");
+    git.args(args).current_dir(cwd);
     if args.contains(&"commit") {
+        // Git commit diagnostics can include the configured identity.
+        let result = git.output().expect("run fixture Git commit");
+        assert!(result.status.success(), "fixture Git commit failed");
         let message = output(cwd, &["log", "-1", "--format=%B"]);
         let normalized = message.to_ascii_lowercase();
         for prohibited in [
@@ -2639,6 +2674,8 @@ fn run(cwd: &std::path::Path, args: &[&str]) {
                 "fixture commit contains prohibited attribution: {message}"
             );
         }
+    } else {
+        assert!(git.status().unwrap().success());
     }
 }
 
@@ -2795,14 +2832,12 @@ fn seed_synthetic_installed_project(
     let runtime_fixture_id = format!("synthetic-runtime-fixture-{project_id}");
     let runtime_fixture_root = fixture.root.join(&runtime_fixture_id);
     std::fs::create_dir(&runtime_fixture_root).unwrap();
-    run(&runtime_fixture_root, &["init", "-q"]);
+    init_fixture_repository(&runtime_fixture_root);
     run(
         &runtime_fixture_root,
         &[
             "-c",
-            "user.name=AgentPane Test Fixture",
-            "-c",
-            "user.email=fixture@example.invalid",
+            "user.useConfigOnly=true",
             "-c",
             "commit.gpgsign=false",
             "-c",
@@ -6343,9 +6378,31 @@ fn first_use_manager_switch_pins_each_generation_before_spawn() -> anyhow::Resul
             latest.version.unwrap(),
         )?;
         service.finish_switch(&intent)?;
+        fixture.execute(
+            "UPDATE provider_capacity SET manager_limit=0 WHERE provider='codex'",
+            [],
+        );
+        assert!(fixture
+            .store
+            .switched_role_launch_context(&intent)
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("role capacity is full"));
+        fixture.execute(
+            "UPDATE provider_capacity SET manager_limit=1 WHERE provider='codex'",
+            [],
+        );
         let next = fixture.store.switched_role_launch_context(&intent)?;
+        let capacity = workflow::state(&fixture.store)?.capacity;
+        assert_eq!(capacity["providers"][0]["managers"], 1);
+        assert_eq!(capacity["providers"][0]["active"], 1);
         let launch = prepared_launch(&fixture, &next, RoleKind::Manager, "manager replacement");
         fixture.reserve_role(&next, &launch);
+        assert_eq!(
+            workflow::state(&fixture.store)?.capacity["providers"],
+            capacity["providers"]
+        );
         fixture
             .store
             .mark_switch_dispatched(&intent, &next.role_generation_id)?;
@@ -6886,24 +6943,20 @@ fn activated_policy_replaces_only_the_approved_installation_preimage() {
         let path = repository.join(relative);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, base).unwrap();
-        run(&repository, &["add", relative]);
-        run(
-            &repository,
-            &[
-                "-c",
-                "user.name=Fixture",
-                "-c",
-                "user.email=fixture@example.invalid",
-                "-c",
-                "commit.gpgsign=false",
-                "-c",
-                "core.hooksPath=/dev/null",
-                "commit",
-                "-qm",
-                "Previous workflow",
-            ],
-        );
+        commit_workspace_input(&repository, relative, "Previous workflow");
+        // Installation changes the editor copy. Start from the committed policy on a separate ref.
+        run(&repository, &["branch", "policy-base"]);
         let project = add_project(&fixture, repository.clone(), name);
+        workflow::execute(
+            &fixture.store,
+            &HumanCommand::SetStartingBranch {
+                operation_id: "select-committed-policy".into(),
+                project_id: project.clone(),
+                expected_version: 1,
+                branch: "policy-base".into(),
+            },
+        )
+        .unwrap();
         let installed = std::fs::read(&path).unwrap();
         let setup: String = fixture
             .connection()
@@ -6915,15 +6968,17 @@ fn activated_policy_replaces_only_the_approved_installation_preimage() {
             .unwrap();
         fixture.execute(
             "INSERT INTO trip_frozen_install_files(setup_operation_id,relative_path,source_hash,preimage_hash,source_bytes,preimage_bytes) VALUES(?1,?2,?3,?4,?5,?6)",
-            params![setup,relative,sha256(&installed),sha256(old),installed,old.as_slice()],
+            params![setup,relative,sha256(&installed),sha256(base),installed,base],
         );
-        if approved {
-            fixture.execute(
-                "UPDATE trip_setup_operations SET install_authorized_at='2026-01-01T00:00:00Z',approved_source_set_hash='frozen',final_source_set_hash='frozen',approved_preimages_hash='reviewed' WHERE id=?1",
-                params![setup],
-            );
-        }
+        fixture.execute(
+            "UPDATE trip_setup_operations SET install_authorized_at='2026-01-01T00:00:00Z',approved_source_set_hash='frozen',final_source_set_hash='frozen',approved_preimages_hash='reviewed' WHERE id=?1",
+            params![setup],
+        );
         let task = create_task(&fixture, &project, name, 1);
+        fixture.assert_scalar(
+            &format!("SELECT lifecycle FROM tasks WHERE id='{task}'"),
+            "ready".to_owned(),
+        );
         seed_supported_capabilities(&fixture);
         if approved && !drifted {
             let result = scheduler(&fixture, fixture.root.join("artifacts")).claim_next();
@@ -6935,20 +6990,27 @@ fn activated_policy_replaces_only_the_approved_installation_preimage() {
             let observed = std::fs::read(PathBuf::from(workspace).join(relative)).unwrap();
             assert_eq!(observed, installed);
         } else {
-            // The committed copy matches neither the activated bytes nor the
-            // approved original, so the task is never queued or started.
+            if drifted {
+                fixture.execute(
+                    "UPDATE trip_frozen_install_files SET preimage_hash=?1,preimage_bytes=?2
+                     WHERE setup_operation_id=?3 AND relative_path=?4",
+                    params![sha256(old), old.as_slice(), setup, relative],
+                );
+            } else {
+                fixture.execute(
+                    "UPDATE trip_setup_operations SET install_authorized_at=NULL WHERE id=?1",
+                    [&setup],
+                );
+            }
+            let draft = create_task(&fixture, &project, "colliding-draft", 1);
             assert_eq!(
                 fixture.scalar::<String>(&format!(
-                    "SELECT lifecycle||':'||attention FROM tasks WHERE id='{task}'"
+                    "SELECT lifecycle||':'||attention FROM tasks WHERE id='{draft}'"
                 )),
                 "backlog:needs_input",
                 "{name} queued a task whose workspace would collide"
             );
             // A task already Ready before the change is held at admission.
-            fixture.execute(
-                "UPDATE tasks SET lifecycle='ready',attention='none' WHERE id=?1",
-                params![task],
-            );
             let result = scheduler(&fixture, fixture.root.join("artifacts")).claim_next();
             assert!(
                 result.unwrap().is_none(),
@@ -7045,16 +7107,30 @@ fn prepare_project_settings(repo: &std::path::Path, input: Option<&str>) {
     commit_workspace_input(repo, "setup.sh", "Set up local project settings");
 }
 
+fn approve_committed_start(fixture: &Fixture, task: &str, version: i64) -> i64 {
+    approve_workspace_inputs(fixture, task, version, vec![], vec![])
+}
+
 fn approve_project_settings(fixture: &Fixture, task: &str, version: i64, copy: bool) -> i64 {
     let files = if copy {
         vec!["setup.local".to_owned()]
     } else {
         vec![]
     };
-    let commands = vec!["./setup.sh".to_owned()];
+    approve_workspace_inputs(fixture, task, version, files, vec!["./setup.sh".to_owned()])
+}
+
+fn approve_workspace_inputs(
+    fixture: &Fixture,
+    task: &str,
+    version: i64,
+    files: Vec<String>,
+    commands: Vec<String>,
+) -> i64 {
     let preview = workspace::preview_setup(
         &fixture.store,
         workspace::SetupRequest {
+            edits: vec![],
             starting_branch: None,
             task_id: task.into(),
             expected_version: version,
@@ -7064,14 +7140,17 @@ fn approve_project_settings(fixture: &Fixture, task: &str, version: i64, copy: b
     )
     .unwrap();
     assert_eq!(preview["eligible"], true, "{preview}");
-    assert!(preview["reason"]
-        .as_str()
-        .unwrap()
-        .contains("local.properties"));
+    if !commands.is_empty() {
+        assert!(preview["reason"]
+            .as_str()
+            .unwrap()
+            .contains("local.properties"));
+    }
     assert!(!preview.to_string().contains("private-fixture-profile"));
     let saved = workflow::execute(
         &fixture.store,
         &HumanCommand::ApproveWorkspaceSetup {
+            edits: vec![],
             allow_commit_hooks: false,
             starting_branch: None,
             operation_id: uuid::Uuid::new_v4().to_string(),
@@ -8443,14 +8522,20 @@ fn task_only_admission_serializes_the_last_slot_and_checks_readmission() -> anyh
     assert_eq!(insert(&db, retry, "launching")?, 1);
     assert_eq!(transition("b", "unknown")?, 1);
     assert_eq!(transition("c", "stopping")?, 1);
-    for state in ["reserved", "launching", "running", "unknown", "stopping"] {
+    for state in ["reserved", "launching", "running", "stopping"] {
         full(transition("a", state).unwrap_err());
     }
     fixture.assert_scalar(
         "SELECT state FROM claims WHERE id='a'",
         "released".to_owned(),
     );
+    db.execute("UPDATE task_capacity SET global_limit=1", [])?;
+    assert_eq!(transition("a", "unknown")?, 1);
+    fixture.assert_scalar("SELECT COUNT(*) FROM occupied_claims", 3_i64);
+    assert_eq!(transition("a", "released")?, 1);
     assert_eq!(transition("c", "released")?, 1);
+    full(transition("a", "running").unwrap_err());
+    db.execute("UPDATE task_capacity SET global_limit=2", [])?;
     assert_eq!(transition("a", "running")?, 1);
     fixture.assert_scalar(
         "SELECT COUNT(*) FROM claims WHERE state IN ('running','unknown')",
@@ -8543,6 +8628,26 @@ fn m5_scheduler_capacity_audits_every_encountered_hold_without_duplicate_work() 
         ),
         6
     );
+
+    // Higher-priority arrivals in a recently served project wait for the other queues.
+    let next_a = create_task(&fixture, &project_a, "next-a", 80);
+    let next_b = create_task(&fixture, &project_b, "next-b", 70);
+    let release = || {
+        fixture.execute(
+            "UPDATE claims SET state='released' WHERE state='running'",
+            [],
+        )
+    };
+    release();
+    assert_eq!(claim_or_reason(&task_c).task_id, task_c);
+    assert_eq!(claim_or_reason(&task_d).task_id, task_d);
+    release();
+    let incoming = add_project(&fixture, fixture.repository("repo-e"), "e");
+    let newest = create_task(&fixture, &incoming, "newest", 90);
+    assert_eq!(claim_or_reason(&next_a).task_id, next_a);
+    assert_eq!(claim_or_reason(&next_b).task_id, next_b);
+    release();
+    assert_eq!(claim_or_reason(&newest).task_id, newest);
 }
 
 #[test]
@@ -8698,6 +8803,11 @@ fn m5_scheduler_claim_stops_before_a_later_invalid_role_setting() {
         params![later],
     );
 
+    approve_committed_start(&fixture, &later, 1);
+    fixture.execute(
+        "UPDATE tasks SET lifecycle='ready',ready_at='2026-01-01T00:00:00Z' WHERE id=?1",
+        [&later],
+    );
     let task_scheduler = scheduler(&fixture, fixture.root.join("artifacts"));
     let claimed = task_scheduler.claim_next().unwrap().unwrap();
     assert_eq!(claimed.task_id, first);
@@ -10142,7 +10252,7 @@ fn trip_setup_separates_probe_install_and_preimage_authority() {
     )
     .unwrap_err()
     .to_string()
-    .contains("role explorer selected profile readonly lacks successful live preflight"));
+    .contains("installation requires a current exact capability and adapter-bound proof for role explorer"));
     record_synthetic_setup_observation(&fixture, &setup, RoleKind::Explorer);
     let explorer_session: String = fixture.scalar(&format!(
         "SELECT s.id FROM sessions s JOIN role_generations rg ON rg.id=s.role_generation_id
@@ -10163,7 +10273,7 @@ fn trip_setup_separates_probe_install_and_preimage_authority() {
     )
     .unwrap_err()
     .to_string()
-    .contains("lacks successful live preflight"));
+    .contains("installation requires a current exact capability and adapter-bound proof for role explorer"));
     fixture.assert_scalar::<i64>(
         &format!(
             "SELECT COUNT(*) FROM trip_frozen_install_files WHERE setup_operation_id='{setup}'"
@@ -15445,13 +15555,14 @@ fn trip_runtime_scope_exactly_fences_project_and_task_authority() {
     assert_eq!(scope_b.detail["fresh_call_count"], 5);
     authorize_runtime_admission(&fixture, &paths, "authorize-scope-b", &scope_b);
     publish_authorized_runtime_roles(&fixture, &paths, &scope_b, "publish-scope-b");
+    let reviewed_version = approve_committed_start(&fixture, &task, 2);
     assert_eq!(
         workflow::execute_with_runtime(
             &fixture.store,
             &HumanCommand::MakeReady {
                 operation_id: "scope-b-make-ready".into(),
                 task_id: task.clone(),
-                expected_version: 2,
+                expected_version: reviewed_version,
                 checkout_authorization: None,
             },
             Some(&capability_runtime(&fixture)),
@@ -16923,6 +17034,52 @@ fn session_recovery_workspace_reservation_reconciles_or_cancels_the_complete_tup
         "none".to_owned(),
     );
 
+    let assert_admission_hold = |fixture: &Fixture, task: &str, cause: &str| {
+        let prior_sessions = fixture.scalar::<i64>("SELECT count(*) FROM sessions");
+        assert!(scheduler(fixture, fixture.root.join("artifacts"))
+            .claim_next()
+            .unwrap()
+            .is_none());
+        fixture.assert_scalar(
+            &format!("SELECT lifecycle||':'||attention FROM tasks WHERE id='{task}' AND ready_at IS NULL"),
+            "backlog:needs_input".to_owned(),
+        );
+        // Backlog tasks leave the Ready projection. The admission decision remains in the audit.
+        let decision: agentpane::domain::DecisionExplanation = serde_json::from_str(
+            &fixture.scalar::<String>(&format!(
+                "SELECT json_extract(detail_json,'$.explanation') FROM audit_events
+                 WHERE event_code='decision.explanation.changed' AND entity_kind='task' AND entity_id='{task}'
+                 ORDER BY rowid DESC LIMIT 1"
+            )),
+        ).unwrap();
+        assert_eq!(decision.subject.task_id.as_deref(), Some(task));
+        assert_eq!(decision.reason_code, "scheduler.start_baseline_stale");
+        assert_eq!(
+            decision.disposition,
+            agentpane::domain::DecisionDisposition::Held
+        );
+        let blocker = decision.primary_blocker.unwrap();
+        assert_eq!(
+            blocker.state,
+            agentpane::domain::DecisionEvidenceState::Stale
+        );
+        assert_eq!(blocker.message.as_deref(), Some(cause));
+        fixture.assert_scalar(
+            &format!("SELECT count(*) FROM task_workspace_plans WHERE task_id='{task}' AND reserved_base IS NULL"),
+            1_i64,
+        );
+        fixture.assert_scalar(
+            &format!("SELECT count(*) FROM attempts WHERE task_id='{task}'"),
+            0_i64,
+        );
+        fixture.assert_scalar("SELECT count(*) FROM claims", 0_i64);
+        fixture.assert_scalar("SELECT count(*) FROM workspaces", 0_i64);
+        fixture.assert_scalar("SELECT count(*) FROM task_branch_owners", 0_i64);
+        fixture.assert_scalar("SELECT count(*) FROM recovery_records", 0_i64);
+        fixture.assert_scalar("SELECT count(*) FROM launch_permits", 0_i64);
+        fixture.assert_scalar("SELECT count(*) FROM sessions", prior_sessions);
+    };
+
     let first_inspection =
         Fixture::new("workspace-first-inspection-recovery").with_synthetic_claude();
     let inspection_repository = first_inspection.repository("inspect");
@@ -16940,69 +17097,14 @@ fn session_recovery_workspace_reservation_reconciles_or_cancels_the_complete_tup
         roles_for(Provider::Claude),
     );
     first_inspection.execute(
-        "UPDATE projects SET repository_identity='fixture-identity-after-reservation'
-         WHERE id=?1",
+        "UPDATE projects SET repository_identity='fixture-identity-before-admission' WHERE id=?1",
         params![inspection_project],
     );
-    let inspection_error = scheduler(&first_inspection, first_inspection.root.join("artifacts"))
-        .claim_next()
-        .unwrap_err()
-        .to_string();
-    assert!(inspection_error.contains("repository identity changed after reservation"));
-    let inspection_attempt = first_inspection.scalar::<String>(&format!(
-        "SELECT id FROM attempts WHERE task_id='{inspection_task}'"
-    ));
-    let inspection_workspace = first_inspection.scalar::<String>(&format!(
-        "SELECT id FROM workspaces WHERE attempt_id='{inspection_attempt}'"
-    ));
-    first_inspection.assert_scalar::<String>(
-        &format!("SELECT state FROM workspaces WHERE id='{inspection_workspace}'"),
-        "recovery_required".into(),
+    assert_admission_hold(
+        &first_inspection,
+        &inspection_task,
+        "The project folder changed. Validate and relink it in Project settings.",
     );
-    first_inspection.assert_scalar::<String>(
-        &format!("SELECT state FROM claims WHERE attempt_id='{inspection_attempt}'"),
-        "unknown".into(),
-    );
-    first_inspection.assert_scalar::<String>(
-        &format!("SELECT status FROM attempts WHERE id='{inspection_attempt}'"),
-        "needs_recovery".into(),
-    );
-    first_inspection.assert_scalar::<String>(
-        &format!("SELECT attention FROM tasks WHERE id='{inspection_task}'"),
-        "needs_recovery".into(),
-    );
-    first_inspection.assert_scalar::<String>(
-        &format!(
-            "SELECT json_extract(detail_json,'$.workspace_id') FROM recovery_records WHERE attempt_id='{inspection_attempt}'"
-        ),
-        inspection_workspace.clone(),
-    );
-    first_inspection.assert_scalar::<String>(
-        &format!(
-            "SELECT json_extract(detail_json,'$.observed_filesystem.stage') FROM recovery_records WHERE attempt_id='{inspection_attempt}'"
-        ),
-        "repository_identity".into(),
-    );
-    first_inspection.assert_scalar::<String>(
-        &format!(
-            "SELECT json_extract(detail_json,'$.observed_filesystem.expected_repository_identity') FROM recovery_records WHERE attempt_id='{inspection_attempt}'"
-        ),
-        "fixture-identity-after-reservation".into(),
-    );
-    let observed_identity = first_inspection.scalar::<String>(&format!(
-        "SELECT json_extract(detail_json,'$.observed_filesystem.observed_repository_identity') FROM recovery_records WHERE attempt_id='{inspection_attempt}'"
-    ));
-    assert_ne!(observed_identity, "fixture-identity-after-reservation");
-    assert!(workflow::state(&first_inspection.store)
-        .unwrap()
-        .continuation_actions
-        .iter()
-        .any(|action| {
-            matches!(
-                &action.kind,
-                agentpane::domain::ContinuationActionKind::RecoverWorkspaceReservation
-            ) && action.binding["workspace_id"] == inspection_workspace
-        }));
 
     let missing = Fixture::new("workspace-missing-repository-hold").with_synthetic_claude();
     let missing_project = add_project_with_provider(
@@ -17028,27 +17130,11 @@ fn session_recovery_workspace_reservation_reconciles_or_cancels_the_complete_tup
             missing_project
         ],
     );
-    assert!(scheduler(&missing, missing.root.join("artifacts"))
-        .claim_next()
-        .unwrap()
-        .is_none());
-    assert_eq!(
-        workflow::state(&missing.store)
-            .unwrap()
-            .decisions
-            .iter()
-            .find(|decision| decision.subject.task_id.as_deref() == Some(missing_task.as_str()))
-            .unwrap()
-            .reason_code,
-        "scheduler.start_baseline_stale"
+    assert_admission_hold(
+        &missing,
+        &missing_task,
+        "Choose the top folder of a Git project",
     );
-    missing.assert_scalar::<i64>(
-        &format!("SELECT COUNT(*) FROM attempts WHERE task_id='{missing_task}'"),
-        0,
-    );
-    missing.assert_scalar::<i64>("SELECT COUNT(*) FROM claims", 0);
-    missing.assert_scalar::<i64>("SELECT COUNT(*) FROM workspaces", 0);
-    missing.assert_scalar::<i64>("SELECT COUNT(*) FROM recovery_records", 0);
 
     let inspection_error = Fixture::new("workspace-first-inspection-error").with_synthetic_claude();
     let inspection_error_repository = inspection_error.repository("inspect-error");
@@ -17065,17 +17151,48 @@ fn session_recovery_workspace_reservation_reconciles_or_cancels_the_complete_tup
         1,
         roles_for(Provider::Claude),
     );
-    // Admission reads only committed objects, so a corrupt index passes it and
-    // fails the `git status` that post-reservation inspection runs.
+    // The selected branch is the editor branch, so admission checks the live index.
     let index = inspection_error_repository.join(".git/index");
     let original_index = std::fs::read(&index).unwrap();
     std::fs::write(&index, "corrupt index").unwrap();
+    assert_admission_hold(
+        &inspection_error,
+        &inspection_error_task,
+        "Git inventory unavailable. Check the project settings.",
+    );
+    std::fs::write(index, original_index).unwrap();
+
+    workflow::execute_with_runtime(
+        &inspection_error.store,
+        &HumanCommand::MakeReady {
+            operation_id: "queue-after-index-repair".into(),
+            task_id: inspection_error_task.clone(),
+            expected_version: inspection_error.scalar(&format!(
+                "SELECT version FROM tasks WHERE id='{inspection_error_task}'"
+            )),
+            checkout_authorization: None,
+        },
+        Some(&capability_runtime(&inspection_error)),
+    )
+    .unwrap();
     let app = single_agent_application(&inspection_error);
+    // Change the registration only after the attempt, workspace and claim are bound.
+    inspection_error.execute_batch(
+        "CREATE TRIGGER change_registration_after_reservation AFTER INSERT ON audit_events
+         WHEN NEW.event_code='workspace.dispatch_intent'
+         BEGIN
+           UPDATE projects SET repository_identity='fixture-identity-after-reservation'
+           WHERE id=(SELECT t.project_id FROM attempts a JOIN tasks t ON t.id=a.task_id WHERE a.id=NEW.entity_id);
+         END;",
+    );
     let error = scheduler(&inspection_error, app.paths.artifacts.clone())
         .claim_next()
         .unwrap_err()
         .to_string();
-    assert!(error.contains("registered repository inspection failed after reservation"));
+    assert_eq!(
+        error,
+        "The project registration changed after reservation. Verify the project folder in Project settings before retrying."
+    );
     let inspection_error_attempt = inspection_error.scalar::<String>(&format!(
         "SELECT min(id) FROM attempts WHERE task_id='{inspection_error_task}' HAVING count(*)=1"
     ));
@@ -17085,6 +17202,10 @@ fn session_recovery_workspace_reservation_reconciles_or_cancels_the_complete_tup
         &inspection_error_attempt,
     );
     let (claim_id, workspace_id, recovery_id) = &reservation;
+    inspection_error.assert_scalar(
+        &format!("SELECT json_extract(detail_json,'$.reason') FROM recovery_records WHERE id='{recovery_id}'"),
+        error,
+    );
     let support_attempts = || {
         inspection_error.scalar::<String>(&format!(
         "SELECT json_group_array(json_array(a.id,a.task_id,a.status,a.updated_at) ORDER BY a.id)
@@ -17103,13 +17224,44 @@ fn session_recovery_workspace_reservation_reconciles_or_cancels_the_complete_tup
         &format!(
             "SELECT json_extract(detail_json,'$.observed_filesystem.stage') FROM recovery_records WHERE id='{recovery_id}'"
         ),
-        "repository_inspection".into(),
+        "repository_identity".into(),
     );
-    let inspection_failure = inspection_error.scalar::<String>(&format!(
-        "SELECT json_extract(detail_json,'$.observed_filesystem.inspection_error') FROM recovery_records WHERE id='{recovery_id}'"
-    ));
-    assert!(!inspection_failure.is_empty());
-    std::fs::write(index, original_index).unwrap();
+    let identity = workspace::inspect(&inspection_error_repository)
+        .unwrap()
+        .identity;
+    inspection_error.assert_scalar(
+        &format!("SELECT repository_identity FROM projects WHERE id='{inspection_error_project}'"),
+        "fixture-identity-after-reservation".to_owned(),
+    );
+    inspection_error.assert_scalar(
+        &format!("SELECT count(*) FROM recovery_records r JOIN claims c ON c.attempt_id=r.attempt_id
+            JOIN workspaces w ON w.attempt_id=r.attempt_id JOIN tasks t ON t.id=c.task_id
+            JOIN projects p ON p.id=t.project_id WHERE r.id='{recovery_id}'
+            AND p.repository_identity!=c.repository_identity AND w.repository_identity=c.repository_identity
+            AND json_extract(r.detail_json,'$.repository_identity')=c.repository_identity
+            AND json_extract(r.detail_json,'$.observed_filesystem.repository_identity')=c.repository_identity
+            AND json_extract(r.detail_json,'$.observed_filesystem.expected_repository_identity')=c.repository_identity
+            AND json_extract(r.detail_json,'$.observed_filesystem.expected_base_revision')=w.base_revision
+            AND json_extract(r.detail_json,'$.observed_filesystem.observed_base_revision')=w.base_revision
+            AND json_type(r.detail_json,'$.observed_filesystem.worktree_path_exists')='false'"),
+        1_i64,
+    );
+    inspection_error.assert_scalar(
+        &format!("SELECT repository_identity FROM claims WHERE id='{claim_id}'"),
+        identity.clone(),
+    );
+    inspection_error.execute(
+        "UPDATE projects SET repository_identity=?1 WHERE id=?2",
+        params![identity, inspection_error_project],
+    );
+    assert!(workflow::state(&inspection_error.store)
+        .unwrap()
+        .continuation_actions
+        .iter()
+        .any(|action| matches!(
+            &action.kind,
+            agentpane::domain::ContinuationActionKind::RecoverWorkspaceReservation
+        ) && action.binding["workspace_id"] == workspace_id.as_str()));
     let destination = app
         .paths
         .artifacts
@@ -18102,15 +18254,16 @@ fn session_recovery_poison_control_is_dispositioned_before_the_next_attempt_runs
 #[test]
 fn session_recovery_human_gate_and_legacy_normalization_stay_explicit() {
     let gated = Fixture::new("implementation-authorization-gate");
-    seed_attempt(&gated, "awaiting_implementation_authorization");
+    let (project, task, plan) = new_task(&gated, "gated-project", "gated-task");
     gated.execute(
         "INSERT INTO trip_structured_plans(id,attempt_id,plan_hash,plan_json,workflow_id,profile_revision_id,criteria_hash,verification_hash,ownership_hash,conformance_hash,approved_at,created_at)
-         VALUES('gated-plan',?1,'gated-plan-hash','{}',?2,?3,'criteria','verification','ownership','conformance','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')",
-        params!["a", agentpane::trip::WORKFLOW_ID, "synthetic-seeded-config"],
+         SELECT 'gated-plan',?1,'gated-plan-hash','{}',?2,active_config_revision_id,'criteria','verification','ownership','conformance','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z'
+         FROM trip_project_state WHERE project_id=?3",
+        params![plan.attempt_id, agentpane::trip::WORKFLOW_ID, project],
     );
     gated.execute(
         "UPDATE attempts SET phase='awaiting_implementation_authorization',structured_plan_id='gated-plan',plan_hash='gated-plan-hash',plan_approved_at='2026-01-01T00:00:00Z' WHERE id=?1",
-        params!["a"],
+        params![plan.attempt_id],
     );
     let action = workflow::state(&gated.store)
         .unwrap()
@@ -18129,9 +18282,9 @@ fn session_recovery_human_gate_and_legacy_normalization_stay_explicit() {
         &instance_paths(&gated),
         "authorize-current-plan",
         &TripHumanAction::AuthorizeImplementation {
-            task_id: "t".into(),
-            attempt_id: "a".into(),
-            expected_task_version: 1,
+            task_id: task,
+            attempt_id: plan.attempt_id,
+            expected_task_version: 2,
             plan_hash: "gated-plan-hash".into(),
         },
     )
@@ -23989,6 +24142,7 @@ fn stale_recipe_draft_can_be_retired_without_rebinding_its_pins() {
         },
     )
     .unwrap();
+    approve_committed_start(&fixture, &claim_candidate.entity_id, 1);
     fixture.execute(
         "UPDATE tasks SET lifecycle='ready',ready_at='2026-09-25T00:00:00Z' WHERE id=?1",
         [&claim_candidate.entity_id],
@@ -24499,6 +24653,88 @@ fn stale_scheduled_fire_records_skip_without_a_draft() {
     );
     fixture.assert_scalar::<i64>("SELECT COUNT(*) FROM recipe_schedule_fires WHERE outcome='skipped_ineligible' AND reason='project_setup_required'", 1);
     fixture.assert_scalar::<i64>("SELECT COUNT(*) FROM tasks", 0);
+}
+
+#[test]
+fn issued_managers_leave_the_last_session_for_one_competing_worker() -> anyhow::Result<()> {
+    let fixture = Fixture::new("worker-room");
+    fixture.execute_batch(
+        "UPDATE task_capacity SET global_limit=4;
+        UPDATE provider_capacity SET session_limit=4,manager_limit=3 WHERE provider='codex';",
+    );
+    for name in ["one", "two", "three", "four"] {
+        let project = add_project(&fixture, fixture.repository(name), name);
+        create_task(&fixture, &project, name, 1);
+    }
+    seed_supported_capabilities(&fixture);
+    let scheduler = scheduler(&fixture, fixture.root.join("artifacts"));
+    let a = scheduler.claim_next()?.unwrap();
+    let b = scheduler.claim_next()?.unwrap();
+    let c = scheduler.claim_next()?.unwrap();
+    let d = scheduler.claim_next()?.unwrap();
+    for plan in [&a, &b] {
+        authorize_ordinary_implementation(&fixture, plan);
+        fixture
+            .store
+            .role_launch_context(&plan.attempt_id, RoleKind::Manager)?;
+    }
+    let before = workflow::state(&fixture.store)?.capacity;
+    assert_eq!(before["active"], 4);
+    assert_eq!(before["providers"][0]["active"], 2);
+    assert_eq!(before["providers"][0]["managers"], 2);
+    assert!(fixture
+        .store
+        .role_launch_context(&a.attempt_id, RoleKind::Manager)
+        .err()
+        .unwrap()
+        .to_string()
+        .contains("pending Manager launch"));
+    seed_session_for_provider(
+        &fixture,
+        &c.attempt_id,
+        "implementer",
+        "uncertain-worker",
+        "uncertain-session",
+        "recovery_required",
+        Provider::Claude,
+    );
+    assert!(fixture
+        .store
+        .role_launch_context(&d.attempt_id, RoleKind::Manager)
+        .err()
+        .unwrap()
+        .to_string()
+        .contains("last app session place"));
+    let second = Store::open(&fixture.database)?;
+    let barrier = Barrier::new(2);
+    let worker = |store: &Store, plan: &DispatchPlan| {
+        barrier.wait();
+        store.role_launch_context(&plan.attempt_id, RoleKind::Implementer)
+    };
+    let (left, right) = std::thread::scope(|scope| {
+        let left = scope.spawn(|| worker(&second, &a));
+        let right = worker(&fixture.store, &b);
+        (left.join().unwrap(), right)
+    });
+    let refused = match (left, right) {
+        (Ok(_), Err(error)) | (Err(error), Ok(_)) => error,
+        _ => panic!("exactly one worker must reserve the final session"),
+    };
+    assert!(
+        refused.to_string().contains("role capacity is full"),
+        "{refused}"
+    );
+    fixture.execute(
+        "UPDATE provider_capacity SET session_limit=1,manager_limit=0 WHERE provider='codex'",
+        [],
+    );
+    let state = workflow::state(&fixture.store)?;
+    assert_eq!(state.resources["capacity"]["occupied_global"], 4);
+    assert_eq!(state.resources["capacity"]["issued_reservations"], 3);
+    assert_eq!(state.capacity["providers"][0]["active"], 3);
+    assert_eq!(state.capacity["providers"][0]["managers"], 2);
+    assert_eq!(state.capacity["providers"][1]["active"], 1);
+    Ok(())
 }
 
 #[test]
@@ -28510,12 +28746,10 @@ fn m4b_recorded_reserved_admission_counts_one_proven_failure() {
            '2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')",
         [],
     );
-    fixture.execute(
-        "INSERT INTO claims(id,task_id,attempt_id,repository_identity,state,created_at,updated_at)
-         VALUES('m4b-reserved-claim',?1,?2,'fixture-repository','running',
-           '2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')",
-        params![task, plan.attempt_id],
-    );
+    let claim_id: String = fixture.scalar(&format!(
+        "SELECT id FROM claims WHERE task_id='{task}' AND attempt_id='{}' AND state='running'",
+        plan.attempt_id
+    ));
     let mut result: serde_json::Value = serde_json::from_str(&queued_restart_result_json(
         "m4b-reserved-batch",
         "m4b-reserved-session",
@@ -28567,7 +28801,7 @@ fn m4b_recorded_reserved_admission_counts_one_proven_failure() {
         0,
     );
     fixture.assert_scalar::<String>(
-        "SELECT state FROM claims WHERE id='m4b-reserved-claim'",
+        &format!("SELECT state FROM claims WHERE id='{claim_id}'"),
         "running".into(),
     );
     assert!(recovery::reconcile_prior_boot(&fixture.store)
@@ -29250,15 +29484,11 @@ fn t06_checkpoint_switch_fences_old_generation_and_preserves_later_request() {
     let fixture = Fixture::new("t06");
     let (project, task, plan) = new_task(&fixture, "p", "task");
     let connection = fixture.connection();
-    fixture.execute(
-        "UPDATE attempts SET phase='code_review',candidate_hash='candidate' WHERE id=?1",
-        params![plan.attempt_id],
-    );
-    fixture.execute(
-        "INSERT INTO snapshots(id,attempt_id,kind,snapshot_base,manifest_hash,manifest_json,complete,created_at,workspace_id,workspace_hash)
-         VALUES('snap',?1,'candidate',?2,'candidate','{}',1,'2026-01-01T00:00:00Z',?3,'candidate')",
-        params![plan.attempt_id, plan.base_revision, plan.workspace_id],
-    );
+    let candidate = prepare_code_review(&fixture, &plan);
+    let snapshot: String = fixture.scalar(&format!(
+        "SELECT id FROM snapshots WHERE attempt_id='{}' AND kind='candidate' AND manifest_hash='{candidate}'",
+        plan.attempt_id
+    ));
     seed_session(
         &fixture,
         &plan.attempt_id,
@@ -29275,8 +29505,8 @@ fn t06_checkpoint_switch_fences_old_generation_and_preserves_later_request() {
     fixture.execute("UPDATE role_settings SET effective_generation_id='old' WHERE task_id=?1 AND role='code_reviewer' AND revision=1",params![task]);
     fixture.execute(
         "INSERT INTO review_requests(id,attempt_id,review_kind,candidate_hash,role_generation_id,prompt_hash,handoff_hash,delivery_state,created_at,updated_at)
-         VALUES('old-review',?1,'code','candidate','old','prompt','handoff','delivered','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')",
-        params![plan.attempt_id],
+         VALUES('old-review',?1,'code',?2,'old','prompt','handoff','delivered','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')",
+        params![plan.attempt_id, candidate],
     );
     let replacement = RoleOverride {
         provider: Provider::Codex,
@@ -29303,8 +29533,8 @@ fn t06_checkpoint_switch_fences_old_generation_and_preserves_later_request() {
             "code_reviewer",
             "old",
             2,
-            "snap",
-            serde_json::json!({"checkpoint":"snap"}),
+            &snapshot,
+            serde_json::json!({"checkpoint":snapshot}),
             version,
         )
     };
@@ -29393,7 +29623,7 @@ fn t06_checkpoint_switch_fences_old_generation_and_preserves_later_request() {
                 metadata: serde_json::json!({
                     "review_request_id":"old-review",
                     "review_kind":"code",
-                    "candidate_hash":"candidate"
+                    "candidate_hash":candidate
                 }),
             },
         )
@@ -29604,8 +29834,8 @@ fn t06_checkpoint_switch_fences_old_generation_and_preserves_later_request() {
         .contains("review request"));
     fixture.execute(
         "INSERT INTO review_requests(id,attempt_id,review_kind,candidate_hash,role_generation_id,prompt_hash,handoff_hash,delivery_state,session_id,created_at,updated_at)
-         VALUES('stale-validation-review',?1,'code','candidate',?2,'prompt','handoff','finished',?3,'2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')",
-        params![plan.attempt_id, captured.role_generation_id, captured.session_id],
+         VALUES('stale-validation-review',?1,'code',?4,?2,'prompt','handoff','finished',?3,'2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')",
+        params![plan.attempt_id, captured.role_generation_id, captured.session_id, candidate],
     );
     let stale_workflow_review_token = auth::issue_secret();
     assert!(reopened
@@ -29999,7 +30229,15 @@ fn t06_checkpoint_switch_fences_old_generation_and_preserves_later_request() {
     let _ = std::fs::remove_dir_all(manager_paths.socket_dir);
 
     let writer_fixture = Fixture::new("t06-writer").with_synthetic_claude();
-    let (writer_project, writer_task, writer_plan) = new_task(&writer_fixture, "p", "writer");
+    let writer_project = add_project(&writer_fixture, writer_fixture.repository("repo"), "p");
+    // Admission pins the adapter catalog. The role override remains task-specific.
+    let claude_adapter = serde_json::json!({"provider":"claude","kind":"native-agent","capabilities":{"read_only":true,"workspace_write":true,"resume":true,"fresh_session":true}});
+    writer_fixture.execute(
+        "UPDATE trip_config_revisions SET adapters_json=json_set(adapters_json,'$.adapters.claude',json(?1)) WHERE project_id=?2 AND state='activated'",
+        params![claude_adapter.to_string(),writer_project],
+    );
+    let writer_task = create_task(&writer_fixture, &writer_project, "writer", 1);
+    let writer_plan = claim(&writer_fixture, writer_fixture.root.join("artifacts"));
     authorize_ordinary_implementation(&writer_fixture, &writer_plan);
     let writer_connection = writer_fixture.connection();
     seed_session(
@@ -30022,13 +30260,28 @@ fn t06_checkpoint_switch_fences_old_generation_and_preserves_later_request() {
         },
     )
     .unwrap();
-    writer_connection.execute("INSERT INTO snapshots(id,attempt_id,kind,snapshot_base,manifest_hash,manifest_json,complete,created_at,source_role_generation_id,source_settings_revision,workspace_id,workspace_hash) VALUES('partial',?1,'checkpoint',?2,'partial-hash','{}',1,'2026-01-01T00:00:00Z','old-writer',1,?3,'partial-hash')", params![writer_plan.attempt_id,writer_plan.base_revision,writer_plan.workspace_id]).unwrap();
-    // SetRoleSettings intentionally keeps Claude scoped to this task and settings revision.
-    let claude_adapter = serde_json::json!({"provider":"claude","kind":"native-agent","capabilities":{"read_only":true,"workspace_write":true,"resume":true,"fresh_session":true}});
-    writer_connection.execute(
-        "UPDATE trip_config_revisions SET adapters_json=json_set(adapters_json,'$.adapters.claude',json(?1)) WHERE project_id=?2 AND state='activated'",
-        params![claude_adapter.to_string(),writer_project],
-    ).unwrap();
+    let (manifest, hash) = snapshot::capture(
+        &workspace::inspect(&writer_plan.repository_path).unwrap(),
+        &writer_plan.workspace_path,
+        &writer_fixture.root.join("writer-snapshot"),
+    )
+    .unwrap();
+    let manifest_json = serde_json::to_string(&manifest).unwrap();
+    for (id, kind) in [("writer-candidate", "candidate"), ("partial", "checkpoint")] {
+        writer_fixture.execute(
+            "INSERT INTO snapshots(id,attempt_id,kind,snapshot_base,manifest_hash,manifest_json,complete,created_at,source_role_generation_id,source_settings_revision,workspace_id,workspace_hash)
+             VALUES(?1,?2,?3,?4,?5,?6,1,'2026-01-01T00:00:00Z','old-writer',1,?7,?5)",
+            params![
+                id,
+                writer_plan.attempt_id,
+                kind,
+                manifest.snapshot_base,
+                hash,
+                manifest_json,
+                writer_plan.workspace_id
+            ],
+        );
+    }
     seed_supported_capabilities_for(&writer_fixture, Provider::Claude);
     agentpane::trip::activate_task_profile(
         &writer_fixture.store,
@@ -30041,18 +30294,24 @@ fn t06_checkpoint_switch_fences_old_generation_and_preserves_later_request() {
     )
     .unwrap();
     let writer_roles = role_service(&writer_fixture);
-    assert!(writer_roles
-        .request_switch(
-            "wrong-kind",
-            &writer_plan.attempt_id,
-            "implementer",
-            "old-writer",
-            2,
-            "snap",
-            serde_json::json!({"partial":true}),
-            4
-        )
-        .is_err());
+    for (operation, id) in [
+        ("missing-snapshot", "snap"),
+        ("wrong-kind", "writer-candidate"),
+    ] {
+        let error = writer_roles
+            .request_switch(
+                operation,
+                &writer_plan.attempt_id,
+                "implementer",
+                "old-writer",
+                2,
+                id,
+                serde_json::json!({"partial":true}),
+                4,
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("switch checkpoint"), "{error}");
+    }
     let writer_intent = writer_roles
         .request_switch(
             "partial-switch",
@@ -37216,6 +37475,17 @@ fn exercise_trip_rework(case: TripReworkCase) {
     let proof = std::fs::read_to_string(admin.join("agentpane-owner")).unwrap();
     let head = std::fs::metadata(admin.join("HEAD")).unwrap();
     let reference = format!("refs/heads/{branch}");
+    let parent_inventory = || {
+        let raw: String = connection
+            .query_row(
+                "SELECT entries_json FROM cleanup_baselines WHERE attempt_id=?1",
+                [&plan.attempt_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        serde_json::from_str::<std::collections::BTreeMap<String, String>>(&raw).unwrap()
+    };
+    let reviewed = parallel.then(parent_inventory);
     if parallel {
         run(&plan.repository_path, &["pack-refs", "--all", "--prune"]);
         assert!(!repository.common_directory.join(&reference).exists());
@@ -37283,6 +37553,12 @@ fn exercise_trip_rework(case: TripReworkCase) {
     connection
         .execute("UPDATE tasks SET title='task' WHERE id=?1", params![task])
         .unwrap();
+    if parallel {
+        assert_eq!(
+            task_end_record(&fixture, &task).phase,
+            agentpane::domain::EndPhase::Available
+        );
+    }
     let rework = command("rework", true);
     if matches!(case, TripReworkCase::PendingControls) {
         assert_pending_rework_controls(&fixture, &app, &plan, rework);
@@ -37514,6 +37790,27 @@ fn exercise_trip_rework(case: TripReworkCase) {
         )
         .unwrap();
     assert_eq!(finalized, ("completed".into(), true));
+    if let Some(mut before) = reviewed {
+        let mut after = parent_inventory();
+        let head = agentpane::store::json_hash(&admin.join("HEAD")).unwrap();
+        let marker = agentpane::store::json_hash(&admin.join("agentpane-transfer")).unwrap();
+        assert_ne!(before.remove(&head).unwrap(), after.remove(&head).unwrap());
+        assert!(after.remove(&marker).is_some());
+        let log = agentpane::store::json_hash(&admin.join("logs/HEAD")).unwrap();
+        if admin.join("logs/HEAD").exists() {
+            assert_ne!(before.remove(&log), Some(after.remove(&log).unwrap()));
+            let logs = agentpane::store::json_hash(&admin.join("logs")).unwrap();
+            if !before.contains_key(&logs) {
+                assert!(after.remove(&logs).is_some());
+            }
+        }
+        assert_eq!(before, after);
+    }
+    if parallel {
+        let end = task_end_record(&fixture, &task);
+        assert_eq!(end.phase, agentpane::domain::EndPhase::Available);
+        assert_eq!(end.workspace_count, 2);
+    }
     assert_eq!(
         fixture.scalar::<i64>(
             "SELECT (SELECT COUNT(*) FROM rework_intents WHERE state='recovery_required') +
@@ -39480,12 +39777,14 @@ fn codex_trip_implementer_reviews_only_the_exact_structured_command() {
             .resolve(Provider::Codex, &config.executable_version, config.role)
             .unwrap(),
     );
+    let identity = providers::capability_identity(&config).unwrap();
     fixture.execute(
-        "UPDATE sessions SET executable_version=?1,capability_identity_json=?2 WHERE id=?3",
+        "UPDATE sessions SET executable_version=?1,capability_identity_json=?2,capability_key=?4 WHERE id=?3",
         params![
             config.executable_version,
-            serde_json::to_string(&providers::capability_identity(&config).unwrap()).unwrap(),
-            context.session_id
+            serde_json::to_string(&identity).unwrap(),
+            context.session_id,
+            providers::capability_identity_key(&identity).unwrap()
         ],
     );
     let begin = |transport: &str, nonce: &str| {
@@ -44368,6 +44667,85 @@ fn exercise_original_queue_handoff(handoff: OriginalHandoff) {
 }
 
 #[test]
+fn desktop_capacity_binds_version_project_and_replay_without_changing_run_controls() {
+    let (fixture, repository) = single_agent_fixture("capacity-policy");
+    let setup = admitted_single_agent_project(&fixture, &repository);
+    let app = single_agent_application(&fixture);
+    let policy = || workflow::state(&fixture.store).unwrap().capacity;
+    let before = policy();
+    assert_eq!(before["maximum"], 4);
+    assert_eq!(before["global_limit"], 2);
+    assert_eq!(before["projects"][0]["limit"], 2);
+    let save = |operation: &str, version, project_id, limit| {
+        app.execute_human_command(&HumanCommand::SetCapacity {
+            operation_id: operation.into(),
+            expected_version: version,
+            project_id,
+            limit,
+        })
+    };
+    let project = Some(setup.project_id.clone());
+    let global = save("global-limit", 1, None, 1).unwrap();
+    assert_eq!(global.entity_kind, "capacity");
+    assert_eq!(global.entity_id, "global");
+    assert_eq!(global.state, "saved");
+    assert_eq!(global.version, Some(2));
+    assert!(save("global-limit", 1, project.clone(), 1).is_err());
+    assert!(save("stale", 1, project.clone(), 1).is_err());
+    assert!(save("unsupported", 2, None, 5).is_err());
+    let local = save("local-limit", 2, project, 1).unwrap();
+    assert_eq!(local.entity_id, setup.project_id);
+    assert_eq!(local.version, Some(3));
+    assert_eq!(save("global-limit", 1, None, 1).unwrap().version, Some(2));
+    let after = policy();
+    assert_eq!(after["version"], 3);
+    assert_eq!(after["global_limit"], 1);
+    assert_eq!(after["projects"][0]["limit"], 1);
+    assert_eq!(before["providers"], after["providers"]);
+    assert_eq!(save("four", 3, None, 4).unwrap().version, Some(4));
+    let provider = |operation: &str, version, provider, limit, manager_limit| {
+        app.execute_human_command(&HumanCommand::SetProviderCapacity {
+            operation_id: operation.into(),
+            expected_version: version,
+            provider,
+            limit,
+            manager_limit,
+        })
+    };
+    assert!(provider("no-worker", 4, Provider::Codex, 2, 2).is_err());
+    assert!(provider("too-many", 4, Provider::Codex, 5, 1).is_err());
+    let saved = provider("workers", 4, Provider::Codex, 1, 0).unwrap();
+    assert_eq!(saved.entity_kind, "provider_capacity");
+    assert_eq!(saved.entity_id, "codex");
+    assert_eq!(saved.version, Some(5));
+    assert_eq!(saved.state, "saved");
+    assert!(provider("workers", 4, Provider::Claude, 1, 0).is_err());
+    assert!(provider("workers", 4, Provider::Codex, 2, 1).is_err());
+    assert!(save("old-policy", 4, None, 2).is_err());
+    assert_eq!(
+        provider("workers", 4, Provider::Codex, 1, 0)
+            .unwrap()
+            .version,
+        Some(5)
+    );
+    let updated = policy();
+    assert_eq!(updated["version"], 5);
+    assert_eq!(updated["global_limit"], 4);
+    assert_eq!(updated["providers"][0]["provider"], "codex");
+    assert_eq!(updated["providers"][0]["limit"], 1);
+    assert_eq!(updated["providers"][0]["manager_limit"], 0);
+    assert_eq!(updated["providers"][1], before["providers"][1]);
+    assert_eq!(
+        save("project-four", 5, Some(setup.project_id.clone()), 4)
+            .unwrap()
+            .version,
+        Some(6)
+    );
+    assert_eq!(policy()["projects"][0]["limit"], 4);
+    fixture.assert_scalar("SELECT count(*) FROM project_run_controls", 0_i64);
+}
+
+#[test]
 fn taskdeck_parallel_work_requires_explicit_selection_and_distinct_checked_out_paths() {
     let (fixture, repository) = single_agent_fixture("parallel-queue");
     let setup = admitted_single_agent_project(&fixture, &repository);
@@ -44377,19 +44755,23 @@ fn taskdeck_parallel_work_requires_explicit_selection_and_distinct_checked_out_p
             .claim_next()
             .unwrap()
     };
-    let (first, v) = single_agent_task(&fixture, &setup);
-    make_ready(&fixture, &first, v).unwrap();
+    let queue_parallel = || {
+        let (task, v) = single_agent_task(&fixture, &setup);
+        let selected = workflow_command(&fixture, serde_json::json!({
+            "kind":"set_task_workflow","operation_id":uuid::Uuid::new_v4().to_string(),
+            "task_id":task,"expected_version":v,
+            "selection":{"family":"single_agent","workspace_mode":"isolated_worktree","allow_parallel":true,
+            "execution_config_revision_id":setup.config_id,"profile_revision_id":setup.profile_revision_id,"check_ids":[]}
+        })).unwrap();
+        make_ready(&fixture, &task, selected.version.unwrap()).unwrap();
+        task
+    };
+    let first = queue_parallel();
     let existing = claim().unwrap();
     let (other, v) = single_agent_task(&fixture, &setup);
     make_ready(&fixture, &other, v).unwrap();
     assert!(claim().is_none());
-    let (parallel, v) = single_agent_task(&fixture, &setup);
-    let selected=workflow_command(&fixture,serde_json::json!({
-        "kind":"set_task_workflow","operation_id":"opt-in","task_id":parallel,"expected_version":v,
-        "selection":{"family":"single_agent","workspace_mode":"isolated_worktree","allow_parallel":true,
-        "execution_config_revision_id":setup.config_id,"profile_revision_id":setup.profile_revision_id,"check_ids":[]}
-    })).unwrap();
-    make_ready(&fixture, &parallel, selected.version.unwrap()).unwrap();
+    let parallel = queue_parallel();
     let limit = |concurrency_limit| {
         workflow::execute(
             &fixture.store,
@@ -44420,6 +44802,23 @@ fn taskdeck_parallel_work_requires_explicit_selection_and_distinct_checked_out_p
     assert_eq!(owners.as_array().unwrap().len(), 1);
     assert_eq!(owners[0]["task_id"], first);
     assert_eq!(limit(2).detail["run_controls"]["starts"], 0);
+    let app = single_agent_application(&fixture);
+    let project_limit = |expected_version, limit| {
+        app.execute_human_command(&HumanCommand::SetCapacity {
+            operation_id: uuid::Uuid::new_v4().to_string(),
+            expected_version,
+            project_id: Some(setup.project_id.clone()),
+            limit,
+        })
+        .unwrap()
+    };
+    assert_eq!(project_limit(1, 1).version, Some(2));
+    assert!(claim().is_none());
+    let capacity = workflow::state(&fixture.store).unwrap().capacity;
+    assert_eq!(capacity["global_limit"], 2);
+    assert_eq!(capacity["projects"][0]["active"], 1);
+    assert_eq!(capacity["projects"][0]["limit"], 1);
+    assert_eq!(project_limit(2, 2).version, Some(3));
     let additional = claim().unwrap();
     assert_eq!(additional.task_id, parallel);
     assert_ne!(existing.workspace_path, additional.workspace_path);
@@ -44436,6 +44835,26 @@ fn taskdeck_parallel_work_requires_explicit_selection_and_distinct_checked_out_p
             params![additional.attempt_id]
         )
         .is_err());
+    let db = fixture.connection();
+    assert_eq!(
+        db.execute(
+            "UPDATE claims SET state='released' WHERE state='running'",
+            []
+        )
+        .unwrap(),
+        2
+    );
+    assert_eq!(claim().unwrap().task_id, other);
+    let waiting = queue_parallel();
+    assert!(claim().is_none());
+    assert!(db
+        .query_row(
+            "SELECT reason FROM task_place_waits WHERE task_id=?1",
+            [waiting],
+            |row| row.get::<_, String>(0)
+        )
+        .unwrap()
+        .contains("Run alone"));
 }
 
 #[test]
@@ -51902,13 +52321,12 @@ fn single_agent_lesson_requires_the_accepted_authorized_rerun() {
         (true, Some(result_lesson("done")), true),
     ] {
         let (fixture, repository) = single_agent_fixture("lesson-writer");
-        let ready = fixture.root.join("check-ready");
         let setup = admitted_writer_project(
             &fixture,
             &repository,
             serde_json::json!([{
                 "check_key":"done","command_kind":"exact_shell",
-                "shell_command":format!("test -f '{}' && grep -q DONE result.txt", ready.display()),
+                "shell_command":"test -d check-ready && grep -q DONE result.txt",
                 "cwd":".","timeout_seconds":30,"original_text":"Check the completion marker"
             }]),
             Provider::Claude,
@@ -51989,8 +52407,11 @@ fn single_agent_lesson_requires_the_accepted_authorized_rerun() {
         let failed = run("first");
         assert_eq!(failed["passed"], false);
         tick_until(&fixture, &app, "held");
-        std::fs::write(ready, b"ready").unwrap();
+        // An empty directory is visible to the isolated check without changing the candidate files.
+        let ready = context.workspace.join("check-ready");
+        std::fs::create_dir(&ready).unwrap();
         let passed = run("rerun");
+        std::fs::remove_dir(ready).unwrap();
         assert_eq!(passed["passed"], true);
         assert_ne!(failed["check_id"], passed["check_id"]);
         tick_until(&fixture, &app, "single_agent_checks_passed");
@@ -56422,7 +56843,26 @@ args = ["--unicode"]
                 "unverified".into(),
             )
         );
+        let stale_reservation_counts = ordinary_counts();
+        let stale_reservation_error = ordinary
+            .store
+            .reserve_role_invocation(&ordinary_k1_reservation, &ordinary_k1_reservation_launch)
+            .unwrap_err()
+            .to_string();
+        assert!(stale_reservation_error.contains("provider capability is not proven"));
+        assert_eq!(ordinary_counts(), stale_reservation_counts);
+        let released = ordinary
+            .store
+            .release_unconsumed_launch_permits(
+                Some(&ordinary_k1_reservation.permit_id),
+                "K1 proof withdrawn",
+            )
+            .unwrap();
+        assert_eq!(released.len(), 1);
+        let mut expected_counts = k2_counts.clone();
+        expected_counts.8 -= 1;
         let released_counts = ordinary_counts();
+        assert_eq!(released_counts, expected_counts);
         let released_authority = restart_authority();
         let routing_after_release = ordinary_application.coordinator_tick().unwrap();
         assert_eq!(
@@ -56476,7 +56916,7 @@ args = ["--unicode"]
             "SELECT state FROM restart_candidates WHERE session_id='ordinary-k1-manager-session'",
             "skipped".into(),
         );
-        assert_eq!(ordinary_counts(), k2_counts);
+        assert_eq!(ordinary_counts(), released_counts);
         assert!(
             !workflow::state(&ordinary.store)
                 .unwrap()
@@ -56557,14 +56997,13 @@ args = ["--unicode"]
                AND role='manager'",
             1,
         );
-        let stale_reservation_counts = ordinary_counts();
-        let stale_reservation_error = ordinary
+        let stale_proof = ordinary
             .store
-            .reserve_role_invocation(&ordinary_k1_reservation, &ordinary_k1_reservation_launch)
+            .require_supported_capability(&ordinary_k1_reservation_launch)
             .unwrap_err()
             .to_string();
-        assert!(stale_reservation_error.contains("provider capability is not proven"));
-        assert_eq!(ordinary_counts(), stale_reservation_counts);
+        assert!(stale_proof.contains("provider capability is not proven"));
+        assert_eq!(ordinary_counts(), released_counts);
         let pending_activation_error = workflow::execute_with_runtime(
             &ordinary.store,
             &HumanCommand::Control {
@@ -57283,7 +57722,16 @@ fn mb14_stale_exit_cannot_mutate_reserved_or_running_replacement_generation() {
 }
 
 /// Tables read directly or through helper decisions by `workflow::state`.
-const STATE_PROJECTED_TABLES: [&str; 114] = [
+const STATE_PROJECTED_TABLES: [&str; 122] = [
+    "project_starting_branches",
+    "task_starting_branches",
+    "task_workspace_plans",
+    "workspace_setup_runs",
+    "task_branch_owners",
+    // The draft and its proof also determine whether a pending round can retry.
+    "local_review_rounds",
+    "delivery_workspaces",
+    "cleanup_baselines",
     "chat_settings",
     "chats",
     "ideas",
@@ -57400,7 +57848,8 @@ const STATE_PROJECTED_TABLES: [&str; 114] = [
     "workspaces",
 ];
 
-const STATE_UNPROJECTED_TABLES: [&str; 23] = [
+// No per-row cursor trigger. Some commands explicitly advance the revision instead.
+const STATE_UNPROJECTED_TABLES: [&str; 30] = [
     "chat_members",
     "chat_output",
     "check_processes",
@@ -57419,6 +57868,19 @@ const STATE_UNPROJECTED_TABLES: [&str; 23] = [
     "lesson_withdrawals",
     "memory_operations",
     "operation_receipts",
+    // Destination selection advances the cursor in the same transaction.
+    "delivery_repositories",
+    // Capacity policy saves advance the shared cursor once in the command transaction.
+    "task_capacity",
+    "project_capacity",
+    "provider_capacity",
+    // Immutable recipe input is copied into task_starting_branches on use.
+    "recipe_starting_branches",
+    // Restore-only evidence changes with the recovery hold and release transactions.
+    "restored_parked_claims",
+    // cleanup::status advances the cursor, including before a partial removal
+    // updates remaining_count in the same transaction.
+    "workspace_cleanup",
     "reviews",
     // Result and publication transactions advance the cursor. Documents are read separately.
     "task_report_documents",
@@ -57457,6 +57919,8 @@ const KNOWLEDGE_CURSOR_TABLES: [(&str, &str, bool, bool); 7] = [
 
 fn state_untracked_columns(table: &str) -> &'static [&'static str] {
     match table {
+        // Only the on-demand inventory comparison reads the per-path hashes.
+        "cleanup_baselines" => &["entries_json"],
         "chats" => &[
             "used_bytes",
             "frame_count",
@@ -57517,10 +57981,12 @@ fn state_revision_triggers_cover_exactly_the_projection_tables() {
     connection
         .execute_batch("PRAGMA foreign_keys=OFF; PRAGMA ignore_check_constraints=ON;")
         .unwrap();
-    // The synthetic marker rows below are not real workspaces. The parallel
-    // reservation and rework tests exercise these guards on real claims.
+    // Synthetic claims use a non-null parking marker without a real generation.
+    // Keep place_revision active but prevent validation and automatic marker clearing.
     connection
         .execute_batch("DROP TRIGGER separate_workspace_admission; DROP TRIGGER preserve_workspace_reservation;
+            DROP TRIGGER claims_task_admission; DROP TRIGGER park_verified_generation;
+            DROP TRIGGER clear_task_parking;
             DROP TRIGGER sessions_first_use_insert; DROP TRIGGER sessions_first_use_immutable;")
         .unwrap();
     // Guidance's submitted form is write-once (exercised in t07); this disposable
@@ -57709,6 +58175,22 @@ fn state_revision_triggers_cover_exactly_the_projection_tables() {
     }
 
     let checked = fixture.connection();
+    let before = committed_state_revision(&checked);
+    let invalid = checked
+        .execute(
+            "UPDATE task_capacity SET global_limit=0 WHERE singleton=1",
+            [],
+        )
+        .unwrap_err();
+    assert_eq!(
+        invalid.sqlite_error_code(),
+        Some(rusqlite::ErrorCode::ConstraintViolation)
+    );
+    assert_eq!(committed_state_revision(&checked), before);
+    fixture.assert_scalar(
+        "SELECT global_limit FROM task_capacity WHERE singleton=1",
+        2_i64,
+    );
     checked
         .execute("UPDATE state_revision SET revision=?1", [i64::MAX])
         .unwrap();
@@ -58145,9 +58627,7 @@ fn commit_all(repository: &std::path::Path, message: &str) {
         repository,
         &[
             "-c",
-            "user.name=Fixture",
-            "-c",
-            "user.email=fixture@example.invalid",
+            "user.useConfigOnly=true",
             "-c",
             "commit.gpgsign=false",
             "-c",
@@ -64731,7 +65211,7 @@ fn guidance_preview_preserves_authority_and_approval_rechecks_the_displayed_cont
     // With the reviewed bytes committed at the workspace's base, the diff
     // compares exactly those pinned bytes with the content shown.
     std::fs::write(workspace.join("README.md"), "# Project\n").unwrap();
-    run(&workspace, &["init", "-q"]);
+    init_fixture_repository(&workspace);
     commit_all(&workspace, "Pinned guidance");
     let base = output(&workspace, &["rev-parse", "HEAD"]).trim().to_owned();
     fixture.execute(
@@ -67894,12 +68374,7 @@ fn normal_final_request_changes(
 fn normal_final_request_changes_opens_the_same_receipt_through_both_consumers() {
     let coordinated = normal_final_repair_fixture("normal-final-coordinator", 1);
     let paths = instance_paths(&coordinated);
-    let app = Application::new(
-        paths.clone(),
-        coordinated.store.clone(),
-        std::env::current_exe().unwrap(),
-    )
-    .unwrap();
+    let app = synthetic_coordinator(&coordinated);
     let applied = app.coordinator_tick().unwrap();
     assert_eq!(applied["action"], "review_applied", "{applied}");
     assert_eq!(applied["verdict"], "request_changes");
@@ -68706,8 +69181,9 @@ fn final_repair_gate_precedes_the_reviewer_safe_boundary_refresh() {
     let fixture = Fixture::new("final-repair-gate-before-profile-refresh");
     let (_, task, plan) = new_task(&fixture, "repair-refresh", "repair-refresh-task");
     let attempt = plan.attempt_id.clone();
+    prepare_code_review(&fixture, &plan);
     fixture.execute(
-        "UPDATE attempts SET phase='code_review',candidate_hash='candidate',final_repair_round=1 WHERE id=?1",
+        "UPDATE attempts SET final_repair_round=1 WHERE id=?1",
         params![attempt],
     );
     seed_session(
@@ -68959,6 +69435,17 @@ fn terminal_replan_fixture_with(
     (fixture, paths, plan, task, candidate_hash)
 }
 
+fn prepare_code_review(fixture: &Fixture, plan: &DispatchPlan) -> String {
+    authorize_ordinary_implementation(fixture, plan);
+    std::fs::write(plan.workspace_path.join("review.txt"), "Review this change").unwrap();
+    let candidate = capture_review_candidate(fixture, &instance_paths(fixture), plan);
+    fixture.execute(
+        "UPDATE attempts SET phase='code_review' WHERE id=?1",
+        [&plan.attempt_id],
+    );
+    candidate
+}
+
 fn capture_review_candidate(
     fixture: &Fixture,
     paths: &InstancePaths,
@@ -69160,6 +69647,198 @@ fn starting_branch_ref_drift_and_task_branch_collision_do_not_take_a_claim() -> 
 }
 
 #[test]
+fn cleanup_review_tracks_edited_files_and_holds_replaced_worktrees() -> anyhow::Result<()> {
+    use agentpane::workspace::cleanup::review;
+    use std::fs;
+
+    let (fixture, repo) = task_access_fixture("cleanup-review");
+    let paths = instance_paths(&fixture);
+    fs::create_dir(repo.join("files"))?;
+    for index in 0..2049 {
+        fs::write(repo.join(format!("files/{index}")), b"x")?;
+    }
+    fs::write(repo.join(".gitignore"), b"out/\n")?;
+    run(&repo, &["add", ".gitignore"]);
+    commit_workspace_input(&repo, "files", "Prepare workspace review files");
+    let setup = admitted_single_agent_project(&fixture, &repo);
+    let (task, version) = single_agent_task(&fixture, &setup);
+    make_ready(&fixture, &task, version)?;
+    let plan = scheduler(&fixture, paths.artifacts.clone())
+        .claim_next()?
+        .expect("the isolated task starts");
+    let root = &plan.workspace_path;
+    let inspect = |prior| review(&fixture.store, &paths, &plan.attempt_id, prior);
+    let initial = inspect(None)?;
+    assert_eq!((initial.known_files, initial.known_bytes), (2051, 2059));
+    assert_eq!((initial.extra_files, initial.extra_bytes), (0, 0));
+    assert!(!initial.requires_review);
+
+    fs::write(root.join("replacement"), b"edited")?;
+    fs::rename(root.join("replacement"), root.join("files/2048"))?;
+    let edited = inspect(Some(&initial))?;
+    assert_eq!((edited.known_files, edited.known_bytes), (2051, 2064));
+    assert_eq!(edited.extra_files, 0);
+    assert!(edited.requires_review);
+    assert!(!inspect(Some(&edited))?.requires_review);
+    fs::write(root.join("files/2048"), b"second")?;
+    let same_size = inspect(Some(&edited))?;
+    assert_eq!(same_size.known_bytes, edited.known_bytes);
+    assert!(same_size.requires_review);
+    fs::create_dir_all(root.join("out/nested"))?;
+    let ignored = root.join("out/nested/.build");
+    fs::write(&ignored, b"output")?;
+    let extras = inspect(Some(&same_size))?;
+    assert_eq!((extras.extra_files, extras.extra_bytes), (1, 6));
+    assert_eq!(extras.extra_directories, 2);
+    assert_eq!(extras.known_bytes, edited.known_bytes);
+    assert!(extras.requires_review);
+
+    let held = || {
+        let error = inspect(None).unwrap_err();
+        assert!(error.to_string().contains("ownership"), "{error:#}");
+    };
+    let parent = root.parent().unwrap();
+    let saved_parent = paths.artifacts.join("saved-parent");
+    fs::rename(parent, &saved_parent)?;
+    fs::create_dir(parent)?;
+    let moved = saved_parent.join(&plan.attempt_id);
+    fs::rename(&moved, root)?;
+    held();
+    fs::rename(root, &moved)?;
+    fs::rename(parent, paths.artifacts.join("other-parent"))?;
+    fs::rename(saved_parent, parent)?;
+    let admin = PathBuf::from(output(root, &["rev-parse", "--absolute-git-dir"]).trim());
+    let marker = admin.join("agentpane-owner");
+    fs::rename(&marker, admin.join("saved-owner"))?;
+    held();
+    fs::rename(admin.join("saved-owner"), marker)?;
+    let backlink = admin.join("gitdir");
+    fs::rename(&backlink, admin.join("saved-link"))?;
+    fs::copy(admin.join("saved-link"), &backlink)?;
+    held();
+    fs::rename(admin.join("saved-link"), backlink)?;
+    inspect(None)?;
+    let saved = parent.join("saved");
+    fs::rename(root, &saved)?;
+    fs::create_dir(root)?;
+    fs::rename(saved.join(".git"), root.join(".git"))?;
+    held();
+    assert_eq!(fs::read(saved.join("files/2048"))?, b"second");
+    assert_eq!(fs::read(repo.join("files/2048"))?, b"x");
+    Ok(())
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+fn cleanup_ended_copy_rechecks_extras_and_reconciles_restore() -> anyhow::Result<()> {
+    use agentpane::domain::EndChoice;
+    use agentpane::workspace::cleanup::{preview, Query};
+    use std::fs;
+
+    let (mut fixture, repository) = task_access_fixture("cleanup-ended");
+    let setup = admitted_single_agent_project(&fixture, &repository);
+    let app = single_agent_application(&fixture);
+    let (task, version) = single_agent_task(&fixture, &setup);
+    make_ready(&fixture, &task, version)?;
+    let plan = app.scheduler.claim_next()?.unwrap();
+    let root = &plan.workspace_path;
+    let admin = PathBuf::from(output(root, &["rev-parse", "--absolute-git-dir"]).trim());
+    let branch = workspace::inspect(root)?.branch.unwrap();
+    let original = workspace::head(&repository)?;
+    let extra = root.join(".user-copy");
+    fs::write(&extra, "private example")?;
+    let end = task_end_record(&fixture, &task);
+    let review = |version| {
+        preview(
+            &app,
+            Query {
+                task_id: task.clone(),
+                expected_version: version,
+            },
+        )
+    };
+    assert_eq!(review(end.version)?["actions"], serde_json::json!([]));
+    app.execute_human_command(&HumanCommand::EndTask {
+        operation_id: "end-copy".into(),
+        task_id: task.clone(),
+        expected_version: end.version,
+        review_key: end.review_key,
+        choice: EndChoice::Keep,
+    })?;
+    assert_eq!(app.coordinator_tick()?["action"], "task.ended");
+    let ended = task_end_record(&fixture, &task);
+    let version = ended.version;
+    let first = review(version)?;
+    assert_eq!(first["actions"], serde_json::json!(["delete"]), "{first}");
+    assert!(first["workspaces"][0]["unexpected"]
+        .as_array()
+        .unwrap()
+        .contains(&serde_json::json!(".user-copy")));
+    assert!(!first.to_string().contains("private example"));
+    let command = |id: &str, view: &serde_json::Value| HumanCommand::CleanupWorkspace {
+        operation_id: id.into(),
+        task_id: task.clone(),
+        expected_version: version,
+        action: "delete".into(),
+        review_key: view["review_key"].as_str().unwrap().into(),
+    };
+    fs::write(&extra, "changed example")?;
+    let stale = command("stale-copy", &first);
+    assert_eq!(app.execute_human_command(&stale)?.state, "cleanup_held");
+    let open = fs::File::open(&extra)?;
+    assert!(review(version)?["review_key"].is_null());
+    drop(open);
+    let current = review(version)?;
+    assert_ne!(current["review_key"], first["review_key"]);
+    let paths = app.paths.clone();
+    let backup = m4a_backup_path(&database::backup(&paths, None)?);
+    let remove = command("remove-copy", &current);
+    let result = app.execute_human_command(&remove)?;
+    assert_eq!(result.state, "workspace_cleaned");
+    assert_eq!(result.version, Some(version + 1));
+    assert_eq!(app.execute_human_command(&remove)?.version, result.version);
+    assert_eq!(app.execute_human_command(&stale)?.state, "cleanup_held");
+    assert!(!root.try_exists()? && !admin.try_exists()?);
+    assert_eq!(workspace::head(&repository)?, original);
+    assert_eq!(
+        output(&repository, &["rev-parse", &branch]).trim(),
+        original
+    );
+    drop(app);
+    let offline = fixture.root.join("offline-project");
+    fs::rename(&repository, &offline)?;
+    let reopened = single_agent_application(&fixture);
+    assert_eq!(
+        reopened.execute_human_command(&remove)?.version,
+        result.version
+    );
+    drop(reopened);
+    fs::rename(&offline, &repository)?;
+    fixture.store = Store::open(&fixture.root.join("state.sqlite3"))?;
+    database::restore(&paths, &backup)?;
+    fs::create_dir(root)?;
+    fs::write(&extra, "unrelated")?;
+    assert!(database::release_hold(&paths).is_err());
+    assert_eq!(fs::read_to_string(&extra)?, "unrelated");
+    fs::rename(root, fixture.root.join("unrelated"))?;
+    database::release_hold(&paths)?;
+    database::restore(&paths, &backup)?;
+    database::release_hold(&paths)?;
+    let restored = Store::open(&paths.database)?;
+    let state = workflow::state(&restored)?;
+    assert_eq!(state.workspace_cleanup[0]["remaining_count"], 0);
+    let restored_end = state
+        .task_end
+        .iter()
+        .find(|row| row.task_id == task)
+        .unwrap();
+    assert_eq!(restored_end.phase, agentpane::domain::EndPhase::Ended);
+    assert_eq!(restored_end.end_id, ended.end_id);
+    assert_eq!(Some(restored_end.version), result.version);
+    Ok(())
+}
+
+#[test]
 fn starting_branch_defaults_and_overrides_leave_the_editor_untouched() -> anyhow::Result<()> {
     for override_branch in [false, true] {
         let (fixture, repo) = task_access_fixture("local-start");
@@ -69340,6 +70019,7 @@ fn starting_branch_review_binds_guidance_without_switching_the_project() -> anyh
     let review = workspace::preview_setup(
         &fixture.store,
         workspace::SetupRequest {
+            edits: vec![],
             task_id: task.clone(),
             expected_version: 1,
             starting_branch: Some("release/2.0".into()),
@@ -69350,6 +70030,7 @@ fn starting_branch_review_binds_guidance_without_switching_the_project() -> anyh
     assert_eq!(review["eligible"], true, "{review}");
     assert_eq!(review["branch"], "release/2.0");
     let approval = |name: &str| HumanCommand::ApproveWorkspaceSetup {
+        edits: vec![],
         allow_commit_hooks: false,
         operation_id: format!("review-{name}"),
         task_id: task.clone(),
@@ -70119,6 +70800,19 @@ fn progression_grants_and_exhaustion_survive_replan_and_restart() {
                 .reserve_request(attempt, "plan", "sixth", serde_json::json!({}))
                 .unwrap_err();
             assert!(error.to_string().contains("review budget exhausted"));
+            // Resume the approved fifth plan without granting a sixth delivery.
+            fixture.execute(
+                "UPDATE role_generations SET status='exited' WHERE id='g-plan'",
+                [],
+            );
+            fixture.execute(
+                "UPDATE attempts SET status='running' WHERE id=?1 AND status='needs_input'",
+                [attempt],
+            );
+            fixture.execute(
+                "UPDATE tasks SET attention='none' WHERE id=?1 AND attention='needs_review_budget'",
+                [&plan.task_id],
+            );
         });
     let app = Application::new(
         paths.clone(),
@@ -70204,10 +70898,7 @@ fn progression_until_approved_counts_reservations_and_keeps_missing_verdict_char
         std::env::current_exe().unwrap(),
     )
     .unwrap();
-    fixture.execute(
-        "UPDATE attempts SET phase='code_review',candidate_hash='candidate' WHERE id=?1",
-        params![plan.attempt_id],
-    );
+    prepare_code_review(&fixture, &plan);
     let view = progression_view(&fixture.store, &task);
     let until = progression_command(
         &view,
@@ -73678,10 +74369,7 @@ fn an_exited_unanswered_reviewer_gets_recovery_without_another_provider_call() {
     for missing_native in [false, true] {
         let fixture = Fixture::new("unanswered-review");
         let (_, _, plan) = new_task(&fixture, "unanswered-review", "unanswered-review-task");
-        fixture.execute(
-            "UPDATE attempts SET phase='code_review',candidate_hash='candidate' WHERE id=?1",
-            params![plan.attempt_id],
-        );
+        prepare_code_review(&fixture, &plan);
         let mut paths = instance_paths(&fixture);
         paths.role_socket = fixture.root.join("role.sock");
         let app = Application::new_with_synthetic_dispatch_for_tests(
@@ -73702,6 +74390,14 @@ fn an_exited_unanswered_reviewer_gets_recovery_without_another_provider_call() {
             .unwrap();
         let launched = app.dispatch_reserved_review(&request).unwrap();
         let session = launched.session_id;
+        let sessions = || {
+            fixture.scalar::<String>(&format!(
+                "SELECT json_group_array(s.id ORDER BY s.id) FROM sessions s
+             JOIN role_generations g ON g.id=s.role_generation_id WHERE g.attempt_id='{}'",
+                plan.attempt_id
+            ))
+        };
+        let before_recovery = sessions();
         fixture.execute("UPDATE sessions SET status='exited',launch_state='finished',native_session_id=?1,exit_json='{\"process_group_quiescent\":true}' WHERE id=?2",params![if missing_native {None} else {Some("known-native")},session]);
         fixture.execute(
             "UPDATE role_generations SET status='exited' WHERE id=?1",
@@ -73765,7 +74461,7 @@ fn an_exited_unanswered_reviewer_gets_recovery_without_another_provider_call() {
             app.coordinator_tick().unwrap();
         }
         fixture.assert_scalar::<i64>("SELECT COUNT(*) FROM review_requests", 1);
-        fixture.assert_scalar::<i64>(&format!("SELECT COUNT(*) FROM sessions s JOIN role_generations g ON g.id=s.role_generation_id WHERE g.attempt_id='{}'", plan.attempt_id), 1);
+        assert_eq!(sessions(), before_recovery);
         fixture.assert_scalar::<i64>(
             "SELECT spent FROM review_budgets WHERE review_kind='code'",
             1,
@@ -73854,16 +74550,17 @@ fn completed_review_late_exit_settles_only_its_exact_recovery() {
 
 #[test]
 fn workspace_recovery_preserves_prepare_and_automatic_dispatch_intent() {
-    for (family, prepare, recovery, legacy) in [
-        ("trip", true, false, false),
-        ("trip", true, true, false),
-        ("single_agent", true, false, false),
-        ("single_agent", true, true, false),
-        ("single_agent", false, false, false),
-        ("single_agent", false, true, false),
-        ("single_agent", false, false, true),
+    for (family, prepare, recovery, legacy, lost) in [
+        ("trip", true, false, false, false),
+        ("trip", true, true, false, false),
+        ("single_agent", true, false, false, false),
+        ("single_agent", true, true, false, false),
+        ("single_agent", true, true, false, true),
+        ("single_agent", false, false, false, false),
+        ("single_agent", false, true, false, false),
+        ("single_agent", false, false, true, false),
     ] {
-        let label = format!("recovered-intent-{family}-{prepare}-{recovery}-{legacy}");
+        let label = format!("recovered-intent-{family}-{prepare}-{recovery}-{legacy}-{lost}");
         let (fixture, project, task, version) = if family == "single_agent" {
             let (fixture, repository) = single_agent_fixture(&label);
             let setup = admitted_single_agent_project(&fixture, &repository);
@@ -73894,28 +74591,69 @@ fn workspace_recovery_preserves_prepare_and_automatic_dispatch_intent() {
             )
             .unwrap();
         }
-        let plan = claim(&fixture, fixture.root.join("artifacts"));
-        assert_eq!(plan.task_id, task);
+        let (attempt_id, workspace_id, workspace_path) = if family == "single_agent"
+            && recovery
+            && !lost
+        {
+            seed_supported_capabilities(&fixture);
+            fixture.execute_batch(
+                "CREATE TRIGGER interrupt_first_creation AFTER INSERT ON audit_events
+                 WHEN NEW.event_code='workspace.dispatch_intent'
+                 BEGIN UPDATE projects SET repository_identity='interrupted-registration'
+                 WHERE id=(SELECT t.project_id FROM attempts a JOIN tasks t ON t.id=a.task_id WHERE a.id=NEW.entity_id);
+                 END;",
+            );
+            let error = scheduler(&fixture, fixture.root.join("artifacts"))
+                .claim_next()
+                .unwrap_err();
+            assert!(
+                error.to_string().contains("project registration changed"),
+                "{error}"
+            );
+            fixture.execute_batch("DROP TRIGGER interrupt_first_creation");
+            let (attempt, workspace, path, identity): (String, String, String, String) = fixture
+                .connection()
+                .query_row(
+                    "SELECT c.attempt_id,w.id,w.path,c.repository_identity FROM claims c
+                     JOIN workspaces w ON w.attempt_id=c.attempt_id
+                     JOIN task_branch_owners o ON o.workspace_id=w.id AND o.state='reserved'
+                     WHERE c.task_id=?1 AND c.state='unknown' AND w.state='recovery_required'
+                       AND NOT EXISTS(SELECT 1 FROM delivery_workspaces WHERE workspace_id=w.id)",
+                    [&task],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .unwrap();
+            fixture.execute(
+                "UPDATE projects SET repository_identity=?1 WHERE id=?2",
+                params![identity, project],
+            );
+            assert!(!PathBuf::from(&path).try_exists().unwrap());
+            (attempt, workspace, PathBuf::from(path))
+        } else {
+            let plan = claim(&fixture, fixture.root.join("artifacts"));
+            assert_eq!(plan.task_id, task);
+            if lost {
+                run(
+                    &plan.repository_path,
+                    &[
+                        "worktree",
+                        "remove",
+                        "--force",
+                        plan.workspace_path.to_str().unwrap(),
+                    ],
+                );
+                assert!(!plan.workspace_path.exists());
+            }
+            rewind_workspace_publication(&fixture, &plan, recovery);
+            (plan.attempt_id, plan.workspace_id, plan.workspace_path)
+        };
         fixture.assert_scalar(
-            &format!("SELECT json_extract(detail_json,'$.intent') FROM audit_events WHERE event_code='workspace.dispatch_intent' AND entity_id='{}'", plan.attempt_id),
+            &format!("SELECT json_extract(detail_json,'$.intent') FROM audit_events WHERE event_code='workspace.dispatch_intent' AND entity_id='{attempt_id}'"),
             if prepare { "prepare_only" } else { "automatic" }.to_owned(),
         );
         if legacy {
-            fixture.execute("DELETE FROM audit_events WHERE event_code='workspace.dispatch_intent' AND entity_id=?1", params![plan.attempt_id]);
+            fixture.execute("DELETE FROM audit_events WHERE event_code='workspace.dispatch_intent' AND entity_id=?1", params![attempt_id]);
         }
-        if family == "single_agent" && prepare && recovery {
-            run(
-                &plan.repository_path,
-                &[
-                    "worktree",
-                    "remove",
-                    "--force",
-                    plan.workspace_path.to_str().unwrap(),
-                ],
-            );
-            assert!(!plan.workspace_path.exists());
-        }
-        rewind_workspace_publication(&fixture, &plan, recovery);
         let sessions: i64 = fixture.scalar("SELECT COUNT(*) FROM sessions");
         if recovery {
             let app = if family == "single_agent" {
@@ -73932,34 +74670,53 @@ fn workspace_recovery_preserves_prepare_and_automatic_dispatch_intent() {
             let command = HumanCommand::RetryWorkspaceReservation {
                 operation_id: "retry-prepared-workspace".into(),
                 task_id: task.clone(),
-                attempt_id: plan.attempt_id.clone(),
-                workspace_id: plan.workspace_id.clone(),
+                attempt_id: attempt_id.clone(),
+                workspace_id,
                 expected_version: fixture
                     .scalar(&format!("SELECT version FROM tasks WHERE id='{task}'")),
             };
             let result = app.execute_human_command(&command).unwrap();
             assert_eq!(
-                result.state, "workspace_reservation_recovered",
+                result.state,
+                if lost {
+                    "workspace_recovery_required"
+                } else {
+                    "workspace_reservation_recovered"
+                },
                 "{label}: {result:?}"
             );
+            if lost {
+                assert!(result.detail["reason"]
+                    .as_str()
+                    .unwrap()
+                    .contains("registered task copy is missing"));
+            }
             assert_eq!(
                 serde_json::to_value(app.execute_human_command(&command).unwrap()).unwrap(),
                 serde_json::to_value(result).unwrap()
             );
+            if lost {
+                assert!(!workspace_path.try_exists().unwrap());
+                fixture.assert_scalar("SELECT COUNT(*) FROM sessions", sessions);
+                fixture.assert_scalar(&format!("SELECT COUNT(*) FROM claims c JOIN workspaces w ON w.attempt_id=c.attempt_id
+                    JOIN delivery_workspaces d ON d.workspace_id=w.id WHERE c.attempt_id='{attempt_id}'
+                    AND c.state='unknown' AND w.state='recovery_required'"), 1_i64);
+                continue;
+            }
         } else {
             let restarted = Store::open(&fixture.database).unwrap();
             assert_eq!(
                 Scheduler::new(restarted, fixture.root.join("artifacts"))
                     .reconcile_unknown()
                     .unwrap(),
-                vec![plan.attempt_id.clone()],
+                vec![attempt_id.clone()],
                 "{label}"
             );
         }
         let held = prepare || legacy;
-        assert!(plan.workspace_path.join("fixture.txt").is_file(), "{label}");
+        assert!(workspace_path.join("fixture.txt").is_file(), "{label}");
         fixture.assert_scalar(
-            &format!("SELECT a.status||':'||t.attention||':'||w.state||':'||c.state FROM attempts a JOIN tasks t ON t.id=a.task_id JOIN workspaces w ON w.attempt_id=a.id JOIN claims c ON c.attempt_id=a.id WHERE a.id='{}'", plan.attempt_id),
+            &format!("SELECT a.status||':'||t.attention||':'||w.state||':'||c.state FROM attempts a JOIN tasks t ON t.id=a.task_id JOIN workspaces w ON w.attempt_id=a.id JOIN claims c ON c.attempt_id=a.id WHERE a.id='{attempt_id}'"),
             if held { "held:paused:ready:running" } else { "running:none:ready:running" }.to_owned(),
         );
         fixture.assert_scalar(
@@ -73968,10 +74725,7 @@ fn workspace_recovery_preserves_prepare_and_automatic_dispatch_intent() {
         );
         fixture.assert_scalar("SELECT COUNT(*) FROM sessions", sessions);
         fixture.assert_scalar(
-            &format!(
-                "SELECT COUNT(*) FROM role_generations WHERE attempt_id='{}'",
-                plan.attempt_id
-            ),
+            &format!("SELECT COUNT(*) FROM role_generations WHERE attempt_id='{attempt_id}'"),
             0_i64,
         );
         if held {
@@ -75572,6 +76326,41 @@ fn prepare_single_agent_survives_session_capacity_wait_without_another_command()
     let scheduler = scheduler(&fixture, fixture.root.join("artifacts"));
     let active = scheduler.claim_next().unwrap().unwrap();
     assert_eq!(active.task_id, active_task);
+    workflow::execute(
+        &fixture.store,
+        &HumanCommand::Control {
+            operation_id: "prepare-single-agent-waiting-capacity".into(),
+            task_id: waiting_task.clone(),
+            expected_version: version,
+            action: "run_next".into(),
+            payload: serde_json::json!({}),
+        },
+    )
+    .unwrap();
+    let manager = fixture
+        .store
+        .role_launch_context(&active.attempt_id, RoleKind::Manager)
+        .unwrap();
+    assert!(scheduler.claim_next().unwrap().is_none());
+    let state = workflow::state(&fixture.store).unwrap();
+    let decision = state
+        .decisions
+        .iter()
+        .find(|d| d.subject.task_id.as_ref() == Some(&waiting_task))
+        .unwrap();
+    assert_eq!(
+        decision
+            .primary_blocker
+            .as_ref()
+            .unwrap()
+            .message
+            .as_deref(),
+        Some("The last codex session place is reserved for a workflow worker.")
+    );
+    fixture
+        .store
+        .release_unconsumed_launch_permits(Some(&manager.permit_id), "test preparation ended")
+        .unwrap();
     for (role, generation, session) in [
         ("implementer", "occupied-writer", "occupied-writer-session"),
         ("explorer", "occupied-explorer", "occupied-explorer-session"),
@@ -75585,17 +76374,6 @@ fn prepare_single_agent_survives_session_capacity_wait_without_another_command()
             "running",
         );
     }
-    workflow::execute(
-        &fixture.store,
-        &HumanCommand::Control {
-            operation_id: "prepare-single-agent-waiting-capacity".into(),
-            task_id: waiting_task.clone(),
-            expected_version: version,
-            action: "run_next".into(),
-            payload: serde_json::json!({}),
-        },
-    )
-    .unwrap();
     assert!(scheduler.claim_next().unwrap().is_none());
     let state = workflow::state(&fixture.store).unwrap();
     assert!(state.decisions.iter().any(|decision| {
@@ -77359,6 +78137,12 @@ fn task_knowledge_admission_rejects_stale_preview_and_rolls_back_attempt_claim_a
 
 #[test]
 fn progression_fresh_plan_freezes_reconfirmed_knowledge_before_linking_parent() {
+    for manual in [false, true] {
+        exercise_fresh_plan_return(manual);
+    }
+}
+
+fn exercise_fresh_plan_return(manual: bool) {
     let fixture = Fixture::new("progression-fresh-knowledge");
     let project = add_project(&fixture, fixture.repository("repo"), "knowledge");
     let task = create_task(&fixture, &project, "fresh-task", 1);
@@ -77385,6 +78169,31 @@ fn progression_fresh_plan_freezes_reconfirmed_knowledge_before_linking_parent() 
     let fresh = progression_command(&view, "fresh", "fresh_plan", "planning", 0, None, false);
     workflow::execute(&fixture.store, &fresh).unwrap();
 
+    let returned = |lifecycle: &str| {
+        let state = workflow::state(&fixture.store).unwrap();
+        let row = state.tasks.iter().find(|row| row.id == task).unwrap();
+        assert_eq!(row.lifecycle, lifecycle);
+        assert!(row.active_attempt.is_none());
+        let plan = state
+            .workspace_plans
+            .iter()
+            .find(|p| p.task_id == task)
+            .unwrap();
+        assert_eq!(
+            plan.fresh_plan_parent.as_deref(),
+            Some(parent.attempt_id.as_str())
+        );
+        assert_eq!(plan.reserved_base.as_ref(), Some(&parent.base_revision));
+        assert_eq!(plan.task_head, plan.reserved_base);
+        assert!(
+            !plan.needs_review
+                && !plan.can_review
+                && !plan.commit_required
+                && plan.edits.is_empty()
+        );
+        row.version
+    };
+    returned("backlog");
     let current = request();
     let preview = fixture.store.knowledge_preview(&current).unwrap();
     let saved = confirm_knowledge_preview(&fixture, current, preview.fingerprint);
@@ -77399,12 +78208,42 @@ fn progression_fresh_plan_freezes_reconfirmed_knowledge_before_linking_parent() 
         Some(&capability_runtime(&fixture)),
     )
     .unwrap();
-    let child = scheduler(&fixture, paths.artifacts)
-        .claim_next()
-        .unwrap()
+    let queue = scheduler(&fixture, paths.artifacts);
+    let version = returned("ready");
+    if manual {
+        fixture.execute("UPDATE projects SET queue_paused=1 WHERE id=?1", [&project]);
+        assert!(queue.claim_next().unwrap().is_none());
+        let started = workflow::execute_with_runtime(
+            &fixture.store,
+            &HumanCommand::StartTask {
+                operation_id: "fresh-plan-start".into(),
+                task_id: task.clone(),
+                expected_version: version,
+            },
+            Some(&capability_runtime(&fixture)),
+        )
         .unwrap();
+        assert_eq!(started.state, "start_requested");
+        assert_eq!(returned("ready"), version + 1);
+    }
+    let child = queue.claim_next().unwrap().unwrap();
     assert_eq!(child.task_id, task);
     assert_ne!(child.attempt_id, parent.attempt_id);
+    let state = workflow::state(&fixture.store).unwrap();
+    let running = state.tasks.iter().find(|row| row.id == task).unwrap();
+    assert_eq!(
+        running.active_attempt.as_ref().unwrap()["id"],
+        child.attempt_id
+    );
+    let plan = state
+        .workspace_plans
+        .iter()
+        .find(|p| p.task_id == task)
+        .unwrap();
+    assert!(serde_json::to_value(plan)
+        .unwrap()
+        .get("fresh_plan_parent")
+        .is_none());
     assert!(parent.workspace_path.join("parent-only.txt").is_file());
     assert!(!child.workspace_path.join("parent-only.txt").exists());
     let (linked_parent, initial, extension, spent, raw): (String, i64, i64, i64, String) = fixture
@@ -78342,6 +79181,10 @@ fn dispatched_switch_still_fences_old_generation_native_resume() {
 #[test]
 fn draining_pause_defers_only_its_own_ready_switch() {
     let fixture = Fixture::new("draining-pause-switch");
+    fixture.execute(
+        "UPDATE provider_capacity SET session_limit=3 WHERE provider='codex'",
+        [],
+    );
     let (_, paused_task, paused_plan) = new_task(&fixture, "paused-project", "paused-task");
     let project = add_project(
         &fixture,
@@ -80165,8 +81008,14 @@ fn selected_start_rechecks_the_waiting_task_before_using_a_free_slot() -> anyhow
         task_id: task.clone(),
         expected_version: version,
     })?;
-    // Moving to another branch can leave HEAD at the very same commit.
-    run(&repository, &["checkout", "-b", "after-start"]);
+    let selected: String = fixture.connection().query_row(
+        "SELECT branch FROM task_start_requests WHERE task_id=?1",
+        [&task],
+        |row| row.get(0),
+    )?;
+    let head = workspace::head(&repository)?;
+    run(&repository, &["branch", "-m", &selected, "after-start"]);
+    assert_eq!(workspace::head(&repository)?, head);
     assert!(app.scheduler.claim_next()?.is_none());
     assert!(workflow::state(&fixture.store)?.start_requests.is_empty());
     fixture.assert_scalar(

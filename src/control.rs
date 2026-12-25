@@ -1458,7 +1458,7 @@ fn dispatch(
         ControlRequest::Stop { drain } => {
             crate::service::clear_desired_running(&app.paths)?;
             if drain {
-                return ControlResponse::success(app.begin_drain()?);
+                return ControlResponse::success(app.drain_for_stop()?);
             }
             app.request_idle_shutdown()?;
             ControlResponse::success(
@@ -2060,6 +2060,9 @@ fn dispatch(
                 command,
                 crate::domain::HumanCommand::ApproveWorkspaceSetup { .. }
                     | crate::domain::HumanCommand::ResumeReviewCommit { .. }
+                    | crate::domain::HumanCommand::CleanupWorkspace { .. }
+                    | crate::domain::HumanCommand::SetCapacity { .. }
+                    | crate::domain::HumanCommand::SetProviderCapacity { .. }
                     | crate::domain::HumanCommand::SetStartingBranch { .. }
                     | crate::domain::HumanCommand::SetDeliveryRepository { .. }
             ) {
@@ -3274,7 +3277,7 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("Protocol negotiation refused (missing_required_feature)"));
-        for generation in [1, 2, 3, 4] {
+        for generation in [1, 2, 3, 4, 5] {
             let old_generation = async {
                 let (reader, mut writer) = accept_control_stream(&listener).await?.into_split();
                 let mut reader = BufReader::new(reader);
@@ -3283,7 +3286,7 @@ mod tests {
                         .await?
                         .context("missing client handshake")?;
                 let hello: Hello = serde_json::from_slice(&frame)?;
-                assert_eq!(hello.declaration.generation, 5);
+                assert_eq!(hello.declaration.generation, 6);
                 let mut descriptor =
                     protocol::Descriptor::new("older".into(), ClientKind::HumanCli);
                 descriptor.generation = generation;
@@ -4277,12 +4280,13 @@ mod tests {
             (br#"{"kind":"hello","generation":2,"client_kind":"human_cli","required_features":[]}"#.as_slice(), "incompatible_generation"),
             (br#"{"kind":"hello","generation":3,"client_kind":"human_cli","required_features":[]}"#.as_slice(), "incompatible_generation"),
             (br#"{"kind":"hello","generation":4,"client_kind":"human_cli","required_features":[]}"#.as_slice(), "incompatible_generation"),
-            (br#"{"kind":"hello","generation":6,"client_kind":"human_cli","required_features":[]}"#.as_slice(), "incompatible_generation"),
-            (br#"{"kind":"hello","generation":5,"client_kind":"human_cli","required_features":["native_desktop_v1","conversation_v1"]}"#.as_slice(), "missing_required_feature"),
+            (br#"{"kind":"hello","generation":5,"client_kind":"human_cli","required_features":[]}"#.as_slice(), "incompatible_generation"),
+            (br#"{"kind":"hello","generation":7,"client_kind":"human_cli","required_features":[]}"#.as_slice(), "incompatible_generation"),
+            (br#"{"kind":"hello","generation":6,"client_kind":"human_cli","required_features":["native_desktop_v1","conversation_v1"]}"#.as_slice(), "missing_required_feature"),
             (br#"{"kind":"hello","generation":0,"client_kind":"human_cli","required_features":[]}"#.as_slice(), "incompatible_generation"),
-            (br#"{"kind":"hello","generation":5,"client_kind":"browser","required_features":[]}"#.as_slice(), "wrong_client_kind"),
-            (br#"{"kind":"hello","generation":5,"client_kind":"human_cli","required_features":["native_provider_supported"]}"#.as_slice(), "missing_required_feature"),
-            (br#"{"kind":"hello","generation":5,"client_kind":"human_cli","required_features":[],"extra":true}"#.as_slice(), "malformed"),
+            (br#"{"kind":"hello","generation":6,"client_kind":"browser","required_features":[]}"#.as_slice(), "wrong_client_kind"),
+            (br#"{"kind":"hello","generation":6,"client_kind":"human_cli","required_features":["native_provider_supported"]}"#.as_slice(), "missing_required_feature"),
+            (br#"{"kind":"hello","generation":6,"client_kind":"human_cli","required_features":[],"extra":true}"#.as_slice(), "malformed"),
         ] {
             let (server, client) = UnixStream::pair().unwrap();
             let (server_reader, mut server_writer) = server.into_split();
@@ -4333,7 +4337,7 @@ mod tests {
         });
         let (client_reader, mut client_writer) = client.into_split();
         let mut client_reader = BufReader::new(client_reader);
-        let hello = b"{\"kind\":\"hello\",\"generation\":5,\"client_kind\":\"human_cli\",\"required_features\":[\"control_requests_v1\"]}\n";
+        let hello = b"{\"kind\":\"hello\",\"generation\":6,\"client_kind\":\"human_cli\",\"required_features\":[\"control_requests_v1\"]}\n";
         client_writer.write_all(hello).await.unwrap();
         let mut response = Vec::new();
         client_reader
@@ -4476,7 +4480,7 @@ mod tests {
         });
         let (client_reader, mut client_writer) = client.into_split();
         let mut client_reader = BufReader::new(client_reader);
-        client_writer.write_all(b"{\"kind\":\"hello\",\"generation\":5,\"client_kind\":\"attachment\",\"required_features\":[\"attachment_v1\"]}\n").await.unwrap();
+        client_writer.write_all(b"{\"kind\":\"hello\",\"generation\":6,\"client_kind\":\"attachment\",\"required_features\":[\"attachment_v1\"]}\n").await.unwrap();
         let mut descriptor = Vec::new();
         client_reader
             .read_until(b'\n', &mut descriptor)

@@ -56,7 +56,9 @@ pub(super) fn require_available(db: &Connection, task: &str) -> Result<()> {
     if probe {
         bail!("Use Project setup to run this agent check.")
     }
-    if attempted || attention == "run_next_requested" {
+    if attention == "run_next_requested"
+        || (attempted && crate::workspace::branch::returned_parent(db, task)?.is_none())
+    {
         bail!("This task already has a preparation or attempt. Open the task to review it.")
     }
     if !matches!(
@@ -73,16 +75,7 @@ pub(crate) fn reviewed_branch(
     project_id: &str,
     task: &str,
 ) -> Result<Option<String>> {
-    let (path, identity): (String, String) = db.query_row(
-        "SELECT repository_path,repository_identity FROM projects WHERE id=?1",
-        [project_id],
-        |row| Ok((row.get(0)?, row.get(1)?)),
-    )?;
-    let root = std::path::Path::new(&path);
-    let repository = crate::workspace::inspect_for_registration(root)?;
-    if repository.root != root || repository.identity != identity {
-        bail!("The project folder, branch or history changed. Review workspace setup before queuing the task.")
-    }
+    let (repository, _) = crate::workspace::reservation::starting_project(db, project_id, task)?;
     if crate::workspace::reservation::ordinary(db, task)? {
         return Ok(Some(
             crate::workspace::branch::selected(db, task, &repository, None, false)?.0,
@@ -170,28 +163,25 @@ impl Request {
         {
             return Ok(false);
         }
-        let unstarted: bool = db.query_row(
+        let (available, attempted): (bool, bool) = db.query_row(
             "SELECT attention IN ('none','queued_capacity','needs_input','blocked')
-             AND NOT EXISTS(SELECT 1 FROM attempts WHERE task_id=t.id)
-             AND NOT EXISTS(SELECT 1 FROM task_access_grants WHERE task_id=t.id AND state IN ('queued','active'))
+             AND NOT EXISTS(SELECT 1 FROM task_access_grants WHERE task_id=t.id AND state IN ('queued','active')),
+             EXISTS(SELECT 1 FROM attempts WHERE task_id=t.id)
              FROM tasks t WHERE id=?1",
             [task],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
-        if !unstarted {
+        if !available
+            || (attempted && crate::workspace::branch::returned_parent(db, task)?.is_none())
+        {
             return Ok(false);
         }
         match task_access::start_scope_hash(db, task, version) {
             Ok(hash) => Ok(hash == self.scope_hash),
-            Err(error)
-                if matches!(
-                    error.downcast_ref::<rusqlite::Error>(),
-                    Some(rusqlite::Error::QueryReturnedNoRows)
-                ) =>
-            {
-                Ok(false)
-            }
-            Err(error) => Err(error),
+            Err(error) => match error.downcast_ref::<rusqlite::Error>() {
+                None | Some(rusqlite::Error::QueryReturnedNoRows) => Ok(false),
+                Some(_) => Err(error),
+            },
         }
     }
 }

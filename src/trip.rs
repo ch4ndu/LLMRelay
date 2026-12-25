@@ -8343,6 +8343,13 @@ fn require_project_activation_boundary(
     correction: Option<&str>,
     quiescence: &BTreeMap<String, BTreeMap<String, String>>,
 ) -> Result<()> {
+    if connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM projects p JOIN delivery_holds h
+         ON h.repository_identity=p.repository_identity OR h.repository_identity IS NULL WHERE p.id=?1)",
+        [project_id], |row| row.get::<_, bool>(0),
+    )? {
+        bail!("Resolve the pending publication or merge before changing project setup.")
+    }
     if project_activation_attempts(connection, project_id)?
         != quiescence.keys().cloned().collect::<Vec<_>>()
     {
@@ -18408,6 +18415,8 @@ fn apply_journal(
     setup_id: &str,
     root: &Path,
 ) -> Result<()> {
+    let repo = crate::workspace::inspect_for_registration(root)?;
+    let _write = crate::snapshot::comparison::delivery::repository_lock(&repo.common_directory)?;
     let rows = {
         let connection = store.lock()?;
         let mut statement=connection.prepare("SELECT relative_path,source_hash,expected_preimage_hash,staged_path,state FROM trip_apply_journal WHERE setup_operation_id=?1 ORDER BY relative_path")?;

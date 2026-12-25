@@ -38,6 +38,7 @@ extension WorkspaceTicket {
     }
 
     var column: BoardColumn {
+        if task["lifecycle"] == "done" && lane == .queued { return .todo }
         switch task["lifecycle"].text {
         case "backlog", "ready": return .todo
         case "done", "cancelled", "ended": return .done
@@ -65,7 +66,7 @@ struct ProjectQueue {
         self.tickets = tickets
         waiting = tickets.filter { $0.task["lifecycle"] == "ready" }
         underway = tickets.filter { $0.column == .progress || $0.column == .review }
-        let active = underway.filter { !$0.task["active_attempt"].id.isEmpty }
+        let active = underway.filter { !$0.parked && !$0.task["active_attempt"].id.isEmpty }
         // An original-folder task also waits for an earlier parallel workspace
         // that is still running or under review after the first task finishes.
         let originalWaiting = waiting.contains { $0.originalFolder }
@@ -267,7 +268,7 @@ struct ProjectBoard: View {
                             .fontWeight(.semibold)
                         Text(project["run_controls"]["enabled"].flag
                              ? QueueLimits.status(project["run_controls"])
-                             : "Original folder tasks wait for other tasks to finish.")
+                             : model.state.taskLimitRow(project["id"]).placeUsage)
                             .font(.callout).foregroundColor(studio.muted)
                     }
                     Spacer()
@@ -335,7 +336,7 @@ struct ProjectBoard: View {
                 if let next = queue.waiting.first(where: { $0.originalFolder }) {
                     let first = queue.earlierTask(for: next, decisions: model.state["decisions"].items) ?? next
                     Text(verbatim: project["queue_paused"].flag ? "Original folder tasks need Automatic starts." :
-                         "Waiting for other tasks to finish · " + first.task["title"].text)
+                         (model.state.taskWait(next.task) ?? "Waiting for the project to be idle · " + first.task["title"].text))
                         .lineLimit(2).foregroundColor(.secondary)
                 } else {
                     Text("Other tasks in this folder will wait until this one finishes.")
@@ -394,6 +395,7 @@ struct ProjectBoard: View {
 
     private func progress(_ ticket: WorkspaceTicket) -> String {
         if model.state.endBlocksWork(ticket.task) || !model.state.startRequest(for: ticket.id).isNull { return ticket.status }
+        if ticket.lane == .queued, let reason = model.state.taskWait(ticket.task) { return reason }
         if model.state.workspacePlan(for: ticket.task)["needs_review"].flag { return "Review workspace changes" }
         guard ticket.task["lifecycle"] == "ready" || (ticket.lane == .draft && model.teamAccess(ticket.project, ticket: ticket.task).folderChanged) else {
             return ticket.status

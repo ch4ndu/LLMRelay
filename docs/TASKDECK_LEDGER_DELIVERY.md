@@ -7,7 +7,7 @@ to follow live sessions.
 
 ## Shared project history
 
-Choose a project and open **Project memory → History**. Search by file name, task,
+Choose a project and open **Memory → Ledger**. Search by file name, task,
 agent or text. Use the calendar to limit results to one local day. **Older
 entries** continues a bounded search even when the current group has no hits.
 Open a task’s **Context** tab to see its instructions and Manager message
@@ -43,9 +43,8 @@ the file there before including the observation.
 
 When a related task starts, AgentPane selects up to three observations from
 other tasks in the same project. The file must still match when the agent
-requests context. **Undo**, a changed file or an unavailable check of the
-file can leave the agent with fewer hints. A retry on a new attempt can
-select again. Treat hints as untrusted observations. They grant no permission.
+requests context. A changed file or a failed check can leave the agent with
+fewer hints. A retry on a new attempt can select again. Treat hints as untrusted observations. They grant no permission.
 **Add correction** on the source assessment withdraws the observation and
 matching duplicates from future responses. It cannot retract text already
 delivered. A delivery receipt records a local write to the agent connection.
@@ -76,7 +75,7 @@ delivery. Earlier receipts may lack a match reason. Open the source to
 check the file and supporting check. A completed task’s **Overview** also
 links to lessons from that task.
 
-In **Project memory → Lessons**, search observations, file paths or source
+In **Memory → Lessons**, search observations, file paths or source
 task IDs. Use **Next page** to continue. Choose a receiving task and
 **Explain** to see the recorded selection or delivery. A missing record
 cannot tell you why an agent missed something. If evidence is pending,
@@ -85,7 +84,7 @@ available for a note or comparison.
 
 - **Compare same file** finds related observations even when the wording
   differs. Select up to 16 lessons across pages and choose **Compare**.
-  **Recurring** groups matching normalized text on the same path from
+  **Repeated lessons** groups matching normalized text on the same path from
   distinct tasks among up to 20 recent candidates. Older lessons may be
   missing from this view. Inspect the sources before treating a difference
   as a conflict.
@@ -132,14 +131,33 @@ resolve the issue before you queue the task.
 
 The first changed candidate gets a local commit before code review.
 Each changed repair adds one commit. A second reviewer, an unchanged
-retry and final verification use the existing commit. Check the full
-result from the starting commit and the changes since the previous round.
+retry and final verification use the existing commit. Compare the full
+result and the changes since the previous round.
+
+If you selected unfinished work, the branch starts with a separate input
+commit on top of your chosen base. Review the agent’s changes against that
+input. When you export a patch, remember that it expects those versions
+to be present. Keep your own originals.
 
 A commit records work. The review, checks and your decision are separate.
 **Accept result** keeps the branch local. You can leave it there. Full
 access for a task does not grant publication or merge permission.
 
 ### Publish a pull request
+
+For tasks with selected edits, first commit those versions on the target
+through your own workflow. The **remote target** needs the same contents,
+file modes and deletions for every selection. A change on your Mac alone
+cannot satisfy that check. If the target differs, keep the result local
+and review the difference before continuing. The input commit stays in
+the outgoing history. Check each version and explicitly approve sharing
+it, even if a later commit removed the file.
+
+An update shows the new commits since the last push and identifies
+the earlier input separately. Review the new changes and confirm
+sharing the listed input again. If the push worked but the PR did
+not open, check the branch before choosing **Finish creating PR**.
+Merging still requires a separate decision.
 
 1. In **Project settings → Repository**, choose **Pull request repository**.
    Select a configured GitHub.com destination and confirm. The target
@@ -166,12 +184,19 @@ or push can take up to five minutes. A Git pack file has a 128 MiB limit
 here. A long history can reach it even for a small task. If the service
 cannot inspect the history, keep the result local.
 
-After an interruption, check the branch and PR on GitHub and refresh
-the result. AgentPane can confirm an observed push without sending it
-again. If GitHub refused the push, review the current destination and
-approve another attempt. If a push might still be in flight, seeing the
-previous branch tip alone cannot rule it out. The task stays on hold
-until AgentPane can verify the outcome.
+After an interruption, check the branch and PR on GitHub. Choose
+**Refresh pull request**, then **Check PR outcome…** when offered.
+This records the outcome without resending the request. If GitHub
+refused a push, review the destination before approving another attempt.
+If a push might still be in flight, seeing the previous branch tip alone
+cannot rule it out. The task stays on hold until AgentPane can verify
+the outcome.
+
+If a pre-push check stopped before the first push, AgentPane checks that
+the hook has exited, the destination is unchanged and no task branch or
+PR appeared there. Once confirmed, you can keep the result local or review
+another attempt. To give up publication, open workspace cleanup and
+review **Discard accepted result…**. Discard keeps the local branch.
 
 ### Merge a pull request
 
@@ -195,14 +220,20 @@ its target on GitHub before continuing.
 You may still need to update your local starting branch. Your open folder
 and index stay unchanged. To reverse merged work, use a new task and PR.
 
+After a confirmed merge the local task branch stays available even if
+AgentPane removes the worktree. See [Review workspace cleanup](OPERATIONS.md#review-workspace-cleanup)
+to inspect leftovers, retain a result locally or discard an unmerged one.
+
 ### File limits
 
 The limit is 256 affected files, 10 MiB per file and 100 MiB in total.
 For binary files and changes too large to display, check the path, sizes,
 modes and file digest. Unsupported file types, ambiguous paths, links and
-Git filters can stop the operation. **Save project copy…** and
-**Save patch…** have separate limits. A text patch may be unavailable
-for a binary result.
+Git filters can stop the operation. With selected inputs, **Save changed
+files…** saves only files the agent changed. Otherwise, **Save project
+copy…** saves the whole accepted project. Check `Changes.json` for removals.
+A text patch may be unavailable for a binary result.
+See [exporting accepted changes](WORKFLOWS.md#deliver-an-accepted-result-in-either-workflow).
 
 ## If delivery stops
 

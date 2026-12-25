@@ -13,6 +13,9 @@ reusable choices. AgentPane bundles a local TRIP Explorer 0.17.0 snapshot.
 Registering a project opens the board without a setup wizard.
 The app runs independently of any project or global TRIP skill.
 
+- **Tasks → Ideas** keeps saved ideas in the workspace. Unsent edits stay
+  on the Mac. See the [Ideas screenshot](docs/images/ideas.png) and
+  [Saved drafts](docs/OPERATIONS.md#saved-drafts) for the two states.
 - **Original folder** is available to compatible agents and teams.
   An original task starts when the project is idle. Only a separate
   workspace offers opt-in parallel execution.
@@ -446,7 +449,7 @@ Export a task/time-scoped bundle containing a manifest, application/CLI versions
 | CLI mode per role | Managed interactive PTYs where control is needed; bounded CLI automation only where live output and native resume requirements hold | Feasibility exit; API/SDK fallback excluded |
 | Workflow policy baseline | App-owned implementation of TRIP-derived gates; select/version the source baseline and explicit adaptations, without modifying the global installation | Before implementing the transition rules |
 | Web/backend stack and database | Selected Rust engine + React/TypeScript + SQLite; one foreground service and file-backed transcripts/artifacts | Exact schema/dependencies in reviewed implementation specification |
-| Queue defaults | Across-repository concurrency and one task per repository are settled; fair rotation and global/provider numeric defaults remain proposed | Before scheduler implementation |
+| Queue defaults | The app and each project start at two tasks. The app allows four sessions in total and reserves room for workers. | Implemented for local verification. See [parallel work](docs/WORKFLOWS.md#service-rules-for-parallel-work-and-review). |
 | Host/packaging | Selected: start from Terminal and use a local browser dashboard on this Mac. Deliver an executable or CLI package with the engine and dashboard assets; exact runtime/build/distribution format remains open. No system-service installation is required | Before platform-dependent process supervision/package work |
 | Old-task import | Preserve original Markdown and semantics; automatic migration remains excluded | Before import implementation |
 | Restore defaults | Restore all views; configurable auto-resume of eligible previously-running tasks, plus Resume selected | Before finalizing restart UI and launch policy |
@@ -580,11 +583,23 @@ For v1, propose one primary Git repository per project. Monorepos can use issue-
 
 The application shell should have a project picker, project-specific task views/activity/settings, History & archive, and a global review inbox. An All projects task view can group tasks by project, priority, or agent. Switching views changes the display; it does not pause, start, or reroute other projects. Different projects can select different allowed engines and validation policies, with shared defaults only where explicitly inherited.
 
-Keep separate per-project queues and global/provider capacity limits. The selected v1 policy is concurrent tasks across repositories and one active coding task per physical repository. A global default of two concurrent tasks is proposed; the exact default remains to be selected. Multiple registrations or aliases of the same Git repository must share its concurrency guard. Provider-wide limits should also constrain dispatch when needed.
+The app and each project start with room for two tasks. A separate
+workspace can run alongside eligible work with the user's permission.
+**Run alone** waits for other tasks in the project and reserves the project
+while it runs. Physical ownership still applies across aliases. Original
+work needs an idle project before it starts. A waiting isolated review frees
+capacity only after confirmed process exit. The branch and workspace stay
+reserved. Repair needs a place again.
 
-Within a project, use the strict priority order already described. Across projects, propose fair rotation among enabled projects with available capacity, then select that project's highest-priority eligible issue. This prevents one large backlog from monopolizing the laptop. A globally strict priority order or explicit project weights would be an alternative user-selected policy; do not claim both strict global priority and fairness simultaneously. A blocked or paused project must not prevent other projects from progressing.
+Within a project, respect queue priority and an explicit request to start
+a particular task. Across projects, give eligible projects a turn. A blocked
+or paused project must not hold up another. Provider sessions and Managers
+have their own limits. Leave room for workers. See
+[task and session limits](docs/WORKFLOWS.md#service-rules-for-parallel-work-and-review).
 
-Example: a high-priority Player issue runs through Codex, while a ready Tasks issue runs through Claude Code if global capacity allows. Another Player coding issue waits for the repository slot. Once the first Player result reaches review, unrelated Player work can proceed, while dependent tasks wait for accepted prerequisite changes in their execution base. Human acceptance and merge/integration are separate: Done means accepted work, while integrating a branch requires its own explicit operation/policy.
+A local result, an approved publication and a verified merge have
+separate records. A dependent task can run only once its starting commit
+contains the required changes.
 
 Install the agent-facing integration once per host. Task operations should carry a stable project ID and issue ID; natural-language creation should echo the selected project. The web app and plugins use the same local service, records, and state-transition rules. If the service is unavailable, report that clearly; do not silently invent a second local queue. Explicit invocation of a future start operation can be supported, but adding a plugin alone should not enroll repositories or launch their tasks.
 

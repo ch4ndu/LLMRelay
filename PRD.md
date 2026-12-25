@@ -70,14 +70,14 @@ show the blocking role and my alternatives. Never silently switch folders.
 | My choice | What happens | What I need to know |
 | --- | --- | --- |
 | **Original folder** | The agent works where I already work. I can see changes in my editor as they happen. | Local changes and files Git ignores may be visible. I approve the actual folder for this task. I should save important work and avoid editing the same files at the same time. Stopping leaves changes on disk. |
-| **Separate workspace** | I can set a default local branch for a project and choose a different starting branch for a task. AgentPane creates a task branch and a separate Git worktree. Recovery and rework keep the starting commit. | My checkout stays on its current branch with my files and staging intact. I can review optional setup commands and individual ignored files. These files stay out of the result. |
+| **Separate workspace** | I can set a default local branch for a project and choose a different starting branch for a task. AgentPane creates a task branch and a separate Git worktree. Recovery and rework keep the starting commit. | My checkout stays on its current branch with my files and staging intact. I can review optional setup commands and individual ignored files. Those private files stay out of the result. I can also select staged or working versions of unfinished edits as a separate starting point. |
 
-One task at a time can use the original folder. An original-folder task starts
-when the project is idle. Any additional task starting alongside it must use
-its own separate workspace **and** have my permission to run in parallel.
-Choosing a copy alone does not give that permission. Project and agent limits
-still apply. Multiple windows or two ways of opening the same folder must
-never let two tasks take it over.
+Only one task can use the original folder. It starts when the project is
+idle. An additional task needs a separate workspace and my permission to
+run alongside other work. The app shows that choice on new eligible
+tasks. **Run alone** waits for other tasks to free their places in this
+project and keeps those places free while it runs. The app keeps choices I saved
+earlier. Two ways of opening a folder must never give two writers control.
 
 **Example.** A is editing my project. B is next in line for the original
 folder. C can start in a separate workspace if I allow parallel work and
@@ -97,6 +97,13 @@ starts. **Prepare only** still pauses the selected task for me.
 I can see the order, the limits on starts and simultaneous work, and what
 would stop the queue. I can hold new builds and tests, pause new starts,
 or stop a specific task.
+
+I can limit running tasks across the app and within each project. Both
+start at two. A separate task waiting for review or a PR decision frees
+its place only when its processes have stopped. Its branch and workspace
+stay reserved. A repair needs a place again. I can also limit provider
+sessions and Managers. Leave room for a worker and give eligible projects
+a turn. Lowering a limit never interrupts work already running.
 
 I can review a single request or, where available, give **Full access for
 this task** within stated limits. I can revoke it. My decision does not
@@ -184,6 +191,12 @@ can see the starting branch, the commit used to start the task, the task
 branch and the local commit at each review. An unchanged retry keeps the
 same commit. Work stays local through review and verification.
 
+If I selected unfinished edits, show the local input commit separately
+from the agent’s work. I can see each selected version in the outgoing
+history even if a later change removed it. Before publication I have to
+approve its inclusion. Verify those exact inputs on the current remote
+target. A local commit alone is insufficient.
+
 I can keep the result local or choose **Push and create PR** after I
 review the repository, target branch, all outgoing commits, files and PR
 text. I approve each later update separately. A success message must say
@@ -192,6 +205,15 @@ the PR, request changes or approve a merge. If the head or effective change
 moves, I must see the new review before I decide again. If an operation
 stops, the app must show what it confirmed and which steps remain
 uncertain. I can find past decisions and saved reports after cleanup.
+
+After a verified merge, AgentPane can remove a worktree when it can prove
+ownership, confirm work stopped and account for every file. I can inspect
+leftovers, review unexpected files and decide what to remove. Show what
+I lose and keep before I delete an ended task’s workspace or discard an
+unmerged result. Keep the branch, history and evidence. A discarded
+result cannot be published or satisfy a dependency. Restoring a backup
+cannot restart discarded work or repeat a push.
+
 Private conversations, credentials and unrelated project data should stay
 out of notifications and shared diagnostics.
 
@@ -218,7 +240,7 @@ folder, expected result and what you observed. Mark untried cases openly.
 | 2. Drafts | Save an idea without a project. Paste three lines, uncheck one and save. Choose a project, try Single agent with no finish line, then switch to TRIP. | The saved list contains only the selected items. Unsent edits stay on this Mac. I can review the finish line. Nothing starts. |
 | 2. Start | Queue five eligible tasks in Manual. Select the sixth. Choose Start, withdraw while waiting and try again. | I see the choices and cost warning first. Only the selected task starts once. The project stays in Manual. |
 | 3. Original | Leave a staged change, an unsaved-to-Git edit and a new file. Ask for a change to a different file. Repeat for each supported workflow. | The requested edit appears in the chosen folder. Existing work survives. No hidden copy or automatic commit. |
-| 3. Parallel | Run A, B and C from the example above. First leave parallel off, then enable it for C. Restart during the wait. | C needs explicit permission and capacity. Its copy excludes local edits. B waits in order, names the blocker and starts only when eligible. |
+| 3. Parallel | Run A, B and C from the example above. Try Run alone, then allow C to run alongside A. Restart during the wait. | C needs explicit permission and capacity. Its copy excludes edits I did not select. B waits in order, names the blocker and starts only when eligible. |
 | 3. Unsupported | Change one role or install a version lacking original-folder support. | Preserve the selection, identify the problem and require my choice. No agent starts in another folder. |
 | 4. Away | Leave a permission unanswered before launch and another during a session. Queue independent eligible work. Return after a pause. | Identify each wait, show what actually ran, allow independent progress and offer a safe next action. Record any invisible terminal wait as a gap. |
 | 4. Limits | Set a start limit, revoke task access and pause the queue. | Show which tasks can continue. Respect all limits without cancelling unrelated work. |
@@ -229,3 +251,5 @@ folder, expected result and what you observed. Mark untried cases openly.
 | 5. Chat | Send twice in one chat. Switch the CLI account. Reconnect, pause and resume recording. Cancel a lower limit. Disconnect during Send. | The same conversation stays selected. An account change alone never stops Chat. No automatic resend. Gaps are visible. Cancel preserves saved output. No task place is used. |
 | 7. Starting branch | Select `release/2` in a project with staged and unstaged edits on `main`. Override it on a draft, then change the project default. Move the draft’s branch before and after reservation. | The draft remembers my choice. The task can use a newer commit with the same approved inputs until reservation. It keeps that commit through rework. My files, branch and index do not change. |
 | 7. Delivery | Inspect two review rounds, retry a round, accept the result and reopen. Review and approve the PR, request changes, review the update and approve merging separately. Interrupt one step. | Each changed round has one local commit. No push precedes my approval. A different revision invalidates the old approval. The app checks the actual PR after an interruption. Dependents wait for the merged change in their own starting commit. Reports and decisions remain readable. |
+| 7. Selected edits | Give one file different staged and working versions. Choose one and change it before starting. Review again, then edit it in the task. | I have to review the changed input. The agent diff starts at my selection. My index stays untouched. Publication needs the exact input on the remote target and my approval. |
+| 7. Cleanup | Add an ignored file after review. Try cleanup, replace the worktree at the same path and restore an earlier backup. | Unexpected content needs my review. A replacement remains untouched. No work or approval comes back to life. |

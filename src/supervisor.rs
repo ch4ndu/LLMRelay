@@ -5729,20 +5729,25 @@ exit 23
                 "INSERT INTO role_generations(id,attempt_id,role,provider,generation,config_revision,status,authority_generation,created_at,updated_at)
                    VALUES('g-launch','a','explorer','codex',1,1,'running','authority','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z');
                  INSERT INTO role_credentials(id,role_generation_id,token_hash,permissions_json,created_at)
-                   VALUES('refused-credential','g-launch','refused-token-hash','[]','2026-01-01T00:00:00Z');
-                 INSERT INTO sessions(id,role_generation_id,provider,status,launch_state,launch_config_json,executable_version,
-                   transcript_epoch,created_at,updated_at)
-                   VALUES('s-launch','g-launch','codex','launch_reserved','reserved','{}','fixture','launch-epoch',
-                   '2026-01-01T00:00:00Z','2026-01-01T00:00:00Z');",
+                   VALUES('refused-credential','g-launch','refused-token-hash','[]','2026-01-01T00:00:00Z');",
             )
             .unwrap();
+        let mut launch = fixture_launch(&root);
+        launch.config.role = crate::domain::RoleKind::Explorer;
+        store.lock().unwrap().execute(
+            "INSERT INTO sessions(id,role_generation_id,provider,status,launch_state,launch_config_json,executable_version,
+               transcript_epoch,created_at,updated_at)
+             VALUES('s-launch','g-launch','codex','launch_reserved','reserved',?1,'fixture','launch-epoch',
+               '2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')",
+            [serde_json::to_string(&launch.config).unwrap()],
+        ).unwrap();
         let refused = app
             .supervisor
             .spawn(
                 "s-launch",
                 &SessionOwner::RoleGeneration("g-launch".into()),
                 "launch-epoch",
-                &fixture_launch(&root),
+                &launch,
             )
             .unwrap_err();
         assert!(matches!(
@@ -6645,7 +6650,7 @@ exit 23
             fenced();
             if mode == "clean" {
                 crate::workflow::execute(&store, &control("failed-continue", "continue")).unwrap();
-                store.lock().unwrap().execute_batch("CREATE TEMP TRIGGER refuse_continuation BEFORE UPDATE OF status ON attempts
+                store.lock().unwrap().execute_batch("CREATE TRIGGER refuse_continuation BEFORE UPDATE OF status ON attempts
                     WHEN NEW.status='running' BEGIN SELECT RAISE(ABORT,'fixture continuation failure'); END;").unwrap();
                 assert_eq!(
                     app.coordinator_tick().unwrap()["action"],
@@ -8020,11 +8025,15 @@ exit 23
                  UPDATE role_settings SET role='{refusal}' WHERE id='settings';"),
             _ => unreachable!(),
         };
-            store.lock().unwrap().execute_batch(&format!(
-            "CREATE TEMP TRIGGER change_before_reminder_paste AFTER UPDATE OF readiness_state ON sessions
+            store
+                .lock()
+                .unwrap()
+                .execute_batch(&format!(
+            "CREATE TRIGGER change_before_reminder_paste AFTER UPDATE OF readiness_state ON sessions
              WHEN NEW.readiness_state='idle_verified'
              BEGIN {mutation} END;",
-        )).unwrap();
+        ))
+                .unwrap();
             let cancelled = roles.deliver_guidance(first_id).unwrap();
             assert_eq!(cancelled["state"], "cancelled");
             let restored = !matches!(refusal, "turn" | "final_verifier" | "final_reviewer");
@@ -8148,7 +8157,7 @@ exit 23
                     .execute_batch("UPDATE role_generations SET role='implementer';")
                     .unwrap();
                 // Commit the edit after the old body is prepared, during the exact lease UPSERT.
-                store.lock().unwrap().execute_batch("CREATE TEMP TRIGGER edit_before_guidance_reservation AFTER UPDATE ON input_leases
+                store.lock().unwrap().execute_batch("CREATE TRIGGER edit_before_guidance_reservation AFTER UPDATE ON input_leases
                     WHEN NEW.owner_id='guidance:guidance' AND NEW.revoked_at IS NULL
                      AND (SELECT message_revision FROM guidance_messages WHERE id='guidance')=2
                     BEGIN UPDATE guidance_messages SET body='Use the smaller scope now',message_revision=3,reason='human_guidance_edited' WHERE id='guidance'; END;").unwrap();
@@ -8262,13 +8271,18 @@ exit 23
                     .contains("only the current manager"));
             } else {
                 store.lock().unwrap().execute_batch(
-            "CREATE TEMP TRIGGER disable_before_reminder_enter AFTER UPDATE OF state ON guidance_messages
+            "CREATE TRIGGER disable_before_reminder_enter AFTER UPDATE OF state ON guidance_messages
              WHEN NEW.state='written_awaiting_submit'
              BEGIN UPDATE projects SET settings_json=json_set(settings_json,'$.role_report_reminders',json('false')); END;",
         ).unwrap();
                 let uncertain = roles
                     .deliver_guidance(second["guidance_id"].as_str().unwrap())
                     .unwrap_err();
+                store
+                    .lock()
+                    .unwrap()
+                    .execute_batch("DROP TRIGGER disable_before_reminder_enter;")
+                    .unwrap();
                 assert!(format!("{uncertain:#}").contains("not confirmed"));
                 let bytes = std::fs::read(&terminal_input).unwrap();
                 let reminder_bytes = &bytes[ordinary_bytes.len()..];

@@ -4,6 +4,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 pub(crate) mod branch;
+pub mod cleanup;
+pub(crate) mod overlay;
 pub(crate) mod reservation;
 pub use reservation::{preview as preview_setup, Request as SetupRequest};
 pub(crate) mod setup;
@@ -169,6 +171,8 @@ pub(crate) fn create_worktree(
         .context("worktree destination has no parent")?;
     std::fs::create_dir_all(parent)?;
     resolve_commit(repository, base)?;
+    let _write =
+        crate::snapshot::comparison::delivery::repository_lock(&repository.common_directory)?;
     command(
         &repository.root,
         &[

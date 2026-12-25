@@ -39,6 +39,18 @@ pub(crate) use runners::close_inherited_descriptors;
 mod tests;
 mod transport;
 
+pub(crate) fn require_local_write(db: &Connection, attempt: &str) -> Result<()> {
+    ensure!(
+        !db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM delivery_blocked_attempts WHERE attempt_id=?1)",
+            [attempt],
+            |row| row.get::<_, bool>(0)
+        )?,
+        "Resolve the pending publication or merge before changing this workspace."
+    );
+    Ok(())
+}
+
 fn safe_reason(error: &anyhow::Error) -> String {
     error.downcast_ref::<&'static str>().copied()
         .filter(|message| message.len()<=256 && !message.chars().any(char::is_control))
@@ -79,19 +91,31 @@ pub(crate) fn generation(db: &Connection, attempt: &str, bind: bool) -> Result<S
             .context("Expected an isolated task worktree.")?,
     );
     let common = Path::new(repository.strip_prefix("git:").context("Expected Git.")?);
+    let backlink = dir.join("gitdir");
+    let common_link = dir.join("commondir");
     ensure!(
         root.canonicalize()? == root
             && dir.canonicalize()? == dir
             && dir.parent() == Some(common.join("worktrees").as_path())
-            && Path::new(std::str::from_utf8(&regular(&dir.join("gitdir"), 4096)?)?.trim_end())
-                == file,
+            && regular(&backlink, 4096)? == format!("{}\n", file.display()).as_bytes()
+            && dir
+                .join(std::str::from_utf8(&regular(&common_link, 4096)?)?.trim_end())
+                .canonicalize()?
+                == common,
         "The task workspace or its registration changed."
     );
     let identity = |path: &Path| -> Result<_> {
         let m = fs::symlink_metadata(path)?;
         Ok((m.dev(), m.ino()))
     };
+    let database = Path::new(db.path().context("Missing workspace database.")?);
+    let state = database.parent().context("Missing state folder.")?;
+    let instance = state.parent().context("Missing instance folder.")?;
+    let parent = root.parent().context("Missing workspace parent.")?;
+    let artifacts = parent.parent().context("Missing artifacts folder.")?;
     let key = json_hash(&(
+        (database, identity(state)?, identity(instance)?),
+        (identity(parent)?, identity(artifacts)?),
         &id,
         attempt,
         &path,
@@ -100,6 +124,11 @@ pub(crate) fn generation(db: &Connection, attempt: &str, bind: bool) -> Result<S
         identity(root)?,
         identity(&file)?,
         identity(dir)?,
+        (
+            identity(&backlink)?,
+            identity(&common_link)?,
+            identity(&common.join("worktrees"))?,
+        ),
         identity(common)?,
         identity(common.parent().context("Missing project root.")?)?,
     ))?;
@@ -127,7 +156,7 @@ pub(crate) fn safe_path(path: &str) -> bool {
         })
 }
 
-fn regular(path: &Path, limit: u64) -> Result<Vec<u8>> {
+pub(crate) fn regular(path: &Path, limit: u64) -> Result<Vec<u8>> {
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -316,7 +345,7 @@ pub(crate) fn select(
     Ok(next)
 }
 
-fn valid_message(text: &str) -> Result<()> {
+pub(crate) fn valid_message(text: &str) -> Result<()> {
     let lower = text.to_ascii_lowercase();
     ensure!(
         ![
@@ -366,6 +395,8 @@ struct Query {
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Command {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    allow_input: Option<bool>,
     kind: String,
     operation_id: String,
     target: Request,
@@ -386,7 +417,7 @@ fn valid_text(title: &str, body: &str, method: Option<&str>) -> bool {
         && !title
             .chars()
             .chain(body.chars())
-            .any(|c| matches!(c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}'))
+            .any(|c| matches!(c,'\u{061c}'|'\u{200e}'..='\u{200f}'|'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}'))
         && !body
             .chars()
             .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
@@ -426,6 +457,8 @@ pub(crate) fn valid_command(body: &Value) -> bool {
     serde_json::to_value(&c).ok().as_ref() == Some(body)
         && target_ok(&c.target)
         && c.kind == "pull_request"
+        && (c.allow_input != Some(true)
+            || matches!(c.action.as_str(), "create" | "update" | "open"))
         && operation(&c.operation_id)
         && c.prior.as_deref().is_none_or(operation)
         && matches!(

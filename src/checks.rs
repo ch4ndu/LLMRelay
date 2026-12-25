@@ -1820,6 +1820,7 @@ impl CheckService {
                 }),
             )?;
         }
+        crate::scheduler::run_controls::settle_places(&tx)?;
         tx.commit()?;
         Ok(exit_code)
     }
