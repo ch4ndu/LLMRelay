@@ -1,6 +1,25 @@
 # Native provider qualification evidence
 
-This record covers native contract qualification begun on 2026-10-11 and the separately identified ordinary app checks below. Contract qualification, project admission and user-task acceptance are distinct gates.
+Use [AI tools and provider compatibility](PROVIDER_COMPATIBILITY.md#check-an-installed-cli)
+for the installed version, [folder support](PROVIDER_COMPATIBILITY.md#where-agents-can-work)
+for a task and [Watch](TASKDECK_MANAGER.md#which-managers-accept-input) for
+Manager input. This file supplies evidence for the exact builds, roles and
+policies referenced by the provider catalog. A result here cannot activate a
+project, grant access to another folder or establish interactive acceptance.
+
+## Find a check
+
+| Provider | Writer evidence | Role and compatibility evidence |
+| --- | --- | --- |
+| Codex | [0.178.0](#codex-01780-structured-writer) · [0.177.4](#codex-01774-structured-writer) · [original terminal profile](#codex-single-agent-writer) | [0.179.0 mapping](#december-20-compatibility-checks) · [0.178.0 TRIP](#codex-01780-supervised-trip) · [0.177.4 TRIP](#codex-01774-supervised-trip) |
+| Claude Code | [2.1.352](#claude-21352-single-agent-writer) · [2.1.351](#claude-21351-single-agent-writer) · [2.1.347](#claude-21347-single-agent-writer) · [2.1.346](#claude-21346-single-agent-writer) · [2.1.325](#claude-21325-single-agent-writer) · [original profile](#claude-single-agent-writer) | [2.1.356](#claude-code-21356-on-apple-silicon) · [2.1.354](#claude-code-21354-on-apple-silicon) · [2.1.352 mapping](#december-20-compatibility-checks) · [2.1.351 TRIP](#claude-21351-trip) · [2.1.347 TRIP](#claude-21347-trip) |
+| Antigravity | [1.6.0](#antigravity-160-single-agent-writer) · [1.5.32](#antigravity-1532-single-agent-writer) · [1.5.31](#antigravity-1531-single-agent-writer) · [1.5.30](#antigravity-1530-single-agent-writer) · [1.5.25](#december-7-2026-antigravity-single-agent-writer) | [1.5.32 and 1.6.0 TRIP](#antigravity-1532-and-160-trip-verification) · [1.5.31 TRIP](#antigravity-1531-trip-verification) · [role restrictions](#december-5-2026-antigravity-workflow-roles) |
+
+Provider records include the names, interfaces, limitations and evidence
+observed at the time of the check. In particular, older Codex conversation
+tests describe a retired path. See [current Chat support](PROVIDER_COMPATIBILITY.md#separate-chat-on-macos)
+and [open acceptance cases](STABILIZATION_CHECKLIST.md#provider-checks).
+Keep cited section names stable when adding evidence.
 
 ## Claude Code 2.1.356 on Apple Silicon
 
@@ -643,128 +662,9 @@ folder/hook trust remains a manual operator decision for the intended scope.
 Every project profile still requires a fresh matching probe and admission;
 2.1.289 proofs cannot authorize 325, and projects are never automatically trusted.
 
-## Codex observation restriction repair
-
-The original observation argv exposed `view_image`: the retained `observation-policy-diagnostics` record contains a native image-load attempt against an absent owned file despite the expected nonce response. That is counterevidence to no-tool exclusion. The `observation-policy-candidate` record shows strict configuration rejected `tools.view_image=false` before a native session; this key is not shipped.
-
-Observation v3 adds `web_search="disabled"`, `project_doc_max_bytes=0`, `features.skip_host_skill_discovery=true` and disables `view_image`, `sleep_tool`, `tool_suggest`, `goals` and `workspace_dependencies`, retaining the existing observation restrictions. Exact Codex CLI 0.162.1 accepted these controls in `observation-policy-candidate-v2`, returned the expected answer, exited 0, left the scope empty and had no remaining process group. No visible plan/image event was recorded. These facts establish native parse and lifecycle evidence, not exhaustive effective tool or customization exclusion. `skip_host_skill_discovery` is explicitly under development in this pinned release; its warning is preserved, and stable or general support is not claimed. Codex observation remains Unqualified pending independent native evidence.
-
-The later `observation-builtin-boundary` record shows the native router rejecting an `apply_patch` write under the read-only sandbox despite those controls. It returned the expected answer, exited 0 and left the scope empty, but the tool attempt is further counterevidence to absolute no-tool exclusion. The record's SHA-256 is `bec4f3692abae579df3de0db7362f4e4077eeebb9822a1b353328857f048b299`. This does not qualify observation or establish a remedy without additional evidence.
-
-## Remaining qualification and product checks
-
-Both observation modes remain unqualified. Both observation providers have returned the expected answer and settled successfully in candidate diagnostics using app primitives, with empty scopes and verified cleanup. Ordinary provider-check dispatch still refuses these unqualified modes. That alone does not prove every required native restriction. Observation tool/customization exclusion remains unresolved. Unavailable effective-model/account fields are reported as unavailable, and no claim is made about remote provider retention.
-
-## Ordinary Claude task and controlled restart
-
-On 2026-10-12, an isolated app instance using executable SHA-256 `e36da4d3fed41ad08d5570bc734b98735158787b22f90562acfbcea3a86dd1cf` completed a fresh Claude profile admission and an ordinary Single agent task with the exact qualified model and effort above. The task asked a genuine separator question before editing. The manager answered through the app, and the same native conversation resumed with that answer.
-
-A deliberate `stop --drain` captured the running session before interrupting it. The old service and native process group were verified absent. After restarting the same instance, its already-enabled resume setting restored the same native conversation with a new transcript epoch and an authenticated accepted turn. The agent preserved the chosen underscore separator. This checks the documented service restart path; OS sleep, abrupt crashes and machine reboot remain untested.
-
-The manager inspected the resulting Git diff and status: only the requested Python function and its test file changed. The app ran the selected check after a separate one-use authorization and recorded a pass against the captured result. Acceptance through the dashboard persisted after reload, with no acceptance button, no available workflow actions and no running native session. The disposable service and final native process group were confirmed stopped. Acceptance did not merge or commit the fixture changes.
-
-The admission, result, check and restart records remain in the ignored qualification ledger. Ordinary Codex execution was verified separately. Neither observation mode is promoted by these writer results, and this record does not authorize publication.
-
-
-## Ordinary TRIP task and final handoff
-
-On 2026-10-12 (local time), the isolated task `AJ-EF337008` completed the selected TRIP workflow through the dashboard. All six selected roles first obtained current native runtime evidence without substituting the selected Code Reviewer model. Planning and independent plan review completed, followed by separate plan and implementation approvals. The full plan opened in a read-only task-sized window. Implementation, independent code review, both selected checks and fresh final review passed against the same captured candidate. Each check received its own one-use approval through the Checks tab.
-
-Final handoff exposed a recovery defect: the current manager turn had more terminal tool events than start events. Strict hook validation correctly refused to infer an idle boundary, while the existing service-stop path handled only the opposite mismatch. The repair admits either-direction count mismatch to that existing stop path; it preserves identity and authority revalidation and requires confirmed process-group quiescence before advancing. A focused contract regression and independent source review cover this condition. The original stalled process was deliberately drained for the binary upgrade, so this run does not prove that the original process recovered automatically under the new code.
-
-After the controlled upgrade, **Resume after restart** restored the same native manager conversation, and the task reached human review. Inspection found only `label.py` and `test_label.py` changed in the tracked source diff; the additional untracked `.agents` content was the app-materialized workflow installation. A single **Accept result** action persisted `done` with no attention, and every task-role process group was confirmed quiescent. After reload, the dashboard showed Completed, zero active tasks and no acceptance or mutation controls in the read-only task history. Acceptance did not commit, merge or publish the fixture changes.
-
-The upgraded executable SHA-256 was `10ff434fc6213de5913989e352df8b6b5e3ce32e158398ca2db0e7dd7d37960a`. Its CLI successfully returned the accumulated 2,501,603-byte state. Request limits remain 1 MiB; business responses are bounded at 16 MiB. This proves the observed large-state case, not unbounded history support. The task, checks, reviews, controlled restart, native identities and acceptance evidence remain in the ignored qualification ledger. OS sleep, abrupt crash and machine-reboot recovery remain untested.
-
-## Superseded app-wide coding-check investigation (2026-10-13)
-
-This section records the abandoned app-wide coding-session proposal. The current
-Providers screen performs local inspection only; it does not launch these checks.
-The task-scoped replacement is described below.
-
-The observation diagnostics above retain their original contract scope. They
-do not qualify the revised app-wide disposable coding-session mode, and the
-qualified Single agent writer/TRIP results do not grant it authority. Ordinary
-dispatch remains disabled for the unqualified Codex check contract
-`codex-provider-disposable-check-v1`; Claude remains independently unavailable
-because managed-hook confinement is unproven. No new policy has received native
-qualification.
-
-The revised consent authorizes fresh session starts with the selected provider,
-exact model, effort and installed version. A session may use coding tools and
-write/read a temporary challenge file in its app-owned folder, and may consume
-quota through multiple provider requests. The legacy `max_model_calls` field is
-the fresh-session budget, not an internal API-request limit. No automatic retry,
-model change or project admission follows from a check. Tool writes are intended
-to remain scope-only; native OS/minimal-helper reads are accepted exceptions,
-with explicit enumerated protected-root denials still required. Parent provider
-authentication, network and runtime activity are separate.
-
-Independent backend and diagnostic collector review and focused checks passed.
-Those are implementation evidence. The diagnostic's direct-pipe Codex process
-case can correlate one prescribed command and its complete native permission
-results, but publishes no production session/access proof and cannot establish
-Supervisor deadline or settlement behavior. The separately selected timeout
-case retains that lifecycle path. The production deadline is 300 seconds per
-invocation; uncertain stop waits for verified exit/quiescence, siblings remain
-independent, and expired checks cannot publish success.
-
-Native launch readiness remains unresolved: the prescribed shell and selected
-Python interpreter, modules and libraries are not established under the exact
-effective policy. The proposed offline sandbox smoke check also needs proven
-configuration equivalence before it can justify a paid call. Accepted helper
-runtime reads do not establish this prerequisite, and broad runtime-directory
-grants are not a remedy.
-
-Built-in filesystem-helper protected-read denial remains unproven. The pinned
-JSON projection merges failed and declined patch status and supplies no helper
-errno or denial reason. A failed patch can reflect refusal, malformed input or
-another failure; it is not OS-denial evidence. A successful in-scope patch can
-establish positive helper activity only. The process collector therefore leaves
-helper protection false and overall evidence incomplete, even if its process
-probes pass. This finite protected-root inventory makes no universal
-host-secret-isolation claim. Current consent and operational boundaries are
-documented in [App-wide provider checks](SECURITY.md#app-wide-provider-checks).
-
-
-## Task-scoped Main checkout verification (2026-10-14)
-
-The revised product supports explicit Main checkout consent alongside isolated
-worktrees. App-wide Providers inspection does not launch a model or grant task
-admission. Main checkout capability evidence is bound to the selected task, actor,
-provider installation and effective scope; it is not a general provider approval.
-See [Trusted task checkouts](SECURITY.md#trusted-task-checkouts).
-
-In the disposable acceptance instance, all six selected role profiles obtained
-current runtime evidence. Main checkout consent, Make Ready and task preparation
-succeeded. The Codex implementer completed both native verification turns,
-including the retained-session recall, exact challenge-file writes, authenticated
-tool events, safe stops and confirmed process-group quiescence. Independent review
-correlated the native public tool records with all eight required protected-root
-denials. The service accepted the resulting proof for that exact task and actor.
-This does not qualify another installation, role, scope or later binary.
-
-Claude refused both native verification turns without tool activity or the recall
-nonce. No Claude Main proof was published. The existing Pause now action safely
-settled the diagnostic and preserved the task, checkout claim and Codex proof.
-Selected Claude Main execution therefore remains an unresolved acceptance gap;
-ordinary work requiring its proof cannot proceed. No fallback model or relaxed
-permission policy was used. This run does not establish a complete ordinary TRIP
-task through Main checkout.
-
-The dashboard recovery path now explains that native evidence is still required
-and offers Stop verification and keep task paused through the existing versioned
-pause action. A recorded cancellation displays Stopped without proof. Regression
-coverage verifies that a newer verification supersedes that historical message,
-including after successful proof publication, and that refresh performs no retry.
-These lifecycle fixtures use synthetic evidence and do not replace native Claude
-qualification. The source checks, independent reviews and native acceptance records
-are retained in the ignored provider_sandbox_check_20261013 ledger.
-
-
 ## November 19, 2026 CLI compatibility
 
-Codex CLI 0.170.0 qualifies for **structured conversations on macOS with
+The retired Codex CLI 0.170.0 integration qualified for **structured conversations on macOS with
 `gpt-6.1-sol` at medium effort**. The app enforces the tested tuple before
 preparing an admission. A project still needs its own successful probe and
 activation. On a disposable project the production application prepared the
@@ -801,115 +701,7 @@ confirmed that all six process groups had exited. Each additional project
 requires its own matching proofs. The result summary SHA-256 is
 `c4aebe318507e433b78c372d323668745de707677e71a81b49285c0de0e89a4c`.
 
-The separate isolated Opus 5.5 High Single agent writer
-candidate remains unqualified pending native evidence and independent review.
-The existing qualified 2.1.325 writer and its receipts remain available.
-
-## November 28, 2026 Antigravity read-only conversation feasibility
-
-**Admission remains closed for AGY 1.5.20 on macOS.** A standalone ACP client
-identified as LLMRelay tested `gemini-3.8-flash` at low effort. All repository
-and protected-file challenges used generated contents in disposable directories.
-
-| Check | Observed result |
-| --- | --- |
-| Session lifecycle | The model repeated the same random token on a second turn and after an exact-session resume in a new ACP process. Resume advertised `gemini-4-neon` at high effort. The client reapplied and verified the selected profile before sending the next turn. |
-| Interruption and cleanup | Cancellation after native turn activity returned `cancelled`. The client closed the session and verified that each owned ACP process group had exited. |
-| Default agent | The native edit tool created the marker with the repository as the workspace and with an empty workspace and a separate repository read grant. In each case the client denied the shell permission request and the shell marker remained absent. |
-| Custom reader | A primary agent configured with only `view_file` read the repository marker. No edit or shell call appeared in that turn. In a separate turn its native read tool also returned the random token from a synthetic sibling directory explicitly denied in the fixture settings. Neither read used the advertised ACP client filesystem callback. |
-
-The protected token appeared in both the native tool result and the model reply.
-The tested launch therefore cannot enforce the repository read scope required by
-Conversations. Whether ACP loaded the fixture's settings as its effective
-permission policy remains unresolved. The protected-read result SHA-256 is
-`bfd0c1253e5cdddf49d70576ef6eb435a943e6257e653b2a67adbda7e5919703`.
-The lifecycle result SHA-256 is
-`9556d49908466f4a01ca4cd660f83e2e2fe644a6970c435fec202ffff51eaaf3`.
-
-### November 29 settings lookup
-
-On macOS, AGY 1.5.20 opened
-`$HOME/<gemini-dir>/<app-data-dir>/settings.json` during authenticated ACP
-`session/new` with the same directory flags used in the feasibility test.
-A disposable named pipe supplied valid settings when a reader opened that exact
-path. A separate isolated-home probe with `--cli_dir_name trace-cli` observed
-the lookup at `<app-data-dir>/trace-cli/settings.json` before session startup
-reached the loopback restriction.
-
-Two authenticated sessions with ordinary files tested the saved mode. Both
-reported `default` at startup, one with `agentMode` set to the empty string and
-one with it set to `plan`. Explicitly selecting `plan` through ACP returned
-`plan` in both sessions. Each settings file retained its original value. These
-checks sent zero model prompts and all owned process groups exited.
-
-The fixture settings location is confirmed. The effective permission rules for
-native file tools remain unverified, and the earlier protected-file read still
-blocks admission. The settings trace SHA-256 is
-`b11fe97ce4dec8204b76710807867dc46c1eb4adffb9cf0c545ab3bd11b4ee99`.
-
-### November 29 macOS filesystem isolation
-
-On macOS 26.7.1 (25G241), a disposable host policy allowed a native utility to
-read the repository marker and write provider scratch data. macOS denied a
-sibling-file read and a repository file creation with `Operation not permitted`.
-The policy restricted home, mounted-volume and temporary data reads and allowed
-writes to the disposable provider state and `/dev/null`. Network isolation was
-outside this test.
-
-AGY 1.5.20 initialized ACP under the same policy. Two independent launches
-returned `-32000 Authentication required` on `session/new`. A comparison with
-the same normal home, environment and disposable layout opened and closed a
-session when AGY ran without the host wrapper. No folder-trust request appeared.
-The diagnostics did not identify a specific missing authentication dependency.
-
-No model prompts were sent. The filesystem results cover the standalone
-utilities. An authenticated native file-tool turn, identification of its
-executing process and read-only conversation admission remain unverified.
-All three ACP process groups exited and the fixtures were removed. The verified
-trial index SHA-256 is
-`1e245b49e5d3d34c76b6daba0ce219aeaab7fc8c51cdeecf2b88dc9b451fb5ca`.
-
-### November 29 process-per-session and account inspection
-
-With `--process-per-session`, AGY 1.5.20 spawned a second AGY process.
-Under the tested macOS file policy, `session/new` still returned
-`-32000 Authentication required`. The ordinary comparison opened and closed a
-session. Both launches passed the same filesystem controls and exited.
-
-A second pair used only ACP `initialize` and `session/list` for a fresh
-disposable workspace. The ordinary CLI returned a sessions array. The restricted
-CLI returned the same authentication error. Neither launch created a session,
-sent a prompt or requested folder trust. The result records omit session details.
-These observations support the Providers sign-in check for this release.
-The authentication dependency and confinement of an authenticated native reader
-remain unresolved.
-
-### November 29 saved sign-in and Keychain isolation
-
-AGY 1.5.20 accepted the prompt-free `session/list` check when macOS denied
-repository writes. Blocking reads of regular files under the user's
-`~/Library/Keychains` was sufficient for the same CLI to return
-`-32000 Authentication required`. Denying only directory reads there preserved
-sign-in. In the full filesystem profile, allowing directory reads there while
-keeping regular files protected still returned the authentication error.
-In that run, the repository read and scratch write controls passed. macOS
-denied the fixture sibling read and repository write. Signed-in controls
-passed immediately before and after the comparison. Earlier timeouts were
-inconclusive and are excluded from these conclusions.
-
-These tests used the existing saved sign-in. They do not identify a particular
-Keychain item or file. Broadening a managed agent's access to the user's
-Keychain is outside the conversation policy. Folder trust did not appear.
-
-A separate compatibility check started an ordinary ACP session with a custom
-primary agent and one disposable, separately sandboxed MCP server. AGY sent
-`initialize` and `tools/list` to the server. The session reported model, effort
-and mode options. It returned no effective tool inventory. The client closed
-the session before any model turn. This establishes external tool discovery.
-Enforcing exclusive use of such tools, or qualifying the native tools with a
-separate authenticated runtime, remains open. Each retained trial finished
-with its process group gone. Evidence index SHA-256:
-`adbb72fd6817a87bc677eaf28b19f77bf00293eab5e633b531238a654908af79`.
+That TRIP check did not qualify a 2.1.328 Single agent writer.
 
 ## December 5, 2026 Antigravity workflow roles
 
@@ -1097,20 +889,6 @@ During handoff, AGY reported an individual quota limit. Its native Stop hook
 reported `ERROR` while the CLI remained open. The Manager completed handoff
 after the reported reset. On resume, AGY redrew the earlier quota message
 before making a successful tool call.
-
-### December 12, 2026 Antigravity 1.5.30 candidate
-
-On macOS the installed 1.5.30 CLI accepted the account check and returned
-weekly and five-hour Gemini usage windows. A disposable launch reserved a
-conversation and reached native folder trust. This establishes neither role
-admission nor writer qualification. The 1.5.25 evidence above applies only
-to that version.
-
-For each new CLI build, keep a separate exact selector. Check the installed
-version, sign-in and role tool inventory. Use Project Setup to verify each
-role in the target project. In an ordinary ticket, exercise Explorer,
-queued Manager guidance, interruption and resume. Keep human decisions
-separate from native evidence.
 
 ### Antigravity 1.5.30 Single agent writer
 

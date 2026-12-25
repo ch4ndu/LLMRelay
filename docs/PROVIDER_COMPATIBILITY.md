@@ -1,5 +1,11 @@
 # Provider compatibility releases
 
+For an installed tool, check [Chat](#separate-chat-on-macos),
+[role and folder support](#where-agents-can-work) and
+[local verification](#check-an-installed-cli). Use [Watch](TASKDECK_MANAGER.md)
+for interactive Manager input. The [evidence record](provider-qualification-20261011.md)
+documents specific tested builds. Catalog publishing is a maintainer task.
+
 The [public repository](https://github.com/ch4ndu/LLMRelay-Compatibility)
 distributes one signed data file per release. Each entry maps an exact CLI
 build and feature to a profile shipped in AgentPane. Protocol, launcher and
@@ -104,7 +110,11 @@ support available. A local check cannot reverse a signed withdrawal.
   Apple Silicon. TRIP needs separate coverage for each selected role using
   the 2.1.351 profile. Update the app and service for automatic Manager
   shutdown at final handoff. Older services can retain an idle Claude session
-  at Review. See the [interactive Manager checks for Claude and AGY](NEXT_MILESTONE_PLAN.md#next-after-the-redesign).
+  at Review. See the [interactive Manager limits](TASKDECK_MANAGER.md#which-managers-accept-input).
+
+The proposed [R11 tests](MILESTONES.md#new-cli-versions-r11) for newer versions
+would require consent for a paid fresh and resumed turn. The current free
+local check does not run those turns.
 
 The remaining steps are for maintainers publishing a catalog. Passing a
 local check does not qualify a build for distribution.

@@ -1,6 +1,6 @@
 # AgentPane
 
-[Product requirements and hands-on checks](PRD.md) describe what you should be able to do and how to spot a regression.
+[Current milestones](docs/MILESTONES.md) · [Release checklist](docs/STABILIZATION_CHECKLIST.md) · [Product requirements](PRD.md) · [Android and iPhone](mobile/README.md)
 
 Open a Git project, describe a task and review the result. AgentPane is a native macOS app with a board, a persistent queue and live agent sessions. You can use one agent for a small fix and a saved team for a larger change in the same project.
 
@@ -128,24 +128,18 @@ In **AI tools → Overview**, choose **Check locally** or **Check again** beside
 
 Check each feature separately. Support for one role does not establish support for another. If a feature stays unavailable, try **Check for updates** and check the provider again. See [local checks and signed updates](docs/PROVIDER_COMPATIBILITY.md#check-an-installed-cli).
 
-Sign-in, writing files and managing a team have separate checks. The table summarizes earlier **Separate workspace** checks on macOS. Each project still needs matching access checks.
-
-| Provider | Model at high effort | Versions and limits |
-| --- | --- | --- |
-| Codex | `gpt-6.3-astra` | [0.177.4](docs/provider-qualification-20261011.md#codex-01774-structured-writer) and [0.178.0](docs/provider-qualification-20261011.md#codex-01780-structured-writer) support Single agent. Interactive Watch uses the 0.178.0 Manager profile. Signed update 2 covered [0.179.0](docs/provider-qualification-20261011.md#december-20-compatibility-checks) on Apple Silicon for sign-in checks, Single agent and all six TRIP roles. Update the app and service for interactive Watch and recheck the team. |
-| Claude Code | `claude-opus-5-5` | [2.1.347](docs/provider-qualification-20261011.md#claude-21347-trip) and [2.1.351](docs/provider-qualification-20261011.md#claude-21351-trip) have Single agent and TRIP checks. [2.1.325](docs/provider-qualification-20261011.md#claude-21325-single-agent-writer) and [2.1.346](docs/provider-qualification-20261011.md#claude-21346-single-agent-writer) support Single agent only. For [2.1.352](docs/provider-qualification-20261011.md#december-20-compatibility-checks) on Apple Silicon, signed update 2 adds six TRIP roles to the [earlier sign-in and Single agent checks](docs/provider-qualification-20261011.md#claude-21352-single-agent-writer). Update the app and service for automatic Manager shutdown at Review. |
-| Google Antigravity | `gemini-4-neon-high` | 1.5.25, 1.5.30, 1.5.31, [1.5.32 and 1.6.0](docs/provider-qualification-20261011.md#antigravity-1532-and-160-trip-verification) have Single agent and TRIP checks. Check each selected role. |
-
-On Apple Silicon, you can select Opus 5.6 High for local testing with Claude Code [2.1.354](docs/provider-qualification-20261011.md#claude-code-21354-on-apple-silicon) or [2.1.356](docs/provider-qualification-20261011.md#claude-code-21356-on-apple-silicon) in a separate worktree. Existing selections and defaults stay the same.
-
-Earlier TRIP checks covered a different interaction path. [Full interactive Manager qualification for Claude and AGY](docs/NEXT_MILESTONE_PLAN.md#next-after-the-redesign) is still pending. Check the exact version and role before choosing a team. See [provider compatibility](docs/PROVIDER_COMPATIBILITY.md).
+Check [supported roles and folders](docs/PROVIDER_COMPATIBILITY.md#where-agents-can-work)
+for your exact CLI build. Sign-in, Chat, writing and running a team have
+separate checks. [Interactive Manager qualification](docs/TASKDECK_MANAGER.md#which-managers-accept-input)
+for Claude Code and AGY Neon remains open. The [provider evidence](docs/provider-qualification-20261011.md)
+records what each tested build demonstrated.
 
 ## Pause, restart and recover
 
 - Use **Pause now** to interrupt a task. To end it before accepting the result, choose **End task…**. Review the affected tasks and folders, then choose whether to keep the work or start over. Wait for confirmation before reusing the folder. Switching to Manual leaves running tasks, approved checks and separately authorized starts in place.
 - **Close window** (⌘W) leaves the service running. **Quit AgentPane** (⌘Q) stops the selected service and waits for it to exit. **Stop service** keeps the app open.
 - After restarting, open the task and choose **Resume after restart** when offered. If an action’s outcome is unclear, refresh and inspect the recorded result before trying again. See [restart and recovery](docs/OPERATIONS.md#restart-and-restore).
-- Choose **Settings → Start fresh…** or **Recovery steps → Start fresh…**. **Keep old data** is selected initially. Check the location and stop status before confirming.
+- Choose **Settings → Service and recovery → Start fresh…** or **Recovery steps → Start fresh…**. **Keep old data** is selected initially. Check the location and stop status before confirming.
 
 ### Data and command-line tools
 
@@ -170,8 +164,7 @@ any data folders or backups.
 | [Operations](docs/OPERATIONS.md) | Inspect sessions, search history, back up and recover. |
 | [Android and iPhone](mobile/README.md) | Pair a phone, guide a task, review changes and confirm delivery. |
 | [Building](docs/BUILDING.md) | Build, test and package AgentPane from source. |
-| [Current progress and limits](docs/NEXT_MILESTONE_PLAN.md) | See what still needs verification. |
-| [Architecture plan](docs/MULTI_WORKFLOW_PLAN.md) | Read the original TRIP and Single agent design. |
-| [Native verification record](docs/provider-qualification-20261011.md) | Inspect provider test evidence and its limits. |
-| [Milestones](docs/MILESTONES.md) | Explore longer-term plans. |
+| [Manager input](docs/TASKDECK_MANAGER.md) | Check which sessions accept input and how to hand back control. |
+| [Permission signals](docs/PERMISSION_SIGNAL_MATRIX.md) | Tell a waiting prompt from a delivered reply or a native decision. |
+| [Project memory and PR delivery](docs/TASKDECK_LEDGER_DELIVERY.md) | Inspect lessons, review commits, approve publication and verify a merge. |
 | [Third-party notices](THIRD_PARTY_NOTICES.md) | Review bundled software notices. |

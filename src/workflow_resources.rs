@@ -6,10 +6,10 @@ use std::sync::OnceLock;
 
 pub const WORKFLOW_VERSION: &str = crate::trip::WORKFLOW_ID;
 pub const WORKFLOW: &str =
-    include_str!("../resources/workflows/trip-explorer-0.17.0-agentpane-1.json");
+    include_str!("../resources/workflows/trip-explorer-0.19.0-agentpane-1.json");
 pub const OVERLAY: &str = include_str!("../resources/prompts/trip-overlay.md");
 const PROGRESSION_POLICY: &str = include_str!(
-    "../resources/trip-explorer/0.17.0/skills/trip-explorer-workflow/assets/progression-policy.json"
+    "../resources/trip-explorer/0.19.0/skills/trip-explorer-workflow/assets/progression-policy.json"
 );
 
 #[derive(Deserialize)]
@@ -21,6 +21,30 @@ struct ProgressionPolicy {
     user_overridable: Vec<String>,
     preserve_verdicts: bool,
     scope: String,
+    role_selection: RoleSelection,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RoleSelection {
+    scope: String,
+    source: String,
+    preserve_defaults: bool,
+    require_qualified_profile: bool,
+}
+
+fn parse_policy(input: &str) -> Result<ProgressionPolicy> {
+    let policy: ProgressionPolicy = serde_json::from_str(input)?;
+    // Validate the upstream declaration without granting chat authority over task assignments.
+    let selection = &policy.role_selection;
+    ensure!(
+        selection.scope == "manager_conversation"
+            && selection.source == "explicit_user_choice"
+            && selection.preserve_defaults
+            && selection.require_qualified_profile,
+        "Unsupported embedded role selection policy"
+    );
+    Ok(policy)
 }
 
 #[derive(Deserialize)]
@@ -52,7 +76,7 @@ fn progression_policy() -> Result<&'static ReviewBudgets> {
     static POLICY: OnceLock<Result<ReviewBudgets>> = OnceLock::new();
     POLICY
         .get_or_init(|| {
-            let policy: ProgressionPolicy = serde_json::from_str(PROGRESSION_POLICY)?;
+            let policy = parse_policy(PROGRESSION_POLICY)?;
             let budgets = policy.review_budgets;
             ensure!(
                 policy.schema == 1
@@ -115,12 +139,35 @@ fn progression_policy_matches_workflow_and_seed_allowances() -> Result<()> {
         "user_overridable",
         "preserve_verdicts",
         "scope",
+        "role_selection",
     ] {
         assert_eq!(workflow[key], policy[key], "{key}");
     }
     for (kind, allowance) in progression_allowances() {
         assert_eq!(workflow["review_budgets"][kind]["initial"], allowance);
     }
+    Ok(())
+}
+
+#[test]
+fn role_selection_requires_explicit_qualified_choices_and_preserved_defaults() -> Result<()> {
+    use serde_json::{json, Value};
+
+    let original: Value = serde_json::from_str(PROGRESSION_POLICY)?;
+    for (key, value) in [
+        ("scope", json!("project")),
+        ("source", json!("automatic")),
+        ("preserve_defaults", json!(false)),
+        ("require_qualified_profile", json!(false)),
+        ("allow_fallback", json!(true)),
+    ] {
+        let mut changed = original.clone();
+        changed["role_selection"][key] = value;
+        assert!(parse_policy(&changed.to_string()).is_err(), "{key}");
+    }
+    let mut missing = original;
+    missing.as_object_mut().unwrap().remove("role_selection");
+    assert!(parse_policy(&missing.to_string()).is_err());
     Ok(())
 }
 

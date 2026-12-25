@@ -30,14 +30,14 @@ def digest(path):
 
 
 PUBLIC_FILES = (
-    'LICENSE', 'README.md', 'PRD.md', 'THIRD_PARTY_NOTICES.md',
+    'LICENSE', 'README.md', 'PRD.md', 'THIRD_PARTY_NOTICES.md', 'mobile/README.md',
     'docs/BUILDING.md', 'docs/OPERATIONS.md', 'docs/PROJECT_SETUP.md',
     'docs/PROVIDER_COMPATIBILITY.md', 'docs/SECURITY.md', 'docs/WORKFLOWS.md',
     'docs/TASKDECK_MANAGER.md', 'docs/TASKDECK_LEDGER_DELIVERY.md',
     'docs/PERMISSION_SIGNAL_MATRIX.md',
 )
 SOURCE_ONLY = {
-    'docs/NEXT_MILESTONE_PLAN.md', 'docs/MULTI_WORKFLOW_PLAN.md', 'docs/MILESTONES.md',
+    'docs/MILESTONES.md', 'docs/STABILIZATION_CHECKLIST.md', 'docs/MOBILE_ARCHITECTURE.md',
     'docs/provider-qualification-20261011.md', 'src/providers/codex/structured_writer.rs',
     'src/providers/codex/structured_writer/manager_terminal.rs',
 }

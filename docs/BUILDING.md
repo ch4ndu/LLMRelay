@@ -31,22 +31,30 @@ It cannot issue a release receipt.
 
 ### Checking the bundled TRIP policy
 
-The 0.17.0 directory is a local snapshot. Its `source-manifest.json`
-records the upstream base, local changes and exact file hashes. Keep prior
-snapshots intact. Compare the policy in
+The 0.19.0 directory pins the upstream commit in `source-manifest.json`.
+The inventory digest covers the sorted `files` object encoded as compact
+JSON. The adaptation contract is reference material. The remaining files
+make up the embedded package. Keep prior snapshots intact. Compare the policy in
 `skills/trip-explorer-workflow/assets/progression-policy.json` under that
 directory with the upstream template, the AgentPane workflow definition
-and new task allowances. Run `cargo test --locked --test contracts progression`
+and new task allowances. Run `cargo test --locked --lib workflow_resources::`
+to check policy parity and the strict role declaration. Run `cargo test --locked --test contracts progression`
 for the decision paths and check the number of matching tests.
 A global skill update leaves the bundled files unchanged.
 
-### Lesson timing
+### Git timing and workspace cleanup
 
-The full script runs `trip_lesson_binds_only_the_reviewed_freeze_even_after_same_byte_repair`
-once by itself, then runs the remaining tests. This case rebuilds missing
-file evidence with Git under the real 100 ms deadline. Parallel Git work can
-consume that budget. To diagnose a failure, inspect the frozen selection
-before checking immediate recall. See [missing lessons](OPERATIONS.md#diagnosing-missing-lessons).
+The full script runs the TRIP and Single agent lesson cases and three macOS
+cleanup cases one at a time, then runs the other tests in parallel. Both
+lesson cases use the real 100 ms deadline for evidence lookup. Parallel Git
+work can consume that budget. To diagnose a failure, inspect the frozen
+selection before checking immediate recall.
+See [missing lessons](OPERATIONS.md#diagnosing-missing-lessons).
+
+The cleanup cases check open files, discarded or merged results, and ended
+workspaces after a restore. Concurrent fixtures can cause a valid cleanup to
+be held. The release run keeps the same ownership checks and requires each
+case to pass.
 
 ### Release verification
 
@@ -178,9 +186,9 @@ and a `permission_prompt` notification through a real managed PTY and role IPC.
 Run it with `cargo test --locked --test runtime`. The fixture launches its own
 test executable, not a model session. It checks exact input bytes, accepted hook
 identity, unchanged launch inventories, attention routing and owned-process cleanup.
-These host-boundary tests do not establish native provider compatibility or
-Claude's handling of a bare image path. The corresponding signal boundaries are
-in [Permission and provider signals](PERMISSION_SIGNAL_MATRIX.md).
+These tests leave native provider compatibility and Claude’s handling of a
+bare image path unverified. See [prompts and waits](PERMISSION_SIGNAL_MATRIX.md#prompts-and-waits-outside-the-permission-list)
+to interpret a notification without a corresponding permission request.
 
 The ordinary contract and managed-PTY fixtures supply a test-only Codex executable
 for version inspection. It reports the contract's pinned version and refuses every
@@ -193,7 +201,7 @@ The separate `native_manager_steer_and_follow_up` fixture is ignored by
 default. It exercises the installed Codex terminal against a simulated
 session with an isolated home, outbound network disabled and a PTY driver.
 It cannot establish live [Manager behavior in Watch](TASKDECK_MANAGER.md).
-See the [native release walkthrough](NEXT_MILESTONE_PLAN.md#native-release-walkthrough)
+See the [release checklist](STABILIZATION_CHECKLIST.md#mac-walkthrough)
 for the task-level checks.
 
 ## Codex capacity observation checks
@@ -224,11 +232,14 @@ for snapshot verification, quarantine and interrupted restore.
 Both the ZIP and disk image include `AgentPane.app` with bundle identifier
 `com.agentpane.menu`. The app runs `AgentPane.app/Contents/Helpers/agentpane`.
 The ZIP also provides the CLI as `bin/agentpane`. Both formats keep the
-README, selected user guides, MIT license, third-party notices and
-`licenses/index.json` with available dependency texts in `share/agentpane/`
-outside the app. References to source files, plans and qualification records
-appear as plain text in these copies. Consult the checkout for those records.
-Private plans and audits stay in the checkout.
+README, product requirements, selected guides, MIT license, third-party
+notices and `licenses/index.json` with available dependency texts in
+`share/agentpane/` outside the app. The [Android and iPhone guide](../mobile/README.md)
+is included at `mobile/README.md`. Build the phone apps separately.
+
+The package keeps links between the included guides. References to the
+roadmap, release checklist, mobile architecture, provider evidence and
+source files become plain text. Read those documents in the repository.
 
 Run `./scripts/package.sh --check-materials` to stage these inputs temporarily
 and print their digest without publishing. Populate the locked Cargo cache

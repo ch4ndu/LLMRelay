@@ -1,6 +1,12 @@
 # Project setup
 
-[Back to README](../README.md)
+[Back to README](../README.md) · [Choose a workflow](#choose-your-setup-path) · [Check a CLI](#providers-local-inspection) · [Choose a folder](#choose-a-task-checkout) · [Prepare a worktree](#workspace-setup) · [Recover setup](#interrupted-setup-and-workspace-recovery)
+
+**First use.** Adding a project and inspecting a CLI are free. For an eligible
+separate workspace, finish local checks and verify on the first real task.
+That task can use credits. A separate paid test requires confirmation.
+[Original folder](PROVIDER_COMPATIBILITY.md#where-agents-can-work) has its
+own checks for each role and folder.
 
 Open **AgentPane.app**. If the local service is offline, open **Settings**
 and choose **Set up and start** on first use or **Start service** if it is
@@ -156,10 +162,13 @@ settings and CLI preferences stay unchanged.
    requires a separate review.
 
 To try a supported paid test instead, select **Review separate paid tests
-for these settings** before continuing. Review the agents and charges.
+for these settings** before continuing. **Check team** lists the roles that
+may use credits and any saved results to verify. If a saved result no longer
+covers a role outside that list, review the new paid check separately.
 The Manager can read selected files. Only the Implementer may edit the
-separate copy. A matching result can be reused. The paid option does not
-authorize future tests.
+separate copy. **Check work access** distinguishes paid tests, verified
+roles and local checks. One role check can make several requests. The
+provider determines the cost. Approval does not cover future tests.
 
 New tasks offer the current team and presets that match it. To switch to
 a different team, choose **Project settings → Setup → Manage TRIP** and
@@ -181,9 +190,8 @@ For 0.179.0, update the app and service, then choose **Check again** in
 **AI tools** to check your exact build and role.
 Earlier structured Managers show activity only.
 Selecting a provider or seeing a model in the list does not qualify it for
-that role. See [typing in Watch](TASKDECK_MANAGER.md) and the
-[Claude and AGY Manager qualification plan](NEXT_MILESTONE_PLAN.md#next-after-the-redesign).
-Full interactive qualification for those two providers is still pending.
+that role. See [which Managers accept input](TASKDECK_MANAGER.md#which-managers-accept-input).
+Interactive qualification for Claude Code and AGY Neon is still pending.
 
 ### Interruptions during preparation
 
@@ -215,7 +223,10 @@ resumed CLI may prompt again.
 
 ### Standalone skills and earlier team configurations
 
-AgentPane includes a local TRIP Explorer 0.17.0 snapshot. It needs no separate installation.
+AgentPane includes TRIP Explorer 0.19.0. It needs no separate installation.
+For a fresh trial, add projects in an empty data folder and check the saved
+team on each project. The standalone workflow’s temporary conversation
+choices do not change AgentPane tasks.
 If you also run the standalone skill from a terminal, its global location is
 `~/.codex/skills/trip-explorer-workflow`. The global runner may still read
 project preferences in `.agents/trip-explorer/config.json`. That file alone
@@ -226,11 +237,8 @@ during discovery and ordinary use. Managed AGY processes set
 `AGY_CLI_DISABLE_AUTO_UPDATE=true`. These settings apply only to processes
 AgentPane starts. Your normal CLI settings stay unchanged.
 See Claude Code’s [update settings](https://code.claude.com/docs/en/setup#disable-auto-updates).
-For Claude 2.1.325, historical writer verification also requires independent
-review of the exact hooks, runner, trust settings and authenticated delivery.
-Folder trust alone is insufficient.
-
-See [provider compatibility and permissions](SECURITY.md) for supported Codex accounts, exact CLI versions, and policy restrictions.
+Folder trust alone cannot qualify a role. See [provider compatibility](PROVIDER_COMPATIBILITY.md)
+for supported profiles and [permissions](SECURITY.md) for account and policy restrictions.
 
 Before a local check, the app cannot tell whether a profile is ready to try. An imported upstream preflight document is validated as installation data, but cannot by itself prove the local executable and application sandbox behavior. Changing a profile creates a pending configuration revision and requires matching evidence before that profile can run. Failed or declined probes preserve the setup draft and do not activate the project.
 
@@ -486,80 +494,29 @@ defaults before saving them.
 
 ### Version-specific writer checks
 
-The following records describe tested profiles. Check the installed version
-in **AI tools** for current support, including local checks and signed updates.
+Check **AI tools → Overview** for the installed version, sign-in and the
+selected model and effort. Follow [provider compatibility](PROVIDER_COMPATIBILITY.md)
+for [role and folder support](PROVIDER_COMPATIBILITY.md#where-agents-can-work).
+Each changed CLI or profile needs a matching check. An earlier
+[qualification record](provider-qualification-20261011.md) cannot activate
+an agent in your project.
 
-The original writer checks covered Codex CLI 0.162.1 and Claude Code
-2.1.289. For current versions, start with the [provider table](../README.md)
-and verify the installed executable and each selected role. Signed update 2
-covered Codex 0.179.0 and Claude Code 2.1.352 on Apple Silicon for Single
-agent and all six TRIP roles. Local checks for 2.1.354 and 2.1.356 are separate.
+- **Claude Code.** On eligible Apple silicon builds, choose **Check locally**
+  and enter `claude-opus-5-6` under **Exact model name** with **High** effort.
+  Existing Opus 5.5 selections stay unchanged. Review the path before
+  trusting a workspace. If sign-in expires, sign in through Claude Code
+  and check again. Release any session hold only after the failed process exits.
+- **Codex.** Use the CLI’s own sign-in. For the structured writer, choose
+  `gpt-6.3-astra` at high effort and check that the full package, including
+  its helpers, is supported. A structured writer shows activity only.
+  [Interactive Watch](TASKDECK_MANAGER.md) has separate requirements.
+- **AGY.** Use a separate worktree and the supported `gemini-4-neon-high`
+  profile at high effort. Check sign-in again before confirming a paid
+  probe. See [AGY folder trust and tools](#providers-local-inspection).
 
-Claude Code [2.1.325](provider-qualification-20261011.md#claude-21325-single-agent-writer)
-and [2.1.346](provider-qualification-20261011.md#claude-21346-single-agent-writer)
-also support the writer with `claude-opus-5-5` at `high` effort in an isolated
-worktree. Neither version supports Main checkout or six-role TRIP.
-Before asking you to confirm a paid writer probe, the native app checks the
-installed CLI version and the selected model and effort with the local service.
-This check uses no model calls. If the profile is incompatible, edit it and
-check **AI tools → Overview** again. If the service cannot report profile compatibility,
-update the service first. Sign-in is reported separately.
-The Mac app checks AGY sign-in again before a paid AGY probe. It also
-checks version compatibility before requesting Main checkout verification.
-
-For Claude Code 2.1.354 or 2.1.356 on Apple Silicon, choose **Check locally**
-in **AI tools → Overview**.
-In the writer or team settings, enter `claude-opus-5-6` in **Exact model name**,
-choose **High**. Start with a separate workspace. Verify the writer or each
-selected role again for this project. Existing Opus 5.5 choices stay in place.
-See the qualification limits for [2.1.354](provider-qualification-20261011.md#claude-code-21354-on-apple-silicon) and [2.1.356](provider-qualification-20261011.md#claude-code-21356-on-apple-silicon).
-
-The first signed [Claude Code 2.1.352 update](provider-qualification-20261011.md#claude-21352-single-agent-writer)
-covers sign-in and Single agent writing on the reviewed Apple Silicon Mac
-build. Use `claude-opus-5-5` at high effort in a separate workspace.
-Each TRIP role needs its own compatible profile and matching project check.
-The update grants no access to the original folder.
-
-For Claude Code 2.1.347 or 2.1.351 on macOS, select `claude-opus-5-5` at
-`high` effort in a separate workspace. AgentPane checks the selected model
-and CLI sign-in before requesting paid verification. If sign-in expires,
-sign in with Claude Code, confirm the check in **AI tools → Overview**
-and check **Sessions** for a provider hold. Release the hold only after
-the failed process exits.
-
-A changed CLI version needs fresh checks. For Single agent writing on
-[2.1.347](provider-qualification-20261011.md#claude-21347-single-agent-writer)
-or [2.1.351](provider-qualification-20261011.md#claude-21351-single-agent-writer),
-verify and activate the writer profile separately. Claude may ask you to
-trust the entire repository. Check both folder names before you agree.
-
-For structured Codex, sign in through the normal CLI. Use **gpt-6.3-astra**
-at **high** effort in a separate workspace on macOS. Check **AI tools →
-Overview** first. AgentPane includes [0.177.4](provider-qualification-20261011.md#codex-01774-supervised-trip)
-and [0.178.0](provider-qualification-20261011.md#codex-01780-supervised-trip).
-For 0.179.0, [local checks or a signed update](PROVIDER_COMPATIBILITY.md)
-must cover the CLI and both helpers from the complete package for writing or TRIP.
-
-For TRIP, the app handles discovery, access checks and follow-up reports
-within your approvals. The Final Verifier starts fresh. The structured
-Single agent writer and non-Manager TRIP roles show activity only. See
-[Manager controls](TASKDECK_MANAGER.md) for interactive Watch requirements.
-
-AGY 1.5.25, [1.5.30](provider-qualification-20261011.md#antigravity-1530-single-agent-writer), [1.5.31](provider-qualification-20261011.md#antigravity-1531-single-agent-writer), [1.5.32](provider-qualification-20261011.md#antigravity-1532-single-agent-writer) and [1.6.0](provider-qualification-20261011.md#antigravity-160-single-agent-writer) support isolated writing with `gemini-4-neon-high` at high effort.
-
-Upgrading requires a fresh matching profile probe and admission. Proof applies only to
-the verified CLI version. The native qualification records describe the tested
-[Codex profile](provider-qualification-20261011.md#codex-single-agent-writer)
-and [Claude profile](provider-qualification-20261011.md#claude-single-agent-writer)
-and their evidence limits. Qualification allows the app to attempt a profile's
-admission probe; it does not activate a profile or replace its current capability
-proof.
-
-The unqualified repository-reader/reviewer execution paths are retired. Their
-stored metadata does not activate a profile. Codex and Claude writer support,
-local installation/authentication diagnostics and historical check receipts remain.
-App-wide model-check starts are refused; preserved observation metadata is part
-of compatibility validation, not permission for a model call.
+If the service cannot report compatibility, update it first. For an
+incompatible combination, edit the selection and recheck before committing
+to a paid test. The retired reader and reviewer presets cannot start work.
 
 ## Existing workflow files
 

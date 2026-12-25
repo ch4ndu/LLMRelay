@@ -2731,9 +2731,9 @@ fn seed_synthetic_installed_project(
     provider: Provider,
 ) {
     let package_root =
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("resources/trip-explorer/0.17.0");
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("resources/trip-explorer/0.19.0");
     let source: serde_json::Value = serde_json::from_str(include_str!(
-        "../resources/trip-explorer/0.17.0/source-manifest.json"
+        "../resources/trip-explorer/0.19.0/source-manifest.json"
     ))
     .unwrap();
     let files = source["files"].as_object().unwrap();
@@ -10511,7 +10511,7 @@ fn trip_setup_separates_probe_install_and_preimage_authority() {
     .unwrap();
     assert_eq!(installed_config["reports"]["format"], "md");
     let source: serde_json::Value = serde_json::from_str(include_str!(
-        "../resources/trip-explorer/0.17.0/source-manifest.json"
+        "../resources/trip-explorer/0.19.0/source-manifest.json"
     ))
     .unwrap();
     let expected_helpers: serde_json::Map<String, serde_json::Value> = source["files"]
@@ -17965,7 +17965,7 @@ fn blocked_role_result_invalidates_transition_authority_and_acceptance() {
 #[test]
 fn source_manifest_provenance_is_portable_and_stale_workspace_or_session_pins_fail_closed() {
     let manifest: serde_json::Value = serde_json::from_str(include_str!(
-        "../resources/trip-explorer/0.17.0/source-manifest.json"
+        "../resources/trip-explorer/0.19.0/source-manifest.json"
     ))
     .unwrap();
     let repository = manifest["source_repository"].as_str().unwrap();
@@ -17973,8 +17973,8 @@ fn source_manifest_provenance_is_portable_and_stale_workspace_or_session_pins_fa
     assert_eq!(repository, "trip-explorer-workflow");
     assert!(!repository.starts_with('/'));
     assert!(!repository.contains("/Users/"));
-    assert_eq!(manifest["source_dirty"], true);
-    assert_eq!(source_head, "47a05f5b88ea1e3491abee1195a24b369ff64bd8");
+    assert_eq!(manifest["source_dirty"], false);
+    assert_eq!(source_head, "1351972ddf48d1fde2e7d3f4900eb0a8a1f1aa4f");
     let workflow: serde_json::Value = serde_json::from_str(workflow_resources::WORKFLOW).unwrap();
     assert_eq!(workflow["id"], agentpane::trip::WORKFLOW_ID);
     assert_eq!(workflow["package_version"], manifest["version"]);
@@ -18474,7 +18474,7 @@ fn trip_review_budgets_and_final_sessions_preserve_fresh_only_compatibility() {
         "code:5,final:1,plan:5".into(),
     );
     let policy: serde_json::Value = serde_json::from_str(include_str!(
-        "../resources/trip-explorer/0.17.0/skills/trip-explorer-workflow/assets/progression-policy.json"
+        "../resources/trip-explorer/0.19.0/skills/trip-explorer-workflow/assets/progression-policy.json"
     ))
     .unwrap();
     let view = progression_view(&fixture.store, &task);
@@ -34000,6 +34000,7 @@ fn ordinary_role_context_exposes_exact_bounded_contract_without_new_authority() 
             "edit_set_over_eight",
             "large_file_refactor",
             "ownership_unresolved",
+            "user_request",
             "not_invoked"
         ])
     );
@@ -34261,16 +34262,45 @@ fn ordinary_role_context_exposes_exact_bounded_contract_without_new_authority() 
         .unwrap()
         .contains("control.sock"));
 
-    let explorer = agentpane::trip::record_explorer_decision(
-        &fixture.store,
-        &manager,
-        &serde_json::json!({
-            "stage":"planning","trigger":"not_invoked","activated":false,
-            "census":{"available":1,"configured":1,"requested":0,"planning_triggers_matched":[]},
-            "limits":{"max_words":400}
-        }),
-    )
-    .unwrap();
+    let mut decision = serde_json::json!({
+        "stage":"planning","trigger":"not_invoked","activated":false,
+        "census":{"non_mechanical_files":9,"planning_triggers_matched":[],
+                  "remaining_uncertainty":"none"},
+        "limits":{"max_words":400}
+    });
+    let record = |input: &serde_json::Value| {
+        agentpane::trip::record_explorer_decision(&fixture.store, &manager, input)
+    };
+    assert!(record(&decision)
+        .unwrap_err()
+        .to_string()
+        .contains("consumer"));
+    decision["census"]["consumer_checks"] = serde_json::json!({"Queue":"queue tests","Watch":" "});
+    assert!(record(&decision)
+        .unwrap_err()
+        .to_string()
+        .contains("consumer"));
+    decision["census"]["consumer_checks"]["Watch"] = serde_json::json!("terminal replay");
+    decision["census"]["planning_triggers_matched"] = serde_json::json!(["contract_change"]);
+    assert!(record(&decision)
+        .unwrap_err()
+        .to_string()
+        .contains("trigger"));
+    decision["census"]["planning_triggers_matched"] = serde_json::json!([]);
+    let explorer = record(&decision).unwrap();
+    assert_eq!(explorer["activated"], false);
+    let saved: String = fixture
+        .connection()
+        .query_row(
+            "SELECT census_json FROM trip_explorer_decisions WHERE id=?1",
+            params![explorer["decision_id"].as_str().unwrap()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&saved).unwrap(),
+        decision["census"]
+    );
     let profile = workflow::execute(
         &fixture.store,
         &HumanCommand::UpsertProfileSet {
@@ -35650,7 +35680,7 @@ fn mb10_plan(fixture: &Fixture, context: &RoleContext, label: &str) -> serde_jso
         context,
         &serde_json::json!({
             "stage":"planning", "trigger":"not_invoked", "activated":false,
-            "census":{"fixture":"MB10"}, "limits":{"max_words":100}
+            "census":{"non_mechanical_files":8,"planning_triggers_matched":[]}, "limits":{"max_words":100}
         }),
     )
     .unwrap();
@@ -71169,7 +71199,7 @@ fn progression_legacy_replan_keeps_the_parent_and_binds_a_current_successor() {
         result.detail["effect"]["child_attempt_id"]
     );
     assert_eq!(next["current_policy"], true);
-    assert_eq!(next["workflow_version"], "trip-explorer-0.17.0-agentpane-1");
+    assert_eq!(next["workflow_version"], "trip-explorer-0.19.0-agentpane-1");
     assert_eq!(next["budgets"][0]["remaining"], 1);
     assert_eq!(next["budgets"][2]["initial"], 1);
     assert_eq!(next["budgets"][2]["extension"], 2);

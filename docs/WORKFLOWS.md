@@ -1,6 +1,12 @@
 # Tasks, agents, and verification
 
-[Back to README](../README.md)
+[Back to README](../README.md) · [Create a task](#create-and-run-tasks) · [Review a result](#review-choices) · [Watch](#task-page-and-watch) · [Reports](#task-reports-and-documents) · [Memory](#project-memory)
+
+Open **Queue** to see decisions and running sessions across projects.
+Use the **Tasks** menu for **Ideas** (drafts), **Up next** (order, limits and
+waiting reasons), **Board** (all columns), **Done** and **History**. The
+[delivery guide](TASKDECK_LEDGER_DELIVERY.md#delivering-a-result) covers
+local commits, PR creation, updates and merge approvals.
 
 ## Choose a workflow
 
@@ -12,7 +18,7 @@ for each task. Editing a preset leaves existing tasks and sessions alone.
 
 | Workflow | What you do | What the app adds |
 | --- | --- | --- |
-| Single agent | Describe a task, select one agent, review its result. | A working copy, saved progress, optional checks and a final acceptance step. |
+| Single agent | Describe a task, select one agent, review its result. | Work in the chosen folder, saved progress, optional checks and a final acceptance step. |
 | TRIP | Describe a task, approve its plan and implementation, then review the final result. | A Manager and separate planning, implementation and review roles. |
 
 For a first small task, start with [Single agent](#single-agent-workflow).
@@ -50,7 +56,7 @@ The service calls a queued task `ready`. A queued verification starts its
 five-minute window when the service reserves that task. Changes to the
 authorized scope require another review.
 
-Open the **Tasks** section menu for [History](#workflow-and-provider-comparisons), [Templates, schedules and notes](#recipes-and-reusable-project-profiles) and **Sessions and permissions**. Use **Settings → Service and recovery** for [local service controls](OPERATIONS.md#background-service-and-menu-bar).
+The **Tasks** menu also includes [Templates and Schedules](#recipes-and-reusable-project-profiles), [Project notes](#project-knowledge-with-explicit-provenance) and **Sessions and permissions**. Use **Settings → Service and recovery** for [local service controls](OPERATIONS.md#background-service-and-menu-bar).
 
 ## Provider-independent TRIP roles
 
@@ -61,10 +67,9 @@ and Antigravity when the exact CLI, model, effort and workspace have passed
 the required checks. AgentPane never substitutes a provider when a check
 fails or capacity runs out.
 
-Earlier Antigravity checks cover 1.5.25, 1.5.30, 1.5.31, 1.5.32 and 1.6.0
-on macOS in a separate workspace. Check **AI tools** and prepare the
-selected team for current access. A past role check alone cannot establish
-[interactive Manager support](TASKDECK_MANAGER.md).
+Review [supported roles and folders](PROVIDER_COMPATIBILITY.md#where-agents-can-work)
+in **AI tools** and prepare the selected team for this project. A role check
+alone cannot establish [interactive Manager support](TASKDECK_MANAGER.md).
 
 See [functional qualification](PROJECT_SETUP.md#capability-checks-and-setup-recovery)
 and its [security boundary](SECURITY.md#functional-qualification-and-local-authority).
@@ -86,9 +91,8 @@ for restart previews, capacity delays and recovery records.
 
 ### How AgentPane runs TRIP
 
-AgentPane bundles a local TRIP Explorer 0.17.0 development snapshot based on
-`47a05f5b88ea1e3491abee1195a24b369ff64bd8` with local changes.
-The source manifest pins the
+AgentPane bundles TRIP Explorer 0.19.0 from commit
+`1351972ddf48d1fde2e7d3f4900eb0a8a1f1aa4f`. The source manifest pins the
 templates and optional helpers by content. A separate AgentPane overlay
 controls role launch, context, build ownership, reviews and approval gates.
 Reviewers check the evidence for the selected changes and flag missing inputs.
@@ -102,10 +106,20 @@ A project-local installation is informational. Team setup reads approved
 project guidance and leaves standalone files alone. Older file-based
 activations and attempt history keep their original identities.
 
-Registering a Git repository creates a project record. Project setup verifies
-the selected workflow before task creation. Explorer runs only when the
-workflow’s recorded conditions require it. Existing `final_reviewer`
-identifiers remain a storage compatibility detail.
+Project setup verifies the selected team. Use task controls to change an
+assignment. A message in Watch or Chat cannot change the team or carry a
+temporary role choice into other tasks.
+
+When a plan needs non-mechanical edits in more than eight production files,
+the Manager requests Explorer unless it can name each affected consumer,
+the check for that consumer and any remaining uncertainty. This exception
+only covers the file count. Explicit exploration requests, contract changes,
+cross-module work, broad audits and unresolved ownership still apply.
+
+The Manager asks one question at a time and includes the revision,
+recommendation, evidence, risk and impact on credits. Routine reports summarize
+elapsed time, decisions, calls, known costs, checks and remaining work. Ask for
+timing details when diagnosing a delay. Unknown costs stay unknown.
 
 ## Create and run tasks
 
@@ -765,7 +779,7 @@ contract candidate alone is not a qualified role profile.
 
 ## Recipes and reusable project profiles
 
-Choose **Automation → Templates → New template**. Enter the task text,
+Choose **Tasks → Templates → New template**. Enter the task text,
 acceptance criteria and priority. A template saves literal text, with no
 executable substitutions.
 
@@ -814,7 +828,7 @@ A plan/code reviewer stopped before a native session identity was recorded canno
 
 A trusted accepted resumed turn can supersede its own prior unconsumed blocked or needs-input report only under exact session, generation, configuration, epoch and invocation fences. Supersession preserves the report and correlated audit; it does not fabricate workflow consumption. Releasing a matching resume-failed hold, advancing the task version and retiring invalidated transition proposals occur in one transaction. Independent committed controls and still-current blockers remain binding. Merely starting a process or sending input cannot perform this reconciliation.
 
-Permission decisions, response delivery, native resolution, role report submission, verification and your acceptance remain separate. A native notification or failed turn does not consume a review call or imply a role verdict. See [operations](OPERATIONS.md#permission-notices-and-appearance) and the [signal matrix](PERMISSION_SIGNAL_MATRIX.md).
+Permission decisions, response delivery, native resolution, role report submission, verification and your acceptance remain separate. A native notification or failed turn does not consume a review call or imply a role verdict. See [permission requests and outcomes](PERMISSION_SIGNAL_MATRIX.md#what-needs-a-decision) and [waiting sessions](OPERATIONS.md#permission-notices-and-appearance).
 
 ## Workflow and provider comparisons
 
@@ -918,11 +932,11 @@ is unavailable, the service never substitutes a newer one.
 
 Editing creates an immutable draft revision while the current approval remains effective. Replacement approval names the previous approved revision. Archive excludes the entry from future selection and retains its history. Revalidation records a new scoped source observation; it neither changes the statement nor approves it.
 
-For a project draft, open **Automation → Task notes**, select the
+For a project draft, open **Tasks → Project notes**, choose **Task notes**, select the
 approved revisions and preview the attachment. Choose **Save task notes…**.
 Return to the task and choose **Queue task…**. **Decisions → Task notes**
 stores comments separately from these attachments.
 
-A failed attachment leaves the draft available for correction. Attempt admission freezes the selected block atomically with the attempt. Rework inherits exact selectors; changed or unavailable evidence can hold continuation. For rework, Automation offers **Save notes for next run** and **Save notes and start a new run…** with current parent/result/version checks. Automatic review settlement remains recorded while a knowledge hold prevents child creation or allowance consumption. Material knowledge changes invalidate TRIP plan-approval carry; freshness-only acknowledgement can preserve otherwise eligible carry.
+A failed attachment leaves the draft available for correction. Attempt admission freezes the selected block atomically with the attempt. Rework inherits exact selectors; changed or unavailable evidence can hold continuation. For rework, **Task notes** offers **Save notes for next run…** and **Save notes and start a new run…** with current parent/result/version checks. Automatic review settlement remains recorded while a knowledge hold prevents child creation or allowance consumption. Material knowledge changes invalidate TRIP plan-approval carry; freshness-only acknowledgement can preserve otherwise eligible carry.
 
 Preview allows at most 16 selections and an 8 KiB wrapped knowledge block. Whole entries that do not fit are listed as omitted; a selection with no fitting entry is refused. Task context retains its 1 MiB limit and existing paging. **Frozen and available in context** describes retained task reference bytes, not provider receipt or understanding.

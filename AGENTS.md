@@ -1,6 +1,7 @@
 # AgentPane Project Instructions
 
-AgentPane is a native SwiftUI and AppKit macOS app with a local Rust workflow host and SQLite state.
+AgentPane has a native SwiftUI and AppKit macOS app, a local Rust workflow host
+with SQLite state and Compose Multiplatform companions for Android and iPhone.
 Read the current implementation and only the guides relevant to the task.
 
 ## Contract Routing
@@ -16,7 +17,9 @@ Read the current implementation and only the guides relevant to the task.
 | Sessions, recovery, startup and diagnostics | [Operations](docs/OPERATIONS.md) |
 | Authentication, permissions and isolation | [Security](docs/SECURITY.md) |
 | Build, test commands and local packaging | [Building](docs/BUILDING.md) |
-| Roadmap and current milestone plan | [Milestones](docs/MILESTONES.md), [Next milestone](docs/NEXT_MILESTONE_PLAN.md) |
+| Roadmap and open decisions | [Milestones](docs/MILESTONES.md) |
+| Installed Mac, Android, iPhone and release acceptance | [Release checklist](docs/STABILIZATION_CHECKLIST.md) |
+| Companion setup, architecture and Kotlin guidance | [Phone guide](mobile/README.md), [Mobile architecture](docs/MOBILE_ARCHITECTURE.md), [Mobile engineering](mobile/AGENTS.md) |
 
 ## Required Gates
 

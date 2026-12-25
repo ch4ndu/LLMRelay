@@ -31,15 +31,15 @@ has the keyboard, release it there first.
 
 AgentPane includes the Codex 0.178.0 profile. For Codex 0.179.0, update
 both the app and service and choose **Check again** beside Codex in
-**Providers**. [Local checks or a signed update](PROVIDER_COMPATIBILITY.md)
+**AI tools**. [Local checks or a signed update](PROVIDER_COMPATIBILITY.md)
 must cover the Manager on your exact build. Recheck the team and start a new task.
 Earlier app versions require 0.178.0 for interactive structured Managers.
 
-Claude Code 2.1.352 needs its own TRIP Manager check. Update the app and
-service to close the Manager automatically at final handoff. On older
-versions, a Manager can remain open at Review and hold a session slot.
-Return the keyboard in Watch if the service is waiting to close the session.
-See the [separate interactive Manager checks for Claude and AGY](NEXT_MILESTONE_PLAN.md#next-after-the-redesign).
+Interactive Manager checks for Claude Code and AGY Neon are still open.
+A writer check or a completed team probe cannot establish keyboard control.
+If a Manager stays open at Review, return the keyboard in Watch and check
+the session before starting another task. See the
+[provider walkthrough](STABILIZATION_CHECKLIST.md#provider-checks).
 
 The interactive Codex path is for the Manager working on a TRIP task.
 Discovery, access checks, other structured Codex roles and the Single agent

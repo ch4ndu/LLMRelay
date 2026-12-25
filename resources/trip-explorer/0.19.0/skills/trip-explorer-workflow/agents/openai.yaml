@@ -1,0 +1,6 @@
+interface:
+  display_name: "TRIP Explorer Workflow"
+  short_description: "Run manager-gated engineering with conditional Explorer"
+  default_prompt: "Use $trip-explorer-workflow for this engineering task. Present the independently reviewed plan and ask once whether to approve and implement that revision within its scope."
+policy:
+  allow_implicit_invocation: false

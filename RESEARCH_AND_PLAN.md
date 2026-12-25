@@ -4,12 +4,13 @@
 
 AgentPane is a native SwiftUI and AppKit macOS app. A local Rust service owns
 the queue, provider sessions and SQLite state. The app connects over private
-sockets. The app and scripts use the `agentpane` executable. This beta starts
+sockets. The app and scripts use the `agentpane` executable. The pre-beta build starts
 with a new instance in `~/Library/Application Support/AgentPane/Instances/Default`.
 
-Open a Git project, then choose **New task** on the board. Each task selects
+Open a Git project and use **+** to capture an idea. Each task selects
 **Single agent** or **TRIP** and its own workspace. A saved team supplies
-reusable choices. AgentPane bundles a local TRIP Explorer 0.17.0 snapshot.
+reusable choices. AgentPane bundles TRIP Explorer 0.19.0. The host validates
+the upstream role policy and keeps role choices bound to the task.
 Registering a project opens the board without a setup wizard.
 The app runs independently of any project or global TRIP skill.
 
@@ -31,9 +32,11 @@ The app runs independently of any project or global TRIP skill.
   its own scope. Delivery and recovery depend on the observed result.
 
 Start with the [README](README.md) and [workflows](docs/WORKFLOWS.md).
-The [roadmap](docs/NEXT_MILESTONE_PLAN.md) tracks remaining verification
-and the [provider record](docs/provider-qualification-20261011.md) preserves
-the evidence for specific builds.
+The [roadmap](docs/MILESTONES.md) lists upcoming work. Use the
+[release checklist](docs/STABILIZATION_CHECKLIST.md) for remaining checks and
+the [provider record](docs/provider-qualification-20261011.md) for build evidence.
+The [mobile architecture](docs/MOBILE_ARCHITECTURE.md) covers paired clients,
+grants and the Rust host’s responsibility for Git operations.
 
 ## Historical decisions and evidence
 
@@ -49,7 +52,7 @@ provider support and approval checks are independent of any skills installed
 for standalone CLI use. See [Workflows](docs/WORKFLOWS.md).
 
 The original v0.9.0 integration evidence below remains historical; current
-upgrade verification is tracked in [the next-task plan](docs/NEXT_MILESTONE_PLAN.md).
+upgrade checks are in [Building](docs/BUILDING.md#checking-the-bundled-trip-policy).
 The source repository and global workflow installation remain unchanged.
 
 The user approved the concrete integration plan revision 3, SHA-256
@@ -844,7 +847,3 @@ Historical disposable-workflow receipt: task `AJ-341A28B2` reached `Done` at ver
 Historical M01 receipt: M01 observed normal simultaneous Codex and Claude managers on physically independent repositories, with paused queues, stepwise claim/admission, and same-repository exclusion. It did not prove that explicit **Run next** ordering is automatic priority or fairness, and it did not exercise parallel writers. The earlier real rework materialization preserved the exact candidate bytes and modes. After the host restarted from the release build with SHA-256 `f24adaf2eefc2153d097d33c7cacf0235a81dbd94013861d0bff05b6ca06256a`, replaying the unchanged public rework operation returned its successful existing receipt. This idempotent replay was not a fresh concurrency-race replay; the existing focused T09 case covers concurrent materialization. A normal live Claude manager then used the documented direct command with an operation ID, outcome, and evidence array, but first supplied object-valued `metadata.plan`; the app rejected that report, the manager self-corrected `metadata.plan` to a non-empty string, and the second report succeeded without a human-supplied report. Its provider processes were quiescent afterward, so this is corrected-host native evidence but not an error-free first-attempt result. The shared role-result contract now states the existing validator's required metadata string types. The existing focused MB10 case already parses a string plan and validates authority; no mirrored test is needed for this text-only clarification.
 
 The lockfile and third-party notices have been reconciled to the approved TOML dependency. For the earlier recorded candidate and frozen inputs, independent code-review convergence, aggregate verification, package verification, fresh bounded current-policy Codex evidence, final Explorer traceability, and independent Fable/medium review all completed. The malformed Claude report, failed setup attempts, and live-descendant recovery hold remain preserved as bounded historical observations rather than an error-free workflow claim. The authoritative r56 evidence above supersedes those older verification counts without erasing them. Neither evidence set declares v1 a universally verified whole product. Customized adoption and interrupted-install paths retain only source and contract evidence; the exact installed/authenticated CLI sequence remains required where documented, and instance-specific `Supported` rows are not a bootstrap substitute or transferable proof. Browser rendering remains unobserved because computer use is excluded. No user legacy data was imported, no provider API/SDK/app-server fallback or computer-use tooling was introduced, and no product commit, permanent installation, or remote publication has occurred. Human bootstrap/browser credentials remain process memory in the current server; the bounded read-only native classification adds no app credential store. The ignored runtime context and acceptance-status index retain the exact current receipts and historical failures.
-
-## Focus queue transition
-
-The [approved plan](docs/FOCUS_QUEUE_PLAN.md) replaces the earlier exception for a separate Codex conversation adapter. The first storage change removes that feature. Task sessions, Progress and handoff continue independently. CLI chat requires its own isolation and recovery evidence.

@@ -13,6 +13,18 @@ These are the promises we test when changing the product. Some agents and
 versions support fewer choices. The [current limits](#current-limits) are
 gaps or conditions to explain to the user. They do not retire a promise.
 
+### Find my work
+
+I can move between Queue, Tasks, available Chat sessions and Memory in
+one main window. Changes and Reports can open alongside it. Quick add
+has its own space at the top right. I can use the keyboard, VoiceOver
+and larger text without losing access to an action.
+
+Appearance keeps my choice of icon, mode, spacing and one of six themes.
+Honey and slate is the default. The decision highlight tells me where
+I need to act. Terminal output and diff colors keep their meaning across
+themes. Color alone cannot carry a decision or warning.
+
 ## 1. Get ready without spending credits by surprise
 
 I can open an existing Git project and see its real folder, starting version,
@@ -40,14 +52,18 @@ items before saving. In **Tasks → Ideas** I can finish the request, choose
 a project and use **Run with…** to pick an agent or a team. For a single
 agent, I can use the request itself as the finish line.
 
-Saving can’t start work. If I lose the reply, I can check which ideas were
-saved or turned into tasks without creating a second copy.
+Saving can’t start work. Saved ideas live in the selected instance. Unsent
+edits stay on this Mac. If I lose the reply, I can check which ideas were
+saved or turned into tasks without creating a second copy. Before starting
+I see the agent or team, folder, checks and any full access.
 
 - **Single agent** lets me ask one agent to make a change. I can select
   checks and review the result without a team planning process.
 - **TRIP** lets a Manager coordinate exploration, planning, implementation,
   review and a fresh final opinion. I can see who does each job, which
-  model they use, what they concluded and where they disagree.
+  model they use, what they concluded and where they disagree. A message
+  cannot change the assigned team. Before a paid check, I can see which
+  roles may use credits and which results can be reused.
 
 I choose which project guidance, files, prior findings and checks apply.
 I can inspect the information sent along with the task. Advice in a document
@@ -136,11 +152,17 @@ Unavailable information is clear. Keep is the default. The app verifies the
 stop before switching and can tell me what happened if the reply is lost.
 Deleting verified items takes separate confirmation. I can review remaining
 work after an interruption. An explicit launch leaves my usual folder alone.
+Retained data can include earlier chat text. A reset preserves appearance,
+saved teams and my login preference. I can clear Mac-wide safety passes.
+Signed withdrawals stay in force. New projects need their own checks.
 
 ## 5. Follow, steer and finish the work
 
 I can see the current step, session, decisions and progress on the task.
-I can open a running task in Queue and see the live sessions for that task.
+I can open a running task in Queue and see its live sessions together.
+One task owns each grid. Panes have equal heights and use one or two
+columns as space permits. I can expand a pane and restore the grid.
+I can tell a private note from a message that will reach an agent.
 I can scroll without sending input. Take keyboard lets me type in one eligible
 session. Finish typing or ⌘. gives the keyboard back. Closing the viewer
 leaves the job running. After a session change, input for the old session
@@ -157,15 +179,20 @@ I can choose a project, a folder or a general chat. Before I open it I
 see its limits and the folder warning. Claude handles sign-in. I can
 switch accounts in the CLI. AgentPane checks the
 conversation before sending. Only **Send** submits a message. I can
-pause recording, save a copy or close a chat. Chats leave task places
-free and their text stays out of task context.
+pause recording, see the gap, save a copy or close a chat. Chats leave
+task places free and their text stays out of task context. I can limit
+open chats and storage. I get a warning before the oldest output rolls
+off. A full shared store stops recording. Deleting a whole recording
+requires my decision. After reconnecting, I can check the conversation
+before sending anything else. No uncertain message is replayed.
 
 TRIP helps me decide. It should never trap me at a review limit. New tasks
 allow up to five plan reviews and five ordinary code reviews automatically,
 stopping on approval. If reviewers disagree or the allowance runs out, I
 can inspect the work, extend reviews, ask for corrections, waive a
-recommendation or accept the saved result with exceptions recorded. I can
-start a fresh plan. A skipped or failed check stays visible. Waiving advice
+recommendation or accept the saved result with exceptions recorded. If a
+reviewer fails, I decide whether to start a replacement on the same revision.
+I can start a fresh plan. A skipped or failed check stays visible. Waiving advice
 does not grant access to files or turn a failed check into a pass.
 
 ### Check in from my phone

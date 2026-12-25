@@ -34,11 +34,18 @@ fi
 python3 -B scripts/test_provider_compatibility.py
 cargo fmt --check
 cargo check --locked
-# This contract rebuilds missing proof with real Git inside the 100 ms lesson
-# budget. Run it once without competing repositories, then the rest of the suite.
-lesson=trip_lesson_binds_only_the_reviewed_freeze_even_after_same_byte_repair
-cargo test --locked --test contracts -- --exact "$lesson"
-cargo test --locked -- --exact --skip "$lesson"
+# Both lesson tests have a 100 ms Git budget. The macOS cleanup cases need exclusive
+# file use during review and deletion. Run these once without sibling tests.
+trip_lesson=trip_lesson_binds_only_the_reviewed_freeze_even_after_same_byte_repair
+single_lesson=single_agent_lesson_requires_the_accepted_authorized_rerun
+discard=delivery::tests::cleanup_discard_and_merged_history_survive_restore
+open_file=service::reset_tests::workspace_cleanup_holds_an_open_file_at_review_and_unlink
+ended=cleanup_ended_copy_rechecks_extras_and_reconciles_restore
+cargo test --locked --lib --test contracts -- --exact --test-threads=1 \
+    "$trip_lesson" "$single_lesson" "$discard" "$open_file" "$ended"
+cargo test --locked -- --exact \
+    --skip "$trip_lesson" --skip "$single_lesson" \
+    --skip "$discard" --skip "$open_file" --skip "$ended"
 if [ "$(uname -s)" = Darwin ]; then
     cargo build --locked --release
     sh "$root/scripts/build-macos-menu.sh" compile

@@ -2,6 +2,7 @@
 /frontend/dist/
 /frontend/node_modules/
 /.local/
+.idea/
 /.agents/*
 !/.agents/skills/
 /.agents/skills/*

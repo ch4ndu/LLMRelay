@@ -130,6 +130,21 @@ the Rust and Kotlin contract checks together when the shape changes.
 
 ## Qualification
 
+The Mac and both phone clients implement the following slices. Exercise them
+in this order during the [joint device trial](../mobile/README.md#joint-trial-on-android-and-iphone).
+The numbers retain the original milestone names. Host tests and unsigned
+builds leave real device behavior open.
+
+| Order | Verify on Android and iPhone | Boundary |
+| --- | --- | --- |
+| Mobile 1A | Pair over LAN and inspect selected projects, roles and waits. | Monitoring is the default. The Mac runs the work. |
+| Mobile 1B | Guide the current Manager or answer one tool request. | Grant each action separately. Keep unsupported requests on the Mac. |
+| Mobile 3 | Review activity, alerts, history and widget counts. | Check review markers, best-effort refresh, quiet hours and expiry. |
+| Mobile 4 | Read saved reports, checks, diffs and selected output. | Review and output require separate grants. |
+| Mobile 5 | Start a conversation and comment on a saved revision. | Both are separate from Manager guidance. |
+| Mobile 6 | Draft, schedule, start and supervise work. Review outgoing commits. | A schedule creates drafts. The Mac checks each approval to push, open, update or merge a PR. |
+| Mobile 2 | Select Tailscale, reconnect and revoke the phone. | Both routes use the same grant. Never silently switch routes. |
+
 Run `cargo test --locked --lib -- mobile:: delivery::` at the repository root, then
 the [phone checks](../mobile/README.md). Before enabling real use, verify
 on both phone platforms that wrong, expired and mismatched certificates

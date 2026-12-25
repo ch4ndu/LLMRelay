@@ -233,14 +233,19 @@ fn manager_command_schemas() -> serde_json::Value {
                 "stage":{"type":"string","enum":["planning","rescue","final"]},
                 "trigger":{"type":"string"},
                 "activated":{"type":"boolean"},
-                "census":{"type":"object"},
+                "census":{"type":"object","properties":{
+                    "non_mechanical_files":{"type":"integer","minimum":0},
+                    "planning_triggers_matched":{"type":"array","items":{"type":"string"}},
+                    "consumer_checks":{"type":"object","minProperties":1,"additionalProperties":{"type":"string","minLength":1}},
+                    "remaining_uncertainty":{"type":"string","minLength":1}
+                }},
                 "limits":{"type":"object","required":["max_words"],"properties":{
                     "max_words":{"type":"integer","minimum":1,"maximum":800},
                     "question":{"type":"string","minLength":1}
                 }}
             },
             "stage_trigger_catalog":{
-                "planning":["multi_module","multi_platform","contract_change","repository_wide","edit_set_over_eight","large_file_refactor","ownership_unresolved","not_invoked"],
+                "planning":["multi_module","multi_platform","contract_change","repository_wide","edit_set_over_eight","large_file_refactor","ownership_unresolved","user_request","not_invoked"],
                 "rescue":["repeated_gate_failure","unplanned_scope","outside_edit_set","conflicting_review_evidence","owner_unresolved","not_invoked"],
                 "final":["repository_wide","three_or_more_modules","source_evidence_conflict","not_invoked"]
             },
@@ -248,6 +253,9 @@ fn manager_command_schemas() -> serde_json::Value {
                 "the serialized Explorer decision input must be at most 131072 bytes",
                 "trigger must come from the selected stage catalog",
                 "activated must equal whether trigger is not not_invoked",
+                "for planning not_invoked or edit_set_over_eight, record census.non_mechanical_files as the expected non-mechanical production file count",
+                "planning not_invoked requires census.planning_triggers_matched=[] and, above eight files, a complete consumer_checks object mapping each consumer to a focused check and a remaining_uncertainty note",
+                "use edit_set_over_eight only above eight files without a complete map. A map removes only the size trigger",
                 "an activated decision requires a nonblank limits.question",
                 "the stage must match the current workflow phase"
             ]

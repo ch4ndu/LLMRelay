@@ -6,11 +6,14 @@ You can close the Mac window. The phone needs no provider account.
 
 ## Build from source
 
-Open this directory as a standalone Gradle project. Use JDK 21, Android SDK
-37 and the checked-in Gradle 9.7.1 wrapper. Android targets API 36 and
-requires API 26 or later. For iPhone use macOS with Xcode and the iOS SDK.
-The deployment target is iOS 16. The Xcode project builds the shared
-framework using Gradle. Set JAVA_HOME and ANDROID_HOME for both build tools.
+The Mac package includes this guide. To build the phone apps, open
+`mobile/` in the source checkout as a standalone Gradle project. Use JDK 21
+for the shared Kotlin toolchain and Android SDK 37. The Gradle 9.7.1 wrapper
+selects JDK 25 for the daemon. For an offline build, have both JDKs installed.
+Android targets API 36 and requires API 26 or later. For iPhone use macOS
+with Xcode and the iOS SDK. The deployment target is iOS 16. The Xcode
+project builds the shared framework using Gradle. Set JAVA_HOME and
+ANDROID_HOME for both build tools.
 
 ```sh
 cd mobile
@@ -24,6 +27,11 @@ xcodebuild -project iosApp/AgentPane.xcodeproj -scheme AgentPane \
 These checks produce a debug APK and an unsigned iPhone build. To install
 an iPhone build, configure a signing team in Xcode. Build the Mac app and
 service separately using the [repository instructions](../docs/BUILDING.md).
+
+For local Android testing, select `devRelease` in Android Studio or run
+`./gradlew :androidApp:assembleDevRelease` from `mobile/`. Both `release` and
+`devRelease` use R8 to shrink, optimize and obfuscate code and shrink resources.
+Only `devRelease` signs the optimized APK with your local debug key.
 
 ## Connect
 
@@ -212,4 +220,4 @@ grant separately and verify the result on the Mac.
 7. Switch to Tailscale while a receipt is pending. Verify that a wrong
    peer fails, the request never repeats and revocation ends both routes.
 
-See the [rollout](../docs/MOBILE_MILESTONES.md) for the milestone order.
+See [mobile qualification](../docs/MOBILE_ARCHITECTURE.md#qualification) for the rollout order and trust checks.

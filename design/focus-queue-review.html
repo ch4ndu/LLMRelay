@@ -1,0 +1,211 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>AgentPane · Focus queue design review</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#e3e6eb;color:#1e2530;font:16px/1.44 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;--blue:#45618a;--hair:#dcdfe3;--muted:#5d6776;--list:#f4f3ef;--honey:#f2dfae}
+button,select,input{font:inherit;border:1px solid #c7cdd6;border-radius:8px;background:white;color:inherit;padding:7px 12px;min-width:0}button,select{cursor:pointer}button:hover{background:#eef3f9}button:focus-visible,select:focus-visible,input:focus-visible{outline:3px solid #66abc0;outline-offset:2px}
+header,footer,.bar,.line,.act,.pair,.switch,.tabs,.win,.step{display:flex;gap:12px;align-items:center}header,footer{padding:12px max(18px,calc((100vw - 1340px)/2));font-size:14px;flex-wrap:wrap}header{background:#212b3a;color:white}header strong{font-size:16px}header select,header button{background:#344256;border-color:#58667a;color:white}header button:hover{background:var(--blue)}header select{flex:1;max-width:400px}#count{font-variant-numeric:tabular-nums;color:#cfd9e6}.sp{flex:1}main{max-width:1380px;margin:auto;padding:14px 20px 86px}#caption{font-size:15px;margin:0 0 13px;color:#384860}.app{border-radius:15px;overflow:hidden;background:white;box-shadow:0 7px 23px #2337541a,0 0 0 1px #26344725}
+.bar{min-height:65px;border-bottom:1px solid var(--hair);padding:12px 21px;display:grid;grid-template-columns:1fr auto 1fr}.win{font-size:20px;gap:7px}.win i{width:13px;height:13px;border-radius:50%;background:#f16f60}.win i+i{background:#f2b653}.win i+i+i{background:#65bd6d;margin-right:12px}.tabs{background:#f2f2f2;border-radius:10px;padding:3px;gap:0;font-size:15px}.tabs span{padding:5px 16px;border-radius:8px;color:#46505f}.tabs .sel{background:white;color:#17202b;box-shadow:0 1px 3px #1112;font-weight:600}.bar .line{justify-self:end;gap:8px}.btn,.primary,.danger,.disabled{display:inline-flex;align-items:center;justify-content:center;font-weight:540;line-height:1.3;padding:8px 15px;border:1px solid #d4d7dc;border-radius:9px;background:white;box-shadow:0 1px 2px #15253d08;font-size:15px}.primary{background:var(--blue);border-color:var(--blue);color:white}.danger{background:#ac393a;border-color:#ac393a;color:white}.disabled{background:#f5f5f6;color:#818994}.bar .primary,.gear{width:36px;height:36px;padding:0;font-size:24px}.gear{display:grid;place-items:center;border-radius:9px;color:#3d4a60}.gear.on{background:#e7ebf2}
+.body{display:grid;grid-template-columns:26% 1fr;min-height:clamp(535px,calc(100vh - 264px),760px)}aside{padding:22px 15px;background:var(--list);border-right:1px solid var(--hair)}aside h3{font-size:16px;margin:18px 9px 9px;color:#606874}aside h3:first-child{margin-top:2px}.item{padding:11px 13px;margin:6px 0;border-radius:9px;line-height:1.35;font-weight:520;border-left:4px solid transparent}.item small{display:block;margin-top:4px}.item.sel{background:#e3e8f0;border-color:var(--blue)}.item.need{background:#f8eac8}.item.need.sel{border-color:var(--blue)}.item.menu{border:1px solid #d1d3d7;background:white;font-weight:600;margin-bottom:20px}
+article{padding:27px 36px 32px;min-width:0}small,.muted,p{color:var(--muted)}small{font-size:14px}p{margin:7px 0 16px}h1{font-size:clamp(24px,2.3vw,34px);line-height:1.16;letter-spacing:-.035em;margin:5px 0 10px}h2{font-size:20px;margin:20px 0 8px;letter-spacing:-.02em}.tag{font-weight:560;font-size:15px;color:var(--muted)}.panel,.notice,.err,.ok,.box{padding:15px 19px;border-radius:11px;margin:15px 0;overflow-wrap:anywhere}.panel{border:1px solid var(--hair);padding:0 18px}.notice{background:#f9edce;border:1px solid #efdbac;color:#513e18}.err{background:#fbeeed;color:#833939}.ok{background:#e4f1e8;color:#28563b}.box{background:#eff3f8;color:#3d526c}.pair{justify-content:space-between;padding:12px 0;align-items:baseline}.pair+.pair{border-top:1px solid #e6e8ec}.pair>span:last-child{text-align:right;max-width:58%;overflow-wrap:anywhere}.pair b{font-weight:580}.pair small{display:block;margin-top:2px}.act{justify-content:flex-end;flex-wrap:wrap;margin-top:21px;gap:9px}.option{border:1px solid var(--hair);border-radius:10px;margin:11px 0;padding:13px 16px;display:flex;align-items:baseline;gap:10px}.option.pick{background:#f5f8fd;border-color:#52739c}.radio{color:var(--blue);font-size:19px}.dim{color:#687384;background:#f8f8f9}.line{flex-wrap:wrap}.line h1{flex:1}.link{color:#365685;font-weight:550}.step{justify-content:space-between;margin:19px 0;font-size:14px;color:var(--muted)}.step b{color:#266563}.step i{border-top:2px solid #d6d9db;flex:1}.terminals{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}.term{background:#20242b;border-radius:10px;color:#f4f6fa;overflow:hidden}.term strong{display:flex;align-items:center;gap:8px;font-size:15px;border-bottom:1px solid #4e5561;padding:12px 14px}.term strong span{margin-left:auto;font-size:13px;color:#c9dafa}.term strong:before{content:"";width:9px;height:9px;background:#6bbcb8;border-radius:50%}.term pre,code{font:14px/1.56 ui-monospace,SFMono-Regular,Menlo,monospace;white-space:pre-wrap;overflow-wrap:anywhere}.term pre{margin:0;padding:15px;height:155px}.term.active{box-shadow:0 0 0 3px #698bb8}.term.active strong{background:#334966}.meter{height:8px;border-radius:12px;background:#d5dce5;margin:12px 0}.meter div{height:100%;border-radius:12px;background:var(--blue)}.field{padding:12px;border:1px solid #adbace;border-radius:9px;margin:9px 0}.sample{font-size:12px;color:#606c7d;margin-top:10px}
+footer{position:fixed;bottom:0;left:0;right:0;background:#fff;border-top:1px solid #ccd2da;box-shadow:0 -5px 20px #1c324608;gap:9px}footer input{flex:1;min-width:160px}footer [aria-pressed=true]{background:var(--blue);color:white;border-color:var(--blue)}#save{font-size:12px;max-width:145px;color:#536179}
+@media(max-width:1050px){.bar{grid-template-columns:auto 1fr auto;padding:10px}.tabs{justify-self:center}.tabs span{padding:5px 10px}.win i{display:none}.body{grid-template-columns:240px 1fr}article{padding:22px}.terminals{grid-template-columns:1fr}footer{position:static}main{padding-bottom:15px}}
+@media(max-width:770px){header strong,header .sp,.bar .win,.bar .btn,aside{display:none}.bar{display:flex;justify-content:space-between;flex-wrap:wrap}.body{display:block;min-height:0}main{padding:12px}.pair{flex-wrap:wrap;gap:5px}.pair>span:last-child{max-width:100%;text-align:left}.step{flex-wrap:wrap;gap:4px}article{padding:19px}.tabs span{padding:4px 6px}header select{flex-basis:70%}footer input{min-width:100%}.bar .line{gap:3px}}
+@media(min-width:771px) and (min-height:520px){
+body{height:100dvh;display:grid;grid-template-rows:auto minmax(0,1fr) auto}
+main{width:100%;height:100%;overflow:auto;padding-bottom:14px}
+footer{position:static}
+}
+@media(max-width:1100px){header strong,header .sp{display:none}header select{max-width:none}}
+@media(max-width:900px){#total{display:none}}
+@media(max-height:519px){footer{position:static}}
+.ownership{position:sticky;top:0;z-index:1;background:white;padding:8px 0;border-bottom:1px solid var(--hair)}
+</style>
+<header><strong>Design review</strong><select id="chooser" aria-label="Choose mockup"></select><button id="prev" aria-label="Previous screen">←</button><button id="next" aria-label="Next screen">→</button><span id="count"></span><span class="sp"></span><span id="total"></span><button id="export">Export feedback ↓</button></header>
+<main><div id="caption"></div><section class="app" id="screen" aria-label="Design preview"></section><div class="sample">Static mockup · All projects, actions and file names are examples. Use the review controls outside the window. No changes are sent to AgentPane.</div></main>
+<footer><b>Design</b><button data-vote="Approve">Approve</button><button data-vote="Revise">Revise</button><button data-vote="Pending">Pending</button><input id="notes" placeholder="Add a note for this screen…" aria-label="Review note"><span id="save" role="status"></span></footer>
+<script>
+const $=id=>document.getElementById(id), pages=[];
+const row=(key,val,sub='')=>'<div class="pair"><span><b>'+key+'</b>'+(sub?'<small>'+sub+'</small>':'')+'</span><span>'+val+'</span></div>';
+const rows=(...rs)=>'<div class="panel">'+rs.map(r=>row(...r)).join('')+'</div>';
+const message=(s,k='box')=>'<div class="'+k+'">'+s+'</div>';
+const buttons=(...labels)=>'<div class="act">'+labels.map(l=>'<span class="'+({'*':'primary','!':'danger','-':'disabled'}[l[0]]||'btn')+'">'+l.replace(/^[*!-]/,'')+'</span>').join('')+'</div>';
+const choice=(name,detail,state='')=>'<div class="option '+state+'"><span class="radio">'+(state==='pick'?'◉':'○')+'</span><span><b>'+name+'</b><br><small>'+detail+'</small></span></div>';
+const item=(s,k='',detail='')=>'<div class="item '+k+'">'+s+(detail?'<small>'+detail+'</small>':'')+'</div>';
+const group=s=>'<h3>'+s+'</h3>';
+const settings=s=>['General','Appearance','Notifications','Service and recovery','AI tools','Saved teams'].map(x=>item(x,x===s?'sel':'')).join('');
+const service=settings('Service and recovery'),tools=settings('AI tools');
+const queue=(selected,kind='need')=>group('Needs you')+(kind==='need'?item(selected,'sel need'):'')+item('Fix the login timeout','need','Harbor · Review plan')+group('Running')+(kind==='run'?item(selected,'sel'):'')+item('Export notes as PDF','','Beacon · Building')+group('Waiting')+(kind==='wait'?item(selected,'sel'):'')+item('Update the welcome email','','Beacon · Waiting for a slot')+group('Just done')+item('Restore search filters');
+const tasks=(s,selected)=>item(s+'　⌄','menu')+item(selected,'sel')+item('Improve search')+item('Update the welcome email');
+const chat=item('New chat　＋','menu')+group('Harbor')+item('Theme options','sel','Claude · Open')+item('Release notes','','Codex · Closed')+group('General')+item('Keyboard shortcuts');
+const stage=(name,tab,side,context,title,lead,body,question)=>pages.push({name,tab,side,context,title,lead,body,question});
+const term=(title,key,text,active=false)=>'<div class="term '+(active?'active':'')+'"><strong>'+title+'<span>'+key+'　⤢</span></strong><pre>'+text+'</pre></div>';
+const reset=(name,title,lead,body,q)=>stage('R1a · '+name,'Settings',service,'Settings　/　Service and recovery',title,lead,body,q);
+reset('Reset preview','Start fresh?','Open an empty data folder. AgentPane will stop active work before switching.',
+message('<b>2 tasks running · 1 accepted result still to apply</b><br>1 unsent draft and 1 unconfirmed request will stay with the old data if you keep it.','notice')+
+rows(['Current folder','Instances/Default · 4.2 GB'],['New folder','Instances/Dec23 · Empty'],['After the switch','Start at login stays on','Your teams, theme, icon and valid Mac-wide approvals stay.'])+
+choice('Keep old data','Return with a compatible version. Old chat text may remain in this folder.','pick')+
+choice('Delete old data','Review every item and confirm again before anything is deleted.')+
+buttons('Cancel','*Start fresh'),'Can you tell which work stops and where unfinished work will remain?');
+reset('Offline recovery','This version can’t open your data','AgentPane is offline. You can keep this folder and start empty.',
+rows(['Old folder','Instances/Default','The database needs a compatible app.'],['Running processes','Stopped and verified'],['Tasks, drafts and results','Inventory unavailable'])+
+message('We can’t check every item in this folder. Deletion is unavailable. The old folder may contain chat history.','notice')+
+choice('Keep old data','Open a separate empty folder. No saved request will run again.','pick')+
+buttons('Copy recovery details','Cancel','*Start fresh'),'Is Keep understandable when the old database cannot be read?');
+reset('Stop unconfirmed','We couldn’t confirm a stop','Your current data folder is still selected. Nothing was deleted.',
+message('<b>Harbor · Export notes as PDF</b><br>A tool started by this task may still be running.','err')+
+rows(['Build check','Stopped'],['Terminal and child processes','Needs verification'],['New folder','Not created'],['Start at login','Previous setting retained'])+
+'<p>Check the session before continuing. If the old app can still open your data, use it to finish stopping the task.</p>'+
+buttons('Copy recovery details','Open session','*Verify stop'),'Does the refusal explain how to recover without repeating work?');
+reset('Delete confirmation','Permanently delete these items?','After the switch, AgentPane can’t restore these files. Cancel keeps your current folder.',
+rows(['Instances/Default','1.1 GB','Tasks, reports, memory, old chats and one draft'],['Harbor · Task copy 1','1.3 GB','Includes an accepted result you haven’t applied'],['Harbor · Task copy 2','0.8 GB','Includes its Git worktree registration'],['Backups/Harbor-12-21','1.0 GB','Verified AgentPane backup'])+
+message('<b>Kept</b>　Original project files, commits, sign-ins, saved teams and an unverified backup on Archive.','box')+
+'<small>4.2 GB selected. Pressing Return cancels.</small>'+buttons('Cancel','!Delete 4 items and start fresh'),'Is the permanent loss clear, including an unapplied result and a custom backup?');
+reset('Interrupted cleanup','Your new folder is ready','AgentPane stopped deleting old data when a backup disk disconnected.',
+rows(['New folder','Active · Empty'],['Old task data and copies','3 items removed'],['Archive/Backups/Harbor-12-21','1.0 GB remaining'],['Start at login','Restored'])+
+message('Reconnect Archive to check the remaining backup. If it has changed, AgentPane will keep it.','notice')+
+buttons('Keep remaining backup','*Check again'),'Can you finish or abandon cleanup without resetting a second time?');
+reset('Retained folders','Data folders','Only one data folder is active. Return to a compatible folder to see its tasks and drafts.',
+rows(['Current · Dec 23','82 MB','Start at login is on'],['Harbor · Dec 22','4.2 GB　　Return…','Compatible · Includes one unconfirmed request'],['Default · Dec 18','1.6 GB　　Show in Finder','Requires an older version · May contain old chat text'])+
+message('You opened a specific folder. Starting fresh here leaves the usual data folder selected for other launches.')+buttons('Review old data…','*Start fresh…'),'Are active, retained and incompatible folders easy to distinguish?');
+const job='Add dark mode to reports';
+const page=(name,title,lead,body,q,kind='need',label=job)=>stage(name,'Queue',queue(label,kind),'Harbor　/　TRIP team',title,lead,body,q);
+page('UI-A · Running',job,'One task · Three live sessions. Click a terminal to scroll it. Use Take keyboard to type.',
+'<div class="step">✓ Explore<i></i>✓ Plan<i></i><b>◉ Build</b><i></i>○ Review<i></i>○ Verify</div>'+
+'<div class="line ownership"><b>Typing in Manager</b><span class="sp"></span><span class="btn">Pause</span><span class="btn">End task…</span><span class="primary">Finish typing</span></div><br><div class="terminals">'+
+term('Manager · Claude','Typing','Two changes in progress.\nWaiting for both implementers.\n\n› Keep the print view light ▌',true)+
+term('Implementer 1 · Codex','Watching','Updating report theme…\n\n  + palette.swift\n  ~ report.swift')+
+term('Implementer 2 · Codex','Watching','Checking chart contrast…\n\n✓ Dark background\n✓ Label contrast')+
+'<div class="box"><b>Next · Code reviewer</b><p>Waiting for both changes. No review session has started.</p></div></div>',
+'Check the top-right +, neutral running and waiting cards, equal terminal heights and explicit keyboard ownership. Resize for one column.','run');
+page('UI-A · One permission','Allow one check?','The Implementer wants to run the project’s saved test command.',
+'<div class="field"><code>swift test --filter ReportThemeTests</code></div>'+
+rows(['Folder','Harbor · Separate workspace'],['Requested by','Implementer 1 · Codex'],['Access','Run this command once'],['Saved rule','None'])+
+message('Allowing this check does not approve a file change or save a project rule.')+
+buttons('Inspect request','Deny','*Allow one check'),'Is it clear which command, folder and duration you are approving?','need','Check permission');
+page('UI-A · While away','While away','Since 8:15 PM yesterday　·　All projects',
+message('<b>One request is still waiting</b><br>Harbor needed folder trust before you left. No model request was sent.','notice')+
+rows(['Completed','2 tasks','Both results are ready for review.'],['Attempted','1 task','The provider disconnected after submission. Check its status before retrying.'],['Never started','1 task','Harbor · Waiting since 7:58 PM'],['Still working','1 task','Beacon · Last confirmed progress at 8:42 AM'])+buttons('View activity','*Open oldest wait'),'Does the unchanged overnight wait remain visible alongside new events?','need','While away');
+page('R2 · Failed reviewer','Choose a replacement reviewer','The reviewer disconnected. The saved result and previous feedback are available.',
+rows(['Saved result','Revision 3 · Unchanged'],['Previous review','1 turn charged'],['Remaining allowance','2 code reviews'],['Replacement','AGY · Code reviewer　⌄','Independent of both implementers'])+
+message('A new review can use credits. AgentPane will check that the same result is still available before starting.')+
+buttons('Keep on hold','Inspect result','*Approve replacement'),'Can you see the cost and which version will be reviewed?');
+stage('R3 · First use','Settings',tools,'Settings　/　AI tools','Harbor is ready for first use','Local checks used no credits. Starting a real task can use provider credits.',
+rows(['Manager · Claude','Verified for this setup'],['Explorer · Codex','Check on first use'],['Plan reviewer · AGY','Check on first use'],['Implementer · Codex','Verified for this setup'],['Code reviewer · AGY','Check on first use'],['Final verifier · Claude','Check on first use'])+
+message('All six local checks passed. If a role behaves differently, the task will pause with its work saved.')+buttons('See check details','*Return to task'),'Does this distinguish local readiness from evidence of actual role behavior?');
+page('R3 · Verification hold','The final check is on hold','Claude opened a session, but AgentPane could not verify that the session was fresh.',
+message('Your changes and the code review are saved. No further turn will start automatically.','notice')+
+rows(['Earlier work','Saved · Revision 3'],['Final verification','Unconfirmed'],['Credit use','Unknown for the last request'],['Next step','Check request status'])+
+buttons('Review saved work','*Check request status'),'Is the recovery action safe when a paid request might already have run?');
+stage('R4 · Paste ideas','Tasks',tasks('Ideas','Paste a list'),'Tasks　/　Ideas','Save 3 ideas?','Each selected line becomes a separate idea. You can choose a project and agent later.',
+rows(['☑　Improve search','No project'],['☑　Add dark mode to reports','No project'],['☑　Update the welcome email','No project'])+
+message('Saved ideas stay with this data folder. Saving never queues or starts a task.')+buttons('Edit list','Cancel','*Save 3 ideas'),'Does the preview make it clear nothing will run?');
+stage('R4 · Start just one','Tasks',tasks('Ideas',job),'Harbor　/　Manual queue','Start this task','Five other tasks will stay in the Manual queue.',
+'<div class="field">Add dark mode to reports</div>'+
+rows(['Agent or team','TRIP · Harbor team　⌄'],['Where to work','Separate workspace　⌄'],['Starting point','main · Latest eligible commit','Chosen when a slot opens. Changed instructions need review.'],['Access','Usual prompts　⌄'],['Checks','Report theme tests'])+
+'<p>One slot is free. Starting this task can use credits.</p>'+buttons('Save for later','Queue task','*Start'),'Are the three outcomes distinct? Check that only this task receives permission to start.');
+stage('R4 · Templates','Tasks',tasks('Templates','Report polish'),'Harbor　/　Templates','Report polish','Revision 3 · Used by one draft schedule',
+rows(['Request','Improve report legibility'],['Team','Harbor team · Revision 2'],['Checks','Report theme tests'],['Schedule','Mondays · 9 AM','Creates a draft for review'])+
+message('Editing this template creates a new revision. Existing schedules and drafts keep their previous choices.')+buttons('Archive…','Edit template','*Create draft'),'Does the section menu and template history fit the Tasks layout?');
+page('R5 · Blocked dependents','End this task?','AgentPane will stop its processes and verify they have exited. No changes will be applied.',
+message('<b>Two tasks depend on this result.</b><br>Export reports and Print reports will stay blocked. Review their dependencies to release them.','notice')+
+choice('Keep workspace','Keep this result and its history for inspection.','pick')+choice('Start over','Create a new draft. You decide when it runs.')+
+buttons('Cancel','!End task'),'Is the effect on dependent tasks clear before stopping work?');
+stage('R6 · Limited isolation','Chat',chat,'Harbor　/　Claude','Theme options','Project chat · One task is running',
+message('<b>This chat can change task files.</b><br>Claude can reach task folders and shared Git data. Close this chat before applying or undoing a result.','notice')+
+term('Claude · Harbor','Open','› How should dark reports print?\n\nKeep the print stylesheet light and use\nseparate colors for on-screen charts.\n\n› ▌')+
+'<div class="meter"><div style="width:84%"></div></div><small>84% of this recording used · At 100% the oldest output will be replaced.</small>'+
+buttons('Save a copy','Increase limit','*Pause recording'),'Can you distinguish a warning about file access from the separate recording limit?');
+stage('R6 · Recording stopped','Chat',chat,'Harbor　/　Claude','Chat is still running','The shared recording limit has been reached.',
+message('Recording stopped for all chats. Existing recordings are kept. The missing output will appear as a gap.','notice')+
+rows(['All recordings','2 GB of 2 GB'],['This chat','42 MB of 100 MB'],['CLI history','Managed by Claude'])+
+'<div class="meter"><div style="width:100%"></div></div>'+buttons('Leave recording off','*Manage recordings'),'Are the per-chat and shared limits visibly different? Displayed sizes are examples.');
+stage('R6 · Ask separately','Chat',chat,'Harbor　/　Separate question','Review your question','Codex · Read-only access verified for this session and its tools.',
+'<div class="field">Which parts of this project currently set report colors?</div>'+
+rows(['Shared','Question and Harbor project'],['Excluded','Task messages, private notes and separate workspace'],['Writes','Blocked'],['Cost','Can use provider credits'])+
+message('This question will open in its own chat. It will not steer the running task.')+
+buttons('Cancel','*Send question'),'Is the read-only promise and the information shared sufficiently clear?');
+page('R7a · Changed inputs','Review changes before starting','A new commit changed the project’s setup instructions while this task waited.',
+rows(['Branch','main · Same branch'],['Starting commit','718e3d1 → 92fa53a'],['Changed file','scripts/setup.sh'],['Full access','Needs review','The earlier approval cannot be used for this change.'])+
+message('No agent has started. Check the new command and access before continuing.','notice')+
+buttons('Keep waiting','*Review changes'),'Does the hold explain why moving to the new commit needs a decision?','need','Review starting point');
+page('R7a · Setup files','Choose setup files','These ignored files could help the project run in a separate workspace.',
+rows(['☑　local.properties','4 KB · Selected'],['☐　.env','2 KB · Contains secrets'],['☐　.env.test','1 KB · Contains secrets'])+
+message('Agents and setup commands can read copied files. AgentPane excludes these files from results, comparisons, exports and memory. Each secret needs your approval.','notice')+
+buttons('Skip copies','*Copy 1 file'),'Is it clear who gains access to a secret and what stays out of the result?');
+page('R8 · Before Apply','Apply the accepted result','You accepted revision 3. Your project has not changed yet.',
+rows(['Destination','Harbor · main · 92fa53a'],['Files in this commit','Report.swift and Palette.swift'],['Kept outside the commit','1 staged file · 2 local edits'],['Checks','Passed on merged files'],['Commit hooks and signing','Enabled'])+
+'<b>Commit message</b><div class="field">Add a dark theme to reports</div><small>Hooks run in a temporary copy and can affect other files or services. AgentPane will not push.</small>'+
+buttons('View changes','*Apply and commit'),'Can you tell what will be committed and what stays staged?');
+page('R8 · Merge conflict','Two changes overlap','The project and this result both changed the report header.',
+message('<b>Report.swift · Lines 42–49</b><br>Nothing was written to the project. The accepted result is still available.','notice')+
+rows(['Accepted result','Dark header background'],['Current project','Header now uses system colors'],['Rework','Linked draft · Approval required'])+
+buttons('Compare versions','*Prepare rework draft'),'Is it clear that creating a linked draft grants no permission to run it?');
+page('R8 · Interrupted Apply','A commit was created','AgentPane closed before it confirmed the remaining file updates.',
+rows(['Commit on main','85a71d2 · Found'],['Index','Updated'],['Report.swift','Changed outside AgentPane'],['Palette.swift','Update unconfirmed'])+
+message('Keep your newer edits. Check the project and compare the saved files. AgentPane will not run the hook again or create another commit.','notice')+
+buttons('View saved copies','*Compare files'),'Can you distinguish a partial application from a failed commit?');
+page('R8 · Manual commit','Confirm your commit','You applied files without committing and then made edits in your editor.',
+rows(['Selected commit','a213c6b · main　⌄'],['Matches the accepted result','Palette.swift'],['Your additional changes','Report.swift · 4 lines'],['Dependent task','Print reports · Waiting'])+
+message('Review the difference. AgentPane will check the dependent task’s actual starting version before it runs. Unclear matches stay on hold.')+
+buttons('Select another commit','*Review difference'),'Does this preserve your decision about the effective result?');
+page('R9 · Cleanup hold','One extra file needs review','The result is committed. AgentPane kept the workspace because it found an unexpected file.',
+rows(['Applied commit','85a71d2'],['Extra file','notes.txt · 6 KB'],['Workspace','Harbor · Task copy 3 · 1.8 GB'],['Saved elsewhere','Reports, result and decisions'])+
+message('Save a copy of any work you need. Removing this folder requires another confirmation.','notice')+
+buttons('Keep workspace','Show in Finder','*Review files'),'Can you tell why automatic cleanup stopped and what would survive deletion?');
+page('R10 · Capacity','Ready for your review','The agents have exited. Your result is waiting for a decision.',
+rows(['Task slot','Released'],['Workspace','Retained · 1.8 GB'],['Project','1 of 2 tasks running'],['All projects','2 of 2 tasks running'],['Rework','Waits for a free slot'])+
+message('You can review this task while other work runs. Accepting it keeps the workspace until Apply.')+
+buttons('Request changes…','*Review result'),'Does the difference between a free slot and a retained workspace make sense?');
+page('R8 · Branch moved','Refresh the Apply preview','Another commit reached main after you reviewed the files.',
+rows(['Previewed commit','92fa53a'],['Current commit','d101b24'],['Your accepted result','Revision 3 · Kept'],['New commit from AgentPane','None'])+
+message('Review the updated merge and checks before you apply. Your local edits are still in place.','notice')+buttons('Cancel','*Refresh preview'),'Is a stale preview clearly different from an interrupted Apply?');
+page('R7b · Unfinished edits','Include unfinished edits','The separate workspace starts from main plus the changes you select.',
+rows(['☑　Palette.swift','Staged · 8 lines'],['☐　Report.swift','Unstaged · 14 lines'],['☐　ThemeTests.swift','New file · 32 lines'],['.env','Excluded · Setup only'])+
+message('Your original files and staging stay as they are. Commit the selected edits in your project before applying the agent’s result.')+
+buttons('Use saved commit only','*Review 1 selected edit'),'Can you tell which edits the agent sees and what you must commit later?');
+stage('R11 · Paid version check','Settings',tools,'Settings　/　AI tools','Test this version on this Mac?','Claude · New build · Writer access only',
+rows(['Local checks','Passed · No credits used'],['Account','Personal · Signed in'],['Where','Disposable workspace'],['Maximum use','1 new turn and 1 resumed turn'],['Other roles','Require matching rules'])+
+message('This test uses provider credits. An incomplete test won’t enable the build or retry on its own. You can wait for a supported version instead.','notice')+
+buttons('Wait for support','*Approve two turns'),'Can you distinguish this optional paid version check from free project setup?');
+const order=['R1a','UI-A','R2','R3','R4','R5','R6','R7a','R8','R9','R10','R7b','R11'];
+pages.sort((a,b)=>order.indexOf(a.name.split(' ')[0])-order.indexOf(b.name.split(' ')[0]));
+const chooser=$('chooser'),key='agentpane.design-review.dec23.v1';
+let reviews={},index=0,storage=true;
+try{reviews=JSON.parse(localStorage.getItem(key)||'{}')||{}}catch{storage=false}
+const value=p=>reviews[p.name]||{vote:'Pending',note:''};
+function persist(){
+ try{localStorage.setItem(key,JSON.stringify(reviews))}catch{storage=false}
+ $('save').textContent=storage?'Saved in this browser':'Export before closing';
+}
+function refresh(){
+ const votes=pages.map(p=>value(p).vote);
+ $('total').textContent=votes.filter(v=>v==='Approve').length+' approved · '+votes.filter(v=>v==='Revise').length+' revise · '+votes.filter(v=>v==='Pending').length+' pending';
+ document.querySelectorAll('[data-vote]').forEach(b=>b.setAttribute('aria-pressed',String(value(pages[index]).vote===b.dataset.vote)));
+ chooser.replaceChildren(...pages.map((p,i)=>{const o=document.createElement('option');o.value=i;o.textContent=({Approve:'✓ ',Revise:'↻ ',Pending:''}[value(p).vote])+(i+1)+'. '+p.name;return o}));
+ chooser.value=String(index)
+}
+function show(n){
+ index=(n+pages.length)%pages.length;
+ const p=pages[index],later=order.indexOf(p.name.split(' ')[0])>=order.indexOf('R6');
+ const nav=['Queue','Tasks',...(later?['Chat']:[]),'Memory'].map(t=>'<span class="'+(p.tab===t?'sel':'')+'">'+t+'</span>').join('');
+ $('screen').innerHTML='<div class="bar"><div class="win"><i></i><i></i><i></i><b>AgentPane</b></div><div class="tabs">'+nav+'</div><div class="line"><span class="btn">All projects　⌄</span><span class="gear '+(p.tab==='Settings'?'on':'')+'">⚙</span><span class="primary">+</span></div></div><div class="body"><aside>'+p.side+'</aside><article><div class="tag">'+p.context+'</div><h1>'+p.title+'</h1><p>'+p.lead+'</p>'+p.body+'</article></div>';
+ $('caption').textContent=p.question;
+ $('count').textContent=(index+1)+' / '+pages.length;
+ $('notes').value=value(p).note;
+ $('save').textContent=storage?'Local feedback only':'Export before closing';
+ refresh();document.querySelector("main").scrollTop=0;window.scrollTo(0,0)
+}
+$('prev').onclick=()=>show(index-1);$('next').onclick=()=>show(index+1);
+chooser.onchange=()=>show(Number(chooser.value));
+$('notes').oninput=e=>{const p=pages[index];reviews[p.name]={...value(p),note:e.target.value};persist()};
+document.querySelectorAll('[data-vote]').forEach(b=>b.onclick=()=>{const p=pages[index];reviews[p.name]={...value(p),vote:b.dataset.vote};persist();refresh()});
+window.addEventListener('keydown',e=>{if(/INPUT|SELECT/.test(e.target.tagName)||e.ctrlKey||e.metaKey||e.altKey)return;if(e.key==='ArrowLeft'||e.key==='ArrowRight'){e.preventDefault();show(index+(e.key==='ArrowLeft'?-1:1))}});
+$('export').onclick=()=>{
+ const text=pages.map((p,i)=>(i+1)+'. '+p.name+' — '+value(p).vote+'\n'+value(p).note).join('\n\n');
+ const a=document.createElement('a');a.href=URL.createObjectURL(new Blob(['AgentPane design feedback\n\n'+text],{type:'text/plain'}));a.download='AgentPane-design-feedback.txt';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000)
+};
+show(Math.max(0,Math.min(pages.length-1,(parseInt(location.hash.slice(1),10)||1)-1)));
+</script></html>

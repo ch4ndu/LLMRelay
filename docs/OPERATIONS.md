@@ -2,7 +2,22 @@
 
 [Back to README](../README.md)
 
-Examples below use `agentpane` on PATH. You can also use the full path to `bin/agentpane` from the ZIP or `AgentPane.app/Contents/Helpers/agentpane` from the app. Building a development executable is covered in [Building AgentPane](BUILDING.md).
+## Find the right recovery action
+
+| What you need | Start here |
+| --- | --- |
+| A task stopped or disappeared | [Troubleshooting](#start-here-when-something-needs-attention) · [Saved drafts](#saved-drafts) · [Restart](#restart-and-restore) |
+| A reply is missing | [Check a saved request](#requests-with-an-uncertain-result) · [Phone outcomes](../mobile/README.md#when-a-task-needs-you) |
+| A provider needs input | [Permission signals](PERMISSION_SIGNAL_MATRIX.md) · [Watch](TASKDECK_MANAGER.md) · [Provider limits](#provider-capacity-and-usage-recovery) |
+| A tool changed | [Check a CLI update](#check-a-cli-update) · [Setup recovery](PROJECT_SETUP.md#interrupted-setup-and-workspace-recovery) |
+| A result is ready | [Review and rework](#review-a-saved-result) · [Publish or merge](TASKDECK_LEDGER_DELIVERY.md#delivering-a-result) · [Worktree cleanup](#review-workspace-cleanup) |
+| A service or data folder needs attention | [Service and menu bar](#background-service-and-menu-bar) · [Start fresh](#start-fresh-and-retained-data) · [Backups](#database-restore-points) · [Uninstall](#removing-agentpane) |
+| You need earlier activity | [Chat recordings](#chats-and-recordings) · [History](#history-search) · [Lessons](#diagnosing-missing-lessons) |
+| You use the command line | [Command reference](#command-reference) · [Stop and recover](#stop-and-recover) · [Terminal attachment](#attach-from-a-terminal) |
+
+Examples use `agentpane` on PATH. You can also run `bin/agentpane` from
+the ZIP or `AgentPane.app/Contents/Helpers/agentpane` from the Mac app.
+See [Building AgentPane](BUILDING.md) for development builds.
 
 ## TRIP decisions from the CLI
 
@@ -94,12 +109,13 @@ See [local inspection](PROJECT_SETUP.md#providers-local-inspection) for coverage
 | What you see | What to do first |
 | --- | --- |
 | AgentPane cannot reach the service | Check the selected data folder, start the matching AgentPane service and refresh. |
-| The **+** button is disabled | Choose **Finish setup**. Verify one workflow for this project. |
-| A task in To do has not started | Open its card. Check whether it is a draft, starts are Manual, an earlier task holds the folder or a check is missing. |
-| An agent requests permission for an action | Check the command, role and folder in setup, or choose **Review permission**. Find pending requests under **Watch → Needs you**. |
+| The **+** button is disabled | Finish typing, save open edits, check any pending request and reconnect if needed. Quick add works without project setup. |
+| A saved idea cannot start | Choose the project and **Finish setup** for an eligible workflow. Review the agent, folder and any required checks. |
+| A task in **Up next** or the board’s **To do** column has not started | Open its card. Check whether it is a draft, starts are Manual, an earlier task holds the folder or a check is missing. |
+| An agent requests permission for an action | Check the command, role and folder in setup, or choose **Review permission**. Find pending requests under **Tasks → Sessions and permissions → Needs you**. |
 | An agent asks for folder trust or terminal input | Open its session in **Watch**, choose **Take keyboard** and review the request. Choose **Finish typing** when finished. |
 | A task needs a decision | Open **All projects → Needs you** and follow the action for that task. |
-| A request timed out or its result is unknown | Refresh and inspect the current result before submitting it again. |
+| A request timed out or its result is unknown | Use [Check request status](#requests-with-an-uncertain-result). Avoid repeating an operation that might have run. |
 | Work is waiting after restart | Open the task and use **Resume after restart** or the recovery action offered. |
 | An agent appears finished but the task is still active | Read the task's reason. Terminal text alone does not confirm completion. Use an explicit stop or recovery control only when appropriate to the displayed state. |
 
@@ -829,7 +845,10 @@ The size estimate counts each hard link and the size of a symbolic link itself. 
 
 If a listed target changes after review, cleanup stops. If the switch already happened, the new folder stays selected. Review the remaining items before continuing. The old folder and backups, including any outside the known locations, may contain chat text. An unfinished Apply or Undo prevents deletion. If the old version left no proof that delivery was settled, keep the data and use a compatible version to inspect it.
 
-Appearance, icon and saved teams stay on this Mac. New projects still need their own approvals. Clearing safety passes preserves signed withdrawals. You can manage retained folders from **Settings → Data folders…**.
+Appearance, icon and saved teams stay on this Mac. Valid Mac-wide safety
+passes can carry over. New projects need their own checks. **Clear all
+passes…** leaves signed withdrawals in force. Manage retained folders in
+**Settings → Data folders…**.
 
 ## Choosing an AgentPane instance
 
@@ -1094,6 +1113,11 @@ startup reconciliation neither promotes nor recovers it, and never retries it.
 
 ## Bundled workflow identity changes
 
+For the TRIP 0.19.0 trial, [start fresh](#start-fresh-and-retained-data)
+with an empty data folder. Keep the original folder if you need its tasks.
+Add the projects again and review each team before queueing new work.
+The new folder does not import old attempts or resend pending decisions.
+
 A new application build can change the bundled workflow identity even when its
 upstream revision stays the same. For example, replacing a machine-specific source
 path with portable provenance changes the manifest hash. Existing project setup,
@@ -1290,50 +1314,27 @@ provider, replace native capability evidence, or grant workflow or input authori
 
 ## Foreground recipe schedules
 
-On the Mac, choose **Automation → Templates → New template**. Choose **Schedule drafts** on the saved template to start with that revision. For project notes,
-choose **I wrote it** for your own information or **Choose a file…** for a
-source at the registered commit. Local edits to the file are excluded.
+Choose **Tasks → Templates → New template**. Save a version and choose
+**Schedule drafts**. In **Tasks → Schedules**, review the exact template,
+team or agent and checks. A schedule creates drafts only. Each draft still
+needs a separate decision to start.
 
-Under **Automation → Schedules**, create a daily or weekly schedule for an
-specific template version. New schedules start paused. **Enable schedule** or
-**Resume schedule** arms the next future occurrence. **Pause future drafts**
-stops intake. The service stores UTC times and shows a local preview.
-Intervals are 24 hours or seven days, so the local hour can change at a
-clock change. Edits leave existing drafts intact.
+- New schedules start paused. **Enable schedule** or **Resume schedule**
+  schedules the next future occurrence. **Pause future drafts** stops intake.
+- Daily and weekly intervals use UTC. Check the local preview around clock
+  changes. Editing a template leaves saved schedules and existing drafts intact.
+- The service must be running with execution enabled and free of drain and
+  restore holds. A paused project queue can still receive a draft. Starts missed
+  while the service was off stay missed. After a delay, only the latest eligible
+  occurrence can create a draft.
+- Check the last outcome for a missed or ineligible occurrence. Refresh the
+  template and select its new revision on the schedule. A skipped occurrence
+  stays skipped. Archiving a template pauses its schedules and preserves history.
 
-Scheduling runs only while the foreground service runs and execution is enabled,
-with drain and restore holds respected. In **Create draft** mode it creates backlog drafts, including
-when a project queue is paused. It never requests run-next, starts an attempt, grants
-approval or accepts work. Due events before this service start are recorded as missed,
-not backfilled. After a delay, at most the newest eligible occurrence creates a draft;
-earlier missed events are summarized. Schedule/fire identity prevents duplicate tasks.
-
-The page shows next fire and last outcome, including missed or skipped-ineligible
-events. Ineligible pinned configuration/checks are reported and that occurrence is
-not retried; re-save the recipe and explicitly edit the schedule to its new revision.
-Archiving a recipe pauses its schedules; archiving schedules preserves fire history.
-The service preserves team revisions referenced by recipes and schedules.
-Created tasks retain their provenance and ordinary authority checks.
-
-Automatic recipe execution is retired. Existing automatic schedules keep their
-original mode and grant reference as history, are paused with no next-fire time,
-and have their grants revoked. The retained reference is not execution authority.
-They cannot be enabled, resumed or implicitly converted into active draft schedules.
-To schedule new drafts, create a schedule for a supported recipe.
-
-Old task, occurrence and grant records remain readable. Completed outcomes are
-not rewritten. Queued execution, retries, resumes, restart recovery and restored
-grants cannot start retired work. Restore retains the historical representation
-and invalidates authority while preserving its recovery hold and process-safety
-checks. An original mode already lost through an older restore is not reconstructed.
-
-Before deploying this change over active affected work, use the current build's
-safe stop/recovery controls and verify that owned processes and checks have
-settled. A paused schedule or revoked grant does not prove that a native process
-has stopped. Historical nonlaunch cleanup must retain exact process-identity and
-permission-invalidation checks; an uncertain process remains recovery-required.
-If a request outcome is uncertain, check its recorded outcome before submitting
-another request. No old grant can authorize a new launch or signal after restore.
+Former automatic schedules stay paused and their old grants cannot start work,
+even after a restore. Use a new schedule for future drafts. If earlier work may
+still be running, [verify that it stopped](#stop-and-recover) before cleanup.
+For a lost reply, [inspect the saved request](#requests-with-an-uncertain-result).
 
 ### Sessions waiting at startup
 
@@ -1425,39 +1426,15 @@ recorded agents. Resolve the hold on its existing session, or preserve the
 work and create a new task if that session cannot continue. Changing a preset
 does not update an active session.
 
-Claude can report subscription allowance rejection through the same `rate_limit`
-failure hook used for other limits. The recovery guidance therefore says a rate
-or usage limit was reached: the hook does not identify the specific quota or its
-reset time. Check the provider account before continuing. To wait safely, use
-**Stop failed session and pause task** when offered; after confirmed settlement,
-use the separate release and eligible continuation controls described above.
-The app cooldown is not proof that Claude is available again. Changing model or
-provider still requires the existing replacement checks.
+A Claude rate-limit notice can also mean that the subscription allowance
+is exhausted. For Codex, supported structured events can distinguish an
+overloaded server, a rate limit and a usage limit. Check the account and
+the affected task before lifting a hold. An elapsed cooldown cannot prove
+that capacity is available. A usage hold may need an explicit decision.
 
-This covers authenticated, attributable hooks, including generic recovery for
-unknown error kinds. A missing hook cannot establish a quota failure. Inspect
-agent output and use the task's existing pause, cancel or stopped-session
-recovery controls; no terminal-text quota inference is performed. The exact
-Claude 2.1.289 evidence is static emission-path analysis, not a live allowance
-exhaustion or guaranteed hook-delivery qualification.
-
-For admitted live Codex 0.162.1 sessions, the bounded history reader recognizes
-exact structured `task_complete` values `server_overloaded`,
-`rate_limit_exceeded` and `usage_limit_exceeded`. It records an immutable audit
-observation and a linked durable hold atomically, without fabricating a failure
-hook or promoting readiness. The first two use the existing 60-second app
-cooldown; usage requires explicit resolution. An old observation cannot recreate
-a released hold. Hook and history sources remain distinct.
-
-The reader retains exact accepted-turn, invocation, native identity and current
-activity checks. It rejects symlinks/nonregular files and reads only bounded
-metadata and complete tail records. Unknown, malformed, stale or incomplete
-history stays unclassified. A process that exits before capture is not classified
-by this live reader; inspect its output and use existing stopped-session recovery.
-No terminal-text inference, automatic upstream retry or silent model fallback is
-added. The [signal matrix](PERMISSION_SIGNAL_MATRIX.md) records the older source
-and native-observation versions separately from the current runtime pin; usage
-recognition is source-confirmed, not a live quota-exhaustion qualification.
+Missing, stale or unrecognized events leave the cause unknown. Inspect the
+session. AgentPane does not infer a quota error from arbitrary terminal
+text or switch providers automatically. See [prompts and waits](PERMISSION_SIGNAL_MATRIX.md#prompts-and-waits-outside-the-permission-list).
 
 ### Recovery when a failure cannot be classified
 

@@ -248,16 +248,23 @@ private func runtimeGrant(_ scope: PreparationScope, team: [TaskRuntimeRole]) th
     let encoder = JSONEncoder()
     encoder.outputFormatting = [.sortedKeys]
     let key = desktopDigest(String(decoding: try encoder.encode(binding), as: UTF8.self))
-    var lines = [scope.projectSetup ? "Check access for future tasks in a separate copy of \(scope.project["repository_path"].text)." :
+    var lines = [scope.projectSetup ? "Check access for future tasks in a separate copy." :
         scope.project["display_name"].text + " · " + scope.task["title"].text]
     if scope.replacement != nil {
         lines.append("Check only this replacement Implementer. The handoff requires a separate confirmation.")
     }
     if !checks.isEmpty {
-        if scope.replacement == nil {
-            lines.append("Check access for " + checks.map(\.name).joined(separator: ", ") + ".")
+        let paid = Set(checks.map(\.role))
+        let covered = team.filter { $0.supported && !paid.contains($0.role) }
+        let local = team.filter { $0.firstUse && !paid.contains($0.role) }
+        lines.append("Paid access tests · " + checks.map(\.name).joined(separator: ", "))
+        if !covered.isEmpty {
+            lines.append("Already verified · " + covered.map(\.name).joined(separator: ", "))
         }
-        lines.append("Each role can make several paid requests to check access and report back. We’ll save successful results for reuse.")
+        if !local.isEmpty {
+            lines.append("Local checks only · " + local.map(\.name).joined(separator: ", "))
+        }
+        lines.append("Each tested role can make several requests. Your provider determines the cost. We’ll save each successful result.")
         lines.append(checks.contains { $0.role == "implementer" }
                      ? "Only the Implementer can edit the separate copy." : "These roles can only read the separate copy.")
         if scope.fullAccess { lines.append(taskAccessNotice(usesClaude: scope.usesClaude)) }
@@ -276,7 +283,7 @@ private func runtimeGrant(_ scope: PreparationScope, team: [TaskRuntimeRole]) th
     let title = checks.isEmpty ? "Apply task choices" : "Check work access"
     let hint = PreparationPresentation(
         heading: checks.isEmpty ? "Apply these choices to this task?" : "Check access for task work?",
-        button: title, usage: checks.isEmpty ? nil : "Uses your AI accounts’ allowance",
+        button: title, usage: checks.isEmpty ? nil : "\(checks.count) paid role \(checks.count == 1 ? "check" : "checks")",
         roster: roster, explainTrip: true
     )
     return PreparationGrant("runtime:" + key, title, lines.joined(separator: "\n"), presentation: hint)

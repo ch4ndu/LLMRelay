@@ -9072,7 +9072,7 @@ fn continue_ownership_disposes_only_captured_control_and_workspace() {
          CREATE TABLE tasks(id TEXT PRIMARY KEY, project_id TEXT, attention TEXT, version INTEGER, updated_at TEXT);
          CREATE TABLE task_ends(task_id TEXT PRIMARY KEY);
          CREATE TABLE attempts(id TEXT PRIMARY KEY, task_id TEXT, status TEXT, created_at TEXT, updated_at TEXT);
-         CREATE TABLE controls(id TEXT PRIMARY KEY, attempt_id TEXT, kind TEXT, state TEXT, payload_json TEXT, updated_at TEXT);
+         CREATE TABLE controls(id TEXT PRIMARY KEY, attempt_id TEXT, kind TEXT, state TEXT, expected_version INTEGER, payload_json TEXT, updated_at TEXT);
          CREATE TABLE claims(id TEXT PRIMARY KEY, attempt_id TEXT, state TEXT, updated_at TEXT);
          CREATE TABLE workspaces(id TEXT PRIMARY KEY, attempt_id TEXT, repository_identity TEXT, path TEXT, base_revision TEXT, state TEXT, created_at TEXT, updated_at TEXT);
          CREATE TABLE recovery_records(id TEXT PRIMARY KEY, attempt_id TEXT, state TEXT, detail_json TEXT, created_at TEXT, updated_at TEXT);
@@ -9082,15 +9082,15 @@ fn continue_ownership_disposes_only_captured_control_and_workspace() {
          INSERT INTO tasks VALUES('other-task','project','paused',8,'before');
          INSERT INTO attempts VALUES('selected-attempt','selected-task','held','before','before');
          INSERT INTO attempts VALUES('other-attempt','other-task','held','before','before');
-         INSERT INTO controls VALUES('other-control','other-attempt','continue','requested','{}','before');
-         INSERT INTO controls VALUES('selected-control','selected-attempt','continue','requested','{}','before');
+         INSERT INTO controls VALUES('other-control','other-attempt','continue','requested',7,'{}','before');
+         INSERT INTO controls VALUES('selected-control','selected-attempt','continue','requested',3,'{}','before');
          INSERT INTO claims VALUES('selected-claim','selected-attempt','unknown','before');
          INSERT INTO claims VALUES('other-claim','other-attempt','unknown','before');
          INSERT INTO workspaces VALUES('selected-workspace','selected-attempt','selected-repo','/fixture/selected','base','reserved','before','before');
          INSERT INTO workspaces VALUES('other-workspace','other-attempt','other-repo','/fixture/other','base','reserved','before','before');",
     ).unwrap();
     const OTHER_TUPLE: &str = "SELECT json_array(
-        c.id,c.attempt_id,c.kind,c.state,c.payload_json,c.updated_at,
+        c.id,c.attempt_id,c.kind,c.state,c.expected_version,c.payload_json,c.updated_at,
         a.id,a.task_id,a.status,a.updated_at,
         t.id,t.project_id,t.attention,t.version,t.updated_at,
         cl.id,cl.attempt_id,cl.state,cl.updated_at,

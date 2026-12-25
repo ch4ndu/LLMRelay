@@ -2187,6 +2187,8 @@ fn stage_b_usage_conflicts_reach_visible_alternates_and_keep_zero_distinct() -> 
         .any(|group| group.key == "single_agent"));
     for (identity, expected) in [
         (crate::trip::WORKFLOW_ID, "trip"),
+        ("trip-explorer-0.17.0-agentpane-1", "trip"),
+        ("trip-explorer-0.16.0-agentpane-1", "trip"),
         ("trip-explorer-0.15.3-agentpane-1", "trip"),
         ("trip-explorer-0.12.0-agentpane-1", "trip"),
         ("trip-explorer-0.11.0-agentpane-1", "trip"),

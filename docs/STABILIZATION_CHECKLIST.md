@@ -1,86 +1,247 @@
-# Recovery stabilization acceptance checklist
+# AgentPane release checklist
 
-## Native AgentPane acceptance
+[Current milestones](MILESTONES.md) · [Product requirements](../PRD.md#hands-on-regression-checklist) · [Phone trial](../mobile/README.md#joint-trial-on-android-and-iphone)
 
-Use a disposable project and instance. Record the app build, CLI versions,
-workspace and observed outcome for each case. These are checks to perform.
-The [build receipt](BUILDING.md#requirements-and-verification) and historical
-results below do not establish that the installed app passed them.
+Use a disposable project and compatible data folder. Keep one copy of the
+results per candidate in the task ledger. Record the build, device, OS, CLI
+version, role, folder, action, expected result, observation and remaining gap.
+Mark each case **passed**, **failed**, **blocked** or **untried**. A checked
+case covers only the configuration actually exercised.
 
-- Start the service and choose **Add project**. Confirm the board opens
-  without starting agents. Check that **Finish setup** replaces **New task**.
-  Set up Single agent. Verify that TRIP stays hidden until the team passes.
-- Open **New task**. Close it untouched, then check that no draft remains.
-  Enter a request, close it and recover it from **On this Mac**. Choose
-  **Save to project…** and confirm the draft appears in **To do**. Quit
-  AgentPane, confirm service shutdown and reopen. Check that the draft survives.
-- Set up TRIP with a saved team. Verify that **Add to queue…** explains
-  the next step and waits for authorization before paid checks.
-- With an eligible TRIP team, queue two **Original folder** tasks in
-  **Manual** mode. Choose **Automatic** under **Start queued tasks**.
-  Hold the first in review and check that the second waits for completion.
-  Check that an unexpected project edit pauses the handoff.
-- Open a running task and choose **Watch**. On a supported Manager, ask a
-  question, steer a turn and choose **Finish typing**. Confirm outstanding
-  permissions and plan approvals still require a decision. After a disconnect,
-  inspect the session before retrying and check for duplicate input.
-- Review the task, changes and checks. For a separate workspace, confirm that
-  acceptance leaves the original untouched. Exercise **Apply to project**,
-  **Undo** and [interrupted delivery](TASKDECK_LEDGER_DELIVERY.md#applying-a-result).
-  Confirm direct edits are already in the original folder.
+The merged implementation includes local host checks, selected Mac walkthroughs
+and simulated GitHub operations. Repeat the applicable journeys on the installed
+candidate. Record provider, GitHub, signing, device and owner acceptance separately.
+Use [Building](BUILDING.md#requirements-and-verification) for automated checks.
 
-See the [native release walkthrough](NEXT_MILESTONE_PLAN.md#native-release-walkthrough)
-and [Manager input limits](TASKDECK_MANAGER.md) for the remaining cases.
-Record unavailable provider paths separately.
+## Joint phone trial
 
-## Archived browser checkpoint — October 14, 2026
+Start with an awake Mac. Repeat on Android and iPhone. Follow the
+[phone setup and trial](../mobile/README.md#connect) and the
+[route and grant checks](MOBILE_ARCHITECTURE.md#qualification).
 
-All sections below describe the retired dashboard at that checkpoint.
-Their actions, tests and counts apply only to that build.
+- [ ] **Pair and monitor.** Verify the six digits and selected projects on LAN.
+  Refuse an incorrect or expired offer. With monitoring alone, confirm there
+  are no action controls. Try manual pairing and denied camera or network access.
+- [ ] **Guide a Manager.** Grant guidance separately. Send to the current
+  Manager, inspect delivery on the Mac and replace the Manager during a wait.
+  A stale message must never reach the replacement.
+- [ ] **Decide once.** Enable individual requests. Try Allow once and Deny.
+  Race the Mac, disconnect before a reply and refresh. Confirm a single
+  decision, no saved rule and no automatic replay. Check tool outcome separately.
+- [ ] **Measure alerts.** Record wait, alert and action times with each phone
+  open, locked, backgrounded and in low power mode. Exercise quiet hours,
+  widget expiry, denied alerts and multiple waits. Count misses, duplicates
+  and stale notices for the [Slack decision](SLACK_REMOTE.md).
+- [ ] **Inspect and supervise.** Reopen a saved report and long diff. Replace
+  the result after a line comment. Check the Mac-only route for selected
+  inputs. Try an offline idea, a changed base, a draft schedule, authorized
+  Chat and task controls. Chat must not send Manager guidance.
+- [ ] **Confirm delivery and recovery.** Inspect each outgoing commit. Change
+  the PR head after review. Verify separate authorizations and that only the
+  Mac runs Git. Check an uncertain outcome on the Mac before acting again.
+  Switch to Tailscale last. Refuse the wrong peer. Revoke access and verify
+  both routes stop. Repeat after sleep, restart and loss of Wi-Fi.
 
-Source through `17e6be4` is packaged. Implementation and refactor review gates
-passed; final evidence/documentation verification approved the checkpoint. This checklist
-does not declare publication, personal acceptance or native-provider qualification.
+## Mac walkthrough
 
-| Outcome | Evidence and status |
-| --- | --- |
-| Failure escape, explicit release, safe continuation and uncertain-request retention | Existing assembled DOM, authenticated HTTP and process/contract checks passed; original independent reviews approved. |
-| Draft cleanup preserves newer stored edits | Five causal regressions plus controls passed; included in the current 118-test frontend suite. |
-| Refactoring preserves behavior | Saved history, failure notices, session access, task dialogs, task content/reports and coordinator containment passed independent review and final verification. Direct moves preserve action wiring, error identity and transaction boundaries. |
-| Matching local CLI/dashboard archive | 586 tests passed: 118 frontend, 203 library, 262 contract and 3 runtime; 2 live-provider tests ignored. Format, compile, frontend/release builds and archive integrity passed. Both ZIP binaries match staging and release outputs. |
-| Actual packaged browser flows | Login succeeded and all 32 checks passed: navigation, draft create/edit/reload, filtering, Markdown safety, setup route, keyboard focus/Escape, tabs, archive/restore and browser-error inspection. |
-| Responsive layout and controls | No page overflow or covered board controls at 1440px, 900px, 390px and 1440px with 200% root text. Approvals reachable; role-edit fields usable at 407px/193px; narrow task dialog opens full screen and closes with X. |
-| Cleanup | Disposable service drained with no active or unknown workers; final process inventory found no LLMRelay or AgenticJira application process. |
+Use the [PRD regression cases](../PRD.md#hands-on-regression-checklist) for
+expected results. Keep existing navigation available until its replacements
+cover the same actions in the installed app.
 
-### Evidence boundaries
+### Queue, actions and sessions
 
-DOM tests use mocked transport. HTTP recovery tests use authenticated routes
-with synthetic exited-session rows, which do not establish process quiescence.
-Supervisor/runtime tests separately exercise owned processes and PTY/IPC.
-The recovery HTTP fixture has no populated reports/checkpoints or queued guidance;
-unchanged counts prove no new effects, not preservation of populated examples.
+- [ ] **Shell.** Add, relink, archive and switch projects. Test Help, Back,
+  offline mode, incompatible data, storage problems, restore holds, updates,
+  unsent edits and unconfirmed requests. No hidden warning should look clear.
+- [ ] **Queue.** Search and filter across projects. Verify counts, multiple
+  decisions per task, earlier blockers, folder warnings and checks without
+  a task. Leave a wait unchanged overnight. In While away, distinguish
+  never started, attempted and finished work while independent tasks run.
+- [ ] **Decisions.** Find pending and past decisions. Request exploration or
+  revision, approve the plan and authorize files separately. Exercise Single
+  agent resume, guidance edit and cancel, stale replies, sensitive requests,
+  one-time, run and project rules, denial, revocation and separate service checks.
+- [ ] **Recovery.** Pause now and after a step, step once, continue, retry,
+  cancel and stop verification. Reconcile a lost launch or reply, a workspace
+  reservation and a confirmed process. Preserve unsent edits. Require a
+  separate choice for a new paid attempt when exact resume is unavailable.
+- [ ] **Review.** Exercise feedback, rework, follow-up, a fresh plan,
+  extending a budget and accepting with exceptions. Require consent before
+  replacing a failed reviewer. Keep independence, prior charges and holds.
+- [ ] **Running.** Try Single agent and TRIP with one and two columns.
+  Expand and restore equal-height panes. Verify off-screen output, page and
+  terminal scrolling, Take keyboard, Finish typing, escape, reconnect and
+  rejection of input after handoff. Never give a waiting placeholder a terminal.
+- [ ] **Session details.** Open setup, ended and unavailable sessions. Inspect
+  recorded output, paging, usage, prompts, trust, failure, cmux attachment,
+  checkpoint and progress. Try wide characters, combining marks, cursor
+  movement and split line endings in Watch and History. Distinguish private
+  notes from agent instructions.
+- [ ] **Shell controls.** Exercise the menu bar, notification routing and denial,
+  project switcher, Settings, +, Quick add without a project and shortcuts for
+  create, find, refresh, navigation, save and confirm. Preserve edits and input ownership.
+- [ ] **Appearance.** Check six themes, light and dark modes, spacing, icon
+  and persistence. Verify focus order, keyboard, VoiceOver, large text, small
+  windows, scrolling, contrast and text cues. Keep decisions distinguishable
+  from terminal and diff colors. Record the current layout before the compact redesign.
 
-Report-specific Refresh and Open Activity callbacks retain their source wiring
-and existing DOM coverage. The packaged browser task is unstarted: populated
-reports, permission requests, live output/control, recovery controls, real task
-acceptance, guidance and provider-switch journeys were not exercised there.
-These are covered only to the extent documented by deterministic tests.
-A single browser-driven live-provider stop/release/resume journey, live allowance
-exhaustion and missing-hook classification remain unqualified. No provider reset,
-automatic retry, safe idle or native compatibility is inferred from local tests.
+### Setup, tasks and history
 
-The browser run used native dark appearance and root text scaling. Light
-appearance and actual browser page zoom were not tested. The older partial
-21-check run hit a cmux timeout; the current 32-check run completed successfully.
+- [ ] **TRIP 0.19.0.** In an empty data folder, add a project and check a
+  team. Compare saved, local and paid checks. A stale saved result outside
+  the approved list needs a new decision. Start two tasks and confirm that
+  changing an assignment on one leaves the other unchanged. Inspect the
+  Manager’s [Explorer decision and report](WORKFLOWS.md#how-agentpane-runs-trip).
+  Verify that skipping exploration on size alone preserves all review limits.
+- [ ] **Service and recovery.** Test [Start fresh](OPERATIONS.md#start-fresh-and-retained-data)
+  from Settings and offline recovery. Verify Keep old data, a matching older
+  build, an explicit folder, shutdown refusal, interrupted deletion and
+  return without replay. Check login, appearance, saved teams, safety passes
+  and signed withdrawals. Exercise install, real login, restart, diagnostics,
+  backup, restore, supported import and uninstall with disposable data.
+  Inspect an exported diagnostic copy for task text and private access details.
+- [ ] **AI tools and Saved teams.** Test a missing CLI, trust, local checks,
+  usage limits, signed updates, withdrawals and cancellation. Compare eligible
+  free setup with a separately approved paid check. Resume interrupted setup.
+  Create, duplicate, edit, archive and restore a team without changing saved tasks.
+- [ ] **Tasks.** Paste and preview ideas, save without setup, recover local
+  drafts, resolve stale edits and edit a queued task. Check priority, workflow,
+  folder, effort, checks, dependencies and access. Verify a Single agent
+  request used as its finish line. Distinguish saving, preparing, queueing and starting.
+- [ ] **Up next.** In a Manual queue of five, start the sixth task only.
+  Test double submission, a lost reply, withdrawal, reorder, preview, counters,
+  limits and held checks. Repeat with Automatic and inspect the reason for each wait.
+- [ ] **Templates and Schedules.** Save a template with an exact team,
+  review required checks, edit and archive it. Change time zones, pause and
+  resume a schedule. New occurrences create drafts only. Older grants stay inactive.
+- [ ] **Project settings.** Review the folder, branch, saved guides, test
+  suggestions, defaults, setup history, reminders, permission rules and
+  memory preferences. Change a selection before confirmation and verify refusal.
+  Try a folder with an equivalent physical path. Interrupt setup and check
+  that recovery preserves unrelated files and explains any missing record.
+- [ ] **Task detail.** Open Overview, Changes, Reports, Activity, Context
+  and past decisions. Check earlier attempts, access revocation, evidence for
+  each requirement, media, repeated or missing checks and a regression draft.
+  Test a stopped Implementer switch and reject a stale checkpoint.
+- [ ] **Changes and Report windows.** Perform the [revision checks](#saved-diffs-and-reports)
+  in both workflows. Keep the main window and unsent feedback usable.
+- [ ] **Done and History.** End work with a blocked dependent. Try Start over
+  and check one new draft. Verify archive, restore, supported deletion, activity,
+  saved filters, search, usage, comparisons, recording export and paging.
+- [ ] **Memory.** Exercise notes, lessons, ledger filters, version comparison,
+  corrections, approved guides and ordered references. Run [memory checks](#project-memory).
+  Check General and Notifications settings separately.
+- [ ] **Chat.** On a supported build, try each folder choice, persistent
+  warnings, normal CLI sign-in, Unicode, Send, Escape and switching. Disconnect
+  during Send and check no replay. Exercise recording gaps, quota warnings,
+  history, sleep, logout and quit. Keep Chat out of task slots and task context.
+  Keep unsupported Chat providers and Ask separately unavailable.
+- [ ] **Delivery.** Exercise the [worktree and PR checks](#worktrees-and-pull-requests)
+  with both an independent and a dependent task.
 
-### Optional hands-on native acceptance
+## Provider checks
 
-Use a task you choose to inspect Having trouble?, Pause now, explicit hold release
-and the continuation offered by its current state. Confirm stop before release,
-refresh between actions and check that nothing is sent twice. Do not exhaust an
-account solely to manufacture an error. This remains separate from the completed
-local engineering checks; no provider process was launched for the browser run.
+Follow [Watch](TASKDECK_MANAGER.md), the [compatibility guide](PROVIDER_COMPATIBILITY.md)
+and the [permission signals](PERMISSION_SIGNAL_MATRIX.md). Record the installed
+executable, model, effort, workflow and folder for each case.
 
-The archive documentation was refreshed after final review. Only bundled docs
-changed; the verified binaries were not rebuilt. ZIP integrity and binary
-equality were checked again after this documentation refresh.
+- [ ] **Interactive Managers.** Check Claude Code and AGY Neon separately
+  on mixed teams. Recheck a supported Codex Manager. Start and resume,
+  handle folder trust and missing tools, ask an idle question, steer an active
+  turn, return the keyboard and interrupt a connection. Verify Explorer,
+  plan revision, new candidate, review and final handoff. Confirm the next
+  task starts only when eligible. Record independent review per build.
+- [ ] **Writer decisions.** In a disposable Claude Single agent workspace,
+  allow one file write once and deny another through AgentPane. Verify both
+  replies, first file contents, second file absence and no persistent rule.
+  Distinguish native resolutions from delivered replies, still-actionable
+  requests, unknown outcomes and grants. Count a native resolution only once.
+- [ ] **Unattended work.** Test a sign-in or permission wait before the first
+  model call, a provider-only prompt, missing approval and lost contact after
+  submission. Inspect Watch, Needs you and While away. A quiet session cannot
+  establish progress. Test another eligible task and the user’s notification path.
+
+### New CLI versions
+
+R11 is proposed. Existing free local checks and exact withdrawals still apply.
+
+- [ ] For Claude and AGY, prove which terminal, tool, child-process and resume
+  signals are reliable. Require consent for each paid test. Use one fresh
+  and one resumed turn in a disposable folder. Check working positive controls,
+  matching tool requests and outcomes, protected data and control-channel isolation.
+- [ ] An unexpected access fails the test. Missing evidence or incomplete cleanup
+  is inconclusive. Limit a pass to that build and identical rules, check expiry
+  and signed withdrawals, and verify the declared version range and model sent.
+  Retain maintainer qualification when evidence is inadequate. Check Codex’s
+  sandbox separately. A Chat result gives no task-role approval.
+
+## Saved diffs and reports
+
+- [ ] Open View changes from the task and review screen. Inspect a file beyond
+  the first 100, an original-folder edit, a binary, a deletion and a replaced
+  result. Try split and unified views, search, wrap, context, font, syntax and
+  whitespace. Export patch and copy where offered. Check omitted files.
+- [ ] Save comments, restart, request rework and compare Since last review.
+  Preserve old notes on their revision. Try a follow-up draft with an unavailable
+  writer. Opening or closing a window must leave files and approvals unchanged.
+- [ ] Open Markdown and HTML from results and Reports. Check Overview’s TRIP
+  reports, tables, code, search, source, Finder, external opening and exports.
+  Submit a revision with the same name. Restart and clean up the worktree.
+  Reopen both saved versions with the right revision and author.
+- [ ] Try missing, out-of-project and escaping paths, scripts and remote content.
+  Keep previews inert. Verify interrupted delivery and unsent notes after recovery.
+
+## Project memory
+
+- [ ] In [project memory](TASKDECK_LEDGER_DELIVERY.md#manage-project-memory),
+  verify eligible lesson delivery in both workflow directions and across
+  providers. Check the actual receipt, independent verifier exclusion and
+  handling of a changed file, different project or unconfirmed delivery.
+- [ ] Correct or stop using a lesson between roles. Recheck older citations,
+  rework, retries and approved guides. With sensitive or misleading input,
+  missing evidence or a slow index, keep ordinary work and explicit notes
+  available without extra model calls, added authority or withdrawn hints.
+
+## Worktrees and pull requests
+
+Use the [delivery guide](TASKDECK_LEDGER_DELIVERY.md#delivering-a-result).
+Use a disposable remote and explicit approval for live operations. Record
+simulated GitHub, actual GitHub and real signing as separate outcomes.
+
+- [ ] Try the project branch and a draft override. Move the branch before and
+  after reservation. Check private setup and selected staged versus working
+  versions. Preserve the open checkout and index. Confirm one input commit,
+  one commit per changed review round and none for an unchanged retry.
+- [ ] Test supported hooks and signing, rejected or changed hook output,
+  a locked index and interruptions. Verify binary and executable changes,
+  [size limits](TASKDECK_LEDGER_DELIVERY.md#file-limits) and private exclusions.
+  Accept locally and confirm no push.
+- [ ] Review every outgoing commit, visibility and target. Require selected
+  inputs on the remote target and separate consent to share them. Test
+  create, update and merge approvals, a changed head, CI and review rules,
+  moved target and external merge. Reconcile uncertain operations without replay.
+- [ ] Test two Original folder tasks, a separate parallel task, both directions
+  of Run alone, capacity limits, released review slots and rework. Check worker
+  capacity, conflicting Git operations and independent progress. Dependents
+  must wait for the merged change in their own starting commit.
+- [ ] Check [cleanup](OPERATIONS.md#review-workspace-cleanup) after merge, End
+  and discard. Try an unexpected file, a substituted path, active use, a
+  pending phone receipt and a restored backup. Preserve branches, merge
+  evidence, reports and decisions. Never revive old approvals or delete a remote branch.
+
+## Before removing Original folder
+
+Keep both folder choices until the owner accepts real projects covering Chat,
+setup and ignored files, selected inputs, parallel implementers, branch movement,
+PR updates, recovery, cleanup and retained history. Finish or end outstanding
+original-folder tasks before any approved retirement. Do not convert them silently.
+
+## Before beta
+
+Until the owner approves beta, keep incompatible data in its original folder
+with a matching build. For beta, establish the supported upgrade baseline,
+verify automatic backups before updates and optional schedules, interrupt an
+upgrade and restore an older backup. Confirm tasks, history, memory and pending
+operations remain consistent. Verify distribution and signing independently.
+Run the [package materials check](BUILDING.md#package-contents) and review
+any dependency flagged for missing license text before distribution.

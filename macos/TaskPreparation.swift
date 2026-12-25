@@ -89,6 +89,7 @@ struct PreparationGrant: Equatable {
     let detail: String
     var setupVersions: [String: String] = [:]
     var setupPreview: String?
+    var paidSetupRoles: [String] = []
     let presentation: PreparationPresentation?
 
     init(_ key: String, _ title: String, _ detail: String, presentation: PreparationPresentation? = nil) {

@@ -206,21 +206,34 @@ private struct TeamPreparation {
     }
 
     private var checkGrant: PreparationGrant {
+        let key = "team-checks-" + setupID
+        // A completed check changes the receipts, but cannot enlarge the approved set.
+        let paid = scope.grants[key]?.paidSetupRoles ?? setupRoles.filter { setup.receipt($0).isNull }
+        let saved = setupRoles.filter { !paid.contains($0) }
+        var lines: [String] = []
+        if !paid.isEmpty {
+            lines.append("May use credits · " + paid.map(\.roleTitle).joined(separator: ", "))
+            lines.append("Each role can make several requests. The final cost depends on your provider.")
+        }
+        if !saved.isEmpty {
+            lines.append("Saved results to verify · " + saved.map(\.roleTitle).joined(separator: ", "))
+            lines.append("If a saved result is out of date, you’ll review that role before it uses credits.")
+        }
+        lines.append("You’ll review project tests, task access and saving the team separately." + scope.checkNotice)
         let hint = PreparationPresentation(
-            heading: "Can your team work on this project?", button: "Check team",
-            usage: "Uses your AI accounts’ allowance",
+            heading: "Check this team?", button: "Check team",
+            usage: paid.isEmpty ? "Verify saved results" : "Up to \(paid.count) paid role \(paid.count == 1 ? "check" : "checks")",
             points: [
-                .init(symbol: "folder", title: "The Manager reads selected files",
+                .init(symbol: "folder", title: "The Manager can read selected files",
                       detail: "Only project tests you choose are saved."),
                 .init(symbol: "checkmark.shield", title: "Only the Implementer can edit the separate copy",
                       detail: "Your project folder stays unchanged.")
             ],
             roster: roster, explainTrip: true
         )
-        let detail = "We’ll ask each of the six roles to respond. We’ll reuse matching role results. " +
-            "Each role can make several paid requests.\n\n" +
-            "You’ll review project tests and task access separately. Saving the team needs your approval." + scope.checkNotice
-        return PreparationGrant("team-checks-" + setupID, "Check this team", detail, presentation: hint)
+        var grant = PreparationGrant(key, "Check this team", lines.joined(separator: "\n\n"), presentation: hint)
+        grant.paidSetupRoles = paid
+        return grant
     }
 
     private func recovery(_ reason: String) -> PreparationStep {
@@ -553,13 +566,16 @@ private struct TeamPreparation {
         guard session.isNull ? compatible.allowsFreshCheck : compatible.allowsCheckResume else {
             return .blocked("Review \(role.roleTitle) in Tools before continuing. " + compatible["message"].text)
         }
-        let grant = !discovery && role == "manager"
-            ? PreparationGrant("team-manager-recheck-" + attempt.text, "Check the Manager again",
-                               "The previous result expired. Check the Manager again in a separate folder and collect its report. This can make several paid requests.\n\n" +
-                               project["repository_path"].text + "\n" + profile["model"].text + " · " + profile["effort"].text + scope.checkNotice,
-                               presentation: .init(heading: "Check the Manager again?", button: "Check Manager",
-                                                   usage: "Uses your AI accounts’ allowance", explainTrip: true))
-            : checkGrant
+        var grant = checkGrant
+        if (!discovery && role == "manager") || !grant.paidSetupRoles.contains(role) {
+            let name = role.roleTitle
+            let access = role == "implementer" ? "This role can edit the separate copy." : "This role can only read the separate copy."
+            grant = PreparationGrant("team-recheck-" + attempt.text + "-" + role, "Check \(name) again",
+                "The saved result no longer covers this check. \(access) Collecting a new report can use several paid requests.\n\n" +
+                TicketRole(profile).summary + scope.checkNotice,
+                presentation: .init(heading: "Check \(name) again?", button: "Check \(name)",
+                                    usage: "Uses your AI accounts’ allowance", explainTrip: true))
+        }
         if session.isNull {
             let operation = "team-start-" + attempt.text + "-" + role
             return .send(PreparationCommand(operation, "Checking \(role.roleTitle)", [
