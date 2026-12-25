@@ -341,6 +341,16 @@ can establish another quiet baseline. This favors avoiding replay and historical
 notification floods; it does not promise exactly-once delivery or delivery of
 every episode. AgentPane remains the complete attention surface.
 
+### Slack alerts
+
+Open **Settings → Notifications → Slack** and follow the
+[private-channel setup](SLACK_REMOTE.md#one-time-laptop-setup).
+Keep the Mac awake with the menu app and service running. Closing the
+window is fine. macOS notification permission is independent.
+If delivery is unknown, check the channel before sending another test.
+On Keychain failure use **Reconnect Slack**, test the destination and
+turn alerts back on. A service or app restart skips existing waits.
+
 ### Optional cmux pairing
 
 Use **Watch** for the built-in terminal. For automatic output routing from

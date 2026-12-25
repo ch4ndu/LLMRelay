@@ -185,6 +185,32 @@ struct WorkspaceSnapshot: Decodable {
         let task_id, role: String?
     }
 
+    private struct WaitProjection: Decodable {
+        let events: [NotificationWait]?
+
+        init(from decoder: Decoder) throws {
+            // Unsupported wait kinds disable this destination only.
+            events = try? [NotificationWait](from: decoder)
+        }
+    }
+
+    private let notification_waits: WaitProjection?
+    var notificationWaits: [NotificationWait]? {
+        guard let events = notification_waits?.events, events.count <= 2048 else { return nil }
+        var ids = Set<String>()
+        for event in events {
+            guard event.id.utf8.count == 67,
+                  event.id.range(of: #"^v1:[a-f0-9]{64}$"#, options: .regularExpression) != nil,
+                  ids.insert(event.id).inserted, projectByID[event.project_id] != nil else { return nil }
+            if let task = event.task_id {
+                guard taskByID[task]?.project_id == event.project_id else { return nil }
+            } else if event.kind != .blocker {
+                return nil
+            }
+        }
+        return events
+    }
+
     let instance_key, incarnation, revision: String
     let projects: [Project]
     let tasks: [Task]
@@ -195,7 +221,7 @@ struct WorkspaceSnapshot: Decodable {
     private(set) var taskByID: [String: Task] = [:]
 
     private enum CodingKeys: String, CodingKey {
-        case instance_key, incarnation, revision, projects, tasks, attention, sessions, stop_task_ids
+        case instance_key, incarnation, revision, projects, tasks, attention, sessions, stop_task_ids, notification_waits
     }
 
     static func decode(_ data: Data, instanceKey: String, incarnation: String) throws -> Self {
@@ -270,6 +296,7 @@ struct CopyRecoveryDetails: View {
 
 @MainActor
 final class WorkspaceModel: ObservableObject {
+    let slack = SlackAlerts()
     @Published var path = ""
     @Published var status: ServiceStatus?
     @Published var busy = false

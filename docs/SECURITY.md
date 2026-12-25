@@ -19,6 +19,23 @@ Git or release permissions. They cannot settle uncertain process ownership
 or prove that a missing check ran. Notes become part of task history.
 Keep secrets out of them.
 
+## Slack alerts
+
+An incoming webhook lets anyone with its URL post to the configured
+channel. Paste it only in the masked field in **Settings → Notifications →
+Slack**. AgentPane stores it as a macOS Keychain password for the selected
+data folder. Reconnect explicitly if access changes after an update.
+Removing a webhook from the Mac leaves the Slack URL valid. Revoke it in
+Slack if it was exposed.
+
+The Mac accepts standard HTTPS webhooks on `hooks.slack.com` and refuses
+redirects. Saving a URL cannot verify who can read the channel. Check
+membership, retention and device previews before enabling any project names
+or task titles. The [pilot](SLACK_REMOTE.md) sends generic text by default.
+It uses fixed summaries and omits labels outside a short, conservative
+format. Only opt in to labels that are safe to share. Slack cannot grant
+permissions, answer a Manager or approve a Git action.
+
 ## Private review and progress data
 
 The Mac app keeps unsent feedback, progress summaries and evidence links

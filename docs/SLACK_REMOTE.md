@@ -2,13 +2,10 @@
 
 [Slack Remote milestone](MILESTONES.md#slack-remote) · [Trial](#decide-after-the-joint-trial) · [Laptop setup](#one-time-laptop-setup) · [Later options](#possible-extensions)
 
-**Proposal only.** Start with optional notifications from the Mac.
-
-The Mac and phone clients are integrated locally. AgentPane has no Slack
-setup flow yet. First measure how quickly the paired Android and iPhone
-apps alert you to Manager questions and tool decisions. If important waits
-go unnoticed, pilot one-way alerts from the awake Mac to a private channel.
-If the phone alerts are timely, defer Slack.
+**Slack 1 is an opt-in pilot for one-way alerts.** The Mac can send a
+generic reminder to a private Slack channel when selected work needs
+attention. Compare it with native Android and iPhone alerts before
+relying on either for overnight work.
 
 The Mac runs agents and checks every decision. Use the paired phone or
 the Mac to act. A Slack notification can reach the user while the phone
@@ -22,42 +19,71 @@ Android requests a 15-minute periodic background job. iPhone requests a refresh 
 1. Run the [joint trial](../mobile/README.md#joint-trial-on-android-and-iphone) on LAN and then Tailscale. Keep the current Android polling interval for the comparison.
 2. On **each phone**, trigger a Manager question and a supported permission request. Repeat with the phone locked for 30 minutes, the app backgrounded, cellular with Tailscale, low-power mode and multiple tasks waiting.
 3. Record when the Mac started waiting, when the phone showed an alert and when the user could act. Count missed, stale and duplicate alerts. Check whether a delay left work idle.
-4. If the trial exposes a gap, repeat with Slack enabled, including a run with Tailscale disconnected. Measure alert arrival separately from reconnecting and answering. Compare the benefit with native push before expanding Slack.
+4. Repeat with Slack enabled, including a run with Tailscale disconnected. Measure alert arrival separately from reconnecting and answering. Compare the benefit with native push before expanding Slack.
 
 ## Slack 1 · Outbound alerts
 
-Reuse the Mac's [attention and notification handling](OPERATIONS.md#background-service-and-menu-bar). Keep event selection, privacy, quiet hours and duplicate suppression common to notification destinations. Track delivery separately for each destination so a macOS notification cannot suppress a requested Slack alert.
+The [menu app](OPERATIONS.md#background-service-and-menu-bar) checks the selected
+data folder even when the main window is closed. Slack works independently of
+macOS notification permissions. A Mac notification cannot suppress a Slack alert.
 
-| After the user opts in | Events |
+| Selection | Events |
 | --- | --- |
-| Enabled by default | Manager guidance needed, permission decision required, blocked task, provider sign-in failure or usage limit, human review needed, ready to create a PR |
-| When linked PR tracking is available | CI failure on the tracked revision |
-| Optional | Task completed, daily digest, while-away summary |
-| Off by default | Review rounds, stage changes, agent starts and stops |
+| On after opt-in | Manager questions, actionable permission requests, confirmed blockers, sign-in problems, usage and capacity limits, human review and a reminder to review creating a pull request |
+| Optional | Task completion |
+| Outside the pilot | CI failures, digests, while-away summaries, routine progress, replies and task links |
 
-Start with generic text. Allow users to share project names, task titles or short summaries separately per project. Keep source, diffs, commands, file paths, raw logs, private conversations, credentials and permission details out of Slack. Anyone with channel access may see posted content, and workspace retention rules apply.
-
-**Default alert**
-
-> AgentPane needs your attention. Open **Needs you** to review the request.
-
-**With project names and summaries enabled**
-
-> AgentPane · Gallery · The Manager needs guidance. Work is waiting for your reply.
-
-Send one alert per distinct wait. On setup or restart, establish a quiet baseline. Recheck the wait before sending or retrying. Cancel queued posts when the user disables Slack or removes a project. Coalesce bursts, honor quiet hours and distinguish a rejected post from an unknown outcome. Never replay an uncertain post blindly. Slack accepting a message does not prove the user saw it.
+The pull request reminder means a local result was accepted on its own
+branch. It does not check GitHub or promise the branch is ready to publish.
+Review the current state in AgentPane. Some provider prompts appear only
+in Watch. Global issues and waits without a confirmed source can be absent.
 
 ### One-time laptop setup
 
-These are proposed AgentPane controls. The pilot uses [Slack incoming webhooks](https://docs.slack.dev/messaging/sending-messages-using-incoming-webhooks/). It requires no inbound port, public AgentPane endpoint, Socket Mode, MCP server, provider plugin or AI call. Slack Desktop is optional.
+1. Join or create a private channel. Check its membership and retention rules.
+   Get workspace approval to install an app if required.
+2. In [Slack app settings](https://api.slack.com/apps), create or select a dedicated
+   app. Enable [Incoming Webhooks](https://docs.slack.dev/messaging/sending-messages-using-incoming-webhooks/).
+   Choose **Add New Webhook to Workspace**, select the private channel and authorize it.
+   This setup needs no bot token, public endpoint, inbound port, MCP server or AI call.
+3. On the Mac, open **AgentPane → Settings → Notifications → Slack**.
+   Paste the URL into **Incoming webhook URL** and choose **Save webhook**.
+   Saving or replacing the URL turns off alerts and sends nothing. The URL stays
+   in macOS Keychain. Treat it like a password. Keep it out of chats and screenshots.
+4. Choose **Send generic test**. Confirm receipt in the intended channel and
+   on your phone. Check Slack mobile notifications for that channel if needed.
+   Once Slack accepts a request, phone delivery still depends on your settings
+   and connection.
+5. Under **Projects and privacy**, choose the projects to watch. Messages
+   are generic unless you allow a project name, task title or fixed event
+   summary for that project. Choose only labels that everyone in the channel
+   can read. AgentPane omits some labels for safety.
+6. Review **Events**, set local quiet hours if needed and enable **Send Slack
+   alerts**. Equal start and end times silence automatic alerts all day.
+   Leave the Mac awake and online with the menu app and service running.
+   **Close Window** is fine. **Quit AgentPane** stops alerts.
 
-1. Choose a workspace that permits project notifications. Join or create a private channel and check who can read it. Obtain workspace app approval if required.
-2. In a Mac browser, create or select a dedicated app in [Slack app settings](https://api.slack.com/apps). Enable **Incoming Webhooks**, choose **Add New Webhook to Workspace**, select the channel and authorize it.
-3. In **AgentPane → Settings → Notifications → Slack**, paste the webhook URL into a masked field. Store it in macOS Keychain. Treat it as a secret and exclude it from logs, screenshots and exported settings.
-4. Select projects, events, disclosure preferences and quiet hours. Send a generic test notification. Confirm it reaches the intended channel and that Slack on the phone alerts you on cellular. Enable notifications for all new messages in that channel if necessary.
-5. Leave the Mac awake, online and running the [AgentPane service](OPERATIONS.md#background-service-and-menu-bar). The screen can be locked. **Close Window** leaves the service running. **Quit AgentPane** stops it.
+### What gets sent
 
-Support disabling delivery and removing the stored URL. To invalidate a leaked URL, revoke it in Slack and configure a replacement. Test a revoked webhook, loss of connectivity, a resolved wait, restart and duplicate events before enabling routine alerts.
+The default message is “AgentPane needs your attention. Open Needs you to
+review the request.” With summaries enabled, the alert can say “The Manager
+needs guidance.” Source, commands, file paths, chat, raw errors and permission
+details stay out of the alert. Label screening cannot identify every secret.
+
+Newly selected events and projects start quietly. AgentPane groups nearby
+alerts and checks that each wait is still current before sending. Quiet hours
+delay new waits until the next complete check after the quiet period.
+A restart skips existing waits, including those held overnight. A missed
+workspace update pauses dispatch until a complete update arrives.
+
+A rate refusal can retry once after the [Slack wait interval](https://docs.slack.dev/apis/web-api/rate-limits/)
+and another workspace check. If delivery is unknown, check the channel.
+AgentPane does not automatically resend an uncertain message. Disable alerts
+to stop future sends. A message already sent cannot be recalled here.
+
+Use **Reconnect Slack** if Keychain access changes, then test the connection
+and re-enable alerts. **Remove webhook** deletes the local copy. Revoke an
+exposed URL in Slack and save a replacement.
 
 ## Possible extensions
 

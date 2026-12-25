@@ -25,6 +25,7 @@ pub(crate) mod end;
 mod history_reads;
 mod ideas;
 pub(crate) mod mobile;
+mod notification_waits;
 pub(crate) mod progression;
 pub(crate) mod project_setup;
 pub(crate) mod start;
@@ -6802,8 +6803,18 @@ pub(crate) fn desktop_workspace(
             })
         })
         .collect();
-    if serde_json::to_vec(&workspace)?.len() > MAX_WORKSPACE_BYTES {
+    let size = serde_json::to_vec(&workspace)?.len();
+    if size > MAX_WORKSPACE_BYTES {
         bail!("This workspace is too large to load. Open Diagnostics and check the service data size.")
+    }
+    // Extra notification evidence is optional. A raced read or full dashboard
+    // must not invalidate an otherwise usable workspace.
+    if let Ok(waits) = notification_waits::project(store, &snapshot, instance_key, incarnation) {
+        if size + r#","notification_waits":"#.len() + serde_json::to_vec(&waits)?.len()
+            <= MAX_WORKSPACE_BYTES
+        {
+            workspace["notification_waits"] = serde_json::to_value(waits)?;
+        }
     }
     Ok(workspace)
 }

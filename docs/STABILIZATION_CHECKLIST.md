@@ -31,7 +31,13 @@ Start with an awake Mac. Repeat on Android and iPhone. Follow the
 - [ ] **Measure alerts.** Record wait, alert and action times with each phone
   open, locked, backgrounded and in low power mode. Exercise quiet hours,
   widget expiry, denied alerts and multiple waits. Count misses, duplicates
-  and stale notices for the [Slack decision](SLACK_REMOTE.md).
+  and stale notices for the [Slack comparison](SLACK_REMOTE.md).
+- [ ] **Private-channel trial.** Save a dedicated webhook in Settings. Confirm
+  the generic test in the intended channel and on the phone. Enable one
+  project, close the Mac window and trigger a new request. Check privacy
+  and duplicate suppression. Resolve a second wait during quiet hours.
+  Restart with an existing request and verify it stays quiet. Disable alerts,
+  remove the webhook and revoke the test URL in Slack.
 - [ ] **Inspect and supervise.** Reopen a saved report and long diff. Replace
   the result after a line comment. Check the Mac-only route for selected
   inputs. Try an offline idea, a changed base, a draft schedule, authorized

@@ -8714,8 +8714,9 @@ pub(crate) fn record_hold_release(
     Ok(())
 }
 
-struct RecordedHold {
-    reason: String,
+pub(crate) struct RecordedHold {
+    pub(crate) event_id: String,
+    pub(crate) reason: String,
     message: String,
     /// The role result and generation a role-reported hold names.
     source: Option<(String, String)>,
@@ -8725,12 +8726,13 @@ struct RecordedHold {
 /// newest hold counts, and only while it still names the current attention
 /// and no later attempt change has superseded it; otherwise the generic
 /// explanation stands rather than a stale reason.
-fn current_attention_hold(
+pub(crate) fn current_attention_hold(
     connection: &Connection,
     attempt_id: &str,
     attention: &str,
 ) -> Result<Option<RecordedHold>> {
     type LatestHold = (
+        String,
         Option<String>,
         Option<String>,
         Option<String>,
@@ -8739,7 +8741,7 @@ fn current_attention_hold(
     );
     let latest: Option<LatestHold> = connection
         .query_row(
-            "SELECT json_extract(e.detail_json,'$.attention'),json_extract(e.detail_json,'$.reason'),
+            "SELECT e.id,json_extract(e.detail_json,'$.attention'),json_extract(e.detail_json,'$.reason'),
                     json_extract(e.detail_json,'$.message'),json_extract(e.detail_json,'$.result_id'),
                     json_extract(e.detail_json,'$.role_generation_id')
              FROM audit_events e JOIN attempts a ON a.id=e.entity_id
@@ -8747,21 +8749,22 @@ fn current_attention_hold(
                AND e.entity_id=?1 AND e.created_at>=a.updated_at
              ORDER BY e.created_at DESC,e.rowid DESC LIMIT 1",
             params![attempt_id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?)),
         )
         .optional()?;
-    Ok(
-        latest.and_then(|(recorded, reason, message, result_id, generation_id)| {
+    Ok(latest.and_then(
+        |(event_id, recorded, reason, message, result_id, generation_id)| {
             if recorded.as_deref() != Some(attention) {
                 return None;
             }
             Some(RecordedHold {
+                event_id,
                 reason: reason?,
                 message: message?,
                 source: result_id.zip(generation_id),
             })
-        }),
-    )
+        },
+    ))
 }
 
 /// The agent report behind the current input hold of an attempt, as recorded

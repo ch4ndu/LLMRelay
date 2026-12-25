@@ -315,7 +315,7 @@ private final class CommandRunner: Sendable {
 
 @MainActor
 private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuItemValidation, UNUserNotificationCenterDelegate {
-    private enum PollStep { case attention, workspace }
+    private enum PollStep { case attention, workspace, slack }
     private let workspace = WorkspaceModel()
     private let desktop = DesktopModel()
     private var window: NSWindow?
@@ -594,6 +594,7 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
                 return
             }
             if !session.changed {
+                workspace.slack.invalidate()
                 desktop.noteLeavingWorkspace()
                 desktop.suspend()
             }
@@ -669,6 +670,7 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
         }
         suspendWorkspace()
         let source = session.entry == .recovery ? recoveryContext?.source ?? identity : identity
+        workspace.slack.connect(nil)
         identity = nil
         desktop.managedDataDirectory = nil
         workspace.path = ""
@@ -746,6 +748,7 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
 
     private func connectFolder(_ identity: InstanceIdentity) {
         self.identity = identity
+        workspace.slack.connect(identity.instance_key)
         desktop.managedDataDirectory = identity.data_dir
         selectedRoot = identity.data_dir
         workspace.path = identity.data_dir
@@ -876,6 +879,7 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
                 let problem = error as? WorkspaceProblem
                 if problem?.invalidatesStatus == true || arguments.first == "attention" || arguments.first == "status" {
                     self.nextStep = nil
+                    self.workspace.slack.missedRead()
                     self.handleReadFailure(problem ?? .failed)
                     self.waitingActivation = nil
                     self.workspace.clear(problem ?? .failed)
@@ -935,6 +939,8 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
             fetchStatus()
         } else if step == .workspace && workspaceVisible {
             fetchWorkspace()
+        } else if step == .slack {
+            fetchWorkspace(slackOnly: true)
         } else {
             schedulePoll()
         }
@@ -960,6 +966,7 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
             if let failure = self.workspace.startFailure, status.online || status.generation != failure.generation {
                 self.workspace.startFailure = nil
             }
+            if status.observed != .running { self.workspace.slack.missedRead() }
             if status == self.status, !status.online, self.workspace.problem == nil, !self.workspace.settingUp {
                 if self.forceWorkspace || (!self.desktop.storageAvailable && !self.desktop.hasOlderJournal) {
                     self.desktop.loadOfflineRequest(for: status.instance_key)
@@ -1035,6 +1042,10 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
             self.attentionLabel = snapshot.state == "unavailable" ? "Can’t check for alerts"
                 : "\(snapshot.count) need attention" + (snapshot.state == "complete" ? "" : " (truncated)")
             self.consume(snapshot)
+            if self.workspace.slack.wantsSnapshot(boot: snapshot.incarnation, revision: snapshot.revision,
+                                                  sources: Set(snapshot.entries.map { $0.episode_key ?? $0.attention_id })) {
+                self.nextStep = .slack
+            }
             guard self.workspaceVisible || self.desktop.preparation != nil || !self.desktop.queuedFolderChecks.isEmpty else { return }
             guard let boot = self.status?.incarnation, !boot.isEmpty, let identity = self.identity, let runner = self.runner else {
                 self.workspace.clear(.incompatible)
@@ -1056,10 +1067,11 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
         }
     }
 
-    private func fetchWorkspace() {
+    private func fetchWorkspace(slackOnly: Bool = false) {
         guard let runner, let identity, let incarnation = status?.incarnation else { return }
         let request = generation
-        forceWorkspace = false
+        let slackRead = workspace.slack.readToken
+        if !slackOnly { forceWorkspace = false }
         timer?.invalidate()
         busy = true
         rebuildMenu()
@@ -1069,11 +1081,15 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
             guard let self else { return }
             self.busy = false
             if self.identity?.instance_key == identity.instance_key, self.status?.incarnation == incarnation {
-                let current = self.workspaceVisible && request == self.generation
+                let current = !slackOnly && self.workspaceVisible && request == self.generation
+                if !self.shuttingDown {
+                    self.workspace.slack.observe(try? result.get(), token: slackRead)
+                }
                 switch result {
                 case .success(let snapshot):
                     if current { self.workspace.apply(snapshot) }
                 case .failure(let error):
+                    if slackOnly { break }
                     let problem = error as? WorkspaceProblem ?? .failed
                     if problem.invalidatesStatus { self.handleReadFailure(problem) }
                     switch problem {
@@ -1253,6 +1269,7 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
     private func requestShutdown(_ runner: CommandRunner, _ identity: InstanceIdentity, terminating sender: NSApplication?) {
         desktop.chatKeyboard?.handBack()
         timer?.invalidate()
+        workspace.slack.invalidate(reset: false)
         workspace.shutdown = .checking
         rebuildMenu()
         runner.previewStop(identity) { [weak self] result in
