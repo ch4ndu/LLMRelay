@@ -11,15 +11,58 @@ project, grant access to another folder or establish interactive acceptance.
 
 | Provider | Writer evidence | Role and compatibility evidence |
 | --- | --- | --- |
-| Codex | [0.178.0](#codex-01780-structured-writer) · [0.177.4](#codex-01774-structured-writer) · [original terminal profile](#codex-single-agent-writer) | [0.179.0 mapping](#december-20-compatibility-checks) · [0.178.0 TRIP](#codex-01780-supervised-trip) · [0.177.4 TRIP](#codex-01774-supervised-trip) |
-| Claude Code | [2.1.352](#claude-21352-single-agent-writer) · [2.1.351](#claude-21351-single-agent-writer) · [2.1.347](#claude-21347-single-agent-writer) · [2.1.346](#claude-21346-single-agent-writer) · [2.1.325](#claude-21325-single-agent-writer) · [original profile](#claude-single-agent-writer) | [2.1.356](#claude-code-21356-on-apple-silicon) · [2.1.354](#claude-code-21354-on-apple-silicon) · [2.1.352 mapping](#december-20-compatibility-checks) · [2.1.351 TRIP](#claude-21351-trip) · [2.1.347 TRIP](#claude-21347-trip) |
-| Antigravity | [1.6.0](#antigravity-160-single-agent-writer) · [1.5.32](#antigravity-1532-single-agent-writer) · [1.5.31](#antigravity-1531-single-agent-writer) · [1.5.30](#antigravity-1530-single-agent-writer) · [1.5.25](#december-7-2026-antigravity-single-agent-writer) | [1.5.32 and 1.6.0 TRIP](#antigravity-1532-and-160-trip-verification) · [1.5.31 TRIP](#antigravity-1531-trip-verification) · [role restrictions](#december-5-2026-antigravity-workflow-roles) |
+| Codex | [0.180.0 offline](#claude-code-21358-on-apple-silicon) · [0.178.0](#codex-01780-structured-writer) · [0.177.4](#codex-01774-structured-writer) · [original terminal profile](#codex-single-agent-writer) | [0.180.0 mixed team](#claude-code-21358-on-apple-silicon) · [0.179.0 mapping](#december-20-compatibility-checks) · [0.178.0 TRIP](#codex-01780-supervised-trip) · [0.177.4 TRIP](#codex-01774-supervised-trip) |
+| Claude Code | [2.1.358](#claude-code-21358-on-apple-silicon) · [2.1.352](#claude-21352-single-agent-writer) · [2.1.351](#claude-21351-single-agent-writer) · [2.1.347](#claude-21347-single-agent-writer) · [2.1.346](#claude-21346-single-agent-writer) · [2.1.325](#claude-21325-single-agent-writer) · [original profile](#claude-single-agent-writer) | [2.1.358](#claude-code-21358-on-apple-silicon) · [2.1.356](#claude-code-21356-on-apple-silicon) · [2.1.354](#claude-code-21354-on-apple-silicon) · [2.1.352 mapping](#december-20-compatibility-checks) · [2.1.351 TRIP](#claude-21351-trip) · [2.1.347 TRIP](#claude-21347-trip) |
+| Antigravity | [1.6.0](#antigravity-160-single-agent-writer) · [1.5.32](#antigravity-1532-single-agent-writer) · [1.5.31](#antigravity-1531-single-agent-writer) · [1.5.30](#antigravity-1530-single-agent-writer) · [1.5.25](#december-7-2026-antigravity-single-agent-writer) | [1.6.4 preview](#antigravity-164-local-preview) · [1.5.32 and 1.6.0 TRIP](#antigravity-1532-and-160-trip-verification) · [1.5.31 TRIP](#antigravity-1531-trip-verification) · [role restrictions](#december-5-2026-antigravity-workflow-roles) |
 
 Provider records include the names, interfaces, limitations and evidence
 observed at the time of the check. In particular, older Codex conversation
 tests describe a retired path. See [current Chat support](PROVIDER_COMPATIBILITY.md#separate-chat-on-macos)
 and [open acceptance cases](STABILIZATION_CHECKLIST.md#provider-checks).
 Keep cited section names stable when adding evidence.
+
+## Claude Code 2.1.358 on Apple Silicon
+
+The macOS publisher check and writer preflight passed for SHA-256
+`3d2258f595959d3fc8034b80c91dde095774637dbaddc791b21f5013c35e1763`.
+In an isolated data folder, the local preview matched the 2.1.351 profile
+for diagnostics, Single agent and all six TRIP roles. It accepted Opus 5.6
+at Medium and High and Opus 5.5 at High. It rejected Opus 5.6 at Low and
+Opus 5.5 at Medium. The writer reservation check revoked its credential
+before launch.
+
+The initial confirmation screens were canceled without a provider call.
+In a separate live run on a disposable Mac project, Single agent passed
+its paid project check and enabled Opus 5.6 Medium. A text-only chat
+with the same model and effort returned the requested test phrase.
+Codex 0.180.0 passed the offline Astra 6.3 thread check at both efforts
+under read-only and writer policies.
+
+The live TRIP team saved six successful setup checks. The Manager used
+Astra 6.3 Medium. Explorer, Implementer and Code Reviewer used Astra 6.3
+High. Plan Reviewer used Opus 5.6 Medium and Final Verifier used Opus
+5.6 High. The Claude probes required one-time command approvals in the
+isolated project. The same six roles also passed the work access checks
+at those efforts and again with Medium and High reversed. In each set,
+five sessions resumed and the Final Verifier started fresh. The tests
+did not create a signed first-use mapping for either CLI.
+
+An earlier Plan Reviewer session failed the retained recall check. It
+passed on retry. In a repeat run the Explorer timed out during a local check
+while other builds were running. On retry the app kept the Manager result
+and verified the five remaining roles. Changing all six efforts in the
+team editor and then changing only the Manager back reused all six setup
+and access results each time. Both saves returned to **Ready to add tasks**
+without a new session, paid check or persistent permission rule.
+
+## Antigravity 1.6.4 local preview
+
+On the same Mac, AgentPane detected a signed-in CLI and listed all six
+TRIP roles for local checks in a separate workspace. The preview accepted
+`gemini-4-neon-high` at High without a model call. Paid setup and work
+access still require separate verification on this build. See the
+[earlier six-role runs](#antigravity-1532-and-160-trip-verification) for
+the versions tested through **Your review**.
 
 ## Claude Code 2.1.356 on Apple Silicon
 

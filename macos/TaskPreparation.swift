@@ -732,12 +732,30 @@ final class TaskPreparation: ObservableObject {
         planning = nil
     }
 
+    // We can resume watching a paid test after a missed poll only when its
+    // start was acknowledged. WriterTest revalidates the admission, profile,
+    // task and attempt against the replacement snapshot before any next step.
+    private var acknowledgedWriterTest: Bool {
+        guard projectSetup, paidTests, singleAgent, !main, !fullAccess, !checkingFolder,
+              let prepared = (replies["writer-refresh"] ?? replies["writer-prepare"])?["result"],
+              let queued = replies["writer-test"]?["result"], queued["state"] == "probe_queued",
+              prepared["entity_id"].present, queued["entity_id"] == prepared["entity_id"],
+              queued["detail"]["probe_task_id"].present else { return false }
+        let probe = queued["detail"]["probe_task_id"]
+        let prefix = "writer-continue-\(probe.text)-"
+        return replies.contains { key, reply in
+            key.hasPrefix(prefix) && key.count > prefix.count &&
+                reply["result"]["entity_id"] == probe && reply["result"]["state"] == "continued"
+        }
+    }
+
     // Preserve accepted steps and their receipts. Rebuild transient choices
     // against a verified snapshot, even when its revision hasn't advanced.
-    func pauseForRefresh() {
+    func pauseForRefresh(missedPoll: Bool = false) {
         planning?.cancel()
         guard !blocked else { return }
-        if singleAgent && replies["writer-prepare"] != nil && requestID == nil {
+        if singleAgent && replies["writer-prepare"] != nil && requestID == nil &&
+            !(missedPoll && acknowledgedWriterTest) {
             block("The connection changed. Refresh and review the agent test in Project setup before continuing.")
             return
         }

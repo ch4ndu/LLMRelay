@@ -151,6 +151,7 @@ fn plan(app: &Application) -> Result<(Folder, protection::Launch)> {
     };
     let plan = protection::Launch {
         mode: protection::SessionMode::Print,
+        profile: Default::default(),
         project: None,
         session_id,
         image,
@@ -426,9 +427,9 @@ pub(crate) fn run(
         "",
         "--disable-slash-commands",
         "--model",
-        protection::MODEL,
+        &plan.profile.model,
         "--effort",
-        protection::EFFORT,
+        &plan.profile.effort,
     ]);
     let mut child = None;
     let result = (|| {
@@ -495,6 +496,7 @@ fn next_turn_reuses_only_a_closed_conversation_without_old_members() -> Result<(
     let db = store.lock()?;
     let mut launch = protection::Launch {
         mode: protection::SessionMode::Print,
+        profile: Default::default(),
         project: None,
         session_id: Uuid::new_v4(),
         image: serde_json::from_value(serde_json::json!({

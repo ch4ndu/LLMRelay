@@ -254,7 +254,8 @@ fn initialize(app: &Application, id: &str, live: &Live, child: &mut Child) -> Re
     ensure!(live.foreground(), STOPPED);
     live.plan.check_lease(&*app.store.lock()?, id)?;
     launch::nonblocking(&pipe)?;
-    let (conversation, request) = Conversation::new(live.plan.session_id);
+    let (conversation, request) =
+        Conversation::new(live.plan.session_id, live.plan.profile.clone());
     launch::write_once(&pipe, request.as_bytes())?;
     let mut screen = live.terminal.lock().map_err(|_| anyhow::anyhow!(STOPPED))?;
     screen.conversation = conversation;

@@ -147,6 +147,10 @@ private struct ModelChoice {
         effort = "high"
     }
 
+    static let claudeOpus56 = ModelChoice(["provider": "claude", "model": "claude-opus-5-6", "effort": "high"])
+
+    static let claudeOpus56Medium = ModelChoice(["provider": "claude", "model": "claude-opus-5-6", "effort": "medium"])
+
     var valid: Bool { model.trimmed.providerWord && effort.trimmed.providerWord }
     var payload: J {
         ["provider": .string(provider), "model": .string(model.trimmed), "effort": .string(effort.trimmed)]
@@ -319,6 +323,88 @@ private struct ProviderObservation {
     }
 }
 
+private struct SetupClaudeKey: EnvironmentKey {
+    struct Status {
+        let observation: ProviderObservation?
+        let checking: Bool
+    }
+    static let defaultValue = Status(observation: nil, checking: false)
+}
+
+private extension EnvironmentValues {
+    var setupClaude: SetupClaudeKey.Status {
+        get { self[SetupClaudeKey.self] }
+        set { self[SetupClaudeKey.self] = newValue }
+    }
+}
+
+@MainActor
+struct ClaudeTaskModels: View {
+    @ObservedObject var model: DesktopModel
+    let single: Bool
+    @Binding var choice: TicketRole
+    @Environment(\.setupClaude) private var setup
+    @StateObject private var lookup = ProviderInspections()
+
+    var body: some View {
+        let observation = setup.observation ?? lookup.current("claude")
+        let mode = single ? "writer" : "trip"
+        let choices = [ModelChoice.claudeOpus56, .claudeOpus56Medium, ModelChoice(provider: "claude")].filter {
+            guard let observation else { return false }
+            return observation.modeIssue(mode, choice: $0) == nil
+        }
+        VStack(alignment: .leading, spacing: 5) {
+            if choices.isEmpty {
+                let checking = setup.checking || lookup.checking.contains("claude")
+                Button(checking ? "Checking…" : "Find model suggestions") {
+                    lookup.checkLocalTools(["claude"], model: model)
+                }.disabled(checking || model.readOnly)
+                if let failure = lookup.failures["claude"] {
+                    Text(verbatim: failure)
+                } else if let observation, let issue = observation.modeIssue(mode, choice: .claudeOpus56) {
+                    Text(verbatim: issue)
+                }
+            } else {
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 160), alignment: .leading)], alignment: .leading, spacing: 6) {
+                    ForEach(choices.indices, id: \.self) { index in
+                        let preset = choices[index]
+                        let name = preset.model == ModelChoice.claudeOpus56.model ? "Opus 5.6" : "Opus 5.5"
+                        Button(name + " · " + preset.effort.readable) {
+                            choice = TicketRole(preset.payload)
+                        }
+                    }
+                }
+                if choice.model == ModelChoice.claudeOpus56.model && !["medium", "high"].contains(choice.effort) {
+                    Text("Choose Medium or High effort for Opus 5.6.")
+                }
+            }
+        }
+        .onDisappear { lookup.reset() }
+    }
+}
+
+struct SetupMappingNotice: View {
+    @EnvironmentObject private var inspections: ProviderInspections
+    @Environment(\.studio) private var studio
+    let roles: [String: TicketRole]
+
+    var body: some View {
+        let missing = providerIDs.filter { provider in
+            guard let item = inspections.current(provider), item.signedIn,
+                  item.localInstallationReady, case .array = item.installation["first_use_mapping_scopes"] else { return false }
+            return roles.contains { role, choice in
+                let scope = role == "single_agent" ? "writer" : "trip:" + role
+                return choice.provider == provider && !item.installation.mapsFirstUse(scope)
+            }
+        }
+        if !missing.isEmpty {
+            Label("Free setup needs a compatibility update for \(missing.map(providerName).joined(separator: " and ")). Check AI tools or review paid tests below.",
+                  systemImage: "info.circle")
+                .foregroundColor(studio.colors.warning).fixedSize(horizontal: false, vertical: true)
+        }
+    }
+}
+
 let providerIDs = ["codex", "claude", "agy"]
 
 fileprivate struct InspectionScope: Equatable {
@@ -375,6 +461,8 @@ struct SetupToolsVisit<Content: View>: View {
     var body: some View {
         let input = SetupToolsInput(model: model, scope: InspectionScope(model, visit: visit), active: active)
         content().environmentObject(inspections)
+            .environment(\.setupClaude, .init(observation: inspections.current("claude"),
+                                              checking: inspections.checking.contains("claude")))
             .onAppear { update(input) }
             .onChange(of: input) { update($0) }
             .onDisappear {
@@ -468,6 +556,11 @@ final class ProviderInspections: ObservableObject {
     @Published private(set) var failures: [String: String] = [:]
     @Published var compatibility: J = .null
 
+    fileprivate func current(_ provider: String) -> ProviderObservation? {
+        guard !checking.contains(provider), failures[provider] == nil else { return nil }
+        return results[provider]
+    }
+
     var lastGeminiQuota: [String] {
         guard let observed = results["agy"], failures["agy"] == nil else {
             return ["AGY quota unknown. Check AGY in AI tools → Overview."]
@@ -524,7 +617,8 @@ final class ProviderInspections: ObservableObject {
         if let visitScope, !visitScope.matches(model) { return }
         let scope = InspectionScope(model, visit: visitScope?.visit)
         if let runningScope, runningScope != scope { reset() }
-        for choice in choices where !covered.contains(choice.payload) {
+        let additional = choices.contains { $0.provider == "claude" } ? [ModelChoice.claudeOpus56, .claudeOpus56Medium] : []
+        for choice in choices + additional where !covered.contains(choice.payload) {
             covered.append(choice.payload)
             queued.append(choice)
             checking.insert(choice.provider)
@@ -535,28 +629,40 @@ final class ProviderInspections: ObservableObject {
             defer { if !Task.isCancelled { finish() } }
             while !queued.isEmpty && !Task.isCancelled {
                 guard scope.matches(model) else { return }
-                let batch = Array(queued.prefix(8))
-                queued.removeFirst(batch.count)
-                let providers = Set(batch.map(\.provider))
-                var values = batch.map(\.payload)
-                for provider in providers.sorted() where values.count < 8 {
-                    let suggested = ModelChoice(provider: provider).payload
-                    if !covered.contains(suggested) {
-                        values.append(suggested)
-                        covered.append(suggested)
-                    }
-                }
-                do {
-                    try await refresh(values, model: model, scope: scope)
-                } catch {
-                    guard !Task.isCancelled, scope.matches(model) else { return }
+                // Keep each provider's status independent. Reserve a desktop
+                // connection for normal activity while two checks are running.
+                let providers = providerIDs.filter { id in queued.contains { $0.provider == id } }.prefix(2)
+                guard !providers.isEmpty else { return }
+                await withTaskGroup(of: Void.self) { group in
                     for provider in providers {
-                        if let last = results.removeValue(forKey: provider) { previous[provider] = last }
-                        failures[provider] = "Couldn’t check this tool. Try again. " +
-                            (error as? DesktopError ?? .stale).localizedDescription
+                        let batch = Array(queued.filter { $0.provider == provider }.prefix(8))
+                        let values = batch.map(\.payload)
+                        queued.removeAll { values.contains($0.payload) }
+                        let defaults = ModelChoice(provider: provider).payload
+                        let extra = values.count < 8 && !covered.contains(defaults)
+                        if extra { covered.append(defaults) }
+                        let inputs = extra ? values + [defaults] : values
+                        group.addTask { @MainActor in
+                            await self.refreshProvider(provider, values: inputs, model: model, scope: scope)
+                        }
                     }
                 }
             }
+        }
+    }
+
+    private func refreshProvider(_ provider: String, values: [J], model: DesktopModel, scope: InspectionScope) async {
+        guard !Task.isCancelled, scope.matches(model) else { return }
+        do {
+            try await refresh(values, model: model, scope: scope)
+        } catch {
+            guard !Task.isCancelled, scope.matches(model) else { return }
+            if let last = results.removeValue(forKey: provider) { previous[provider] = last }
+            failures[provider] = "Couldn’t check this tool. Try again. " +
+                (error as? DesktopError ?? .stale).localizedDescription
+        }
+        if !Task.isCancelled && !queued.contains(where: { $0.provider == provider }) {
+            checking.remove(provider)
         }
     }
 

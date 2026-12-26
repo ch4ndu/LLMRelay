@@ -160,8 +160,10 @@ Check **Settings → Chat and recordings** for availability. **Chat**
 appears for a supported CLI or when you have saved chats. Each chat
 uses its own process and leaves all task places free.
 
-1. Choose **Chat → New chat** and give it a title. Select the project,
-   choose a folder or select **General folder**. Review both consent
+1. Choose **Chat → New chat** and select **Model and effort**. Opus 5.6
+   offers Medium or High. Opus 5.5 offers High. The default and earlier
+   recordings use Opus 5.6 High. Open a new conversation to switch settings.
+   Give it a title and select a project, a folder or **General folder**. Review both consent
    options, choose **Open chat…** and confirm. Claude uses its
    normal Mac sign-in.
    You can change accounts in the CLI. AgentPane keeps the conversation
@@ -270,7 +272,10 @@ leaves the window open so you can restart it.
 **Quit AgentPane** (⌘Q) drains active work on the selected instance and waits
 for the host to stop. This also applies to a host started from a terminal.
 If the stop cannot be confirmed, choose **Keep open** to check its status.
-**Quit app only** leaves the service state uncertain.
+**Quit app only** closes this copy of the app and leaves any running service
+and chat CLIs alone. For an incompatible workspace that reports offline with
+no pending start, AgentPane may offer this option immediately. It does not
+count as a verified shutdown.
 
 If installation fails, check the error shown in the workspace. For an
 incompatible database, review [Start fresh and retained data](#start-fresh-and-retained-data).
@@ -834,6 +839,15 @@ Open **Settings → Service and recovery → Start fresh…** or use **Recovery 
 **Keep old data** is selected initially. Review running work, results awaiting a confirmed merge, saved ideas, task drafts, unsent drafts on this Mac, open and closed chats, unconfirmed requests and known backups. An unknown count means AgentPane could not inspect it. If the preview changes, review the new one. A pending request stays with the old folder. Do not send it again just because a reply was lost.
 
 Confirming asks the service to stop. AgentPane waits for its exit and checks for remaining work. If it cannot verify shutdown, keep the old folder selected. Use a matching version to stop the service and check again. If some work already stopped, check its status before resuming. An incompatible version cannot open the old database. If your last shutdown record predates the process checks, start and quit a compatible build with those checks before trying again. Finish an interrupted switch with the version that began it.
+
+If an older offline workspace has no usable shutdown record, **Start fresh…**
+can offer **Open separate window**. Check the new folder path, then choose
+**Set up and start** in that window. This opens an independent instance
+without stopping the old service, moving data or changing the usual folder
+for the app or CLI. Normal launches still use the usual folder. To return
+to the independent instance, choose **Start fresh… → Reopen a separate folder…**
+and select its previously opened private folder inside `Instances`.
+**Check again** only repeats the inspection. It cannot create a shutdown record.
 
 A check can leave a process outside the group that AgentPane watches. After a check runs, a reset may require restarting the Mac with automatic launch disabled, then opening and quitting a compatible version. A restart cannot resolve missing launch records or unconfirmed external sessions. Review those separately.
 

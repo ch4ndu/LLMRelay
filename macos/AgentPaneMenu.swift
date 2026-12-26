@@ -85,14 +85,16 @@ private final class CommandRunner: Sendable {
         }, completion: completion)
     }
 
+    typealias StopPreview = (impact: StopImpact, chats: Int?, status: ServiceStatus)
+
     func previewStop(_ identity: InstanceIdentity,
-                     completion: @escaping @MainActor @Sendable (Result<(StopImpact, Int?), Error>) -> Void) {
+                     completion: @escaping @MainActor @Sendable (Result<StopPreview, Error>) -> Void) {
         schedule(duringShutdown: true, operation: {
             let key = identity.instance_key, root = identity.data_dir
             let data = try self.invoke(root: root, expectedInstanceKey: key, arguments: ["status"])
             let status = try JSONDecoder().decode(ServiceStatus.self, from: data)
             guard status.instance_key == key, status.data_dir == root else { throw WorkspaceProblem.changed }
-            if !status.online { return (status.desired_running ? .unknown : .idle, nil) }
+            if !status.online { return (status.desired_running ? .unknown : .idle, nil, status) }
             guard let boot = status.incarnation else { throw WorkspaceProblem.changed }
             let snapshot = try self.invoke(root: root, expectedInstanceKey: key, arguments: ["workspace"])
             let impact = try WorkspaceSnapshot.decode(snapshot, instanceKey: key, incarnation: boot).stopImpact
@@ -101,8 +103,8 @@ private final class CommandRunner: Sendable {
             let request = DesktopRequest(path: "/api/state", body: nil)
             let payload = try request.encoded(for: client.identity)
             guard let response = try? self.invoke(root: root, expectedInstanceKey: key, arguments: ["desktop"], input: payload),
-                  let state = try? client.decode(response, for: request) else { return (impact, nil) }
-            return (impact, state.fields["chat"]?.chatActiveCount)
+                  let state = try? client.decode(response, for: request) else { return (impact, nil, status) }
+            return (impact, state.fields["chat"]?.chatActiveCount, status)
         }, completion: completion)
     }
 
@@ -1238,16 +1240,20 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
         }
         guard desktop.flushForms() else { presentWorkspace(); return .terminateCancel }
         guard let runner, let identity else {
-            let alert = NSAlert()
-            alert.messageText = "AgentPane couldn’t identify the selected service"
-            alert.informativeText = "Quitting the app may leave the service and open chat CLIs running." +
-                (desktop.hasDraft ? " You’ll lose unsaved changes." : "")
-            alert.addButton(withTitle: "Keep open")
-            alert.addButton(withTitle: "Quit app only")
-            return alert.runModal() == .alertSecondButtonReturn ? .terminateNow : .terminateCancel
+            return confirmAppOnlyQuit("AgentPane couldn’t identify the selected service") ? .terminateNow : .terminateCancel
         }
         requestShutdown(runner, identity, terminating: sender)
         return .terminateLater
+    }
+
+    private func confirmAppOnlyQuit(_ title: String) -> Bool {
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = "Quitting this app leaves any running service and chat CLIs alone. Your data folder stays selected." +
+            (desktop.hasDraft ? " You’ll lose unsaved changes." : "")
+        alert.addButton(withTitle: "Keep open")
+        alert.addButton(withTitle: "Quit app only")
+        return alert.runModal() == .alertSecondButtonReturn
     }
 
     private func requestShutdown(_ runner: CommandRunner, _ identity: InstanceIdentity, terminating sender: NSApplication?) {
@@ -1257,10 +1263,21 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
         rebuildMenu()
         runner.previewStop(identity) { [weak self] result in
             guard let self else { sender?.reply(toApplicationShouldTerminate: false); return }
-            let (impact, chats) = (try? result.get()) ?? (.unknown, nil)
+            let preview = try? result.get()
             guard self.identity?.instance_key == identity.instance_key,
-                  !self.desktop.busy, self.desktop.confirmation == nil,
-                  self.confirmShutdown(impact, chats: chats, quitting: sender != nil) else {
+                  !self.desktop.busy, self.desktop.confirmation == nil else {
+                self.resumeAfterShutdown()
+                sender?.reply(toApplicationShouldTerminate: false)
+                return
+            }
+            if let sender, self.workspace.incompatibleDatabase, !self.workspace.stopUnconfirmed,
+               preview?.status.offlineWithoutStartRequest == true {
+                let quit = self.confirmAppOnlyQuit("This version can’t verify shutdown for the old data folder")
+                if !quit { self.resumeAfterShutdown() }
+                sender.reply(toApplicationShouldTerminate: quit)
+                return
+            }
+            guard self.confirmShutdown(preview?.impact ?? .unknown, chats: preview?.chats, quitting: sender != nil) else {
                 self.resumeAfterShutdown()
                 sender?.reply(toApplicationShouldTerminate: false)
                 return

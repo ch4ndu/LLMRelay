@@ -2467,7 +2467,9 @@ struct TicketRoleFields: View {
 
     var body: some View {
         let label = ticketLabel(role)
-        let efforts = providerEfforts(value.provider)
+        let supportedPair = (value.provider == "codex" && value.model == "gpt-6.3-astra") ||
+            (value.provider == "claude" && value.model == "claude-opus-5-6")
+        let efforts = supportedPair ? ["medium", "high"] : providerEfforts(value.provider)
         let defaults = model.project["settings"]["roles"].fields.values
         let known = Array(defaults) + model.task["role_settings"].items.map { $0["config"] }
         let models = known.filter { $0["provider"].text == value.provider }.map { $0["model"].text }
@@ -2495,9 +2497,12 @@ struct TicketRoleFields: View {
             TextField("Exact model name", text: $value.model).accessibilityLabel(label + " model name")
             if value.provider == "agy" {
                 AgyModelMenu(model: model, selection: $value.model, effort: $value.effort)
+            } else if value.provider == "claude" {
+                ClaudeTaskModels(model: model, single: role == "single_agent", choice: $value)
+                    .id(model.generation)
             }
             HStack {
-                if value.provider != "agy" {
+                if value.provider == "codex" || value.provider.isEmpty {
                     Button(catalogProvider.isEmpty ? "Find model suggestions" : "Loading…") {
                         catalogProvider = value.provider
                     }.disabled(value.provider.isEmpty || !catalogProvider.isEmpty)

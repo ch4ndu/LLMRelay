@@ -13,18 +13,22 @@ permission changes outside those profiles still need an app release. A new
 catalog cannot sign a user in, grant folder trust or carry project verification
 to a changed executable.
 
-For Opus 5.6 High, use the updated host and check the installed Claude Code
-build locally. [2.1.354](provider-qualification-20261011.md#claude-code-21354-on-apple-silicon)
-and [2.1.356](provider-qualification-20261011.md#claude-code-21356-on-apple-silicon) have separate evidence.
-Neither local check publishes a signed compatibility update.
+For Opus 5.6 Medium or High, check Claude Code locally on Apple silicon.
+[2.1.354](provider-qualification-20261011.md#claude-code-21354-on-apple-silicon),
+[2.1.356](provider-qualification-20261011.md#claude-code-21356-on-apple-silicon)
+and [2.1.358](provider-qualification-20261011.md#claude-code-21358-on-apple-silicon)
+have separate evidence. An eligible CLI can still need a paid role test
+when the installed version lacks an approved first-use mapping. A local
+check cannot publish a signed compatibility update.
 
 ## Separate chat on macOS
 
 Chat supports the verified Apple silicon builds of Claude Code 2.1.357
-and 2.1.358 with Opus 5.6 High. AgentPane matches each build to its
+and 2.1.358. For each new chat, choose Opus 5.6 Medium or High, or
+Opus 5.5 High. AgentPane matches each build to its
 own executable digest. The CLI handles sign-in. AgentPane checks the live
-conversation, then validates the model and empty tool list on each
-turn. It ignores account details. Each new build needs a separate
+conversation, then validates the chosen model, any reported effort
+and the empty tool list on each turn. It ignores account details. Each new build needs a separate
 Chat check. Task roles have their own requirements.
 
 Codex 0.180.0 and Antigravity 1.6.3 could redraw a terminal. The checks

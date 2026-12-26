@@ -172,6 +172,25 @@ struct FolderReport: Sendable {
     let receipt: FolderReceipt
     let journals: WorkspaceJournals
 
+    // An independent launch never confirms a switch or inherits its deletion authority.
+    var separateFolder: URL? {
+        let source = receipt.source_inventory, target = receipt.destination_inventory
+        guard command.action == .keep, command.create, !command.changesState,
+              receipt.phase == .held, receipt.operationID == nil, !receipt.selected,
+              !receipt.actions.keep.available, !receipt.actions.review_delete.available,
+              source.database.retained, source.service_state == .offline,
+              !source.desired_running, !source.login_enabled,
+              target.identity == nil, target.database.state == .empty, target.held_reason == nil,
+              target.service_state == .offline, !target.desired_running, !target.login_enabled,
+              target.generation == nil, !receipt.destination_pending, target.form_count == 0,
+              receipt.destination != receipt.default_root else { return nil }
+        let folder = URL(fileURLWithPath: command.destination, isDirectory: true)
+        guard let id = UUID(uuidString: folder.lastPathComponent),
+              WorkspaceFolders.instances.appendingPathComponent(id.uuidString.lowercased()).path == receipt.destination,
+              command.destination == receipt.destination else { return nil }
+        return folder
+    }
+
     var reviewBlock: String? {
         if let block = receipt.actions.review_delete.block { return block }
         if let block = receipt.destination_inventory.held_reason { return block }
@@ -335,6 +354,13 @@ final class FolderReviewSession: ObservableObject, Identifiable {
         guard case .ready(let report) = page, let command = report.followUp(action) else { return }
         if report.receipt.phase == .preview && command.changesState && !matchesService(report) { return }
         run(command)
+    }
+
+    var separateFolder: URL? {
+        guard entry == .fresh, !changed, !uncertain, status.offlineWithoutStartRequest,
+              case .ready(let report) = page, report.receipt.source == status.data_dir,
+              report.receipt.instance_key == status.instance_key, report.receipt.selection == selection else { return nil }
+        return report.separateFolder
     }
 
     func inspect(_ path: String, action: FolderAction) {

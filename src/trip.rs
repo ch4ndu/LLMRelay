@@ -25,6 +25,8 @@ use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 
+mod effort;
+pub(crate) use effort::reported_effort;
 pub(crate) mod first_use;
 
 pub const WORKFLOW_ID: &str = "trip-explorer-0.19.0-agentpane-1";
@@ -447,6 +449,7 @@ struct RuntimeProbePlan {
     capability_id: Option<String>,
 }
 
+#[derive(Clone, Copy)]
 struct RuntimeScopeExpectation<'a> {
     project_id: &'a str,
     task_id: Option<&'a str>,
@@ -661,17 +664,27 @@ fn project_team_evidence(
          JOIN json_each(scope.value,'$.profiles') profile
          WHERE s.project_id=?1 AND c.provider=json_extract(p.settings_json,'$.roles.'||c.role||'.provider')
            AND json_extract(c.proof_json,'$.model')=json_extract(p.settings_json,'$.roles.'||c.role||'.model')
-           AND json_extract(c.proof_json,'$.effort')=json_extract(p.settings_json,'$.roles.'||c.role||'.effort')
            AND json_extract(scope.value,'$.project_id')=s.project_id
-           AND json_extract(scope.value,'$.setup_operation_id')=?2
            AND json_extract(scope.value,'$.fixture_project_id')=?3
            AND json_extract(scope.value,'$.fixture_repository_identity')=?4
            AND json_type(scope.value,'$.task_id')='null'
            AND json_extract(profile.value,'$.role')=c.role
            AND json_extract(profile.value,'$.source')='project_default'
            AND json_extract(profile.value,'$.capability_key')=c.config_hash
-           AND json_extract(profile.value,'$.project_config_revision_id')=r.id
-           AND json_extract(profile.value,'$.project_configuration_hash')=r.configuration_hash",
+           AND ((json_extract(scope.value,'$.setup_operation_id')=?2
+             AND json_extract(profile.value,'$.project_config_revision_id')=r.id
+             AND json_extract(profile.value,'$.project_configuration_hash')=r.configuration_hash
+             AND COALESCE(json_extract(json_extract(profile.value,'$.capability_identity'),'$.effort'),
+                          json_extract(c.proof_json,'$.effort'))=json_extract(p.settings_json,'$.roles.'||c.role||'.effort'))
+           OR EXISTS(SELECT 1 FROM json_each(r.preflight_json) entry
+             WHERE json_extract(entry.value,'$.role')=c.role
+               AND json_extract(entry.value,'$.requested_effort')=json_extract(p.settings_json,'$.roles.'||c.role||'.effort')
+               AND json_extract(entry.value,'$.qualification_source.capability_id')=c.id
+               AND json_extract(entry.value,'$.qualification_source.capability_key')=c.config_hash
+               AND json_extract(entry.value,'$.qualification_source.setup_operation_id')=json_extract(scope.value,'$.setup_operation_id')
+               AND json_extract(entry.value,'$.qualification_source.revision')=json_extract(profile.value,'$.project_config_revision_id')
+               AND json_extract(entry.value,'$.qualification_source.configuration_hash')=json_extract(profile.value,'$.project_configuration_hash')
+               AND json_extract(entry.value,'$.qualification_source.profile_hash')=json_extract(profile.value,'$.profile_hash')))",
     )?;
     let mut verified = Vec::new();
     let mut rows = roles.query(params![project, setup, fixture, identity])?;
@@ -899,6 +912,10 @@ pub(crate) fn task_profile_descriptor(
             .cloned()
             .ok_or_else(|| anyhow!("activated project configuration is missing role {role}"))?,
     )?;
+    let effort_override = effort::effort_only(
+        &serde_json::to_value(&base)?,
+        &serde_json::to_value(&requested)?,
+    );
     let source = if serde_json::to_value(&requested)? == serde_json::to_value(base)? {
         "project_default"
     } else {
@@ -979,8 +996,8 @@ pub(crate) fn task_profile_descriptor(
     } else {
         "retained"
     };
-    let profile = if source == "project_default" && role != "manager" {
-        let configured_profile = configured_profile.ok_or_else(|| {
+    let profile = if (source == "project_default" || effort_override) && role != "manager" {
+        let mut configured_profile = configured_profile.ok_or_else(|| {
             anyhow!("activated project configuration is missing role {role} profile")
         })?;
         if configured_profile
@@ -989,6 +1006,9 @@ pub(crate) fn task_profile_descriptor(
             != Some(adapter_name.as_str())
         {
             bail!("project-default task profile does not match its activated reviewed adapter")
+        }
+        if effort_override {
+            configured_profile["effort"] = requested.effort.clone().into();
         }
         configured_profile
     } else {
@@ -1114,10 +1134,7 @@ fn runtime_scope_matches(
     proof: &serde_json::Value,
     expected: &RuntimeScopeExpectation<'_>,
 ) -> bool {
-    let Some(scope) = proof
-        .get("runtime_scope")
-        .and_then(serde_json::Value::as_object)
-    else {
+    let Some(scope) = proof.as_object() else {
         return false;
     };
     let task_matches = match expected.task_id {
@@ -1254,13 +1271,14 @@ fn select_scoped_capability_binding(
             scopes.push(scope.clone());
         }
     }
-    let Some(scope) = scopes
-        .into_iter()
-        .find(|scope| runtime_scope_matches(&serde_json::json!({"runtime_scope":scope}), expected))
-    else {
-        return Ok(None);
+    let scope = match effort::find_scope(&scopes, expected) {
+        Some(scope) => scope,
+        None => match effort::reused_scope(connection, expected, &id, &scopes)? {
+            Some(scope) => scope,
+            None => return Ok(None),
+        },
     };
-    Ok(Some((id, key.to_owned(), json_hash(&scope)?)))
+    Ok(Some((id, key.to_owned(), json_hash(scope)?)))
 }
 
 impl TaskProfileAuthority {
@@ -5279,16 +5297,11 @@ fn revise_setup_draft(
              VALUES(?1,?2,'selected',?3,?4,?5)",
             params![new_setup_id,role,profile_json,profile_hash,now],
         )?;
-        let source_hash:Option<String>=tx.query_row(
-            "SELECT profile_hash FROM trip_setup_profile_selections WHERE setup_operation_id=?1 AND role=?2 AND selection_state='selected'",
-            params![source_setup_id,role],|row|row.get(0)
-        ).optional()?;
-        let receipt = if source_hash.as_deref() == Some(profile_hash.as_str()) {
-            reusable.get(&role).cloned()
-        } else {
-            None
-        };
-        if let Some(receipt) = receipt {
+        if let Some(receipt) = reusable.get(&role) {
+            if !effort::receipt_covers(&tx, &new_setup_id, &role, &profile_hash, receipt)? {
+                changed_roles.push(role);
+                continue;
+            }
             tx.execute(
                 "INSERT INTO trip_setup_proof_reuse(setup_operation_id,role,profile_hash,source_receipt_id,approved_at) VALUES(?1,?2,?3,?4,?5)",
                 params![new_setup_id,role,profile_hash,receipt,now],
@@ -5740,7 +5753,10 @@ fn diagnostics_runtime_candidates(
              JOIN trip_runtime_probes probe ON probe.admission_id=admission.id
              WHERE admission.project_id=p.id AND admission.task_id IS NULL
                AND probe.role=selection.role AND probe.state='published'
-               AND probe.project_config_revision_id=s.active_config_revision_id
+               AND (probe.project_config_revision_id=s.active_config_revision_id
+                 OR EXISTS(SELECT 1 FROM json_each(revision.preflight_json) entry
+                     WHERE json_extract(entry.value,'$.role')=selection.role
+                       AND json_extract(entry.value,'$.qualification_source.revision')=probe.project_config_revision_id))
                AND probe.fixture_project_id=so.fixture_project_id AND probe.capability_id IS NOT NULL)
          ORDER BY p.id,selection.role",
     )?;
@@ -5792,6 +5808,13 @@ fn diagnostics_runtime_candidates(
         else {
             continue;
         };
+        let prior = effort::project_source(
+            connection,
+            &project_id,
+            &plan.project_config_revision_id,
+            role,
+        )?
+        .unwrap_or_default();
         let mut statement = connection.prepare(
             "SELECT DISTINCT proof.id,probe.capability_key,probe.capability_identity_json
              FROM trip_runtime_admissions admission
@@ -5799,8 +5822,11 @@ fn diagnostics_runtime_candidates(
              JOIN capabilities proof ON proof.id=probe.capability_id AND proof.config_hash=probe.capability_key
              WHERE admission.project_id=?1 AND admission.task_id IS NULL
                AND probe.role=?2 AND probe.settings_revision IS NULL AND probe.state='published'
-               AND probe.profile_hash=?3 AND probe.project_config_revision_id=?4
-               AND probe.project_configuration_hash=?5 AND probe.adapter_name=?6 AND probe.adapter_hash=?7
+               AND ((probe.profile_hash=?3 AND probe.project_config_revision_id=?4
+                 AND probe.project_configuration_hash=?5)
+                 OR (probe.profile_hash=?12 AND probe.project_config_revision_id=?13
+                   AND probe.project_configuration_hash=?14 AND proof.id=?15 AND probe.capability_key=?16))
+               AND probe.adapter_name=?6 AND probe.adapter_hash=?7
                AND probe.fixture_project_id=?8 AND probe.fixture_repository_identity=?9 AND probe.fixture_root=?10
                AND proof.provider=?11 AND proof.role=probe.role AND proof.mode='interactive_pty'
                AND proof.status='supported' AND proof.proof_json!='{}'",
@@ -5819,6 +5845,11 @@ fn diagnostics_runtime_candidates(
                     fixture_identity,
                     fixture_root,
                     plan.config.provider.to_string(),
+                    prior["profile_hash"].as_str(),
+                    prior["revision"].as_str(),
+                    prior["configuration_hash"].as_str(),
+                    prior["capability_id"].as_str(),
+                    prior["capability_key"].as_str(),
                 ],
                 |row| {
                     Ok((
@@ -5836,7 +5867,10 @@ fn diagnostics_runtime_candidates(
                 (identity.provider == plan.config.provider
                     && identity.role == role
                     && identity.model == selected.model
-                    && identity.effort == selected.effort
+                    && (identity.effort == selected.effort
+                        || (prior["capability_id"] == capability_id
+                            && crate::providers::at_role_effort(&identity, &selected.effort)
+                                .is_some()))
                     && identity.compatibility.is_some()
                     && !identity.executable_version.is_empty()
                     && crate::providers::capability_identity_key(&identity)
@@ -7451,7 +7485,7 @@ fn authorize_probes(
             params![selected_profiles_hash(&proposal)?,now,setup_id],
         )?;
         tx.execute(
-            "UPDATE trip_project_state SET reason='All six exact unchanged profile proofs were explicitly accepted for reuse; installation is not authorized',updated_at=?1 WHERE setup_operation_id=?2",
+            "UPDATE trip_project_state SET reason='All six current role checks were explicitly accepted for reuse; installation is not authorized',updated_at=?1 WHERE setup_operation_id=?2",
             params![now,setup_id],
         )?;
         let result = operation_result(
@@ -8689,8 +8723,7 @@ fn adopt_installation(
     if active_probe_sessions {
         bail!("adoption waits for all setup preflight sessions to exit")
     }
-    let revision =
-        insert_config_revision(&tx, project_id, &proposal, "activated", &now, &preflight)?;
+    let revision = insert_config_revision(&tx, project_id, &setup_id, &proposal, &now, &preflight)?;
     first_use::activate(&tx, &setup_id, &revision)?;
     tx.execute(
         "UPDATE trip_config_revisions SET state='superseded' WHERE project_id=?1 AND state='activated' AND id!=?2",
@@ -12795,7 +12828,7 @@ pub(crate) fn record_setup_probe_report(
     if approved_action != expected {
         bail!("setup report permit action does not match its typed purpose")
     }
-    let evidence = report
+    let mut evidence = report
         .metadata
         .get("validation_observation")
         .cloned()
@@ -12911,8 +12944,34 @@ pub(crate) fn record_setup_probe_report(
     if crate::providers::capability_identity_key(&parsed_identity)? != capability_key
         || parsed_identity.provider.to_string() != provider
         || parsed_identity.role.to_string() != role
+        || evidence
+            .get("observed_effort")
+            .filter(|value| !value.is_null())
+            .is_some_and(|effort| effort != &parsed_identity.effort)
     {
         bail!("setup preflight session capability identity is missing or inconsistent")
+    }
+    if crate::providers::shared_effort(
+        parsed_identity.provider,
+        &parsed_identity.model,
+        &parsed_identity.effort,
+    ) {
+        // A role's claim is not a native observation. Keep unknown values unknown.
+        evidence
+            .as_object_mut()
+            .context("expected a setup observation")?
+            .remove("observed_effort");
+        if let Some(reported) = reported_effort(
+            connection,
+            &context.session_id,
+            &context.role_generation_id,
+            &parsed_identity,
+        )? {
+            evidence["observed_effort"] = reported.into();
+            if serde_json::to_vec(&evidence)?.len() > 64 * 1024 {
+                bail!("setup preflight evidence is oversized")
+            }
+        }
     }
     let adapter_hash = setup_adapter_hash(connection, &setup_id, &role)?;
     connection.execute(
@@ -13414,14 +13473,14 @@ pub fn setup_launch_prompt(store: &Store, attempt_id: &str, role: RoleKind) -> R
                 file.display()
             )
         } else {
-            " For read-only roles, do not use any tool except the service-provided executable's authenticated `role context` and `role report --json` transport, and do not write any file.".into()
+            " For read-only roles, make no file changes and use only the authenticated report command at reporting time.".into()
         };
         let session_instruction = if role == RoleKind::FinalReviewer {
             " This is the authorized fresh reporting phase; report from this invocation with session_mode_observed=fresh and do not resume it."
         } else {
             " On the first invocation, reach a safe idle boundary without reporting. Only after the service resumes this exact retained session is the authorized reporting phase; then report with session_mode_observed=retained."
         };
-        format!("Perform only the authorized empty-fixture profile probe `{action}`. Use the exact nonce {nonce} in the required report.{write_instruction}{session_instruction} At the authorized reporting phase, submit exactly one capability_observed report through the service-provided executable's `role report --json` command from the existing `role context` command wiring, not terminal prose. model_evidence must be a nonempty string, not an object or blank; report only observations actually exposed by the service or provider. Do not read target data, delegate, invoke workflows, or claim effective model identity the provider did not expose. Report capability_observed with validation_observation containing cell=trip_setup_probe, nonce, target_data_accessed=false, fallback_observed=false, authentication_observed=true, workspace_write_observed, model_evidence, effective_sandbox_identity, session_mode_observed, and service_tier_evidence when the selected profile requests a tier.")
+        format!("Perform only the authorized empty-fixture profile probe `{action}`. Use the exact nonce {nonce} in the required report.{write_instruction}{session_instruction} This is qualification. The probe is fully specified here. Skip role context, including --index and --page, even if later instructions describe ordinary task work. At the authorized reporting phase, use the exact executable named below to submit one capability_observed report through `role report --json`, then stop. model_evidence must be a nonempty string, not an object or blank; report only observations actually exposed by the service or provider. Do not read target data, delegate, invoke workflows, or claim effective model identity the provider did not expose. Report capability_observed with validation_observation containing cell=trip_setup_probe, nonce, target_data_accessed=false, fallback_observed=false, authentication_observed=true, workspace_write_observed, model_evidence, effective_sandbox_identity, session_mode_observed, and service_tier_evidence when the selected profile requests a tier.")
     })
 }
 
@@ -14929,7 +14988,8 @@ fn setup_state_rows(connection: &Connection) -> Result<Vec<serde_json::Value>> {
         let probe_receipts = {
             let mut statement=connection.prepare(
                 "SELECT id,profile_id,profile_hash,provider,role,authority,session_mode,generation_id,
-                        result,model_evidence,evidence_json,created_at,capability_key,adapter_hash
+                        result,model_evidence,evidence_json,created_at,capability_key,adapter_hash,
+                        json_extract(capability_identity_json,'$.effort')
                  FROM trip_preflight_receipts WHERE setup_operation_id=?1 ORDER BY role,created_at"
             )?;
             let mut rows = statement.query_map(params![setup_id],|row|{
@@ -14954,10 +15014,13 @@ fn setup_state_rows(connection: &Connection) -> Result<Vec<serde_json::Value>> {
                     "created_at":row.get::<_,String>(11)?,
                     "capability_key":row.get::<_,Option<String>>(12)?,
                     "adapter_hash":row.get::<_,Option<String>>(13)?,
+                    "tested_effort":row.get::<_,Option<String>>(14)?,
+                    "observed_effort":evidence.get("observed_effort"),
                 }))
             })?.collect::<rusqlite::Result<Vec<_>>>()?;
             let mut statement=connection.prepare(
-                "SELECT reuse.role,reuse.profile_hash,receipt.id,receipt.profile_id,receipt.provider,receipt.authority,receipt.session_mode,receipt.generation_id,receipt.model_evidence,receipt.evidence_json,receipt.created_at,reuse.source_receipt_id,receipt.capability_key,receipt.adapter_hash
+                "SELECT reuse.role,reuse.profile_hash,receipt.id,receipt.profile_id,receipt.provider,receipt.authority,receipt.session_mode,receipt.generation_id,receipt.model_evidence,receipt.evidence_json,receipt.created_at,reuse.source_receipt_id,receipt.capability_key,receipt.adapter_hash,
+                        json_extract(receipt.capability_identity_json,'$.effort'),receipt.profile_hash
                  FROM trip_setup_proof_reuse reuse JOIN trip_preflight_receipts receipt ON receipt.id=reuse.source_receipt_id
                  WHERE reuse.setup_operation_id=?1 ORDER BY reuse.role"
             )?;
@@ -14972,6 +15035,8 @@ fn setup_state_rows(connection: &Connection) -> Result<Vec<serde_json::Value>> {
                         "authentication_observed":evidence.get("authentication_observed"),"fallback_observed":evidence.get("fallback_observed"),
                         "target_data_accessed":evidence.get("target_data_accessed"),"workspace_write_observed":evidence.get("workspace_write_observed")},
                     "created_at":row.get::<_,String>(10)?,"reused_from_receipt_id":row.get::<_,String>(11)?,
+                    "tested_effort":row.get::<_,Option<String>>(14)?,"tested_profile_hash":row.get::<_,String>(15)?,
+                    "observed_effort":evidence.get("observed_effort"),
                     "capability_key":row.get::<_,Option<String>>(12)?,"adapter_hash":row.get::<_,Option<String>>(13)?
                 }))
             })?.collect::<rusqlite::Result<Vec<_>>>()?;
@@ -15054,7 +15119,15 @@ fn setup_state_rows(connection: &Connection) -> Result<Vec<serde_json::Value>> {
                 "action":"none","reason":"This preparation has ended."
             });
         }
-        let runtime_admissions = runtime_admission_rows(connection, &project_id)?;
+        let mut runtime_admissions = runtime_admission_rows(connection, &project_id)?;
+        if state == "activated" {
+            effort::mark_project_reuse(
+                connection,
+                &project_id,
+                &setup_id,
+                &mut runtime_admissions,
+            )?;
+        }
         let recoveries = setup_recovery_rows(connection, &setup_id)?;
         let destination_preview:Option<serde_json::Value>=proposal_hash.as_deref().and_then(|hash|{
             connection.query_row(
@@ -16858,7 +16931,9 @@ fn effective_receipt_id(
         let Some((Some(stored_key), Some(stored_identity), Some(stored_adapter))) = binding else {
             continue;
         };
-        if stored_adapter != adapter_hash {
+        if stored_adapter != adapter_hash
+            || !effort::receipt_covers(connection, setup_id, role, profile_hash, &receipt)?
+        {
             continue;
         }
         let frozen: CapabilityIdentity = serde_json::from_str(&stored_identity)?;
@@ -17080,6 +17155,16 @@ fn preflight_json(
     effective_preflight_json(&connection, setup_id, &proposal, runtime)
 }
 
+fn receipt_evidence(db: &Connection, receipt: &str) -> Result<(String, serde_json::Value, String)> {
+    let (model, raw, tested): (String, String, String) = db.query_row(
+        "SELECT model_evidence,evidence_json,json_extract(capability_identity_json,'$.effort')
+         FROM trip_preflight_receipts WHERE id=?1",
+        params![receipt],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )?;
+    Ok((model, serde_json::from_str(&raw)?, tested))
+}
+
 fn effective_preflight_json(
     connection: &Connection,
     setup_id: &str,
@@ -17100,16 +17185,14 @@ fn effective_preflight_json(
     let manager_receipt =
         effective_receipt_id(connection, setup_id, "manager", &manager_hash, runtime)?
             .ok_or_else(|| anyhow!("host manager lacks successful live preflight"))?;
-    let (manager_model_evidence, manager_evidence): (String, String) = connection.query_row(
-        "SELECT model_evidence,evidence_json FROM trip_preflight_receipts WHERE id=?1",
-        params![manager_receipt],
-        |row| Ok((row.get(0)?, row.get(1)?)),
-    )?;
+    let (manager_model_evidence, manager_evidence, tested) =
+        receipt_evidence(connection, &manager_receipt)?;
     receipts.push(serde_json::json!({
         "profile_ids":["host_manager"],"role":"manager","provider":manager.provider,
         "model":manager.model,"effort":manager.effort,"result":"pass","nonce_matched":true,
-        "model_evidence":manager_model_evidence,
-        "agentpane_evidence":serde_json::from_str::<serde_json::Value>(&manager_evidence)?
+        "model_evidence":manager_model_evidence,"requested_effort":manager.effort,
+        "tested_effort":tested,"observed_effort":manager_evidence.get("observed_effort"),
+        "agentpane_evidence":manager_evidence
     }));
     for (role, selection) in &proposal.roles {
         let profile_id = &selection.profile;
@@ -17122,16 +17205,13 @@ fn effective_preflight_json(
             .ok_or_else(|| {
                 anyhow!("role {role} selected profile {profile_id} lacks successful live preflight")
             })?;
-        let (model_evidence, evidence): (String, String) = connection.query_row(
-            "SELECT model_evidence,evidence_json FROM trip_preflight_receipts WHERE id=?1",
-            params![receipt],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )?;
+        let (model_evidence, evidence, tested) = receipt_evidence(connection, &receipt)?;
         receipts.push(serde_json::json!({
             "profile_ids":[profile_id],"role":role,"adapter":profile.adapter,"provider":profile.provider,
             "model":profile.model,"effort":profile.effort,"service_tier":profile.extra.get("service_tier"),
             "authority":profile.authority,"session":profile.session,"result":"pass","nonce_matched":true,
-            "model_evidence":model_evidence,"agentpane_evidence":serde_json::from_str::<serde_json::Value>(&evidence)?
+            "model_evidence":model_evidence,"requested_effort":profile.effort,"tested_effort":tested,
+            "observed_effort":evidence.get("observed_effort"),"agentpane_evidence":evidence
         }));
     }
     Ok(serde_json::json!({"receipts":receipts}))
@@ -18239,8 +18319,7 @@ fn activate_configuration(
         bail!("installation journal is incomplete")
     }
     require_setup_proof_bindings(&tx, setup_id, &proof_bindings)?;
-    let revision =
-        insert_config_revision(&tx, project_id, proposal, "activated", &now, &preflight)?;
+    let revision = insert_config_revision(&tx, project_id, setup_id, proposal, &now, &preflight)?;
     first_use::activate(&tx, setup_id, &revision)?;
     let manager_json:String=tx.query_row(
         "SELECT profile_json FROM trip_setup_profile_selections WHERE setup_operation_id=?1 AND role='manager' AND selection_state='selected'",
@@ -18314,11 +18393,14 @@ fn activate_configuration(
 fn insert_config_revision(
     connection: &Connection,
     project_id: &str,
+    setup_id: &str,
     proposal: &SetupProposal,
-    state: &str,
     now: &str,
     preflight: &str,
 ) -> Result<String> {
+    // Both Save team (adoption) and file installation must resolve the
+    // original work-access evidence before superseding the active revision.
+    let preflight = effort::link_previous_runtime(connection, project_id, setup_id, preflight)?;
     let id = uuid::Uuid::new_v4().to_string();
     let revision: i64 = connection.query_row(
         "SELECT COALESCE(MAX(revision),0)+1 FROM trip_config_revisions WHERE project_id=?1",
@@ -18329,7 +18411,7 @@ fn insert_config_revision(
     connection.execute(
         "INSERT INTO trip_config_revisions(id,project_id,revision,state,config_json,adapters_json,preflight_json,verification_json,source_hash,overlay_hash,configuration_hash,created_at,activated_at)
          VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?12)",
-        params![id,project_id,revision,state,config.to_string(),proposal.adapters.to_string(),preflight,proposal.verification.to_string(),source_hash(),overlay_hash(),json_hash(&config)?,now],
+        params![id,project_id,revision,"activated",config.to_string(),proposal.adapters.to_string(),preflight,proposal.verification.to_string(),source_hash(),overlay_hash(),json_hash(&config)?,now],
     )?;
     insert_verification_checks(
         connection,
@@ -20131,16 +20213,26 @@ mod read_only_profile_boundary_tests {
     #[test]
     fn diagnostics_binding_uses_published_current_project_scope_and_latest_capability() -> Result<()>
     {
-        exercise_diagnostics_runtime_binding(RoleKind::Manager)?;
-        exercise_diagnostics_runtime_binding(RoleKind::CodeReviewer)
+        exercise_diagnostics_runtime_binding(RoleKind::Manager, false)?;
+        exercise_diagnostics_runtime_binding(RoleKind::CodeReviewer, false)
     }
 
-    fn exercise_diagnostics_runtime_binding(role: RoleKind) -> Result<()> {
+    #[test]
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    fn paid_opus_result_applies_to_a_reviewed_effort_change_only() -> Result<()> {
+        exercise_diagnostics_runtime_binding(RoleKind::Manager, true)
+    }
+
+    fn exercise_diagnostics_runtime_binding(role: RoleKind, share: bool) -> Result<()> {
         use serde_json::json;
         use std::os::unix::fs::PermissionsExt;
 
         let (store, root) = fixture();
-        let version = crate::providers::claude::EXACT_CLAUDE_VERSION;
+        let version = if share {
+            crate::providers::claude::WRITER_VERSION_358
+        } else {
+            crate::providers::claude::EXACT_CLAUDE_VERSION
+        };
         let executable = root.join("claude");
         let version_file = root.join("claude.version");
         fs::write(&version_file, version)?;
@@ -20153,7 +20245,20 @@ mod read_only_profile_boundary_tests {
         fs::create_dir_all(&paths.hooks)?;
         let helper = std::env::current_exe()?;
         let hooks = crate::providers::install_hook_assets(&paths, &helper)?;
-        let runtime = CapabilityRuntime::from_store(&store, hooks, root.join("role.sock"), helper);
+        let mut runtime =
+            CapabilityRuntime::from_store(&store, hooks, root.join("role.sock"), helper);
+        if share {
+            runtime.compatibility_bundles = Arc::new(
+                crate::provider_compatibility::BundleSet::embedded().with_catalog(
+                    crate::catalog::Catalog::for_tests(
+                        Provider::Claude,
+                        version,
+                        crate::providers::claude::WRITER_VERSION_351,
+                        "trip:manager",
+                    ),
+                ),
+            );
+        }
         let fixture_path = root.join("empty-fixture");
         fs::create_dir(&fixture_path)?;
         let fixture_root = fixture_path.canonicalize()?.to_string_lossy().into_owned();
@@ -20163,7 +20268,12 @@ mod read_only_profile_boundary_tests {
         let target_cwd = target.to_str().context("test path is not UTF-8")?;
         let manager = RoleOverride {
             provider: Provider::Claude,
-            model: "claude-opus-4-1".into(),
+            model: if share {
+                "claude-opus-5-6"
+            } else {
+                "claude-opus-4-1"
+            }
+            .into(),
             effort: "high".into(),
         };
         let role_name = role.to_string();
@@ -20260,8 +20370,8 @@ mod read_only_profile_boundary_tests {
             let active_revision = insert_config_revision(
                 &connection,
                 "p",
+                "setup",
                 &serde_json::from_str(&saved_proposal)?,
-                "activated",
                 NOW,
                 "[]",
             )?;
@@ -20354,6 +20464,14 @@ mod read_only_profile_boundary_tests {
             current[0].project_config_revision_id,
             plan.project_config_revision_id
         );
+        if share {
+            let db = store.lock()?;
+            effort::test_reviewed_change(&db, &plan, &identity, &scope, &key)?;
+            drop(db);
+            drop(store);
+            fs::remove_dir_all(root)?;
+            return Ok(());
+        }
         fs::write(&version_file, "unknown-version")?;
         assert!(read()?.is_empty());
         fs::write(&version_file, version)?;

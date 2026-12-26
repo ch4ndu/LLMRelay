@@ -34,10 +34,10 @@ pub(super) struct TurnRequest {
 }
 
 impl TurnRequest {
-    pub(super) fn initial(thread: &str, prompt: &str) -> Self {
+    pub(super) fn initial(thread: &str, prompt: &str, effort: &str) -> Self {
         Self {
             params: json!({"threadId":thread, "input":[{"type":"text","text":prompt}],
-                "effort":"high","clientUserMessageId":uuid::Uuid::new_v4()}),
+                "effort":effort,"clientUserMessageId":uuid::Uuid::new_v4()}),
             terminal_id: None,
             notice: None,
         }
@@ -66,7 +66,7 @@ impl Role {
             !text.trim().is_empty() && text.len() <= 64 * 1024 && !text.contains('\0'),
             "Invalid Manager notice"
         );
-        let mut request = TurnRequest::initial(&self.thread, &text);
+        let mut request = TurnRequest::initial(&self.thread, &text, self.effort);
         request.notice = Some(text);
         Ok(Some(request))
     }
@@ -403,6 +403,7 @@ impl ManagerTerminal {
             request,
             self.launch["thread"]["id"].as_str()?,
             turn,
+            self.launch["reasoningEffort"].as_str()?,
             &mut self.seen,
         )
     }
@@ -464,10 +465,11 @@ fn text_params(
     request: &Value,
     thread: &str,
     turn: Option<&str>,
+    effort: &str,
     seen: &mut BTreeMap<uuid::Uuid, [u8; 32]>,
 ) -> Option<Value> {
     let params = &request["params"];
-    if params["threadId"] != thread || seen.len() >= 4096 {
+    if !matches!(effort, "medium" | "high") || params["threadId"] != thread || seen.len() >= 4096 {
         return None;
     }
     let id = uuid::Uuid::parse_str(params["clientUserMessageId"].as_str()?).ok()?;
@@ -491,7 +493,7 @@ fn text_params(
             input["expectedTurnId"] = json!(active)
         }
         None if request["method"] == "turn/start" && params["expectedTurnId"].is_null() => {
-            input["effort"] = json!("high")
+            input["effort"] = json!(effort)
         }
         _ => return None,
     }
@@ -526,22 +528,22 @@ mod tests {
             "input":[{"type":"text","text":"wait","text_elements":[]}],
             "model":"other","cwd":"/","permissions":"other","toolOutput":"other"
         }});
-        assert!(text_params(&request, "b", Some("one"), &mut seen).is_none());
-        assert!(text_params(&request, "a", Some("two"), &mut seen).is_none());
-        assert!(text_params(&request, "a", None, &mut seen).is_none());
+        assert!(text_params(&request, "b", Some("one"), "medium", &mut seen).is_none());
+        assert!(text_params(&request, "a", Some("two"), "medium", &mut seen).is_none());
+        assert!(text_params(&request, "a", None, "medium", &mut seen).is_none());
         assert_eq!(
-            text_params(&request, "a", Some("one"), &mut seen),
+            text_params(&request, "a", Some("one"), "medium", &mut seen),
             Some(
                 json!({"threadId":"a","expectedTurnId":"one","clientUserMessageId":id,
                 "input":[{"type":"text","text":"wait"}]})
             )
         );
-        assert!(text_params(&request, "a", Some("one"), &mut seen).is_none());
+        assert!(text_params(&request, "a", Some("one"), "medium", &mut seen).is_none());
         request["method"] = json!("turn/start");
         request["params"]["expectedTurnId"] = Value::Null;
-        assert!(text_params(&request, "a", None, &mut seen).is_none());
+        assert!(text_params(&request, "a", None, "medium", &mut seen).is_none());
         request["params"]["clientUserMessageId"] = json!(uuid::Uuid::new_v4());
-        assert!(text_params(&request, "a", Some("one"), &mut seen).is_none());
+        assert!(text_params(&request, "a", Some("one"), "medium", &mut seen).is_none());
         for input in [
             json!([]),
             json!([{"type":"localImage","text":"image"}]),
@@ -550,10 +552,10 @@ mod tests {
         ] {
             let mut invalid = request.clone();
             invalid["params"]["input"] = input;
-            assert!(text_params(&invalid, "a", None, &mut seen).is_none());
+            assert!(text_params(&invalid, "a", None, "medium", &mut seen).is_none());
         }
-        let message = text_params(&request, "a", None, &mut seen).unwrap();
-        assert_eq!(message["effort"], "high");
+        let message = text_params(&request, "a", None, "medium", &mut seen).unwrap();
+        assert_eq!(message["effort"], "medium");
         assert!(message.get("cwd").is_none());
         assert_eq!(visible_text("a\x1b\x07\r\n\tb"), "a\n\tb");
     }

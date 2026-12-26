@@ -358,6 +358,7 @@ pub(crate) fn prepare_with_bundles(
         let spec = structured_writer::trip::RoleLaunch {
             release,
             version: &version,
+            effort,
             target: read_denials,
             role,
             service: &root,

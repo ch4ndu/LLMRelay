@@ -615,10 +615,15 @@ struct ProfileEvidence {
         setup["runtime_admissions"].items.contains { admission in
             admission["project_id"].text == project.id && admission.fields["task_id"] == J.null
                 && admission["probes"].items.contains { probe in
-                    probe["state"] == "published" && probe["settings_revision"].isNull
-                        && probe.agrees(with: binding, on: "role", "project_config_revision_id",
-                                        "adapter_hash", "capability_id", "capability_key")
-                        && probe["profile_hash"] == binding["runtime_profile_hash"]
+                    guard probe["state"] == "published", probe["settings_revision"].isNull,
+                          probe.agrees(with: binding, on: "role", "adapter_hash", "capability_id", "capability_key")
+                    else { return false }
+                    if probe["project_config_revision_id"] != binding["project_config_revision_id"] {
+                        let carried = probe["carried_to"]
+                        return carried["profile_hash"].recorded && carried["profile_hash"] == binding["runtime_profile_hash"]
+                            && TeamAccess.matches(probe, project: project, setup: setup)
+                    }
+                    return probe["profile_hash"] == binding["runtime_profile_hash"]
                         && probe["profile"].agrees(with: profile, on: "provider", "model", "effort")
                         && (!configuration.recorded || probe["project_configuration_hash"] == configuration)
                 }

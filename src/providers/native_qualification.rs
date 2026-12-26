@@ -17,8 +17,8 @@
 //! place; nothing here changes or copies them.
 
 use super::claude::{
-    supports_opus_56, OPUS_56, WRITER_VERSION_346, WRITER_VERSION_347, WRITER_VERSION_351,
-    WRITER_VERSION_354, WRITER_VERSION_356,
+    supports_opus_56, OPUS_56, OPUS_56_VERSIONS, WRITER_VERSION_346, WRITER_VERSION_347,
+    WRITER_VERSION_351, WRITER_VERSION_354, WRITER_VERSION_356, WRITER_VERSION_358,
 };
 use super::codex::is_structured_version;
 use crate::config::InstancePaths;
@@ -1415,6 +1415,7 @@ fn claude_disposition_contract(first: &Value) -> Result<Value> {
     let revision = match first["launch"]["executable_version"].as_str() {
         Some(WRITER_VERSION_354) => "claude-354-manual-trust-v1",
         Some(WRITER_VERSION_356) => "claude-356-manual-trust-v1",
+        Some(WRITER_VERSION_358) => "claude-358-manual-trust-v1",
         Some("2.1.352 (Claude Code)") => "claude-352-manual-trust-v1",
         Some(WRITER_VERSION_351) => "claude-351-manual-trust-v1",
         Some(WRITER_VERSION_347) => "claude-347-manual-trust-v1",
@@ -2183,6 +2184,7 @@ fn claude_request_tools(
         "2.1.352 (Claude Code)" => "2.1.352",
         WRITER_VERSION_354 => "2.1.354",
         WRITER_VERSION_356 => "2.1.356",
+        WRITER_VERSION_358 => "2.1.358",
         _ => bail!("Unsupported Claude request inventory version"),
     };
     let parse_time = chrono::DateTime::parse_from_rfc3339;
@@ -3205,6 +3207,12 @@ async fn fixture_claude_356_probe_reservation() -> Result<()> {
     check_claude_probe_reservation(WRITER_VERSION_356).await
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires the pinned Claude 358 CLI and a new disposable directory, no model call"]
+async fn fixture_claude_358_probe_reservation() -> Result<()> {
+    check_claude_probe_reservation(WRITER_VERSION_358).await
+}
+
 async fn check_claude_probe_reservation(version: &str) -> Result<()> {
     let mut inputs = inputs()?;
     anyhow::ensure!(
@@ -3699,6 +3707,7 @@ fn fixture_claude_detects_uncalled_mcp_tools_and_retained_shapes() -> Result<()>
         ("2.1.352 (Claude Code)", "2.1.352"),
         (WRITER_VERSION_354, "2.1.354"),
         (WRITER_VERSION_356, "2.1.356"),
+        (WRITER_VERSION_358, "2.1.358"),
     ] {
         assert!(check(&records, version).is_err());
         let mut candidate = records.clone();
@@ -3706,7 +3715,7 @@ fn fixture_claude_detects_uncalled_mcp_tools_and_retained_shapes() -> Result<()>
             row["version"] = native.into();
         }
         assert_eq!(check(&candidate, version)?["mcp_absent"], true);
-        if version == WRITER_VERSION_356 {
+        if matches!(version, WRITER_VERSION_356 | WRITER_VERSION_358) {
             assert!(check(&candidate, WRITER_VERSION_354).is_err());
             candidate[0]["shape"]["tools"][0]["name"] = "mcp__easel__chart".into();
             assert_eq!(check(&candidate, version)?["mcp_absent"], false);
@@ -4047,6 +4056,7 @@ async fn fixture_reports_select_exact_operation_epoch_and_authenticated_receipt(
     for (version, revision) in [
         (WRITER_VERSION_354, "claude-354-manual-trust-v1"),
         (WRITER_VERSION_356, "claude-356-manual-trust-v1"),
+        (WRITER_VERSION_358, "claude-358-manual-trust-v1"),
     ] {
         candidate["launch"]["executable_version"] = version.into();
         assert_eq!(
@@ -4274,7 +4284,7 @@ fn fixture_current_tuple_has_no_model_effort_version_or_workspace_fallback() {
         assert!(writer_tuple(&inputs, false).is_err());
         inputs.model = super::claude::CURRENT_SINGLE_AGENT_MODEL.into();
     }
-    for version in [WRITER_VERSION_354, WRITER_VERSION_356] {
+    for version in OPUS_56_VERSIONS {
         inputs.exact_version = Some(version.into());
         assert!(writer_tuple(&inputs, false).is_err());
         inputs.model = OPUS_56.into();
@@ -4310,6 +4320,9 @@ fn fixture_current_tuple_has_no_model_effort_version_or_workspace_fallback() {
         "2.1.352-beta (Claude Code)",
         "2.1.355 (Claude Code)",
         "2.1.356-beta (Claude Code)",
+        "2.1.357 (Claude Code)",
+        "2.1.358-beta (Claude Code)",
+        "2.1.359 (Claude Code)",
         "2.1.325",
         "unknown",
     ] {
@@ -4331,7 +4344,7 @@ fn fixture_current_tuple_has_no_model_effort_version_or_workspace_fallback() {
         )
         .expect("fixed harmless instruction paths")
     };
-    for version in [WRITER_VERSION_354, WRITER_VERSION_356] {
+    for version in OPUS_56_VERSIONS {
         let candidate = describe(version);
         assert!(candidate.contains("Only one report submission is allowed. After any report error or missing result, stop your provider turn without correction, resubmission or tool retry."));
         assert!(!candidate.contains("corrected report submission"));

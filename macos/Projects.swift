@@ -208,13 +208,26 @@ struct TeamAccess {
 
     static func matches(_ probe: J, project: J, setup active: J) -> Bool {
         let configuration = project["trip"]["configuration"], defaults = project["settings"]["roles"]
-        let key = probe["role"].text, profile = probe["profile"]
-        let selected = active.selection(key)
+        let key = probe["role"].text, selected = active.selection(key)
+        guard !configuration.id.isEmpty, configuration["configuration_hash"].isDigest,
+              configuration["id"] == project["trip"]["active_config_revision_id"],
+              configuration["id"] == project["settings"]["trip_config_revision_id"] else { return false }
+        var profile = probe["profile"]
+        if probe["project_config_revision_id"] != configuration["id"] {
+            // Keep the original tested profile intact. Only the host can bind a
+            // published project probe to a later, reviewed effort selection.
+            let target = probe["carried_to"]
+            guard probe["qualification_contract"] == "functional-v2",
+                  target["setup_operation_id"].present, target["setup_operation_id"] == active["setup_operation_id"],
+                  target["revision"] == configuration["id"],
+                  target["configuration_hash"] == configuration["configuration_hash"],
+                  target["effort"].present, profile.completeProfile else { return false }
+            profile["effort"] = target["effort"]
+        } else if probe["project_configuration_hash"] != configuration["configuration_hash"] {
+            return false
+        }
         return setupRoles.contains(key) && probe["settings_revision"].isNull && profile.completeProfile &&
-            !configuration.id.isEmpty && configuration["id"] == project["trip"]["active_config_revision_id"] &&
-            configuration["id"] == project["settings"]["trip_config_revision_id"] &&
-            probe["project_config_revision_id"].text == configuration.id &&
-            probe["project_configuration_hash"].isDigest && probe["project_configuration_hash"] == configuration["configuration_hash"] &&
+            probe["project_configuration_hash"].isDigest &&
             probe["adapter_hash"].isDigest && probe["adapter"] == profile["adapter"] &&
             probe["adapter_hash"] == selected["current_adapter_hash"] && (key == "manager" || selected["profile"] == profile) &&
             probe["profile_hash"].isDigest && !probe["capability_key"].text.isEmpty &&

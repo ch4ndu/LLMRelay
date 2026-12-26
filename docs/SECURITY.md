@@ -448,8 +448,8 @@ repository and service database stayed inaccessible. The app does not supply
 this view. Introducing it would change the launch policy and require separate
 review and fresh and resumed native qualification.
 
-The Opus 5.6 candidate requires Claude Code 2.1.354 or 2.1.356 on Apple Silicon,
-the 2.1.351 profile, High effort and a separate worktree. A shared profile
+Opus 5.6 for tasks requires Claude Code 2.1.354, 2.1.356 or 2.1.358 on Apple
+silicon, the 2.1.351 profile, Medium or High effort and a separate worktree. A shared profile
 alone cannot authorize the model on another CLI version. The launch settings
 record the requested model. They cannot attest which backend served a turn.
 
@@ -461,8 +461,12 @@ local 2.1.354 checks cover the managed writer and setup and runtime role
 probes. Check [2.1.356 evidence](provider-qualification-20261011.md#claude-code-21356-on-apple-silicon) separately.
 Local checks grant no signed compatibility update or project admission.
 Each TRIP role requires separate coverage. Matching a profile makes it
-eligible for verification. The service still requires evidence for the exact
-executable, model, effort, role and policy. Use **Project settings → Setup** to check the
+eligible for verification. The service binds the executable, model, role and
+policy to the recorded evidence. Only the built-in Astra 6.3 and Opus 5.6
+TRIP roles can reuse paid Medium and High results across efforts. The
+source receipt retains the tested effort. Launches and resumes enforce
+the requested effort and reject contradictory reports. Original folder
+access, saved writer approvals and free first-use mappings remain separate. Use **Project settings → Setup** to check the
 team. Review remaining access on a draft under **Task settings → Queue task…**. Claude's `default` permission mode is
 displayed as Manual for managed role sessions. You decide whether to grant
 permission for an Implementer’s requests. For a read-only Claude role, you can choose
@@ -477,7 +481,10 @@ Selecting a configured check leaves execution subject to its own approval.
 The two context forms read only the caller's own authenticated
 ordinary role projection. They have exact index and direct page-prefix native
 grants, with strict cursor and command parsing at the app boundary. There is no
-reusable rule, bare-context approval exception, wrapper, or shell-filter grant.
+reusable rule, wrapper, or shell-filter grant. Only setup checks and the
+first invocation of a functional access check can ask for one-time approval
+of the direct `role context` command. AgentPane rechecks the exact native
+grant and session at delivery. Retained recall cannot re-read context.
 This app-side classifier does not establish why a native allow rule
 matched or prompted. Observation print sessions retain `dontAsk` with tools denied.
 

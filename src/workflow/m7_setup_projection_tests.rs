@@ -149,8 +149,8 @@ fn runtime_failure_attention_tracks_exact_published_replacements() {
         queue_paused: false,
         run_controls: Default::default(),
         version: 1,
-        settings: json!({}),
-        trip: json!({"readiness":"ready","setup_operation_id":"setup"}),
+        settings: json!({"trip_config_revision_id":"config"}),
+        trip: json!({"readiness":"ready","setup_operation_id":"setup","active_config_revision_id":"config"}),
     }];
     let tasks = [TaskDto {
         task_access: serde_json::Value::Null,
@@ -252,8 +252,10 @@ fn runtime_failure_attention_tracks_exact_published_replacements() {
     );
 
     let mut task_admission = old.clone();
-    task_admission["task_id"] = json!("task");
     task_admission["probes"] = json!([probe("code_reviewer", "failed")]);
+    task_admission["probes"][0]["project_config_revision_id"] = json!("superseded");
+    assert!(attention(&[task_admission.clone()], &capabilities).is_empty());
+    task_admission["task_id"] = json!("task");
     task_admission["probes"][0]["settings_revision"] = json!(1);
     let task_attention = attention(&[task_admission], &capabilities);
     assert_eq!(task_attention.len(), 1);

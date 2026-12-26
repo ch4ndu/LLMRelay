@@ -268,6 +268,9 @@ struct ProjectSetupWizard: View {
             VStack(alignment: .leading, spacing: 6) {
                 Label("Local checks are free", systemImage: "desktopcomputer").font(.headline)
                 Text("For eligible tools, setup sends no model requests. The first real task can use provider credits. Work pauses if a required result can’t be confirmed.")
+                if !paidTests {
+                    SetupMappingNotice(roles: single ? ["single_agent": writer] : team)
+                }
                 Toggle("Review separate paid tests for these settings", isOn: $paidTests)
                 if paidTests && single {
                     Text("Review a pending check for the selected agent. Enabling a matching result won’t run another test. A new test needs separate approval and can use several paid requests.")

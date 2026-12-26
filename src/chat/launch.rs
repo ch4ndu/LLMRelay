@@ -1,4 +1,4 @@
-use super::protection::{verified_version, Launch, EFFORT, MODEL};
+use super::protection::{verified_version, Launch};
 use crate::operations::Application;
 use anyhow::{ensure, Context, Result};
 use std::fs::File;
@@ -143,9 +143,9 @@ pub(super) fn spawn(app: &Application, plan: &Launch, id: &str) -> Result<(Child
     let mut command = sandbox(plan, true)?;
     command.args([
         "--model",
-        MODEL,
+        &plan.profile.model,
         "--effort",
-        EFFORT,
+        &plan.profile.effort,
         "--strict-mcp-config",
         "--mcp-config",
         r#"{"mcpServers":{}}"#,

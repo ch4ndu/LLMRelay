@@ -43,7 +43,12 @@ fn arguments(
     socket: &Path,
     disabled: &BTreeSet<String>,
     channel: Channel,
+    effort: &str,
 ) -> Result<Vec<String>> {
+    ensure!(
+        providers::shared_effort(Provider::Codex, MODEL, effort),
+        "Invalid Astra effort"
+    );
     let (role, control) = canonical_socket_endpoints(socket)?;
     let mut args = vec![
         "app-server".into(),
@@ -67,7 +72,7 @@ fn arguments(
             "default_permissions=\"{}\"",
             super::DENIED_READ_FLOOR_PROFILE
         ),
-        "model_reasoning_effort=\"high\"".into(),
+        format!("model_reasoning_effort=\"{effort}\""),
         "web_search=\"disabled\"".into(),
         "project_doc_max_bytes=0".into(),
         "features.skip_host_skill_discovery=true".into(),
@@ -96,12 +101,25 @@ fn arguments(
     Ok(args)
 }
 
+fn argument_effort(args: &[String]) -> Result<&'static str> {
+    let mut choices = args
+        .windows(2)
+        .filter(|pair| pair[0] == "--config")
+        .filter_map(|pair| pair[1].strip_prefix("model_reasoning_effort="));
+    match (choices.next(), choices.next()) {
+        (Some("\"medium\""), None) => Ok("medium"),
+        (Some("\"high\""), None) => Ok("high"),
+        _ => bail!("Missing or ambiguous Astra effort"),
+    }
+}
+
 fn validate_thread(
     result: &Value,
     cwd: &Path,
     resume: Option<&str>,
     ephemeral: bool,
     channel: Channel,
+    effort: &str,
 ) -> Result<()> {
     let thread = &result["thread"];
     // project_doc_max_bytes limits repository documents only. The CLI
@@ -156,7 +174,8 @@ fn validate_thread(
     };
     ensure!(
         result["modelProvider"] == "openai"
-            && result["reasoningEffort"] == "high"
+            && providers::shared_effort(Provider::Codex, MODEL, effort)
+            && result["reasoningEffort"] == effort
             && result["approvalsReviewer"] == "user"
             && model.len() <= 128
             && model.starts_with(|c: char| c.is_ascii_alphanumeric())
@@ -251,7 +270,7 @@ impl<W: AsyncWrite + Unpin, R: AsyncRead + Unpin> Server<W, R> {
         channel: Channel,
     ) -> Result<String> {
         let (launch, _) = self
-            .connect(version, resume, cwd, ephemeral, channel)
+            .connect(version, resume, cwd, ephemeral, channel, "high")
             .await?;
         Ok(field(&launch["thread"], "id")?.to_owned())
     }
@@ -263,13 +282,15 @@ impl<W: AsyncWrite + Unpin, R: AsyncRead + Unpin> Server<W, R> {
         cwd: &Path,
         ephemeral: bool,
         channel: Channel,
+        effort: &str,
     ) -> Result<(Value, Value)> {
         let home = PathBuf::from(std::env::var_os("HOME").context("No home")?).join(".codex");
         let init = self
             .initialize(version.trim_start_matches("codex-cli "), &home)
             .await?;
         Ok((
-            self.open_thread(resume, cwd, ephemeral, channel).await?,
+            self.open_thread(resume, cwd, ephemeral, channel, effort)
+                .await?,
             init,
         ))
     }
@@ -296,6 +317,7 @@ impl<W: AsyncWrite + Unpin, R: AsyncRead + Unpin> Server<W, R> {
         cwd: &Path,
         ephemeral: bool,
         channel: Channel,
+        effort: &str,
     ) -> Result<Value> {
         let mut params = json!({"model":MODEL,"modelProvider":"openai","cwd":cwd,"approvalPolicy":"never","approvalsReviewer":"user"});
         let method = if let Some(id) = resume {
@@ -311,7 +333,7 @@ impl<W: AsyncWrite + Unpin, R: AsyncRead + Unpin> Server<W, R> {
         let result = self
             .request(json!({"id":"thread","method":method,"params":params}))
             .await?;
-        validate_thread(&result, cwd, resume, ephemeral, channel)?;
+        validate_thread(&result, cwd, resume, ephemeral, channel, effort)?;
         self.require_idle(&result).await?;
         Ok(result)
     }
@@ -490,6 +512,16 @@ pub(super) async fn probe(
     release: &str,
     policy: LocalPolicy,
 ) -> Result<()> {
+    probe_at_effort(base, executable, release, policy, "high").await
+}
+
+async fn probe_at_effort(
+    base: &Path,
+    executable: &Path,
+    release: &str,
+    policy: LocalPolicy,
+    effort: &str,
+) -> Result<()> {
     use std::{fs, os::unix::net::UnixListener};
     let home = base.join("home");
     let worktree = if policy == LocalPolicy::OriginalWriter {
@@ -540,11 +572,11 @@ pub(super) async fn probe(
     let args = if policy == LocalPolicy::OriginalWriter {
         let disabled = BTreeSet::from(["fixture_tools".to_owned()]);
         direct::check_arguments(
-            &arguments(&scope, &socket, &disabled, channel)?,
+            &arguments(&scope, &socket, &disabled, channel, effort)?,
             &BTreeSet::new(),
         )?
     } else {
-        arguments(&scope, &socket, &Default::default(), channel)?
+        arguments(&scope, &socket, &Default::default(), channel, effort)?
     };
     super::require_git_policy(&args, &scope.worktree)?;
     let command = child_command(executable, &scope.worktree, &args);
@@ -553,6 +585,7 @@ pub(super) async fn probe(
         &scope.worktree,
         release,
         command,
+        argument_effort(&args)?,
         LocalCheck::Fixture { policy, channel },
     )
     .await?;
@@ -579,6 +612,7 @@ async fn run_local_check(
     cwd: &Path,
     release: &str,
     mut command: Command,
+    effort: &str,
     check: LocalCheck,
 ) -> Result<Value> {
     let home = base.join("home");
@@ -599,26 +633,25 @@ async fn run_local_check(
         input: child.stdin.take().context("Codex stdin")?,
         output: BufReader::new(child.stdout.take().context("Codex stdout")?),
     };
-    // This budget includes cold startup, sequential permission checks and
-    // shutdown. Keep each command bounded separately on a busy Mac.
-    let seconds = match check {
-        LocalCheck::Direct(_)
-        | LocalCheck::Fixture {
-            policy: LocalPolicy::OriginalWriter,
-            ..
-        } => 12,
-        _ => 6,
+    // A fixture starts a cold server, checks ten or more commands in sequence
+    // and shuts down. Allow for compiler load without extending any command's
+    // three-second deadline or the single-request check.
+    let budget = match &check {
+        LocalCheck::Fixture { .. } => Duration::from_secs(24),
+        LocalCheck::Direct(_) => Duration::from_secs(15),
     };
-    let result = timeout(Duration::from_secs(seconds), async {
+    let result = timeout(budget, async {
         server.initialize(release, &home).await?;
         let value = match check {
             LocalCheck::Fixture { policy, channel } => {
-                server.open_thread(None, cwd, true, channel).await?;
+                server.open_thread(None, cwd, true, channel, effort).await?;
                 server.check_local_permissions(base, cwd, policy).await?;
                 Value::Null
             }
             LocalCheck::Direct(request) => {
-                server.open_thread(None, cwd, true, Channel::Writer).await?;
+                server
+                    .open_thread(None, cwd, true, Channel::Writer, effort)
+                    .await?;
                 server.request(request).await?
             }
         };
@@ -809,6 +842,7 @@ pub(super) fn prepare(
         &role_socket,
         &compat.disabled_mcp_servers,
         Channel::Writer,
+        request.effort,
     )?;
     compat.identity["revision"] = format!("structured-writer-{}-v4", release.number()).into();
     compat.identity["disabled_features"] = json!(arguments
@@ -820,7 +854,7 @@ pub(super) fn prepare(
         "approval":"never","reviewed_commands":"one_time_sandbox_command_exec",
         "filesystem":{"deny":scope.denied_roots,"write":["<worktree>"],"temporary_directories":"read-only"},
         "network_proxy":{"unix_sockets":[role_socket],"domains":[]}, "control_socket_denied":control,
-        "credential":"bridge_only","model":MODEL,"effort":"high"});
+        "credential":"bridge_only","model":MODEL,"effort":request.effort});
     if request.checkout_scope.is_some() {
         policy["direct_writer_contract"] = direct::CONTRACT.into();
         policy["server_arguments_hash"] = crate::store::json_hash(&arguments)?.into();
@@ -847,6 +881,7 @@ pub(super) fn prepare(
 
 struct Role {
     channel: Channel,
+    effort: &'static str,
     socket: PathBuf,
     credential: String,
     cwd: PathBuf,
@@ -881,7 +916,7 @@ impl Role {
         }
         .into();
         fields["model"] = MODEL.into();
-        fields["effort"] = "high".into();
+        fields["effort"] = self.effort.into();
         fields["hook_event_name"] = name.into();
         fields["session_id"] = self.thread.as_str().into();
         fields["cwd"] = json!(self.cwd);
@@ -1533,6 +1568,7 @@ pub(crate) async fn run(mut arguments: Vec<String>) -> Result<()> {
     let prompt = arguments.pop().context("Missing prompt")?;
     let resume = (!arguments[1].is_empty()).then_some(arguments[1].as_str());
     let role = Role {
+        effort: argument_effort(&arguments[2..])?,
         channel: Channel::Writer,
         socket: std::env::var_os("AGENTPANE_ROLE_SOCKET")
             .context("Missing role socket")?
@@ -1608,7 +1644,7 @@ async fn run_channel(
     };
     let connected = timeout(
         Duration::from_secs(60),
-        server.connect(version, resume, &role.cwd, false, role.channel),
+        server.connect(version, resume, &role.cwd, false, role.channel, role.effort),
     )
     .await?;
     if let Err(error) = &connected {
@@ -1642,7 +1678,7 @@ async fn run_channel(
         None
     };
     role.event("SessionStart", "", json!({})).await?;
-    let mut request = manager_terminal::TurnRequest::initial(&role.thread, prompt);
+    let mut request = manager_terminal::TurnRequest::initial(&role.thread, prompt, role.effort);
     let mut previous = None::<String>;
     let (turn, reported) = loop {
         let response = timeout(
@@ -1739,9 +1775,10 @@ async fn live_turn(
     let channel = Channel::trip(crate::domain::RoleKind::Explorer, true, resume)?;
     let prompt = channel.prompt(cwd, "")?;
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).canonicalize()?;
-    let (args, _) = trip::trip_policy(release, channel, root, cwd, socket, &[repo], &[])?;
+    let (args, _) = trip::trip_policy(release, channel, root, cwd, socket, &[repo], &[], "high")?;
     let role = Role {
         channel,
+        effort: "high",
         socket: socket.into(),
         credential: credential.into(),
         cwd: cwd.into(),

@@ -27,7 +27,7 @@ async fn native_manager_steer_and_follow_up() -> Result<()> {
     let launch = json!({
         "thread": {"id":thread,"sessionId":thread,"cwd":home,"cliVersion":number,
             "createdAt":1,"updatedAt":1,"recencyAt":1},
-        "cwd":home, "sandbox":{"type":"readOnly","networkAccess":false}
+        "cwd":home, "reasoningEffort":"high", "sandbox":{"type":"readOnly","networkAccess":false}
     });
     let init = json!({"userAgent":format!("agentpane/{number}"),"codexHome":home,
         "platformFamily":"unix","platformOs":"macos"});
@@ -86,6 +86,7 @@ async fn native_manager_steer_and_follow_up() -> Result<()> {
     terminal.assistant("item/completed", &turn, &done).await?;
     terminal.turn(&turn, false).await?;
     let role = Role {
+        effort: "high",
         channel: Channel::Worker(crate::domain::RoleKind::Manager),
         socket: home.join("role.sock"),
         credential: "fixture".into(),

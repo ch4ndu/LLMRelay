@@ -6,6 +6,8 @@ pub(crate) mod agy_role_tools;
 pub mod claude;
 pub mod codex;
 pub mod codex_app_server;
+mod effort;
+pub(crate) use effort::at_role_effort;
 #[cfg(test)]
 mod native_qualification;
 
@@ -183,7 +185,9 @@ impl ProviderProcess<'_> {
                     .is_some_and(|arg| arg == CODEX_TRIP_BRIDGE)
                 {
                     // The trusted bridge builds and checks the native profile in run_channel.
-                    if self.executable != self.supervision_executable || arguments.len() != 7 {
+                    if self.executable != self.supervision_executable
+                        || !codex::structured_writer::trip::valid_bridge_argv(&arguments)
+                    {
                         bail!("The Codex role bridge changed. Run the project checks again.")
                     }
                 } else {
@@ -263,6 +267,14 @@ impl ProviderInstallation {
     }
 }
 
+/// TRIP 0.19 limits effort reuse to these exact built-in models.
+pub(crate) fn shared_effort(provider: Provider, model: &str, effort: &str) -> bool {
+    matches!(
+        (provider, model),
+        (Provider::Codex, codex::structured_writer::MODEL) | (Provider::Claude, claude::OPUS_56)
+    ) && matches!(effort, "medium" | "high")
+}
+
 /// Shared by the zero-call preview and role preparation after exact version resolution.
 pub(crate) fn require_installed_trip_selection(
     provider: Provider,
@@ -289,10 +301,9 @@ pub(crate) fn require_trip_selection(
 ) -> Result<()> {
     match provider {
         Provider::Codex if codex::is_structured_version(version) => {
-            if model != codex::structured_writer::MODEL || effort != "high" {
+            if !shared_effort(provider, model, effort) {
                 bail!(
-                    "Codex CLI {} TRIP roles require {} at high effort in an isolated worktree",
-                    version.trim_start_matches("codex-cli "),
+                    "For Codex TRIP roles, choose {} at Medium or High effort in a separate workspace.",
                     codex::structured_writer::MODEL
                 )
             }
@@ -338,13 +349,9 @@ pub(crate) fn require_writer_selection(
 ) -> Result<()> {
     match provider {
         Provider::Codex if codex::is_structured_version(version) => {
-            if !cfg!(target_os = "macos")
-                || model != codex::structured_writer::MODEL
-                || effort != "high"
-            {
+            if !cfg!(target_os = "macos") || !shared_effort(provider, model, effort) {
                 bail!(
-                    "Codex {} requires macOS, {} and high effort in an isolated worktree.",
-                    version.trim_start_matches("codex-cli "),
+                    "For a Codex writer, choose {} at Medium or High effort in a separate workspace on macOS.",
                     codex::structured_writer::MODEL
                 )
             }
@@ -2317,6 +2324,13 @@ fn require_current_role_binding(
 pub fn capability_identity_key(identity: &CapabilityIdentity) -> Result<String> {
     crate::domain::QualificationContract::from_record(&identity.security_policy)
         .map_err(anyhow::Error::msg)?;
+    // This is a qualification lookup key. The session and its signed launch
+    // policy still carry the actual effort. Keep existing High keys stable.
+    if identity.effort == "medium" {
+        if let Some(canonical) = at_role_effort(identity, "high") {
+            return supervised_key(&canonical);
+        }
+    }
     supervised_key(identity)
 }
 
@@ -2366,7 +2380,7 @@ fn normalized_provider_argv(config: &LaunchConfig) -> Vec<String> {
             }
         }
         Provider::Codex => {
-            if values.len() == 7
+            if matches!(values.len(), 7 | 8)
                 && values[0] == CODEX_TRIP_BRIDGE
                 && uuid::Uuid::parse_str(&values[3]).is_ok()
             {

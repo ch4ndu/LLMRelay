@@ -123,7 +123,7 @@ struct ChatView: View {
                                     Text(verbatim: row["title"].text).fontWeight(.semibold).lineLimit(2)
                                     Text(verbatim: (project["display_name"].present ? project["display_name"].text : row["folder"].text))
                                         .lineLimit(1).truncationMode(.middle)
-                                    Text("Claude · \(row.chatStatus)").font(.callout).foregroundColor(studio.muted)
+                                    Text(verbatim: row.chatProfile.chatModelLabel + " · " + row.chatStatus).font(.callout).foregroundColor(studio.muted)
                                 }.padding(10).frame(maxWidth: .infinity, alignment: .leading)
                                     .background(selected ? studio.colors.soft : Color.clear, in: RoundedRectangle(cornerRadius: 9))
                                     .contentShape(Rectangle())
@@ -155,7 +155,9 @@ struct ChatView: View {
     }
 }
 
-private let verifiedChatMode = "Verified with Claude Code 2.1.357 and Claude Code 2.1.358 · claude-opus-5-6 · High effort"
+private func chatMode(_ profile: J) -> String {
+    "Claude Code · " + profile["model"].text + " · " + profile["effort"].text.capitalized + " effort"
+}
 private let chatProjectWarning = "Claude Code may still reach task files and shared Git data. Close any chat that uses this project before you publish, update or merge a pull request."
 
 @MainActor
@@ -163,6 +165,8 @@ private struct NewChat: View {
     @ObservedObject var model: DesktopModel
     @Environment(\.studio) private var studio
     @State private var title = ""
+    @State private var selection = J.originalChatProfile.chatModelLabel
+    private var profile: J { chat.chatProfiles.first { $0.chatModelLabel == selection } ?? .null }
     @State private var path = ""
     @State private var general = false
     @State private var allowLimited = false
@@ -180,6 +184,7 @@ private struct NewChat: View {
     private var issue: String? {
         if let reason = model.chatBlock() { return reason }
         if !chat["available"].flag { return chat.chatUnavailableReason }
+        if profile.isNull { return "Choose an available model and effort." }
         if Int64(chat.chatActiveCount) >= (chat["open_limit"].number ?? 0) { return "Close a chat or increase the open chat limit in Settings." }
         if usesProject && project.isNull { return "Choose an active project or another folder." }
         if name.isEmpty { return "Give this chat a title." }
@@ -194,7 +199,13 @@ private struct NewChat: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
                 Text("New chat").font(studio.title).accessibilityAddTraits(.isHeader)
-                Text(verifiedChatMode).font(.headline)
+                Picker("Model and effort", selection: $selection) {
+                    ForEach(chat.chatProfiles, id: \.chatModelLabel) { option in
+                        Text(verbatim: option.chatModelLabel).tag(option.chatModelLabel)
+                    }
+                }.accessibilityLabel("Chat model and effort")
+                Text("This choice applies to the new conversation. To change it later, open a new chat.")
+                    .font(.callout).foregroundColor(studio.muted)
                 TextField("Chat title", text: $title).textFieldStyle(.roundedBorder)
                 Text("Starting folder").font(.headline)
                 HStack {
@@ -222,6 +233,7 @@ private struct NewChat: View {
                 }
             }.padding(4).frame(maxWidth: .infinity, alignment: .leading)
         }.onChange(of: title) { _ in track() }.onChange(of: path) { _ in track() }
+            .onChange(of: selection) { _ in allowLimited = false; textOnly = false }
             .onChange(of: project.chatProjectReview) { _ in allowLimited = false }
             .onDisappear { model.trackEdits(editor, name: "new chat", dirty: false) }
     }
@@ -250,15 +262,16 @@ private struct NewChat: View {
 
     private func open() {
         guard issue == nil, model.chatTarget == nil else { return }
-        let body: J = ["kind": "open", "expected_version": chat["version"], "title": .string(name),
+        var body: J = ["kind": "open", "expected_version": chat["version"], "title": .string(name),
                        "project_id": project["id"], "path": path.isEmpty ? .null : .string(path),
                        "project_review": usesProject ? project.chatProjectReview : .null,
                        "text_only": .bool(textOnly),
                        "allow_limited": .bool(allowLimited)]
+        if chat.fields["profiles"] != nil { body["profile"] = profile }
         let recording = chat["full"].flag ? "Recording is stopped at the shared limit." :
             "Save terminal output up to \(chatBytes(chat["per_chat_bytes"])). Older output can be replaced."
         let place = usesProject ? project["display_name"].text + "\n" + location : location
-        let detail = [name, place, verifiedChatMode,
+        let detail = [name, place, chatMode(profile),
                       "Text only, with no tools, hooks or slash commands. " + chatProjectWarning,
                       "Claude uses its normal Mac sign-in. Opening sends no message. Send may use paid credits or quota.",
                       recording, "Replies can contain private text. Closing ends the conversation."]
@@ -302,7 +315,7 @@ private struct ChatDetail: View {
                         }.desktopAction(.destructive).disabled(blocked)
                     }
                 }
-                Text(verbatim: (live ? verifiedChatMode : "Claude · claude-opus-5-6 · High effort") + " · " + row["folder"].text)
+                Text(verbatim: chatMode(row.chatProfile) + " · " + row["folder"].text)
                     .font(.callout).textSelection(.enabled)
                 if row["reason"].present { Text(verbatim: row["reason"].text).textSelection(.enabled) }
                 if row["state"] == "held" { ChatWarning("Claude may still be running. The folder stays reserved. Review the hold, then retry close.") }

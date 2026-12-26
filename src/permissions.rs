@@ -671,7 +671,7 @@ pub fn begin_actor_request(
                 .to_owned(),
         )
     } else if !context.writer && !role_protocol_action {
-        Some("Read-only Claude roles can request one-time approval for reports or paged context. Verified original-folder roles can request a directory listing. A verified Manager can also select checks during planning and submit conformance during checks.".to_owned())
+        Some("Read-only Claude roles can request one-time approval for reports, direct setup context or paged task context. Verified original-folder roles can request a directory listing. A verified Manager can also select checks during planning and submit conformance during checks.".to_owned())
     } else if let Some(error) = context_error {
         Some(format!("Action denied. {error}"))
     } else if let Some(error) = review_error {
@@ -698,7 +698,9 @@ pub fn begin_actor_request(
         .map(|value| value.policy_fingerprint.clone())
         .unwrap_or_default();
     let mut connection = store.admission_connection()?;
-    let transaction = connection.transaction()?;
+    // Reserve the WAL writer before reading grants. A concurrent status update
+    // would otherwise make the later insert fail with SQLITE_BUSY_SNAPSHOT.
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     // A paused or revoked task must not fall back to a broader saved rule.
     let (family, family_error) = if family.is_some()
         && transaction.query_row(
@@ -1352,9 +1354,11 @@ pub fn consume_actor_response(
     credential: &str,
     credential_context: &PermissionActor,
 ) -> Result<Option<serde_json::Value>> {
-    let now = Utc::now().to_rfc3339();
     let mut connection = store.admission_connection()?;
-    let transaction = connection.transaction()?;
+    // Revalidate and reserve the one-shot response in one write transaction.
+    // Never retry delivery after an uncertain write to the native hook.
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let now = Utc::now().to_rfc3339();
     // An application decision made before the native answer was observed is
     // kept as history but never delivered as a second response.
     if let Some(response) = release_after_native_resolution(&transaction, request_id, &now)? {
@@ -3056,6 +3060,26 @@ fn role_protocol_action(
                 .count()
                 == 1
     };
+    // Qualification uses direct context. A retained runtime recall must
+    // report from memory, including when a pending approval crosses resume.
+    let fixture: Option<bool> = connection.query_row(
+        "SELECT CASE WHEN validation_cell IN ('trip_setup_probe','trip_setup_discovery') THEN 1
+                     WHEN validation_cell='trip_runtime_probe' THEN resume_count=0 END
+         FROM sessions WHERE id=?1",
+        [session_id],
+        |row| row.get(0),
+    )?;
+    if let Some(can_read) = fixture {
+        return Ok(can_read
+            && granted_once("role context)")
+            && is_direct_role_command(
+                provider,
+                tool_name,
+                input,
+                Path::new(executable),
+                "context",
+            ));
+    }
     for (operation, suffix) in [
         ("context_index", "role context --index)"),
         ("context_page", "role context --page:*)"),

@@ -2006,7 +2006,20 @@ pub(crate) fn read_only_restart_decisions(
                     )
                     .is_ok()
                 });
-            recorded_restart_decision(facts, now, continue_allowed, valid_bound)
+            // A replacement team check retains the validation task for history.
+            // Its stopped predecessor has no ordinary task request to retry.
+            let superseded_setup = facts.candidate_state.as_deref() == Some("skipped")
+                && matches!(facts.validation_cell.as_deref(), Some("trip_setup_probe" | "trip_setup_discovery"))
+                && connection.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM attempts a
+                     JOIN trip_setup_operations old ON old.id=a.setup_operation_id AND old.validation_task_id=a.task_id
+                     JOIN trip_project_state p ON p.project_id=old.project_id
+                     WHERE a.id=?1 AND a.task_id=?2 AND old.state='superseded'
+                       AND p.setup_operation_id<>old.id)",
+                    params![facts.attempt_id, facts.task_id],
+                    |r| r.get::<_, bool>(0),
+                )?;
+            recorded_restart_decision(facts, now, continue_allowed, valid_bound, superseded_setup)
         })
         .collect()
 }
@@ -2016,6 +2029,7 @@ fn recorded_restart_decision(
     now: chrono::DateTime<Utc>,
     continue_allowed: bool,
     valid_bound: bool,
+    superseded_setup: bool,
 ) -> Result<DecisionExplanation> {
     let state = facts.candidate_state.as_deref().unwrap_or("missing");
     let result = facts.candidate_result.as_ref();
@@ -2064,7 +2078,7 @@ fn recorded_restart_decision(
         )
     } else if matches!(state, "resumed" | "released_fresh_dispatch" | "cancelled")
         || (state == "skipped"
-            && facts.terminal()
+            && (facts.terminal() || superseded_setup)
             && facts.session_status == "exited"
             && facts.process_group_quiescent
             && !facts.unresolved_recovery)

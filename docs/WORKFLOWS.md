@@ -63,9 +63,17 @@ The **Tasks** menu also includes [Templates and Schedules](#recipes-and-reusable
 The Manager coordinates an Explorer, Plan Reviewer, Implementer, Code
 Reviewer and fresh Final Verifier. One provider can fill multiple roles.
 Each role keeps its own session and authority. A team can mix Codex, Claude
-and Antigravity when the exact CLI, model, effort and workspace have passed
-the required checks. AgentPane never substitutes a provider when a check
-fails or capacity runs out.
+and Antigravity. AgentPane never substitutes a provider when a check fails
+or capacity runs out.
+
+For **Astra 6.3** and **Opus 5.6**, a successful Medium or High test can
+cover both efforts for the same TRIP role in a separate workspace. Review
+the requested effort and any saved results in setup. A per-task change
+still needs approval for that task. Changing effort starts a new session
+when a fresh launch is required. A resume keeps its original settings.
+A different role, model, CLI build, adapter or permission policy needs its
+own check. Single agent has a separate writer check. Chat has no paid
+role qualification.
 
 Review [supported roles and folders](PROVIDER_COMPATIBILITY.md#where-agents-can-work)
 in **AI tools** and prepare the selected team for this project. A role check

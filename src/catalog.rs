@@ -806,22 +806,35 @@ impl Catalog {
 
     #[cfg(test)]
     pub(crate) fn for_tests(provider: Provider, version: &str, profile: &str, scope: &str) -> Self {
+        Self::for_test_scopes(provider, version, profile, [scope.to_owned()])
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test_scopes(
+        provider: Provider,
+        version: &str,
+        profile: &str,
+        scopes: impl IntoIterator<Item = String>,
+    ) -> Self {
         let now = Utc::now();
         let payload = Payload {
             schema: 1,
             sequence: 1,
             issued_at: now - chrono::Duration::minutes(1),
             expires_at: now + chrono::Duration::days(1),
-            entries: vec![Entry {
-                provider,
-                version: version.into(),
-                profile: profile.into(),
-                scope: scope.into(),
-                os: std::env::consts::OS.into(),
-                arch: std::env::consts::ARCH.into(),
-                sha256: "0".repeat(64),
-                helpers: BTreeMap::new(),
-            }],
+            entries: scopes
+                .into_iter()
+                .map(|scope| Entry {
+                    provider,
+                    version: version.into(),
+                    profile: profile.into(),
+                    scope,
+                    os: std::env::consts::OS.into(),
+                    arch: std::env::consts::ARCH.into(),
+                    sha256: "0".repeat(64),
+                    helpers: BTreeMap::new(),
+                })
+                .collect(),
             revoked_versions: vec![],
             revoked_digests: vec![],
         };

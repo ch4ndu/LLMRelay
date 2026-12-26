@@ -231,6 +231,7 @@ pub(crate) fn verify_direct_writer(launch: &SingleAgentLaunch) -> Result<Value> 
                         &launch.cwd,
                         release,
                         command,
+                        super::argument_effort(args)?,
                         LocalCheck::Direct(request),
                     ))
             })

@@ -375,13 +375,24 @@ impl Switch<'_> {
         let create = self.create
             || action == Action::ClearPasses
             || (action == Action::Recover && !target.root.try_exists()?);
-        let source = inspect(home, current, false, writing, deadline)?;
+        // Discovery runs before first setup. An existing operation was handled above.
+        // Only a read-only check may observe an absent, unused source as empty.
+        let before_setup = action == Action::Recover && !current.root.try_exists()?;
+        let source = inspect(home, current, before_setup, writing, deadline)?;
+        ensure!(
+            !before_setup || source.held_reason.is_none(),
+            "The selected folder is missing but still has recovery data."
+        );
         let destination = inspect(home, &target, create, writing, deadline)?;
         self.check_journals(&source.journal)?;
         let folders = inventory::known_folders(&instances, &current.root, deadline)?;
         let selector = selector_identity(&instances)?;
         let token = hash(&serde_json::to_vec(&(
-            "agentpane-switch-v1",
+            if action == Action::Recover {
+                "agentpane-observe-v1"
+            } else {
+                "agentpane-switch-v1"
+            },
             crate::store::CURRENT_SCHEMA_VERSION,
             self.selection,
             self.create,
@@ -398,6 +409,22 @@ impl Switch<'_> {
             &destination.catalog,
             &folders,
         ))?);
+        let preview = Preview {
+            current,
+            target: &target,
+            default: &default,
+            source: &source,
+            destination: &destination,
+            folders,
+        };
+        if action == Action::Recover {
+            // No switch was requested. Keep any inventory warnings without reporting a failed stop.
+            let mut response = self.receipt(preview, &token, None);
+            response["action"] = json!(action);
+            response["actions"]["return"] = available(Some("Preview the retained folder first."));
+            response["actions"]["keep"] = available(Some("Preview a new folder first."));
+            return bounded(response, deadline);
+        }
         let mut outstanding = previous.as_mut().filter(|op| op.phase != Phase::Complete);
         if let Some(op) = outstanding.as_deref_mut() {
             ensure!(
@@ -445,14 +472,6 @@ impl Switch<'_> {
         } else {
             source.held_reason.or(destination.held_reason)
         };
-        let preview = Preview {
-            current,
-            target: &target,
-            default: &default,
-            source: &source,
-            destination: &destination,
-            folders,
-        };
         let mut response = self.receipt(preview, &token, held);
         response["action"] = json!(action);
         let reviewed = if self.create { &source } else { &destination };
@@ -469,9 +488,6 @@ impl Switch<'_> {
         if action == Action::ClearPasses {
             response["actions"]["clear_passes"] = available(held);
             response["actions"]["return"] = available(Some("This action only clears passes."));
-        } else if action == Action::Recover {
-            response["actions"]["return"] = available(Some("Preview the retained folder first."));
-            response["actions"]["keep"] = available(Some("Preview a new folder first."));
         }
         if let Some(op) = outstanding {
             response["recovery"] = op.recovery();

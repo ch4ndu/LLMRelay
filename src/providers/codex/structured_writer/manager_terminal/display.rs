@@ -4,6 +4,9 @@ use super::*;
 // resumes a provider session, reads account data or enumerates local history.
 pub(super) fn reply(method: &str, params: &Value, launch: &Value, init: &Value) -> Option<Value> {
     let thread = &launch["thread"];
+    let effort = launch["reasoningEffort"]
+        .as_str()
+        .filter(|s| matches!(*s, "medium" | "high"))?;
     let id = thread["id"].as_str().filter(|id| !id.is_empty())?;
     let bound = params["threadId"] == id;
     if !params["threadId"].is_null() && !bound {
@@ -23,7 +26,7 @@ pub(super) fn reply(method: &str, params: &Value, launch: &Value, init: &Value) 
             json!({"isGovCloud": false, "shouldWarn": false})
         }
         "config/read" => json!({
-            "config": {"model": MODEL, "model_reasoning_effort": "high",
+            "config": {"model": MODEL, "model_reasoning_effort": effort,
                 "approval_policy": "never", "sandbox_mode": "read-only"},
             "origins": {}
         }),
@@ -36,13 +39,13 @@ pub(super) fn reply(method: &str, params: &Value, launch: &Value, init: &Value) 
         "model/list" => json!({"data": [{
             "id": MODEL, "model": MODEL, "displayName": MODEL, "description": "Manager",
             "hidden": false, "isDefault": true, "supportsPersonality": false,
-            "inputModalities": ["text"], "defaultReasoningEffort": "high",
-            "supportedReasoningEfforts": [{"reasoningEffort": "high", "description": "High"}]
+            "inputModalities": ["text"], "defaultReasoningEffort": effort,
+            "supportedReasoningEfforts": [{"reasoningEffort": effort, "description": if effort == "high" {"High"} else {"Medium"}}]
         }], "nextCursor": null}),
         "collaborationMode/list" | "hooks/list" | "skills/list" | "plugin/installed" => {
             json!({"data": [], "nextCursor": null})
         }
-        "thread/read" if bound => json!({"thread": visible_thread(thread)}),
+        "thread/read" if bound => json!({"thread": visible_thread(thread, effort)}),
         "thread/resume" if bound => {
             // Only the TUI's metadata-only resume request is valid. Reject all
             // overrides, including a path, history, policy or tool selection.
@@ -54,8 +57,8 @@ pub(super) fn reply(method: &str, params: &Value, launch: &Value, init: &Value) 
                 return None;
             }
             json!({
-                "thread": visible_thread(thread), "model": MODEL, "modelProvider": "openai",
-                "cwd": launch["cwd"], "reasoningEffort": "high", "instructionSources": [],
+                "thread": visible_thread(thread, effort), "model": MODEL, "modelProvider": "openai",
+                "cwd": launch["cwd"], "reasoningEffort": effort, "instructionSources": [],
                 "approvalPolicy": "never", "approvalsReviewer": "user",
                 "sandbox": {"type": "readOnly", "networkAccess": launch["sandbox"]["networkAccess"]}
             })
@@ -74,11 +77,11 @@ fn empty_page() -> Value {
     json!({"data": [], "nextCursor": null, "backwardsCursor": null})
 }
 
-fn visible_thread(thread: &Value) -> Value {
+fn visible_thread(thread: &Value, effort: &str) -> Value {
     json!({
         "id": thread["id"], "sessionId": thread["sessionId"], "cwd": thread["cwd"],
         "ephemeral": false, "historyMode": "paginated", "modelProvider": "openai",
-        "model": MODEL, "reasoningEffort": "high", "source": "cli",
+        "model": MODEL, "reasoningEffort": effort, "source": "cli",
         "createdAt": thread["createdAt"], "updatedAt": thread["updatedAt"],
         "recencyAt": thread["recencyAt"], "cliVersion": thread["cliVersion"],
         "canAcceptDirectInput": true, "preview": "", "status": {"type": "idle"}, "turns": []
@@ -93,7 +96,7 @@ mod tests {
     fn manager_metadata_is_scoped_and_never_changes_the_provider() {
         let launch = json!({
             "thread": {"id": "manager", "path": "private", "turns": ["private"], "preview": "private"},
-            "instructionSources": ["private"], "config": {"extra": "private"}
+            "reasoningEffort": "medium", "instructionSources": ["private"], "config": {"extra": "private"}
         });
         let display = |method: &str, params: &Value| reply(method, params, &launch, &Value::Null);
         let bound = json!({"threadId": "manager", "excludeTurns": true});
@@ -109,6 +112,18 @@ mod tests {
             let result = display(method, &bound).expect("bound metadata");
             assert!(!result.to_string().contains("private"));
         }
+        assert_eq!(
+            display("thread/resume", &bound).unwrap()["reasoningEffort"],
+            "medium"
+        );
+        assert_eq!(
+            display("config/read", &json!({})).unwrap()["config"]["model_reasoning_effort"],
+            "medium"
+        );
+        assert_eq!(
+            display("model/list", &json!({})).unwrap()["data"][0]["defaultReasoningEffort"],
+            "medium"
+        );
         for field in [
             "path",
             "history",

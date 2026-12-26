@@ -17,7 +17,8 @@ spec.loader.exec_module(publisher)
 
 class Publication(unittest.TestCase):
     def test_claude_writer_evidence_requires_the_version_specific_model(self):
-        for build, model in (("351", "5-5"), ("352", "5-5"), ("354", "5-6"), ("356", "5-6")):
+        for build, model in (("351", "5-5"), ("352", "5-5"), ("354", "5-6"),
+                             ("356", "5-6"), ("358", "5-6")):
             version = f"2.1.{build} (Claude Code)"
             evidence = dict(kind="single_agent_writer_candidate_evidence", provider="claude",
                             requested_model=f"claude-opus-{model}", requested_effort="high",
@@ -67,12 +68,12 @@ class Publication(unittest.TestCase):
 
     def test_claude_writer_checks_opus_56_trust_and_disposition(self):
         inspect = publisher.claude_writer.inspect
-        for build, other in (("354", "356"), ("356", "354")):
+        for build, other in (("354", "356"), ("356", "358"), ("358", "356")):
             version = f"2.1.{build} (Claude Code)"
             cwd = "/fixture/worktree"
             pin = dict(canonical_path="/fixture/claude", sha256="a" * 64)
             trust = dict(ready=True, exact_version=version, cwd=cwd)
-            if build == "356":
+            if build != "354":
                 trust.update(pin)
             policy = "b" * 64
             first, resume = self.writer_turns(version, cwd, pin, policy)

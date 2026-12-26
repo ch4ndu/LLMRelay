@@ -80,14 +80,32 @@ extension J {
         return (Self.chatMiB...1024 * Self.chatMiB).contains(per) && (per...8192 * Self.chatMiB).contains(total)
     }
 
+    static let originalChatProfile: J = ["model": "claude-opus-5-6", "effort": "high"]
+
+    var chatProfile: J { fields["profile"] ?? Self.originalChatProfile }
+    var chatProfiles: [J] { fields["profiles"] == nil ? [Self.originalChatProfile] : self["profiles"].items }
+    var chatModelLabel: String {
+        let name = self["model"] == "claude-opus-5-6" ? "Opus 5.6" : "Opus 5.5"
+        return name + " · " + self["effort"].text.capitalized
+    }
+    private var validChatProfile: Bool {
+        fields.count == 2 && ((self["model"] == "claude-opus-5-6" && self["effort"].oneOf("medium", "high")) ||
+            (self["model"] == "claude-opus-5-5" && self["effort"] == "high"))
+    }
+
     var validChatProjection: Bool {
-        guard fields.count == 12, self["available"].chatBoolean, self["reason"].isString, self["full"].chatBoolean,
+        let selectable = fields["profiles"] != nil
+        let choices = chatProfiles
+        guard fields.count == (selectable ? 13 : 12), choices.contains(Self.originalChatProfile),
+              choices.allSatisfy(\.validChatProfile), Set(choices.map(\.chatModelLabel)).count == choices.count,
+              self["available"].chatBoolean, self["reason"].isString, self["full"].chatBoolean,
               self["provider"] == "claude", self["model"] == "claude-opus-5-6", self["effort"] == "high",
               chatLimitsValid, self["version"].chatCount, self["used_bytes"].chatCount,
               case .array(let rows) = self["rows"] else { return false }
         var seen = Set<String>()
         return rows.allSatisfy { row in
-            row.fields.count == 16 && row["id"].chatIdentifier && seen.insert(row.id).inserted && row["epoch"].chatIdentifier &&
+            row.fields.count == (selectable ? 17 : 16) && (row.fields["profile"] != nil) == selectable &&
+                row.chatProfile.validChatProfile && row["id"].chatIdentifier && seen.insert(row.id).inserted && row["epoch"].chatIdentifier &&
                 row["title"].present && row["folder"].chatPath && row.fields["project_id"] != nil &&
                 (row["project_id"].isNull || row["project_id"].chatIdentifier) &&
                 (row["version"].number ?? 0) > 0 && row["reason"].isString &&
@@ -113,7 +131,8 @@ extension J {
               self["expected_version"].number != Int64.max else { return false }
         switch self["kind"].text {
         case "open":
-            return fields.count == 9 && validChatLocation && self["text_only"] == true &&
+            return fields.count == (fields["profile"] == nil ? 9 : 10) && chatProfile.validChatProfile &&
+                validChatLocation && self["text_only"] == true &&
                 self["title"].validChatTitle && self["allow_limited"] == true
         case "close", "pause", "resume", "delete_recording":
             return fields.count == 5 && self["chat_id"].chatIdentifier && self["epoch"].chatIdentifier
@@ -216,7 +235,8 @@ extension DesktopRequest {
                           project[$0].text.utf8.elementsEqual(review[$0].text.utf8)
                       }) else { return nil }
             }
-            pins += [chat.chatLimitRequest, chat["full"], chat["provider"], chat["model"], chat["effort"]]
+            guard chat.chatProfiles.contains(body.chatProfile) else { return nil }
+            pins += [chat.chatLimitRequest, chat["full"], chat["provider"], body.chatProfile]
         case "limits":
             guard chat["version"] == version else { return nil }
             pins.append(chat.chatLimitRequest)
@@ -231,7 +251,7 @@ extension DesktopRequest {
             case "delete_recording": guard row["state"] == "closed" else { return nil }
             default: return nil
             }
-            pins += [row["title"], row["project_id"], row["folder"], row["state"], row["paused"], row["limited"]]
+            pins += [row["title"], row["project_id"], row["folder"], row["state"], row["paused"], row["limited"], row.chatProfile]
             if kind == "delete_recording" { pins += [row["used_bytes"], row["dropped_bytes"], row["gaps"]] }
         }
         return pins
@@ -241,7 +261,8 @@ extension DesktopRequest {
         guard let body, body.validChatCommand, result.matches(body, "operation_id") else { return false }
         if kind == "open" {
             return result["entity_kind"] == "chat" && result["entity_id"].chatIdentifier &&
-                result["version"] == 1 && result["state"] == "opening"
+                result["version"] == 1 && result["state"] == "opening" &&
+                (body.fields["profile"] == nil || result["detail"]["profile"] == body.chatProfile)
         }
         guard result["version"].follows(body["expected_version"]) else { return false }
         if kind == "limits" {
@@ -269,6 +290,7 @@ extension DesktopRequest {
         guard (row["version"].number ?? -1) >= version else { return nil }
         if kind == "open" {
             guard chatReview(in: before) != nil, before["chat"].row("rows", row.id).isNull, row.matches(body, "project_id", "title"),
+                  row.chatProfile == body.chatProfile,
                   !row["keyboard_available"].flag || body["text_only"].flag,
                   !row["limited"].flag || body["allow_limited"].flag else { return nil }
             let location = body["path"].isNull ? body["project_review"]["repository_path"] : body["path"]

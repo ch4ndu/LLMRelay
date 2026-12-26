@@ -21,7 +21,10 @@ pub(crate) const WRITER_VERSION_347: &str = "2.1.347 (Claude Code)";
 pub(crate) const WRITER_VERSION_351: &str = "2.1.351 (Claude Code)";
 pub(crate) const WRITER_VERSION_354: &str = "2.1.354 (Claude Code)";
 pub(crate) const WRITER_VERSION_356: &str = "2.1.356 (Claude Code)";
-pub(super) const OPUS_56: &str = "claude-opus-5-6";
+pub(crate) const WRITER_VERSION_358: &str = "2.1.358 (Claude Code)";
+pub(crate) const OPUS_56_VERSIONS: [&str; 3] =
+    [WRITER_VERSION_354, WRITER_VERSION_356, WRITER_VERSION_358];
+pub(crate) const OPUS_56: &str = "claude-opus-5-6";
 
 pub(crate) fn check_local_compatibility(
     installation: &super::ProviderInstallation,
@@ -89,7 +92,7 @@ pub(crate) const CURRENT_SINGLE_AGENT_MODEL: &str = "claude-opus-5-5";
 pub(crate) const CURRENT_SINGLE_AGENT_EFFORT: &str = "high";
 
 pub(super) fn supports_opus_56(version: &str) -> bool {
-    matches!(version, WRITER_VERSION_354 | WRITER_VERSION_356)
+    OPUS_56_VERSIONS.contains(&version)
 }
 
 pub(super) fn require_selection(
@@ -104,19 +107,36 @@ pub(super) fn require_selection(
         && isolated
         && cfg!(all(target_os = "macos", target_arch = "aarch64"));
     if model == OPUS_56 && !opus_56_available {
-        bail!("{OPUS_56} requires Claude Code 2.1.354 or 2.1.356 with the 2.1.351 profile on Apple silicon macOS.")
+        let versions = OPUS_56_VERSIONS.map(|v| v.trim_end_matches(" (Claude Code)"));
+        bail!("{OPUS_56} requires a supported Claude Code version ({}) with the 2.1.351 profile in a separate workspace on Apple silicon macOS. Detected {installed}.", versions.join(", "))
     }
     if opus_56_available && model != CURRENT_SINGLE_AGENT_MODEL {
-        if model != OPUS_56 {
-            bail!("Choose {OPUS_56} with High effort.")
-        }
-        if effort != CURRENT_SINGLE_AGENT_EFFORT {
-            bail!("Choose High effort for {OPUS_56}.")
+        if !super::shared_effort(Provider::Claude, model, effort) {
+            bail!("Choose {OPUS_56} with Medium or High effort.")
         }
     } else if isolated
         && (model != CURRENT_SINGLE_AGENT_MODEL || effort != CURRENT_SINGLE_AGENT_EFFORT)
     {
         bail!("{installed} requires {CURRENT_SINGLE_AGENT_MODEL} with high effort")
+    }
+    Ok(())
+}
+
+// Native hook metadata is optional. When present, it describes this
+// invocation, regardless of the effort used to qualify its profile.
+pub(crate) fn require_hook_selection(
+    model: &str,
+    effort: &str,
+    payload: &serde_json::Value,
+) -> Result<()> {
+    let changed_model = payload
+        .get("model")
+        .is_some_and(|reported| reported != model);
+    let changed_effort = payload
+        .get("effort")
+        .is_some_and(|reported| reported.get("level").unwrap_or(reported) != effort);
+    if changed_model || changed_effort {
+        bail!("Claude Code reported a different model or effort for this session. Check the selected profile.")
     }
     Ok(())
 }
@@ -1906,6 +1926,23 @@ mod tests {
     }
 
     #[test]
+    fn hook_reports_must_match_the_requested_effort() {
+        use serde_json::json;
+        let check = |report| require_hook_selection(OPUS_56, "medium", &report);
+        assert!(check(json!({})).is_ok());
+        assert!(check(json!({"model":OPUS_56,"effort":"medium"})).is_ok());
+        assert!(check(json!({"effort":{"level":"medium"}})).is_ok());
+        for report in [
+            json!({"model":CURRENT_SINGLE_AGENT_MODEL}),
+            json!({"effort":"high"}),
+            json!({"effort":{"level":"high"}}),
+            json!({"effort":{}}),
+        ] {
+            assert!(check(report).is_err());
+        }
+    }
+
+    #[test]
     fn isolated_manager_guidance_requires_the_exact_retained_binding() {
         for version in [WRITER_VERSION_347, WRITER_VERSION_351] {
             assert_isolated_manager_guidance(version);
@@ -1981,8 +2018,9 @@ mod tests {
             check_isolated_trip_launches(version, CURRENT_SINGLE_AGENT_MODEL)?;
         }
         if cfg!(target_arch = "aarch64") {
-            check_isolated_trip_launches(WRITER_VERSION_354, OPUS_56)?;
-            check_isolated_trip_launches(WRITER_VERSION_356, OPUS_56)?;
+            for version in OPUS_56_VERSIONS {
+                check_isolated_trip_launches(version, OPUS_56)?;
+            }
         }
         Ok(())
     }
@@ -2065,6 +2103,32 @@ mod tests {
                 );
             }
             require_current_native_policy(&identity)?;
+            if model == OPUS_56 {
+                let medium = prepare(&project, role, model, "medium", None)?;
+                let selected = super::super::capability_identity(&medium.config)?;
+                require_current_native_policy(&selected)?;
+                assert_eq!(selected.effective_argv[3], "medium");
+                assert_eq!(
+                    super::super::capability_key(&launch.config)?,
+                    super::super::capability_key(&medium.config)?
+                );
+                assert_eq!(
+                    serde_json::to_value(&selected)?,
+                    serde_json::to_value(
+                        super::super::at_role_effort(&identity, "medium").unwrap()
+                    )?
+                );
+                let mut changed = selected.clone();
+                changed.security_policy["checkout_scope"] =
+                    serde_json::json!({"mode":"main_checkout"});
+                assert!(super::super::at_role_effort(&changed, "high").is_none());
+                changed = selected;
+                changed.effective_argv[3] = "high".into();
+                assert!(super::super::at_role_effort(&changed, "high").is_none());
+                assert!(require_current_native_policy(&changed).is_err());
+            } else {
+                assert!(prepare(&project, role, model, "medium", None).is_err());
+            }
             let probe = prepare(&fixture, role, model, "high", None)?;
             let probe_identity = super::super::capability_identity(&probe.config)?;
             require_current_native_policy(&probe_identity)?;
@@ -2503,8 +2567,18 @@ mod tests {
         let main_scope = serde_json::json!({"workspace_mode":"main_checkout"});
         request.model = OPUS_56;
         assert!(guard(WRITER_VERSION_351, WRITER_VERSION_351, &request).is_err());
-        assert!(guard("2.1.355 (Claude Code)", WRITER_VERSION_351, &request).is_err());
-        for version in [WRITER_VERSION_354, WRITER_VERSION_356] {
+        for version in [
+            "2.1.355 (Claude Code)",
+            "2.1.357 (Claude Code)",
+            "2.1.358-beta (Claude Code)",
+            "2.1.359 (Claude Code)",
+        ] {
+            assert!(
+                guard(version, WRITER_VERSION_351, &request).is_err(),
+                "{version}"
+            );
+        }
+        for version in OPUS_56_VERSIONS {
             assert!(guard(version, WRITER_VERSION_347, &request).is_err());
             if !cfg!(all(target_os = "macos", target_arch = "aarch64")) {
                 assert!(guard(version, WRITER_VERSION_351, &request).is_err());

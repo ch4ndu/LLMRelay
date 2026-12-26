@@ -30,14 +30,14 @@ pub(crate) fn verify_runtime(
     let retained = role != RoleKind::FinalReviewer;
     // Recovery anchors identify the wrapper. The bridge sends hooks and its own
     // identity survives a resume in the previous epoch's execution boundary.
-    let (native, exited, initial, boundary, current, prior): (String, bool, i64, Option<i64>, String, Option<String>) =
+    let (native, exited, initial, boundary, current, prior, effort): (String, bool, i64, Option<i64>, String, Option<String>,String) =
         db.query_row(
             "SELECT s.native_session_id,s.status='exited',s.initial_hook_event_boundary_rowid,
                     r.hook_event_boundary_rowid,s.process_identity_json,
                     (SELECT min(b.process_identity_json) FROM workflow_execution_boundaries b
                      WHERE b.session_id=s.id AND b.role_generation_id=s.role_generation_id
                        AND b.transcript_epoch=r.prior_transcript_epoch AND b.kind='started'
-                     HAVING count(*)=1)
+                     HAVING count(*)=1),json_extract(s.launch_config_json,'$.effort')
              FROM sessions s LEFT JOIN resume_invocations r ON r.session_id=s.id AND r.resume_ordinal=1
              WHERE s.id=?1 AND s.role_generation_id=?2 AND s.provider='codex'
                AND s.validation_cell='trip_runtime_probe' AND s.status IN ('running','exited')
@@ -45,19 +45,22 @@ pub(crate) fn verify_runtime(
                AND json_extract(s.capability_identity_json,'$.executable_version')=?3
                AND json_extract(s.launch_config_json,'$.security_policy.transport')=?4
                AND json_extract(s.launch_config_json,'$.role')=?5 AND s.resume_count=?6
+               AND json_extract(s.launch_config_json,'$.effort') IN ('medium','high')
+               AND json_extract(s.capability_identity_json,'$.effort')=json_extract(s.launch_config_json,'$.effort')
                AND ((?6=0 AND r.id IS NULL) OR (?6=1 AND r.state IN ('running','exited')
                   AND r.capability_key=s.capability_key AND r.capability_identity_json=s.capability_identity_json
                   AND json_extract(r.launch_config_json,'$.provider')='codex'
                   AND json_extract(r.launch_config_json,'$.executable_version')=?3
                   AND json_extract(r.launch_config_json,'$.security_policy.transport')=?4
                   AND json_extract(r.launch_config_json,'$.role')=?5
+                  AND json_extract(r.launch_config_json,'$.effort')=json_extract(s.launch_config_json,'$.effort')
                   AND r.transcript_epoch=s.transcript_epoch AND r.prior_transcript_epoch!=s.transcript_epoch
                   AND r.process_identity_json=s.process_identity_json
                   AND json_extract(r.prior_exit_json,'$.process_group_quiescent')=1
                   AND r.hook_event_boundary_rowid>s.initial_hook_event_boundary_rowid
                   AND r.prior_recovery_anchor_json IS NOT NULL))",
             params![session,generation,version,TRANSPORT,role.to_string(),retained],
-            |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?)),
+            |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?)),
         ).context("Codex verification lacks the bound worker invocation")?;
     let current: ProcessIdentity = serde_json::from_str(&current)?;
     let prior: Option<ProcessIdentity> = prior.as_deref().map(serde_json::from_str).transpose()?;
@@ -106,7 +109,7 @@ pub(crate) fn verify_runtime(
                 && event["session_id"] == native
                 && event["cwd"] == cwd
                 && event["model"] == MODEL
-                && event["effort"] == "high",
+                && event["effort"] == effort,
             "Codex verification event differs from its reserved session"
         );
         events.push(event);
@@ -314,11 +317,11 @@ mod tests {
             json!({"pid":pid,"process_group_id":pid,"native_start_marker":"start","observed_started_at":"now"}).to_string()
         };
         let version = "codex-cli 0.177.4";
-        let launch = json!({"provider":"codex","executable_version":version,"security_policy":{"transport":TRANSPORT},"role":"explorer"});
+        let launch = json!({"provider":"codex","executable_version":version,"effort":"medium","security_policy":{"transport":TRANSPORT},"role":"explorer"});
         db.execute(
             "CREATE TABLE sessions AS SELECT 's' id,'g' role_generation_id,'codex' provider,
             'trip_runtime_probe' validation_cell, ?1 executable_version,?2 launch_config_json,
-            'first-key' capability_key, json_object('executable_version',?1) capability_identity_json,
+            'first-key' capability_key, json_object('executable_version',?1,'effort','medium') capability_identity_json,
             'native' native_session_id,'running' status,0 initial_hook_event_boundary_rowid,
             1 resume_count,'second' transcript_epoch,?3 process_identity_json",
             params![version, launch.to_string(), process(42)],
@@ -340,7 +343,7 @@ mod tests {
             let event = |name: &str, tool: &str, input: Value| -> Result<()> {
                 let payload = json!({"hook_event_name":name,"transport":TRANSPORT,"session_id":"native",
                     "turn_id":if name=="SessionStart" {String::new()} else {pid.to_string()},
-                    "model":MODEL,"effort":"high","cwd":cwd,"tool_name":tool,"tool_use_id":tool,
+                    "model":MODEL,"effort":"medium","cwd":cwd,"tool_name":tool,"tool_use_id":tool,
                     "tool_input":input,"exit_code":0,"success":true,"status":"completed"});
                 db.execute(
                     "INSERT INTO hook_events VALUES('s','g','codex','native',

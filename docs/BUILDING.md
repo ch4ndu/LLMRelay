@@ -269,13 +269,14 @@ Run `python3 scripts/claude_writer.py --version 2.1.356 --preflight` to check
 the exact installed Claude Code version, cmux connection, host build and
 test tools. This accepts any stable X.Y.Z version and makes no model call.
 It does not test sign-in or authorize a writer. Trust, paid and offline diagnostic modes accept
-2.1.346, 2.1.347, 2.1.351, 2.1.352, 2.1.354 and 2.1.356. The default is 2.1.346. Specify the exact version for every step, including offline checks.
+2.1.346, 2.1.347, 2.1.351, 2.1.352, 2.1.354, 2.1.356 and 2.1.358. The default is 2.1.346. Specify the exact version for every step, including offline checks.
 If cmux puts a launcher first in PATH, pass `--candidate ~/.local/bin/claude`
 for preflight, trust and paid runs. Both turns must use the same executable.
 
-The examples use 2.1.356. For 2.1.354, use `--version 2.1.354` consistently,
-including when checking saved evidence. On Apple Silicon, both versions
-request `claude-opus-5-6` at High with the 2.1.351 policy. The diagnostic
+The examples use 2.1.356. Substitute the installed version consistently,
+including when checking saved evidence. On Apple Silicon, the diagnostic
+for 2.1.354, 2.1.356 and 2.1.358 requests `claude-opus-5-6` at High with the
+2.1.351 policy. AgentPane also offers Medium for this model. The diagnostic
 queues its disposable task through the current probe command,
 replaces the task instructions for the writer test and
 leaves the admission pending. Earlier versions use Opus 5.5 and can stop

@@ -42,6 +42,92 @@ fn chat_text_requires_the_verified_version_for_each_executable() {
 }
 
 #[test]
+fn chat_selection_is_reviewed_and_survives_history_without_relabeling_older_chats() -> Result<()> {
+    let store = Store::open(Path::new(":memory:"))?;
+    let db = store.lock()?;
+    let mut open = json!({"kind":"open","operation_id":uuid::Uuid::new_v4(),"expected_version":1,
+        "title":"Personal","path":null,"project_id":null,"project_review":null,"allow_limited":true,"text_only":true});
+    let Command::Open { profile, .. } = serde_json::from_value(open.clone())? else {
+        unreachable!()
+    };
+    assert_eq!(profile, Profile::default());
+    insert_chat(&db, "old", "/old")?;
+    for (i, selected) in Profile::choices().iter().enumerate() {
+        open["profile"] = json!(selected);
+        assert!(super::valid_command(&open));
+        let id = format!("chat-{i}");
+        let folder = format!("/{id}");
+        insert_chat(&db, &id, &folder)?;
+        db.execute("INSERT INTO operation_receipts VALUES(?1,'desktop_chat','chat_command','hash',?2,'now')",
+            params![id, json!({"entity_id":id,"state":"opening","entity_kind":"chat",
+                "detail":{"profile":selected}}).to_string()])?;
+    }
+    db.execute("UPDATE chats SET state='closed'", [])?;
+    let view = store::projection(&db, Some(Ok(())))?;
+    assert_eq!(view["profiles"], json!(Profile::choices()));
+    let rows = view["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 4);
+    for (i, selected) in Profile::choices().iter().enumerate() {
+        assert_eq!(rows[2 - i]["profile"], json!(selected));
+    }
+    assert_eq!(rows[3]["profile"], json!(Profile::default()));
+    for unsupported in [
+        Value::Null,
+        json!({"model":"claude-opus-5-5","effort":"medium"}),
+        json!({"model":"claude-opus-5-6","effort":"low"}),
+        json!({"model":"other","effort":"high"}),
+        json!({"model":"claude-opus-5-6","effort":"high","tools":true}),
+    ] {
+        open["profile"] = unsupported;
+        assert!(!super::valid_command(&open));
+    }
+    Ok(())
+}
+
+#[test]
+fn chat_stream_requires_the_reviewed_model_and_rejects_a_conflicting_effort() -> Result<()> {
+    let sid = uuid::Uuid::new_v4();
+    let start = |profile: Profile| -> Result<Conversation> {
+        let (mut stream, request) = Conversation::new(sid, profile);
+        let init: Value = serde_json::from_str(&request)?;
+        let bound = json!({"type":"system","subtype":"ui_invalidate","session_id":sid});
+        let control = json!({"type":"control_response","response":{"request_id":init["request_id"],"subtype":"success"}});
+        stream.receive(format!("{bound}\n{control}\n").as_bytes())?;
+        let (_reader, writer) = test_pipe()?;
+        let _pending = stream.begin(&STANDARD.encode("hello"))?;
+        stream.commit(&writer)?;
+        Ok(stream)
+    };
+    for selected in Profile::choices() {
+        let init = json!({"type":"system","subtype":"init","session_id":sid,"model":selected.model,
+            "effort":{"level":selected.effort},"tools":[],"mcp_servers":[]});
+        let reply = json!({"type":"assistant","session_id":sid,"message":{"role":"assistant","model":selected.model,
+            "effort":selected.effort,"content":[{"type":"text","text":"hello"}]}});
+        let mut stream = start(selected.clone())?;
+        stream.receive(format!("{init}\n{reply}\n").as_bytes())?;
+        assert!(!stream.stopped());
+        let other = if selected.effort == "medium" {
+            "high"
+        } else {
+            "medium"
+        };
+        let mut wrong = init.clone();
+        wrong["effort"] = other.into();
+        assert!(start(selected.clone())?
+            .receive(format!("{wrong}\n").as_bytes())
+            .is_err());
+        for (field, value) in [("effort", other), ("model", "other")] {
+            let mut wrong = reply.clone();
+            wrong["message"][field] = value.into();
+            assert!(start(selected.clone())?
+                .receive(format!("{init}\n{wrong}\n").as_bytes())
+                .is_err());
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn chat_open_requires_the_review_and_text_consent_in_the_journal() {
     let mut body = json!({"kind":"open","operation_id":uuid::Uuid::new_v4(),"expected_version":1,
         "title":"Personal","path":null,"project_id":null,"allow_limited":true});
@@ -402,7 +488,7 @@ fn chat_text_send_survives_resize_but_never_replays_an_unconfirmed_turn() -> Res
     use std::io::Read as _;
 
     let sid = uuid::Uuid::new_v4();
-    let (mut stream, request) = Conversation::new(sid);
+    let (mut stream, request) = Conversation::new(sid, Default::default());
     let init: Value = serde_json::from_str(&request)?;
     assert_eq!(init["type"], "control_request");
     assert_eq!(init["request"], json!({"subtype":"initialize"}));
@@ -574,11 +660,11 @@ fn chat_text_rejects_unbound_frames_tools_and_invalid_messages() -> Result<()> {
         "{}\n",
         json!({"type":"system","subtype":"ui_invalidate","session_id":sid})
     );
-    let (mut wrong, _) = Conversation::new(sid);
+    let (mut wrong, _) = Conversation::new(sid, Default::default());
     assert!(wrong.receive(bound.as_bytes())?.is_none());
     assert!(wrong.receive(b"{\"type\":\"control_response\",\"response\":{\"request_id\":\"other\",\"subtype\":\"success\"}}\n").is_err());
     assert!(wrong.stopped());
-    let (mut malformed, _) = Conversation::new(sid);
+    let (mut malformed, _) = Conversation::new(sid, Default::default());
     assert!(malformed.receive(b"{")?.is_none());
     assert!(malformed.receive(b"\n").is_err());
     assert!(malformed.stopped());
@@ -592,7 +678,7 @@ fn chat_text_rejects_unbound_frames_tools_and_invalid_messages() -> Result<()> {
         json!({"type":"result","session_id":sid,"subtype":"success","is_error":false}),
         json!({"type":"auth_status","session_id":"other"}),
     ] {
-        let (mut stream, request) = Conversation::new(sid);
+        let (mut stream, request) = Conversation::new(sid, Default::default());
         let init: Value = serde_json::from_str(&request)?;
         let control = json!({"type":"control_response","response":{"request_id":init["request_id"],"subtype":"success"}});
         assert_eq!(

@@ -32,6 +32,10 @@ struct ServiceStatus: Decodable, Equatable {
     }
 
     var online: Bool { observed != .offline }
+    var offlineWithoutStartRequest: Bool {
+        observed == .offline && !desired_running && incarnation == nil && startup_state != .starting &&
+            !pending_installation && login_pending == nil && !login_enabled
+    }
     var needsUpdate: Bool {
         guard installed, let bundledSHA256, let installed_executable_sha256 else { return false }
         return bundledSHA256 != installed_executable_sha256
@@ -118,7 +122,7 @@ struct InstallationFailure: LocalizedError {
             detail = "An unfinished recovery record has no confirmed owner. Open Recovery steps to check this folder offline or start fresh in another folder."
         } else if incompatibleVersion != nil {
             title = "This version can’t open your saved data"
-            detail = "Open Recovery steps and choose Start fresh to use a new folder. Keep the old folder to review its data with a compatible app. Nothing is migrated or resent."
+            detail = "Open Recovery steps and choose Start fresh. If AgentPane can’t verify the old service stopped, you can open a separate window. Your old data stays in its folder."
         } else {
             title = "Couldn’t install the service"
             detail = "Check the diagnostics folder, refresh status and try again. Your project folders stay in place."

@@ -174,6 +174,15 @@ func teamPreparationStep(_ scope: PreparationScope) -> PreparationStep {
 }
 
 extension J {
+    // A compatibility check can stop the bridge before the provider starts.
+    // In that case no native conversation exists to resume. Offer a reviewed
+    // replacement only after the host has confirmed that the old process exited.
+    var needsFreshSetupCheck: Bool {
+        self["status"] == "launch_failed" || self["resume_count"] == 1 ||
+            !self["launch_error"].text.isEmpty ||
+            (self["status"] == "exited" && self["has_native_session"] == false)
+    }
+
     func hasSavedVerifier(_ row: J) -> Bool {
         guard self["state"] == "probing", row["role"] == "final_verifier", row["provider"] == "agy",
               row["validation_cell"] == "trip_setup_probe", row["resume_count"] == 0,
@@ -217,6 +226,12 @@ private struct TeamPreparation {
         }
         if !saved.isEmpty {
             lines.append("Saved results to verify · " + saved.map(\.roleTitle).joined(separator: ", "))
+            for role in saved {
+                let tested = setup.receipt(role)["tested_effort"].text
+                if let requested = scope.roles[role]?.effort, !tested.isEmpty, tested != requested {
+                    lines.append(role.roleTitle + " · Tested at " + tested.capitalized + " · Will run at " + requested.capitalized)
+                }
+            }
             lines.append("If a saved result is out of date, you’ll review that role before it uses credits.")
         }
         lines.append("You’ll review project tests, task access and saving the team separately." + scope.checkNotice)
@@ -389,7 +404,7 @@ private struct TeamPreparation {
             guard setup["proposal"].isNull else { return recovery("Another team proposal is already in progress.") }
             if scope.paidTests && setup.receipt("manager").isNull {
                 if let prior = sessions.last(where: { $0["attempt_id"] == setup["discovery_attempt_id"] && $0["role"] == "manager" }),
-                   prior["status"] == "launch_failed" || prior["resume_count"] == 1 || !prior["launch_error"].text.isEmpty {
+                   prior.needsFreshSetupCheck {
                     return restart(manager, hold: true)
                 }
                 return check("manager", discovery: true)
@@ -437,7 +452,10 @@ private struct TeamPreparation {
             else { return .blocked("The saved checks changed. Refresh and review Project setup.") }
             return revise(proposal)
         }
-        if setup["state"] == "draft" && !scope.paidTests {
+        // A complete set of saved results can be revalidated without new
+        // provider calls. A stale result still requires separate approval.
+        if setup["state"] == "draft" && !scope.paidTests &&
+            setupRoles.contains(where: { setup.receipt($0).isNull }) {
             return localCheck()
         }
         if setup["state"] == "preflight_complete", setup.fields["probe_attempt_id"] == .null,
@@ -510,8 +528,7 @@ private struct TeamPreparation {
         if setup["state"] == "probing" && attempt.present && !missing.isEmpty {
             let failed = sessions.filter {
                 $0["attempt_id"] == attempt && missing.contains($0["role"].text) &&
-                    ($0["role"] == "final_verifier" || $0["resume_count"] == 1 ||
-                        $0["status"] == "launch_failed" || !$0["launch_error"].text.isEmpty)
+                    ($0["role"] == "final_verifier" || $0.needsFreshSetupCheck)
             }
             if !failed.isEmpty {
                 guard failed.allSatisfy({ session in

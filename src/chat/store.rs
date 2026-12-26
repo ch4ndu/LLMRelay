@@ -1,4 +1,4 @@
-use super::protocol::{Command, Limits, Target};
+use super::protocol::{Command, Limits, Profile, Target};
 use super::{protection, recording, sessions, Refused};
 use crate::{domain::OperationResult, operations::Application};
 use anyhow::{ensure, Context, Result};
@@ -31,12 +31,31 @@ pub(crate) fn projection(db: &Connection, access: Option<Result<()>>) -> Result<
     let mut reason = "Chat history is available only in the paired desktop app.".to_owned();
     if let Some(access) = access {
         full = recording::full(db)?;
+        // The immutable open receipt owns the selection. Pre-selection
+        // recordings have no profile and used the original fixed default.
         let mut query = db.prepare(
-            "SELECT id,title,project_id,folder,version,epoch,state,reason,paused,
-            used_bytes,dropped_bytes,gaps,attachment_revision,keyboard_requested FROM chats ORDER BY rowid DESC",
+            "WITH opened AS MATERIALIZED (
+                SELECT json_extract(result_json,'$.entity_id') AS chat_id,
+                       json_extract(result_json,'$.detail.profile') AS profile
+                FROM operation_receipts WHERE actor_key='desktop_chat' AND operation_kind='chat_command'
+                AND json_extract(result_json,'$.state')='opening'
+                AND json_extract(result_json,'$.entity_kind')='chat'
+            )
+            SELECT id,title,project_id,folder,version,epoch,state,reason,paused,
+            used_bytes,dropped_bytes,gaps,attachment_revision,keyboard_requested,opened.profile
+            FROM chats LEFT JOIN opened ON opened.chat_id=chats.id ORDER BY chats.rowid DESC",
         )?;
         let mut cursor = query.query([])?;
         while let Some(r) = cursor.next()? {
+            let profile = r
+                .get::<_, Option<String>>(14)?
+                .map(|raw| serde_json::from_str::<Profile>(&raw))
+                .transpose()?
+                .unwrap_or_default();
+            ensure!(
+                Profile::choices().contains(&profile),
+                "Unknown recorded chat settings"
+            );
             let bytes: i64 = r.get(9)?;
             let dropped: i64 = r.get(10)?;
             let mut status: String = r.get(7)?;
@@ -58,7 +77,7 @@ pub(crate) fn projection(db: &Connection, access: Option<Result<()>>) -> Result<
                 "project_id":r.get::<_,Option<String>>(2)?,"folder":r.get::<_,String>(3)?,
                 "version":r.get::<_,i64>(4)?,"epoch":r.get::<_,String>(5)?,
                 "state":state,"reason":status,
-                "paused":r.get::<_,bool>(8)?,"used_bytes":bytes,"dropped_bytes":dropped,
+                "profile":profile,"paused":r.get::<_,bool>(8)?,"used_bytes":bytes,"dropped_bytes":dropped,
                 "gaps":r.get::<_,i64>(11)?,"attachment_revision":r.get::<_,i64>(12)?,"limited":true,
                 "keyboard_available":keyboard_available,"keyboard_reason":keyboard_reason}),
             );
@@ -73,7 +92,7 @@ pub(crate) fn projection(db: &Connection, access: Option<Result<()>>) -> Result<
     }
     Ok(
         json!({"available":available,"reason":reason,"provider":"claude",
-        "model":protection::MODEL,"effort":protection::EFFORT,"open_limit":settings.open_limit,
+        "model":protection::MODEL,"effort":protection::EFFORT,"profiles":Profile::choices(),"open_limit":settings.open_limit,
         "per_chat_bytes":settings.per_chat_bytes,"total_bytes":settings.total_bytes,
         "used_bytes":used,"version":settings.expected_version,"full":full,"rows":rows}),
     )
@@ -312,7 +331,10 @@ fn execute(app: &Application, op: &str, body: Value, owner: bool) -> Result<Oper
         entity_id: subject,
         version: Some(version),
         state: state.into(),
-        detail: json!({}),
+        detail: match &launch {
+            Some(plan) => json!({"profile":plan.profile}),
+            None => json!({}),
+        },
     };
     tx.execute("INSERT INTO operation_receipts(operation_id,actor_key,operation_kind,request_hash,result_json,created_at)
         VALUES(?1,'desktop_chat','chat_command',?2,?3,?4)",

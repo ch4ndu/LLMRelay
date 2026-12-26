@@ -497,22 +497,35 @@ defaults before saving them.
 Check **AI tools → Overview** for the installed version, sign-in and the
 selected model and effort. Follow [provider compatibility](PROVIDER_COMPATIBILITY.md)
 for [role and folder support](PROVIDER_COMPATIBILITY.md#where-agents-can-work).
-Each changed CLI or profile needs a matching check. An earlier
+Each changed CLI needs a matching check. An earlier
 [qualification record](provider-qualification-20261011.md) cannot activate
 an agent in your project.
 
 - **Claude Code.** On eligible Apple silicon builds, choose **Check locally**
-  and enter `claude-opus-5-6` under **Exact model name** with **High** effort.
+  and select **Opus 5.6 · Medium** or **Opus 5.6 · High**. You can also
+  enter `claude-opus-5-6` and choose **Effort**.
   Existing Opus 5.5 selections stay unchanged. Review the path before
   trusting a workspace. If sign-in expires, sign in through Claude Code
   and check again. Release any session hold only after the failed process exits.
 - **Codex.** Use the CLI’s own sign-in. For the structured writer, choose
-  `gpt-6.3-astra` at high effort and check that the full package, including
+  `gpt-6.3-astra` at Medium or High and check that the full package, including
   its helpers, is supported. A structured writer shows activity only.
   [Interactive Watch](TASKDECK_MANAGER.md) has separate requirements.
 - **AGY.** Use a separate worktree and the supported `gemini-4-neon-high`
   profile at high effort. Check sign-in again before confirming a paid
   probe. See [AGY folder trust and tools](#providers-local-inspection).
+
+In **Single agent → Choose an agent**, select **New agent** to change
+model or effort without editing an existing agent. Enable the new selection
+before choosing it in **Run with…**. A saved agent keeps its own settings.
+
+In **TRIP → Choose a team**, edit a role to set its model and effort.
+For Astra 6.3 or Opus 5.6, a paid Medium or High role check can cover the
+other effort when the remaining settings match. Review the saved result
+and the effort that will run. A local CLI check alone cannot establish
+paid access. If free setup needs a compatibility update, check **AI tools**
+or select **Review separate paid tests for these settings** and then
+**Review paid tests**. The review shows which roles can use credits.
 
 If the service cannot report compatibility, update it first. For an
 incompatible combination, edit the selection and recheck before committing
@@ -545,9 +558,10 @@ The app requests approval before starting paid work. It coordinates the
 authorized starts, follow-ups and recording of matching results. A saved
 team alone confers no authority to work on a task. New ordinary checks
 use `functional-v2` for Codex, Claude and AGY. A preset can mix providers.
-Each role, model and effort must qualify separately. AgentPane never switches
-providers automatically. A live cmux diagnostic socket
-is not required for these new checks. Earlier groups retain their frozen
+Each role and model needs its own qualification. A built-in Astra 6.3
+or Opus 5.6 role in a separate workspace can reuse a Medium or High result
+at the other effort when only the effort changes. AgentPane keeps the
+provider you chose. These checks work without a live cmux diagnostic socket. Earlier groups retain their frozen
 contract and appear as legacy diagnostics or mixed/unknown history.
 
 ### Service and diagnostic contracts for TRIP

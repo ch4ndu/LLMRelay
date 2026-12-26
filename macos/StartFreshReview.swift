@@ -34,6 +34,8 @@ struct StartFreshReview: View {
             FolderOutcome(session: session, report: report)
         } else if session.entry == .folders {
             RetainedFolders(session: session, report: report)
+        } else if let folder = session.separateFolder {
+            SeparateFolderPreview(session: session, receipt: receipt, folder: folder)
         } else {
             FolderPreview(session: session, report: report)
         }
@@ -262,8 +264,8 @@ private struct FolderPreview: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 13) {
                     ReviewBand(message: explanation, warning: returning || deleting || passes)
-                    if !passes { switchDetails }
                     if let block { Label(block, systemImage: "info.circle").foregroundColor(.orange) }
+                    if !passes { switchDetails }
                     FolderRow(label: receipt.selection == .explicit ? "Current folder · Opened explicitly" : "Current folder · Default",
                               path: receipt.source, inventory: receipt.source_inventory)
                     if !passes {
@@ -327,7 +329,7 @@ private struct FolderPreview: View {
             Spacer()
             Button("Cancel") { session.cancel() }.keyboardShortcut(.cancelAction).desktopAction(.navigation)
             if block != nil {
-                Button(passes || returning ? "Check again" : "Verify stop") { session.checkAgain() }
+                Button("Check again") { session.checkAgain() }
             }
             Group {
                 if passes {
@@ -344,6 +346,91 @@ private struct FolderPreview: View {
 }
 
 @MainActor
+private struct SeparateFolderPreview: View {
+    let session: FolderReviewSession
+    let receipt: FolderReceipt
+    let folder: URL
+    @State private var error = ""
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Start fresh in a separate window").font(.title.bold()).accessibilityAddTraits(.isHeader)
+            ReviewBand(message: "AgentPane can’t verify that the old service stopped. Switching or deleting this folder is blocked.", warning: true)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    Text("Open an empty workspace and choose Set up and start there. Your usual folder stays selected. This leaves any old work running and keeps all old data, including chat text.")
+                    FolderRow(label: "New window", path: folder.path, inventory: receipt.destination_inventory)
+                    Button("Reopen a separate folder…") { reopen() }
+                    Divider()
+                    FolderRow(label: "Kept folder", path: receipt.source, inventory: receipt.source_inventory)
+                    Text(verbatim: receipt.source_inventory.impact(pending: receipt.pending))
+                    if receipt.pending { Text("Check the saved request with a compatible version before sending it again.") }
+                    WorkInventory(inventory: receipt.source_inventory)
+                }.frame(maxWidth: .infinity, alignment: .leading).padding(.trailing, 8)
+            }
+            if !error.isEmpty { Text(verbatim: error).foregroundColor(.orange) }
+            Divider()
+            HStack {
+                CopyReviewText(title: "Copy recovery details", text: session.supportDetails)
+                Spacer()
+                Button("Cancel") { session.cancel() }.keyboardShortcut(.cancelAction)
+                Button("Check again") { session.checkAgain() }
+                Button("Open separate window") { open(folder, new: true) }.desktopAction(.primary)
+            }
+        }
+    }
+
+    private func reopen() {
+        let panel = NSOpenPanel()
+        panel.directoryURL = WorkspaceFolders.instances
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.canCreateDirectories = false
+        panel.resolvesAliases = false
+        panel.prompt = "Open separately"
+        panel.message = "Choose a previously opened workspace in Instances. Starting its service can resume approved work and use provider credits."
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        open(url, new: false)
+    }
+
+    private func open(_ url: URL, new: Bool) {
+        guard session.separateFolder == folder, url.deletingLastPathComponent().path == WorkspaceFolders.instances.path,
+              url.path != receipt.source, url.path != receipt.default_root,
+              new ? url == folder : UserDefaults.standard.string(forKey: "root." + desktopDigest(url.path)) == url.path else {
+            error = "Choose a different AgentPane workspace you previously opened in Instances."
+            return
+        }
+        let preview = session.page
+        session.page = .working("Opening a separate AgentPane window…")
+        Task {
+            let ready = await Task.detached {
+                guard url.resolvingSymlinksInPath().path == url.path else { return false }
+                if new { return mkdir(url.path, 0o700) == 0 }
+                var info = stat()
+                return lstat(url.path, &info) == 0 && info.st_mode & S_IFMT == S_IFDIR &&
+                    info.st_uid == getuid() && info.st_mode & 0o077 == 0
+            }.value
+            guard ready else {
+                session.lastCommand = FolderEntry.fresh.command
+                session.page = .failed("AgentPane couldn’t verify this separate folder. Check its location and permissions.")
+                return
+            }
+            let config = NSWorkspace.OpenConfiguration()
+            config.createsNewApplicationInstance = true
+            config.arguments = ["--data-dir", url.path]
+            do {
+                _ = try await NSWorkspace.shared.openApplication(at: Bundle.main.bundleURL, configuration: config)
+                session.page = preview
+                session.close(false)
+            } catch {
+                session.lastCommand = FolderEntry.fresh.command
+                session.page = .failed("AgentPane couldn’t open the separate window. Your usual folder is unchanged.")
+            }
+        }
+    }
+}
+
+@MainActor
 private struct RetainedFolders: View {
     let session: FolderReviewSession
     let report: FolderReport
@@ -352,7 +439,7 @@ private struct RetainedFolders: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("Data folders").font(.title.bold()).accessibilityAddTraits(.isHeader)
-            Text("Only one folder is active. Return with a compatible app to see its tasks and drafts. Kept folders may contain old chat text.")
+            Text("This window uses one folder at a time. Return with a compatible app to see its tasks and drafts. Kept folders may contain old chat text.")
             ScrollView {
                 VStack(alignment: .leading, spacing: 15) {
                     FolderRow(label: "Active", path: receipt.selected_root, inventory: receipt.source_inventory)

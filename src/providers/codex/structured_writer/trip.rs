@@ -177,6 +177,7 @@ pub(super) fn trip_policy(
     socket: &Path,
     denials: &[PathBuf],
     target: &[PathBuf],
+    effort: &str,
 ) -> Result<(Vec<String>, Value)> {
     ensure!(
         cfg!(target_os = "macos") && channel != Channel::Writer,
@@ -211,6 +212,7 @@ pub(super) fn trip_policy(
         &role_socket,
         &compatibility.disabled_mcp_servers,
         channel,
+        effort,
     )?;
     let role = match channel {
         Channel::Worker(role) | Channel::Probe(role, _) | Channel::Setup(role, _) => role,
@@ -261,6 +263,7 @@ pub(super) fn trip_policy(
         &role_socket,
         &compatibility.disabled_mcp_servers,
         channel,
+        effort,
     )?;
     Ok((effective, policy))
 }
@@ -270,6 +273,7 @@ const POLICY_HASH: &str = "AGENTPANE_CODEX_TRIP_POLICY_HASH";
 pub(crate) struct RoleLaunch<'a> {
     pub release: StructuredRelease,
     pub version: &'a str,
+    pub effort: &'a str,
     pub role: RoleKind,
     pub target: &'a [PathBuf],
     pub service: &'a Path,
@@ -292,9 +296,10 @@ impl RoleLaunch<'_> {
             self.socket,
             &[],
             self.target,
+            self.effort,
         )?;
         let fingerprint = providers::provider_fingerprint(Provider::Codex, self.executable)?;
-        let argv = vec![
+        let mut argv = vec![
             CODEX_TRIP_BRIDGE.into(),
             "--".into(),
             bound_executable(
@@ -310,8 +315,13 @@ impl RoleLaunch<'_> {
                 .context("Invalid service path")?
                 .into(),
             serde_json::to_string(self.target)?,
-            prompt.into(),
         ];
+        // Keep the original High launch contract byte-for-byte. The policy
+        // hash binds the exact configured effort for both launch shapes.
+        if self.effort == "medium" {
+            argv.push("--effort=medium".into());
+        }
+        argv.push(prompt.into());
         let mut keys = super::super::environment(Provider::Codex, self.socket, "", "", "")
             .into_iter()
             .map(|(key, _)| key)
@@ -323,7 +333,7 @@ impl RoleLaunch<'_> {
             executable: fingerprint.canonical_path,
             executable_version: self.version.into(),
             model: MODEL.into(),
-            effort: "high".into(),
+            effort: self.effort.into(),
             cwd: self.cwd.into(),
             argv,
             environment_keys: keys,
@@ -411,6 +421,7 @@ pub(crate) fn require_current(identity: &CapabilityIdentity, cwd: &Path) -> Resu
     )?;
     let launch = RoleLaunch {
         version: &identity.executable_version,
+        effort: &identity.effort,
         release: StructuredRelease::parse(identity.profile_version())
             .context("Unknown Codex TRIP version")?,
         role: identity.role,
@@ -454,10 +465,24 @@ pub(crate) async fn run(arguments: Vec<String>) -> Result<()> {
     .await
 }
 
+fn bridge_tail(arguments: &[String]) -> Option<(&str, &'static str)> {
+    match arguments {
+        [prompt] => Some((prompt, "high")),
+        [flag, prompt] if flag == "--effort=medium" => Some((prompt, "medium")),
+        _ => None,
+    }
+}
+
+pub(crate) fn valid_bridge_argv(arguments: &[String]) -> bool {
+    matches!(arguments, [bridge, divider, _, _, _, _, _, tail @ ..]
+        if bridge == CODEX_TRIP_BRIDGE && divider == "--" && bridge_tail(tail).is_some())
+}
+
 fn invocation(arguments: &[String]) -> Result<Invocation> {
-    let [fingerprint, prior, role, root, targets, prompt] = arguments else {
+    let [fingerprint, prior, role, root, targets, tail @ ..] = arguments else {
         bail!("Invalid Codex TRIP launch")
     };
+    let (prompt, effort) = bridge_tail(tail).context("Invalid Codex TRIP effort")?;
     let role: RoleKind = role.parse().map_err(anyhow::Error::msg)?;
     let (release, installed) =
         resolve_bridge_executable(fingerprint, Some((role, Path::new(root))))?;
@@ -469,6 +494,7 @@ fn invocation(arguments: &[String]) -> Result<Invocation> {
     let launch = RoleLaunch {
         release,
         version: &installed.executable_version,
+        effort,
         role,
         target: &target,
         service: Path::new(root),
@@ -497,6 +523,7 @@ fn invocation(arguments: &[String]) -> Result<Invocation> {
         &socket,
         &[original, git.common_directory],
         &target,
+        effort,
     )?;
     ensure!(
         std::env::var(POLICY_HASH)? == crate::store::json_hash(&policy)?,
@@ -505,6 +532,7 @@ fn invocation(arguments: &[String]) -> Result<Invocation> {
     let prompt = channel.prompt(&cwd, prompt)?;
     let role = Role {
         channel,
+        effort,
         socket,
         cwd,
         credential: std::env::var("AGENTPANE_ROLE_TOKEN")?,

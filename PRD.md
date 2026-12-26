@@ -57,13 +57,16 @@ edits stay on this Mac. If I lose the reply, I can check which ideas were
 saved or turned into tasks without creating a second copy. Before starting
 I see the agent or team, folder, checks and any full access.
 
-- **Single agent** lets me ask one agent to make a change. I can select
-  checks and review the result without a team planning process.
+- **Single agent** lets me choose a tool, model and effort in project
+  setup. I can select a saved agent for a task, choose checks and review
+  the result without a team planning process.
 - **TRIP** lets a Manager coordinate exploration, planning, implementation,
   review and a fresh final opinion. I can see who does each job, which
   model they use, what they concluded and where they disagree. A message
   cannot change the assigned team. Before a paid check, I can see which
-  roles may use credits and which results can be reused.
+  roles may use credits and which results can be reused. With Astra 6.3
+  and Opus 5.6 I can switch between Medium and High for an otherwise
+  unchanged role. I can see the effort tested and the effort I selected.
 
 I choose which project guidance, files, prior findings and checks apply.
 I can inspect the information sent along with the task. Advice in a document
@@ -152,6 +155,9 @@ Unavailable information is clear. Keep is the default. The app verifies the
 stop before switching and can tell me what happened if the reply is lost.
 Deleting verified items takes separate confirmation. I can review remaining
 work after an interruption. An explicit launch leaves my usual folder alone.
+If an older offline workspace lacks a verified shutdown, I can open a
+separate window with an empty folder and reopen it later. This leaves the
+old service and its data alone.
 Retained data can include earlier chat text. A reset preserves appearance,
 saved teams and my login preference. I can clear Mac-wide safety passes.
 Signed withdrawals stay in force. New projects need their own checks.
@@ -175,8 +181,9 @@ keeps the history and leaves any pull request unchanged. Changes already
 made in the original folder stay there.
 
 **Chat** lets me send a message to Claude in a separate conversation.
-I can choose a project, a folder or a general chat. Before I open it I
-see its limits and the folder warning. Claude handles sign-in. I can
+I choose the model and effort for each new conversation and see that
+choice in its history. I can choose a project, a folder or a general
+chat. Before I open it I see its limits and the folder warning. Claude handles sign-in. I can
 switch accounts in the CLI. AgentPane checks the
 conversation before sending. Only **Send** submits a message. I can
 pause recording, see the gap, save a copy or close a chat. Chats leave
@@ -307,7 +314,7 @@ folder, expected result and what you observed. Mark untried cases openly.
 | 5. Reviews | Reach the plan or code review allowance. Extend one review, then waive a recommendation and inspect the result. | I can finish. The record distinguishes my decision from independent approval. |
 | 5–6. Control | Take and return the keyboard. Disconnect during a request, reopen the app and cancel. | No duplicate submission, guessed permission or second writer. Existing edits remain available. |
 | 5. End | End a task that has a dependent. Choose Start over and reopen the app. | I see both tasks before confirming. I can find the history, the blocked dependent and one new draft. Nothing applies. |
-| 5. Chat | Send twice in one chat. Switch the CLI account. Reconnect, pause and resume recording. Cancel a lower limit. Disconnect during Send. | The same conversation stays selected. An account change alone never stops Chat. No automatic resend. Gaps are visible. Cancel preserves saved output. No task place is used. |
+| 5. Chat | Choose Opus 5.6 Medium. Send twice. Open a second chat with a different selection. Switch the CLI account. Reconnect, pause and resume recording. Cancel a lower limit. Disconnect during Send. | Each conversation keeps its model and effort. An account change alone never stops Chat. No automatic resend. Gaps are visible. Cancel preserves saved output. No task place is used. |
 | 7. Starting branch | Select `release/2` in a project with staged and unstaged edits on `main`. Override it on a draft, then change the project default. Move the draft’s branch before and after reservation. | The draft remembers my choice. The task can use a newer commit with the same approved inputs until reservation. It keeps that commit through rework. My files, branch and index do not change. |
 | 7. Delivery | Inspect two review rounds, retry a round, accept the result and reopen. Review and approve the PR, request changes, review the update and approve merging separately. Interrupt one step. | Each changed round has one local commit. No push precedes my approval. A different revision invalidates the old approval. The app checks the actual PR after an interruption. Dependents wait for the merged change in their own starting commit. Reports and decisions remain readable. |
 | 7. Selected edits | Give one file different staged and working versions. Choose one and change it before starting. Review again, then edit it in the task. | I have to review the changed input. The agent diff starts at my selection. My index stays untouched. Publication needs the exact input on the remote target and my approval. |

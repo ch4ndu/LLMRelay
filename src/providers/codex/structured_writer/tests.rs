@@ -180,14 +180,17 @@ async fn check_policy(executable: &Path, release: &str, read_only: bool) -> Resu
 
 async fn check_local_policy(executable: &Path, release: &str, policy: LocalPolicy) -> Result<()> {
     fs::create_dir_all(".local")?;
-    let base = Path::new(".local").canonicalize()?.join(format!(
-        "cw-{}",
-        &uuid::Uuid::new_v4().simple().to_string()[..10]
-    ));
-    fs::create_dir(&base)?;
-    let outcome = probe(&base, executable, release, policy).await;
-    fs::remove_dir_all(&base)?;
-    outcome
+    for effort in ["high", "medium"] {
+        let base = Path::new(".local").canonicalize()?.join(format!(
+            "cw-{}",
+            &uuid::Uuid::new_v4().simple().to_string()[..10]
+        ));
+        fs::create_dir(&base)?;
+        let outcome = probe_at_effort(&base, executable, release, policy, effort).await;
+        fs::remove_dir_all(&base)?;
+        outcome.with_context(|| format!("Testing {effort} effort"))?;
+    }
+    Ok(())
 }
 
 #[test]
@@ -366,6 +369,7 @@ fn writer_overrides_notification_and_subagent_settings() -> Result<()> {
         &base.join("role.sock"),
         &Default::default(),
         Channel::Writer,
+        "high",
     )?;
     super::super::require_git_policy(&args, &base)?;
     let mut changed = args.clone();
@@ -586,11 +590,118 @@ async fn upgrade_replay_command_rejects_interruptions_and_native_approvals() -> 
 }
 
 #[test]
+fn astra_effort_shares_only_the_role_qualification() -> Result<()> {
+    use crate::domain::{CapabilityIdentity, RoleKind};
+    use crate::provider_compatibility::{AuthorityBinding, BundleSet};
+    use crate::providers::{capability_identity_key, CODEX_TRIP_BRIDGE};
+    let base = std::env::current_dir()?;
+    let scope = SingleAgentReadScope {
+        worktree: base.clone(),
+        denied_roots: vec![base.join("private")],
+        write_denials: vec![],
+        executable_read: None,
+    };
+    let role = RoleKind::Manager;
+    let version = super::super::CATALOG_BRIDGE_VERSION;
+    let binding = BundleSet::embedded().resolve(Provider::Codex, version, role)?;
+    let build = |effort: &str| -> Result<CapabilityIdentity> {
+        let server = arguments(
+            &scope,
+            &base.join("role.sock"),
+            &Default::default(),
+            Channel::Worker(role),
+            effort,
+        )?;
+        let mut argv = [
+            CODEX_TRIP_BRIDGE,
+            "--",
+            "fingerprint",
+            "",
+            "manager",
+            "service",
+            "[]",
+        ]
+        .map(String::from)
+        .to_vec();
+        if effort == "medium" {
+            argv.push("--effort=medium".into());
+        }
+        let mut launch = argv.clone();
+        launch.push("prompt".into());
+        assert!(trip::valid_bridge_argv(&launch));
+        launch.push("extra".into());
+        assert!(!trip::valid_bridge_argv(&launch));
+        Ok(CapabilityIdentity {
+            provider: Provider::Codex,
+            executable: providers::executable_fingerprint(Path::new("/bin/echo"))?,
+            executable_version: version.into(),
+            role,
+            model: MODEL.into(),
+            effort: effort.into(),
+            permission_policy: "read-only".into(),
+            security_policy: json!({"qualification_contract":"functional-v2","transport":TRIP_TRANSPORT,
+                "account_hash":"account","server_arguments":server}),
+            effective_argv: argv,
+            environment_contract: vec![],
+            hook_revision: TRIP_TRANSPORT.into(),
+            capability_status: None,
+            compatibility: Some(AuthorityBinding::from(&binding)),
+        })
+    };
+    let high = build("high")?;
+    let medium = build("medium")?;
+    let key = capability_identity_key(&high)?;
+    assert_eq!(key, providers::supervised_key(&high)?);
+    assert_eq!(key, capability_identity_key(&medium)?);
+    assert_eq!(
+        json!(providers::at_role_effort(&high, "medium")),
+        json!(medium)
+    );
+    assert_ne!(providers::supervised_key(&medium)?, key);
+    for mut changed in [medium.clone(), high.clone()] {
+        changed.security_policy["account_hash"] = "other".into();
+        assert_ne!(capability_identity_key(&changed)?, key);
+    }
+    let mut changed = medium.clone();
+    changed.security_policy["server_arguments"] = high.security_policy["server_arguments"].clone();
+    assert!(providers::at_role_effort(&changed, "high").is_none());
+    changed = medium.clone();
+    changed.effective_argv.pop();
+    assert!(providers::at_role_effort(&changed, "high").is_none());
+    changed = medium;
+    changed.model = "astra-alias".into();
+    assert!(providers::at_role_effort(&changed, "high").is_none());
+    Ok(())
+}
+
+#[test]
+fn medium_thread_keeps_its_effort_on_launch_and_resume() -> Result<()> {
+    let cwd = std::env::current_dir()?;
+    let id = uuid::Uuid::new_v4().to_string();
+    for channel in [
+        Channel::Writer,
+        Channel::Worker(crate::domain::RoleKind::Implementer),
+    ] {
+        for resume in [None, Some(id.as_str())] {
+            let mut thread = writer_thread(&cwd, &id);
+            assert!(validate_thread(&thread, &cwd, resume, false, channel, "medium").is_err());
+            thread["reasoningEffort"] = "medium".into();
+            validate_thread(&thread, &cwd, resume, false, channel, "medium")?;
+            assert!(validate_thread(&thread, &cwd, resume, false, channel, "high").is_err());
+        }
+    }
+    let args = ["--config", r#"model_reasoning_effort="medium""#].map(String::from);
+    assert_eq!(argument_effort(&args)?, "medium");
+    assert!(argument_effort(&[args.clone(), args].concat()).is_err());
+    Ok(())
+}
+
+#[test]
 fn writer_rejects_drift_on_resume() {
     let cwd = std::env::current_dir().unwrap();
     let id = uuid::Uuid::new_v4().to_string();
     let valid = writer_thread(&cwd, &id);
-    validate_thread(&valid, &cwd, Some(&id), false, Channel::Writer).unwrap();
+    validate_thread(&valid, &cwd, Some(&id), false, Channel::Writer, "high").unwrap();
     for (pointer, other) in [
         ("/thread/id", json!(uuid::Uuid::new_v4())),
         ("/thread/cwd", json!("/")),
@@ -602,7 +713,8 @@ fn writer_rejects_drift_on_resume() {
     ] {
         let mut changed = valid.clone();
         *changed.pointer_mut(pointer).unwrap() = other;
-        let error = validate_thread(&changed, &cwd, Some(&id), false, Channel::Writer).unwrap_err();
+        let error =
+            validate_thread(&changed, &cwd, Some(&id), false, Channel::Writer, "high").unwrap_err();
         assert_eq!(
             error.is::<CodexPolicyMismatch>(),
             matches!(
@@ -636,13 +748,13 @@ async fn correlated_codex_policy_failure_invalidates_only_the_reserved_proof() -
             *incomplete.pointer_mut(field).unwrap() = Value::Null;
         }
         let error = replay(&[json!({"id":request,"result":incomplete})])
-            .open_thread(Some(&id), &cwd, false, channel)
+            .open_thread(Some(&id), &cwd, false, channel, "high")
             .await
             .unwrap_err();
         assert!(!error.is::<CodexPolicyMismatch>());
     }
     let mismatch = replay(&[json!({"id":"thread","result":response})])
-        .open_thread(Some(&id), &cwd, false, channel)
+        .open_thread(Some(&id), &cwd, false, channel, "high")
         .await
         .unwrap_err()
         .downcast::<CodexPolicyMismatch>()?;
@@ -739,7 +851,7 @@ async fn correlated_codex_writer_mismatch_requires_the_reserved_bridge_and_proof
     let mut response = writer_thread(&cwd, &id);
     response["model"] = "different".into();
     let mismatch = replay(&[json!({"id":"thread","result":response})])
-        .open_thread(Some(&id), &cwd, false, Channel::Writer)
+        .open_thread(Some(&id), &cwd, false, Channel::Writer, "high")
         .await
         .unwrap_err()
         .downcast::<CodexPolicyMismatch>()?;
@@ -938,6 +1050,7 @@ async fn manager_returns_reference_page_as_dynamic_tool_text() -> Result<()> {
         output: BufReader::new(child.stdout.take().context("Missing stdout pipe")?),
     };
     let role = Role {
+        effort: "high",
         channel: Channel::trip(crate::domain::RoleKind::Manager, false, None)?,
         socket: std::env::temp_dir().join(format!("mgr-{}.sock", uuid::Uuid::new_v4().simple())),
         credential: "fixture".into(),
@@ -1062,6 +1175,7 @@ async fn installed_trip_preflight() -> Result<()> {
             let spec = trip::RoleLaunch {
                 release,
                 version: release.version(),
+                effort: "high",
                 target: &[],
                 role,
                 service: &base,
@@ -1107,6 +1221,7 @@ async fn installed_trip_preflight() -> Result<()> {
                 &socket,
                 std::slice::from_ref(&repo),
                 &[],
+                "high",
             )?;
             let mut child =
                 child_command(&installed.executable.canonical_path, &cwd, &args).spawn()?;

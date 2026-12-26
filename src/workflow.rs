@@ -10073,6 +10073,16 @@ fn continuation_actions(
             .get("runtime_admissions")
             .and_then(serde_json::Value::as_array)
         {
+            // Project setup can only retry the active defaults. Older attempts
+            // remain in History and task-specific settings keep their own checks.
+            let active_revision = projects.iter().find_map(|project| {
+                let revision = json_text(&project.trip, "active_config_revision_id")?;
+                (json_text(setup, "project_id") == Some(&project.id)
+                    && !revision.is_empty()
+                    && project.trip["readiness"] == "ready"
+                    && project.settings["trip_config_revision_id"] == revision)
+                    .then_some(revision)
+            });
             for admission in admissions {
                 let admission_state = admission
                     .get("probe_state")
@@ -10110,6 +10120,17 @@ fn continuation_actions(
                     failures.push(None);
                 }
                 for probe in failures {
+                    if admission.get("task_id") == Some(&serde_json::Value::Null)
+                        && admission.get("project_id") == setup.get("project_id")
+                        && probe.is_some_and(|p| {
+                            p.get("settings_revision") == Some(&serde_json::Value::Null)
+                                && json_text(p, "project_config_revision_id")
+                                    .zip(active_revision)
+                                    .is_some_and(|(old, active)| !old.is_empty() && old != active)
+                        })
+                    {
+                        continue;
+                    }
                     let role = probe
                         .and_then(|probe| json_text(probe, "role"))
                         .and_then(|role| role.parse::<RoleKind>().ok());

@@ -555,7 +555,12 @@ fn structured_writer_preview_separates_version_account_and_profile() {
         signed_in.checks[0].writer_profile_issue.is_none(),
         cfg!(target_os = "macos")
     );
-    for check in &signed_in.checks[1..] {
+    assert!(signed_in.checks[1].trip_profile_issue.is_none());
+    assert_eq!(
+        signed_in.checks[1].writer_profile_issue.is_none(),
+        cfg!(target_os = "macos")
+    );
+    for check in &signed_in.checks[2..] {
         if cfg!(target_os = "macos") {
             assert!(check
                 .trip_profile_issue
@@ -661,35 +666,45 @@ fn writer_profile_preview_checks_each_selection_with_the_installed_cli() {
     }
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     {
-        use crate::providers::claude::{
-            WRITER_VERSION_351, WRITER_VERSION_354, WRITER_VERSION_356,
-        };
-        for version in [WRITER_VERSION_354, WRITER_VERSION_356] {
+        use crate::providers::claude::{OPUS_56_VERSIONS, WRITER_VERSION_351};
+        for version in OPUS_56_VERSIONS {
+            let scopes = crate::provider_compatibility::TRIP_ROLES
+                .iter()
+                .map(|role| format!("trip:{role}"))
+                .chain(["writer".to_owned()]);
             let mapped = bundles
                 .clone()
-                .with_catalog(crate::catalog::Catalog::for_tests(
+                .with_catalog(crate::catalog::Catalog::for_test_scopes(
                     Provider::Claude,
                     version,
                     WRITER_VERSION_351,
-                    "writer",
+                    scopes,
                 ));
             let cli = local.installation.as_mut().unwrap();
             cli.executable_version = version.into();
             cli.executable.sha256 = Some("0".repeat(64));
-            let mut choices = selections.clone();
+            let mut choices = selections.to_vec();
             choices[1].model = "claude-opus-5-6".into();
             choices[2].model = "claude-opus-5-6".into();
+            choices.push(ProviderValidationSelection {
+                effort: "low".into(),
+                ..choices[2].clone()
+            });
             let preview =
                 provider_validation_preview_in(&mapped, &choices, std::slice::from_ref(&local))
                     .unwrap();
             assert_eq!(preview.model_calls_required, 0);
+            assert!(preview.installations[0].trip_unavailable_reason.is_none());
             assert!(preview.installations[0].writer_unavailable_reason.is_none());
-            assert!(preview.checks[0].writer_profile_issue.is_none());
-            assert_eq!(
-                preview.checks[1].writer_profile_issue.as_deref(),
-                Some("Choose High effort for claude-opus-5-6.")
-            );
-            assert!(preview.checks[2].writer_profile_issue.is_none());
+            for (check, expected) in preview.checks.iter().zip([
+                None,
+                None,
+                None,
+                Some("Choose claude-opus-5-6 with Medium or High effort."),
+            ]) {
+                assert_eq!(check.trip_profile_issue.as_deref(), expected, "{version}");
+                assert_eq!(check.writer_profile_issue.as_deref(), expected, "{version}");
+            }
         }
     }
     local.installation.as_mut().unwrap().executable_version = "2.1.328 (Claude Code)".into();

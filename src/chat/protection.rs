@@ -156,6 +156,7 @@ pub(super) enum SessionMode {
 
 pub(super) struct Launch {
     pub mode: SessionMode,
+    pub profile: super::protocol::Profile,
     pub project: Option<(String, ProjectReview)>,
     pub session_id: uuid::Uuid,
     pub image: ExecutableFingerprint,
@@ -300,6 +301,7 @@ impl ProjectReview {
 
 pub(super) fn prepare(app: &Application, cmd: &Command, id: &str) -> Result<Launch> {
     let Command::Open {
+        profile,
         project_id,
         project_review,
         path,
@@ -370,6 +372,7 @@ pub(super) fn prepare(app: &Application, cmd: &Command, id: &str) -> Result<Laun
     let policy = policy(app, &home, &folder, repo.as_ref(), mode)?;
     Ok(Launch {
         mode,
+        profile: profile.clone(),
         project: project_id.clone().zip(project_review.clone()),
         session_id: uuid::Uuid::new_v4(),
         image,

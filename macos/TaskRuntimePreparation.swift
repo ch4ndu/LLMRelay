@@ -40,7 +40,10 @@ func nextRuntimePreparation(_ scope: PreparationScope, model: DesktopModel) asyn
             if let issue = agyProbeIssue(local.installation(agy), status: status) { return .blocked(issue) }
         }
     }
-    let step = try taskRuntimeStep(scope, rows: rows.items, localRoles: localRoles)
+    let evidence = try await runtimeEvidence(for: rows.items, snapshot: scope.state) {
+        try await model.read("/api/state")
+    }
+    let step = try taskRuntimeStep(scope, rows: rows.items, evidence: evidence, localRoles: localRoles)
     guard case .send(let command) = step, !command.body["admission_id"].isNull else { return step }
     let setup = activatedSetup(scope)
     let admission = setup.row("runtime_admissions", command.body["admission_id"].text)
@@ -89,9 +92,12 @@ struct RuntimeCheckBatch {
               let id = roles.first?.link.id, !id.isEmpty else { return stop }
         let group = setup.row("runtime_admissions", id)
         let probes = group["probes"].items
-        if let failed = probes.first(where: { $0["state"].oneOf("failed", "stale") }),
-           settledRuntimeChecks(probes, setup: setup) {
-            return .blocked("\(failed["role"].text.roleTitle) couldn’t finish. Dismiss this message and check again. Completed results are kept.")
+        if let failed = probes.first(where: { $0["state"].oneOf("failed", "stale") }) {
+            let role = failed["role"].text.roleTitle
+            guard settledRuntimeChecks(probes, setup: setup) else {
+                return .blocked("\(role) couldn’t finish its access check. Review the session in History and wait for it to stop before retrying.")
+            }
+            return .blocked("\(role) couldn’t finish. Dismiss this message and check again. Completed results are kept.")
         }
         guard group["authorized_at"].present, group["state"].oneOf("authorized", "running", "awaiting_publication", "ready"),
               !setup["recoveries"].items.contains(where: { $0["runtime_admission_id"] == group["id"] }),
@@ -238,13 +244,22 @@ private func runtimeGrant(_ scope: PreparationScope, team: [TaskRuntimeRole]) th
     // Keep completed steps in this batch until every paid check and task-only activation is done.
     // The service scope hash includes the project binding, roles, adapters and exact probe identities.
     let checks = team.filter { (!$0.supported && (!$0.firstUse || scope.paidTests)) || scope.replies[$0.prefix + "publish"] != nil }
+    // A check that already returned evidence before this review only needs
+    // publication. Keep this distinction in the grant binding as well as the text.
+    let received = checks.filter { role in
+        role.link["probe_state"].oneOf("evidence_recorded", "published") &&
+            scope.replies[role.prefix + "launch"] == nil && scope.replies[role.prefix + "resume"] == nil
+    }
+    let saving = Set(received.map(\.role))
+    let paid = checks.filter { !saving.contains($0.role) }
     let activations = team.filter { $0.needsActivation || scope.replies[$0.activationID] != nil }
     let identities: [J] = team.map { role in
         [role.row["role"], role.row["requested_revision"], role.row["task_profile_source"],
          role.row["config"], role.row["capability_key"], role.version, role.link["id"], role.link["scope_hash"]]
     }
     let binding: J = [scope.project["id"], scope.task["id"], scope.project["trip"]["active_config_revision_id"],
-                      .array(identities), .array(checks.map { $0.row["role"] }), .array(activations.map { $0.row["role"] })]
+                      .array(identities), .array(paid.map { $0.row["role"] }), .array(received.map { $0.row["role"] }),
+                      .array(activations.map { $0.row["role"] })]
     let encoder = JSONEncoder()
     encoder.outputFormatting = [.sortedKeys]
     let key = desktopDigest(String(decoding: try encoder.encode(binding), as: UTF8.self))
@@ -253,11 +268,14 @@ private func runtimeGrant(_ scope: PreparationScope, team: [TaskRuntimeRole]) th
     if scope.replacement != nil {
         lines.append("Check only this replacement Implementer. The handoff requires a separate confirmation.")
     }
-    if !checks.isEmpty {
-        let paid = Set(checks.map(\.role))
-        let covered = team.filter { $0.supported && !paid.contains($0.role) }
-        let local = team.filter { $0.firstUse && !paid.contains($0.role) }
-        lines.append("Paid access tests · " + checks.map(\.name).joined(separator: ", "))
+    if !received.isEmpty {
+        lines.append("Save results already received · " + received.map(\.name).joined(separator: ", "))
+    }
+    if !paid.isEmpty {
+        let included = Set(checks.map(\.role))
+        let covered = team.filter { $0.supported && !included.contains($0.role) }
+        let local = team.filter { $0.firstUse && !included.contains($0.role) }
+        lines.append("Paid access tests · " + paid.map(\.name).joined(separator: ", "))
         if !covered.isEmpty {
             lines.append("Already verified · " + covered.map(\.name).joined(separator: ", "))
         }
@@ -265,7 +283,7 @@ private func runtimeGrant(_ scope: PreparationScope, team: [TaskRuntimeRole]) th
             lines.append("Local checks only · " + local.map(\.name).joined(separator: ", "))
         }
         lines.append("Each tested role can make several requests. Your provider determines the cost. We’ll save each successful result.")
-        lines.append(checks.contains { $0.role == "implementer" }
+        lines.append(paid.contains { $0.role == "implementer" }
                      ? "Only the Implementer can edit the separate copy." : "These roles can only read the separate copy.")
         if scope.fullAccess { lines.append(taskAccessNotice(usesClaude: scope.usesClaude)) }
     }
@@ -280,16 +298,42 @@ private func runtimeGrant(_ scope: PreparationScope, team: [TaskRuntimeRole]) th
     let roster = members.map { role in
         "\(role.name) · \(TicketRole(role.row["config"]).summary) · \(role.version.text)" + (role.custom ? " · Task only" : "")
     }.joined(separator: "\n")
-    let title = checks.isEmpty ? "Apply task choices" : "Check work access"
+    let title: String, heading: String
+    if !paid.isEmpty {
+        title = "Check work access"
+        heading = "Check access for task work?"
+    } else if !received.isEmpty {
+        title = "Save results"
+        heading = "Save the completed access checks?"
+    } else {
+        title = "Apply task choices"
+        heading = "Apply these choices to this task?"
+    }
     let hint = PreparationPresentation(
-        heading: checks.isEmpty ? "Apply these choices to this task?" : "Check access for task work?",
-        button: title, usage: checks.isEmpty ? nil : "\(checks.count) paid role \(checks.count == 1 ? "check" : "checks")",
+        heading: heading, button: title,
+        usage: paid.isEmpty ? nil : "Up to \(paid.count) paid role \(paid.count == 1 ? "check" : "checks")",
         roster: roster, explainTrip: true
     )
     return PreparationGrant("runtime:" + key, title, lines.joined(separator: "\n"), presentation: hint)
 }
 
-func taskRuntimeStep(_ scope: PreparationScope, rows: [J], localRoles: Set<String> = []) throws -> PreparationStep {
+// An installation preview can establish compatibility after the window's
+// first snapshot without changing the database revision. Refresh evidence
+// once on disagreement, without repeating any preparation or provider call.
+@MainActor
+func runtimeEvidence(for rows: [J], snapshot: J, refresh: () async throws -> J) async throws -> J {
+    let needsProof = rows.contains {
+        let role = TaskRuntimeRole(row: $0)
+        return role.supported && !role.hasProof(in: snapshot)
+    }
+    guard needsProof else { return snapshot }
+    let current = try await refresh()
+    try Task.checkCancellation()
+    guard current.matches(snapshot, "incarnation", "revision") else { throw DesktopError.stale }
+    return current
+}
+
+func taskRuntimeStep(_ scope: PreparationScope, rows: [J], evidence: J, localRoles: Set<String> = []) throws -> PreparationStep {
     let task = scope.task, project = scope.project, trip = project["trip"]
     let setup = activatedSetup(scope), configuration = trip["configuration"]
     let validDraft = !task.id.isEmpty && task["project_id"] == project["id"] && task["lifecycle"] == "backlog" &&
@@ -331,7 +375,7 @@ func taskRuntimeStep(_ scope: PreparationScope, rows: [J], localRoles: Set<Strin
             return .blocked("\(role.name) · A local check covers separate workspaces only. Choose a separate workspace or review paid tests in Project setup before using Original folder.")
         }
         guard role.custom == (chosen != TicketRole(project["settings"]["roles"][key])),
-              role.firstUse || (role.supported && role.hasProof(in: scope.state)) ||
+              role.firstUse || (role.supported && role.hasProof(in: evidence)) ||
                 (row["status"] == "unverified" && row["exact_runtime_authority"] == false),
               row["task_profile_activated"] == true || row["task_profile_activated"] == false,
               role.matchesReceipts(scope.replies) else { throw DesktopError.stale }
@@ -445,6 +489,11 @@ private func runtimeAction(_ role: TaskRuntimeRole, setup: J, scope: Preparation
             !$0.id.isEmpty && $0["id"] == probe["session_id"] && $0["role"] == probe["role"] &&
                 $0["attempt_id"] == probe["attempt_id"] && $0["status"] == probe["session_status"]
         }) else { return stopped }
+        if session["status"] == "interrupt_requested" && probe["state"].oneOf("running", "evidence_recorded") {
+            // The service stops a completed interactive turn before it can
+            // resume the conversation or publish its evidence.
+            return .wait("Waiting for \(role.name) to stop…", role: role.role)
+        }
         if ["launch_reserved", "running"].contains(session["status"].text) {
             let status = "Checking \(role.name) access…"
             let live = scope.state.row("active_sessions", session.id)

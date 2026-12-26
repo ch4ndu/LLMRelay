@@ -4,6 +4,38 @@ use serde::{de::IgnoredAny, Deserialize, Serialize};
 use serde_json::json;
 use std::time::{Duration, Instant};
 
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Profile {
+    pub model: String,
+    pub effort: String,
+}
+
+impl Default for Profile {
+    fn default() -> Self {
+        Self {
+            model: super::protection::MODEL.into(),
+            effort: super::protection::EFFORT.into(),
+        }
+    }
+}
+
+impl Profile {
+    pub(super) fn choices() -> [Self; 3] {
+        [
+            Self::default(),
+            Self {
+                effort: "medium".into(),
+                ..Self::default()
+            },
+            Self {
+                model: "claude-opus-5-5".into(),
+                ..Self::default()
+            },
+        ]
+    }
+}
+
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ProjectReview {
@@ -20,6 +52,9 @@ pub(super) enum Command {
         operation_id: String,
         expected_version: i64,
         title: String,
+        // Older open requests predate selectable models and always used Opus 5.6 High.
+        #[serde(default)]
+        profile: Profile,
         #[serde(deserialize_with = "Option::deserialize")]
         project_id: Option<String>,
         #[serde(deserialize_with = "Option::deserialize")]
@@ -55,6 +90,7 @@ pub(super) struct Target {
 impl Command {
     pub(super) fn valid_scope(&self) -> bool {
         match self {
+            Self::Open { profile, .. } if !Profile::choices().contains(profile) => false,
             Self::Open {
                 text_only: false, ..
             }
@@ -196,6 +232,7 @@ struct Event {
     session_id: Option<String>,
     response: Option<ControlReply>,
     model: Option<String>,
+    effort: Option<ReportedEffort>,
     tools: Option<Vec<IgnoredAny>>,
     mcp_servers: Option<Vec<IgnoredAny>>,
     message: Option<Assistant>,
@@ -206,6 +243,21 @@ struct Event {
     #[serde(default)]
     errors: Vec<IgnoredAny>,
     is_error: Option<bool>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum ReportedEffort {
+    Name(String),
+    Detail { level: String },
+}
+
+impl ReportedEffort {
+    fn name(&self) -> &str {
+        match self {
+            Self::Name(name) | Self::Detail { level: name } => name,
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -224,6 +276,7 @@ struct Assistant {
     #[serde(default, deserialize_with = "supplied_session")]
     session_id: Option<String>,
     model: Option<String>,
+    effort: Option<ReportedEffort>,
     stop_reason: Option<String>,
 }
 
@@ -253,13 +306,14 @@ enum Phase {
 #[derive(Default)]
 pub(super) struct Conversation {
     session: String,
+    profile: Profile,
     phase: Phase,
     line: Vec<u8>,
     partial_since: Option<Instant>,
 }
 
 impl Conversation {
-    pub(super) fn new(session: uuid::Uuid) -> (Self, String) {
+    pub(super) fn new(session: uuid::Uuid, profile: Profile) -> (Self, String) {
         let request = uuid::Uuid::new_v4().to_string();
         let initialize = json!({"type":"control_request","request_id":request,
             "request":{"subtype":"initialize"}})
@@ -268,6 +322,7 @@ impl Conversation {
         (
             Self {
                 session: session.to_string(),
+                profile,
                 phase: Phase::Initializing {
                     request,
                     confirmed: false,
@@ -372,6 +427,14 @@ impl Conversation {
         let bound = event.session_id.as_deref() == Some(self.session.as_str());
         ensure!(
             (event.session_id.is_none() || bound)
+                && event
+                    .model
+                    .as_ref()
+                    .is_none_or(|model| model == &self.profile.model)
+                && event
+                    .effort
+                    .as_ref()
+                    .is_none_or(|effort| effort.name() == self.profile.effort)
                 && event.error.is_none()
                 && event.errors.is_empty()
                 && event.permission_denials.is_empty()
@@ -415,7 +478,7 @@ impl Conversation {
             ("auth_status" | "rate_limit_event", _, _) => {}
             ("system", Some("init"), Phase::Sent) if bound => {
                 ensure!(
-                    event.model.as_deref() == Some(super::protection::MODEL)
+                    event.model.as_ref() == Some(&self.profile.model)
                         && event.tools.is_some()
                         && event.mcp_servers.is_some(),
                     STOPPED
@@ -433,7 +496,11 @@ impl Conversation {
                         && message
                             .model
                             .as_deref()
-                            .is_none_or(|model| model == super::protection::MODEL)
+                            .is_none_or(|model| model == self.profile.model)
+                        && message
+                            .effort
+                            .as_ref()
+                            .is_none_or(|effort| effort.name() == self.profile.effort)
                         && message.stop_reason.as_deref() != Some("tool_use"),
                     STOPPED
                 );

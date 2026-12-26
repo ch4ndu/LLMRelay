@@ -6709,8 +6709,8 @@ fn assert_provider_free_setup_dispatch(role: RoleKind) {
         .unwrap();
     let prompt = agentpane::trip::setup_launch_prompt(&fixture.store, &attempt, role).unwrap();
     for instruction in [
-        "service-provided executable's `role report --json` command",
-        "existing `role context` command wiring, not terminal prose",
+        "Skip role context, including --index and --page",
+        "use the exact executable named below to submit one capability_observed report through `role report --json`, then stop",
         "model_evidence must be a nonempty string, not an object or blank",
     ] {
         assert!(
@@ -6718,6 +6718,7 @@ fn assert_provider_free_setup_dispatch(role: RoleKind) {
             "profile prompt omitted {instruction}"
         );
     }
+    assert!(!prompt.contains("existing `role context` command wiring"));
     if role == RoleKind::Implementer {
         let workspace: String = fixture
             .connection()
@@ -6735,7 +6736,7 @@ fn assert_provider_free_setup_dispatch(role: RoleKind) {
         )));
     } else {
         assert!(prompt.contains(
-            "For read-only roles, do not use any tool except the service-provided executable's authenticated `role context` and `role report --json` transport, and do not write any file."
+            "For read-only roles, make no file changes and use only the authenticated report command at reporting time."
         ));
         assert!(!prompt.contains("Do not use tools or write any file."));
     }
@@ -40135,6 +40136,79 @@ fn check_claude_readonly_permissions(version: &str) {
         providers::shell_quote(&executable.to_string_lossy())
     );
     let helper = providers::shell_quote(&executable.to_string_lossy());
+    let direct = format!("{helper} role context");
+    assert!(matches!(
+        begin("ordinary-direct", "Bash", &direct),
+        agentpane::permissions::BridgeStart::Immediate(_)
+    ));
+    fixture.execute(
+        "UPDATE sessions SET validation_cell='trip_setup_probe' WHERE id='session'",
+        [],
+    );
+    assert!(matches!(
+        begin("setup-paged", "Bash", &page_command),
+        agentpane::permissions::BridgeStart::Immediate(_)
+    ));
+    let agentpane::permissions::BridgeStart::Pending {
+        request_id: setup_request,
+    } = begin("setup-direct", "Bash", &direct)
+    else {
+        panic!("the exact setup context command needs a one-time decision")
+    };
+    fixture.assert_scalar::<i64>(&format!("SELECT COUNT(*) FROM permission_requests WHERE id='{setup_request}' AND family_json IS NULL"), 1);
+    fixture.execute(
+        "UPDATE sessions SET validation_cell=NULL WHERE id='session'",
+        [],
+    );
+    assert_eq!(
+        consume_permission(
+            &fixture,
+            &setup_request,
+            "boot",
+            "setup-direct",
+            "credential",
+            &context
+        ),
+        "deny"
+    );
+    fixture.execute(
+        "UPDATE sessions SET validation_cell='trip_runtime_probe' WHERE id='session'",
+        [],
+    );
+    let agentpane::permissions::BridgeStart::Pending {
+        request_id: runtime_request,
+    } = begin("runtime-direct", "Bash", &direct)
+    else {
+        panic!("the first functional invocation requires direct context")
+    };
+    decide_permission(
+        &fixture,
+        "runtime-context-once",
+        &runtime_request,
+        PermissionDecision::ApproveOnce,
+        None,
+        "",
+    );
+    fixture.execute("UPDATE sessions SET resume_count=1 WHERE id='session'", []);
+    assert_eq!(
+        consume_permission(
+            &fixture,
+            &runtime_request,
+            "boot",
+            "runtime-direct",
+            "credential",
+            &context
+        ),
+        "deny"
+    );
+    assert!(matches!(
+        begin("runtime-recall", "Bash", &direct),
+        agentpane::permissions::BridgeStart::Immediate(_)
+    ));
+    fixture.execute(
+        "UPDATE sessions SET validation_cell=NULL,resume_count=0 WHERE id='session'",
+        [],
+    );
     let selection = format!(
         r#"{helper} role select-checks --json '{{"check_ids":["adc06031-7dfe-4709-a3a3-a83799591a56"]}}'"#
     );
@@ -58746,6 +58820,32 @@ fn m6_attention_routes_setup_recovery_only_to_the_current_setup_operation() {
         ],
         "setup recoveries open only the current setup operation, their actions fold, and the fixture task stays hidden"
     );
+
+    // A skipped test can still need ownership recovery. Once that is resolved,
+    // do not send the user to retry an operation that was already replaced.
+    fixture.execute_batch(r#"UPDATE sessions SET status='exited',exit_json='{"process_group_quiescent":true}' WHERE id='qs-old';
+        UPDATE role_generations SET status='exited' WHERE id='qg-old';
+        INSERT INTO restart_candidates(session_id,attempt_id,task_id,source,state,reason,result_json,created_at,updated_at)
+        VALUES('qs-old','qa-old','q-validation','planned_shutdown','skipped','setup changed','{}','2026-01-01','2026-01-01');"#);
+    let restart = || {
+        workflow::state(&fixture.store)
+            .unwrap()
+            .decisions
+            .into_iter()
+            .find(|d| {
+                d.subject.session_id.as_deref() == Some("qs-old")
+                    && d.reason_code.starts_with("restart.")
+                    && d.reason_code != "restart.hold_active"
+            })
+            .unwrap()
+            .reason_code
+    };
+    assert_eq!(restart(), "restart.candidate_unavailable");
+    fixture.execute(
+        "UPDATE recovery_records SET state='resolved' WHERE id='rq-old'",
+        [],
+    );
+    assert_eq!(restart(), "restart.complete");
 }
 
 fn commit_all(repository: &std::path::Path, message: &str) {

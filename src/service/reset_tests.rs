@@ -70,6 +70,57 @@ fn workspace_cleanup_holds_an_open_file_at_review_and_unlink() -> Result<()> {
 }
 
 #[test]
+fn recovery_before_setup_observes_the_selection_without_creating_a_workspace() -> Result<()> {
+    let (home, paths, next) = folders()?;
+    fs::remove_dir_all(&paths.root)?;
+    for selection in [Selection::Default, Selection::Explicit] {
+        let source = match selection {
+            Selection::Default => paths.clone(),
+            Selection::Explicit => {
+                InstancePaths::resolve(Some(paths.root.with_file_name("Trial")))?
+            }
+        };
+        let request = Switch {
+            destination: &next,
+            create: false,
+            selection,
+            confirm: None,
+            journals: Some(("absent", "absent")),
+        };
+        let result = request.execute(&home, &source, Some(reset::Action::Recover), None, None)?;
+        assert_eq!(result["selected_root"], json!(source.root));
+        assert_eq!(result["phase"], "preview");
+        assert_eq!(result["source_inventory"]["database"]["state"], "empty");
+        assert!(result["operation_id"].is_null());
+        let actions = result["actions"].as_object().context("Missing actions")?;
+        assert!(actions.values().all(|action| action["available"] == false));
+        assert!(request.run(&home, &source).is_err());
+        assert!(!source.root.try_exists()? && !next.try_exists()?);
+
+        let journal = reset::journal_directory(&home, &source);
+        create_owned_directories(&home, &journal)?;
+        let pending = journal.join("pending.json");
+        crate::config::atomic_write_mode(&pending, b"saved", Some(0o600))?;
+        let error = request
+            .execute(&home, &source, Some(reset::Action::Recover), None, None)
+            .unwrap_err();
+        assert!(error.to_string().contains("already has saved work"));
+        assert_eq!(fs::read(&pending)?, b"saved");
+        fs::remove_file(pending)?;
+
+        create_owned_directories(&home, &source.state)?;
+        drop(Store::open(&source.database)?);
+        let ready = request.execute(&home, &source, Some(reset::Action::Recover), None, None)?;
+        assert_eq!(ready["phase"], "preview");
+        assert_eq!(ready["source_inventory"]["database"]["state"], "compatible");
+        assert!(ready["recovery"].is_null());
+    }
+    assert!(!shutdown::directory(&home).try_exists()?);
+    fs::remove_dir_all(home)?;
+    Ok(())
+}
+
+#[test]
 fn workspace_switch_preview_leaves_both_roots_and_sidecars_untouched() -> Result<()> {
     let (home, paths, next) = folders()?;
     drop(Store::open(&paths.database)?);

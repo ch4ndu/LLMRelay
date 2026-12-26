@@ -14,6 +14,7 @@ WAIT_SECONDS = 1800
 OPUS_56_REVISIONS = {
     "2.1.354 (Claude Code)": "claude-354-manual-trust-v1",
     "2.1.356 (Claude Code)": "claude-356-manual-trust-v1",
+    "2.1.358 (Claude Code)": "claude-358-manual-trust-v1",
 }
 FIXTURE_VERSIONS = ("2.1.346", "2.1.347", "2.1.351", "2.1.352",
                     *(version.split()[0] for version in OPUS_56_REVISIONS))

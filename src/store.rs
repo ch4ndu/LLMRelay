@@ -4859,6 +4859,23 @@ impl Store {
         let Some((role, workspace, claude_process)) = current_invocation else {
             bail!("hook credential or invocation identity is revoked, stale, or no longer running")
         };
+        if context.provider == Provider::Claude
+            && (envelope.payload.get("model").is_some() || envelope.payload.get("effort").is_some())
+        {
+            let selected: Option<(String, String)> = transaction.query_row(
+                "SELECT json_extract(launch_config_json,'$.model'),json_extract(launch_config_json,'$.effort')
+                 FROM sessions WHERE id=?1 AND json_extract(launch_config_json,'$.model')=?2",
+                params![context.session_id, crate::providers::claude::OPUS_56],
+                |row| Ok((row.get(0)?,row.get(1)?)),
+            ).optional()?;
+            if let Some((model, effort)) = selected {
+                crate::providers::claude::require_hook_selection(
+                    &model,
+                    &effort,
+                    &envelope.payload,
+                )?;
+            }
+        }
         if context.provider == Provider::Claude && event_name == "PreToolUse" {
             crate::providers::claude::require_main_probe_authority(
                 &transaction,
@@ -8602,8 +8619,10 @@ impl Store {
             "SELECT id FROM capabilities WHERE provider=?1 AND executable_version=?2 AND role=?3 AND mode='interactive_pty' AND config_hash=?4",
             params![launch.provider.to_string(),launch.executable_version,launch.role.to_string(),key], |row| row.get::<_,String>(0),
         ).optional()?.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        let observed_effort =
+            crate::trip::reported_effort(&tx, &proof.session_id, &generation, &identity)?;
         let result = serde_json::json!({"qualification_contract":"functional-v2","status":"supported",
-            "capability_id":id,"provider":launch.provider,"version":launch.executable_version,"role":launch.role,
+            "observed_effort":observed_effort,"capability_id":id,"provider":launch.provider,"version":launch.executable_version,"role":launch.role,
             "model":identity.model,"effort":identity.effort,"config_hash":key,"capability_identity":identity,
             "session_id":proof.session_id,"native_session_id":native,"evidence_reference":proof.evidence_reference,
             "functional_observations":observations,"runtime_scope":runtime_scope,"runtime_scopes":scopes,
@@ -13742,7 +13761,7 @@ impl Store {
             &transaction,
             session_id,
             &capability_key,
-            &launch.cwd,
+            launch,
             &self.compatibility_bundles,
         )?;
         let typed_setup_resume =
@@ -14414,7 +14433,7 @@ impl Store {
             &tx,
             session_id,
             &capability_key,
-            &launch.cwd,
+            launch,
             &self.compatibility_bundles,
         )?;
         let capability_supported =
@@ -15091,13 +15110,13 @@ fn codex_proof_revision(
              AND json_extract(s.launch_config_json,'$.execution_policy_hash')=eb.policy_hash
              AND json_extract(s.launch_config_json,'$.argv[0]')=?3
              AND json_extract(s.launch_config_json,'$.model')=?4
-             AND json_extract(s.launch_config_json,'$.effort')='high'
+             AND json_extract(s.launch_config_json,'$.effort') IN ('medium','high')
              AND json_type(s.launch_config_json,'$.checkout_scope') IS NULL
              AND json_type(s.capability_identity_json,'$.security_policy.checkout_scope') IS NULL
              AND json_extract(s.capability_identity_json,'$.provider')=s.provider
              AND json_extract(s.capability_identity_json,'$.executable_version')=s.executable_version
              AND json_extract(s.capability_identity_json,'$.security_policy.model')=?4
-             AND json_extract(s.capability_identity_json,'$.security_policy.effort')='high'
+             AND json_extract(s.capability_identity_json,'$.security_policy.effort')=json_extract(s.launch_config_json,'$.effort')
              AND json_extract(s.capability_identity_json,'$.security_policy.transport')=?5
              AND json_extract(s.capability_identity_json,'$.security_policy.credential')='bridge_only'
              AND json_extract(s.capability_identity_json,'$.hook_revision')=?5
@@ -15166,7 +15185,7 @@ pub(crate) fn require_codex_trip_peer(
     };
     use crate::providers::{CODEX_TRIP_BRIDGE, CODEX_WRITER_BRIDGE};
 
-    let (version, launch_version, bridge, process, cell, cwd, root, setup, binding): (
+    let (version, launch_version, bridge, process, cell, cwd, root, setup, binding, effort): (
         String,
         Option<String>,
         Option<bool>,
@@ -15175,6 +15194,7 @@ pub(crate) fn require_codex_trip_peer(
         Option<String>,
         Option<String>,
         bool,
+        Option<String>,
         Option<String>,
     ) = connection.query_row(
         "SELECT executable_version, json_extract(launch_config_json,'$.executable_version'),
@@ -15185,12 +15205,12 @@ pub(crate) fn require_codex_trip_peer(
             AND json_extract(launch_config_json,'$.argv[0]') IS ?2
             AND json_extract(launch_config_json,'$.security_policy.transport') IS ?4
             AND json_extract(launch_config_json,'$.model') IS ?7
-            AND json_extract(launch_config_json,'$.effort') IS 'high'
+            AND COALESCE(json_extract(launch_config_json,'$.effort') IN ('medium','high'),0)
           END, process_identity_json, validation_cell,
             json_extract(launch_config_json,'$.cwd'),
             json_extract(launch_config_json,'$.security_policy.instance_root'),
             COALESCE(json_array_length(launch_config_json,'$.security_policy.denied_read_floor.additional_denied_roots'),0)>0,
-            json_extract(launch_config_json,'$.compatibility')
+            json_extract(launch_config_json,'$.compatibility'),json_extract(launch_config_json,'$.effort')
          FROM sessions WHERE id=?1",
         params![
             session,
@@ -15212,6 +15232,7 @@ pub(crate) fn require_codex_trip_peer(
                 row.get(6)?,
                 row.get(7)?,
                 row.get(8)?,
+                row.get(9)?,
             ))
         },
     )?;
@@ -15269,7 +15290,7 @@ pub(crate) fn require_codex_trip_peer(
     if let Some(event) = hook {
         if event["transport"] != TRIP_TRANSPORT
             || event["model"] != MODEL
-            || event["effort"] != "high"
+            || event["effort"].as_str() != effort.as_deref()
             || !match event["hook_event_name"].as_str() {
                 Some(
                     "SessionStart" | "UserPromptSubmit" | "PreToolUse" | "PostToolUse" | "Stop",
@@ -15301,7 +15322,7 @@ pub(crate) fn terminal_input_supported(connection: &Connection, session_id: &str
                 AND json_extract(launch_config_json,'$.provider') IS 'codex'
                 AND json_extract(launch_config_json,'$.role') IS 'manager'
                 AND json_extract(launch_config_json,'$.model') IS ?4
-                AND json_extract(launch_config_json,'$.effort') IS 'high'
+                AND COALESCE(json_extract(launch_config_json,'$.effort') IN ('medium','high'),0)
                 AND json_extract(launch_config_json,'$.security_policy.transport') IS ?5
                 AND json_extract(launch_config_json,'$.security_policy.manager_terminal') IS ?6
                 AND json_extract(launch_config_json,'$.security_policy.denied_read_floor.additional_denied_roots') IS '[]'
@@ -22219,7 +22240,7 @@ fn validate_frozen_capability(
     connection: &rusqlite::Connection,
     session_id: &str,
     current_key: &str,
-    cwd: &std::path::Path,
+    launch: &LaunchConfig,
     bundles: &crate::provider_compatibility::BundleSet,
 ) -> Result<()> {
     let frozen: Option<(Option<String>, Option<String>)> = connection
@@ -22239,13 +22260,16 @@ fn validate_frozen_capability(
         serde_json::from_str(&frozen_identity)?;
     crate::providers::require_current_capability_identity_with_bundles(
         &frozen_identity,
-        cwd,
+        &launch.cwd,
         bundles,
     )?;
     let frozen = frozen_key.ok_or_else(|| {
         anyhow!("session predates frozen capability identity; exact resume requires a fresh accounted session")
     })?;
+    // Two efforts can qualify together, but a retained session must resume
+    // with the exact effort it started with.
     if frozen != current_key
+        || frozen_identity.effort != launch.effort
         || crate::providers::capability_identity_key(&frozen_identity)? != frozen
     {
         bail!("executable, hook, security policy, arguments, environment, model, or effort changed; exact resume requires a fresh accounted session")
@@ -23024,9 +23048,8 @@ pub(crate) fn session_capability_is_current_in(
         )?;
         let proof: serde_json::Value = serde_json::from_str(&proof)?;
         if crate::providers::capability_identity_key(&identity)? != key
-            || crate::providers::capability_identity_key(&crate::providers::capability_identity(
-                &launch,
-            )?)? != key
+            || serde_json::to_value(&identity)?
+                != serde_json::to_value(crate::providers::capability_identity(&launch)?)?
         {
             bail!("session capability differs from its frozen launch identity")
         }
@@ -23057,13 +23080,14 @@ fn require_capability_proof_contract_in(
     let session = proof["session_id"]
         .as_str()
         .context("capability proof has no frozen source session")?;
-    let identity: String = connection
+    let (identity, launched_effort): (String, Option<String>) = connection
         .query_row(
             "SELECT COALESCE((SELECT p.capability_identity_json FROM trip_runtime_probes p
-           WHERE p.session_id=s.id AND p.capability_key=?2),s.capability_identity_json)
+           WHERE p.session_id=s.id AND p.capability_key=?2),s.capability_identity_json),
+           json_extract(s.launch_config_json,'$.effort')
          FROM sessions s WHERE s.id=?1",
             params![session, key],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()?
         .context("capability proof source session is missing")?;
@@ -23083,6 +23107,21 @@ fn require_capability_proof_contract_in(
     };
     if expected != key {
         bail!("capability proof key differs from its frozen source identity")
+    }
+    if proof
+        .get("effort")
+        .is_some_and(|tested| tested != &identity["effort"])
+        || proof
+            .get("observed_effort")
+            .filter(|value| !value.is_null())
+            .is_some_and(|observed| observed != &identity["effort"])
+        || (contract == QualificationContract::FunctionalV2
+            && (launched_effort.is_some_and(|effort| identity["effort"] != effort)
+                || proof
+                    .get("capability_identity")
+                    .is_some_and(|tested| tested != &identity)))
+    {
+        bail!("capability proof differs from the settings of its frozen source session")
     }
     crate::providers::require_qualification_contract(&identity["security_policy"], proof)?;
     Ok(identity)
@@ -23443,6 +23482,18 @@ fn codex_trip_bridge_binds_hooks_and_role_requests_to_the_registered_root() -> R
         bind(VERSION, &launch)?;
         check(role, &peer, None)?;
         check(role, &peer, Some(&hook))?;
+        let mut medium = launch.clone();
+        medium["effort"] = "medium".into();
+        let mut medium_hook = hook.clone();
+        medium_hook["effort"] = "medium".into();
+        assert!(check(role, &peer, Some(&medium_hook)).is_err());
+        bind(VERSION, &medium)?;
+        check(role, &peer, Some(&medium_hook))?;
+        assert!(check(role, &peer, Some(&hook)).is_err());
+        medium["effort"] = Value::Null;
+        bind(VERSION, &medium)?;
+        assert!(check(role, &peer, None).is_err());
+        bind(VERSION, &launch)?;
         let mut permission = hook.clone();
         permission["hook_event_name"] = "PermissionRequest".into();
         permission["tool_name"] = "exec_command".into();

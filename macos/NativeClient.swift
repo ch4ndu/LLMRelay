@@ -319,8 +319,13 @@ struct DesktopRequest: Codable, Equatable {
     var commandTimeout: TimeInterval {
         if isDelivery { return body?["action"] == "cancel" ? 30 : 1200 }
         if path == "/api/delivery/preview", body?["live"] == true { return 600 }
+        // A cold preview also verifies the installed packages and runs local
+        // policy checks. Mixed team reviews inspect each CLI in sequence.
+        if kind == "provider_validation_preview" {
+            let tools = Set((body?["selections"].items ?? []).map { $0["provider"].text })
+            return tools.count > 1 ? 150 : 90
+        }
         if localCheck || path == "/api/providers/agy/installation" || path == "/api/providers/agy/models" ||
-            kind == "provider_validation_preview" ||
             path == "/api/compatibility/refresh" { return 40 }
         return 15
     }
@@ -4502,7 +4507,11 @@ final class DesktopModel: ObservableObject {
         if let confirmation, preparation?.requestID == confirmation.id { preparation?.requestID = nil }
         confirmation = nil
         problem = draftDetached ? .changed : error
-        preparation?.pauseForRefresh()
+        if case .unavailable = error, !draftDetached, pending == nil {
+            preparation?.pauseForRefresh(missedPoll: true)
+        } else {
+            preparation?.pauseForRefresh()
+        }
         for run in queuedFolderChecks.values { run.pauseForRefresh() }
     }
 
@@ -5814,6 +5823,15 @@ final class DesktopModel: ObservableObject {
               approvedStep: review == nil, writerControl: step.writerControl,
               onSuccess: { [weak self, weak run] response in
                   guard let self, let run, self.preparation === run else { return }
+                  // Saving a new team replaces the setup that opened this page.
+                  // Retire only that link after the matching revision succeeds.
+                  if run.projectSetup, run.selected(self), self.target["kind"] == "project_setup",
+                     self.target["project_id"].text == run.projectID,
+                     step.body["action"] == "revise_setup_draft",
+                     step.body["setup_operation_id"] == self.target["setup_operation_id"],
+                     response["result"].revisesSetup(step.body["setup_operation_id"]) {
+                      self.clearTarget()
+                  }
                   run.record(step, response: response)
               })
         if !busy && confirmation == nil { run.block(message.isEmpty ? "Couldn’t save the request." : message) }
