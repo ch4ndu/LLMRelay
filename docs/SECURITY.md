@@ -31,7 +31,7 @@ Slack if it was exposed.
 The Mac accepts standard HTTPS webhooks on `hooks.slack.com` and refuses
 redirects. Saving a URL cannot verify who can read the channel. Check
 membership, retention and device previews before enabling any project names
-or task titles. The [pilot](SLACK_REMOTE.md) sends generic text by default.
+or task titles. The [Slack pilot](OPERATIONS.md#slack-alerts) sends generic text by default.
 It uses fixed summaries and omits labels outside a short, conservative
 format. Only opt in to labels that are safe to share. Slack cannot grant
 permissions, answer a Manager or approve a Git action.

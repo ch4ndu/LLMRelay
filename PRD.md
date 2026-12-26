@@ -144,7 +144,7 @@ distinguish work completed, work attempted and work that never started.
 Silence is never approval or evidence of success.
 
 **Optional Slack alerts.** I can choose projects and events for a private
-channel in [Slack settings](docs/SLACK_REMOTE.md#one-time-laptop-setup).
+channel in [Slack settings](docs/OPERATIONS.md#slack-alerts).
 Alerts start off. I can send a generic test before enabling them. I choose
 which projects can share names, titles or fixed summaries. Quiet hours
 defer new waits and resolved requests drop out. The Mac checks current

@@ -343,10 +343,32 @@ every episode. AgentPane remains the complete attention surface.
 
 ### Slack alerts
 
-Open **Settings → Notifications → Slack** and follow the
-[private-channel setup](SLACK_REMOTE.md#one-time-laptop-setup).
-Keep the Mac awake with the menu app and service running. Closing the
-window is fine. macOS notification permission is independent.
+Slack alerts are optional and independent of macOS notification permission.
+The Mac sends messages to one private channel. Answer requests in AgentPane.
+
+1. Join or create a private channel. Check its membership and retention rules.
+   Get workspace approval to install an app if required.
+2. In [Slack app settings](https://api.slack.com/apps), create or select a dedicated
+   app. Enable [Incoming Webhooks](https://docs.slack.dev/messaging/sending-messages-using-incoming-webhooks/).
+   Choose **Add New Webhook to Workspace**, select the private channel and authorize it.
+   This setup needs no bot token, public endpoint, inbound port, MCP server or AI call.
+3. On the Mac, open **AgentPane → Settings → Notifications → Slack**.
+   Paste the URL into **Incoming webhook URL** and choose **Save webhook**.
+   Saving or replacing the URL turns off alerts and sends nothing. The URL stays
+   in macOS Keychain. Treat it like a password. Keep it out of chats and screenshots.
+4. Choose **Send generic test**. Confirm receipt in the intended channel and
+   on your phone. Check Slack mobile notifications for that channel if needed.
+   Once Slack accepts a request, phone delivery still depends on your settings
+   and connection.
+5. Under **Projects and privacy**, choose the projects to watch. Messages
+   are generic unless you allow a project name, task title or fixed event
+   summary for that project. Choose only labels that everyone in the channel
+   can read. AgentPane omits some labels for safety.
+6. Review **Events**, set local quiet hours if needed and enable **Send Slack
+   alerts**. Equal start and end times silence automatic alerts all day.
+   Leave the Mac awake and online with the menu app and service running.
+   **Close Window** is fine. **Quit AgentPane** stops alerts.
+
 If delivery is unknown, check the channel before sending another test.
 On Keychain failure use **Reconnect Slack**, test the destination and
 turn alerts back on. A service or app restart skips existing waits.
