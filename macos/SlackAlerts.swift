@@ -232,10 +232,13 @@ final class SlackAlerts: ObservableObject {
         }
         guard enabled, !boot.isEmpty else { return false }
         let date = now()
-        // Timed observations can appear without a new database revision.
-        let changed = sourceIDs != sources
-        sourceIDs = sources
-        return changed || self.revision != revision ||
+        // Timed observations can change at the same revision. A status refresh
+        // can displace the queued read, so only observe can restore the revision.
+        if sourceIDs != sources {
+            sourceIDs = sources
+            self.revision = nil
+        }
+        return self.revision != revision ||
             (!pending.isEmpty && !busy && date >= nextPost && !preferences.isQuiet(date))
     }
 
