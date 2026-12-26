@@ -126,6 +126,21 @@ pub(super) fn project(
     }) {
         project_recoveries.push("database-restore-hold");
     }
+    // A held End can still own a stop on the previous attempt. When the
+    // deadline row falls out of history its continuation action disappears
+    // too, so check the exact stop binding in storage under the same revision.
+    let held_end_tasks = sources
+        .task_end
+        .iter()
+        .filter(|end| end.phase == crate::domain::EndPhase::Held)
+        .filter_map(|end| {
+            let task = sources
+                .task_with_active_attempt(end.attempt_id.as_deref()?)
+                .filter(available)?;
+            (task.lifecycle == "ending" && task.id == end.task_id && task.version == end.version)
+                .then_some(&task.id)
+        })
+        .collect::<Vec<_>>();
     let missing: bool = db.query_row(
         &format!(
             "WITH current_attempts(id) AS (SELECT value FROM json_each(?4))
@@ -138,6 +153,17 @@ pub(super) fn project(
             UNION ALL SELECT 1 FROM recovery_records WHERE state='attention_required'
               AND (attempt_id IN (SELECT id FROM current_attempts) OR id IN (SELECT value FROM json_each(?5)))
               AND id NOT IN (SELECT value FROM json_each(?2))
+            UNION ALL SELECT 1 FROM recovery_records r
+              JOIN sessions s ON s.id=r.session_id AND s.process_identity_json=r.process_identity_json
+              JOIN role_generations g ON g.id=s.role_generation_id AND g.attempt_id=r.attempt_id
+              JOIN attempts a ON a.id=g.attempt_id
+              WHERE a.task_id IN (SELECT value FROM json_each(?6))
+              AND r.state='attention_required' AND json_extract(r.detail_json,'$.kind')='graceful_stop_deadline'
+              AND s.status IN ('interrupt_requested','recovery_required') AND json_type(s.process_identity_json)='object'
+              AND g.id=json_extract(r.detail_json,'$.role_generation_id')
+              AND s.transcript_epoch=json_extract(r.detail_json,'$.transcript_epoch')
+              AND s.interrupt_requested_at=json_extract(r.detail_json,'$.interrupt_requested_at')
+              AND (r.id NOT IN (SELECT value FROM json_each(?2)) OR s.id NOT IN (SELECT value FROM json_each(?1)))
             UNION ALL SELECT 1 FROM permission_requests pr WHERE {}
               AND pr.attempt_id IN (SELECT id FROM current_attempts)
               AND pr.id NOT IN (SELECT value FROM json_each(?3)))",
@@ -168,6 +194,7 @@ pub(super) fn project(
             )?,
             serde_json::to_string(&current_attempts)?,
             serde_json::to_string(&project_recoveries)?,
+            serde_json::to_string(&held_end_tasks)?,
         ],
         |row| row.get(0),
     )?;
@@ -1017,6 +1044,59 @@ fn notification_waits_only_require_current_sources_beyond_dashboard_history() ->
     assert!(desktop_workspace(&store, "instance", "boot")?
         .get("notification_waits")
         .is_none());
+    Ok(())
+}
+
+#[test]
+fn notification_waits_preserve_a_held_end_stop_beyond_recovery_history() -> Result<()> {
+    let store = store_with_attempt()?;
+    store.lock()?.execute_batch(
+        "INSERT INTO role_generations(id,attempt_id,role,provider,generation,config_revision,status,authority_generation,created_at,updated_at)
+           VALUES('g','a','manager','codex',1,1,'running','authority','2026-01-01','2026-01-01');
+         INSERT INTO sessions(id,role_generation_id,provider,status,launch_config_json,executable_version,
+             transcript_epoch,process_identity_json,created_at,updated_at)
+           VALUES('s','g','codex','running','{}','fixture','epoch',
+             json_object('pid',42,'process_group_id',42,'native_start_marker','fixture','observed_started_at','2026-01-01'),
+             '2026-01-01','2026-01-01');
+         UPDATE attempts SET status='rework_staging' WHERE id='a';
+         INSERT INTO attempts(id,task_id,context_id,phase,base_revision,configuration_revision,status,
+             parent_attempt_id,created_at,updated_at)
+           VALUES('child','t','ctx','planning','base',1,'materialization_pending','a','2026-01-02','2026-01-02');
+         UPDATE tasks SET lifecycle='ending',attention='none' WHERE id='t';
+         INSERT INTO task_ends(task_id,end_id,version,choice,phase,reason,scope_hash,review_key,updated_at)
+           VALUES('t','end',1,'keep','held','Waiting for stop','scope','key','2026-01-03');
+         UPDATE sessions SET status='recovery_required',interrupt_requested_at='2026-01-02',
+             updated_at='2026-01-03' WHERE id='s';
+         INSERT INTO recovery_records(id,session_id,attempt_id,state,process_identity_json,detail_json,created_at,updated_at)
+           SELECT 'stop',id,'a','attention_required',process_identity_json,
+             json_object('kind','graceful_stop_deadline','role_generation_id',role_generation_id,
+               'transcript_epoch',transcript_epoch,'interrupt_requested_at',interrupt_requested_at),
+             '2026-01-03','2026-01-03' FROM sessions WHERE id='s';",
+    )?;
+    let read = || desktop_workspace(&store, "instance", "boot");
+    let stop = desktop_episode_key("instance", &json!(["p", "t", ["recovery", "stop"]]));
+    assert!(read()?["notification_waits"]
+        .as_array()
+        .context("missing projection")?
+        .iter()
+        .any(|wait| wait["id"] == stop && wait["kind"] == "blocker"));
+
+    store.lock()?.execute_batch(
+        "WITH RECURSIVE newer(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM newer WHERE n<200)
+         INSERT INTO recovery_records(id,attempt_id,state,detail_json,created_at,updated_at)
+           SELECT 'resolved-'||n,'child','resolved','{}','2026-01-04','2026-01-04' FROM newer;",
+    )?;
+    assert!(read()?.get("notification_waits").is_none());
+
+    store.lock()?.execute(
+        "UPDATE sessions SET interrupt_requested_at='2026-01-05' WHERE id='s'",
+        [],
+    )?;
+    assert!(read()?["notification_waits"]
+        .as_array()
+        .context("missing projection after a new stop request")?
+        .iter()
+        .all(|wait| wait["id"] != stop));
     Ok(())
 }
 
