@@ -33,6 +33,59 @@ pub(crate) struct Conversations {
     grant: String,
     projects: HashMap<String, Conversation>,
     running: HashSet<String>,
+    finished: HashMap<String, Completion>,
+}
+
+// One non-message record per shared project. The job publishes this only
+// after its work returns and the print group is gone or never launched.
+struct Completion {
+    id: String,
+    hash: String,
+    epoch: Uuid,
+    turns: usize,
+    interrupted: bool,
+}
+
+pub(crate) fn remember_exit(job: &Job) {
+    if let Ok(mut state) = memory(&job.app) {
+        if state.grant == job.scope.grant {
+            let project = &job.intent.key.project;
+            let (epoch, turns, interrupted) = state
+                .projects
+                .get(project)
+                .map(|c| (c.epoch, c.turns.len(), c.interrupted))
+                .unwrap_or_default();
+            state.finished.insert(
+                project.clone(),
+                Completion {
+                    id: job.intent.id.clone(),
+                    hash: job.intent.hash.clone(),
+                    epoch,
+                    turns,
+                    interrupted,
+                },
+            );
+        }
+    }
+}
+
+pub(crate) fn finished(
+    app: &Application,
+    grant: &str,
+    project: &str,
+    id: &str,
+    hash: &str,
+    current: &Conversation,
+) -> Result<bool> {
+    let state = memory(app)?;
+    Ok(state.grant == grant
+        && state.finished.get(project).is_some_and(|proof| {
+            proof.id == id
+                && proof.hash == hash
+                && proof.epoch == current.epoch
+                && proof.turns == current.turns.len()
+                && proof.interrupted == current.interrupted
+        }))
 }
 
 fn memory(app: &Application) -> Result<MutexGuard<'_, Conversations>> {
@@ -48,6 +101,7 @@ pub(crate) fn history(app: &Application, grant: &str, project: &str) -> Result<C
     let mut memory = memory(app)?;
     if memory.grant != grant {
         memory.projects.clear();
+        memory.finished.clear();
         memory.grant = grant.into();
     }
     Ok(memory.projects.get(project).cloned().unwrap_or_default())
@@ -130,6 +184,23 @@ fn print_policy(app: &Application, home: &Path, folder: &Path) -> Result<String>
     ));
     ensure!(policy.len() <= 64 * 1024, "Sandbox too large");
     Ok(policy)
+}
+
+fn profile_id(profile: &super::protocol::Profile) -> String {
+    format!("print-v1/{}/{}", profile.model, profile.effort)
+}
+
+pub(crate) fn profile() -> serde_json::Value {
+    let selected = super::protocol::Profile::default();
+    serde_json::json!({"id":profile_id(&selected),"model":selected.model,"effort":selected.effort})
+}
+
+fn check_profile(selected: &super::protocol::Profile, reviewed: &str) -> Result<()> {
+    ensure!(
+        selected == &super::protocol::Profile::default() && reviewed == profile_id(selected),
+        "Chat profile changed"
+    );
+    Ok(())
 }
 
 fn plan(app: &Application) -> Result<(Folder, protection::Launch)> {
@@ -221,13 +292,11 @@ impl PrintChild {
     fn spawn(command: &mut Command) -> Result<Self> {
         let child = pipes(command).spawn()?;
         let group = child.id() as i32;
-        let owned = Self {
+        Ok(Self {
             child,
             group,
             reaped: false,
-        };
-        ensure!(owned.owns_group(), "Chat needs its own process group");
-        Ok(owned)
+        })
     }
 
     fn owns_group(&self) -> bool {
@@ -401,17 +470,7 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<String> {
     Ok(reply.result)
 }
 
-pub(crate) fn run(
-    job: &Job,
-    epoch: Uuid,
-    first: bool,
-    prompt: &[u8],
-    started: impl FnOnce() -> Result<()>,
-) -> Result<String> {
-    let app = &job.app;
-    let id = epoch.to_string();
-    let (mut folder, plan) = plan(app)?;
-    let mut command = launch::sandbox(&plan, false)?;
+fn print_arguments(command: &mut Command, selected: &super::protocol::Profile) {
     command.args([
         "--print",
         "--output-format",
@@ -427,10 +486,25 @@ pub(crate) fn run(
         "",
         "--disable-slash-commands",
         "--model",
-        &plan.profile.model,
+        &selected.model,
         "--effort",
-        &plan.profile.effort,
+        &selected.effort,
     ]);
+}
+
+pub(crate) fn run(
+    job: &Job,
+    epoch: Uuid,
+    first: bool,
+    reviewed_profile: &str,
+    prompt: &[u8],
+    started: impl FnOnce() -> Result<()>,
+) -> Result<String> {
+    let app = &job.app;
+    let id = epoch.to_string();
+    let (mut folder, plan) = plan(app)?;
+    let mut command = launch::sandbox(&plan, false)?;
+    print_arguments(&mut command, &plan.profile);
     let mut child = None;
     let result = (|| {
         let _admission = app
@@ -444,9 +518,15 @@ pub(crate) fn run(
             .map_err(|_| anyhow::anyhow!("Service busy"))?;
         plan.check_input(app)?;
         job.handoff(|db| {
+            check_profile(&plan.profile, reviewed_profile)?;
             reserve(db, &plan, &id, first)?;
             memory(app)?.running.insert(id.clone());
+            job.chat_spawning();
             child = Some(PrintChild::spawn(&mut command)?);
+            ensure!(
+                child.as_ref().is_some_and(PrintChild::owns_group),
+                "Chat needs its own process group"
+            );
             Ok(())
         })?;
         drop(_intake);
@@ -461,6 +541,9 @@ pub(crate) fn run(
         )
     })();
     let quiet = child.as_mut().is_none_or(|process| process.stop().is_ok());
+    if quiet {
+        job.chat_stopped();
+    }
     let registered = memory(app)?.running.remove(&id);
     if registered {
         folder.held = true;
@@ -476,6 +559,32 @@ pub(crate) fn run(
         folder.held = false;
     }
     result
+}
+
+#[cfg(test)]
+#[test]
+fn reviewed_profile_matches_print_argv() -> Result<()> {
+    let fixture: serde_json::Value =
+        serde_json::from_str(include_str!("../../contracts/mobile/v1/examples.json"))?;
+    let mut cli = Command::new("/bin/echo");
+    print_arguments(&mut cli, &Default::default());
+    let actual = String::from_utf8(cli.output()?.stdout)?;
+    let shown = profile();
+    assert_eq!(shown, fixture["chatProfile"]);
+    let reviewed = shown["id"].as_str().unwrap();
+    check_profile(&Default::default(), reviewed)?;
+    assert!(check_profile(&Default::default(), "old").is_err());
+    for desktop in super::protocol::Profile::choices().iter().skip(1) {
+        assert!(check_profile(desktop, reviewed).is_err());
+        assert!(check_profile(desktop, &profile_id(desktop)).is_err());
+        assert_eq!(profile(), shown);
+    }
+    assert!(actual.trim_end().ends_with(&format!(
+        "--model {} --effort {}",
+        shown["model"].as_str().unwrap(),
+        shown["effort"].as_str().unwrap()
+    )));
+    Ok(())
 }
 
 #[cfg(test)]

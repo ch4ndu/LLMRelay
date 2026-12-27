@@ -145,13 +145,14 @@ fn select<T>(call: &Call<'_>, read: impl FnOnce(&Connection) -> Result<T>) -> Re
 }
 
 fn latest(db: &Connection, task: &str) -> Result<Option<String>> {
-    Ok(db
-        .query_row(
-            "SELECT id FROM attempts WHERE task_id=?1 ORDER BY created_at DESC,rowid DESC LIMIT 1",
-            [task],
-            |row| row.get(0),
-        )
-        .optional()?)
+    let mut query = db.prepare(
+        "SELECT id,phase,status FROM attempts WHERE task_id=?1 ORDER BY created_at DESC,rowid DESC LIMIT 1",
+    )?;
+    let mut rows = query.query([task])?;
+    rows.next()?
+        .map(|row| summary::current_attempt(db, task, row, 0))
+        .transpose()
+        .map(|current| current.and_then(|a| a.id))
 }
 
 fn sensitive(value: &str) -> bool {

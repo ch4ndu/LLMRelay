@@ -3642,6 +3642,7 @@ pub struct Store {
     pub(crate) agy_writer_fixture_version: Option<String>,
     pub(crate) connection: Arc<Mutex<Connection>>,
     root_preparation: Arc<Mutex<()>>,
+    pub(crate) cleanup: Arc<crate::workspace::cleanup::Runtime>,
     pub(crate) compatibility_bundles: Arc<crate::provider_compatibility::BundleSet>,
     codex_usage_cache: Arc<Mutex<BTreeMap<String, (CodexUsageCandidate, CapacityFileIdentity)>>>,
     // Only Application supplies this boot's original occurrence clocks. Standalone
@@ -3803,6 +3804,7 @@ impl Store {
             codex_usage_cache: Arc::new(Mutex::new(BTreeMap::new())),
             schedule_preparation_clocks: None,
             root_preparation: Arc::new(Mutex::new(())),
+            cleanup: Arc::default(),
         }
     }
 
@@ -3848,6 +3850,7 @@ impl Store {
         connection.pragma_update(None, "synchronous", "FULL")?;
         initialize_schema(&mut connection)?;
         connection.pragma_update(None, "journal_mode", "WAL")?;
+        Self::install_cleanup_guard(&connection)?;
         Ok(Self::from_connection(connection))
     }
 
@@ -3898,7 +3901,51 @@ impl Store {
             .path()
             .context("Missing state database path.")?
             .to_owned();
-        Self::open_current_readonly(Path::new(&path))
+        let mut reader = Self::open_current_readonly(Path::new(&path))?;
+        reader.cleanup = Arc::clone(&self.cleanup);
+        Ok(reader)
+    }
+
+    fn install_cleanup_guard(db: &Connection) -> Result<()> {
+        // A plan also binds the incoming dependency edges and the draft titles.
+        // Protect just those fields through settlement, including across reopen.
+        db.execute_batch(
+            "CREATE TEMP VIEW retiring_tasks AS
+               SELECT task_id FROM main.workspace_cleanup WHERE intent IS NOT NULL
+                 AND (remaining_count<>0 OR state NOT IN ('workspace_cleaned','result_discarded'));
+             CREATE TEMP VIEW retiring_dependents AS
+               SELECT task_id FROM main.task_dependencies
+               WHERE depends_on_task_id IN retiring_tasks;
+
+             CREATE TEMP TRIGGER retiring_task_version BEFORE UPDATE OF version ON main.tasks
+             WHEN NEW.version IS NOT OLD.version AND OLD.id IN retiring_tasks
+             BEGIN SELECT RAISE(ABORT,'Cleanup is still in progress. Check cleanup status, then try again after it finishes.'); END;
+
+             CREATE TEMP TRIGGER retiring_dependency_add BEFORE INSERT ON main.task_dependencies
+             WHEN NEW.depends_on_task_id IN retiring_tasks
+             BEGIN SELECT RAISE(ABORT,'Wait for cleanup to finish before adding this dependency.'); END;
+             CREATE TEMP TRIGGER retiring_dependency_remove BEFORE DELETE ON main.task_dependencies
+             WHEN OLD.depends_on_task_id IN retiring_tasks
+             BEGIN SELECT RAISE(ABORT,'Wait for cleanup to finish before removing this dependency.'); END;
+             CREATE TEMP TRIGGER retiring_dependency_move
+             BEFORE UPDATE OF task_id,depends_on_task_id ON main.task_dependencies
+             WHEN (NEW.task_id IS NOT OLD.task_id OR NEW.depends_on_task_id IS NOT OLD.depends_on_task_id)
+               AND (OLD.depends_on_task_id IN retiring_tasks OR NEW.depends_on_task_id IN retiring_tasks)
+             BEGIN SELECT RAISE(ABORT,'Wait for cleanup to finish before changing this dependency.'); END;
+
+             CREATE TEMP TRIGGER retiring_dependent_edit BEFORE UPDATE OF id,title ON main.tasks
+             WHEN (NEW.id IS NOT OLD.id OR NEW.title IS NOT OLD.title)
+               AND EXISTS (SELECT 1 FROM retiring_dependents WHERE task_id=OLD.id)
+             BEGIN SELECT RAISE(ABORT,'Wait for cleanup to finish before changing this dependent task.'); END;
+             CREATE TEMP TRIGGER retiring_dependent_replace BEFORE INSERT ON main.tasks
+             WHEN EXISTS (SELECT 1 FROM main.tasks WHERE id=NEW.id AND title IS NOT NEW.title)
+               AND EXISTS (SELECT 1 FROM retiring_dependents WHERE task_id=NEW.id)
+             BEGIN SELECT RAISE(ABORT,'Wait for cleanup to finish before replacing this dependent task.'); END;
+             CREATE TEMP TRIGGER retiring_dependent_delete BEFORE DELETE ON main.tasks
+             WHEN EXISTS (SELECT 1 FROM retiring_dependents WHERE task_id=OLD.id)
+             BEGIN SELECT RAISE(ABORT,'Wait for cleanup to finish before deleting this dependent task.'); END;",
+        )?;
+        Ok(())
     }
 
     // A deferred WAL transaction can inspect Git without owning the writer.
@@ -3928,6 +3975,7 @@ impl Store {
             db.query_row("PRAGMA journal_mode", [], |r| r.get::<_, String>(0))? == "wal",
             "Workspace admission requires the active WAL database."
         );
+        Self::install_cleanup_guard(&db)?;
         Ok(db)
     }
 
@@ -3967,6 +4015,7 @@ impl Store {
         require_current_schema(&tx)?;
         install_current_extensions(&tx)?;
         tx.commit()?;
+        Self::install_cleanup_guard(&connection)?;
         Ok(Self::from_connection(connection))
     }
 
@@ -5592,6 +5641,18 @@ impl Store {
         let current_invocation_submit =
             event_name == "UserPromptSubmit" && current_invocation_start_rowid.is_some();
         if current_invocation_submit {
+            if let Some(reply) = envelope.payload.get("phone_reply") {
+                if !identity_eligible || context.provider != Provider::Codex || role != "manager" {
+                    bail!("Unexpected Manager reply event")
+                }
+                manager_notice::confirm_reply(
+                    &transaction,
+                    context,
+                    reply,
+                    &envelope.payload,
+                    &now,
+                )?;
+            }
             transaction.execute(
                 "UPDATE provider_failure_holds SET state='superseded',resolved_at=?1,
                         resolution_kind='accepted_turn',resolution_ref=?2
@@ -5768,9 +5829,19 @@ impl Store {
                 &format!(
                     "SELECT COALESCE(submitted_text,body),submitted_digest FROM guidance_messages
                      WHERE id=?3 AND role_generation_id=?1 AND state='submitted'
+                       AND (NOT EXISTS(SELECT 1 FROM operation_receipts r
+                          WHERE r.operation_kind='human_command'
+                            AND json_extract(r.result_json,'$.detail.guidance')=?3
+                            AND json_type(r.result_json,'$.detail.reply_binding')='text')
+                         OR (reason='matched_phone_turn' AND submitted_text=body
+                           AND message_revision=1 AND delivery_transcript_epoch=?4
+                           AND EXISTS(SELECT 1 FROM role_settings rs JOIN role_generations rg
+                              ON rs.effective_generation_id=rg.id JOIN sessions s ON s.role_generation_id=rg.id
+                              WHERE rg.id=?1 AND s.id=?2 AND rg.status='running' AND s.status='running'
+                                AND s.interrupt_requested_at IS NULL AND rs.role='manager')))
                        AND {CURRENT_GUIDANCE_DELIVERY}"
                 ),
-                params![context.role_generation_id, context.session_id, guidance_id],
+                params![context.role_generation_id, context.session_id, guidance_id, context.transcript_epoch],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()?;
@@ -5810,10 +5881,33 @@ impl Store {
         submitted_text: &str,
         expected_revision: i64,
     ) -> Result<GuidanceReservation> {
+        self.reserve_leased_guidance(
+            guidance_id,
+            session_id,
+            transcript_epoch,
+            resume_invocation_id,
+            submitted_text,
+            expected_revision,
+            None,
+        )
+    }
+
+    pub(crate) fn reserve_leased_guidance(
+        &self,
+        guidance_id: &str,
+        session_id: &str,
+        transcript_epoch: &str,
+        resume_invocation_id: Option<&str>,
+        submitted_text: &str,
+        expected_revision: i64,
+        lease: Option<&str>,
+    ) -> Result<GuidanceReservation> {
         let submitted_digest = json_hash(&submitted_text)?;
-        let now = Utc::now().to_rfc3339();
+        let lease_hash = lease.map(auth::hash_secret);
         let mut connection = self.admission_connection()?;
-        let transaction = connection.transaction()?;
+        let transaction =
+            connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let now = Utc::now().to_rfc3339();
         let report_reminder = require_current_report_reminder(&transaction, guidance_id)?;
         require_no_session_provider_failure_hold(&transaction, session_id)?;
         require_session_failure_stop_released(&transaction, session_id)?;
@@ -5822,9 +5916,25 @@ impl Store {
                delivery_session_id=?2,delivery_transcript_epoch=?3,delivery_resume_invocation_id=?4,
                submitted_text=?5,submitted_digest=?6
              WHERE id=?1 AND state='queued' AND message_revision=?7
+               AND NOT EXISTS(SELECT 1 FROM operation_receipts r WHERE r.operation_kind='human_command'
+                 AND json_extract(r.result_json,'$.detail.guidance')=?1
+                 AND json_type(r.result_json,'$.detail.reply_binding')='text')
                AND (submitted_text IS NULL OR (submitted_text=?5 AND submitted_digest=?6))
+               AND NOT EXISTS(SELECT 1 FROM task_end_attempts e WHERE e.attempt_id=guidance_messages.attempt_id)
+               AND NOT EXISTS(SELECT 1 FROM guidance_messages busy
+                 WHERE busy.role_generation_id=guidance_messages.role_generation_id
+                   AND busy.state IN ('delivery_reserved','written_awaiting_submit','delivery_unknown'))
+               AND NOT EXISTS(SELECT 1 FROM recovery_records r WHERE r.attempt_id=guidance_messages.attempt_id
+                 AND r.state='attention_required' AND json_extract(r.detail_json,'$.kind')='coordinator_failure')
+               AND (?8 IS NULL OR EXISTS(SELECT 1 FROM input_leases l
+                 WHERE l.session_id=?2 AND l.lease_id_hash=?8 AND l.owner_id='guidance:'||?1
+                   AND l.role_generation_id=guidance_messages.role_generation_id
+                   AND l.revoked_at IS NULL AND julianday(l.expires_at)>julianday('now')))
                AND EXISTS(SELECT 1 FROM sessions s
                  WHERE s.id=?2 AND s.role_generation_id=guidance_messages.role_generation_id
+                   AND s.validation_cell IS NULL AND s.setup_permit_id IS NULL
+                   AND EXISTS(SELECT 1 FROM role_generations g WHERE g.id=s.role_generation_id
+                     AND g.attempt_id=guidance_messages.attempt_id AND g.status='running')
                    AND s.status='running' AND s.readiness_state='idle_candidate'
                    AND s.transcript_epoch=?3
                    AND (SELECT ri.id FROM resume_invocations ri
@@ -5841,7 +5951,8 @@ impl Store {
                 resume_invocation_id,
                 submitted_text,
                 submitted_digest,
-                expected_revision
+                expected_revision,
+                lease_hash
             ],
         )? == 1;
         if reserved {
@@ -6113,12 +6224,28 @@ impl Store {
         dispatch_enabled: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<()> {
         let mut guard = self.admission_connection()?;
-        let connection = guard.transaction()?;
-        let reviewer:Option<String>=connection.query_row("SELECT g.attempt_id FROM sessions s JOIN role_generations g ON g.id=s.role_generation_id
+        let read = guard.transaction()?;
+        let checked = crate::workspace::admission::Session::read(&read, session_id)?;
+        let reviewer:Option<String>=read.query_row("SELECT g.attempt_id FROM sessions s JOIN role_generations g ON g.id=s.role_generation_id
             WHERE s.id=?1 AND g.role IN ('code_reviewer','final_verifier','final_reviewer','single_agent_reviewer')",[session_id],|r|r.get(0)).optional()?;
         if let Some(attempt) = &reviewer {
             crate::delivery::round::live(self, attempt)?;
         }
+        if let Some(session) = &checked {
+            if !crate::workflow::task_access::can_advance_in(&read, &session.attempt)? {
+                bail!("The task's access changed before launch. Refresh the task and review its permissions.")
+            }
+            crate::workspace::setup::require_ready(&read, &session.attempt)?;
+            crate::trip::require_launch_guidance(&read, &session.attempt)?;
+        }
+        let prepared = checked.is_some();
+        let connection = match checked {
+            Some(session) => {
+                read.commit()?;
+                session.write(&mut guard, session_id)?
+            }
+            None => read,
+        };
         // The service's check record is independent of the session identity
         // being revalidated. Losing its contract marker must fail closed.
         let attempt: Option<(String,bool,bool)> = connection.query_row(
@@ -6141,14 +6268,18 @@ impl Store {
             if crate::delivery::round::unfinished(&connection, &attempt)? {
                 bail!("Finish the local review commit before launching another role.")
             }
-            if !crate::workflow::task_access::can_advance_in(&connection, &attempt)? {
-                bail!("The task's access changed before launch. Refresh the task and review its permissions.")
+            if prepared {
+                crate::workflow::task_access::recheck_prepared_access(&connection, &attempt)?;
+            } else {
+                if !crate::workflow::task_access::can_advance_in(&connection, &attempt)? {
+                    bail!("The task's access changed before launch. Refresh the task and review its permissions.")
+                }
+                crate::workspace::setup::require_ready(&connection, &attempt)?;
+                if trip_role {
+                    crate::trip::require_launch_guidance(&connection, &attempt)?;
+                }
             }
             crate::workflow::require_supported_attempt_execution(&connection, &attempt)?;
-            crate::workspace::setup::require_ready(&connection, &attempt)?;
-            if trip_role {
-                crate::trip::require_launch_guidance(&connection, &attempt)?;
-            }
             crate::trip::first_use::require_session(
                 &connection,
                 session_id,
@@ -7435,6 +7566,7 @@ impl Store {
             transaction.commit()?;
             return Ok(false);
         };
+        manager_notice::retire_session(&transaction, session_id)?;
         let mut exit = serde_json::from_str::<serde_json::Value>(exit_json)?;
         // Preserve general stop intent before clearing the interrupt marker.
         exit.as_object_mut()
@@ -9149,6 +9281,15 @@ impl Store {
             )?;
         }
         transaction.execute(
+            "UPDATE guidance_messages SET state='cancelled',reason=?2
+             WHERE role_generation_id=(SELECT old_generation_id FROM switch_intents WHERE id=?1)
+               AND state='queued' AND EXISTS(SELECT 1 FROM operation_receipts r
+                 WHERE r.operation_kind='human_command'
+                   AND json_extract(r.result_json,'$.detail.guidance')=guidance_messages.id
+                   AND json_type(r.result_json,'$.detail.reply_binding')='text')",
+            params![intent_id, crate::mobile::actions::MANAGER_REPLACED],
+        )?;
+        transaction.execute(
             "UPDATE guidance_messages SET role_generation_id=?1
              WHERE attempt_id=(SELECT attempt_id FROM switch_intents WHERE id=?2)
                AND role_generation_id=(SELECT old_generation_id FROM switch_intents WHERE id=?2)
@@ -9724,6 +9865,14 @@ impl Store {
         }
         if setup_validation_cell.as_deref() == Some("trip_runtime_probe") {
             // The first context can arrive before dispatch returns from native launch.
+            let admission: String = transaction.query_row(
+                "SELECT admission_id FROM trip_runtime_probes WHERE attempt_id=?1 AND role=?2 AND state='authorized'",
+                params![attempt_id,config.role.to_string()], |r|r.get(0))?;
+            crate::trip::require_runtime_invitation(
+                &transaction,
+                &admission,
+                &config.role.to_string(),
+            )?;
             let bound = transaction.execute(
                 "UPDATE trip_runtime_probes SET session_id=?1 WHERE attempt_id=?2 AND role=?3 AND state='authorized'
                    AND (session_id IS NULL OR session_id=?1)",params![context.session_id,attempt_id,config.role.to_string()],
@@ -12565,6 +12714,7 @@ impl Store {
         if changed != 1 {
             bail!("session is not running")
         }
+        manager_notice::retire_session(transaction, session_id)?;
         transaction.execute(
             "UPDATE role_credentials SET revoked_at=COALESCE(revoked_at,?1)
              WHERE role_generation_id=(SELECT role_generation_id FROM sessions WHERE id=?2)",
@@ -13584,6 +13734,7 @@ impl Store {
         if changed != 1 {
             return Ok(ManagerServiceStopClaim::Stale);
         }
+        manager_notice::retire_session(&transaction, &receipt.session_id)?;
         transaction.execute(
             "UPDATE role_credentials SET revoked_at=COALESCE(revoked_at,?1)
              WHERE role_generation_id=?2",
@@ -14115,6 +14266,7 @@ impl Store {
             params![session_id],
             |row| row.get(0),
         )?;
+        manager_notice::retire_session(&transaction, session_id)?;
         crate::permissions::expire_session_in_transaction(
             &transaction,
             session_id,
@@ -14328,16 +14480,35 @@ impl Store {
         }
         let now = Utc::now().to_rfc3339();
         let mut connection = self.admission_connection()?;
-        let tx = connection.transaction()?;
-        if let Some(admission) = restart_admission {
-            require_current_restart_admission(&tx, session_id, admission)?;
-        }
-        require_session_failure_stop_released(&tx, session_id)?;
-        if let Some(receipt) = browser_receipt {
-            if let Some(existing) = receipt.replay_or_check_epoch(&tx, session_id)? {
-                return Ok(BrowserLaunchReservation::Existing(existing));
+        let read = connection.transaction()?;
+        let check_reservation = |tx: &Transaction<'_>| -> Result<Option<BrowserLaunchReservation>> {
+            if let Some(admission) = restart_admission {
+                require_current_restart_admission(tx, session_id, admission)?;
             }
+            require_session_failure_stop_released(tx, session_id)?;
+            if let Some(receipt) = browser_receipt {
+                if let Some(existing) = receipt.replay_or_check_epoch(tx, session_id)? {
+                    return Ok(Some(BrowserLaunchReservation::Existing(existing)));
+                }
+            }
+            Ok(None)
+        };
+        if let Some(existing) = check_reservation(&read)? {
+            return Ok(existing);
         }
+        let checked = crate::workspace::admission::Session::read(&read, session_id)?;
+        let prepared = checked.is_some();
+        let tx = if let Some(session) = checked {
+            crate::trip::verify_policy_files(&read, &session.attempt)?;
+            read.commit()?;
+            let tx = session.write(&mut connection, session_id)?;
+            if let Some(existing) = check_reservation(&tx)? {
+                return Ok(existing);
+            }
+            tx
+        } else {
+            read
+        };
         let manager_stop_fenced: bool = tx.query_row(
             "SELECT EXISTS(
                 SELECT 1 FROM controls c
@@ -14428,7 +14599,15 @@ impl Store {
             },
             true,
         )?;
-        crate::trip::require_attempt_ready(&tx, &admission_attempt, setup_permit.as_deref())?;
+        if prepared {
+            crate::trip::require_attempt_ready_state(
+                &tx,
+                &admission_attempt,
+                setup_permit.as_deref(),
+            )?;
+        } else {
+            crate::trip::require_attempt_ready(&tx, &admission_attempt, setup_permit.as_deref())?;
+        }
         validate_frozen_capability(
             &tx,
             session_id,
@@ -14596,6 +14775,7 @@ impl Store {
             params![session_id],
             |row| row.get(0),
         )?;
+        manager_notice::retire_session(&tx, session_id)?;
         tx.execute("UPDATE role_credentials SET revoked_at=COALESCE(revoked_at,?1) WHERE role_generation_id=?2",params![now,generation])?;
         let _ = held_workflow_validation;
         crate::permissions::expire_session_in_transaction(
@@ -14662,11 +14842,10 @@ impl Store {
         role_generation_id: &str,
         expires_at: &str,
     ) -> Result<()> {
-        let now = Utc::now().to_rfc3339();
         let mut connection = self.admission_connection()?;
-        let transaction = connection.transaction()?;
+        let transaction = input_lease_transaction(&mut connection, session_id)?;
+        let now = Utc::now().to_rfc3339();
         refuse_validation_session_in(&transaction, session_id, "keyboard input")?;
-        require_terminal_input(&transaction, session_id)?;
         let status: String = transaction.query_row(
             "SELECT status FROM sessions WHERE id = ?1",
             params![session_id],
@@ -14707,6 +14886,22 @@ impl Store {
                expires_at=excluded.expires_at, revoked_at=NULL, updated_at=excluded.updated_at",
             params![session_id, auth::hash_secret(lease_secret), owner_id, role_generation_id, process_json, expires_at, now],
         )?;
+        if purpose == InputLeasePurpose::HumanControl {
+            // A keyboard lease can consume the bridge's only wake. Settle an
+            // unclaimed answer atomically with the lease, even if nobody types.
+            // require_terminal_input already fences an outstanding claim.
+            transaction.execute(
+                "UPDATE guidance_messages SET state='cancelled',reason=?3
+                 WHERE role_generation_id=?2 AND state='queued' AND reason='mobile_manager_reply'
+                   AND message_revision=1 AND delivery_session_id IS NULL AND submitted_text IS NULL
+                   AND EXISTS(SELECT 1 FROM sessions WHERE id=?1 AND role_generation_id=?2)",
+                params![
+                    session_id,
+                    role_generation_id,
+                    crate::mobile::actions::MAC_KEYBOARD
+                ],
+            )?;
+        }
         transaction.commit()?;
         Ok(())
     }
@@ -14719,9 +14914,9 @@ impl Store {
         role_generation_id: &str,
         expires_at: &str,
     ) -> Result<()> {
-        let now = Utc::now().to_rfc3339();
         let mut connection = self.admission_connection()?;
-        let transaction = connection.transaction()?;
+        let transaction = input_lease_transaction(&mut connection, session_id)?;
+        let now = Utc::now().to_rfc3339();
         let row: Option<(String, String, String, String, Option<String>, String)> = transaction
             .query_row(
                 "SELECT lease_id_hash, role_generation_id, process_identity_json, expires_at, revoked_at,
@@ -14750,7 +14945,6 @@ impl Store {
         if generation != role_generation_id || process != process_json || status != "running" {
             bail!("input lease no longer matches the live generation/process")
         }
-        require_terminal_input(&transaction, session_id)?;
         let now = Utc::now().to_rfc3339();
         let changed = transaction.execute(
             "UPDATE input_leases SET expires_at=?1,updated_at=?2
@@ -14782,9 +14976,9 @@ impl Store {
         expires_at: &str,
         operation_id: &str,
     ) -> Result<()> {
-        let now = Utc::now().to_rfc3339();
         let mut connection = self.admission_connection()?;
-        let transaction = connection.transaction()?;
+        let transaction = input_lease_transaction(&mut connection, session_id)?;
+        let now = Utc::now().to_rfc3339();
         let current: Option<(String, String, String, String, Option<String>)> = transaction
             .query_row(
                 "SELECT owner_id, role_generation_id, process_identity_json, expires_at, revoked_at
@@ -14823,7 +15017,6 @@ impl Store {
         {
             bail!("input takeover requires a current active lease")
         }
-        require_terminal_input(&transaction, session_id)?;
         if prior_expiry <= Utc::now().to_rfc3339() {
             bail!("input lease is expired")
         }
@@ -14882,7 +15075,18 @@ impl Store {
         role_generation_id: &str,
     ) -> Result<()> {
         let reader = self.independent_reader()?;
-        let connection = reader.lock()?;
+        let mut connection = reader.lock()?;
+        if let Some(inspected) = InspectedInput::read(&mut connection, session_id)? {
+            let fresh = connection.transaction()?;
+            inspected.recheck(&fresh, session_id)?;
+            return verify_current_input_lease(
+                &fresh,
+                session_id,
+                lease_secret,
+                process_json,
+                role_generation_id,
+            );
+        }
         let version =
             || connection.query_row("PRAGMA data_version", [], |row| row.get::<_, i64>(0));
         let before = version()?;
@@ -14909,8 +15113,8 @@ impl Store {
         let process_json = serde_json::to_string(&binding.process)?;
         let operation = uuid::Uuid::new_v4().to_string();
         let mut connection = self.admission_connection()?;
-        let tx = connection.transaction()?;
-        verify_input_lease_in(
+        let tx = input_lease_transaction(&mut connection, &binding.session_id)?;
+        verify_current_input_lease(
             &tx,
             &binding.session_id,
             lease_secret,
@@ -15205,7 +15409,6 @@ pub(crate) fn require_codex_trip_peer(
             AND json_extract(launch_config_json,'$.argv[0]') IS ?2
             AND json_extract(launch_config_json,'$.security_policy.transport') IS ?4
             AND json_extract(launch_config_json,'$.model') IS ?7
-            AND COALESCE(json_extract(launch_config_json,'$.effort') IN ('medium','high'),0)
           END, process_identity_json, validation_cell,
             json_extract(launch_config_json,'$.cwd'),
             json_extract(launch_config_json,'$.security_policy.instance_root'),
@@ -15257,6 +15460,9 @@ pub(crate) fn require_codex_trip_peer(
     if !structured
         || launch_version.as_deref() != Some(version.as_str())
         || bridge != Some(true)
+        || !effort.as_deref().is_some_and(|value| {
+            crate::providers::codex::structured_writer::trip_effort(&version, value)
+        })
         || !matches!(
             role,
             "manager"
@@ -15322,7 +15528,8 @@ pub(crate) fn terminal_input_supported(connection: &Connection, session_id: &str
                 AND json_extract(launch_config_json,'$.provider') IS 'codex'
                 AND json_extract(launch_config_json,'$.role') IS 'manager'
                 AND json_extract(launch_config_json,'$.model') IS ?4
-                AND COALESCE(json_extract(launch_config_json,'$.effort') IN ('medium','high'),0)
+                AND COALESCE(json_extract(launch_config_json,'$.effort') IN ('medium','high')
+                    OR (executable_version=?7 AND json_extract(launch_config_json,'$.effort')='ultra'),0)
                 AND json_extract(launch_config_json,'$.security_policy.transport') IS ?5
                 AND json_extract(launch_config_json,'$.security_policy.manager_terminal') IS ?6
                 AND json_extract(launch_config_json,'$.security_policy.denied_read_floor.additional_denied_roots') IS '[]'
@@ -15332,7 +15539,7 @@ pub(crate) fn terminal_input_supported(connection: &Connection, session_id: &str
                  THEN json_extract(launch_config_json,'$.compatibility') END
          FROM sessions WHERE id=?1",
         params![session_id, crate::providers::CODEX_WRITER_BRIDGE, crate::providers::CODEX_TRIP_BRIDGE,
-                MODEL, TRIP_TRANSPORT, MANAGER_TERMINAL],
+                MODEL, TRIP_TRANSPORT, MANAGER_TERMINAL, crate::providers::codex::structured_writer::ULTRA_VERSION],
         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     )?;
     Ok(allowed
@@ -15355,10 +15562,78 @@ pub(crate) fn interactive_codex_manager(connection: &Connection, session_id: &st
     Ok(structured && terminal_input_supported(connection, session_id)?)
 }
 
-fn require_terminal_input(connection: &Connection, session_id: &str) -> Result<()> {
+// Snapshot only this terminal's authority across the slow worktree inspection.
+// Progress on unrelated tasks must not cancel a verified keyboard operation.
+struct InspectedInput {
+    session: crate::workspace::admission::Session,
+    identity: String,
+}
+
+impl InspectedInput {
+    fn identity(db: &Connection, session_id: &str) -> Result<String> {
+        Ok(db.query_row(
+            "SELECT json_array(s.process_identity_json,l.lease_id_hash,l.owner_kind,l.owner_id,
+                 l.role_generation_id,l.process_identity_json,l.expires_at,l.revoked_at)
+             FROM sessions s LEFT JOIN input_leases l ON l.session_id=s.id WHERE s.id=?1",
+            [session_id],
+            |row| row.get::<_, String>(0),
+        )?)
+    }
+
+    fn read(db: &mut Connection, session_id: &str) -> Result<Option<Self>> {
+        let tx = db.transaction()?;
+        let session = crate::workspace::admission::Session::read(&tx, session_id)?;
+        let Some(session) = session.filter(|s| s.has_verified_owner()) else {
+            tx.commit()?;
+            return Ok(None);
+        };
+        let identity = Self::identity(&tx, session_id)?;
+        tx.commit()?;
+        Ok(Some(Self { session, identity }))
+    }
+
+    fn recheck(self, tx: &Transaction<'_>, session_id: &str) -> Result<()> {
+        self.session.recheck(tx, session_id)?;
+        anyhow::ensure!(
+            Self::identity(tx, session_id)? == self.identity,
+            "The session or keyboard owner changed. Check Watch before trying again."
+        );
+        require_interactive_terminal(tx, session_id)
+    }
+}
+
+fn input_lease_transaction<'a>(
+    db: &'a mut Connection,
+    session_id: &str,
+) -> Result<Transaction<'a>> {
+    if let Some(inspected) = InspectedInput::read(db, session_id)? {
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        inspected.recheck(&tx, session_id)?;
+        Ok(tx)
+    } else {
+        let tx = db.transaction()?;
+        require_terminal_input(&tx, session_id)?;
+        Ok(tx)
+    }
+}
+
+fn require_interactive_terminal(connection: &Connection, session_id: &str) -> Result<()> {
+    if connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM guidance_messages g JOIN sessions s ON s.id=g.delivery_session_id
+         WHERE s.id=?1 AND g.delivery_transcript_epoch=s.transcript_epoch
+           AND g.state='delivery_unknown' AND g.reason GLOB 'phone_claim:*')",
+        [session_id], |r| r.get::<_, bool>(0),
+    )? {
+        bail!("The Manager has a phone reply awaiting confirmation.")
+    }
     if !terminal_input_supported(connection, session_id)? {
         bail!("This Codex session is view only. Review permission requests in AgentPane.")
     }
+    Ok(())
+}
+
+fn require_terminal_input(connection: &Connection, session_id: &str) -> Result<()> {
+    require_interactive_terminal(connection, session_id)?;
     let attempt: Option<String> = connection.query_row(
         "SELECT o.attempt_id FROM sessions s JOIN role_generations g ON g.id=s.role_generation_id
          JOIN task_branch_owners o ON o.attempt_id=g.attempt_id WHERE s.id=?1",
@@ -15370,6 +15645,24 @@ fn require_terminal_input(connection: &Connection, session_id: &str) -> Result<(
 }
 
 pub(crate) fn verify_input_lease_in(
+    connection: &Connection,
+    session_id: &str,
+    lease_secret: &str,
+    process_json: &str,
+    role_generation_id: &str,
+) -> Result<()> {
+    require_terminal_input(connection, session_id)?;
+    verify_current_input_lease(
+        connection,
+        session_id,
+        lease_secret,
+        process_json,
+        role_generation_id,
+    )
+}
+
+// The caller has validated the terminal on the same connection and snapshot.
+fn verify_current_input_lease(
     connection: &Connection,
     session_id: &str,
     lease_secret: &str,
@@ -15398,10 +15691,6 @@ pub(crate) fn verify_input_lease_in(
     }
     if status != "running" {
         bail!("session is no longer running")
-    }
-    require_terminal_input(connection, session_id)?;
-    if expiry <= Utc::now().to_rfc3339() {
-        bail!("input lease is expired")
     }
     let guidance_delivery: bool = connection.query_row(
         "SELECT EXISTS(SELECT 1 FROM input_leases lease JOIN guidance_messages guidance
@@ -20465,6 +20754,9 @@ fn match_submitted_guidance(
               AND written_at IS NOT NULL AND submitted_text IS NOT NULL AND submitted_digest IS NOT NULL
          FROM guidance_messages
          WHERE role_generation_id=?1 AND state IN ('written_awaiting_submit','delivery_unknown')
+           AND NOT EXISTS(SELECT 1 FROM operation_receipts r WHERE r.operation_kind='human_command'
+              AND json_extract(r.result_json,'$.detail.guidance')=guidance_messages.id
+              AND json_type(r.result_json,'$.detail.reply_binding')='text')
            AND {CURRENT_GUIDANCE_DELIVERY}
          ORDER BY rowid DESC LIMIT 101"
     ))?;
@@ -23428,7 +23720,7 @@ fn agy_completed_setup_report_reserves_only_the_released_fresh_verifier_turn() -
 #[test]
 fn codex_trip_bridge_binds_hooks_and_role_requests_to_the_registered_root() -> Result<()> {
     use crate::providers::codex::{
-        structured_writer::{MODEL, TRANSPORT as WRITER_TRANSPORT, TRIP_TRANSPORT},
+        structured_writer::{MODEL, TRANSPORT as WRITER_TRANSPORT, TRIP_TRANSPORT, ULTRA_VERSION},
         EXACT_CODEX_VERSION,
     };
     use crate::providers::{CODEX_TRIP_BRIDGE, CODEX_WRITER_BRIDGE};
@@ -23647,6 +23939,23 @@ fn codex_trip_bridge_binds_hooks_and_role_requests_to_the_registered_root() -> R
     mapped_manager["compatibility"]["effective_hash"] = "wrong".into();
     bind(candidate, &mapped_manager)?;
     assert!(!terminal_input_supported(&db, "s")?);
+    let mut ultra = interactive.clone();
+    ultra["effort"] = "ultra".into();
+    let mut ultra_hook = hook.clone();
+    ultra_hook["effort"] = "ultra".into();
+    bind(NEXT, &ultra)?;
+    assert!(!terminal_input_supported(&db, "s")?);
+    assert!(check("manager", &peer, Some(&ultra_hook)).is_err());
+    let bundles = crate::provider_compatibility::BundleSet::embedded().with_catalog(
+        crate::catalog::Catalog::for_tests(Provider::Codex, ULTRA_VERSION, NEXT, "trip:manager"),
+    );
+    ultra["executable_version"] = ULTRA_VERSION.into();
+    ultra["compatibility"] =
+        json!(bundles.resolve(Provider::Codex, ULTRA_VERSION, RoleKind::Manager)?);
+    bind(ULTRA_VERSION, &ultra)?;
+    assert!(terminal_input_supported(&db, "s")?);
+    check("manager", &peer, Some(&ultra_hook))?;
+    assert!(check("manager", &peer, Some(&hook)).is_err());
     bind(NEXT, &interactive)?;
     db.execute(
         "UPDATE sessions SET validation_cell='trip_runtime_probe'",

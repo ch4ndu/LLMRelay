@@ -91,6 +91,7 @@ struct AllProjects: View {
         } else if model.ticketFilters.needsAttention {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: studio.gap) {
+                    chatHolds
                     attention(revision)
                 }.padding(studio.inset)
             }
@@ -102,6 +103,7 @@ struct AllProjects: View {
     private func home(_ projects: [J], revision: String, drafts: [String: Int], draftCount: Int) -> some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: studio.gap) {
+                chatHolds
                 HStack {
                     VStack(alignment: .leading, spacing: 6) {
                         Text(projects.isEmpty ? "Add your first project" : "All projects")
@@ -145,6 +147,20 @@ struct AllProjects: View {
                 }
             }.padding(studio.inset + 6)
         }.background(studio.colors.canvas)
+    }
+
+    @ViewBuilder private var chatHolds: some View {
+        ForEach(model.state["chat"]["rows"].items.filter { $0["folder_unverified"].flag }, id: \.id) { row in
+            VStack(alignment: .leading, spacing: 6) {
+                Label("Task starts are waiting for a Chat folder", systemImage: "folder.badge.questionmark")
+                    .font(.headline)
+                Text(verbatim: row["title"].text + " · " + row["folder"].text).textSelection(.enabled)
+                Text("AgentPane cannot verify which project owns this folder. Reconnect it or close the chat.")
+                Button("Review chat") {
+                    model.showChats(project: row["project_id"].text, target: ChatTarget(row))
+                }.disabled(model.busy || !model.terminalOwner.isEmpty || model.confirmation != nil)
+            }.taskPanel()
+        }
     }
 
     @ViewBuilder private func attention(_ revision: String) -> some View {

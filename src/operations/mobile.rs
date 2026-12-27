@@ -70,6 +70,13 @@ impl Application {
         if result.entity_kind == "permission_request" {
             self.permission_notify.notify_waiters();
         }
+        if let Change::Reply { recipient, .. } = &action.change {
+            if recipient.binding.is_some() {
+                self.supervisor
+                    .notify_manager_notice(&recipient.session)
+                    .map_err(|_| Failure::Unknown)?;
+            }
+        }
         actions::status(self, scope, &action.key).map_err(|_| Failure::Unknown.into())
     }
 }

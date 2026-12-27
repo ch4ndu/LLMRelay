@@ -20,6 +20,96 @@ use serde_json::{json, Value};
 mod inspection;
 mod mobile;
 
+pub(crate) fn desktop_state(app: &Application, access: Result<()>) -> Result<Value> {
+    let verified = app.scheduler.folders.verified(&app.store)?;
+    let snapshot = crate::workflow::state_with_chat(&app.store, Some((access, &verified)))?;
+    paired_state(app.service_boot_id(), snapshot)
+}
+
+pub(crate) fn paired_state(
+    incarnation: &str,
+    (mut state, mut counts): (crate::domain::AppStateDto, Value),
+) -> Result<Value> {
+    // The compact query puts all active messages first, in page order.
+    // If an attempt has more active messages than visible rows, every
+    // visible row for it is part of the active prefix.
+    let mut prefixes = std::collections::HashMap::new();
+    for message in &state.guidance {
+        let attempt = message["attempt_id"]
+            .as_str()
+            .ok_or_else(|| anyhow::anyhow!("Missing guidance attempt"))?;
+        let id = message["id"]
+            .as_str()
+            .ok_or_else(|| anyhow::anyhow!("Missing guidance id"))?;
+        let prefix = prefixes.entry(attempt).or_insert((0_u64, id));
+        prefix.0 += 1;
+        prefix.1 = id;
+    }
+    for task in &state.tasks {
+        let Some(attempt) = task.active_attempt.as_ref().and_then(|a| a["id"].as_str()) else {
+            continue;
+        };
+        let Some(&(visible, last)) = prefixes.get(attempt) else {
+            continue;
+        };
+        if counts[attempt]["active"]
+            .as_u64()
+            .is_some_and(|total| total > visible)
+        {
+            let filters = serde_json::to_value(crate::domain::EvidencePageRequest {
+                kind: "active".into(),
+                revision: state.revision.clone(),
+                project_id: task.project_id.clone(),
+                task_id: Some(task.id.clone()),
+                attempt_id: Some(attempt.to_owned()),
+                cursor: None,
+            })?;
+            counts[attempt]["active_cursor"] = Value::String(crate::workflow::history_cursor(
+                incarnation,
+                state.revision.parse()?,
+                &filters,
+                vec![visible.to_string(), last.to_owned()],
+            )?);
+        }
+    }
+    let mut table = std::collections::BTreeMap::new();
+    for setup in &mut state.trip_setups {
+        let mut ids = Vec::new();
+        let mut hints = Vec::new();
+        let rows = setup
+            .as_object_mut()
+            .and_then(|s| s.remove("runtime_admissions"))
+            .ok_or_else(|| anyhow::anyhow!("Missing project verification"))?;
+        for mut row in serde_json::from_value::<Vec<Value>>(rows)? {
+            let id = row["id"]
+                .as_str()
+                .ok_or_else(|| anyhow::anyhow!("Missing verification id"))?
+                .to_owned();
+            if let Some(probes) = row["probes"].as_array_mut() {
+                for probe in probes {
+                    if let Some(hint) = probe.as_object_mut().and_then(|p| p.remove("carried_to")) {
+                        hints.push(json!({"id":id,"role":probe["role"],"carried_to":hint}));
+                    }
+                }
+            }
+            ids.push(id.clone());
+            if table.get(&id).is_some_and(|prior| prior != &row) {
+                anyhow::bail!("Verification evidence changed")
+            }
+            table.insert(id, row);
+        }
+        setup["runtime_admission_ids"] = json!(ids);
+        setup["reuse_hints"] = json!(hints);
+    }
+    let mut snapshot = serde_json::to_value(StateSnapshot {
+        incarnation: incarnation.to_owned(),
+        state,
+    })?;
+    snapshot["runtime_admissions"] = json!(table.into_values().collect::<Vec<_>>());
+    snapshot["guidance_counts"] = counts;
+    Ok(snapshot)
+}
+
 pub(crate) fn authenticated(
     app: &Application,
     features: &[String],
@@ -31,13 +121,23 @@ pub(crate) fn authenticated(
     }
     if request.path == "/api/state" && request.method == "GET" && request.body.is_null() {
         return read_result(
-            crate::workflow::state_with_chat(&app.store, Some(crate::chat::available(app))).map(
-                |state| StateSnapshot {
-                    incarnation: app.service_boot_id().to_owned(),
-                    state,
-                },
-            ),
+            desktop_state(app, crate::chat::available(app)),
             StatusCode::INTERNAL_SERVER_ERROR,
+        );
+    }
+    if request.path == "/api/history/evidence" {
+        if request.method != "POST" || !request.body.is_object() {
+            return invalid_request();
+        }
+        if let Err(response) = require_feature(features, protocol::DESKTOP_FEATURE) {
+            return response;
+        }
+        let Ok(query) = serde_json::from_value(request.body) else {
+            return invalid_request();
+        };
+        return read_result(
+            crate::workflow::evidence_page(&app.store, app.service_boot_id(), query),
+            StatusCode::CONFLICT,
         );
     }
     if request.path.starts_with("/api/delivery/") {
@@ -608,6 +708,36 @@ fn operation(
     let mut epoch = fields.remove("expected_epoch");
     let mut candidate = fields.remove("expected_candidate_hash");
     let mut generation = fields.remove("expected_generation_id");
+    let rerun = if fields.get("kind").and_then(Value::as_str) == Some("check_run") {
+        let invalid_rerun = || {
+            error(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "Review the current check result and selection again.",
+            )
+        };
+        match (
+            fields.remove("prior_run_id"),
+            fields.remove("selected_revision"),
+        ) {
+            (None, None) => None,
+            (Some(Value::String(id)), Some(revision))
+                if !id.is_empty()
+                    && id.len() <= 128
+                    && !id.chars().any(|ch| ch.is_control() || ch.is_whitespace()) =>
+            {
+                Some((
+                    id,
+                    revision
+                        .as_i64()
+                        .filter(|r| *r > 0)
+                        .ok_or_else(invalid_rerun)?,
+                ))
+            }
+            _ => return Err(invalid_rerun()),
+        }
+    } else {
+        None
+    };
     let operation = typed(body)?;
     let workflow_id = match &operation {
         WebOperation::Workflow { command } => Some(command.operation_id()),
@@ -670,6 +800,7 @@ fn operation(
             {
                 OperationSource::DesktopCheck {
                     expected_candidate_hash,
+                    rerun,
                 }
             }
             _ => {

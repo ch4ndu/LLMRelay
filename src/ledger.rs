@@ -1286,7 +1286,7 @@ fn accepted_candidate(
            AND ((g.role='single_agent' AND r.outcome='result_ready') OR (g.role='code_reviewer' AND r.outcome='approved'))
            AND c.status='finished' AND c.exit_code=0 AND c.freshness_state='current'
            AND c.id=(SELECT id FROM check_runs WHERE attempt_id=l.attempt_id AND check_id=p.check_id
-             AND candidate_hash=e.candidate_hash ORDER BY created_at DESC,rowid DESC LIMIT 1)
+             AND candidate_hash=e.candidate_hash ORDER BY rowid DESC LIMIT 1)
            AND NOT EXISTS(SELECT 1 FROM role_result_supersessions WHERE role_result_id=r.id)
            AND NOT EXISTS(SELECT 1 FROM recovery_records WHERE attempt_id=l.attempt_id AND state='attention_required')")?;
     let mut rows = statement.query(params![project, entry, exclude_task])?;
@@ -1297,10 +1297,171 @@ fn accepted_candidate(
     let Some(source) = visible_source(db, &text(0)?, &text(1)?)? else {
         return Ok(None);
     };
+    if text(6)? == "single_agent" && !accepted_lesson_run(db, row, &source)? {
+        return Ok(None);
+    }
     if exclude_task.is_empty() && delivery_undone(db, project, &text(2)?)? {
         return Ok(None);
     }
     candidate_from_row(row, source)
+}
+
+fn accepted_lesson_run(db: &Connection, row: &Row<'_>, source: &LessonSource) -> Result<bool> {
+    let binding: String = row.get(10)?;
+    let candidate: String = row.get(3)?;
+    let run: String = row.get(8)?;
+    // Legacy lessons have neither run inputs nor selected-check receipts.
+    // Losing or corrupting a modern receipt must not restore legacy eligibility.
+    let (legacy, bound): (bool, bool) = db.prepare_cached(
+        "SELECT c.inputs_hash IS NULL AND CASE WHEN json_valid(c.evidence_json)
+            THEN json_type(c.evidence_json)='object'
+              AND json_type(c.evidence_json,'$.check_authorization_id') IS NULL
+              AND json_type(c.evidence_json,'$.task_access_grant_id') IS NULL
+              AND json_type(c.evidence_json,'$.ownership') IS NULL ELSE 0 END
+           AND NOT EXISTS(SELECT 1 FROM audit_events WHERE operation_id=c.id
+             AND event_code='task_access.check_reserved')
+           AND NOT EXISTS(SELECT 1 FROM workflow_check_selections WHERE attempt_id=?1)
+           AND NOT EXISTS(SELECT 1 FROM workflow_check_authorizations WHERE attempt_id=?1)
+           AND NOT EXISTS(SELECT 1 FROM workflow_result_acceptances WHERE result_binding_id=?2)
+           AND NOT EXISTS(SELECT 1 FROM workflow_result_bindings r
+             JOIN workflow_result_acceptances ac ON ac.result_binding_id=r.id
+             WHERE r.attempt_id=?1 OR r.role_result_id=?3),
+         EXISTS(SELECT 1 FROM workflow_result_bindings r
+           JOIN workflow_result_acceptances ac ON ac.result_binding_id=r.id
+           WHERE r.attempt_id=?1 AND r.id=?2 AND r.role_result_id=?3 AND r.snapshot_id=?4
+             AND r.role_generation_id=?5 AND r.session_id=?6 AND r.transcript_epoch=?7
+             AND r.selected_check_revision=c.selected_check_revision
+             AND (SELECT count(*) FROM json_each(ac.check_receipts_json) WHERE key='check_runs')=1
+             AND (SELECT count(*) FROM json_each(ac.check_receipts_json) WHERE key='execution_config_hash')=1
+             AND json_type(ac.check_receipts_json,'$.check_runs')='array'
+             AND (SELECT count(*) FROM json_each(ac.check_receipts_json,'$.check_runs')
+                  WHERE type='text' AND value=c.id)=1)
+         FROM check_runs c WHERE c.id=?8",
+    )?.query_row(
+        params![source.attempt_id, binding, source.result_id, row.get::<_, String>(2)?,
+            source.role_generation_id, source.session_id, source.transcript_epoch, run],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    if legacy || !bound {
+        return Ok(legacy);
+    }
+    // The history reader skips definitions it cannot decode. Compare its
+    // answers with both original sets before trusting even one of the runs.
+    let mut selected = db
+        .prepare_cached(
+            "SELECT check_id FROM workflow_check_selections WHERE attempt_id=?1 AND revision=?2",
+        )?
+        .query_map(params![source.attempt_id, source.selected_revision], |r| {
+            r.get(0)
+        })?
+        .collect::<rusqlite::Result<BTreeSet<String>>>()?;
+    let receipts: String = db.query_row(
+        "SELECT json_extract(check_receipts_json,'$.check_runs') FROM workflow_result_acceptances
+         WHERE result_binding_id=?1",
+        [&binding],
+        |r| r.get(0),
+    )?;
+    let Ok(ids) = serde_json::from_str::<Vec<String>>(&receipts) else {
+        return Ok(false);
+    };
+    if ids.len() != selected.len() || !selected.contains(&source.check_id) {
+        return Ok(false);
+    }
+    let mut runs: BTreeSet<_> = ids.into_iter().collect();
+    if runs.len() != selected.len() {
+        return Ok(false);
+    }
+    // A pre-ID result can still be read in History. Only a run-specific
+    // authorization can support a lesson, including each of its peers.
+    for id in &runs {
+        if !lesson_check_matches(db, source, &candidate, &row.get::<_, String>(2)?, id)? {
+            return Ok(false);
+        }
+    }
+    let checks = crate::workflow::accepted_check_evidence(
+        db,
+        &source.attempt_id,
+        &binding,
+        &candidate,
+        source.selected_revision,
+    )?;
+    for check in checks {
+        let Some(id) = check.latest_run_id else {
+            return Ok(false);
+        };
+        if !selected.remove(&check.check_id)
+            || !runs.remove(&id)
+            || check.latest_run_passed != Some(true)
+            || (check.check_id == source.check_id && id != run)
+        {
+            return Ok(false);
+        }
+    }
+    Ok(selected.is_empty() && runs.is_empty())
+}
+
+fn lesson_check_matches(
+    db: &Connection,
+    source: &LessonSource,
+    candidate: &str,
+    snapshot: &str,
+    run: &str,
+) -> Result<bool> {
+    let proof = db.prepare_cached(&format!(
+        "SELECT c.inputs_hash,d.relevant_inputs_json,snap.manifest_json
+         FROM check_runs c JOIN workflow_run_bindings b ON b.attempt_id=c.attempt_id
+         JOIN execution_verification_checks d ON d.id=c.check_id
+           AND d.execution_config_revision_id=b.execution_config_revision_id
+         JOIN snapshots snap ON snap.id=?5 AND snap.attempt_id=c.attempt_id
+         JOIN workspaces w ON w.id=snap.workspace_id AND w.attempt_id=c.attempt_id
+         WHERE c.id=?1 AND c.attempt_id=?2 AND c.candidate_hash=?3 AND c.selected_check_revision=?4
+           AND c.exit_code=0 AND c.freshness_state='current' AND ({})
+           AND c.rowid=(SELECT max(last.rowid) FROM check_runs last WHERE last.attempt_id=c.attempt_id
+             AND last.candidate_hash=c.candidate_hash AND last.check_id=c.check_id)
+           AND c.suite_name=d.id AND c.check_suite_version=?4
+           AND c.inputs_hash IS NOT NULL AND c.acceptance_coverage_json=d.acceptance_rows_json
+           AND c.cwd=rtrim(w.path,'/')||'/'||d.cwd
+           AND CASE WHEN json_valid(c.arguments_json) THEN
+             CASE d.command_kind
+               WHEN 'exact_shell' THEN c.executable='/bin/sh' AND d.executable IS NULL
+                 AND d.shell_command IS NOT NULL AND json(c.arguments_json)=json_array('-lc',d.shell_command)
+               WHEN 'exact_argv' THEN c.executable=d.executable AND d.shell_command IS NULL
+                 AND CASE WHEN json_valid(coalesce(d.arguments_json,'[]'))
+                     THEN json(c.arguments_json)=json(coalesce(d.arguments_json,'[]')) ELSE 0 END
+               ELSE 0 END ELSE 0 END
+           AND CASE WHEN json_valid(c.evidence_json) THEN
+             (SELECT count(*) FROM json_each(c.evidence_json)
+              WHERE key IN ('check_authorization_id','task_access_grant_id'))=1 ELSE 0 END",
+        crate::checks::FINISHED_CHECK,
+    ))?.query_row(
+        params![run, source.attempt_id, candidate, source.selected_revision, snapshot],
+        |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)),
+    ).optional()?;
+    let Some((hash, inputs, manifest)) = proof else {
+        return Ok(false);
+    };
+    let Ok(paths) = serde_json::from_str::<Vec<String>>(&inputs) else {
+        return Ok(false);
+    };
+    let mut hashes = Vec::new();
+    if !paths.is_empty() {
+        let Ok(snapshot) = serde_json::from_str::<crate::snapshot::SnapshotManifest>(&manifest)
+        else {
+            return Ok(false);
+        };
+        for path in paths {
+            let Some(digest) = snapshot
+                .entries
+                .iter()
+                .find(|entry| entry.path == path && !entry.deleted && entry.kind == "file")
+                .and_then(|entry| entry.hash.as_ref())
+            else {
+                return Ok(false);
+            };
+            hashes.push(json!({"path":path,"sha256":digest}));
+        }
+    }
+    Ok(hash == json_hash(&hashes)?)
 }
 
 fn candidate_from_row(row: &Row<'_>, source: LessonSource) -> Result<Option<Candidate>> {

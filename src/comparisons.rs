@@ -1737,6 +1737,22 @@ fn check_facts(
                 pinned
                     .and_then(|pin| pin.latest_run_id.as_ref())
                     .and_then(|id| receipts.iter().find(|r| &r.id == id))
+            } else if !single {
+                let id: Option<String> = connection
+                    .query_row(
+                        &format!(
+                            "SELECT c.id FROM check_runs c WHERE c.attempt_id=?1 AND c.check_id=?2
+                     AND c.selected_check_revision=?3 AND c.candidate_hash=?4 {}",
+                            crate::checks::effective_run_order()
+                        ),
+                        params![run.id, check, revision, candidate],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                match receipts.iter().find(|r| Some(&r.id) == id.as_ref()) {
+                    Some(r) if check_command_matches(connection, run, check, false, r)? => Some(r),
+                    _ => None,
+                }
             } else {
                 let mut matched = None;
                 for receipt in receipts.iter().filter(eligible) {
@@ -1749,6 +1765,20 @@ fn check_facts(
             };
             let any_earlier = receipts.iter().any(|r| r.check.as_ref() == Some(check));
             let state = match receipt {
+                Some(receipt) if !single && receipt.status == "finished" => {
+                    if !crate::checks::settled_check(
+                        connection,
+                        &run.id,
+                        &receipt.candidate,
+                        &receipt.id,
+                    )? {
+                        ComparisonCheckState::Unavailable
+                    } else if receipt.exit == Some(0) && receipt.freshness != "current" {
+                        ComparisonCheckState::Stale
+                    } else {
+                        receipt_state(receipt)
+                    }
+                }
                 Some(receipt) => receipt_state(receipt),
                 None if single && accepted => ComparisonCheckState::Unavailable,
                 None if any_earlier => ComparisonCheckState::Stale,
@@ -2588,10 +2618,10 @@ mod comparison_query_tests {
               ('a1',1,'check','g1','2026-01-02T00:00:00Z'),
               ('a1',2,'check','g1','2026-01-02T00:00:01Z'),
               ('a1',2,'missing','g1','2026-01-02T00:00:01Z');
-            INSERT INTO check_runs(id,attempt_id,candidate_hash,executable,arguments_json,cwd,status,exit_code,check_id,selected_check_revision,inputs_hash,freshness_state,elapsed_millis,created_at) VALUES
-              ('old','a1','candidate','check','[]','/fixture/','finished',1,'check',1,'inputs','current',30,'2026-01-02T00:00:02Z'),
-              ('failed','a1','candidate','check','[]','/fixture/','finished',1,'check',2,'inputs','current',40,'2026-01-02T00:00:03Z'),
-              ('passed','a1','candidate','check','[]','/fixture/','finished',0,'check',2,'inputs','current',50,'2026-01-02T00:00:04Z');
+            INSERT INTO check_runs(id,attempt_id,candidate_hash,executable,arguments_json,cwd,status,exit_code,check_id,selected_check_revision,inputs_hash,freshness_state,elapsed_millis,created_at,launch_state,finished_at) VALUES
+              ('old','a1','candidate','check','[]','/fixture/','finished',1,'check',1,'inputs','current',30,'2026-01-02T00:00:02Z','finished','2026-01-02T00:00:02.030Z'),
+              ('failed','a1','candidate','check','[]','/fixture/','finished',1,'check',2,'inputs','current',40,'2026-01-02T00:00:03Z','finished','2026-01-02T00:00:03.040Z'),
+              ('passed','a1','candidate','check','[]','/fixture/','finished',0,'check',2,'inputs','current',50,'2026-01-02T00:00:04Z','finished','2026-01-02T00:00:04.050Z');
             INSERT INTO snapshots(id,attempt_id,kind,snapshot_base,manifest_hash,manifest_json,complete,created_at)
               VALUES('snapshot','a1','candidate','base','candidate','{}',1,'2026-01-02T00:00:00Z');
             INSERT INTO rework_intents(id,operation_id,parent_attempt_id,new_attempt_id,snapshot_id,feedback,carry_plan_approval,scope_hash,configuration_hash,state,created_at,updated_at)

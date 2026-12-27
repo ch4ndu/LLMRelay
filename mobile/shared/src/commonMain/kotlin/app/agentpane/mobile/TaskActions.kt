@@ -171,6 +171,7 @@ internal fun Guidance(state: MobileState, snapshot: Snapshot, detail: Detail) {
         Text(when {
             !available -> "This message changed or the Manager has reserved it."
             Feature.GUIDANCE !in snapshot.features -> "Guidance is off. Check Mobile access on the Mac."
+            detail.summary.wait == Wait.QUESTION -> "Check the answer status below. Use Watch on the Mac for any further input."
             else -> "Use Watch on the Mac. This Manager cannot receive guidance from your phone."
         })
     }

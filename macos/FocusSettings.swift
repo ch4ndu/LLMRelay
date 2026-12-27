@@ -164,6 +164,9 @@ struct FocusSettings: View {
             }
             if !workspace.notice.isEmpty { Text(verbatim: workspace.notice).textSelection(.enabled) }
             Divider()
+            SlackSettings(alerts: workspace.slack, projects: workspace.snapshot?.projects ?? [])
+                .disabled(workspace.shutdown != nil || workspace.folderReview != nil)
+            Divider()
             Button("Open Queue") { model.openQueue(project: "") }.disabled(offline)
             if !model.visibleProjectID.isEmpty {
                 Button("Project report reminders") {

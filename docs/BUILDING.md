@@ -22,6 +22,14 @@ For a fix, start with the failing test and the related behavior. For example,
 to check the original-folder queue, use `cargo test --locked --test contracts
 original_queue_`. Confirm that the intended tests actually ran.
 
+During a review or live repair, rerun the failure and the tests for the
+behavior that changed. Include a nearby refusal or recovery case when it is
+at risk. Group compatible filters in one Cargo command. Record the revision,
+commands and results so unchanged checks can be reused during review. Rerun a
+check if its code, inputs or environment changed. Save the full suite for
+the stable integrated candidate. Only the matching full run can issue a
+package receipt.
+
 Use `./scripts/verify.sh --quick` for a broader development check. It covers
 project import, team selection, queue order, task-scoped access, review and permissions, provider
 compatibility, session control, recovery, the project ledger and saved changes.
@@ -44,11 +52,16 @@ A global skill update leaves the bundled files unchanged.
 
 ### Git timing and workspace cleanup
 
-The full script runs the TRIP and Single agent lesson cases and three macOS
-cleanup cases one at a time, then runs the other tests in parallel. Both
-lesson cases use the real 100 ms deadline for evidence lookup. Parallel Git
-work can consume that budget. To diagnose a failure, inspect the frozen
-selection before checking immediate recall.
+The full script runs the parallel tests first. Cargo reports failures across
+test binaries in that group before the script stops. If the group passes,
+the script runs six lesson cases and three macOS cleanup cases one at a
+time. A failed parallel test can then be corrected before the long cleanup
+tests start. Each selected test runs once on a passing build.
+
+Lesson lookup and delivery
+use the real 100 ms deadline. Unrelated work can use up that time while
+the service rechecks a page before sending it. To diagnose a failure,
+inspect the frozen selection before checking immediate recall.
 See [missing lessons](OPERATIONS.md#diagnosing-missing-lessons).
 
 The cleanup cases check open files, discarded or merged results, and ended

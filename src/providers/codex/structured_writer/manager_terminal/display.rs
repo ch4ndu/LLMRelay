@@ -4,9 +4,13 @@ use super::*;
 // resumes a provider session, reads account data or enumerates local history.
 pub(super) fn reply(method: &str, params: &Value, launch: &Value, init: &Value) -> Option<Value> {
     let thread = &launch["thread"];
-    let effort = launch["reasoningEffort"]
-        .as_str()
-        .filter(|s| matches!(*s, "medium" | "high"))?;
+    let effort = launch["reasoningEffort"].as_str()?;
+    let description = match effort {
+        "medium" => "Medium",
+        "high" => "High",
+        "ultra" => "Ultra",
+        _ => return None,
+    };
     let id = thread["id"].as_str().filter(|id| !id.is_empty())?;
     let bound = params["threadId"] == id;
     if !params["threadId"].is_null() && !bound {
@@ -40,7 +44,7 @@ pub(super) fn reply(method: &str, params: &Value, launch: &Value, init: &Value) 
             "id": MODEL, "model": MODEL, "displayName": MODEL, "description": "Manager",
             "hidden": false, "isDefault": true, "supportsPersonality": false,
             "inputModalities": ["text"], "defaultReasoningEffort": effort,
-            "supportedReasoningEfforts": [{"reasoningEffort": effort, "description": if effort == "high" {"High"} else {"Medium"}}]
+            "supportedReasoningEfforts": [{"reasoningEffort": effort, "description": description}]
         }], "nextCursor": null}),
         "collaborationMode/list" | "hooks/list" | "skills/list" | "plugin/installed" => {
             json!({"data": [], "nextCursor": null})
@@ -123,6 +127,16 @@ mod tests {
         assert_eq!(
             display("model/list", &json!({})).unwrap()["data"][0]["defaultReasoningEffort"],
             "medium"
+        );
+        let mut ultra = launch.clone();
+        ultra["reasoningEffort"] = "ultra".into();
+        let models = reply("model/list", &json!({}), &ultra, &Value::Null).unwrap();
+        assert_eq!(models["data"][0]["defaultReasoningEffort"], "ultra");
+        assert_eq!(
+            models["data"][0]["supportedReasoningEfforts"],
+            json!([
+                {"reasoningEffort":"ultra","description":"Ultra"}
+            ])
         );
         for field in [
             "path",

@@ -859,9 +859,134 @@ fn main_baseline(
     Ok(baseline)
 }
 
+// Keep the original source and ownership checks on both sides of the Git
+// inspection. A desktop repair authorizes more work on a rejected candidate.
+// Publication, acceptance, Main and mobile requests use their existing paths.
+pub(super) struct InspectedRepair {
+    workspace: crate::workspace::admission::Inspected,
+    source: CandidateSource,
+}
+
+#[derive(PartialEq, Eq)]
+struct CandidateSource {
+    manifest: String,
+    policy: String,
+    path: String,
+    repository: String,
+}
+
+fn require_current_action(
+    view: &Value,
+    task: &str,
+    revision: &str,
+    gate: &str,
+    action: &str,
+) -> Result<()> {
+    if view["task_id"].as_str() != Some(task)
+        || view["revision"].as_str() != Some(revision)
+        || !view["actions"].as_array().is_some_and(|items| {
+            items
+                .iter()
+                .any(|item| item["gate"] == gate && item["action"] == action)
+        })
+    {
+        bail!("The task, evidence or available actions changed. Refresh and review the decision.")
+    }
+    Ok(())
+}
+
+impl InspectedRepair {
+    pub(super) fn read(
+        db: &mut Connection,
+        command: &HumanCommand,
+        bundles: &crate::provider_compatibility::BundleSet,
+        artifacts: Option<&Path>,
+    ) -> Result<Option<Self>> {
+        let HumanCommand::Progression {
+            task_id,
+            attempt_id,
+            expected_version,
+            action,
+            gate,
+            revision,
+            accept_saved_bytes: false,
+            ..
+        } = command
+        else {
+            return Ok(None);
+        };
+        if action != "repair" || gate != "code_review" {
+            return Ok(None);
+        }
+        let read = db.transaction()?;
+        task_version(&read, task_id, *expected_version)?;
+        let view = projection(&read, attempt_id, bundles)?;
+        require_current_action(&view, task_id, revision, gate, action)?;
+        if view["workspace_mode"] != "isolated_worktree"
+            || crate::workspace::reservation::input(&read, task_id)?.is_some()
+        {
+            return Ok(None);
+        }
+        let workspace = super::inspect_review_workspace(&read, attempt_id)?;
+        let source = candidate_source(&read, &view)?;
+        verify_source(
+            &read,
+            &view,
+            &source,
+            artifacts.context("Use the service to verify the candidate.")?,
+            false,
+        )?;
+        read.rollback()?;
+        Ok(Some(Self { workspace, source }))
+    }
+
+    fn recheck(self, tx: &Transaction<'_>, view: &Value, task: &str) -> Result<()> {
+        if self.source != candidate_source(tx, view)?
+            || crate::workspace::reservation::input(tx, task)?.is_some()
+        {
+            bail!("The review source changed. Refresh the task before repairing it.")
+        }
+        validate_workspace_checkout(tx, task, &serde_json::from_str(&self.source.policy)?)
+    }
+}
+
+fn candidate_source(db: &Connection, v: &Value) -> Result<CandidateSource> {
+    let snapshot = &v["candidate"];
+    let id = snapshot["snapshot_id"]
+        .as_str()
+        .context("No saved candidate")?;
+    let hash = snapshot["manifest_hash"]
+        .as_str()
+        .context("Missing snapshot binding")?;
+    let task = v["task_id"].as_str().context("Missing task")?;
+    db.query_row(
+        "SELECT s.manifest_json,w.policy_json,w.path,p.repository_path FROM snapshots s
+         JOIN attempts a ON a.id=s.attempt_id JOIN tasks t ON t.id=a.task_id
+         JOIN projects p ON p.id=t.project_id JOIN workspaces w ON w.attempt_id=a.id AND w.id=s.workspace_id
+         JOIN claims c ON c.attempt_id=a.id AND c.task_id=t.id AND c.state='running'
+         WHERE s.id=?1 AND s.attempt_id=?2 AND t.id=?3 AND s.kind='candidate' AND s.complete=1
+           AND s.manifest_hash=?4 AND s.workspace_hash=?4 AND s.original_base=a.base_revision
+           AND w.state='ready' AND w.base_revision=a.base_revision AND w.repository_identity=p.repository_identity
+           AND c.repository_identity=p.repository_identity AND s.snapshot_base=s.candidate_head",
+        params![id,v["attempt_id"].as_str(),task,hash],|r| Ok(CandidateSource {
+            manifest: r.get(0)?, policy: r.get(1)?, path: r.get(2)?, repository: r.get(3)?,
+        }),
+    ).optional()?.context("The candidate no longer belongs to the current workspace.")
+}
+
 pub(crate) fn checked_source(
     db: &Connection,
     v: &Value,
+    artifacts: &Path,
+    allow_drift: bool,
+) -> Result<(crate::snapshot::SnapshotManifest, PathBuf, bool)> {
+    verify_source(db, v, &candidate_source(db, v)?, artifacts, allow_drift)
+}
+
+fn verify_source(
+    db: &Connection,
+    v: &Value,
+    candidate: &CandidateSource,
     artifacts: &Path,
     allow_drift: bool,
 ) -> Result<(crate::snapshot::SnapshotManifest, PathBuf, bool)> {
@@ -873,22 +998,11 @@ pub(crate) fn checked_source(
         .as_str()
         .context("Missing snapshot binding")?;
     let task = v["task_id"].as_str().context("Missing task")?;
-    let (raw,policy,path,repository): (String,String,String,String) = db.query_row(
-        "SELECT s.manifest_json,w.policy_json,w.path,p.repository_path FROM snapshots s
-         JOIN attempts a ON a.id=s.attempt_id JOIN tasks t ON t.id=a.task_id
-         JOIN projects p ON p.id=t.project_id JOIN workspaces w ON w.attempt_id=a.id AND w.id=s.workspace_id
-         JOIN claims c ON c.attempt_id=a.id AND c.task_id=t.id AND c.state='running'
-         WHERE s.id=?1 AND s.attempt_id=?2 AND t.id=?3 AND s.kind='candidate' AND s.complete=1
-           AND s.manifest_hash=?4 AND s.workspace_hash=?4 AND s.original_base=a.base_revision
-           AND w.state='ready' AND w.base_revision=a.base_revision AND w.repository_identity=p.repository_identity
-           AND c.repository_identity=p.repository_identity AND s.snapshot_base=s.candidate_head",
-        params![id,v["attempt_id"].as_str(),task,hash],|r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)),
-    ).optional()?.context("The candidate no longer belongs to the current workspace.")?;
-    let policy: Value = serde_json::from_str(&policy)?;
+    let policy: Value = serde_json::from_str(&candidate.policy)?;
     validate_workspace_checkout(db, task, &policy)?;
-    let manifest: crate::snapshot::SnapshotManifest = serde_json::from_str(&raw)?;
-    let live = crate::workspace::inspect(Path::new(&path))?;
-    let project = crate::workspace::inspect(Path::new(&repository))?;
+    let manifest: crate::snapshot::SnapshotManifest = serde_json::from_str(&candidate.manifest)?;
+    let live = crate::workspace::inspect(Path::new(&candidate.path))?;
+    let project = crate::workspace::inspect(Path::new(&candidate.repository))?;
     let main = v["workspace_mode"] == "main_checkout";
     if main {
         crate::workspace::require_checkout_environment()?;
@@ -1420,6 +1534,7 @@ pub(super) fn apply(
     command: &HumanCommand,
     runtime: Option<&crate::trip::CapabilityRuntime>,
     artifacts: Option<&Path>,
+    inspected_repair: Option<InspectedRepair>,
     publication: &mut Option<Publication>,
     now: &str,
 ) -> Result<OperationResult> {
@@ -1453,16 +1568,7 @@ pub(super) fn apply(
     }
     task_version(tx, task_id, *expected_version)?;
     let view = projection(tx, attempt_id, bundles)?;
-    if view["task_id"].as_str() != Some(task_id.as_str())
-        || view["revision"].as_str() != Some(revision.as_str())
-        || !view["actions"].as_array().is_some_and(|items| {
-            items
-                .iter()
-                .any(|item| item["gate"] == gate.as_str() && item["action"] == action.as_str())
-        })
-    {
-        bail!("The task, evidence or available actions changed. Refresh and review the decision.")
-    }
+    require_current_action(&view, task_id, revision, gate, action)?;
     if *accept_saved_bytes && view["workspace_mode"] == "main_checkout" {
         bail!("Main must match the selected candidate. Refresh Main before continuing.")
     }
@@ -1476,7 +1582,11 @@ pub(super) fn apply(
         action.as_str(),
         "accept" | "replan" | "fresh_plan" | "revoke" | "retire" | "refresh" | "adopt"
     ) {
-        crate::trip::require_attempt_ready(tx, attempt_id, None)?;
+        super::recheck_review_workspace(
+            tx,
+            attempt_id,
+            inspected_repair.as_ref().map(|repair| &repair.workspace),
+        )?;
     }
     if matches!(action.as_str(), "review" | "repair" | "waive") {
         if gate == "plan_review" {
@@ -1501,6 +1611,12 @@ pub(super) fn apply(
                 ('engine_plan_rejection_notice','engine_plan_rejection_notice_blocked_hold')",
                 [attempt_id],
             )?;
+        } else if let Some(inspection) = inspected_repair {
+            ensure!(
+                action == "repair" && gate == "code_review",
+                "Invalid repair inspection"
+            );
+            inspection.recheck(tx, &view, task_id)?;
         } else if gate != "exploration" {
             checked_source(
                 tx,

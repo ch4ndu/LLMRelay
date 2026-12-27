@@ -6,8 +6,11 @@ use anyhow::{ensure, Result};
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde_json::{json, Value};
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLockReadGuard};
 use std::time::{Duration, Instant};
+
+pub(super) const JOB_LIMIT: Duration = Duration::from_secs(120);
 
 pub(crate) const KIND: &str = "mobile_companion";
 
@@ -21,7 +24,7 @@ pub(crate) struct Intent {
     pub hash: String,
 }
 
-fn identity(scope: &Scope, key: &Key) -> Result<(String, String)> {
+pub(super) fn identity(scope: &Scope, key: &Key) -> Result<(String, String)> {
     let prefix = match key.feature {
         Feature::Start => "mobile-start",
         Feature::Chat
@@ -146,6 +149,12 @@ fn lookup(
         _ => "UNCERTAIN",
     };
     let mut receipt = json!({"key":key,"state":state});
+    if key.feature == Feature::Chat
+        && state == "UNCERTAIN"
+        && result.detail["mobile"]["marker"]["acknowledgedBy"].is_string()
+    {
+        receipt["chatAcknowledged"] = json!(true);
+    }
     if state == "APPLIED" && result.entity_kind != "mobile_job" {
         ensure!(super::summary::id(&result.entity_id), Failure::Unknown);
         receipt["entity"] = json!(result.entity_id);
@@ -250,9 +259,24 @@ pub(crate) struct Job {
     pub intent: Intent,
     pub deadline: Instant,
     delivery_receipt: Option<String>,
+    chat_quiet: AtomicBool,
 }
 
 impl Job {
+    pub(crate) fn chat_spawning(&self) {
+        self.chat_quiet.store(false, Ordering::Release);
+    }
+
+    pub(crate) fn chat_stopped(&self) {
+        self.chat_quiet.store(true, Ordering::Release);
+    }
+
+    fn remember_chat_exit(&self) {
+        if self.intent.key.feature == Feature::Chat && self.chat_quiet.load(Ordering::Acquire) {
+            crate::chat::mobile::remember_exit(self);
+        }
+    }
+
     pub(crate) fn check(&self) -> Result<()> {
         drop(self.scope.authorize()?);
         ensure!(
@@ -363,10 +387,12 @@ impl Call<'_> {
         };
         let job = Arc::new(Job {
             delivery_receipt,
+            // A failed reap leaves this false, independently of the slot and receipt.
+            chat_quiet: AtomicBool::new(true),
             app: self.app.clone(),
             scope: self.scope.clone(),
             intent: intent.clone(),
-            deadline: Instant::now() + Duration::from_secs(120),
+            deadline: Instant::now() + JOB_LIMIT,
         });
         let worker = job.clone();
         let launch = spawn(Box::new(move || {
@@ -376,6 +402,14 @@ impl Call<'_> {
             } else {
                 run(&worker).unwrap_or(Outcome::Uncertain)
             };
+            worker.remember_chat_exit();
+            let outcome = if worker.intent.key.feature == Feature::Chat
+                && !worker.chat_quiet.load(Ordering::Acquire)
+            {
+                Outcome::Uncertain
+            } else {
+                outcome
+            };
             if !matches!(worker.finish(outcome), Ok(1)) {
                 tracing::warn!("Mobile job outcome could not be recorded");
             }
@@ -383,6 +417,7 @@ impl Call<'_> {
         if launch.is_err() {
             // The thread never started. Report refusal only after the exact
             // pending receipt has been durably transitioned.
+            job.remember_chat_exit();
             let changed = job.finish(Outcome::Refused).map_err(|_| Failure::Unknown)?;
             ensure!(changed == 1, Failure::Unknown);
             return Ok(json!({"key":intent.key,"state":"REFUSED"}));

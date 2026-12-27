@@ -32,6 +32,9 @@ fn current(db: &Connection, task: &str, prior: &str) -> Result<Option<Publicatio
         crate::workspace::reservation::input(db, task)?.is_none(),
         Failure::Blocked
     );
+    if latest(db, task)?.is_none() {
+        return Ok(None);
+    }
     // TRIP may copy a sealed candidate into a different accepted snapshot.
     // Single agent accepts the candidate itself. Neither changes the original base.
     let sql = "WITH source AS (

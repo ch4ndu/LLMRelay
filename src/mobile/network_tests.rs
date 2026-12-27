@@ -25,6 +25,49 @@ fn peer_must_be_a_distinct_host_on_the_selected_link() {
 }
 
 #[test]
+fn loss_of_lan_does_not_restore_a_removed_listener_or_drop_a_valid_tunnel() {
+    let lan = Link {
+        interface: Interface {
+            interface: "en0".into(),
+            address: Ipv4Addr::new(192, 168, 1, 10),
+            mask: 0xffffff00,
+            index: 1,
+        },
+        phone: None,
+        active: Arc::new(AtomicBool::new(true)),
+    };
+    let tunnel = Link {
+        interface: Interface {
+            interface: "utun1".into(),
+            address: Ipv4Addr::new(100, 64, 1, 2),
+            mask: 0,
+            index: 7,
+        },
+        phone: Some(Ipv4Addr::new(100, 64, 1, 3)),
+        active: Arc::new(AtomicBool::new(true)),
+    };
+    let mut links = Inventory {
+        lan: vec![lan.interface.clone()],
+        tunnels: vec![tunnel.interface.clone()],
+        local: vec![lan.address(), tunnel.address()],
+    };
+    let permitted = |link: &Link, inventory: &Inventory| {
+        link.active() && link.permits(inventory, None, |_| Ok(tunnel.address().into()))
+    };
+    assert!(permitted(&lan, &links) && permitted(&tunnel, &links));
+    links.lan.clear();
+    assert!(!permitted(&lan, &links));
+    assert!(permitted(&tunnel, &links));
+    // Dropping an ingress on either link or accept failure clears its active bit.
+    lan.active.store(false, Ordering::Release);
+    links.lan.push(lan.interface.clone());
+    assert!(!permitted(&lan, &links));
+    assert!(permitted(&tunnel, &links));
+    tunnel.active.store(false, Ordering::Release);
+    assert!(!permitted(&tunnel, &links));
+}
+
+#[test]
 fn tunnel_requires_the_selected_phone_interface_and_kernel_source() {
     let mac = Ipv4Addr::new(100, 64, 1, 2);
     let phone = Ipv4Addr::new(100, 99, 2, 3);

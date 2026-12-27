@@ -697,24 +697,40 @@ fn chat_text_rejects_unbound_frames_tools_and_invalid_messages() -> Result<()> {
 
 #[test]
 fn chat_project_revision_is_exact_until_open_and_identity_stays_bound() -> Result<()> {
-    let store = Store::open(Path::new(":memory:"))?;
+    use crate::server::web_operation_tests::{server_test_application, server_test_repository};
+    use crate::workspace::branch;
+
+    let (root, app, _, _) = server_test_application();
+    let repo = server_test_repository(&root.canonicalize()?, 1);
+    let store = app.store.clone();
     let db = store.lock()?;
-    db.execute_batch(
-        "INSERT INTO projects(id,display_name,repository_path,repository_identity,base_revision,created_at,updated_at)
-         VALUES('p','Project','/repo','git:/repo/.git','base','now','now');
-         INSERT INTO chats(id,epoch,title,folder,folder_key,boot,state,reason,project_id,repository_identity,keyboard_requested)
-         VALUES('c','e','Project','/repo','key','boot','opening','Checking','p','git:/repo/.git',1);",
-    )?;
+    let original = std::env::temp_dir()
+        .canonicalize()?
+        .join(uuid::Uuid::new_v4().to_string());
+    std::fs::create_dir(&original)?;
+    let moved = original.with_extension("moved");
+    let folder = original.to_str().unwrap();
     let mut review = ProjectReview {
         version: 1,
-        repository_path: "/repo".into(),
-        repository_identity: "git:/repo/.git".into(),
+        repository_path: folder.into(),
+        repository_identity: format!("git:{folder}/.git"),
         display_name: "Project".into(),
     };
+    db.execute(
+        "INSERT INTO projects(id,display_name,repository_path,repository_identity,base_revision,created_at,updated_at)
+         VALUES('p','Project',?1,?2,'base','now','now')",
+        params![folder, review.repository_identity],
+    )?;
+    db.execute(
+        "INSERT INTO chats(id,epoch,title,folder,folder_key,boot,state,reason,project_id,repository_identity,keyboard_requested)
+         SELECT 'c','e',display_name,repository_path,?1,'boot','opening','Checking',id,repository_identity,1
+         FROM projects WHERE id='p'",
+        [protection::folder_key(&original)?],
+    )?;
     review.require_current(&db, "p")?;
     review.require_project(&db, "p", Some("c"))?;
     db.execute(
-        "UPDATE projects SET queue_paused=1-queue_paused,version=version+1",
+        "UPDATE projects SET queue_paused=1-queue_paused,version=version+1 WHERE id='p'",
         [],
     )?;
     assert!(review.require_current(&db, "p").is_err());
@@ -724,14 +740,107 @@ fn chat_project_revision_is_exact_until_open_and_identity_stays_bound() -> Resul
     db.execute("UPDATE chats SET state='open' WHERE id='c'", [])?;
     review.require_project(&db, "p", Some("c"))?;
     db.execute(
-        "UPDATE projects SET queue_paused=1-queue_paused,version=version+1",
+        "UPDATE projects SET queue_paused=1-queue_paused,version=version+1 WHERE id='p'",
         [],
     )?;
     assert!(review.require_current(&db, "p").is_err());
     review.require_project(&db, "p", Some("c"))?;
     assert!(review.require_project(&db, "p", Some("other")).is_err());
     db.execute(
-        "UPDATE projects SET display_name='Renamed',version=version+1",
+        "INSERT INTO projects(id,display_name,repository_path,repository_identity,base_revision,queue_paused,created_at,updated_at)
+         VALUES('b','Other',?1,?2,?3,0,'now','now')",
+        params![repo.root.to_str(), repo.identity, repo.head],
+    )?;
+    branch::register(&db, "b", branch::registration_input(&repo)?)?;
+    db.execute(
+        "INSERT INTO tasks(id,project_id,title,lifecycle,created_at,updated_at)
+         VALUES('waiting','b','Ready in B','ready','now','now')",
+        [],
+    )?;
+    drop(db);
+    let scheduler = &app.scheduler;
+    let checks = &scheduler.folders;
+    let held = || -> Result<()> {
+        let outcome = scheduler.claim_next_with_decision()?;
+        assert!(outcome.plan.is_none());
+        let decision = outcome.decision.unwrap();
+        assert_eq!(decision.reason_code, "scheduler.chat_folder_unverified");
+        assert_eq!(decision.subject.task_id.as_deref(), Some("waiting"));
+        assert!(store.lock()?.query_row(
+            "SELECT version=1 AND attention='none' AND lifecycle='ready'
+             AND NOT EXISTS(SELECT 1 FROM attempts WHERE task_id='waiting') FROM tasks WHERE id='waiting'",
+            [], |row| row.get::<_, bool>(0)
+        )?);
+        Ok(())
+    };
+    assert!(checks.holds(&store)?.is_empty());
+    std::fs::rename(&original, &moved)?;
+    assert_eq!(checks.holds(&store)?[0].id, "c");
+    held()?;
+    let (ready, release) = checks.pause_next("c");
+    let desktop = || crate::server::desktop::desktop_state(&app, Ok(()));
+    let snapshot = std::thread::scope(|scope| -> Result<_> {
+        let response = scope.spawn(desktop);
+        ready.recv_timeout(std::time::Duration::from_secs(5))?;
+        let write = store.admission_connection().and_then(|db| {
+            db.execute_batch(
+                "BEGIN IMMEDIATE;
+                 INSERT INTO task_comments(id,task_id,body,actor_kind,created_at)
+                   VALUES('during-scan','task','Independent change','human','now');
+                 INSERT INTO guidance_messages(id,attempt_id,role_generation_id,body,state,created_at)
+                   SELECT 'pending','attempt',id,'Still queued','queued','now'
+                   FROM role_generations WHERE attempt_id='attempt' AND role='manager';
+                 COMMIT;",
+            )?;
+            Ok(())
+        });
+        release.send(())?;
+        write?;
+        response.join().unwrap()
+    })?;
+    let row = &snapshot["chat"]["rows"][0];
+    assert_eq!(row["id"], "c");
+    assert_eq!(row["project_id"], "p");
+    assert_eq!(row["folder_unverified"], true);
+    assert_eq!(snapshot["guidance_counts"]["attempt"]["active"], 1);
+    assert_eq!(snapshot["guidance"][0]["id"], "pending");
+    // A registered independent checkout is safe to list. A legacy project
+    // still has to prove that it does not own the missing Chat folder.
+    let branches = |id: &str| -> Result<Value> {
+        branch::list(&store, serde_json::from_value(json!({"project_id": id}))?)
+    };
+    assert_eq!(branches("b")?["branches"], json!(["main"]));
+    assert!(branches("p").is_err());
+    std::os::unix::fs::symlink(&moved, &original)?;
+    held()?;
+    std::fs::remove_file(&original)?;
+    std::fs::create_dir(&original)?;
+    assert_eq!(desktop()?["chat"]["rows"][0]["folder_unverified"], true);
+    assert_eq!(checks.holds(&store)?[0].id, "c");
+    held()?;
+    std::fs::remove_dir(&original)?;
+    std::fs::rename(&moved, &original)?;
+    assert!(checks.holds(&store)?.is_empty());
+    assert_eq!(desktop()?["chat"]["rows"][0]["folder_unverified"], false);
+    let verified = checks.verified(&store)?;
+    store
+        .lock()?
+        .execute("UPDATE chats SET version=version+1 WHERE id='c'", [])?;
+    let stale = super::desktop_projection(&*store.lock()?, Ok(()), &verified)?;
+    assert_eq!(stale["rows"][0]["folder_unverified"], true);
+    for state in ["closing", "held"] {
+        store
+            .lock()?
+            .execute("UPDATE chats SET state=?1 WHERE id='c'", [state])?;
+        held()?;
+    }
+    store
+        .lock()?
+        .execute("UPDATE chats SET state='open' WHERE id='c'", [])?;
+    std::fs::remove_dir(&original)?;
+    let db = store.lock()?;
+    db.execute(
+        "UPDATE projects SET display_name='Renamed',version=version+1 WHERE id='p'",
         [],
     )?;
     review.require_project(&db, "p", Some("c"))?;
@@ -741,8 +850,37 @@ fn chat_project_revision_is_exact_until_open_and_identity_stays_bound() -> Resul
     changed = review.clone();
     changed.repository_identity = "git:/other/.git".into();
     assert!(changed.require_project(&db, "p", Some("c")).is_err());
-    db.execute("UPDATE chats SET state='closed' WHERE id='c'", [])?;
-    assert!(review.require_project(&db, "p", Some("c")).is_err());
+    db.execute("UPDATE chats SET boot=?1 WHERE id='c'", [BOOT])?;
+    drop(db);
+    let refreshed = desktop()?;
+    let target = &refreshed["chat"]["rows"][0];
+    let close = store::command(
+        &app,
+        json!({
+            "kind":"close", "operation_id":uuid::Uuid::new_v4().to_string(),
+            "chat_id":target["id"], "epoch":target["epoch"], "expected_version":target["version"]
+        }),
+    )?;
+    assert_eq!(close.state, "closing");
+    // The actor has no live worker. A requested close alone cannot release ownership.
+    held()?;
+    sessions::recover_on_boot(
+        &store,
+        "darwin:bootsessionuuid:20202020-2020-4020-8020-202020202020",
+    )?;
+    assert!(review
+        .require_project(&*store.lock()?, "p", Some("c"))
+        .is_err());
+    assert!(checks.holds(&store)?.is_empty());
+    assert_eq!(desktop()?["chat"]["rows"][0]["folder_unverified"], false);
+    // The same scheduler reaches the independent setup requirement for B
+    // without a restart. Closing a chat cannot grant the missing setup.
+    let resumed = scheduler.claim_next_with_decision()?;
+    assert!(resumed.plan.is_none());
+    let next = resumed.decision.unwrap();
+    assert_eq!(next.subject.task_id.as_deref(), Some("waiting"));
+    assert_ne!(next.reason_code, "scheduler.chat_folder_unverified");
+    let db = store.lock()?;
 
     review.version = 4;
     review.display_name = "Renamed".into();
@@ -752,6 +890,10 @@ fn chat_project_revision_is_exact_until_open_and_identity_stays_bound() -> Resul
         [],
     )?;
     assert!(review.require_current(&db, "p").is_err());
+    drop(db);
+    drop(store);
+    drop(app);
+    std::fs::remove_dir_all(root)?;
     Ok(())
 }
 
@@ -770,7 +912,63 @@ fn chat_original_claim_and_delivery_exclusions_work_in_both_directions() -> Resu
         "INSERT INTO claims(id,task_id,attempt_id,repository_identity,state,created_at,updated_at)
         VALUES('claim','t','a','git:/repo/.git','reserved','now','now')";
     let delivery="INSERT INTO operation_receipts VALUES('apply','git:/repo/.git','taskdeck_delivery_pending','hash','{}','now')";
-    db.execute("UPDATE chats SET state='held'", [])?;
+    let healthy = std::env::temp_dir().canonicalize()?;
+    insert_chat(&db, "healthy", healthy.to_str().unwrap())?;
+    db.execute(
+        "UPDATE chats SET folder_key=?1 WHERE id='healthy'",
+        [protection::folder_key(&healthy)?],
+    )?;
+    drop(db);
+    let checks = protection::FolderChecks::default();
+    let (ready, release) = checks.pause_next("c");
+    let started = std::time::Instant::now();
+    let held = checks.holds(&store)?;
+    assert!(started.elapsed() < std::time::Duration::from_secs(2));
+    ready.recv_timeout(std::time::Duration::from_secs(5))?;
+    assert_eq!(held[0].id, "c");
+    assert!(!checks.quiet());
+
+    // A recording change must not launch a second probe of the stalled
+    // path. If it does, the second gate occupies the last worker.
+    let pause = Command::Pause(Target {
+        chat_id: "healthy".into(),
+        epoch: "healthy".into(),
+        expected_version: 1,
+        operation_id: uuid::Uuid::new_v4().to_string(),
+    });
+    let Command::Pause(target) = &pause else {
+        unreachable!()
+    };
+    assert_eq!(store::update(&*store.lock()?, &pause, target)?, "paused");
+    let (duplicate, _second_release) = checks.pause_next("c");
+    let verified = checks.verified(&store)?;
+    assert!(matches!(
+        duplicate.try_recv(),
+        Err(std::sync::mpsc::TryRecvError::Disconnected)
+    ));
+    assert_eq!(verified.len(), 1);
+    assert_eq!(verified[0].id, "healthy");
+    assert_eq!(verified[0].version, 2);
+    let chat = super::desktop_projection(&*store.lock()?, Ok(()), &verified)?;
+    assert_eq!(chat["rows"][0]["id"], "healthy");
+    assert_eq!(chat["rows"][0]["folder_unverified"], false);
+    assert_eq!(chat["rows"][1]["folder_unverified"], true);
+    let held = checks.holds(&store)?;
+    assert_eq!(held.len(), 1);
+    assert_eq!(held[0].id, "c");
+    store
+        .lock()?
+        .execute("UPDATE chats SET state='closed' WHERE id='c'", [])?;
+    assert!(checks.holds(&store)?.is_empty());
+    assert!(!checks.quiet());
+    release.send(())?;
+    checks.finish();
+    assert!(checks.quiet());
+    store.lock()?.execute_batch(
+        "DELETE FROM chats WHERE id='healthy';
+        UPDATE chats SET state='held' WHERE id='c';",
+    )?;
+    let db = store.lock()?;
     assert!(db
         .execute(claim, [])
         .unwrap_err()

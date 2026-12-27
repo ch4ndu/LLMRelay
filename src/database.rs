@@ -3267,7 +3267,7 @@ mod tests {
         let store = Store::open(&paths.database).unwrap();
         let connection = store.lock().unwrap();
         connection
-            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA wal_autocheckpoint=0;")
+            .execute_batch("PRAGMA main.wal_checkpoint(TRUNCATE); PRAGMA wal_autocheckpoint=0;")
             .unwrap();
         connection.execute(
             "INSERT INTO audit_events(id,operation_id,actor_kind,event_code,entity_kind,entity_id,detail_json,created_at)

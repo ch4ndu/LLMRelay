@@ -166,6 +166,14 @@ pub(super) fn output_page(
     } else {
         after
     };
+    let cursor = if !recent && after > 0 {
+        transcript::watch_cursor(root, session, epoch, after)?
+    } else {
+        None
+    };
+    if let Some(gap) = cursor.as_ref().and_then(|current| current.gap) {
+        return Ok(json!({"text":"","gap":gap,"after":after,"more":false}));
+    }
     let mut decoder = PlainTerminalText::default();
     let mut line_start = true;
     let mut prefix_gap = false;
@@ -207,6 +215,11 @@ pub(super) fn output_page(
     let unknown_start = decoder.take_pending_cr() || !line_start;
     let (text, omitted) = project_frames(decoder, &page.frames, after, unknown_start);
     let gap = omitted || (prefix_gap && unknown_start) || (recent && after > 0);
+    if text.is_empty() && !page.has_more && page.next_sequence == after {
+        if let Some(cursor) = cursor {
+            cursor.remember(gap);
+        }
+    }
     Ok(json!({"text":text,"gap":gap,"after":page.next_sequence,"more":page.has_more}))
 }
 

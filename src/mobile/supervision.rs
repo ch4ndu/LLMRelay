@@ -179,7 +179,7 @@ fn recoveries(db: &Connection, attempt: &str) -> Result<Vec<Value>> {
 
 fn task_state(db: &Connection, project: &str, task: &str) -> Result<Value> {
     let mut query = db.prepare(&format!(
-        "SELECT substr(t.title,1,513),t.lifecycle,t.attention,a.id,a.status,a.phase,ending.task_id IS NOT NULL,
+        "SELECT substr(t.title,1,513),t.lifecycle,t.attention,a.id,a.phase,a.status,ending.task_id IS NOT NULL,
           EXISTS(SELECT 1 FROM task_start_requests WHERE task_id=t.id),
           EXISTS(SELECT 1 FROM controls WHERE attempt_id=a.id AND state IN ('requested','draining','applying')),
           EXISTS(SELECT 1 FROM recovery_records WHERE attempt_id=a.id AND state='attention_required'),
@@ -189,11 +189,13 @@ fn task_state(db: &Connection, project: &str, task: &str) -> Result<Value> {
     let row = rows.next()?.context(Failure::Replaced)?;
     let lifecycle: String = row.get(1)?;
     let attention: String = row.get(2)?;
-    let attempt: Option<String> = row.get(3)?;
-    let status: Option<String> = row.get(4)?;
-    let phase: Option<String> = row.get(5)?;
-    let pending: bool = row.get(8)?;
-    let recovery: bool = row.get(9)?;
+    let summary::CurrentAttempt {
+        id: attempt,
+        phase,
+        status,
+    } = summary::current_attempt(db, task, row, 3)?;
+    let pending = attempt.is_some() && row.get::<_, bool>(8)?;
+    let recovery = attempt.is_some() && row.get::<_, bool>(9)?;
     let mut can_pause = false;
     let mut can_resume = false;
     let mut resolutions = Vec::new();

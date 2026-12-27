@@ -1,20 +1,76 @@
 package app.agentpane.mobile
 
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import app.agentpane.delivery.DeliveryReview
-import kotlin.time.TimeSource
 import kotlin.uuid.Uuid
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.decodeFromJsonElement
 
 internal fun SavedOperation.label(): String = when (state) {
     Outcome.PENDING -> "Request pending. Check request status for updates."
     Outcome.APPLIED -> "The Mac recorded the change. Refresh to see the latest state."
-    Outcome.REFUSED -> "Request refused. Refresh and review the current details."
-    Outcome.UNCERTAIN -> "Outcome unknown. Check request status or check the Mac before trying again."
+    Outcome.REFUSED -> if (key.feature in Destination.DELIVERY.features)
+        "The Mac refused this delivery request. Finish on the Mac."
+        else "Request refused. Refresh and review the current details."
+    Outcome.UNCERTAIN -> if (chatAcknowledged) "Earlier delivery is still uncertain. You acknowledged it when starting a new conversation."
+        else "Outcome unknown. Check request status or check the Mac before trying again."
+}
+
+// Keep the Check notice outside the lifetime of the feed it invalidates.
+internal class InboxFacts {
+    class Change(val task: TaskId, val result: InboxCheck, val message: String)
+
+    private var feed: InboxFeed<InboxFact>? = null
+    var change by mutableStateOf<Change?>(null)
+        private set
+    var opening by mutableStateOf<TaskId?>(null)
+        private set
+
+    fun page(page: InboxPage<*>) {
+        val rows = page.rows.filterIsInstance<InboxFact>()
+        require(rows.size == page.rows.size)
+        feed = InboxPage(page.boundary, page.total, page.offset, page.gap, rows)
+            .append(if (page.offset == 0) null else feed)
+    }
+
+    fun check(task: TaskId, result: InboxCheck): Boolean {
+        val previous = change
+        val expected = if (previous != null) {
+            if (task != previous.task || !previous.result.visible) return false
+            previous.result.episode
+        } else {
+            val fact = feed?.rows?.singleOrNull { it.task == task } ?: return true
+            fact.episode
+        }
+        val message = result.message(expected)
+        if (message != null) {
+            feed = null
+            change = Change(task, result, message)
+        } else if (previous != null) {
+            opening = task
+        } else return true
+        return false
+    }
+
+    fun dismiss() {
+        opening = null
+        change = null
+    }
+
+    fun canSave(raw: String): Boolean {
+        val current = feed ?: return false
+        if (!current.complete || current.gap) return false
+        val marker = inboxRecord<InboxBaseline>(raw) ?: return false
+        return raw == requestJson.encodeToString(InboxBaseline.capture(current.rows, marker.checked))
+    }
 }
 
 internal class CompanionState(private val owner: MobileState, val binding: CompanionBinding) {
+    val inboxFacts = InboxFacts()
     val route get() = binding.route
     var idea: String
         get() = owner.idea(binding)
@@ -30,6 +86,36 @@ internal class CompanionState(private val owner: MobileState, val binding: Compa
     val canWrite get() = online && !busy && owner.requests.size < 128 &&
         owner.requests.none { it.host == binding.host && it.grant == binding.grant && it.unresolved }
 
+    fun canSendChat(acknowledged: String?): Boolean {
+        if (acknowledged == null) return canWrite
+        if (!online || busy || owner.requests.size >= 128 || !allows(CompanionFeature.CHAT) ||
+            route.destination != Destination.CONVERSATION || route.target != CompanionTarget.Project) return false
+        val old = owner.requests.singleOrNull { it.host == binding.host && it.grant == binding.grant && it.unresolved }
+        return old != null && old.state == Outcome.UNCERTAIN && old.key.operation == acknowledged &&
+            old.key.feature == CompanionFeature.CHAT && old.key.project == route.project && old.key.target == route.target
+    }
+
+    fun checkConversation(operation: String, checked: () -> Unit) {
+        if (!allows(CompanionFeature.CHAT) || route.destination != Destination.CONVERSATION) return
+        val key = CompanionKey(operation, route.project, route.target, CompanionFeature.CHAT)
+        owner.perform(binding) { client, received ->
+            val status = client.status(key)
+            if (!online || status.state != Outcome.UNCERTAIN || status.chatAcknowledged == true) return@perform
+            val saved = operations.singleOrNull { it.key == key }
+            if (saved == null && owner.requests.size < 128) {
+                val item = SavedOperation(binding.host, binding.grant, key)
+                owner.save(owner.stored.copy(requests = owner.requests + item))
+            } else if (saved != null) owner.recordCompanion(saved, status)
+            if (online) {
+                received()
+                checked()
+            }
+        }
+    }
+
+    fun sendChat(review: Projection<ConversationData>, send: ConversationRequest.Send): Boolean =
+        write(review, companionBody<ConversationRequest>(CompanionFeature.CHAT, send), acknowledged = send.acknowledge)
+
     fun allows(feature: CompanionFeature) = current && feature in binding.features
     fun back() { if (current) owner.closeCompanion() }
     fun open(next: CompanionRoute) {
@@ -44,7 +130,11 @@ internal class CompanionState(private val owner: MobileState, val binding: Compa
         crossinline accept: (Projection<O>) -> Unit,
     ): Boolean = load(companionBody(feature, payload)) { result ->
         val value = replyJson.decodeFromJsonElement<O>(result.value)
+        if (payload is InboxQuery.Check && value is InboxCheck && !inboxFacts.check(payload.task, value)) {
+            return@load
+        }
         accept(Projection(result.project, result.target, result.feature, result.projectVersion, result.version, value, binding))
+        if (payload is InboxQuery.Tasks && value is InboxPage<*>) inboxFacts.page(value)
     }
 
     fun load(body: CompanionBody, accept: (Projection<kotlinx.serialization.json.JsonObject>) -> Unit): Boolean {
@@ -74,10 +164,10 @@ internal class CompanionState(private val owner: MobileState, val binding: Compa
         return owner.perform(binding) { client, received ->
             if (!read.pending) return@perform
             if (!active() || read.expired) {
-                read.stop()
+                read.stop(if (read.expired) DeliveryHold.REVIEW_ON_MAC else DeliveryHold.STALE)
                 return@perform
             }
-            val sent = TimeSource.Monotonic.markNow()
+            val sent = read.markSent()
             val result = client.read(route.project, route.target, companionBody(read.feature, read.request()))
             currentCoroutineContext().ensureActive()
             if (online && active()) {
@@ -92,18 +182,24 @@ internal class CompanionState(private val owner: MobileState, val binding: Compa
         body: CompanionBody,
         valid: () -> Boolean = { true },
         expired: () -> Boolean = { false },
+        acknowledged: String? = null,
     ): Boolean {
-        if (!canWrite || review.submitted || review.binding != binding || !allows(body.feature) || review.feature != body.feature ||
+        if ((acknowledged != null && body.feature != CompanionFeature.CHAT) || !canSendChat(acknowledged) ||
+            review.submitted || review.binding != binding || !allows(body.feature) || review.feature != body.feature ||
             review.project != route.project || review.target != route.target) return false
         val key = CompanionKey(Uuid.random().toString(), route.project, route.target, body.feature)
         val item = SavedOperation(binding.host, binding.grant, key)
         val input = CompanionInput(Mode.WRITE, body = body, key = key,
             projectVersion = review.projectVersion, version = review.version)
         return owner.perform(binding) { client, received ->
-            if (!valid() || expired()) return@perform
+            if (!valid()) return@perform
+            if (expired()) {
+                owner.noteUnsent(item)
+                return@perform
+            }
             client.checkWrite(input)
             fun inScope() = online && valid()
-            val receipt = owner.dispatchCompanion(item, ::inScope, expired) {
+            val receipt = owner.dispatchCompanion(item, ::inScope, expired, acknowledged) {
                 review.submitted = true
                 client.send(input, ::inScope)
             }
@@ -123,6 +219,8 @@ internal class CompanionState(private val owner: MobileState, val binding: Compa
         }?.value
     }
 
-    fun store(kind: RecordKind, value: String?, saved: () -> Unit = {}): Boolean =
-        owner.updateRecord(binding, kind, value, saved)
+    fun store(kind: RecordKind, value: String?, saved: () -> Unit = {}): Boolean {
+        if (kind == RecordKind.BASELINE && value != null && !inboxFacts.canSave(value)) return false
+        return owner.updateRecord(binding, kind, value, saved)
+    }
 }

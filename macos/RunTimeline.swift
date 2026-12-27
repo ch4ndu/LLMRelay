@@ -249,7 +249,12 @@ struct RecentSessionActivity: View {
                 Spacer()
                 Text("Local time").font(.caption).foregroundColor(.secondary)
             }
-            if recent.isEmpty { Text("No recent activity. View earlier work in History.").foregroundColor(studio.muted) }
+            let attempt = task["active_attempt"].id
+            let count = state["guidance_counts"][attempt]["active"].number ?? 0
+            let shown = state["guidance"].items.filter { $0["attempt_id"].text == attempt && $0.activeGuidance }.count
+            if count > Int64(shown) {
+                Text("\(count) pending messages. Open Messages to the Manager to review all of them.")
+            } else if recent.isEmpty { Text("No recent activity. View earlier work in History.").foregroundColor(studio.muted) }
             ForEach(recent.indices, id: \.self) { index in
                 let item = recent[index]
                 HStack(alignment: .center, spacing: studio.gap) {

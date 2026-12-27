@@ -36,6 +36,13 @@ commands. Anyone who can use an unlocked paired phone can exercise its grant.
 
 ## Review and act
 
+Queue, Inbox, supervision and current evidence resolve the latest attempt
+before applying the desktop returned-parent rule. Fresh plan leaves the
+cancelled isolated TRIP parent in history and comparison facts. Backlog
+and ready show the task lifecycle without resurrecting that parent's
+approval. Setup and work access checks contribute only a generic status to
+the owning shared project. All setup permissions remain on the Mac.
+
 The service scopes queue counts and pages to selected projects. Task detail
 uses the effective attempt and current team. A role count cannot tell you
 how far the task has progressed. The phone refreshes on return, on request
@@ -53,6 +60,18 @@ small list of fixed standalone questions can be shown without exposing
 that report. All other questions stay on the Mac. Before a Manager switch
 transfers queued desktop guidance, the service cancels messages created
 on the phone. Receipt lookup checks the original message revision.
+
+The catalog Codex Manager bridge can wait between turns on a recognized
+question. The phone echoes an opaque invocation binding. After a committed
+human reply, the service wakes the existing bridge. Its private claim checks
+the grant, native turn, report, task version, revision and live invocation
+at a safe Stop. It sends one private turn on the original thread and effort.
+A claim without a correlated submit remains uncertain. Only the matching
+submit makes the body and acknowledgement ID available to that invocation.
+An explicit Manager acknowledgement is separate from workflow decisions.
+Terminal-only sessions, unsupported versions and workspace policies that
+prevent the bridge from waiting require the Mac.
+
 For tool decisions, the initial command list in `src/mobile/actions.rs`
 covers specific literal commands at the managed workspace root, including
 `git status` and `cargo test`. A supported command can execute project code.
@@ -83,6 +102,18 @@ changes. Background callbacks request navigation after a fresh Queue read.
 | [Delivery](../contracts/mobile/v1/delivery.yaml) | Reserve the repository for each pending change. A restart preserves the reservation. The Mac can query the recorded operation with phone access disabled. |
 | [Routes](../contracts/mobile/v1/routes.yaml) | The optional listener shares the original pin, grant and limits. Switching addresses preserves unresolved operation IDs. |
 
+Conversation consent binds the independent print model and effort through
+launch. If the receipt update fails, the original operation stays uncertain.
+Recovery requires separate in-memory evidence of the worker finishing and
+the child being reaped with its process group gone, or proof of nonlaunch.
+Only explicit acknowledgement and separate confirmation of a new message
+can retire that reservation atomically. Status lookup never sends a turn.
+
+Watch reuses only an empty follow result and its gap flag at an unchanged
+positive cursor. The writer generation, epoch, sequence, retention revision
+and file metadata must agree. Changes and uncertain identity use full
+prefix decoding. Foreground cadence and role and grant checks still apply.
+
 ## One delivery engine
 
 The phone sends the review ID, action and proof to the Mac. The Rust host
@@ -99,6 +130,13 @@ to remote approvals, including checks on the Mac’s GitHub account.
 Each approval authorizes one action. Pushing stops at the reviewed commits.
 Opening the pull request, updating it after rework and merging it each
 require a new review.
+
+Both peers stop preparation at 90 seconds. Pending still carries exactly
+`id` and `phase` for v1 peers. A complete review reserves its preparation
+time plus 30 seconds for revalidation. The host advertises the shorter
+confirmation window in `validForMs`. The original three-minute expiry and
+120-second execution deadline still bound the second fetch. A refused
+operation directs the user to the Mac without guessing why it failed.
 
 An unresolved phone receipt holds competing publication, cleanup of the
 local repository's task copies and new backups. Live GitHub reads run

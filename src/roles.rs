@@ -47,6 +47,53 @@ impl std::fmt::Display for GuidanceNotDeliverable {
 
 impl std::error::Error for GuidanceNotDeliverable {}
 
+struct GuidancePick {
+    id: String,
+    revision: i64,
+    generation: String,
+    session: String,
+    epoch: String,
+    resume: Option<String>,
+}
+
+impl GuidancePick {
+    fn read(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            id: row.get(0)?,
+            revision: row.get(1)?,
+            generation: row.get(2)?,
+            session: row.get(3)?,
+            epoch: row.get(4)?,
+            resume: row.get(5)?,
+        })
+    }
+}
+
+#[derive(Debug)]
+struct GuidanceEffect(serde_json::Value);
+
+impl std::fmt::Display for GuidanceEffect {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Guidance delivery needs confirmation")
+    }
+}
+
+fn guidance_outcome(db: &rusqlite::Connection, id: &str) -> Result<serde_json::Value> {
+    let reminder = crate::store::is_report_reminder(db, id)?;
+    Ok(db.query_row("SELECT attempt_id,state,delivery_session_id,message_revision FROM guidance_messages WHERE id=?1",
+        [id], |row| {
+            let state: String = row.get(1)?;
+            let action = match state.as_str() {
+                "cancelled" => "guidance_cancelled",
+                "queued" => "guidance_deferred",
+                _ => "guidance_delivery_already_claimed",
+            };
+            Ok(serde_json::json!({"action":action,"guidance_id":id,"state":state,
+                "attempt_id":row.get::<_,String>(0)?,"session_id":row.get::<_,Option<String>>(2)?,
+                "message_revision":row.get::<_,i64>(3)?,"report_reminder":reminder,"engine_generated":reminder}))
+        })?)
+}
+
 pub(crate) fn guidance_submission(
     provider: &str,
     capability_identity: Option<&str>,
@@ -978,6 +1025,14 @@ impl RoleService {
     }
 
     pub fn deliver_guidance(&self, guidance_id: &str) -> Result<serde_json::Value> {
+        self.deliver_pick(guidance_id, None)
+    }
+
+    fn deliver_pick(
+        &self,
+        guidance_id: &str,
+        pick: Option<&GuidancePick>,
+    ) -> Result<serde_json::Value> {
         if let Some(cancelled) = self.store.cancel_stale_report_reminder(guidance_id)? {
             return Ok(cancelled);
         }
@@ -1018,8 +1073,12 @@ impl RoleService {
                  JOIN attempts a ON a.id=g.attempt_id JOIN tasks t ON t.id=a.task_id
                  WHERE g.id=?1 AND g.state='queued' AND s.status='running'
                    AND s.readiness_state='idle_candidate'
+                   AND (?2 IS NULL OR (s.id=?2 AND g.message_revision=?3 AND g.role_generation_id=?4
+                     AND s.transcript_epoch=?5 AND (SELECT ri.id FROM resume_invocations ri WHERE ri.session_id=s.id
+                      AND ri.transcript_epoch=s.transcript_epoch ORDER BY ri.resume_ordinal DESC LIMIT 1) IS ?6))
                  ORDER BY s.created_at DESC LIMIT 1",
-                    params![guidance_id],
+                    params![guidance_id,pick.map(|p|&p.session),pick.map(|p|p.revision),pick.map(|p|&p.generation),
+                            pick.map(|p|&p.epoch),pick.and_then(|p|p.resume.as_deref())],
                     |row| {
                         Ok((
                             row.get(0)?,
@@ -1036,27 +1095,18 @@ impl RoleService {
                     },
                 )
                 .optional()?;
-            if delivery.is_none() && crate::store::is_report_reminder(&connection, guidance_id)? {
-                let current: Option<String> = connection.query_row(
-                    "SELECT json_object('action','guidance_delivery_already_claimed',
-                        'guidance_id',id,'attempt_id',attempt_id,'session_id',delivery_session_id,
-                        'state',state,'engine_generated',json('true'),'report_reminder',json('true'))
-                     FROM guidance_messages WHERE id=?1 AND state!='queued'",
-                    params![guidance_id],
-                    |row| row.get(0),
-                ).optional()?;
-                if let Some(current) = current {
-                    return Ok(serde_json::from_str(&current)?);
-                }
+            match delivery {
+                Some(current) => current,
+                None => return guidance_outcome(&connection, guidance_id),
             }
-            delivery.ok_or_else(|| {
-                anyhow!("guidance awaits a live role with a native Stop idle boundary")
-            })?
         };
         let report_reminder = {
             let connection = self.store.lock()?;
             crate::store::is_report_reminder(&connection, guidance_id)?
         };
+        if reason.as_deref() == Some("mobile_manager_reply") {
+            bail!("Only the waiting Manager can claim this phone reply.")
+        }
         let manager_notice = matches!(
             reason.as_deref(),
             Some("engine_manager_notice")
@@ -1143,13 +1193,14 @@ impl RoleService {
         let mut reserved = false;
         let mut pasted = false;
         let delivery = (|| -> Result<Option<serde_json::Value>> {
-            reserved = match self.store.reserve_guidance_delivery(
+            reserved = match self.store.reserve_leased_guidance(
                 guidance_id,
                 &session,
                 &transcript_epoch,
                 resume_invocation.as_deref(),
                 &submitted,
                 message_revision,
+                Some(&lease),
             ) {
                 Ok(crate::store::GuidanceReservation::Reserved) => true,
                 Ok(
@@ -1181,7 +1232,7 @@ impl RoleService {
                     |row| row.get(0),
                 )?;
                 if !held {
-                    bail!("guidance delivery was concurrently claimed")
+                    return guidance_outcome(&connection, guidance_id).map(Some);
                 }
                 connection.execute(
                     "UPDATE guidance_messages SET reason='engine_plan_rejection_notice_blocked_hold'
@@ -1256,7 +1307,7 @@ impl RoleService {
             }
             delivery => delivery,
         };
-        match (delivery, release) {
+        let outcome = (|| match (delivery, release) {
             (Ok(Some(queued)), Ok(())) => Ok(queued),
             (Ok(None), Ok(())) => {
                 let state: String = self.store.lock()?.query_row(
@@ -1276,45 +1327,84 @@ impl RoleService {
             (Err(error), Err(release_error)) => Err(error.context(format!(
                 "the guidance input lease was also not released: {release_error:#}"
             ))),
+        })();
+        if !reserved || pick.is_none() {
+            return outcome;
         }
+        outcome.map_err(|error| {
+            error.context(GuidanceEffect(serde_json::json!({
+                "guidance_id":guidance_id,"message_revision":message_revision,
+                "role_generation_id":pick.map(|p|&p.generation),"session_id":session,
+                "transcript_epoch":transcript_epoch,"resume_invocation_id":resume_invocation,
+                "submitted_digest":submitted_digest,"report_reminder":report_reminder
+            })))
+        })
     }
 
     pub fn deliver_next_for_session(&self, session_id: &str) -> Result<Option<serde_json::Value>> {
-        let guidance: Option<String> = {
-            let connection = self.store.lock()?;
-            if crate::store::interactive_codex_manager(&connection, session_id)? {
-                let attempt: String = connection.query_row(
-                    "SELECT rg.attempt_id FROM sessions s JOIN role_generations rg
-                     ON rg.id=s.role_generation_id WHERE s.id=?1",
-                    [session_id],
-                    |row| row.get(0),
-                )?;
-                let Some(body) = crate::coordinator::current_manager_notice(&connection, &attempt)?
-                else {
-                    return Ok(None);
-                };
-                connection.query_row(
-                    "SELECT g.id FROM guidance_messages g JOIN sessions s
-                       ON s.role_generation_id=g.role_generation_id
-                     WHERE s.id=?1 AND s.status='running' AND s.readiness_state='idle_candidate'
-                       AND g.state='queued' AND g.body=?2
-                       AND g.reason IN ('engine_manager_notice','engine_plan_rejection_notice','engine_plan_rejection_notice_blocked_hold')
-                     ORDER BY g.created_at LIMIT 1",
-                    params![session_id,body], |row| row.get(0),
-                ).optional()?
-            } else {
-                connection.query_row(
-                    "SELECT g.id FROM guidance_messages g JOIN sessions s ON s.role_generation_id=g.role_generation_id
-                     JOIN attempts a ON a.id=g.attempt_id JOIN tasks t ON t.id=a.task_id
-                     WHERE s.id=?1 AND s.readiness_state='idle_candidate' AND g.state='queued'
-                     ORDER BY CASE WHEN g.reason IN ('engine_plan_rejection_notice','engine_plan_rejection_notice_blocked_hold')
-                       AND t.attention IN ('paused','pause_requested','needs_recovery') THEN 1 ELSE 0 END,
-                       g.created_at LIMIT 1",
-                    params![session_id],|row|row.get(0),
-                ).optional()?
+        self.deliver_next_after_selection(session_id, || {})
+    }
+
+    pub(crate) fn deliver_next_after_selection(
+        &self,
+        session_id: &str,
+        selected: impl FnOnce(),
+    ) -> Result<Option<serde_json::Value>> {
+        let mut selected = Some(selected);
+        for _ in 0..4 {
+            let guidance = {
+                let connection = self.store.lock()?;
+                if crate::store::interactive_codex_manager(&connection, session_id)? {
+                    let attempt: String = connection.query_row(
+                        "SELECT rg.attempt_id FROM sessions s JOIN role_generations rg
+                         ON rg.id=s.role_generation_id WHERE s.id=?1",
+                        [session_id],
+                        |row| row.get(0),
+                    )?;
+                    let Some(body) =
+                        crate::coordinator::current_manager_notice(&connection, &attempt)?
+                    else {
+                        return Ok(None);
+                    };
+                    connection.query_row(
+                        "SELECT g.id,g.message_revision,g.role_generation_id,s.id,s.transcript_epoch,
+                          (SELECT ri.id FROM resume_invocations ri WHERE ri.session_id=s.id
+                           AND ri.transcript_epoch=s.transcript_epoch ORDER BY ri.resume_ordinal DESC LIMIT 1)
+                         FROM guidance_messages g JOIN sessions s
+                           ON s.role_generation_id=g.role_generation_id
+                         WHERE s.id=?1 AND s.status='running' AND s.readiness_state='idle_candidate'
+                           AND g.state='queued' AND g.body=?2
+                           AND g.reason IN ('engine_manager_notice','engine_plan_rejection_notice','engine_plan_rejection_notice_blocked_hold')
+                         ORDER BY g.created_at,g.rowid LIMIT 1",
+                        params![session_id,body], GuidancePick::read,
+                    ).optional()?
+                } else {
+                    connection.query_row(
+                        "SELECT g.id,g.message_revision,g.role_generation_id,s.id,s.transcript_epoch,
+                           (SELECT ri.id FROM resume_invocations ri WHERE ri.session_id=s.id
+                            AND ri.transcript_epoch=s.transcript_epoch ORDER BY ri.resume_ordinal DESC LIMIT 1)
+                         FROM guidance_messages g JOIN sessions s ON s.role_generation_id=g.role_generation_id
+                         JOIN attempts a ON a.id=g.attempt_id JOIN tasks t ON t.id=a.task_id
+                         WHERE s.id=?1 AND s.status='running' AND s.readiness_state='idle_candidate' AND g.state='queued'
+                         ORDER BY CASE WHEN g.reason IN ('engine_plan_rejection_notice','engine_plan_rejection_notice_blocked_hold')
+                           AND t.attention IN ('paused','pause_requested','needs_recovery') THEN 1 ELSE 0 END,
+                           g.created_at,g.rowid LIMIT 1",
+                        params![session_id],GuidancePick::read,
+                    ).optional()?
+                }
+            };
+            let Some(pick) = guidance else {
+                return Ok(None);
+            };
+            if let Some(callback) = selected.take() {
+                callback();
             }
-        };
-        guidance.map(|id| self.deliver_guidance(&id)).transpose()
+            let result = self.deliver_pick(&pick.id, Some(&pick))?;
+            if result["action"] != "guidance_cancelled" {
+                return Ok(Some(result));
+            }
+        }
+        Ok(None)
     }
 
     pub fn retry_ready_guidance(&self) -> Result<Vec<serde_json::Value>> {
@@ -1341,22 +1431,29 @@ impl RoleService {
                 continue;
             }
             let outcome = self.deliver_next_for_session(&session).map_err(|error| {
-                let effect = if error.is::<GuidanceNotDeliverable>() {
-                    crate::coordinator::StepEffect::None
-                } else {
-                    crate::coordinator::StepEffect::Possible
+                let (effect, identity) = match error.downcast_ref::<GuidanceEffect>() {
+                    Some(held) => (crate::coordinator::StepEffect::Possible, held.0.clone()),
+                    None => (
+                        crate::coordinator::StepEffect::None,
+                        serde_json::json!({"session_id":session}),
+                    ),
                 };
                 crate::coordinator::subject_failure(
                     error,
                     &attempt,
                     crate::coordinator::SubjectStep::GuidanceDelivery,
                     effect,
-                    serde_json::json!({"session_id":session}),
+                    identity,
                 )
             })?;
             if let Some(outcome) = outcome {
                 let delivered = match outcome.get("action").and_then(|action| action.as_str()) {
-                    Some("guidance_cancelled" | "guidance_deferred" | "guidance_queued") => false,
+                    Some(
+                        "guidance_cancelled"
+                        | "guidance_deferred"
+                        | "guidance_queued"
+                        | "guidance_delivery_already_claimed",
+                    ) => false,
                     _ => outcome.get("state").and_then(|state| state.as_str()) != Some("queued"),
                 };
                 outcomes.push(outcome);

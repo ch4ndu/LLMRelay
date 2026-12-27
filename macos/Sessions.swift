@@ -1322,6 +1322,8 @@ private struct SessionDetail: View {
         }
         if !report.isNull {
             Text(verbatim: "Report · \(report["outcome"].label) · \(report["created_at"].localTime). Check the result before accepting it.")
+        } else if session["manager_transition_completed"].flag {
+            Text("The Manager handed off this work. Open the task to see the current step.")
         } else if session["status"] == "exited" {
             Text("This run stopped without a recorded report. Inspect its output and the current recovery options.")
         }
@@ -1359,6 +1361,9 @@ private struct SessionDetail: View {
         default: break
         }
         if !session.stopped { return "AgentPane can’t confirm that this agent has stopped. Check Diagnostics before starting more work." }
+        if session["manager_transition_completed"].flag && session["latest_invocation_report"].isNull {
+            return "The Manager finished this turn and handed off the work."
+        }
         return session["latest_invocation_report"].isNull
             ? "Agent stopped without a final report. Review the saved output before continuing."
             : "Agent stopped. Its report is saved. Review the task before continuing."

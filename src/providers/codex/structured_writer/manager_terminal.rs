@@ -31,6 +31,7 @@ pub(super) struct TurnRequest {
     pub(super) params: Value,
     pub(super) terminal_id: Option<Value>,
     pub(super) notice: Option<String>,
+    pub(super) phone: Option<Value>,
 }
 
 impl TurnRequest {
@@ -40,7 +41,32 @@ impl TurnRequest {
                 "effort":effort,"clientUserMessageId":uuid::Uuid::new_v4()}),
             terminal_id: None,
             notice: None,
+            phone: None,
         }
+    }
+
+    pub(super) fn from_phone(
+        result: &Value,
+        thread: &str,
+        prior: &str,
+        effort: &str,
+    ) -> Result<Self> {
+        ensure!(
+            field(result, "thread")? == thread && field(result, "prior")? == prior,
+            "The Manager question changed before delivery"
+        );
+        let text = result["text"]
+            .as_str()
+            .filter(|value| {
+                crate::mobile::summary::text(value) && !value.trim_start().starts_with('/')
+            })
+            .context("Invalid Manager reply")?;
+        let mut request = Self::initial(thread, text, effort);
+        request.phone = Some(json!({
+            "id":field(result,"id")?, "nonce":field(result,"nonce")?,
+            "prior":prior, "digest":crate::store::json_hash(&text)?,
+        }));
+        Ok(request)
     }
 }
 
@@ -57,8 +83,11 @@ impl Role {
         Ok(())
     }
 
-    async fn claim_manager_notice(&self) -> Result<Option<TurnRequest>> {
+    async fn claim_manager_notice(&self, prior: &str) -> Result<Option<TurnRequest>> {
         let result = self.call(RoleOperation::ClaimManagerNotice).await?;
+        if result.is_object() {
+            return TurnRequest::from_phone(&result, &self.thread, prior, self.effort).map(Some);
+        }
         let Some(text) = serde_json::from_value::<Option<String>>(result)? else {
             return Ok(None);
         };
@@ -382,6 +411,7 @@ impl ManagerTerminal {
                                 params,
                                 terminal_id: Some(request["id"].clone()),
                                 notice: None,
+                                phone: None,
                             });
                         }
                     }
@@ -389,7 +419,7 @@ impl ManagerTerminal {
                 }
                 ready = &mut notice, if self.pending.is_none() => {
                     ready?;
-                    if let Some(request) = role.claim_manager_notice().await? {
+                    if let Some(request) = role.claim_manager_notice(last_turn).await? {
                         return Ok(request);
                     }
                     notice.set(role.wait_for_manager_notice());
@@ -469,7 +499,10 @@ fn text_params(
     seen: &mut BTreeMap<uuid::Uuid, [u8; 32]>,
 ) -> Option<Value> {
     let params = &request["params"];
-    if !matches!(effort, "medium" | "high") || params["threadId"] != thread || seen.len() >= 4096 {
+    if !matches!(effort, "medium" | "high" | "ultra")
+        || params["threadId"] != thread
+        || seen.len() >= 4096
+    {
         return None;
     }
     let id = uuid::Uuid::parse_str(params["clientUserMessageId"].as_str()?).ok()?;
@@ -504,6 +537,69 @@ fn text_params(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reply_text_uses_the_mobile_byte_limit_independently_of_ids() -> Result<()> {
+        let mut claim = json!({"thread":"thread","prior":"turn","id":"answer","nonce":"once"});
+        let parse = |input: &Value| TurnRequest::from_phone(input, "thread", "turn", "high");
+        assert!(parse(&claim).is_err());
+        for body in [
+            "a".repeat(256),
+            "b".repeat(257),
+            "é".repeat(4096),
+            format!(" {}\n", "x".repeat(8190)),
+        ] {
+            claim["text"] = json!(body);
+            let request = parse(&claim)?;
+            assert_eq!(request.params["input"][0]["text"], body);
+            assert_eq!(
+                request.phone.unwrap()["digest"],
+                crate::store::json_hash(&body)?
+            );
+        }
+        for value in [
+            Value::Null,
+            json!(7),
+            json!([]),
+            json!("  \n"),
+            json!(""),
+            json!("x".repeat(8193)),
+            json!(format!("{}x", "é".repeat(4096))),
+        ] {
+            claim["text"] = value;
+            assert!(parse(&claim).is_err());
+        }
+        claim["text"] = json!("Continue");
+        for key in ["id", "nonce"] {
+            let mut invalid = claim.clone();
+            invalid[key] = json!("x".repeat(257));
+            assert!(parse(&invalid).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn private_reply_preserves_thread_and_effort_and_keeps_proof_local() -> Result<()> {
+        let claim = json!({"thread":"thread","prior":"turn","text":"Continue",
+            "id":"answer","nonce":"one-use"});
+        for effort in ["medium", "high", "ultra"] {
+            let request = TurnRequest::from_phone(&claim, "thread", "turn", effort)?;
+            assert_eq!(request.params["threadId"], "thread");
+            assert_eq!(request.params["effort"], effort);
+            assert_eq!(
+                request.params["input"],
+                json!([{"type":"text","text":"Continue"}])
+            );
+            assert!(!request.params.to_string().contains("one-use"));
+            assert!(request.notice.is_none() && request.terminal_id.is_none());
+            let proof = request.phone.unwrap();
+            assert_eq!(proof["nonce"], "one-use");
+            assert!(!proof.to_string().contains("Continue"));
+            assert!(TurnRequest::from_phone(&claim, "other", "turn", effort).is_err());
+            assert!(TurnRequest::from_phone(&claim, "thread", "next", effort).is_err());
+        }
+        Ok(())
+    }
 
     #[test]
     fn manager_waits_for_a_question_but_releases_a_workflow_handoff() -> Result<()> {
@@ -557,6 +653,13 @@ mod tests {
         let message = text_params(&request, "a", None, "medium", &mut seen).unwrap();
         assert_eq!(message["effort"], "medium");
         assert!(message.get("cwd").is_none());
+        request["params"]["clientUserMessageId"] = json!(uuid::Uuid::new_v4());
+        request["params"]["effort"] = json!("medium");
+        assert!(text_params(&request, "a", None, "unknown", &mut seen).is_none());
+        assert_eq!(
+            text_params(&request, "a", None, "ultra", &mut seen).unwrap()["effort"],
+            "ultra"
+        );
         assert_eq!(visible_text("a\x1b\x07\r\n\tb"), "a\n\tb");
     }
 }

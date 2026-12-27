@@ -219,8 +219,10 @@ fn execute(app: &Application, op: &str, body: Value, owner: bool) -> Result<Oper
                 Refused("Refresh Chat and check the open chat limit.")
             );
         }
-        protection::check_folders(&app.store)
-            .context(Refused("Check the open chat folders before continuing."))?;
+        ensure!(
+            app.scheduler.folders.holds(&app.store)?.is_empty(),
+            Refused("Open Inbox to recheck or close the chat with an unavailable folder.")
+        );
         Some(protection::prepare(app, &cmd, &id).context(Refused(
             "Check the selected folder and the verified Claude installation before opening Chat.",
         ))?)

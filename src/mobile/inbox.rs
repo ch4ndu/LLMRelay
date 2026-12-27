@@ -158,18 +158,24 @@ fn tasks(
         let attention: String = row.get(3)?;
         let version: i64 = row.get(4)?;
         let changed: String = row.get(5)?;
-        let attempt: Option<String> = row.get(6)?;
-        let phase = row.get::<_, Option<String>>(7)?.unwrap_or_default();
-        let status = row.get::<_, Option<String>>(8)?.unwrap_or_default();
+        let current = summary::current_attempt(db, &task, row, 6)?;
+        let attempt = current.id;
+        let phase = current.phase.unwrap_or_default();
+        let status = current.status.unwrap_or_default();
         let ending: Option<String> = row.get(10)?;
         let permission: Option<String> = row.get(11)?;
-        let recovery: Option<String> = row.get(12)?;
+        let recovery = row
+            .get::<_, Option<String>>(12)?
+            .filter(|_| attempt.is_some());
         ensure!(
             summary::id(&task) && attempt.as_deref().is_none_or(summary::id),
             Failure::Blocked
         );
         let mut updated = summary::millis(&changed)?;
-        if let Some(at) = row.get::<_, Option<String>>(9)? {
+        if let Some(at) = row
+            .get::<_, Option<String>>(9)?
+            .filter(|_| attempt.is_some())
+        {
             updated = updated.max(summary::millis(&at)?);
         }
         let completed = lifecycle == "done";

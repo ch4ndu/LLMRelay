@@ -286,6 +286,10 @@ impl RoleLaunch<'_> {
     // Binding is supplied only by the version selector. An unbound candidate
     // can be compared in preflight but cannot be admitted for a project.
     fn config(&self, resume: Option<&str>, prompt: &str) -> Result<LaunchConfig> {
+        ensure!(
+            trip_effort(self.version, self.effort),
+            "Unsupported Codex TRIP effort for this CLI"
+        );
         let channel = Channel::trip(self.role, false, resume)?;
         require_structured_package(self.executable, self.release.version())?;
         let (_, policy) = trip_policy(
@@ -317,9 +321,9 @@ impl RoleLaunch<'_> {
             serde_json::to_string(self.target)?,
         ];
         // Keep the original High launch contract byte-for-byte. The policy
-        // hash binds the exact configured effort for both launch shapes.
-        if self.effort == "medium" {
-            argv.push("--effort=medium".into());
+        // hash binds the exact configured effort for every launch shape.
+        if self.effort != "high" {
+            argv.push(format!("--effort={}", self.effort));
         }
         argv.push(prompt.into());
         let mut keys = super::super::environment(Provider::Codex, self.socket, "", "", "")
@@ -469,6 +473,7 @@ fn bridge_tail(arguments: &[String]) -> Option<(&str, &'static str)> {
     match arguments {
         [prompt] => Some((prompt, "high")),
         [flag, prompt] if flag == "--effort=medium" => Some((prompt, "medium")),
+        [flag, prompt] if flag == "--effort=ultra" => Some((prompt, "ultra")),
         _ => None,
     }
 }
@@ -486,6 +491,10 @@ fn invocation(arguments: &[String]) -> Result<Invocation> {
     let role: RoleKind = role.parse().map_err(anyhow::Error::msg)?;
     let (release, installed) =
         resolve_bridge_executable(fingerprint, Some((role, Path::new(root))))?;
+    ensure!(
+        trip_effort(&installed.executable_version, effort),
+        "Unsupported Codex TRIP effort for this CLI"
+    );
     let socket =
         PathBuf::from(std::env::var_os("AGENTPANE_ROLE_SOCKET").context("Missing role socket")?);
     let cwd = std::env::current_dir()?;

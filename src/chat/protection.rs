@@ -10,6 +10,7 @@ use crate::{
 };
 use anyhow::{ensure, Context, Result};
 use rusqlite::{params, Connection};
+use std::collections::HashMap;
 use std::fs;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
@@ -79,6 +80,270 @@ pub(super) fn folder_key(path: &Path) -> Result<String> {
         "Select the physical folder directly, without links or aliases."
     );
     Ok(format!("{}:{}", meta.dev(), meta.ino()))
+}
+
+#[derive(Clone, PartialEq)]
+pub(crate) struct Folder {
+    pub(crate) id: String,
+    pub(crate) version: i64,
+    pub(crate) path: String,
+    epoch: String,
+    key: String,
+    closing: bool,
+}
+
+fn open_folders(store: &Store) -> Result<Vec<Folder>> {
+    open_folders_in(&*store.lock()?)
+}
+
+pub(super) fn open_folders_in(db: &rusqlite::Connection) -> Result<Vec<Folder>> {
+    let mut statement = db.prepare(
+        "SELECT id,version,folder,folder_key,state IN ('closing','held'),epoch
+         FROM chats WHERE state!='closed' ORDER BY id",
+    )?;
+    let rows = statement.query_map([], |row| {
+        Ok(Folder {
+            id: row.get(0)?,
+            version: row.get(1)?,
+            path: row.get(2)?,
+            key: row.get(3)?,
+            closing: row.get(4)?,
+            epoch: row.get(5)?,
+        })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+impl Folder {
+    fn needs_probe(&self, active: &HashMap<String, String>) -> bool {
+        !self.closing
+            && !active.contains_key(&self.path)
+            && !active.values().any(|key| key == &self.key)
+    }
+}
+
+struct FolderScan {
+    input: Vec<Folder>,
+    deadline: std::time::Instant,
+    answer: std::sync::Mutex<Option<Vec<Folder>>>,
+    ready: std::sync::Condvar,
+}
+
+struct FolderWorker {
+    job: std::thread::JoinHandle<()>,
+    scan: std::sync::Arc<FolderScan>,
+}
+
+#[derive(Default)]
+pub(crate) struct FolderChecks {
+    workers: std::sync::Mutex<Vec<FolderWorker>>,
+    joining: std::sync::Mutex<()>,
+    cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    // A filesystem call can outlive its deadline. Keep its path and
+    // recorded device/inode reserved across chat versions until it returns.
+    probing: std::sync::Arc<std::sync::Mutex<HashMap<String, String>>>,
+    pause: std::sync::Mutex<Option<ProbePause>>,
+}
+
+struct ProbePause {
+    chat: String,
+    started: std::sync::mpsc::Sender<()>,
+    resume: std::sync::mpsc::Receiver<()>,
+}
+
+impl FolderChecks {
+    pub(super) fn pause_next(
+        &self,
+        chat: &str,
+    ) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+        let (started, ready) = std::sync::mpsc::channel();
+        let (release, resume) = std::sync::mpsc::channel();
+        *self.pause.lock().unwrap() = Some(ProbePause {
+            chat: chat.to_owned(),
+            started,
+            resume,
+        });
+        (ready, release)
+    }
+
+    pub(crate) fn stop(&self) {
+        self.cancelled
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    pub(crate) fn quiet(&self) -> bool {
+        let Ok(_joining) = self.joining.try_lock() else {
+            return false;
+        };
+        let Ok(mut workers) = self.workers.try_lock() else {
+            return false;
+        };
+        if workers.iter().any(|worker| !worker.job.is_finished()) {
+            return false;
+        }
+        for worker in workers.drain(..) {
+            let _ = worker.job.join();
+        }
+        true
+    }
+
+    pub(crate) fn finish(&self) {
+        self.stop();
+        // Signal pending joins to quiet() while letting outstanding scans
+        // observe cancellation without waiting on the filesystem.
+        let _joining = self.joining.lock().unwrap_or_else(|e| e.into_inner());
+        let workers = std::mem::take(&mut *self.workers.lock().unwrap_or_else(|e| e.into_inner()));
+        for worker in workers {
+            let _ = worker.job.join();
+        }
+    }
+
+    pub(crate) fn holds(&self, store: &Store) -> Result<Vec<Folder>> {
+        self.scan(store).map(|(held, _)| held)
+    }
+
+    pub(crate) fn verified(&self, store: &Store) -> Result<Vec<Folder>> {
+        self.scan(store).map(|(_, verified)| verified)
+    }
+
+    fn scan(&self, store: &Store) -> Result<(Vec<Folder>, Vec<Folder>)> {
+        use std::sync::atomic::Ordering;
+        let folders = open_folders(store)?;
+        if folders.is_empty() || self.cancelled.load(Ordering::Acquire) {
+            return Ok((folders, Vec::new()));
+        }
+        // Keep ownership of a blocked syscall. One replacement scan can
+        // verify the remaining folders after Close, without spawning a new
+        // thread on each poll of the same unavailable volume.
+        let mut workers = self.workers.lock().unwrap_or_else(|e| e.into_inner());
+        if self.cancelled.load(Ordering::Acquire) {
+            return Ok((folders, Vec::new()));
+        }
+        while let Some(index) = workers.iter().position(|w| w.job.is_finished()) {
+            let _ = workers.swap_remove(index).job.join();
+        }
+        let scan = if let Some(worker) = workers
+            .iter()
+            .find(|w| w.scan.input == folders && std::time::Instant::now() < w.scan.deadline)
+        {
+            worker.scan.clone()
+        } else {
+            if workers.len() >= 2 {
+                return Ok((folders, Vec::new()));
+            }
+            {
+                let active = self.probing.lock().unwrap_or_else(|e| e.into_inner());
+                if !folders.iter().any(|folder| folder.needs_probe(&active)) {
+                    return Ok((folders, Vec::new()));
+                }
+            }
+            let scan = std::sync::Arc::new(FolderScan {
+                input: folders.clone(),
+                deadline: std::time::Instant::now() + std::time::Duration::from_millis(500),
+                answer: Default::default(),
+                ready: Default::default(),
+            });
+            let work = scan.clone();
+            let cancelled = self.cancelled.clone();
+            let probing = self.probing.clone();
+            let mut pause = if cfg!(test) || store.compatibility_bundles.is_synthetic() {
+                self.pause.lock().unwrap().take()
+            } else {
+                None
+            };
+            let job = std::thread::Builder::new()
+                .name("chat-folders".into())
+                .spawn(move || {
+                    let mut missing = Vec::new();
+                    for folder in &work.input {
+                        if cancelled.load(Ordering::Acquire)
+                            || std::time::Instant::now() >= work.deadline
+                        {
+                            return;
+                        }
+                        {
+                            let mut active = probing.lock().unwrap_or_else(|e| e.into_inner());
+                            // Another snapshot can differ by a single recording
+                            // version. Never wait for or reuse its physical proof.
+                            if !folder.needs_probe(&active) {
+                                missing.push(folder.clone());
+                                continue;
+                            }
+                            active.insert(folder.path.clone(), folder.key.clone());
+                        }
+                        if let Some(gate) = pause.take_if(|gate| gate.chat == folder.id) {
+                            let _ = gate.started.send(());
+                            let _ = gate.resume.recv_timeout(std::time::Duration::from_secs(30));
+                        }
+                        let verified = !cancelled.load(Ordering::Acquire)
+                            && std::time::Instant::now() < work.deadline
+                            && folder_key(Path::new(&folder.path))
+                                .is_ok_and(|key| key == folder.key);
+                        probing
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .remove(&folder.path);
+                        if !verified {
+                            missing.push(folder.clone());
+                        }
+                    }
+                    if cancelled.load(Ordering::Acquire)
+                        || std::time::Instant::now() >= work.deadline
+                    {
+                        return;
+                    }
+                    *work.answer.lock().unwrap_or_else(|e| e.into_inner()) = Some(missing);
+                    work.ready.notify_all();
+                });
+            let Ok(job) = job else {
+                return Ok((folders, Vec::new()));
+            };
+            workers.push(FolderWorker {
+                job,
+                scan: scan.clone(),
+            });
+            scan
+        };
+        drop(workers);
+        let answer = scan.answer.lock().unwrap_or_else(|e| e.into_inner());
+        let (answer, _) = scan
+            .ready
+            .wait_timeout_while(
+                answer,
+                scan.deadline
+                    .saturating_duration_since(std::time::Instant::now()),
+                |r| r.is_none(),
+            )
+            .unwrap_or_else(|e| e.into_inner());
+        let result = answer.clone();
+        drop(answer);
+        if result.is_some() {
+            // The worker has finished all filesystem access. A subsequent
+            // Recheck must start a new scan even before the thread exits.
+            let mut workers = self.workers.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(index) = workers
+                .iter()
+                .position(|w| std::sync::Arc::ptr_eq(&w.scan, &scan))
+            {
+                let _ = workers.swap_remove(index).job.join();
+            }
+        }
+        let current = open_folders(store)?;
+        if current != folders
+            || self.cancelled.load(Ordering::Acquire)
+            || std::time::Instant::now() >= scan.deadline
+        {
+            return Ok((current, Vec::new()));
+        }
+        let Some(held) = result else {
+            return Ok((folders, Vec::new()));
+        };
+        let verified = folders
+            .into_iter()
+            .filter(|row| !held.contains(row))
+            .collect();
+        Ok((held, verified))
+    }
 }
 
 pub(crate) fn check_folders(store: &Store) -> Result<()> {

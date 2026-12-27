@@ -8,6 +8,17 @@ use anyhow::Result;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 
+// Ultra needs an exact observation even though it never shares a qualification.
+pub(super) fn records_effort(identity: &CapabilityIdentity) -> bool {
+    use crate::providers::codex::structured_writer;
+    shared_effort(identity.provider, &identity.model, &identity.effort)
+        || (identity.provider == Provider::Codex
+            && identity.model == structured_writer::MODEL
+            && identity.effort == "ultra"
+            && identity.executable_version == structured_writer::ULTRA_VERSION
+            && identity.security_policy["transport"] == structured_writer::TRIP_TRANSPORT)
+}
+
 /// A managed hook can corroborate the selected effort or contradict it.
 /// It cannot select a profile or authorize reuse on its own.
 pub(crate) fn reported_effort(
@@ -16,7 +27,7 @@ pub(crate) fn reported_effort(
     generation: &str,
     identity: &CapabilityIdentity,
 ) -> Result<Option<String>> {
-    if !shared_effort(identity.provider, &identity.model, &identity.effort) {
+    if !records_effort(identity) {
         return Ok(None);
     }
     let mut query = db.prepare(
@@ -193,7 +204,7 @@ pub(super) fn mark_project_reuse(
          JOIN trip_config_revisions r ON r.id=s.active_config_revision_id AND r.project_id=s.project_id
          WHERE s.project_id=?1 AND r.state='activated'
            AND EXISTS(SELECT 1 FROM json_each(r.preflight_json)
-                      WHERE json_extract(value,'$.requested_setup')=?2)",
+                      WHERE CASE WHEN type='object' THEN json_extract(value,'$.requested_setup')=?2 ELSE 0 END)",
         params![project,setup],
         |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?)),
     ).optional()?;
@@ -215,6 +226,9 @@ pub(super) fn mark_project_reuse(
             };
             if matches.next().is_some()
                 || check["requested_setup"] != setup
+                || probe["verified_origin"] != true
+                || check["qualification_source"]["setup_operation_id"]
+                    != probe["setup_operation_id"]
                 || !source_matches_probe(check, probe)?
             {
                 continue;
@@ -594,7 +608,7 @@ pub(super) fn test_reviewed_change(
         "UPDATE trip_project_state SET active_config_revision_id=?1 WHERE project_id='p'",
         [&revision],
     )?;
-    let mut admissions = super::runtime_admission_rows(db, "p")?;
+    let mut admissions = super::runtime_admission_rows(db, "p", None)?;
     let original = admissions[0]["probes"][0].clone();
     assert!(source_matches_probe(&saved[0], &original)?);
     mark_project_reuse(db, "p", "setup", &mut admissions)?;

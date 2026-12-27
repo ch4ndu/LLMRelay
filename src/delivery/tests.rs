@@ -53,7 +53,209 @@ fn selected_versions_require_remote_equivalence_and_explicit_publication() -> Re
 #[test]
 fn cleanup_discard_and_merged_history_survive_restore() -> Result<()> {
     accepted_delivery("discard")?;
+    accepted_delivery("automatic-cleanup")?;
+    accepted_delivery("archive-inspecting")?;
+    accepted_delivery("drain-inspecting")?;
+    accepted_delivery("drain-removing")?;
+    accepted_delivery("rework-removing")?;
+    accepted_delivery("legacy-settlement")?;
+    accepted_delivery("settling-delete")?;
+    accepted_delivery("settling-discard")?;
+    accepted_delivery("settling-held")?;
     accepted_delivery("cleanup")
+}
+
+fn deferred_sibling_rework(app: &Application) -> Result<()> {
+    use crate::operations::{ReworkPreparation, ReworkSource};
+
+    // Model a continuation whose human receipt already exists when the
+    // coordinator sees the removal owner. Neither entry may move the claim.
+    let db = app.store.admission_connection()?;
+    db.execute_batch(
+        "INSERT INTO tasks(id,project_id,title,lifecycle,created_at,updated_at)
+           VALUES('continuation','project','Rework','in_progress','now','now');
+         INSERT INTO attempts(id,task_id,context_id,phase,base_revision,configuration_revision,
+              status,created_at,updated_at,parent_attempt_id)
+           VALUES('parent','continuation','old','awaiting_human','base',1,'rework_staging','now','now',NULL),
+                 ('child','continuation','new','implementation','base',1,'materialization_pending','now','now','parent');
+         INSERT INTO claims(id,task_id,attempt_id,repository_identity,state,created_at,updated_at)
+           SELECT 'retained','continuation','parent',repository_identity,'running','now','now'
+           FROM projects WHERE id='project';
+         INSERT INTO snapshots(id,attempt_id,kind,snapshot_base,manifest_hash,manifest_json,complete,created_at)
+           VALUES('basis','parent','candidate','base','candidate','{}',1,'now');
+         INSERT INTO rework_intents(id,operation_id,parent_attempt_id,new_attempt_id,snapshot_id,
+              feedback,carry_plan_approval,scope_hash,configuration_hash,state,created_at,updated_at)
+           VALUES('continue','accepted','parent','child','basis','Review',0,'scope','config','reserved','now','now');",
+    )?;
+    for source in [ReworkSource::HumanReceipt, ReworkSource::Coordinator] {
+        assert!(matches!(
+            app.prepare_rework_from("child", source)?,
+            ReworkPreparation::Deferred
+        ));
+        assert!(db.query_row(
+            "SELECT i.state='reserved' AND c.attempt_id=i.parent_attempt_id AND c.state='running'
+                AND NOT EXISTS(SELECT 1 FROM workspaces WHERE attempt_id=i.new_attempt_id)
+                AND NOT EXISTS(SELECT 1 FROM recovery_records WHERE attempt_id=i.new_attempt_id)
+             FROM rework_intents i JOIN claims c ON c.id='retained' WHERE i.id='continue'",
+            [],
+            |row| row.get::<_, bool>(0),
+        )?);
+    }
+    Ok(())
+}
+
+fn delete_dependent() -> HumanCommand {
+    HumanCommand::DeleteDraftTask {
+        operation_id: Uuid::new_v4().to_string(),
+        task_id: "dependent".into(),
+        expected_version: 1,
+    }
+}
+
+fn check_retired_dependencies(app: &Application) -> Result<()> {
+    let db = app.store.admission_connection()?;
+    let delete = delete_dependent();
+    let error = app.execute_human_command(&delete).unwrap_err();
+    assert!(format!("{error:#}").contains("Cleanup is still in progress"));
+    let redirect = HumanCommand::RedirectDependency {
+        operation_id: Uuid::new_v4().to_string(),
+        task_id: "dependent".into(),
+        expected_version: 1,
+        from_task_id: "task".into(),
+        to_task_id: "alternate".into(),
+    };
+    let error = app.execute_human_command(&redirect).unwrap_err();
+    assert!(format!("{error:#}").contains("Cleanup is still in progress"));
+    let rename = HumanCommand::UpdateTask {
+        operation_id: Uuid::new_v4().to_string(),
+        task_id: "dependent".into(),
+        expected_version: 1,
+        title: "Changed".into(),
+        description: "Dependent draft".into(),
+        acceptance_criteria: vec!["Keep this copy".into()],
+        priority: 1,
+        manual_order: 1,
+        role_overrides: serde_json::Value::Null,
+    };
+    let error = app.execute_human_command(&rename).unwrap_err();
+    assert!(format!("{error:#}").contains("Cleanup is still in progress"));
+    for refused in [&delete, &redirect, &rename] {
+        assert!(!db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM operation_receipts WHERE operation_id=?1)",
+            [refused.operation_id()],
+            |row| row.get::<_, bool>(0),
+        )?);
+    }
+    for change in [
+        "UPDATE tasks SET title='Changed' WHERE id='dependent'",
+        "UPDATE task_dependencies SET depends_on_task_id='alternate' WHERE task_id='dependent'",
+        "UPDATE task_dependencies SET task_id='alternate' WHERE task_id='dependent'",
+        "INSERT INTO task_dependencies(task_id,depends_on_task_id,created_at) VALUES('alternate','task','now')",
+    ] {
+        assert!(db.execute(change, []).unwrap_err().to_string().contains("Wait for cleanup"));
+    }
+    assert!(db.query_row(
+        "SELECT title='Dependent' AND version=1 FROM tasks t JOIN task_dependencies d
+         ON t.id=d.task_id WHERE t.id='dependent' AND d.depends_on_task_id='task'",
+        [],
+        |row| row.get::<_, bool>(0),
+    )?);
+    Ok(())
+}
+
+fn during_cleanup<T>(
+    app: &Application,
+    phase: &'static str,
+    operation: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    use std::time::{Duration, Instant};
+    let runtime = &app.store.cleanup;
+    let (ready, resume) = runtime.pause_at(phase);
+    let (result, observer) = std::thread::scope(|scope| {
+        let observer = scope.spawn(move || -> Result<()> {
+            ready.recv_timeout(Duration::from_secs(30))?;
+            let start = Instant::now();
+            assert_eq!(runtime.observation()?["quiescent"],false);
+            // Exercise the same admission path another task uses, without
+            // borrowing any of the cleanup reader's locks.
+            let db = app.store.admission_connection()?;
+            db.execute("INSERT OR IGNORE INTO tasks(id,project_id,title,lifecycle,created_at,updated_at)
+                VALUES('sibling','project','Sibling','backlog','now','now')",[])?;
+            db.execute_batch("INSERT OR IGNORE INTO projects(id,display_name,repository_path,repository_identity,base_revision,created_at,updated_at)
+                VALUES('independent','Independent','/synthetic','git:/synthetic/.git','base','now','now');
+                INSERT OR IGNORE INTO tasks(id,project_id,title,lifecycle,created_at,updated_at)
+                VALUES('other-task','independent','Other task','backlog','now','now');")?;
+            let comment = HumanCommand::AddTaskComment {
+                operation_id: Uuid::new_v4().to_string(),
+                task_id: "other-task".into(),
+                body: "Independent decision".into(),
+            };
+            assert_eq!(app.execute_human_command(&comment)?.state, "comment_added");
+            let version: i64 = db.query_row(
+                "SELECT version FROM tasks WHERE id='other-task'", [], |row| row.get(0),
+            )?;
+            let archive = HumanCommand::Archive {
+                operation_id: Uuid::new_v4().to_string(),
+                task_id: "other-task".into(),
+                expected_version: version,
+            };
+            assert_eq!(app.execute_human_command(&archive)?.state, "archived");
+            let restore = HumanCommand::Restore {
+                operation_id: Uuid::new_v4().to_string(),
+                task_id: "other-task".into(),
+                expected_version: version + 1,
+            };
+            assert_eq!(app.execute_human_command(&restore)?.version, Some(version + 2));
+            assert!(app.intake_lock.try_lock().is_ok());
+            assert!(app.rework_lock.try_lock().is_ok());
+            assert!(app.store.try_root_preparation_guard().is_ok());
+            let identity: String = db.query_row("SELECT repository_identity FROM projects WHERE id='project'",[],|r|r.get(0))?;
+            if matches!(phase,"removing"|"settling") {
+                assert!(runtime.prepare(&identity)?.is_none());
+                check_retired_dependencies(app)?;
+                db.execute("UPDATE tasks SET lifecycle='ready' WHERE id='sibling'",[])?;
+                for _ in 0..2 {
+                    let decision = app.scheduler.claim_next_with_decision()?;
+                    assert!(decision.plan.is_none());
+                    assert_eq!(decision.decision.unwrap().reason_code,"scheduler.cleanup_in_progress");
+                    let reader = app.store.independent_reader()?;
+                    let projected = crate::scheduler::read_only_decisions(&*reader.lock()?,
+                        &app.store.compatibility_bundles,&reader.cleanup)?.0;
+                    assert!(projected.iter().any(|d|d.reason_code=="scheduler.cleanup_in_progress"));
+                }
+                assert!(db.query_row("SELECT version=1 AND updated_at='now' AND attention='none'
+                    AND NOT EXISTS(SELECT 1 FROM attempts WHERE task_id='sibling')
+                    FROM tasks WHERE id='sibling'",[],|row|row.get::<_,bool>(0))?);
+                assert!(db.execute("UPDATE tasks SET version=version+1 WHERE id='task'",[]).is_err());
+            } else {
+                assert!(runtime.prepare(&identity)?.is_some());
+            }
+            assert!(start.elapsed()<Duration::from_secs(5));
+            if phase == "inspecting" {
+                std::thread::sleep(Duration::from_millis(5100).saturating_sub(start.elapsed()));
+            }
+            resume.send(())?;
+            Ok(())
+        });
+        (operation(), observer.join().unwrap())
+    });
+    observer?;
+    if matches!(phase, "removing" | "settling") {
+        let db = app.store.admission_connection()?;
+        assert_eq!(
+            db.query_row("SELECT lifecycle FROM tasks WHERE id='sibling'", [], |r| {
+                r.get::<_, String>(0)
+            })?,
+            "ready"
+        );
+        let decisions =
+            crate::scheduler::read_only_decisions(&db, &app.store.compatibility_bundles, runtime)?
+                .0;
+        assert!(!decisions
+            .iter()
+            .any(|d| d.reason_code == "scheduler.cleanup_in_progress"));
+    }
+    result
 }
 
 #[test]
@@ -67,6 +269,30 @@ fn required_signing_holds_before_task_setup() -> Result<()> {
 }
 
 fn accepted_delivery(case: &str) -> Result<()> {
+    let rework = case == "rework-removing";
+    let legacy = case == "legacy-settlement";
+    let settling = matches!(
+        case,
+        "settling-delete" | "settling-discard" | "settling-held"
+    );
+    let issued_hold = case == "settling-held";
+    let case = match case {
+        "settling-delete" => "cleanup",
+        "settling-discard" | "settling-held" => "discard",
+        other => other,
+    };
+    let interruption = match case {
+        "archive-inspecting" => Some(("inspecting", true)),
+        "drain-inspecting" => Some(("inspecting", false)),
+        "drain-removing" | "rework-removing" => Some(("removing", false)),
+        _ => None,
+    };
+    let automatic = case == "automatic-cleanup";
+    let case = if automatic || legacy || interruption.is_some() {
+        "cleanup"
+    } else {
+        case
+    };
     let cleanup = matches!(case, "discard" | "cleanup");
     let selected = case == "input";
     let named = cleanup || selected || matches!(case, "round" | "round-hook" | "portable");
@@ -395,6 +621,13 @@ wait "$!"
     } else {
         assert_eq!(task_base, repo.head);
     }
+    if cleanup {
+        let lock = crate::snapshot::comparison::delivery::repository_lock(&repo.common_directory)?;
+        let busy = workspace::create_detached_worktree(&repo, &task_root, &task_base).unwrap_err();
+        assert!(busy.is::<workspace::BeforeAddBusy>());
+        workspace::branch::unregistered(&repo, &task_root)?;
+        drop(lock);
+    }
     workspace::create_detached_worktree(&repo, &task_root, &task_base)?;
     let task_ref = format!("refs/heads/{}", workspace::branch::task_name("task"));
     let loose = repo.common_directory.join(&task_ref);
@@ -709,6 +942,17 @@ wait "$!"
         fs::remove_file(packed_lock)?;
         registered()?;
         round::live(&recovered.store, "attempt")?;
+        // The pre-merge backup must contain the same dependency evidence
+        // that recovery will compare against the permanent cleanup plan.
+        if case == "cleanup" {
+            recovered.store.lock()?.execute_batch(
+                "INSERT INTO tasks(id,project_id,title,lifecycle,created_at,updated_at) VALUES
+                   ('dependent','project','Dependent','backlog','now','now'),
+                   ('alternate','project','Alternate','backlog','now','now');
+                 INSERT INTO task_dependencies(task_id,depends_on_task_id,created_at)
+                   VALUES('dependent','task','now');",
+            )?;
+        }
         let before_merge = publish_accepted(&recovered, &source, &head, case)?;
         assert_eq!(workspace::head(&source)?, repo.head);
         assert_eq!(fs::read(&index)?, primary);
@@ -735,6 +979,188 @@ wait "$!"
                 [],
                 |r| r.get(0),
             )?;
+            if let Some((phase, archive)) = interruption {
+                let (paused, resume) = recovered.store.cleanup.pause_at(phase);
+                workspace::cleanup::schedule(&recovered)?;
+                paused.recv_timeout(std::time::Duration::from_secs(30))?;
+                if rework {
+                    deferred_sibling_rework(&recovered)?;
+                }
+                if archive {
+                    let archived = recovered.execute_human_command(&HumanCommand::Archive {
+                        operation_id: Uuid::new_v4().to_string(),
+                        task_id: "task".into(),
+                        expected_version: version,
+                    })?;
+                    assert_eq!(archived.version, Some(version + 1));
+                } else {
+                    recovered.request_drain();
+                    let status = recovered.drain_status()?;
+                    assert_eq!(status["cleanup"]["jobs"]["task"], phase);
+                    assert_eq!(status["quiescent"], false);
+                }
+                resume.send(())?;
+                recovered.store.cleanup.join_scheduled()?;
+                recovered.store.cleanup.finish()?;
+                assert!(task_root.is_dir() && admin.is_dir());
+                assert_eq!(git(&source, &["rev-parse", &task_ref])?, head);
+                drop(recovered);
+
+                let reopened = reopen()?;
+                if phase == "removing" && !rework {
+                    // Model a crash between publishing the plan and committing its key.
+                    reopened.store.lock()?.execute(
+                        "DELETE FROM workspace_cleanup WHERE task_id='task' AND state='cleanup_held'", [],
+                    )?;
+                    let refused = reopened
+                        .execute_human_command(&delete_dependent())
+                        .unwrap_err();
+                    assert!(format!("{refused:#}").contains("Cleanup is still in progress"));
+                }
+                workspace::cleanup::startup(&reopened.store, &paths)?;
+                if archive {
+                    reopened.execute_human_command(&HumanCommand::Restore {
+                        operation_id: Uuid::new_v4().to_string(),
+                        task_id: "task".into(),
+                        expected_version: version + 1,
+                    })?;
+                }
+                let retiring = phase == "removing";
+                if retiring {
+                    check_retired_dependencies(&reopened)?;
+                }
+                let (state, has_intent): (String, bool) = reopened.store.lock()?.query_row(
+                    "SELECT state,intent IS NOT NULL FROM workspace_cleanup WHERE task_id='task'",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )?;
+                assert_eq!(has_intent, retiring);
+                assert_eq!(
+                    state,
+                    if retiring {
+                        "cleanup_held"
+                    } else {
+                        "workspace_retained"
+                    }
+                );
+                workspace::cleanup::automatic(&reopened)?;
+                assert!(task_root.is_dir() && admin.is_dir());
+                assert!(reopened.store.cleanup.prepare(&repo.identity)?.is_some());
+                let current = preview(
+                    &reopened,
+                    Query {
+                        task_id: "task".into(),
+                        expected_version: if archive { version + 2 } else { version },
+                    },
+                )?;
+                if rework {
+                    assert_eq!(current["actions"], json!([]));
+                    assert!(reopened.store.lock()?.query_row(
+                        "SELECT attempt_id='parent' AND state='running' FROM claims WHERE id='retained'",
+                        [], |row| row.get::<_, bool>(0),
+                    )?);
+                } else if retiring {
+                    assert_eq!(current["actions"], json!(["retry"]));
+                    let retry = HumanCommand::CleanupWorkspace {
+                        operation_id: Uuid::new_v4().to_string(),
+                        task_id: "task".into(),
+                        expected_version: version,
+                        action: "retry".into(),
+                        review_key: current["review_key"].as_str().unwrap().into(),
+                    };
+                    let result = reopened.execute_human_command(&retry)?;
+                    assert_eq!(result.state, "workspace_cleaned");
+                    assert_eq!(
+                        reopened.execute_human_command(&retry)?.version,
+                        result.version
+                    );
+                    assert!(!task_root.try_exists()? && !admin.try_exists()?);
+                    reopened.execute_human_command(&delete_dependent())?;
+                    workspace::cleanup::startup(&reopened.store, &paths)?;
+                } else {
+                    assert_eq!(current["actions"], json!(["delete"]));
+                }
+                drop(reopened);
+                fs::remove_dir_all(temp)?;
+                return Ok(());
+            }
+            if automatic {
+                let (paused, resume) = recovered.store.cleanup.pause_at("preview");
+                std::thread::scope(|scope| -> Result<()> {
+                    let read = scope.spawn(|| {
+                        preview(
+                            &recovered,
+                            Query {
+                                task_id: "task".into(),
+                                expected_version: version,
+                            },
+                        )
+                    });
+                    paused.recv_timeout(std::time::Duration::from_secs(30))?;
+                    recovered.request_drain();
+                    let draining = recovered.drain_status()?;
+                    assert_eq!(draining["cleanup"]["cancel_requested"], true);
+                    assert_eq!(draining["quiescent"], false);
+                    resume.send(())?;
+                    assert!(read.join().unwrap()?["review_key"].is_null());
+                    Ok(())
+                })?;
+                recovered.store.cleanup.finish()?;
+                assert!(task_root.is_dir() && admin.is_dir());
+                assert_eq!(
+                    recovered.store.lock()?.query_row(
+                        "SELECT count(*) FROM workspace_cleanup",
+                        [],
+                        |r| r.get::<_, i64>(0)
+                    )?,
+                    0
+                );
+                drop(recovered);
+                let reopened = reopen()?;
+                during_cleanup(&reopened, "removing", || {
+                    workspace::cleanup::schedule(&reopened)?;
+                    reopened.store.cleanup.join_scheduled()
+                })?;
+                assert!(!task_root.try_exists()? && !admin.try_exists()?);
+                assert!(reopened.store.cleanup.prepare(&repo.identity)?.is_some());
+                assert_eq!(git(&source, &["rev-parse", &task_ref])?, head);
+                let db = reopened.store.lock()?;
+                assert!(db.query_row(
+                    "SELECT state='workspace_cleaned' AND remaining_count=0 AND intent IS NOT NULL
+                     FROM workspace_cleanup WHERE task_id='task'",
+                    [],
+                    |r| r.get::<_, bool>(0)
+                )?);
+                assert_eq!(
+                    db.query_row("SELECT version FROM tasks WHERE id='task'", [], |r| r
+                        .get::<_, i64>(0))?,
+                    version + 1
+                );
+                drop(db);
+                drop(reopened);
+                let settled = reopen()?;
+                settled.execute_human_command(&delete_dependent())?;
+                workspace::cleanup::startup(&settled.store, &paths)?;
+                let archived = settled.execute_human_command(&HumanCommand::Archive {
+                    operation_id: Uuid::new_v4().to_string(),
+                    task_id: "task".into(),
+                    expected_version: version + 1,
+                })?;
+                assert_eq!(archived.version, Some(version + 2));
+                workspace::cleanup::startup(&settled.store, &paths)?;
+                let restored = settled.execute_human_command(&HumanCommand::Restore {
+                    operation_id: Uuid::new_v4().to_string(),
+                    task_id: "task".into(),
+                    expected_version: version + 2,
+                })?;
+                assert_eq!(restored.version, Some(version + 3));
+                workspace::cleanup::startup(&settled.store, &paths)?;
+                assert_eq!(git(&source, &["rev-parse", &task_ref])?, head);
+                assert!(!task_root.try_exists()? && !admin.try_exists()?);
+                drop(settled);
+                fs::remove_dir_all(temp)?;
+                return Ok(());
+            }
             let query = || {
                 preview(
                     &recovered,
@@ -746,13 +1172,19 @@ wait "$!"
             };
             if !discard {
                 fs::write(task_root.join("user-note"), "keep until confirmed")?;
-                workspace::cleanup::automatic(&recovered)?;
+                during_cleanup(&recovered, "inspecting", || {
+                    workspace::cleanup::automatic(&recovered)
+                })?;
                 assert_eq!(
                     fs::read_to_string(task_root.join("user-note"))?,
                     "keep until confirmed"
                 );
             }
-            let view = query()?;
+            let view = if discard || settling {
+                query()?
+            } else {
+                during_cleanup(&recovered, "preview", query)?
+            };
             if discard {
                 assert!(view["workspaces"][0]["unexpected"]
                     .as_array()
@@ -792,14 +1224,145 @@ wait "$!"
                 *operation_id = Uuid::new_v4().to_string();
                 *choice = action.to_owned();
             }
+            if settling {
+                workspace::branch::INTERRUPT_AFTER.set("cleanup-before-plan-rewrite");
+                assert!(recovered.execute_human_command(&command).is_err());
+                assert_eq!(workspace::branch::INTERRUPT_AFTER.get(), "");
+                assert!(!task_root.try_exists()? && !admin.try_exists()?);
+                assert!(recovered.store.lock()?.query_row(
+                    "SELECT c.state='cleanup_held' AND t.version=?1 AND c.intent IS NOT NULL
+                     AND NOT EXISTS(SELECT 1 FROM operation_receipts WHERE operation_id=?2)
+                     FROM tasks t JOIN workspace_cleanup c ON c.task_id=t.id WHERE t.id='task'",
+                    params![version, command.operation_id()],
+                    |row| row.get::<_, bool>(0),
+                )?);
+                if issued_hold {
+                    // Retrying before startup already returned an exact hold.
+                    assert_eq!(
+                        recovered.execute_human_command(&command)?.state,
+                        "cleanup_held"
+                    );
+                }
+                drop(recovered);
+                let (state, expected) = if issued_hold {
+                    ("cleanup_held", version)
+                } else if discard {
+                    ("result_discarded", version + 1)
+                } else {
+                    ("workspace_cleaned", version + 1)
+                };
+                let mut first = None;
+                for _ in 0..2 {
+                    let app = reopen()?;
+                    workspace::cleanup::startup(&app.store, &paths)?;
+                    let replay = app.execute_human_command(&command)?;
+                    assert_eq!(replay.state, state);
+                    assert_eq!(replay.version, Some(expected));
+                    assert_eq!(replay.operation_id, command.operation_id());
+                    let saved = serde_json::to_value(&replay)?;
+                    assert_eq!(&*first.get_or_insert_with(|| saved.clone()), &saved);
+                    assert_eq!(
+                        serde_json::to_value(app.execute_human_command(&command)?)?,
+                        saved
+                    );
+                    assert!(app.store.lock()?.query_row(
+                        "SELECT c.state=?1 AND t.version=?2 AND c.intent IS NOT NULL
+                         AND (c.remaining_count=0)=?3 AND (t.lifecycle='cancelled')=?4
+                         AND json_extract(r.result_json,'$.version')=t.version
+                         AND json_extract(r.result_json,'$.state')=c.state
+                         FROM tasks t JOIN workspace_cleanup c ON c.task_id=t.id
+                         JOIN operation_receipts r ON r.operation_id=?5 WHERE t.id='task'",
+                        params![
+                            state,
+                            expected,
+                            !issued_hold,
+                            discard && !issued_hold,
+                            command.operation_id()
+                        ],
+                        |row| row.get::<_, bool>(0),
+                    )?);
+                    if issued_hold {
+                        let review = preview(
+                            &app,
+                            Query {
+                                task_id: "task".into(),
+                                expected_version: version,
+                            },
+                        )?;
+                        assert_eq!(review["actions"], json!(["retry"]));
+                        assert_eq!(review["bytes"], 0);
+                    }
+                    assert!(!task_root.try_exists()? && !admin.try_exists()?);
+                    assert_eq!(git(&source, &["rev-parse", &task_ref])?, head);
+                }
+                if issued_hold {
+                    let app = reopen()?;
+                    let review = preview(
+                        &app,
+                        Query {
+                            task_id: "task".into(),
+                            expected_version: version,
+                        },
+                    )?;
+                    let retry = HumanCommand::CleanupWorkspace {
+                        operation_id: Uuid::new_v4().to_string(),
+                        task_id: "task".into(),
+                        expected_version: version,
+                        action: "retry".into(),
+                        review_key: review["review_key"].as_str().unwrap().into(),
+                    };
+                    let result = app.execute_human_command(&retry)?;
+                    assert_eq!(result.state, "result_discarded");
+                    assert_eq!(result.version, Some(version + 1));
+                    workspace::cleanup::startup(&app.store, &paths)?;
+                    assert_eq!(
+                        serde_json::to_value(app.execute_human_command(&command)?)?,
+                        first.unwrap()
+                    );
+                    assert_eq!(
+                        serde_json::to_value(app.execute_human_command(&retry)?)?,
+                        serde_json::to_value(result)?
+                    );
+                    assert!(!task_root.try_exists()? && !admin.try_exists()?);
+                }
+                fs::remove_dir_all(temp)?;
+                return Ok(());
+            }
             if !discard {
                 workspace::branch::INTERRUPT_AFTER.set("workspace-root");
                 assert_eq!(
-                    recovered.execute_human_command(&command)?.state,
+                    during_cleanup(&recovered, "removing", || recovered
+                        .execute_human_command(&command))?
+                    .state,
                     "cleanup_held"
                 );
+                assert!(recovered.store.cleanup.prepare(&repo.identity)?.is_some());
                 assert!(!task_root.try_exists()? && admin.is_dir());
+                let archive = HumanCommand::Archive {
+                    operation_id: Uuid::new_v4().to_string(),
+                    task_id: "task".into(),
+                    expected_version: version,
+                };
+                let refusal = recovered.execute_human_command(&archive).unwrap_err();
+                assert!(format!("{refusal:#}").contains("Cleanup is still in progress"));
+                let other = recovered.store.admission_connection()?;
+                assert!(other
+                    .execute("UPDATE tasks SET version=version+1 WHERE id='task'", [])
+                    .is_err());
+                assert_eq!(
+                    other.query_row("SELECT version FROM tasks WHERE id='task'", [], |row| {
+                        row.get::<_, i64>(0)
+                    })?,
+                    version
+                );
+                assert!(!other.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM operation_receipts WHERE operation_id=?1)",
+                    [archive.operation_id()],
+                    |row| row.get::<_, bool>(0)
+                )?);
+                drop(other);
                 workspace::cleanup::startup(&recovered.store, &paths)?;
+                check_retired_dependencies(&recovered)?;
                 fs::create_dir(&task_root)?;
                 fs::write(task_root.join("mine"), "user copy")?;
                 assert!(query()?["review_key"].is_null());
@@ -819,7 +1382,71 @@ wait "$!"
                     review_key: again["review_key"].as_str().unwrap().into(),
                 };
             }
+            workspace::branch::INTERRUPT_AFTER.set("cleanup-final-gate");
+            assert!(during_cleanup(
+                &recovered,
+                if discard { "inspecting" } else { "settling" },
+                || recovered.execute_human_command(&command)
+            )
+            .is_err());
+            assert!(!task_root.try_exists()? && !admin.try_exists()?);
+            assert_eq!(query()?["bytes"], 0);
+            assert!(!recovered.store.lock()?.query_row(
+                "SELECT EXISTS(SELECT 1 FROM operation_receipts WHERE operation_id=?1)",
+                [command.operation_id()],
+                |r| r.get::<_, bool>(0)
+            )?);
+            if legacy {
+                // A prior release could save a changed draft while removal was
+                // in progress. Model that database before a fresh Store opens.
+                drop(recovered);
+                assert_eq!(
+                    rusqlite::Connection::open(&paths.database)?.execute(
+                        "UPDATE tasks SET title='Changed during removal' WHERE id='dependent'",
+                        [],
+                    )?,
+                    1
+                );
+                let reopened = reopen()?;
+                workspace::cleanup::startup(&reopened.store, &paths)?;
+                assert!(reopened.store.lock()?.query_row(
+                    "SELECT c.state='cleanup_held' AND c.intent IS NOT NULL AND t.version=?1
+                       AND NOT EXISTS(SELECT 1 FROM operation_receipts WHERE operation_id=?2)
+                     FROM workspace_cleanup c JOIN tasks t ON t.id=c.task_id WHERE t.id='task'",
+                    params![version, command.operation_id()],
+                    |row| row.get::<_, bool>(0),
+                )?);
+                assert_eq!(
+                    reopened
+                        .execute_human_command(&HumanCommand::AddTaskComment {
+                            operation_id: Uuid::new_v4().to_string(),
+                            task_id: "other-task".into(),
+                            body: "Unrelated decision after recovery".into(),
+                        })?
+                        .state,
+                    "comment_added"
+                );
+                drop(reopened);
+                fs::remove_dir_all(temp)?;
+                return Ok(());
+            }
+            if discard {
+                // Startup reconciles the exact completed journal in this case.
+                workspace::cleanup::startup(&recovered.store, &paths)?;
+            } else {
+                fs::create_dir(&task_root)?;
+                fs::write(task_root.join("new"), "replacement")?;
+                assert!(query()?["review_key"].is_null());
+                assert!(recovered.execute_human_command(&command).is_err());
+                assert_eq!(fs::read_to_string(task_root.join("new"))?, "replacement");
+                fs::rename(&task_root, temp.join("second-user-copy"))?;
+            }
             let result = recovered.execute_human_command(&command)?;
+            assert_eq!(result.version, Some(version + 1));
+            assert_eq!(
+                recovered.execute_human_command(&command)?.version,
+                result.version
+            );
             assert_eq!(
                 result.state,
                 if discard {

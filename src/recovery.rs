@@ -420,6 +420,15 @@ pub(crate) fn restart_session_facts(
     bundles: &crate::provider_compatibility::BundleSet,
     session_id: Option<&str>,
 ) -> Result<Vec<RestartSessionFacts>> {
+    load_restart_session_facts(connection, bundles, session_id, false)
+}
+
+fn load_restart_session_facts(
+    connection: &Connection,
+    bundles: &crate::provider_compatibility::BundleSet,
+    session_id: Option<&str>,
+    candidates_only: bool,
+) -> Result<Vec<RestartSessionFacts>> {
     let mut statement = connection.prepare(
         "SELECT s.id,rg.id,a.id,t.id,p.id,s.status,s.launch_state,s.desired_running,
                 s.validation_cell,s.native_session_id IS NOT NULL AND s.native_session_id!='',
@@ -459,6 +468,7 @@ pub(crate) fn restart_session_facts(
          JOIN projects p ON p.id=t.project_id
          LEFT JOIN restart_candidates restart ON restart.session_id=s.id
          WHERE (?1 IS NULL OR s.id=?1)
+           AND (NOT ?2 OR restart.state IS NOT NULL)
            AND NOT EXISTS(SELECT 1 FROM task_end_attempts e WHERE e.attempt_id=a.id)
            -- Single agent writers own their resume rule; reviewers are fresh-only.
            AND rg.role NOT IN ('single_agent','single_agent_reviewer')
@@ -468,7 +478,7 @@ pub(crate) fn restart_session_facts(
          ORDER BY s.created_at,s.id",
     )?;
     let mut rows = statement
-        .query_map(params![session_id], |row| {
+        .query_map(params![session_id, candidates_only], |row| {
             let session_id = row.get::<_, String>(0)?;
             let candidate_state = row.get::<_, Option<String>>(32)?;
             let candidate_result_raw = row.get::<_, Option<String>>(35)?;
@@ -1290,17 +1300,16 @@ pub fn reconcile_prior_boot(store: &Store) -> Result<Vec<serde_json::Value>> {
         }));
     }
     let checks = {
-        let mut statement = connection.prepare(&format!(
-            "SELECT c.id,c.attempt_id,({CHECK_UNSPAWNED}),c.evidence_json
-             FROM check_runs c WHERE c.status IN ('launch_reserved','running')"
-        ))?;
+        let mut statement = connection.prepare(
+            "SELECT c.id,c.attempt_id,c.rowid FROM check_runs c
+             WHERE c.status IN ('launch_reserved','running')",
+        )?;
         let rows = statement
             .query_map([], |row| {
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, String>(1)?,
-                    row.get::<_, bool>(2)?,
-                    row.get::<_, String>(3)?,
+                    row.get::<_, i64>(2)?,
                 ))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -1311,15 +1320,39 @@ pub fn reconcile_prior_boot(store: &Store) -> Result<Vec<serde_json::Value>> {
     } else {
         process_inventory()?
     };
-    for (check_id, attempt, unspawned, prior_evidence) in checks {
-        if unspawned {
-            let now = Utc::now().to_rfc3339();
-            connection.execute("UPDATE check_runs SET status='launch_failed',launch_state='proven_nondelivery',launch_error='service restarted before spawn began',evidence_json=?1,finished_at=?2 WHERE id=?3 AND status='launch_reserved'",
-                params![serde_json::json!({"delivery":"proven_nondelivery","reason":"launch intent never entered spawning state"}).to_string(),now,check_id])?;
+    #[cfg(test)]
+    if let Some(change) = AFTER_CHECK_INVENTORY.take() {
+        change();
+    }
+    for (check_id, attempt, rowid) in checks {
+        let now = Utc::now().to_rfc3339();
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if transaction.execute(
+            &format!("UPDATE check_runs AS c SET status='launch_failed',launch_state='proven_nondelivery',
+                launch_error='service restarted before spawn began',finished_at=?1,
+                evidence_json=json_set(evidence_json,'$.delivery','proven_nondelivery',
+                    '$.reason','launch intent never entered spawning state')
+              WHERE c.id=?2 AND c.attempt_id=?3 AND c.rowid=?4 AND c.status='launch_reserved'
+                AND ({CHECK_UNSPAWNED})"),
+            params![now, check_id, attempt, rowid],
+        )? == 1 {
+            transaction.commit()?;
             results.push(serde_json::json!({"check_id":check_id,"attempt_id":attempt,"state":"proven_nondelivery","replacement_allowed":true}));
             continue;
         }
-        let recorded = check_identities(&connection, &check_id)?;
+        let Some(prior_evidence) = transaction
+            .query_row(
+                "SELECT evidence_json FROM check_runs WHERE id=?1 AND attempt_id=?2 AND rowid=?3
+               AND status IN ('launch_reserved','running')",
+                params![check_id, attempt, rowid],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?
+        else {
+            // A competing completion already owns this outcome.
+            continue;
+        };
+        let recorded = check_identities(&transaction, &check_id)?;
         let live = recorded
             .iter()
             .filter(|(pid, start, _)| {
@@ -1329,8 +1362,8 @@ pub fn reconcile_prior_boot(store: &Store) -> Result<Vec<serde_json::Value>> {
             })
             .map(|(pid, _, _)| *pid)
             .collect::<Vec<_>>();
-        let now = Utc::now().to_rfc3339();
-        let prior_evidence: serde_json::Value = serde_json::from_str(&prior_evidence)?;
+        let prior_evidence: serde_json::Value =
+            serde_json::from_str(&prior_evidence).unwrap_or_default();
         let detail = serde_json::json!({
             "check_id":check_id,
             "observation":if live.is_empty(){"recorded_processes_absent"}else{"survivor_unattached"},
@@ -1341,11 +1374,17 @@ pub fn reconcile_prior_boot(store: &Store) -> Result<Vec<serde_json::Value>> {
                 "capture_settlement":prior_evidence.get("capture_settlement"),
             },
         });
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        transaction.execute(
-            "UPDATE check_runs SET status='recovery_required',launch_state=CASE WHEN launch_state='reserved' THEN 'delivery_unknown' ELSE launch_state END,evidence_json=json_patch(evidence_json,?1) WHERE id=?2 AND status IN ('launch_reserved','running')",
-            params![detail.to_string(), check_id],
+        let changed = transaction.execute(
+            "UPDATE check_runs SET status='recovery_required',
+                launch_state=CASE WHEN launch_state='reserved' THEN 'delivery_unknown' ELSE launch_state END,
+                evidence_json=CASE WHEN status='launch_reserved' OR NOT json_valid(evidence_json)
+                    THEN evidence_json ELSE json_patch(evidence_json,?1) END
+             WHERE id=?2 AND attempt_id=?3 AND rowid=?4 AND status IN ('launch_reserved','running')",
+            params![detail.to_string(), check_id, attempt, rowid],
         )?;
+        if changed != 1 {
+            bail!("Check changed during recovery publication")
+        }
         transaction.execute(
             "UPDATE attempts SET status='needs_recovery',updated_at=?1 WHERE id=?2",
             params![now, attempt],
@@ -1589,18 +1628,39 @@ fn admission_uses_prior_generation(proof: &serde_json::Value) -> bool {
     proof["current_anchor"] != true
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static AFTER_CHECK_INVENTORY: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
+}
+
 // A terminal failure alone says nothing about delivery. Both shutdown paths
 // require an intact reservation or an explicit refusal without birth evidence.
 pub(crate) const CHECK_UNSPAWNED: &str = "
-    ((c.launch_state='reserved' AND c.status='launch_reserved'
-         AND json_type(c.evidence_json,'$.delivery') IS NULL)
-     OR (c.launch_state='proven_nondelivery'
-         AND c.status IN ('precondition_failed','launch_failed','retry_superseded')
-         AND COALESCE(json_extract(c.evidence_json,'$.delivery'),'')='proven_nondelivery'))
+    c.freshness_state IN ('reserved','unknown') AND
+    CASE WHEN json_valid(c.evidence_json) THEN
+      json_type(c.evidence_json)='object'
+      AND NOT EXISTS(SELECT 1 FROM json_each(c.evidence_json)
+          WHERE type!='text' OR length(value)=0
+             OR key NOT IN ('suite','ownership','check_authorization_id','task_access_grant_id',
+                             'delivery','reason','error')
+             OR (key='ownership' AND value!='reserved')
+             OR (key='suite' AND value!=c.suite_name))
+      AND NOT EXISTS(SELECT 1 FROM json_each(c.evidence_json) GROUP BY key HAVING count(*)>1)
+      AND ((c.launch_state='reserved' AND c.status='launch_reserved'
+          AND c.finished_at IS NULL AND c.launch_error IS NULL
+          AND json_type(c.evidence_json,'$.delivery') IS NULL
+          AND json_type(c.evidence_json,'$.reason') IS NULL
+          AND json_type(c.evidence_json,'$.error') IS NULL
+          AND (json_extract(c.evidence_json,'$.ownership') IS 'reserved'
+               OR NOT EXISTS(SELECT 1 FROM json_each(c.evidence_json))))
+       OR (c.launch_state='proven_nondelivery' AND c.finished_at IS NOT NULL
+          AND c.status IN ('precondition_failed','launch_failed','retry_superseded')
+          AND json_extract(c.evidence_json,'$.delivery') IS 'proven_nondelivery'))
+    ELSE 0 END
+    AND c.elapsed_millis IS NULL
     AND c.exit_code IS NULL AND c.launch_boot_identity IS NULL AND c.recovery_anchor_json IS NULL
     AND c.recovery_root_pid IS NULL AND c.recovery_process_group_id IS NULL
-    AND COALESCE(json_extract(c.evidence_json,'$.capture_incomplete'),0)=0
-    AND COALESCE(json_extract(c.evidence_json,'$.descendants_remained_after_kill'),0)=0
     AND NOT EXISTS(SELECT 1 FROM check_processes p WHERE p.check_id=c.id)";
 
 pub(crate) fn verify_installed_root_quiescent(store: &Store) -> Result<()> {
@@ -1655,8 +1715,19 @@ pub(crate) fn verify_installed_root_quiescent_before(
         sessions.extend(ids("SELECT DISTINCT session_id FROM recovery_records WHERE state='attention_required' AND session_id IS NOT NULL")?);
         sessions.sort();
         sessions.dedup();
-        let attempts = ids("SELECT DISTINCT attempt_id FROM recovery_records
-            WHERE state='attention_required' AND attempt_id IS NOT NULL")?;
+        // A failed database-only step has no process to settle. Its retry
+        // remains a separate human decision. Keep every session, check and
+        // restore owner, and fail closed on absent or uncertain evidence.
+        let attempts = ids("SELECT DISTINCT r.attempt_id FROM recovery_records r
+             WHERE r.state='attention_required' AND r.attempt_id IS NOT NULL
+               AND NOT (r.session_id IS NULL
+                 AND json_extract(r.detail_json,'$.kind') IS 'coordinator_failure'
+                 AND json_extract(r.detail_json,'$.effect_certainty') IS 'none'
+                 AND json_type(r.detail_json,'$.check_id') IS NULL
+                 AND json_type(r.detail_json,'$.claim_id') IS NULL
+                 AND json_type(r.detail_json,'$.freeze_id') IS NULL
+                 AND EXISTS(SELECT 1 FROM attempts a WHERE a.id=r.attempt_id
+                      AND a.task_id=json_extract(r.detail_json,'$.task_id')))")?;
         (sessions, checks, attempts)
     };
     for session in sessions {
@@ -1976,9 +2047,8 @@ pub(crate) fn read_only_restart_decisions(
     bundles: &crate::provider_compatibility::BundleSet,
 ) -> Result<Vec<DecisionExplanation>> {
     let now = Utc::now();
-    restart_session_facts(connection, bundles, None)?
+    load_restart_session_facts(connection, bundles, None, true)?
         .into_iter()
-        .filter(|facts| facts.candidate_state.is_some())
         .map(|mut facts| {
             facts.trip_readiness_error =
                 crate::trip::require_attempt_ready(connection, &facts.attempt_id, None)

@@ -94,11 +94,56 @@ pub(super) fn projects(db: &Connection, selected: Option<&[String]>) -> Result<V
         Ok(Project {
             project: row.get(0)?,
             title: title(row.get(1)?),
+            setup: None,
         })
     })?;
     let projects = rows.collect::<rusqlite::Result<Vec<_>>>()?;
     ensure!(projects.iter().all(|p| id(&p.project)), Failure::Blocked);
     Ok(projects)
+}
+
+// Project status is independent of task counts. A validation session and
+// its permissions never become a phone task, even for a familiar command.
+fn setup_status(db: &Connection, project: &str, boot: &str) -> Result<Option<String>> {
+    let level: Option<i64> = db.query_row(&format!(
+        "WITH current(attempt,role,permit_id,session_id,attention) AS (
+           SELECT permit.attempt_id,permit.role,permit.id,NULL,
+             op.state IN ('workspace_recovery_required','recovery_required')
+           FROM trip_project_state state JOIN trip_setup_operations op
+             ON op.id=state.setup_operation_id AND op.project_id=state.project_id
+           LEFT JOIN trip_setup_permits permit ON permit.setup_operation_id=op.id
+             AND permit.fixture_project_id=op.fixture_project_id AND permit.purpose!='runtime_probe'
+             AND permit.state='issued' AND permit.attempt_id=CASE WHEN op.state='discovery'
+               THEN op.discovery_attempt_id ELSE op.probe_attempt_id END
+           WHERE state.project_id=?1 AND op.state IN ('discovery','probing','applying',
+             'workspace_recovery_required','recovery_required')
+           UNION ALL
+           SELECT probe.attempt_id,probe.role,permit.id,probe.session_id,probe.state='awaiting_resume'
+           FROM trip_runtime_admissions a JOIN trip_runtime_probes probe ON probe.admission_id=a.id
+           JOIN trip_project_state state ON state.project_id=a.project_id
+             AND state.active_config_revision_id=probe.project_config_revision_id
+           LEFT JOIN attempts attempt ON attempt.id=probe.attempt_id
+           LEFT JOIN trip_setup_permits permit ON permit.attempt_id=probe.attempt_id
+             AND permit.setup_operation_id=attempt.setup_operation_id AND permit.role=probe.role
+             AND permit.purpose='runtime_probe' AND permit.state='issued'
+             AND permit.fixture_project_id=probe.fixture_project_id AND permit.nonce=probe.nonce
+           WHERE a.project_id=?1 AND a.state IN ('authorized','running','awaiting_publication')
+             AND probe.state IN ('authorized','running','awaiting_resume','evidence_recorded')
+             AND NOT EXISTS(SELECT 1 FROM trip_runtime_admissions newer
+               JOIN trip_runtime_probes p ON p.admission_id=newer.id
+               WHERE newer.rowid>a.rowid AND newer.project_id=a.project_id AND newer.task_id IS a.task_id
+                 AND p.role=probe.role AND newer.state IN ('authorized','running','awaiting_publication','ready')
+                 AND p.state IN ('authorized','running','awaiting_resume','evidence_recorded','current','published'))
+         )
+         SELECT MAX(attention OR EXISTS(
+           SELECT 1 FROM permission_requests pr JOIN sessions s ON s.id=pr.session_id
+           JOIN role_generations g ON g.id=s.role_generation_id AND g.id=pr.role_generation_id
+           WHERE s.setup_permit_id=current.permit_id AND (current.session_id IS NULL OR s.id=current.session_id)
+             AND g.attempt_id=current.attempt AND g.role=current.role AND pr.attempt_id=g.attempt_id
+             AND pr.service_boot_id=?2 AND s.status='running' AND {}
+             AND julianday(pr.deadline_at)>julianday('now'))) FROM current",
+        crate::permissions::ACTIONABLE_REQUEST_SQL), params![project, boot], |r| r.get(0))?;
+    Ok(level.map(|value| if value == 0 { "checking" } else { "mac" }.to_owned()))
 }
 
 // The latest attempt and task sort order match the native queue. Never
@@ -149,6 +194,33 @@ fn selection() -> String {
         crate::permissions::ACTIONABLE_REQUEST_SQL)
 }
 
+// Filter after latest selection so an older attempt cannot become current.
+#[derive(Default)]
+pub(super) struct CurrentAttempt {
+    pub id: Option<String>,
+    pub phase: Option<String>,
+    pub status: Option<String>,
+}
+
+pub(super) fn current_attempt(
+    db: &Connection,
+    task: &str,
+    row: &Row<'_>,
+    start: usize,
+) -> Result<CurrentAttempt> {
+    let current = CurrentAttempt {
+        id: row.get(start)?,
+        phase: row.get(start + 1)?,
+        status: row.get(start + 2)?,
+    };
+    if current.status.as_deref() == Some("cancelled")
+        && crate::workspace::branch::returned_parent(db, task)? == current.id
+    {
+        return Ok(CurrentAttempt::default());
+    }
+    Ok(current)
+}
+
 struct View {
     task: Task,
     team: Vec<Value>,
@@ -160,13 +232,15 @@ fn view(db: &Connection, row: &Row<'_>) -> Result<View> {
     let task: String = row.get(1)?;
     let lifecycle: String = row.get(3)?;
     let attention: String = row.get(4)?;
-    let attempt: Option<String> = row.get(6)?;
-    let attempt_phase: Option<String> = row.get(7)?;
-    let status: Option<String> = row.get(8)?;
+    let CurrentAttempt {
+        id: attempt,
+        phase: attempt_phase,
+        status,
+    } = current_attempt(db, &task, row, 6)?;
     let ending: Option<String> = row.get(10)?;
     let starting: bool = row.get(11)?;
     let permission: bool = row.get(12)?;
-    let recovery: bool = row.get(13)?;
+    let recovery = attempt.is_some() && row.get::<_, bool>(13)?;
     let ended = matches!(lifecycle.as_str(), "done" | "cancelled" | "ended")
         || ending.as_deref() == Some("ended");
     let active = !ended
@@ -189,7 +263,10 @@ fn view(db: &Connection, row: &Row<'_>) -> Result<View> {
         Failure::Blocked
     );
     let mut updated_at = millis(&row.get::<_, String>(5)?)?;
-    if let Some(at) = row.get::<_, Option<String>>(9)? {
+    if let Some(at) = row
+        .get::<_, Option<String>>(9)?
+        .filter(|_| attempt.is_some())
+    {
         updated_at = updated_at.max(millis(&at)?);
     }
     let mut team = Vec::new();
@@ -303,7 +380,10 @@ pub(super) fn queue(app: &Application, scope: &Scope, query: Queue) -> Result<Va
     );
     let mut connection = app.store.lock()?;
     let db = connection.transaction()?;
-    let projects = projects(&db, Some(&scope.config.projects))?;
+    let mut projects = projects(&db, Some(&scope.config.projects))?;
+    for project in &mut projects {
+        project.setup = setup_status(&db, &project.project, app.service_boot_id())?;
+    }
     let mut statement = db.prepare(&selection())?;
     let mut rows = statement.query(params![
         serde_json::to_string(&scope.config.projects)?,
@@ -400,10 +480,11 @@ fn read_detail(
                 data["question"] = json!(question);
                 data["questionText"] = json!(body);
             }
-        } else if matches!(item.task.wait, Some(Wait::Question)) {
-            data["summary"]["wait"] = json!(Wait::Watch);
         }
-        messages = actions::messages(&db, scope, &query.project, &query.task, manager.as_ref())?;
+        if item.task.attempt.is_some() {
+            messages =
+                actions::messages(&db, scope, &query.project, &query.task, manager.as_ref())?;
+        }
     }
     if writable && scope.allows(&query.project, Feature::Permission) {
         data["permissions"] = json!(actions::permissions(

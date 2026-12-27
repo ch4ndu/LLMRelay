@@ -12,11 +12,17 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 pub(crate) const MANAGER_REPLACED: &str = "The Manager changed before this message was sent.";
+pub(crate) const MAC_KEYBOARD: &str = "Keyboard control moved to the Mac before delivery.";
+pub(crate) const MAC_REPLY: &str = "The Manager could not take this answer. Open Watch on the Mac.";
 
 pub(crate) fn actor(scope: &Scope, project: &str, kind: Kind) -> Result<String> {
+    grant_actor(&scope.grant, project, kind)
+}
+
+pub(crate) fn grant_actor(grant: &str, project: &str, kind: Kind) -> Result<String> {
     Ok(format!(
         "mobile:{}:{}",
-        scope.grant,
+        grant,
         store::json_hash(&(project, kind))?
     ))
 }
@@ -75,6 +81,16 @@ pub(crate) fn manager(
     task: &str,
     live: &ProcessSnapshot,
 ) -> Result<Option<Manager>> {
+    manager_for_reply(db, project, task, live, None)
+}
+
+pub(crate) fn manager_for_reply(
+    db: &Connection,
+    project: &str,
+    task: &str,
+    live: &ProcessSnapshot,
+    claimed: Option<(&str, &str)>,
+) -> Result<Option<Manager>> {
     let mut statement = db.prepare(&format!(
         "SELECT a.id,g.generation,g.id,s.id,t.version,
         s.provider,s.capability_identity_json,a.status
@@ -99,21 +115,25 @@ pub(crate) fn manager(
     let Some(row) = rows.next()? else {
         return Ok(None);
     };
-    let recipient = Recipient {
+    let mut recipient = Recipient {
         attempt: row.get(0)?,
         generation: row.get(1)?,
         session: row.get(3)?,
         task_version: row.get(4)?,
+        binding: None,
     };
     let generation_id: String = row.get(2)?;
     let session = &recipient.session;
     let provider: String = row.get(5)?;
     let capability: Option<String> = row.get(6)?;
+    let structured = store::interactive_codex_manager(db, session)?;
     if !live_session(db, live, session, &generation_id)?
         || !store::terminal_input_supported(db, session)?
-        || store::interactive_codex_manager(db, session)?
+        || (structured && row.get::<_, String>(7)? != "needs_input")
         || workflow::native_prompt(db, session)?.is_some()
-        || crate::roles::guidance_submission(&provider, capability.as_deref(), "Continue").is_err()
+        || (!structured
+            && crate::roles::guidance_submission(&provider, capability.as_deref(), "Continue")
+                .is_err())
         || !workflow::mobile::input_clear(db, session)?
     {
         return Ok(None);
@@ -145,10 +165,12 @@ pub(crate) fn manager(
                   AND NOT EXISTS(SELECT 1 FROM role_result_supersessions retired WHERE retired.role_result_id=other.id))
               AND NOT EXISTS(SELECT 1 FROM audit_events event WHERE event.entity_kind='task'
                 AND event.entity_id=?5 AND event.event_code='human.command.applied'
-                AND json_extract(event.detail_json,'$.detail.question')=rr.id)
+                AND json_extract(event.detail_json,'$.detail.question')=rr.id
+                AND event.operation_id IS NOT ?6)
               AND NOT EXISTS(SELECT 1 FROM guidance_messages m WHERE m.role_generation_id=?2
+                AND m.id IS NOT ?7
                 AND (m.state='queued' OR (m.created_at>=rr.created_at AND m.state!='cancelled')))",
-            params![result,generation_id,session,recipient.attempt,task], |r| r.get(0)).optional()?;
+            params![result,generation_id,session,recipient.attempt,task,claimed.map(|p| p.0),claimed.map(|p| p.1)], |r| r.get(0)).optional()?;
         let Some(body) = body else { return Ok(None) };
         ensure!(id(&result) && summary::text(&body), Failure::Blocked);
         // A free-form report has no question field. Only complete, standalone
@@ -166,6 +188,22 @@ pub(crate) fn manager(
                 | "Should I skip the check?"
         ) {
             return Ok(None);
+        }
+        if structured {
+            // Projection, admission and private claim must agree on the whole
+            // attempt's queue. Only the claim can exempt its own receipt row.
+            if db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM guidance_messages
+                 WHERE attempt_id=?1 AND state='queued' AND id IS NOT ?2)",
+                params![recipient.attempt, claimed.map(|p| p.1)],
+                |r| r.get::<_, bool>(0),
+            )? {
+                return Ok(None);
+            }
+            recipient.binding = store::Store::phone_reply_binding(db, session, &result)?;
+            if recipient.binding.is_none() {
+                return Ok(None);
+            }
         }
         Some((result, body))
     } else {
@@ -344,6 +382,9 @@ fn delivery(state: &str, reason: Option<&str>) -> (&'static str, Option<&'static
         "submitted" => ("SUBMITTED", None),
         "acknowledged" => ("ACKNOWLEDGED", None),
         "cancelled" if reason == Some(MANAGER_REPLACED) => ("CANCELLED", Some("REPLACED")),
+        "cancelled" if matches!(reason, Some(MAC_KEYBOARD | MAC_REPLY)) => {
+            ("CANCELLED", Some("WATCH"))
+        }
         "cancelled" => ("CANCELLED", None),
         "delivery_unknown" | "abandoned" => ("UNCERTAIN", Some("UNKNOWN")),
         _ => ("UNKNOWN", Some("UNKNOWN")),
@@ -412,6 +453,8 @@ pub(crate) fn messages(
           AND json_extract(revision.result_json,'$.detail.message_revision')=m.message_revision
         WHERE r.actor_key IN (?1,?2) AND r.operation_kind='human_command' AND t.id=?3 AND t.project_id=?4
           AND json_extract(r.result_json,'$.entity_id')=t.id
+          AND NOT (a.status='cancelled' AND EXISTS(SELECT 1 FROM trip_progression_decisions d
+            WHERE d.attempt_id=a.id AND d.task_id=t.id AND d.gate='planning' AND d.action='fresh_plan'))
           AND (m.message_revision=1 OR revision.actor_key IS NOT NULL)
         ORDER BY (m.state IN ('queued','delivery_reserved')) DESC,m.created_at DESC,m.rowid DESC
         LIMIT 51) ORDER BY sent_at DESC,sequence DESC")?;

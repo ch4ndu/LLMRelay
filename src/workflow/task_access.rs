@@ -423,8 +423,10 @@ pub(crate) fn bind_attempt_in(
     Ok(())
 }
 
-fn bound_grant(db: &Connection, attempt: &str, require_running: bool) -> Result<Option<String>> {
-    let row: Option<(String, String, i64, String)> = db.query_row(
+type GrantRow = (String, String, i64, String);
+
+fn grant_row(db: &Connection, attempt: &str, require_running: bool) -> Result<Option<GrantRow>> {
+    let row: Option<GrantRow> = db.query_row(
         "SELECT g.id,t.id,g.ready_version,g.scope_hash FROM task_access_grants g
          JOIN tasks t ON t.id=g.task_id JOIN projects p ON p.id=t.project_id
          JOIN attempts a ON a.id=g.attempt_id AND a.task_id=t.id JOIN workspaces w ON w.attempt_id=a.id
@@ -439,22 +441,129 @@ fn bound_grant(db: &Connection, attempt: &str, require_running: bool) -> Result<
         params![attempt, require_running],
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
     ).optional()?;
-    let Some((id, task, version, hash)) = row else {
+    Ok(row)
+}
+
+fn bound_grant(db: &Connection, attempt: &str, require_running: bool) -> Result<Option<String>> {
+    checked_scope(db, attempt, require_running, WorkspaceSource::Review(None))
+}
+
+// After an Inspected workspace has been checked against the write snapshot,
+// compare the current grant to the stored scope without invoking Git again.
+pub(crate) fn recheck_prepared_access(db: &Transaction<'_>, attempt: &str) -> Result<()> {
+    let active: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM task_access_grants WHERE attempt_id=?1 AND state='active')",
+        [attempt],
+        |r| r.get(0),
+    )?;
+    if active && checked_scope(db, attempt, false, WorkspaceSource::PendingStart)?.is_none() {
+        bail!(
+            "The task's access changed before launch. Refresh the task and review its permissions."
+        )
+    }
+    Ok(())
+}
+
+fn checked_scope(
+    db: &Connection,
+    attempt: &str,
+    require_running: bool,
+    source: WorkspaceSource<'_>,
+) -> Result<Option<String>> {
+    let Some((id, task, version, hash)) = grant_row(db, attempt, require_running)? else {
         return Ok(None);
     };
-    if !matches!(
-        crate::workspace::reservation::pinned(db, attempt),
-        Ok(Some(_))
-    ) {
+    let current = match source {
+        WorkspaceSource::Review(_) => {
+            #[cfg(test)]
+            if let Some(delay) = crate::checks::DURING_GRANT.take() {
+                delay();
+            }
+            matches!(
+                crate::workspace::reservation::pinned(db, attempt),
+                Ok(Some(_))
+            )
+        }
+        WorkspaceSource::PendingStart => {
+            crate::workspace::reservation::pin_binding(db, attempt)?.is_some()
+        }
+    };
+    if !current {
         return Ok(None);
     }
-    Ok(Scope::load(db, &task, version)
+    Ok(Scope::build(db, &task, version, false, source)
         .is_ok_and(|s| s.hash == hash && s.unsupported().is_none())
         .then_some(id))
 }
 
+#[cfg(test)]
+pub(crate) fn check_fixture_scope(db: &Connection, task: &str, version: i64) -> Result<String> {
+    Ok(Scope::load(db, task, version)?.hash)
+}
+
+pub(crate) fn recheck_grant_in(db: &Transaction<'_>, attempt: &str, grant: &str) -> Result<()> {
+    if checked_scope(db, attempt, true, WorkspaceSource::PendingStart)?.as_deref() != Some(grant) {
+        bail!("Task access changed. Refresh the task.")
+    }
+    Ok(())
+}
+
 pub(crate) fn grant_id_in(db: &Connection, attempt: &str) -> Result<Option<String>> {
     bound_grant(db, attempt, true)
+}
+
+// A live inspection must already have verified the pin and integration.
+// Compare the saved scope without following the draft or Git inspection paths.
+pub(crate) fn check_access_binding(db: &Connection, attempt: &str) -> Result<Option<String>> {
+    let Some((id, task, version, hash)) = grant_row(db, attempt, false)? else {
+        return Ok(None);
+    };
+    let Some((pinned_task, _)) = crate::workspace::reservation::pin_binding(db, attempt)? else {
+        return Ok(None);
+    };
+    if pinned_task != task {
+        return Ok(None);
+    }
+    let scope = Scope::build(db, &task, version, false, WorkspaceSource::PendingStart)?;
+    if scope.hash != hash || scope.unsupported().is_some() {
+        return Ok(None);
+    }
+    let dependencies: String = db.query_row(
+        "SELECT json_group_array(json_array(d.depends_on_task_id,d.integration_commit,
+             d.integration_ref,d.verification_json,t.lifecycle,t.archived_at,
+             d.integration_manifest_hash,d.verified_at,a.id,a.base_revision,a.human_acceptance_at,
+             a.candidate_hash,a.accepted_snapshot_id,s.complete,s.manifest_hash,s.manifest_json,
+             s.candidate_head,s.workspace_id,o.generation,o.workspace_id,o.head,o.state,
+             w.generation,q.reserved_base,x.state,x.intent,p.repository_identity,
+             (SELECT json_group_array(json_array(c.id,c.state,c.repository_identity) ORDER BY c.id)
+                FROM claims c WHERE c.attempt_id=a.id AND c.task_id=a.task_id),
+             (SELECT json_group_array(r.freeze_id ORDER BY r.rowid) FROM local_review_rounds r
+                WHERE r.attempt_id=a.id),
+             (SELECT json_group_array(json_array(r.operation_id,r.actor_key,r.operation_kind,r.result_json)
+                  ORDER BY r.rowid) FROM operation_receipts r WHERE r.operation_kind IN
+                    ('pull_request_v5','taskdeck_delivery_v5','taskdeck_delivery_pending')
+                  AND json_extract(r.result_json,'$.target.snapshot_id')=s.id))
+             ORDER BY d.depends_on_task_id)
+         FROM task_dependencies d JOIN tasks t ON t.id=d.depends_on_task_id
+         JOIN projects p ON p.id=t.project_id
+         LEFT JOIN attempts a ON a.id=(SELECT id FROM attempts WHERE task_id=t.id AND status='done'
+             AND accepted_snapshot_id IS NOT NULL ORDER BY created_at DESC,rowid DESC LIMIT 1)
+         LEFT JOIN snapshots s ON s.id=a.accepted_snapshot_id AND s.attempt_id=a.id
+         LEFT JOIN delivery_workspaces w ON w.workspace_id=s.workspace_id
+         LEFT JOIN task_workspace_plans q ON q.task_id=t.id
+         LEFT JOIN task_branch_owners o ON o.attempt_id=a.id
+         LEFT JOIN workspace_cleanup x ON x.task_id=t.id WHERE d.task_id=?1",
+        [&task], |r| r.get(0),
+    )?;
+    Ok(Some(json_hash(&(
+        id,
+        hash,
+        version,
+        scope.folder,
+        dependencies,
+        crate::delivery::dependencies::required(db, &task)?,
+        grant_row(db, attempt, true)?.is_some(),
+    ))?))
 }
 
 pub(crate) fn authorized_in(db: &Connection, attempt: &str) -> Result<bool> {
@@ -471,6 +580,57 @@ pub(super) fn end_for_child_in(db: &Transaction<'_>, parent: &str) -> Result<()>
     Ok(())
 }
 
+/// A control or a plan review can spend several seconds checking the source
+/// checkout. Do that on a reader, then check the same grant and attachment
+/// against the current state before committing a decision.
+pub(crate) struct InspectedGrant<'a> {
+    attempt: &'a str,
+    require_running: bool,
+    observed: Option<(String, crate::workspace::admission::Inspected)>,
+}
+
+impl<'a> InspectedGrant<'a> {
+    pub(crate) fn read(
+        db: &Transaction<'_>,
+        attempt: &'a str,
+        require_running: bool,
+    ) -> Result<Self> {
+        let observed = match bound_grant(db, attempt, require_running)? {
+            Some(id) => Some((
+                id,
+                crate::workspace::admission::Inspected::read(db, attempt)?,
+            )),
+            None => None,
+        };
+        Ok(Self {
+            attempt,
+            require_running,
+            observed,
+        })
+    }
+
+    pub(crate) fn current(&self, db: &Transaction<'_>) -> Result<Option<String>> {
+        let Some((id, workspace)) = &self.observed else {
+            return Ok(None);
+        };
+        let current = checked_scope(
+            db,
+            self.attempt,
+            self.require_running,
+            WorkspaceSource::PendingStart,
+        )?;
+        if current.as_ref() != Some(id) {
+            return Ok(None);
+        }
+        workspace.recheck(db)?;
+        Ok(current)
+    }
+
+    pub(crate) fn manual_restart_allowed(&self, db: &Transaction<'_>) -> Result<Option<bool>> {
+        restart_eligibility(db, self.attempt, false, || Ok(self.current(db)?.is_some()))
+    }
+}
+
 /// The restart owner additionally checks controls, session identity, workspace
 /// readiness and the service's auto-resume preference. Its own recovery hold
 /// must not be mistaken for a change to the task's scope.
@@ -478,6 +638,17 @@ pub(crate) fn restart_allowed_in(
     db: &Connection,
     attempt: &str,
     automatic: bool,
+) -> Result<Option<bool>> {
+    restart_eligibility(db, attempt, automatic, || {
+        Ok(bound_grant(db, attempt, false)?.is_some())
+    })
+}
+
+fn restart_eligibility(
+    db: &Connection,
+    attempt: &str,
+    automatic: bool,
+    check_active: impl FnOnce() -> Result<bool>,
 ) -> Result<Option<bool>> {
     if super::end::blocks_attempt(db, attempt)? {
         return Ok(Some(false));
@@ -491,7 +662,7 @@ pub(crate) fn restart_allowed_in(
         .optional()?;
     Ok(match state.as_deref() {
         None => None,
-        Some("active") => Some(bound_grant(db, attempt, false)?.is_some()),
+        Some("active") => Some(check_active()?),
         Some("revoked") => Some(!automatic),
         Some(_) => Some(false),
     })

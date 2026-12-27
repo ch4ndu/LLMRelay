@@ -18,6 +18,70 @@ fn commit_setup(source: &std::path::Path) -> Result<()> {
     Ok(())
 }
 
+fn confirm_watch_ownership(store: &Store) -> Result<()> {
+    use crate::domain::{AttachmentBinding, ProcessIdentity};
+    let binding = AttachmentBinding {
+        session_id: "watch".into(),
+        role_generation_id: "generation".into(),
+        transcript_epoch: "epoch".into(),
+        process: ProcessIdentity {
+            pid: 42,
+            process_group_id: 42,
+            native_start_marker: "fixture".into(),
+            observed_started_at: "now".into(),
+        },
+    };
+    let process = serde_json::to_string(&binding.process)?;
+    store.lock()?.execute_batch(
+        "INSERT INTO role_generations(id,attempt_id,role,provider,generation,config_revision,status,authority_generation,created_at,updated_at)
+         VALUES('generation','attempt','manager','codex',1,1,'running','fixture','now','now');"
+    )?;
+    store.lock()?.execute(
+        "INSERT INTO sessions(id,role_generation_id,provider,status,launch_config_json,executable_version,transcript_epoch,created_at,updated_at,process_identity_json)
+         VALUES('watch','generation','codex','running','{}','fixture','epoch','now','now',?1)",
+        [&process],
+    )?;
+    store.acquire_input_lease(
+        "watch",
+        "fixture",
+        "terminal-a",
+        &process,
+        "generation",
+        "9999-01-01T00:00:00Z",
+    )?;
+
+    let after_inspection = |sql: &'static str| {
+        let other = store.clone();
+        super::branch::AFTER_OWNER_CHECK.set(Some(Box::new(move || {
+            assert_eq!(other.lock().unwrap().execute(sql, []).unwrap(), 1);
+        })));
+    };
+    let sent = std::cell::Cell::new(0);
+    let submit = || {
+        store.write_keyboard_submission(&binding, "fixture", || {
+            sent.set(sent.get() + 1);
+            Ok(())
+        })
+    };
+    after_inspection("UPDATE tasks SET updated_at='progress' WHERE id='task'");
+    submit()?;
+    assert!(super::branch::AFTER_OWNER_CHECK.take().is_none());
+    assert_eq!(sent.get(), 1);
+    after_inspection("UPDATE tasks SET updated_at='progress-again' WHERE id='task'");
+    store.verify_input_lease("watch", "fixture", &process, "generation")?;
+    assert!(super::branch::AFTER_OWNER_CHECK.take().is_none());
+    after_inspection("UPDATE input_leases SET owner_id='terminal-b',lease_id_hash='other' WHERE session_id='watch'");
+    let error = submit().unwrap_err();
+    assert!(error.to_string().contains("owner changed"), "{error:#}");
+    assert_eq!(sent.get(), 1);
+    store.lock()?.execute_batch(
+        "DELETE FROM input_leases WHERE session_id='watch';
+         DELETE FROM sessions WHERE id='watch';
+         DELETE FROM role_generations WHERE id='generation';",
+    )?;
+    Ok(())
+}
+
 #[test]
 fn workspace_setup_reviews_exact_inputs_and_blocks_private_snapshot_bytes() -> Result<()> {
     let root = std::env::temp_dir().join(format!("agentpane-setup-{}", uuid::Uuid::new_v4()));
@@ -336,6 +400,36 @@ fn workspace_setup_reviews_exact_inputs_and_blocks_private_snapshot_bytes() -> R
     setup::prepare(&store, "attempt")?;
     assert_eq!(fs::read(worktree.join("setup.local"))?, fs::read(&local)?);
     assert!(!worktree.join("global.local").exists());
+    confirm_watch_ownership(&store)?;
+    // A concurrent commit unrelated to admission must not break the first write.
+    {
+        let mut connection = store.admission_connection()?;
+        let tx = connection.transaction()?;
+        let inspected = super::admission::Inspected::read(&tx, "attempt")?;
+        store.lock()?.execute(
+            "UPDATE tasks SET updated_at='unrelated' WHERE id='task'",
+            [],
+        )?;
+        tx.commit()?;
+        let tx = inspected.write(&mut connection)?;
+        tx.execute(
+            "UPDATE attempts SET updated_at='admitted' WHERE id='attempt'",
+            [],
+        )?;
+        tx.rollback()?;
+
+        let tx = connection.transaction()?;
+        let inspected = super::admission::Inspected::read(&tx, "attempt")?;
+        store
+            .lock()?
+            .execute("UPDATE tasks SET version=version+1 WHERE id='task'", [])?;
+        tx.commit()?;
+        assert!(inspected
+            .write(&mut connection)
+            .unwrap_err()
+            .to_string()
+            .contains("changed during verification"));
+    }
     let inventory: String = store.lock()?.query_row(
         "SELECT inventory_json FROM workspace_setup_runs WHERE workspace_id='workspace' AND state='ready'",
         [],
@@ -410,7 +504,13 @@ fn workspace_setup_reviews_exact_inputs_and_blocks_private_snapshot_bytes() -> R
     assert!(!source.join("setup.sh").exists());
     let earlier = inspect_for_registration(&source)?.head;
     assert_ne!(earlier, repo.head);
+    let mut connection = store.admission_connection()?;
+    let tx = connection.transaction()?;
+    let inspected = super::admission::Inspected::read(&tx, "attempt")?;
+    tx.commit()?;
     command(&worktree, &["update-ref", "HEAD", &earlier, &repo.head])?;
+    assert!(inspected.write(&mut connection).is_err());
+    drop(connection);
     assert!(super::branch::verify(&*store.lock()?, "attempt").is_err());
     drop(store);
     fs::remove_dir_all(root)?;

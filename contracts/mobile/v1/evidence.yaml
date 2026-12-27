@@ -77,6 +77,12 @@ projections:
     process and transcript epoch. Both output reads include optional progress
     and at, and activity [{label,count,at}] for confirmed task activity.
   watch: |
+    Resolve the current attempt with the Queue rule, including for comparisons.
+    A returned parent remains historical. Foreground follow polls every six
+    seconds. A positive caught-up cursor may reuse a proven empty follow page
+    only for unchanged active writer, epoch, sequence, retention and file
+    identity. Preserve its gap bit and after. On any change or uncertainty
+    decode the full prefix and check continuity again. No text is cached.
     name, text, gap, after and more. Use recent=true with after=0 for the
     recent window. Use recent=false with zero to browse from retention start,
     or echo the returned after sequence for the next excerpt. Gap includes

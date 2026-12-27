@@ -413,8 +413,16 @@ private struct PresetRows: View {
                     .frame(width: studio.row, height: studio.row)
                     .background(studio.colors.soft, in: RoundedRectangle(cornerRadius: 10))
                 Text(role.roleTitle).frame(minWidth: 112, alignment: .leading).help(RunRole.purpose(role))
-                Text(verbatim: roles[role]?.summary ?? "Choose a model").foregroundColor(studio.muted)
-                    .fixedSize(horizontal: false, vertical: true)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(verbatim: roles[role]?.summary ?? "Choose a model")
+                    if role != "manager" || roles[role]?.complete != true {
+                        Text("Guidance on Mac only").font(.caption)
+                    } else if roles[role]?.provider == "codex" {
+                        Text("Phone replies only for recognized questions on a supported, idle Manager. Use the Mac for other input.").font(.caption)
+                    } else {
+                        Text("Phone guidance requires a compatible live Manager and permission in Mobile access.").font(.caption)
+                    }
+                }.foregroundColor(studio.muted).fixedSize(horizontal: false, vertical: true)
                 Spacer()
                 if let edit {
                     Button("Edit") { edit(role) }.desktopAction(.secondary).accessibilityLabel("Edit " + role.roleTitle)

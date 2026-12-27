@@ -520,6 +520,8 @@ model or effort without editing an existing agent. Enable the new selection
 before choosing it in **Run with…**. A saved agent keeps its own settings.
 
 In **TRIP → Choose a team**, edit a role to set its model and effort.
+For Astra 6.3 Ultra, select a separate workspace and check Codex CLI
+0.180.0. Review the Ultra check for each selected role before starting.
 For Astra 6.3 or Opus 5.6, a paid Medium or High role check can cover the
 other effort when the remaining settings match. Review the saved result
 and the effort that will run. A local CLI check alone cannot establish
@@ -545,6 +547,23 @@ It refuses to write a workflow prepared by a different bundle or to replace
 a newer standalone release. Preserve the original files if recovery is blocked.
 
 ## Capability checks and setup recovery
+
+Approve setup and validation requests on your Mac, including one-time
+reports from a Plan Reviewer. Slack task alerts exclude these prompts.
+In **Project verification**, check the current team first. Choose **Show
+all verification runs** and then **Show older runs** to inspect previous
+batches. The summary identifies failed, passed and unused roles and shows
+whether a newer run superseded the batch.
+
+If a role fails, review the reason and verify its session stopped. Choose
+**Queue task** again to preview the missing checks. Unused approvals remain
+in the old batch and cannot start its remaining calls. A compatible effort
+change can reuse a published result when the original profile, adapter,
+capability and folder still match. Review the fresh preview before approving
+any additional calls. When a newer preview replaces a role in a batch,
+the other unused approvals in that batch also stay in History. Review a
+current preview for any roles still needed. A check for a different task
+keeps its own scope.
 
 TRIP preparation checks the project team first, then the permissions used
 for real work. Each check binds the project, agent settings, test folder,

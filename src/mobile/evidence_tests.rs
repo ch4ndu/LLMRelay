@@ -38,6 +38,57 @@ fn output_omits_terminal_controls_private_lines_gaps_and_partial_edges() {
 }
 
 #[test]
+fn caught_up_watch_reuses_only_the_exact_idle_gap() -> Result<()> {
+    use crate::transcript::{TranscriptSink, SCAN_COUNTS};
+    let (root, app, role, _) = server_test_application();
+    let directory = &app.paths.transcripts;
+    let session = &role.session_id;
+    let epoch = &role.transcript_epoch;
+    let sink = TranscriptSink::create(directory, session, epoch)?;
+    let frame = vec![b'\n'; 32 * 1024];
+    for _ in 0..230 {
+        sink.append(&frame)?;
+    }
+    sink.append(b"Start\n\x1b[3")?;
+    let cursor = sink.sequence()?;
+    let read = |after| watch::output_page(directory, session, epoch, after, false);
+    SCAN_COUNTS.set((0, 0, 0));
+    let idle = read(cursor)?;
+    let baseline = SCAN_COUNTS.get();
+    assert_eq!(baseline.0, 1);
+    assert!(baseline.1 > 9 * 1024 * 1024 && baseline.2 == 231);
+    for _ in 0..3 {
+        assert_eq!(read(cursor)?, idle);
+        assert_eq!(SCAN_COUNTS.get(), baseline);
+    }
+    sink.append(b"2mVisible\x1b[0m\n")?;
+    assert_eq!(read(cursor)?["text"], "Visible\n");
+    for _ in 0..20 {
+        sink.append(&frame)?;
+    }
+    assert_eq!(read(1)?["gap"], true);
+    let last = sink.sequence()?;
+    let _ = read(last)?;
+    use std::io::Write;
+    fs::OpenOptions::new()
+        .append(true)
+        .open(sink.path()?)?
+        .write_all(b"incomplete")?;
+    let repaired = read(last)?;
+    assert_eq!(repaired["gap"], true);
+    assert_eq!(read(last)?, repaired);
+    let after_repair = SCAN_COUNTS.get();
+    assert_eq!(read(last)?, repaired);
+    assert_eq!(SCAN_COUNTS.get(), after_repair);
+    let reopened = TranscriptSink::create(directory, session, epoch)?;
+    assert_eq!(read(last)?, repaired);
+    assert!(SCAN_COUNTS.get().0 > after_repair.0);
+    drop((sink, reopened));
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
 fn watch_resumes_at_confirmed_newlines_and_hides_split_values() -> Result<()> {
     let (root, app, role, _) = server_test_application();
     let directory = &app.paths.transcripts;

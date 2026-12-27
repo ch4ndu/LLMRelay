@@ -16,6 +16,34 @@ const ROLE_CONTEXT_MAX_PAGES: usize = 1_000_000;
 // One lessons entry including its comma, four byte-count digits, digest and cursor.
 const LESSON_INDEX_BYTES: usize = 256;
 
+// The original receipt distinguishes phone replies even after their reason
+// changes. Only a correlated submission is visible to that exact invocation.
+const MANAGER_GUIDANCE: &str = "SELECT json_object(
+    'id',g.id,'body',g.body,'state',g.state,'reason',g.reason,
+    'created_at',g.created_at,'written_at',g.written_at,'submitted_at',g.submitted_at,
+    'acknowledgement_eligible',json(CASE WHEN g.state='submitted'
+      AND g.delivery_session_id=?2
+      AND g.delivery_transcript_epoch=(SELECT s.transcript_epoch FROM sessions s WHERE s.id=?2)
+      AND g.delivery_resume_invocation_id IS (
+        SELECT ri.id FROM resume_invocations ri JOIN sessions s ON s.id=?2
+        WHERE ri.session_id=s.id AND ri.transcript_epoch=s.transcript_epoch
+        ORDER BY ri.resume_ordinal DESC LIMIT 1)
+      THEN 'true' ELSE 'false' END))
+    FROM guidance_messages g WHERE g.role_generation_id=?1 AND g.state!='acknowledged'
+    AND (NOT EXISTS(SELECT 1 FROM operation_receipts receipt
+        WHERE receipt.operation_kind='human_command'
+          AND json_extract(receipt.result_json,'$.detail.guidance')=g.id
+          AND json_type(receipt.result_json,'$.detail.reply_binding')='text')
+      OR (g.state='submitted' AND g.reason='matched_phone_turn'
+        AND g.message_revision=1 AND g.submitted_text=g.body AND g.submitted_digest IS NOT NULL
+        AND EXISTS(SELECT 1 FROM sessions s WHERE s.id=?2 AND s.role_generation_id=?1
+          AND s.transcript_epoch=?3 AND s.status='running' AND s.interrupt_requested_at IS NULL)
+        AND g.delivery_session_id=?2 AND g.delivery_transcript_epoch=?3
+        AND g.delivery_resume_invocation_id IS (SELECT id FROM resume_invocations
+          WHERE session_id=?2 AND transcript_epoch=?3 ORDER BY resume_ordinal DESC LIMIT 1)))
+    ORDER BY (g.reason IS 'matched_phone_turn') DESC,
+      CASE WHEN g.reason='matched_phone_turn' THEN g.rowid END DESC,g.created_at LIMIT 50";
+
 fn role_context_cursor(section: &str, page: usize, revision: &str, scope: &str) -> String {
     format!("v1:{section}:{page}:{}:{scope}", &revision[..32])
 }
@@ -720,22 +748,14 @@ impl Application {
             )
             .optional()?;
         let guidance = if context.role == crate::domain::RoleKind::Manager {
-            let mut statement=connection.prepare("SELECT json_object(
-                'id',g.id,'body',g.body,'state',g.state,'reason',g.reason,
-                'created_at',g.created_at,'written_at',g.written_at,'submitted_at',g.submitted_at,
-                'acknowledgement_eligible',json(CASE WHEN g.state='submitted'
-                  AND g.delivery_session_id=?2
-                  AND g.delivery_transcript_epoch=(SELECT s.transcript_epoch FROM sessions s WHERE s.id=?2)
-                  AND g.delivery_resume_invocation_id IS (
-                    SELECT ri.id FROM resume_invocations ri JOIN sessions s ON s.id=?2
-                    WHERE ri.session_id=s.id AND ri.transcript_epoch=s.transcript_epoch
-                    ORDER BY ri.resume_ordinal DESC LIMIT 1)
-                  THEN 'true' ELSE 'false' END))
-                FROM guidance_messages g WHERE g.role_generation_id=?1 AND g.state NOT IN ('acknowledged')
-                ORDER BY g.created_at LIMIT 50")?;
+            let mut statement = connection.prepare(MANAGER_GUIDANCE)?;
             let rows = statement
                 .query_map(
-                    params![context.role_generation_id, context.session_id],
+                    params![
+                        context.role_generation_id,
+                        context.session_id,
+                        context.transcript_epoch
+                    ],
                     |row| row.get::<_, String>(0),
                 )?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -1100,11 +1120,13 @@ impl Application {
                         |row|row.get(0)
                     ).optional()?;
                     let current_selected_runs = {
-                        let mut statement=connection.prepare(
+                        let mut statement=connection.prepare(&format!(
                             "SELECT json_object('id',c.id,'check_id',c.check_id,
                                'candidate_hash',c.candidate_hash,'selected_check_revision',c.selected_check_revision,
                                'suite_name',c.suite_name,'suite_version',c.check_suite_version,
                                'executable',c.executable,'arguments',json(c.arguments_json),
+                               'settled',json(CASE WHEN ({}) THEN 'true' ELSE 'false' END),
+                               'passed',json(CASE WHEN ({}) THEN 'true' ELSE 'false' END),
                                'status',c.status,'launch_state',c.launch_state,'launch_error',c.launch_error,
                                'exit_code',c.exit_code,'inputs_hash',c.inputs_hash,
                                'acceptance_coverage',json(c.acceptance_coverage_json),
@@ -1114,24 +1136,32 @@ impl Application {
                              FROM trip_selected_checks selected
                              JOIN attempts a ON a.id=selected.attempt_id
                              JOIN tasks t ON t.id=a.task_id
-                             JOIN check_runs c ON c.id=(SELECT latest.id FROM check_runs latest
-                               WHERE latest.attempt_id=a.id AND latest.candidate_hash=a.candidate_hash
-                                 AND latest.check_id=selected.check_id
-                                 AND latest.selected_check_revision=selected.revision
-                                 AND latest.status!='retry_superseded'
-                               ORDER BY latest.created_at DESC,latest.id DESC LIMIT 1)
+                             JOIN check_runs c ON c.id=(SELECT c.id FROM check_runs c
+                               WHERE c.attempt_id=a.id AND c.candidate_hash=a.candidate_hash
+                                 AND c.check_id=selected.check_id
+                                 AND c.selected_check_revision=selected.revision {})
                              WHERE t.project_id=?1 AND t.id=?2 AND a.id=?3
                                AND selected.revision=a.selected_checks_revision AND selected.required=1
-                             ORDER BY selected.check_id")?;
+                             ORDER BY selected.check_id", crate::checks::FINISHED_CHECK, crate::checks::trip_pass_sql(),
+                            crate::checks::effective_run_order()))?;
                         let rows = statement
                             .query_map(
                                 params![context.project_id, context.task_id, context.attempt_id],
                                 |row| row.get::<_, String>(0),
                             )?
                             .collect::<rusqlite::Result<Vec<_>>>()?;
-                        rows.into_iter()
+                        let mut runs = rows
+                            .into_iter()
                             .map(|value| serde_json::from_str::<serde_json::Value>(&value))
-                            .collect::<serde_json::Result<Vec<_>>>()?
+                            .collect::<serde_json::Result<Vec<_>>>()?;
+                        for run in &mut runs {
+                            crate::checks::project_interruption(
+                                &connection,
+                                &context.attempt_id,
+                                run,
+                            )?;
+                        }
+                        runs
                     };
                     let selected_ids = selected_checks
                         .as_ref()
@@ -1147,25 +1177,32 @@ impl Application {
                             run["status"].as_str(),
                             Some(
                                 "failed"
+                                    | "reconciled_interrupted"
                                     | "launch_ambiguous"
                                     | "precondition_failed"
                                     | "launch_failed"
                                     | "recovery_required"
                             )
-                        ) || run["launch_state"] == "capture_failed"
+                        ) || run["launch_state"]
+                            .as_str()
+                            .is_some_and(|s| matches!(s, "capture_failed" | "cleanup_unknown"))
+                            || (run["status"] == "finished" && run["settled"] != true)
                             || (run["status"] == "finished" && run["exit_code"].as_i64() != Some(0))
                     });
                     let passed = !selected_ids.is_empty()
                         && selected_ids.iter().all(|id| {
-                            current_selected_runs.iter().any(|run| {
-                                run["check_id"] == *id
-                                    && run["status"] == "finished"
-                                    && run["exit_code"] == 0
-                                    && run["freshness_state"] == "current"
-                            })
+                            current_selected_runs
+                                .iter()
+                                .any(|run| run["check_id"] == *id && run["passed"] == true)
                         });
                     let check_state = if failed {
                         "failed"
+                    } else if current_selected_runs.iter().any(|run| {
+                        run["settled"] == true
+                            && run["exit_code"] == 0
+                            && run["inputs_hash"].is_null()
+                    }) {
+                        "incomplete"
                     } else if passed {
                         "passed"
                     } else if selected_ids.is_empty() {
@@ -1729,7 +1766,7 @@ impl Application {
             .map_or(RoleContextSection::Index, |cursor| cursor.section);
         let revision = if section == RoleContextSection::Lessons {
             if projection.get("lessons").is_none() {
-                bail!("role context cursor is stale; restart with role context --index")
+                bail!(crate::task_cli::STALE_PAGE)
             }
             json_hash(projection)?
         } else {
@@ -1750,7 +1787,7 @@ impl Application {
         let scope = &scope[..32];
         if let Some(cursor) = &cursor {
             if cursor.scope != scope || cursor.revision != revision[..32] {
-                bail!("role context cursor is stale or belongs to another invocation; restart with role context --index")
+                bail!(crate::task_cli::STALE_OR_FOREIGN_PAGE)
             }
         }
         if let Some(cursor) = cursor
@@ -1860,6 +1897,66 @@ mod tests {
         role_context_index_ranges, role_context_output_fits, ROLE_CONTEXT_MAX_PAGES,
         ROLE_CONTEXT_OUTPUT_BYTES,
     };
+
+    #[test]
+    fn phone_claim_stays_private_until_submitted_and_precedes_older_messages() -> anyhow::Result<()>
+    {
+        use crate::server::web_operation_tests::server_test_application;
+        use rusqlite::params;
+        let (root, app, binding, _) = server_test_application();
+        let db = app.store.lock()?;
+        let generation = &binding.role_generation_id;
+        let session = &binding.session_id;
+        let epoch = &binding.transcript_epoch;
+        for n in 0..51 {
+            db.execute(
+                "INSERT INTO guidance_messages(id,attempt_id,role_generation_id,body,state,created_at)
+                 VALUES(?1,'attempt',?2,'other','cancelled','earlier')",
+                params![format!("old{n}"), generation],
+            )?;
+        }
+        db.execute(
+            "INSERT INTO guidance_messages(id,attempt_id,role_generation_id,body,state,reason,created_at)
+             VALUES('answer','attempt',?1,'synthetic','queued','mobile_manager_reply','later')",
+            [generation],
+        )?;
+        db.execute(
+            "INSERT INTO operation_receipts(operation_id,actor_key,operation_kind,request_hash,result_json,created_at)
+             VALUES('phone','mobile:fixture','human_command','hash',
+               json_object('detail',json_object('guidance','answer','reply_binding','binding')),'later')",
+            [],
+        )?;
+        let visible = |selected: &str| -> anyhow::Result<bool> {
+            let mut query = db.prepare(super::MANAGER_GUIDANCE)?;
+            let items = query
+                .query_map(params![generation, session, selected], |r| {
+                    r.get::<_, String>(0)
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            assert_eq!(items.len(), 50);
+            Ok(items.iter().any(|item| item.contains("synthetic")))
+        };
+        assert!(!visible(epoch)?);
+        db.execute("UPDATE guidance_messages SET state='delivery_unknown',submitted_text=body,
+            submitted_digest=?1,delivery_session_id=?2,delivery_transcript_epoch=?3 WHERE id='answer'",
+            params![crate::store::json_hash(&"synthetic")?,session,epoch])?;
+        assert!(!visible(epoch)?);
+        db.execute(
+            "UPDATE guidance_messages SET state='submitted',reason='matched_phone_turn'
+            WHERE id='answer'",
+            [],
+        )?;
+        assert!(visible(epoch)?);
+        assert!(!visible("replacement")?);
+        db.execute(
+            "UPDATE guidance_messages SET state='cancelled' WHERE id='answer'",
+            [],
+        )?;
+        assert!(!visible(epoch)?);
+        drop(db);
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
 
     #[test]
     fn code_review_guidance_respects_the_complete_response_frame() -> anyhow::Result<()> {

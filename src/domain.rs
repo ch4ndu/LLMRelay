@@ -5746,6 +5746,17 @@ pub struct PermissionCoveragePreview {
     pub saved_rules: Vec<serde_json::Value>,
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct EvidencePageRequest {
+    pub kind: String,
+    pub revision: String,
+    pub project_id: String,
+    pub task_id: Option<String>,
+    pub attempt_id: Option<String>,
+    pub cursor: Option<String>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TaskActivityPage {
     pub events: Vec<serde_json::Value>,

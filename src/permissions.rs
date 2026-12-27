@@ -2561,7 +2561,8 @@ pub(crate) fn service_check_family(
             "SELECT p.id,p.repository_path,p.repository_identity,w.path
              FROM attempts a JOIN tasks t ON t.id=a.task_id JOIN projects p ON p.id=t.project_id
              JOIN workspaces w ON w.attempt_id=a.id
-             WHERE a.id=?1 AND p.internal_purpose IS NULL AND w.state='ready'",
+             WHERE a.id=?1 AND p.internal_purpose IS NULL AND w.state='ready'
+               AND w.repository_identity=p.repository_identity",
             params![attempt_id],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )
@@ -2615,33 +2616,74 @@ pub(crate) fn matching_service_check_rule(
     attempt_id: &str,
     family: &ServiceCheckFamily,
 ) -> Result<Option<(String, i64)>> {
-    let matched: Option<(String, i64, String, Option<String>)> = connection
-        .query_row(
-            "SELECT r.id,r.revision,w.path,r.revoked_at FROM trip_check_permission_rules r
-             JOIN attempts a ON a.id=?1 JOIN tasks t ON t.id=a.task_id
-             JOIN projects p ON p.id=t.project_id JOIN workspaces w ON w.attempt_id=a.id
-             WHERE r.project_id=p.id AND r.source='service_check'
-               AND r.registered_root=?2 AND r.repository_identity=?3
-               AND r.executable_kind=?4 AND r.executable_value=?5
-               AND p.repository_identity=r.repository_identity AND p.internal_purpose IS NULL
-               AND w.state='ready' AND w.repository_identity=r.repository_identity
-             ORDER BY r.created_at DESC,r.rowid DESC LIMIT 1",
-            params![
-                attempt_id,
-                family.registered_root,
-                family.repository_identity,
-                family.executable_kind,
-                family.executable_value
-            ],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-        )
-        .optional()?;
-    Ok(matched.and_then(|(id, revision, workspace, revoked_at)| {
-        (revoked_at.is_none()
-            && canonical_text(Path::new(&workspace)).ok().as_deref()
-                == Some(family.worktree_path.as_str()))
-        .then_some((id, revision))
-    }))
+    // Ambiguous lineage cannot grant access, but exact decisions and the
+    // permission history must remain available while the rules are reviewed.
+    match service_check_rule_for_approval(connection, attempt_id, family) {
+        Err(error) if error.is::<ConflictingCheckRules>() => Ok(None),
+        result => result,
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "Conflicting service-check rules. Review the project permissions before approving this family."
+)]
+struct ConflictingCheckRules;
+
+pub(crate) fn service_check_rule_for_approval(
+    connection: &Connection,
+    attempt_id: &str,
+    family: &ServiceCheckFamily,
+) -> Result<Option<(String, i64)>> {
+    let mut statement = connection.prepare(
+        "SELECT r.id,r.revision,r.revoked_at,w.path,p.repository_path
+         FROM trip_check_permission_rules r
+         JOIN attempts a ON a.id=?1 JOIN tasks t ON t.id=a.task_id
+         JOIN projects p ON p.id=t.project_id JOIN workspaces w ON w.attempt_id=a.id
+         WHERE r.project_id=p.id AND r.source='service_check'
+           AND r.registered_root=?2 AND r.repository_identity=?3
+           AND r.executable_kind=?4 AND r.executable_value=?5
+           AND p.repository_identity=r.repository_identity AND p.internal_purpose IS NULL
+           AND w.state='ready' AND w.repository_identity=r.repository_identity
+           AND EXISTS(SELECT 1 FROM trip_check_authorizations issued
+               JOIN attempts origin ON origin.id=issued.attempt_id
+               JOIN tasks owner ON owner.id=origin.task_id
+               WHERE issued.matching_rule_id=r.id AND issued.decision='approved'
+                 AND issued.lifetime='family' AND owner.project_id=r.project_id)
+         ORDER BY r.rowid DESC",
+    )?;
+    let mut rows = statement.query(params![
+        attempt_id,
+        family.registered_root,
+        family.repository_identity,
+        family.executable_kind,
+        family.executable_value,
+    ])?;
+    // Issuance and its family authorization commit together. Imported copies
+    // without that link cannot defeat a revocation or a subsequent regrant.
+    let Some(latest) = rows.next()? else {
+        return Ok(None);
+    };
+    let id: String = latest.get(0)?;
+    let revision: i64 = latest.get(1)?;
+    let revoked: Option<String> = latest.get(2)?;
+    let workspace: String = latest.get(3)?;
+    let root: String = latest.get(4)?;
+    while let Some(older) = rows.next()? {
+        if older.get::<_, Option<String>>(2)?.is_none() {
+            return Err(ConflictingCheckRules.into());
+        }
+    }
+    if revoked.is_some() {
+        return Ok(None);
+    }
+    if revision != 1
+        || canonical_text(Path::new(&workspace))? != family.worktree_path
+        || canonical_text(Path::new(&root))? != family.registered_root
+    {
+        return Err(ConflictingCheckRules.into());
+    }
+    Ok(Some((id, revision)))
 }
 
 fn executable_basename(executable: &str) -> &str {

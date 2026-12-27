@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+pub(crate) mod admission;
 pub(crate) mod branch;
 pub mod cleanup;
 pub(crate) mod overlay;
@@ -151,6 +152,10 @@ pub fn create_detached_worktree(
     create_worktree(repository, destination, base, repository.head == base)
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("Another Git operation is active. The workspace has not started.")]
+pub(crate) struct BeforeAddBusy;
+
 pub(crate) fn create_worktree(
     repository: &RepositoryInfo,
     destination: &Path,
@@ -172,7 +177,20 @@ pub(crate) fn create_worktree(
     std::fs::create_dir_all(parent)?;
     resolve_commit(repository, base)?;
     let _write =
-        crate::snapshot::comparison::delivery::repository_lock(&repository.common_directory)?;
+        crate::snapshot::comparison::delivery::repository_lock(&repository.common_directory)
+            .map_err(|error| {
+                // Only the nonblocking flock carries context around an IO source.
+                if error
+                    .chain()
+                    .nth(1)
+                    .and_then(|e| e.downcast_ref::<std::io::Error>())
+                    .is_some_and(|e| e.kind() == std::io::ErrorKind::WouldBlock)
+                {
+                    error.context(BeforeAddBusy)
+                } else {
+                    error
+                }
+            })?;
     command(
         &repository.root,
         &[

@@ -180,7 +180,13 @@ internal data class QueueInput(val offset: Int, val limit: Int, val needsOnly: B
 }
 
 @Serializable internal data class TaskInput(val project: ProjectId, val task: TaskId)
-@Serializable internal data class Project(val project: ProjectId, val title: String)
+@Serializable internal data class Project(val project: ProjectId, val title: String, val setup: String? = null) {
+    val setupNotice: String? get() = when (setup) {
+        null -> null
+        "checking" -> "Setup in progress. Keep the Mac available for setup decisions."
+        else -> "Setup needs attention. Continue on the Mac."
+    }
+}
 @Serializable internal enum class Wait { QUESTION, PERMISSION, WATCH, BLOCKED, UNKNOWN }
 
 @Serializable
@@ -224,8 +230,12 @@ internal data class Recipient(
     val generation: Long,
     val session: SessionId,
     val taskVersion: Long,
+    val binding: String? = null,
 ) {
-    init { require(generation >= 0 && taskVersion >= 0) }
+    init {
+        require(generation >= 0 && taskVersion >= 0)
+        require(binding == null || binding.matches(Regex("[a-f0-9]{64}")))
+    }
 }
 
 @Serializable
@@ -297,6 +307,7 @@ internal data class Detail(
     init {
         require(team.size <= 64 && guidance.size <= 50 && permissions.size <= 32)
         require(question == null || manager != null)
+        require(manager?.binding == null || question != null)
         require((question == null) == (questionText == null))
         questionText?.let(::checkText)
         require(manager == null || manager.attempt == summary.attempt)

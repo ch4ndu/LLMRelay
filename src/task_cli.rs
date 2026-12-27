@@ -157,6 +157,14 @@ pub(crate) enum RoleContextSection {
     Ledger,
 }
 
+// The role socket transmits these exact messages. A rejected page can be
+// requested again with a fresh index from the current invocation.
+pub(crate) const STALE_PAGE: &str =
+    "role context cursor is stale; restart with role context --index";
+pub(crate) const STALE_OR_FOREIGN_PAGE: &str =
+    "role context cursor is stale or belongs to another invocation; restart with role context --index";
+pub(crate) const STALE_CONTEXT: &str = "role context is stale; restart context retrieval";
+
 impl RoleOperation {
     pub(crate) fn wants_lessons(&self) -> Result<bool> {
         match self {
@@ -672,7 +680,7 @@ async fn send_response(
                 response = RoleResponse {
                     ok: false,
                     result: serde_json::Value::Null,
-                    error: Some("role context is stale; restart context retrieval".into()),
+                    error: Some(STALE_CONTEXT.into()),
                 };
             } else {
                 response
@@ -967,7 +975,7 @@ impl ContextDelivery {
         let mut bytes = serde_json::to_vec(&RoleResponse {
             ok: false,
             result: serde_json::Value::Null,
-            error: Some("role context is stale; restart context retrieval".into()),
+            error: Some(STALE_CONTEXT.into()),
         })?;
         bytes.push(b'\n');
         Ok(bytes)
@@ -1213,13 +1221,25 @@ async fn dispatch(
             Ok(serde_json::Value::Null)
         }
         RoleOperation::ClaimManagerNotice if manager_notice => {
-            let store = app.store.clone();
+            let app = app.clone();
             let permit = Arc::clone(&app.blocking_operations).acquire_owned().await?;
             tokio::task::spawn_blocking(move || {
                 let _permit = permit;
-                Ok(serde_json::json!(
-                    store.claim_codex_manager_notice(&context)?
-                ))
+                if let Some(notice) = app.store.claim_codex_manager_notice(&context)? {
+                    return Ok(serde_json::Value::String(notice));
+                }
+                if !app.dispatch_enabled() || app.is_draining() {
+                    return Ok(serde_json::Value::Null);
+                }
+                let Some(scope) = app.mobile.guidance_scope(&context.project_id)? else {
+                    return Ok(serde_json::Value::Null);
+                };
+                Ok(serde_json::json!(app.store.claim_phone_reply(
+                    &context,
+                    &scope,
+                    app.service_boot_id(),
+                    &app.supervisor.process_snapshot()?,
+                )?))
             })
             .await?
         }

@@ -1381,10 +1381,21 @@ pub(crate) fn require_recorded_task_profile_authority(
     revision: i64,
     prepared: Option<&TaskProfileAuthority>,
 ) -> Result<TaskProfileAuthority> {
-    let (mut descriptor, _) = task_profile_descriptor(connection, task_id, role, revision)?;
+    let (descriptor, _) = task_profile_descriptor(connection, task_id, role, revision)?;
     if descriptor.source == "project_default" {
         return Ok(descriptor);
     }
+    explicit_task_activation(connection, descriptor, prepared)
+}
+
+fn explicit_task_activation(
+    connection: &Connection,
+    mut descriptor: TaskProfileAuthority,
+    prepared: Option<&TaskProfileAuthority>,
+) -> Result<TaskProfileAuthority> {
+    let role = descriptor.role.to_string();
+    let task_id = &descriptor.task_id;
+    let revision = descriptor.settings_revision;
     // Before preparation, validate the last explicit selection without falling back to an older one.
     let binding: Option<(String,Option<String>,String,Option<String>,Option<String>)> = connection.query_row(
         "SELECT a.id,a.capability_id,a.capability_key,a.capability_proof_hash,a.first_use_id
@@ -1487,40 +1498,88 @@ pub(crate) fn prepare_attempt_profiles(
     cwd: &Path,
     runtime: &CapabilityRuntime,
 ) -> Result<Vec<TaskProfileAuthority>> {
-    let mut profiles = Vec::with_capacity(APP_ROLES.len());
-    for role_name in APP_ROLES {
-        let (revision,config_json):(i64,String)=connection.query_row(
+    PreparedProfiles::read(connection, task_id, cwd, runtime)?
+        .validate(connection, task_id, runtime)
+}
+
+pub(crate) struct PreparedProfiles(Vec<(i64, LaunchConfig)>);
+
+impl PreparedProfiles {
+    pub(crate) fn for_implementation(
+        db: &Connection,
+        task: &str,
+        attempt: &str,
+        version: i64,
+        plan_hash: &str,
+        runtime: &CapabilityRuntime,
+    ) -> Result<Self> {
+        let (_, cwd) = approved_implementation(db, task, attempt, version, plan_hash)?;
+        Self::read(db, task, Path::new(&cwd), runtime)
+    }
+
+    fn read(
+        connection: &Connection,
+        task_id: &str,
+        cwd: &Path,
+        runtime: &CapabilityRuntime,
+    ) -> Result<Self> {
+        let mut profiles = Vec::with_capacity(APP_ROLES.len());
+        for role_name in APP_ROLES {
+            let (revision,config_json):(i64,String)=connection.query_row(
             "SELECT revision,config_json FROM role_settings WHERE task_id=?1 AND role=?2 ORDER BY revision DESC LIMIT 1",
             params![task_id,role_name],|row|Ok((row.get(0)?,row.get(1)?)))?;
-        let role: RoleKind = role_name.parse().map_err(|error: String| anyhow!(error))?;
-        let config: RoleOverride = serde_json::from_str(&config_json)?;
-        let prepared = crate::providers::prepare_role_launch_with_bundles(
-            config.provider,
-            role,
-            &config.model,
-            &config.effort,
-            cwd,
-            "capability admission only",
-            &runtime.role_socket,
-            "normalized-admission-token",
-            "normalized-admission-generation",
-            "normalized-admission-session",
-            None,
-            &runtime.hooks,
-            &runtime.executable,
-            &runtime.compatibility_bundles,
-        )?;
-        let authority = current_task_profile_authority_with_bundles(
-            connection,
-            task_id,
-            role,
-            revision,
-            &prepared.config,
-            &runtime.compatibility_bundles,
-        )?;
-        profiles.push(authority);
+            let role: RoleKind = role_name.parse().map_err(|error: String| anyhow!(error))?;
+            let config: RoleOverride = serde_json::from_str(&config_json)?;
+            let prepared = crate::providers::prepare_role_launch_with_bundles(
+                config.provider,
+                role,
+                &config.model,
+                &config.effort,
+                cwd,
+                "capability admission only",
+                &runtime.role_socket,
+                "normalized-admission-token",
+                "normalized-admission-generation",
+                "normalized-admission-session",
+                None,
+                &runtime.hooks,
+                &runtime.executable,
+                &runtime.compatibility_bundles,
+            )?;
+            profiles.push((revision, prepared.config));
+        }
+        Ok(Self(profiles))
     }
-    Ok(profiles)
+
+    fn validate(
+        self,
+        connection: &Connection,
+        task_id: &str,
+        runtime: &CapabilityRuntime,
+    ) -> Result<Vec<TaskProfileAuthority>> {
+        self.0
+            .into_iter()
+            .map(|(revision, launch)| {
+                let current: i64 = connection.query_row(
+                    "SELECT max(revision) FROM role_settings WHERE task_id=?1 AND role=?2",
+                    params![task_id, launch.role.to_string()],
+                    |row| row.get(0),
+                )?;
+                ensure!(
+                    revision == current,
+                    "The task team changed during verification."
+                );
+                current_task_profile_authority_with_bundles(
+                    connection,
+                    task_id,
+                    launch.role,
+                    revision,
+                    &launch,
+                    &runtime.compatibility_bundles,
+                )
+            })
+            .collect()
+    }
 }
 
 pub(crate) fn persist_attempt_profiles(
@@ -1733,13 +1792,27 @@ pub(crate) fn read_only_profile_boundary(
     let Some((task_id, bound_revision, bound_configuration)) = bound else {
         return Ok(ReadOnlyProfileBoundary::Current);
     };
-    let latest: Option<i64> = connection.query_row(
-        "SELECT MAX(settings_revision) FROM trip_task_profile_activations
-             WHERE task_id=?1 AND role=?2 AND project_config_revision_id=?3",
-        params![task_id, role_name, bound_configuration],
-        |row| row.get(0),
-    )?;
-    let Some(revision) = latest.filter(|revision| *revision > bound_revision) else {
+    // A helper replacement can require new evidence for unchanged settings.
+    // Only an explicit activation newer than the binding can replace that proof.
+    let latest: Option<(i64, String, bool)> = connection
+        .query_row(
+            "SELECT a.settings_revision,a.id,
+                a.activated_at>b.bound_at AND a.id IS NOT b.activation_id
+                AND (a.capability_id IS NOT b.capability_id OR a.capability_key!=b.capability_key
+                  OR a.capability_proof_hash IS NOT b.capability_proof_hash
+                  OR a.first_use_id IS NOT b.first_use_id)
+         FROM trip_task_profile_activations a
+         JOIN trip_attempt_profiles b ON b.attempt_id=?4 AND b.role=a.role
+         WHERE a.task_id=?1 AND a.role=?2 AND a.project_config_revision_id=?3
+           AND a.settings_revision>=b.settings_revision
+         ORDER BY a.settings_revision DESC,a.activated_at DESC,a.rowid DESC LIMIT 1",
+            params![task_id, role_name, bound_configuration, attempt_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+    let Some((revision, activation, _)) =
+        latest.filter(|(revision, _, refreshed)| *revision > bound_revision || *refreshed)
+    else {
         return Ok(ReadOnlyProfileBoundary::Current);
     };
     let label = role.label();
@@ -1792,6 +1865,48 @@ pub(crate) fn read_only_profile_boundary(
             settings_revision: revision,
         });
     }
+    if let Some(reason) = read_only_profile_fence(connection, attempt_id, &role_name, kind)? {
+        return Ok(ReadOnlyProfileBoundary::Pending {
+            reason,
+            message: format!("{label} settings changed. The new settings apply once the current {label} work finishes and nothing else is waiting on it, so the next {label} session starts with them."),
+            needs_person: false,
+            settings_revision: revision,
+        });
+    }
+    let verify_again = || {
+        ReadOnlyProfileBoundary::Pending {
+        reason: "evidence_stale",
+        message: format!("The {label} settings changed. AgentPane needs to check access before this agent can start. Review the team on the task."),
+        needs_person: true,
+        settings_revision: revision,
+    }
+    };
+    // Replacing a running attempt needs an explicit selection even when its
+    // model and effort match the project defaults used at initial admission.
+    let selected = task_profile_descriptor(connection, &task_id, &role_name, revision)
+        .and_then(|(descriptor, _)| explicit_task_activation(connection, descriptor, None));
+    let authority = match selected {
+        Ok(authority)
+            if authority.activation_id.as_deref() == Some(activation.as_str())
+                && authority.project_config_revision_id == bound_configuration =>
+        {
+            authority
+        }
+        Err(error) if error.is::<rusqlite::Error>() => return Err(error),
+        _ => return Ok(verify_again()),
+    };
+    Ok(ReadOnlyProfileBoundary::Ready {
+        authority,
+        from_revision: bound_revision,
+    })
+}
+
+fn read_only_profile_fence(
+    connection: &Connection,
+    attempt_id: &str,
+    role_name: &str,
+    kind: Option<&str>,
+) -> Result<Option<&'static str>> {
     let switch_pending = format!(
         "SELECT EXISTS(SELECT 1 FROM switch_intents WHERE attempt_id=?1 AND role=?2
                        AND state NOT IN {})",
@@ -1852,38 +1967,10 @@ pub(crate) fn read_only_profile_boundary(
         let used = statement.parameter_count();
         let blocked: bool = statement.query_row(&values[..used], |row| row.get(0))?;
         if blocked {
-            return Ok(ReadOnlyProfileBoundary::Pending {
-                reason,
-                message: format!("{label} settings changed. The new settings apply once the current {label} work finishes and nothing else is waiting on it, so the next {label} session starts with them."),
-                needs_person: false,
-                settings_revision: revision,
-            });
+            return Ok(Some(reason));
         }
     }
-    let verify_again = || {
-        ReadOnlyProfileBoundary::Pending {
-        reason: "evidence_stale",
-        message: format!("The {label} settings changed. AgentPane needs to check access before this agent can start. Review the team on the task."),
-        needs_person: true,
-        settings_revision: revision,
-    }
-    };
-    let authority = match require_recorded_task_profile_authority(
-        connection, &task_id, &role_name, revision, None,
-    ) {
-        Ok(authority)
-            if authority.activation_id.is_some()
-                && authority.project_config_revision_id == bound_configuration =>
-        {
-            authority
-        }
-        Err(error) if error.is::<rusqlite::Error>() => return Err(error),
-        _ => return Ok(verify_again()),
-    };
-    Ok(ReadOnlyProfileBoundary::Ready {
-        authority,
-        from_revision: bound_revision,
-    })
+    Ok(None)
 }
 
 /// Applies a `Ready` boundary inside the caller's transaction and records the
@@ -2055,7 +2142,7 @@ pub fn require_attempt_ready(
     verify_ready_workspace_policy(connection, attempt_id)
 }
 
-fn require_attempt_ready_state(
+pub(crate) fn require_attempt_ready_state(
     connection: &Connection,
     attempt_id: &str,
     setup_permit_id: Option<&str>,
@@ -2135,6 +2222,10 @@ fn attempt_workspace_binding(connection: &Connection, attempt: &str) -> Result<O
 
 fn verify_ready_workspace_policy(connection: &Connection, attempt_id: &str) -> Result<()> {
     crate::workspace::branch::verify_active(connection, attempt_id)?;
+    verify_policy_files(connection, attempt_id)
+}
+
+pub(crate) fn verify_policy_files(connection: &Connection, attempt_id: &str) -> Result<()> {
     let workspace: Option<(String, String, String)> = connection
         .query_row(
             "SELECT path,state,policy_json FROM workspaces WHERE attempt_id=?1",
@@ -6746,6 +6837,34 @@ pub(crate) fn validate_runtime_probe_resume_authority(
     }
 }
 
+/// Recheck the exact role at both invitation and session binding.
+pub(crate) fn require_runtime_invitation(
+    db: &Connection,
+    admission: &str,
+    role: &str,
+) -> Result<()> {
+    let current: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM trip_runtime_admissions a
+         JOIN trip_runtime_probes p ON p.admission_id=a.id AND p.role=?2
+         JOIN trip_project_state active ON active.project_id=a.project_id
+         JOIN trip_config_revisions c ON c.id=active.active_config_revision_id AND c.project_id=a.project_id
+         WHERE a.id=?1 AND a.state IN ('authorized','running') AND a.authorized_at IS NOT NULL
+           AND p.state='authorized' AND p.session_id IS NULL
+           AND c.id=p.project_config_revision_id AND c.configuration_hash=p.project_configuration_hash
+           AND NOT EXISTS(SELECT 1 FROM trip_runtime_probes bad WHERE bad.admission_id=a.id
+             AND bad.state IN ('failed','stale'))
+           AND NOT EXISTS(SELECT 1 FROM trip_runtime_admissions newer
+             JOIN trip_runtime_probes next ON next.admission_id=newer.id
+             JOIN trip_runtime_probes old ON old.admission_id=a.id AND old.role=next.role
+             WHERE newer.project_id=a.project_id AND newer.task_id IS a.task_id
+               AND newer.rowid>a.rowid))",
+        params![admission,role], |r|r.get(0))?;
+    if !current {
+        bail!("This team check was interrupted or replaced. Preview the missing checks again.")
+    }
+    Ok(())
+}
+
 pub(crate) fn refresh_runtime_admission_state(
     connection: &Connection,
     admission_id: &str,
@@ -6774,14 +6893,16 @@ pub(crate) fn refresh_runtime_admission_state(
         "ready"
     } else if any(&["running", "awaiting_resume"]) {
         "running"
+    } else if any(&["failed"]) {
+        "failed"
+    } else if any(&["stale"]) {
+        "stale"
     } else if any(&["authorized"]) {
         "authorized"
     } else if any(&["evidence_recorded"]) {
         "awaiting_publication"
     } else if any(&["pending_approval"]) {
         "pending_approval"
-    } else if any(&["stale"]) {
-        "stale"
     } else {
         "failed"
     };
@@ -9314,6 +9435,12 @@ fn migrate_attempt(
     Ok(result)
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static BEFORE_CHECK_DECISION: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
+}
+
 fn authorize_check(
     store: &Store,
     receipt: &CommandReceipt<'_>,
@@ -9340,7 +9467,6 @@ fn authorize_check(
     let mut admission = store.admission_connection()?;
     let connection = admission.transaction()?;
     let workspace_binding = attempt_workspace_binding(&connection, attempt_id)?;
-    verify_ready_workspace_policy(&connection, attempt_id)?;
     let (kind, executable, arguments, shell, cwd, candidate): (String,Option<String>,Option<String>,Option<String>,String,String) = connection.query_row(
         "SELECT c.command_kind,c.executable,c.arguments_json,c.shell_command,c.cwd,a.candidate_hash FROM trip_verification_checks c
          JOIN trip_selected_checks s ON s.check_id=c.id AND s.attempt_id=?1 AND s.revision=?2
@@ -9360,21 +9486,47 @@ fn authorize_check(
     if observed_scope != scope_hash {
         bail!("check authorization scope does not match the exact candidate and working directory")
     }
-    let prepared_family = if decision == "approved" && lifetime == "family" {
-        Some(crate::permissions::service_check_family(
-            &connection,
-            attempt_id,
-            &kind,
-            executable.as_deref(),
-            &cwd,
-        )?)
-    } else {
-        None
-    };
-    let selected_binding: String = connection.query_row(
-        "SELECT json_array(a.phase,a.candidate_hash,a.selected_checks_revision,c.command_kind,c.executable,c.arguments_json,c.shell_command,c.cwd,c.enabled,s.required) FROM attempts a JOIN trip_selected_checks s ON s.attempt_id=a.id AND s.revision=a.selected_checks_revision JOIN trip_verification_checks c ON c.id=s.check_id WHERE a.id=?1 AND c.id=?2", params![attempt_id,check_id], |row| row.get(0),
+    let inspection = crate::checks::CheckInspection::for_authorization(
+        &connection,
+        attempt_id,
+        check_id,
+        decision == "approved" && lifetime == "family",
     )?;
-    let tx = connection;
+    // Verify the policy against the stamped files before releasing the snapshot.
+    verify_ready_workspace_policy(&connection, attempt_id)?;
+    let prepared_family = &inspection.family;
+    let selection = |db: &Connection| -> Result<String> {
+        Ok(db.query_row(
+            "SELECT json_array(a.phase,a.candidate_hash,a.selected_checks_revision,
+                s.rowid,s.created_at,s.required,c.config_revision_id,c.command_kind,c.executable,
+                c.arguments_json,c.shell_command,c.cwd,c.enabled,c.relevant_inputs_json,
+                c.timeout_seconds,p.id,p.repository_path,p.repository_identity,p.internal_purpose,
+                a.configuration_revision,a.configuration_hash,a.status,t.lifecycle,t.archived_at,
+                (SELECT active_config_revision_id FROM trip_project_state WHERE project_id=p.id))
+             FROM attempts a JOIN tasks t ON t.id=a.task_id JOIN projects p ON p.id=t.project_id
+             JOIN trip_selected_checks s ON s.attempt_id=a.id AND s.revision=a.selected_checks_revision
+             JOIN trip_verification_checks c ON c.id=s.check_id
+             WHERE a.id=?1 AND c.id=?2",
+            params![attempt_id, check_id], |row| row.get(0),
+        )?)
+    };
+    let selected_binding = selection(&connection)?;
+    let prior_rule = prepared_family
+        .as_ref()
+        .map(|family| {
+            crate::permissions::service_check_rule_for_approval(&connection, attempt_id, family)
+        })
+        .transpose()?
+        .flatten();
+    connection.commit()?;
+    #[cfg(test)]
+    if let Some(change) = BEFORE_CHECK_DECISION.take() {
+        change();
+    }
+    // Match the spawn lock order. A decision cannot commit between the
+    // final authority read and exec, even on an already open connection.
+    let _gate = store.lock()?;
+    let tx = admission.transaction_with_behavior(TransactionBehavior::Immediate)?;
     if let Some(result) = lookup_trip_receipt(&tx, receipt)? {
         return Ok(result);
     }
@@ -9382,18 +9534,16 @@ fn authorize_check(
     if attempt_workspace_binding(&tx, attempt_id)? != workspace_binding {
         bail!("attempt workspace binding changed during authorization")
     }
-    let current_binding: String = tx.query_row(
-        "SELECT json_array(a.phase,a.candidate_hash,a.selected_checks_revision,c.command_kind,c.executable,c.arguments_json,c.shell_command,c.cwd,c.enabled,s.required) FROM attempts a JOIN trip_selected_checks s ON s.attempt_id=a.id AND s.revision=a.selected_checks_revision JOIN trip_verification_checks c ON c.id=s.check_id WHERE a.id=?1 AND c.id=?2", params![attempt_id,check_id], |row| row.get(0),
-    )?;
-    if current_binding != selected_binding {
+    if selection(&tx)? != selected_binding {
         bail!("selected check changed during authorization")
     }
+    inspection.verify()?;
     let matching_rule_id = if let Some(family) = prepared_family {
-        let matched: Option<(String, i64, Option<String>)> = tx.query_row(
-            "SELECT r.id,r.revision,r.revoked_at FROM trip_check_permission_rules r JOIN attempts a ON a.id=?1 JOIN tasks t ON t.id=a.task_id JOIN projects p ON p.id=t.project_id JOIN workspaces w ON w.attempt_id=a.id WHERE r.project_id=p.id AND r.source='service_check' AND r.registered_root=?2 AND r.repository_identity=?3 AND r.executable_kind=?4 AND r.executable_value=?5 AND p.repository_identity=r.repository_identity AND p.internal_purpose IS NULL AND w.state='ready' AND w.repository_identity=r.repository_identity ORDER BY r.created_at DESC,r.rowid DESC LIMIT 1",
-            params![attempt_id,family.registered_root,family.repository_identity,family.executable_kind,family.executable_value], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)),
-        ).optional()?;
-        let id = if let Some((id, _, None)) = matched {
+        let matched = crate::permissions::service_check_rule_for_approval(&tx, attempt_id, family)?;
+        if matched != prior_rule {
+            bail!("Service-check permissions changed. Review the current rule before approving.")
+        }
+        let id = if let Some((id, _)) = matched {
             id
         } else {
             let id = uuid::Uuid::new_v4().to_string();
@@ -9516,37 +9666,145 @@ fn authorize_implementation(
     expected_version: i64,
     plan_hash: &str,
 ) -> Result<OperationResult> {
-    let operation_id = receipt.operation_id;
-    let now = Utc::now().to_rfc3339();
     let mut connection = store.admission_connection()?;
-    let tx = connection.transaction()?;
-    let workspace_binding = attempt_workspace_binding(&tx, attempt_id)?;
-    verify_ready_workspace_policy(&tx, attempt_id)?;
-    if let Some(result) = lookup_trip_receipt(&tx, receipt)? {
+    let read = connection.transaction()?;
+    if let Some(result) = lookup_trip_receipt(&read, receipt)? {
         return Ok(result);
     }
-    require_attempt_ready_state(&tx, attempt_id, None)?;
-    if attempt_workspace_binding(&tx, attempt_id)? != workspace_binding {
-        bail!("attempt workspace binding changed during authorization")
-    }
-    let result = authorize_implementation_in(
-        &tx,
-        runtime,
-        operation_id,
+    let inspected = crate::workspace::admission::Inspected::read(&read, attempt_id)?;
+    verify_policy_files(&read, attempt_id)?;
+    require_attempt_ready_state(&read, attempt_id, None)?;
+    let prepared = PreparedProfiles::for_implementation(
+        &read,
         task_id,
         attempt_id,
         expected_version,
         plan_hash,
-        &now,
+        runtime,
+    )?;
+    read.commit()?;
+
+    let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    // A concurrent replay may have advanced the task while we checked the workspace.
+    if let Some(result) = lookup_trip_receipt(&tx, receipt)? {
+        return Ok(result);
+    }
+    inspected.recheck(&tx)?;
+    require_attempt_ready_state(&tx, attempt_id, None)?;
+    let result = authorize_implementation_in(
+        &tx,
+        runtime,
+        prepared,
+        receipt.operation_id,
+        task_id,
+        attempt_id,
+        expected_version,
+        plan_hash,
+        &Utc::now().to_rfc3339(),
     )?;
     persist_trip_receipt(&tx, receipt, &result)?;
     tx.commit()?;
     Ok(result)
 }
 
+// A project default may have been checked explicitly after this attempt was
+// reserved. Preserve that receipt only if it proves the exact current launch.
+fn bind_checked_default(
+    tx: &rusqlite::Transaction<'_>,
+    attempt: &str,
+    profile: &mut TaskProfileAuthority,
+    now: &str,
+) -> Result<()> {
+    if profile.source != "project_default" {
+        return Ok(());
+    }
+    let role = profile.role.to_string();
+    let (previous, old_key): (Option<String>, String) = tx.query_row(
+        "SELECT activation_id,capability_key FROM trip_attempt_profiles
+         WHERE attempt_id=?1 AND role=?2 AND source='project_default'",
+        params![attempt, role],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let renewed = old_key != profile.capability_key && profile.role == RoleKind::PlanReviewer;
+    if previous.is_none() && !renewed {
+        return Ok(());
+    }
+    let recorded = explicit_task_activation(tx, profile.clone(), Some(profile))?;
+    ensure!(
+        profile.same_evidence(&recorded),
+        "The task profile evidence changed."
+    );
+    profile.activation_id = recorded.activation_id;
+    if !renewed {
+        return Ok(());
+    }
+
+    // A service update can change the reviewer's hook path. A new paid proof
+    // and an explicit activation after approval may refresh the same settings.
+    // The review, original session and spent delivery remain immutable.
+    let approved: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM attempts a JOIN tasks t ON t.id=a.task_id
+         JOIN trip_attempt_profiles p ON p.attempt_id=a.id AND p.role='plan_reviewer'
+         JOIN trip_structured_plans sp ON sp.id=a.structured_plan_id AND sp.attempt_id=a.id
+         JOIN review_requests r ON r.id=sp.review_request_id AND r.attempt_id=a.id
+         JOIN sessions s ON s.id=r.session_id AND s.role_generation_id=r.role_generation_id
+         JOIN trip_task_profile_activations x ON x.id=?2 AND x.task_id=t.id AND x.role=p.role
+         WHERE a.id=?1 AND a.status='running' AND t.lifecycle='in_progress' AND t.archived_at IS NULL
+           AND a.id=(SELECT id FROM attempts WHERE task_id=t.id ORDER BY created_at DESC,rowid DESC LIMIT 1)
+           AND a.phase='awaiting_implementation_authorization' AND a.plan_hash=sp.plan_hash
+           AND sp.approved_at IS NOT NULL AND sp.implementation_authorized_at IS NULL
+           AND r.review_kind='plan' AND r.verdict='approved' AND r.delivery_state='finished'
+           AND r.candidate_hash=sp.plan_hash AND r.ambiguity_state='none' AND r.budget_spent_at IS NOT NULL
+           AND r.settings_revision=p.settings_revision AND s.capability_key=p.capability_key
+           AND p.capability_id IS NOT NULL AND x.capability_id IS NOT NULL
+           AND x.activated_at>sp.approved_at AND x.settings_revision=p.settings_revision
+           AND x.profile_hash=p.profile_hash AND x.project_config_revision_id=p.project_config_revision_id
+           AND x.project_configuration_hash=p.project_configuration_hash
+           AND x.adapter_name=p.adapter_name AND x.adapter_hash=p.adapter_hash)",
+        params![attempt,profile.activation_id], |row| row.get(0)
+    )?;
+    ensure!(
+        approved && read_only_profile_fence(tx, attempt, &role, Some("plan"))?.is_none(),
+        "The Plan Reviewer changed. Verify its access for this approved plan before continuing."
+    );
+    require_attempt_ready_state(tx, attempt, None)?;
+    replace_attempt_profile(tx, attempt, profile, now)?;
+    require_attempt_ready_state(tx, attempt, None)?;
+    tx.execute(
+        "INSERT INTO audit_events(id,operation_id,actor_kind,event_code,entity_kind,entity_id,detail_json,created_at)
+         VALUES(?1,?2,'service','task.profile.approved_review_reverified','attempt',?3,?4,?5)",
+        params![uuid::Uuid::new_v4().to_string(),uuid::Uuid::new_v4().to_string(),attempt,
+            serde_json::json!({"role":role,"previous_activation_id":previous,"activation_id":profile.activation_id,
+            "previous_capability_key":old_key,"capability_key":profile.capability_key}).to_string(),now],
+    )?;
+    Ok(())
+}
+
+fn approved_implementation(
+    db: &Connection,
+    task_id: &str,
+    attempt_id: &str,
+    expected_version: i64,
+    plan_hash: &str,
+) -> Result<(String, String)> {
+    db.query_row(
+        "SELECT sp.id,w.path FROM trip_structured_plans sp JOIN attempts a ON a.id=sp.attempt_id
+         JOIN tasks t ON t.id=a.task_id
+         JOIN workspaces w ON w.attempt_id=a.id AND w.state='ready'
+         WHERE sp.attempt_id=?1 AND a.task_id=?2 AND t.version=?3 AND sp.plan_hash=?4
+           AND sp.approved_at IS NOT NULL AND sp.implementation_authorized_at IS NULL
+           AND a.phase='awaiting_implementation_authorization' AND a.plan_hash=sp.plan_hash",
+        params![attempt_id, task_id, expected_version, plan_hash],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )
+    .optional()?
+    .context("implementation authorization is stale or exact plan approval is missing")
+}
+
 pub(crate) fn authorize_implementation_in(
     tx: &rusqlite::Transaction<'_>,
     runtime: &CapabilityRuntime,
+    prepared: PreparedProfiles,
     operation_id: &str,
     task_id: &str,
     attempt_id: &str,
@@ -9554,26 +9812,10 @@ pub(crate) fn authorize_implementation_in(
     plan_hash: &str,
     now: &str,
 ) -> Result<OperationResult> {
-    let plan_id: String = tx
-        .query_row(
-            "SELECT sp.id FROM trip_structured_plans sp JOIN attempts a ON a.id=sp.attempt_id
-         JOIN tasks t ON t.id=a.task_id
-         WHERE sp.attempt_id=?1 AND a.task_id=?2 AND t.version=?3 AND sp.plan_hash=?4
-           AND sp.approved_at IS NOT NULL AND sp.implementation_authorized_at IS NULL
-           AND a.phase='awaiting_implementation_authorization' AND a.plan_hash=sp.plan_hash",
-            params![attempt_id, task_id, expected_version, plan_hash],
-            |row| row.get(0),
-        )
-        .optional()?
-        .ok_or_else(|| {
-            anyhow!("implementation authorization is stale or exact plan approval is missing")
-        })?;
-    let workspace: String = tx.query_row(
-        "SELECT path FROM workspaces WHERE attempt_id=?1 AND state='ready'",
-        [attempt_id],
-        |row| row.get(0),
-    )?;
-    for profile in prepare_attempt_profiles(tx, task_id, Path::new(&workspace), runtime)? {
+    let (plan_id, _) =
+        approved_implementation(tx, task_id, attempt_id, expected_version, plan_hash)?;
+    for mut profile in prepared.validate(tx, task_id, runtime)? {
+        bind_checked_default(tx, attempt_id, &mut profile, now)?;
         let matches: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM trip_attempt_profiles WHERE attempt_id=?1 AND role=?2
                AND settings_revision=?3 AND profile_hash=?4 AND project_config_revision_id=?5
@@ -12951,11 +13193,7 @@ pub(crate) fn record_setup_probe_report(
     {
         bail!("setup preflight session capability identity is missing or inconsistent")
     }
-    if crate::providers::shared_effort(
-        parsed_identity.provider,
-        &parsed_identity.model,
-        &parsed_identity.effort,
-    ) {
+    if effort::records_effort(&parsed_identity) {
         // A role's claim is not a native observation. Keep unknown values unknown.
         evidence
             .as_object_mut()
@@ -13543,6 +13781,25 @@ fn require_current_manager_authority(connection: &Connection, context: &RoleCont
     Ok(())
 }
 
+// Keep Git and file hashing outside SQLite's single writer. Recheck the exact
+// Manager turn and workflow in the new snapshot before any decision is saved.
+fn manager_decision<'a>(
+    db: &'a mut Connection,
+    context: &RoleContext,
+) -> Result<rusqlite::Transaction<'a>> {
+    let attempt = &context.attempt_id;
+    let read = db.transaction()?;
+    require_current_manager_authority(&read, context)?;
+    require_attempt_ready_state(&read, attempt, None)?;
+    let inspected = crate::workspace::admission::Inspected::read(&read, attempt)?;
+    verify_policy_files(&read, attempt)?;
+    read.commit()?;
+    let tx = inspected.write(db)?;
+    require_current_manager_authority(&tx, context)?;
+    require_attempt_ready_state(&tx, attempt, None)?;
+    Ok(tx)
+}
+
 fn validate_planning_census(trigger: &str, census: &serde_json::Value) -> Result<()> {
     if !matches!(trigger, "not_invoked" | "edit_set_over_eight") {
         return Ok(());
@@ -13640,9 +13897,7 @@ pub fn record_explorer_decision(
     }
     let id = uuid::Uuid::new_v4().to_string();
     let mut connection = store.admission_connection()?;
-    let tx = connection.transaction()?;
-    require_current_manager_authority(&tx, context)?;
-    require_attempt_ready(&tx, &context.attempt_id, None)?;
+    let tx = manager_decision(&mut connection, context)?;
     let (phase, candidate): (String, Option<String>) = tx.query_row(
         "SELECT phase,candidate_hash FROM attempts WHERE id=?1",
         params![context.attempt_id],
@@ -14664,9 +14919,7 @@ pub fn select_checks(
     }
     let now = Utc::now().to_rfc3339();
     let mut connection = store.admission_connection()?;
-    let tx = connection.transaction()?;
-    require_current_manager_authority(&tx, context)?;
-    require_attempt_ready(&tx, &context.attempt_id, None)?;
+    let tx = manager_decision(&mut connection, context)?;
     let (phase, revision): (String, i64) = tx.query_row(
         "SELECT phase,selected_checks_revision+1 FROM attempts WHERE id=?1",
         params![context.attempt_id],
@@ -14739,9 +14992,7 @@ pub fn submit_conformance(
     }
     let now = Utc::now().to_rfc3339();
     let mut connection = store.admission_connection()?;
-    let tx = connection.transaction()?;
-    require_current_manager_authority(&tx, context)?;
-    require_attempt_ready(&tx, &context.attempt_id, None)?;
+    let tx = manager_decision(&mut connection, context)?;
     let (candidate, configured_hash, criteria_json): (String, String, String) = tx.query_row(
         "SELECT a.candidate_hash,r.configuration_hash,t.acceptance_criteria_json FROM attempts a
          JOIN tasks t ON t.id=a.task_id JOIN trip_project_state s ON s.project_id=t.project_id
@@ -14863,23 +15114,79 @@ pub fn state_rows(
     Vec<serde_json::Value>,
     Vec<serde_json::Value>,
 )> {
+    projected_rows(connection, false, false)
+}
+
+pub(crate) fn projected_rows(
+    connection: &Connection,
+    current: bool,
+    poll: bool,
+) -> Result<(
+    Vec<serde_json::Value>,
+    Vec<serde_json::Value>,
+    Vec<serde_json::Value>,
+    Vec<serde_json::Value>,
+    Vec<serde_json::Value>,
+)> {
     Ok((
-        setup_state_rows(connection)?,
+        setup_state_rows(connection, current, poll)?,
         json_query(connection,"SELECT json_object('id',d.id,'attempt_id',d.attempt_id,'stage',d.stage,'trigger',d.trigger,'activated',json(CASE d.activated WHEN 1 THEN 'true' ELSE 'false' END),'census',json(d.census_json),'limits',json(d.limits_json),'candidate_hash',d.candidate_hash,'role_generation_id',d.role_generation_id,'outcome',json(d.outcome_json),'additional_authorization',(SELECT json_object('id',e.id,'stage',e.stage,'justification',e.justification,'authorized_at',e.authorized_at,'consumed_at',e.consumed_at) FROM trip_explorer_extensions e WHERE e.attempt_id=d.attempt_id),'created_at',d.created_at) FROM trip_explorer_decisions d ORDER BY d.created_at DESC")?,
         json_query(connection,"SELECT json_object('id',l.id,'attempt_id',l.attempt_id,'lane_key',l.lane_key,'owned_paths',json(l.owned_paths_json),'shared_paths',json(l.shared_paths_json),'protected_paths',json(l.protected_paths_json),'dependencies',json(l.dependencies_json),'source_hashes',json(l.source_hashes_json),'frozen_seams_hash',l.frozen_seams_hash,'required',l.required,'state',l.state,'effective_generation_id',g.effective_generation_id,'pending_settings_revision',g.pending_settings_revision,'yielded_at',l.yielded_at,'receipt',json(l.receipt_json),'integration_request',(SELECT json_object('id',r.id,'state',r.state,'capsule',json(r.capsule_json),'requested_by_generation_id',r.requested_by_generation_id,'created_at',r.created_at,'dispatched_at',r.dispatched_at) FROM trip_integration_requests r WHERE r.attempt_id=l.attempt_id)) FROM implementation_lanes l LEFT JOIN lane_generations g ON g.lane_id=l.id ORDER BY l.attempt_id,l.lane_key")?,
-        json_query(connection,"SELECT json_object('id',c.id,'project_id',c.project_id,'config_revision_id',c.config_revision_id,'check_key',c.check_key,'category',c.category,'command_kind',c.command_kind,'executable',c.executable,'arguments',json(c.arguments_json),'shell_command',c.shell_command,'cwd',c.cwd,'timeout_seconds',c.timeout_seconds,'acceptance_rows',json(c.acceptance_rows_json),'relevant_inputs',json(c.relevant_inputs_json),'invalidation',json(c.invalidation_json),'original_text',c.original_text,'enabled',c.enabled) FROM trip_verification_checks c ORDER BY c.project_id,c.category,c.check_key")?,
-        task_verification_rows(connection)?,
+        if poll { Vec::new() } else { verification_check_rows(connection, current)? },
+        if poll { Vec::new() } else { task_verification_rows(connection)? },
     ))
 }
 
-fn setup_state_rows(connection: &Connection) -> Result<Vec<serde_json::Value>> {
+fn verification_check_rows(
+    connection: &Connection,
+    current: bool,
+) -> Result<Vec<serde_json::Value>> {
+    // A team save gives every definition a new ID. Resolve the active catalog
+    // and exact historical references before constructing command JSON.
+    // The full state used for export keeps the entire catalog.
+    let filter = if current {
+        "WHERE c.id IN (
+            SELECT v.id FROM trip_project_state p JOIN trip_verification_checks v
+              ON v.project_id=p.project_id AND v.config_revision_id=p.active_config_revision_id
+            UNION
+            SELECT v.id FROM trip_selected_checks s JOIN attempts a ON a.id=s.attempt_id
+              JOIN tasks t ON t.id=a.task_id
+              JOIN trip_verification_checks v ON v.id=s.check_id AND v.project_id=t.project_id
+            UNION
+            SELECT v.id FROM task_recipes r JOIN task_recipe_revisions rr ON rr.recipe_id=r.id
+              JOIN json_each(rr.required_check_ids_json) required
+              JOIN trip_verification_checks v ON v.id=required.value
+                AND v.project_id=r.project_id AND v.config_revision_id=rr.config_revision_id
+              WHERE rr.family='trip' AND (rr.revision=r.current_revision OR EXISTS(
+                SELECT 1 FROM recipe_schedules s WHERE s.recipe_revision_id=rr.id AND s.project_id=r.project_id))
+            UNION
+            SELECT v.id FROM task_recipe_bindings b JOIN json_each(b.required_check_ids_json) required
+              JOIN trip_verification_checks v ON v.id=required.value
+                AND v.project_id=b.project_id AND v.config_revision_id=b.config_revision_id
+              WHERE b.family='trip'
+        )"
+    } else {
+        ""
+    };
+    json_query(connection, &format!(
+        "SELECT json_object('id',c.id,'project_id',c.project_id,'config_revision_id',c.config_revision_id,'check_key',c.check_key,'category',c.category,'command_kind',c.command_kind,'executable',c.executable,'arguments',json(c.arguments_json),'shell_command',c.shell_command,'cwd',c.cwd,'timeout_seconds',c.timeout_seconds,'acceptance_rows',json(c.acceptance_rows_json),'relevant_inputs',json(c.relevant_inputs_json),'invalidation',json(c.invalidation_json),'original_text',c.original_text,'enabled',c.enabled)
+         FROM trip_verification_checks c {filter} ORDER BY c.project_id,c.category,c.check_key"
+    ))
+}
+
+fn setup_state_rows(
+    connection: &Connection,
+    current: bool,
+    poll: bool,
+) -> Result<Vec<serde_json::Value>> {
     let setups = {
         // Without a pointer, older clients try to select from setup history.
         // A cancelled first preparation and its replacements have no current row.
         let mut statement = connection.prepare(
             "SELECT so.id,so.project_id,so.fixture_project_id,so.validation_task_id,
-                    so.discovery_attempt_id,so.probe_attempt_id,so.state,so.target_inventory_json,
-                    so.proposal_json,so.proposal_hash,so.selected_profiles_hash,
+                    so.discovery_attempt_id,so.probe_attempt_id,so.state,
+                    CASE WHEN ?2 THEN '{}' ELSE so.target_inventory_json END,
+                    CASE WHEN ?2 THEN '{}' ELSE so.proposal_json END,so.proposal_hash,so.selected_profiles_hash,
                     so.approved_preimages_hash,so.probe_authorized_at,so.install_authorized_at,
                     so.final_source_set_hash,so.approved_source_set_hash,so.finalized_at,so.supersedes_setup_operation_id,
                     so.error,so.created_at,so.updated_at,p.repository_path,so.guidance_base_revision
@@ -14889,10 +15196,17 @@ fn setup_state_rows(connection: &Connection) -> Result<Vec<serde_json::Value>> {
                  WHERE ended.validation_task_id=so.validation_task_id AND ended.project_id=so.project_id
                    AND ended.state='aborted' AND t.lifecycle='cancelled')
                AND EXISTS(SELECT 1 FROM trip_project_state s WHERE s.project_id=p.id AND s.setup_operation_id IS NULL))
-             ORDER BY so.updated_at DESC",
+               AND (?1=0 OR so.state IN ('applying','recovery_required') OR EXISTS(
+                 SELECT 1 FROM trip_project_state state
+                 JOIN trip_setup_operations selected ON selected.id=state.setup_operation_id
+                 WHERE state.project_id=so.project_id AND (so.id=selected.id OR
+                    (selected.state!='activated' AND so.state='activated' AND so.id=selected.supersedes_setup_operation_id)))
+                 OR EXISTS(SELECT 1 FROM attempts a JOIN recovery_records rec ON rec.attempt_id=a.id
+                    WHERE a.setup_operation_id=so.id AND rec.state='attention_required'))
+             ORDER BY so.updated_at DESC,so.id",
         )?;
         let rows = statement
-            .query_map([], |row| {
+            .query_map([current, poll], |row| {
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, String>(1)?,
@@ -14923,6 +15237,7 @@ fn setup_state_rows(connection: &Connection) -> Result<Vec<serde_json::Value>> {
         rows
     };
     let mut result = Vec::with_capacity(setups.len());
+    let mut projects = std::collections::HashMap::new();
     for (
         setup_id,
         project_id,
@@ -15043,7 +15358,51 @@ fn setup_state_rows(connection: &Connection) -> Result<Vec<serde_json::Value>> {
             rows.extend(reused);
             rows
         };
+        if !projects.contains_key(&project_id) {
+            let ids = if current {
+                Some(current_runtime_ids(connection, &project_id)?)
+            } else {
+                None
+            };
+            projects.insert(
+                project_id.clone(),
+                runtime_admission_rows(connection, &project_id, ids.as_deref())?,
+            );
+        }
+        let mut runtime_admissions = projects[&project_id].clone();
+        if current && state != "activated" {
+            runtime_admissions.retain(|a| {
+                a["probes"].as_array().is_some_and(|probes| {
+                    probes
+                        .iter()
+                        .any(|probe| probe["setup_operation_id"] == setup_id)
+                })
+            });
+        }
+        if state == "activated" {
+            effort::mark_project_reuse(
+                connection,
+                &project_id,
+                &setup_id,
+                &mut runtime_admissions,
+            )?;
+        }
         let setup_sessions = {
+            // Select attempts before looking up leases and surfaces. The Mac
+            // needs every generation of a current check, even when its last
+            // session no longer appears in the recent workspace window.
+            let attempts = if current {
+                let ids = runtime_admissions
+                    .iter()
+                    .flat_map(|a| a["probes"].as_array().into_iter().flatten())
+                    .filter_map(|p| p["attempt_id"].as_str())
+                    .chain(discovery_attempt_id.as_deref())
+                    .chain(probe_attempt_id.as_deref())
+                    .collect::<Vec<_>>();
+                Some(serde_json::to_string(&ids)?)
+            } else {
+                None // Full history for export.
+            };
             let mut statement = connection.prepare(
                 "SELECT s.id,rg.attempt_id,rg.role,rg.provider,rg.generation,rg.lane_id,
                         s.status,s.launch_state,s.launch_error,s.readiness_state,s.capture_state,
@@ -15074,10 +15433,22 @@ fn setup_state_rows(connection: &Connection) -> Result<Vec<serde_json::Value>> {
                         COALESCE(CASE WHEN json_valid(s.exit_json)
                             THEN json_extract(s.exit_json,'$.process_group_quiescent') END,0)=1
                  FROM role_generations rg JOIN sessions s ON s.role_generation_id=rg.id
-                 JOIN attempts a ON a.id=rg.attempt_id
-                 WHERE a.setup_operation_id=?1 ORDER BY s.created_at",
+                 WHERE rg.attempt_id IN (
+                    SELECT a.id FROM attempts a WHERE a.setup_operation_id=?1 AND (
+                        ?2 IS NULL OR a.id IN (SELECT value FROM json_each(?2))
+                        OR a.id IN (SELECT attempt_id FROM recovery_records WHERE state='attention_required')
+                        OR EXISTS (
+                            SELECT 1 FROM role_generations g JOIN sessions member ON member.role_generation_id=g.id
+                            WHERE g.attempt_id=a.id AND (
+                                member.validation_cell IN ('trip_setup_discovery','trip_setup_probe')
+                                OR member.status NOT IN ('exited','launch_failed')
+                                OR member.id IN (SELECT session_id FROM recovery_records WHERE state='attention_required')
+                            )
+                        )
+                    )
+                 ) ORDER BY s.created_at,s.id",
             )?;
-            let rows = statement.query_map(params![setup_id],|row|Ok(serde_json::json!({
+            let rows = statement.query_map(params![setup_id, attempts],|row|Ok(serde_json::json!({
                 "id":row.get::<_,String>(0)?,"attempt_id":row.get::<_,String>(1)?,
                 "role":row.get::<_,String>(2)?,"provider":row.get::<_,String>(3)?,
                 "generation":row.get::<_,i64>(4)?,"lane_id":row.get::<_,String>(5)?,
@@ -15119,15 +15490,6 @@ fn setup_state_rows(connection: &Connection) -> Result<Vec<serde_json::Value>> {
                 "action":"none","reason":"This preparation has ended."
             });
         }
-        let mut runtime_admissions = runtime_admission_rows(connection, &project_id)?;
-        if state == "activated" {
-            effort::mark_project_reuse(
-                connection,
-                &project_id,
-                &setup_id,
-                &mut runtime_admissions,
-            )?;
-        }
         let recoveries = setup_recovery_rows(connection, &setup_id)?;
         let destination_preview:Option<serde_json::Value>=proposal_hash.as_deref().and_then(|hash|{
             connection.query_row(
@@ -15139,16 +15501,30 @@ fn setup_state_rows(connection: &Connection) -> Result<Vec<serde_json::Value>> {
                 params![setup_id,hash],|row|row.get::<_,String>(0)
             ).optional().ok().flatten().and_then(|value|serde_json::from_str(&value).ok())
         });
-        let agents_file = setup_agents_file_preview(Path::new(&repository_path));
+        let agents_file = if poll {
+            serde_json::Value::Null
+        } else {
+            setup_agents_file_preview(Path::new(&repository_path))
+        };
         let proposal = serde_json::from_str::<serde_json::Value>(&proposal_json)
             .unwrap_or(serde_json::Value::Null);
         let destination_preview_missing = final_source_set_hash.is_none()
             && approved_preimages_hash.is_some()
             && destination_preview.is_none();
-        let final_files=json_query_params(connection,
-            "SELECT json_object('relative_path',relative_path,'source_sha256',source_hash,'preimage_sha256',preimage_hash,
-             'content',CAST(source_bytes AS TEXT),'preimage_content',CASE WHEN preimage_bytes IS NULL THEN NULL ELSE CAST(preimage_bytes AS TEXT) END)
-             FROM trip_frozen_install_files WHERE setup_operation_id=?1 ORDER BY relative_path",setup_id.as_str())?;
+        let final_files = if poll {
+            Vec::new()
+        } else {
+            json_query_params(connection,
+                "SELECT json_object('relative_path',relative_path,'source_sha256',source_hash,'preimage_sha256',preimage_hash,
+                    'content',CAST(source_bytes AS TEXT),'preimage_content',CASE WHEN preimage_bytes IS NULL THEN NULL ELSE CAST(preimage_bytes AS TEXT) END)
+                 FROM trip_frozen_install_files WHERE setup_operation_id=?1 ORDER BY relative_path",setup_id.as_str())?
+        };
+        let has_files = if poll {
+            connection.query_row("SELECT EXISTS(SELECT 1 FROM trip_frozen_install_files WHERE setup_operation_id=?1)",
+                [&setup_id], |r| r.get::<_,bool>(0))?
+        } else {
+            !final_files.is_empty()
+        };
         result.push(serde_json::json!({
             "setup_operation_id":setup_id,"project_id":project_id,
             "fixture_project_id":fixture_project_id,"validation_task_id":validation_task_id,
@@ -15163,7 +15539,7 @@ fn setup_state_rows(connection: &Connection) -> Result<Vec<serde_json::Value>> {
             "destination_preview_error":if destination_preview_missing{Some("The exact persisted destination preview is unavailable; save the draft again before approval")}else{None},
             "final_source_set_hash":final_source_set_hash.clone(),"approved_source_set_hash":approved_source_set_hash,
             "finalized_at":finalized_at,"supersedes_setup_operation_id":supersedes_setup_operation_id,"final_files":final_files,
-            "installation_source_binding_complete":final_source_set_hash.is_some() && !final_files.is_empty(),
+            "installation_source_binding_complete":final_source_set_hash.is_some() && has_files,
             "installation_source_binding_reason":if final_source_set_hash.is_some(){"Exact post-preflight bytes and destination preimages are frozen"}else{"Finalize the post-preflight installation bytes before approval"},
             "selected_profiles":profiles,"probe_receipts":probe_receipts,"sessions":setup_sessions,
             "agents_file":agents_file,"probe_authorized_at":probe_authorized_at,
@@ -15366,26 +15742,337 @@ fn setup_recovery_rows(
     Ok(rows)
 }
 
-fn runtime_admission_rows(
+// Keep the last attempt and last published proof per role, plus exact
+// carried evidence and every live session, even after a partial retry.
+fn current_runtime_ids(db: &Connection, project: &str) -> Result<Vec<String>> {
+    let mut query = db.prepare(
+        "WITH ranked AS (
+            SELECT p.admission_id,p.role,p.state,p.capability_id,p.capability_key,p.project_config_revision_id,
+                   p.session_id,p.attempt_id,
+                   row_number() OVER (PARTITION BY a.task_id,p.role ORDER BY a.rowid DESC) AS latest,
+                   row_number() OVER (PARTITION BY a.task_id,p.role,p.state ORDER BY a.rowid DESC) AS by_state
+            FROM trip_runtime_admissions a JOIN trip_runtime_probes p ON p.admission_id=a.id
+            WHERE a.project_id=?1),
+         visible AS (
+         SELECT DISTINCT p.admission_id FROM ranked p
+         WHERE latest=1 OR (by_state=1 AND p.state IN ('published','failed','stale'))
+           OR p.state IN ('running','awaiting_resume','evidence_recorded')
+           OR EXISTS(SELECT 1 FROM recovery_records r WHERE r.attempt_id=p.attempt_id AND r.state='attention_required')
+           OR EXISTS(SELECT 1 FROM sessions s WHERE s.id=p.session_id AND s.status NOT IN ('exited','launch_failed'))
+           OR EXISTS(SELECT 1 FROM trip_project_state ps JOIN trip_config_revisions c ON c.id=ps.active_config_revision_id
+             JOIN json_each(c.preflight_json) proof
+             WHERE ps.project_id=?1 AND c.project_id=?1 AND p.state='published'
+               AND CASE WHEN proof.type='object' THEN
+                 json_extract(proof.value,'$.role')=p.role
+                 AND json_extract(proof.value,'$.qualification_source.revision')=p.project_config_revision_id
+                 AND json_extract(proof.value,'$.qualification_source.capability_id')=p.capability_id
+                 AND json_extract(proof.value,'$.qualification_source.capability_key')=p.capability_key
+               ELSE 0 END)),
+         corrections AS (
+            SELECT newer.id, row_number() OVER (
+                PARTITION BY failed.admission_id,failed.role,n.state ORDER BY newer.rowid DESC
+            ) AS position
+            FROM visible v JOIN trip_runtime_probes failed ON failed.admission_id=v.admission_id
+            JOIN trip_runtime_admissions old ON old.id=failed.admission_id
+            JOIN trip_runtime_admissions newer ON newer.project_id=old.project_id
+                AND newer.task_id IS old.task_id AND newer.rowid>old.rowid
+            JOIN trip_runtime_probes n ON n.admission_id=newer.id AND n.role=failed.role
+                AND n.settings_revision IS failed.settings_revision AND n.profile_hash=failed.profile_hash
+                AND n.project_config_revision_id=failed.project_config_revision_id
+                AND n.project_configuration_hash=failed.project_configuration_hash
+                AND n.adapter_name=failed.adapter_name AND n.adapter_hash=failed.adapter_hash
+                AND n.capability_key=failed.capability_key
+            WHERE failed.state IN ('failed','stale') AND n.state IN ('published','failed','stale')
+              AND (julianday(newer.created_at)>julianday(old.created_at)
+                   OR (julianday(newer.created_at)=julianday(old.created_at) AND newer.created_at>old.created_at))
+              AND NOT EXISTS(SELECT fullkey,type,atom FROM json_tree(n.profile_json)
+                EXCEPT SELECT fullkey,type,atom FROM json_tree(failed.profile_json))
+              AND NOT EXISTS(SELECT fullkey,type,atom FROM json_tree(failed.profile_json)
+                EXCEPT SELECT fullkey,type,atom FROM json_tree(n.profile_json))
+              AND (json_extract(failed.capability_identity_json,'$.executable_version') IS NULL
+                OR json_extract(n.capability_identity_json,'$.executable_version')=
+                   json_extract(failed.capability_identity_json,'$.executable_version'))
+              AND (n.state!='published' OR (n.capability_id IS NOT NULL
+                   AND julianday(n.published_at)>=julianday(newer.created_at)
+                   AND EXISTS(SELECT 1 FROM capabilities c WHERE c.id=n.capability_id
+                       AND c.config_hash=n.capability_key AND c.status='supported'
+                       AND c.mode='interactive_pty' AND c.role=n.role
+                       AND c.provider=json_extract(n.profile_json,'$.provider')
+                       AND (json_extract(n.capability_identity_json,'$.executable_version') IS NULL
+                         OR c.executable_version=json_extract(n.capability_identity_json,'$.executable_version')))))
+         )
+         SELECT admission_id FROM visible
+         UNION SELECT id FROM corrections WHERE position=1
+         UNION SELECT a.id FROM trip_runtime_admissions a
+         WHERE a.project_id=?1 AND a.state IN ('failed','stale')
+           AND NOT EXISTS(SELECT 1 FROM trip_runtime_probes p WHERE p.admission_id=a.id)
+           AND NOT EXISTS(SELECT 1 FROM trip_runtime_admissions newer
+               WHERE newer.project_id=a.project_id AND newer.task_id IS a.task_id AND newer.rowid>a.rowid)")?;
+    let ids = query
+        .query_map([project], |r| r.get(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(ids)
+}
+
+// Return one bit per distinct current comparison. SQLite scans the stored
+// arrays, including legacy singular evidence, without exporting their history.
+// Origin checks additionally bind the first profile for the role and its
+// complete capability identity (which older records encode as a JSON string).
+pub(crate) fn matching_runtime_scopes(
+    db: &Connection,
+    needs: &[serde_json::Value],
+) -> Result<std::collections::HashSet<usize>> {
+    let mut statement = db.prepare(
+        "WITH requested AS (
+           SELECT key AS idx,value AS need FROM json_each(?1)
+         )
+         SELECT idx FROM requested JOIN capabilities c
+           ON c.id=json_extract(need,'$.id') AND c.config_hash=json_extract(need,'$.profile.capability_key')
+         WHERE c.status='supported' AND c.mode='interactive_pty' AND EXISTS(
+           SELECT 1 FROM json_each(json_insert(
+             CASE WHEN json_type(c.proof_json,'$.runtime_scopes')='array'
+                  THEN json_extract(c.proof_json,'$.runtime_scopes') ELSE '[]' END,
+             '$[#]',json_extract(c.proof_json,'$.runtime_scope'))) scope
+           JOIN json_each(CASE WHEN scope.type='object' THEN scope.value END,'$.profiles') p
+           WHERE scope.type='object' AND p.type='object'
+             AND json_type(scope.value,'$.profiles')='array'
+             AND json_extract(scope.value,'$.project_id')=json_extract(need,'$.project_id')
+             AND json_type(scope.value,'$.task_id')=json_type(need,'$.task_id')
+             AND json_extract(scope.value,'$.task_id') IS json_extract(need,'$.task_id')
+             AND json_extract(p.value,'$.role')=json_extract(need,'$.profile.role')
+             AND json_type(p.value,'$.settings_revision')=json_type(need,'$.profile.settings_revision')
+             AND json_extract(p.value,'$.settings_revision') IS json_extract(need,'$.profile.settings_revision')
+             AND json_extract(p.value,'$.profile_hash')=json_extract(need,'$.profile.profile_hash')
+             AND json_extract(p.value,'$.project_config_revision_id')=json_extract(need,'$.profile.project_config_revision_id')
+             AND json_extract(p.value,'$.project_configuration_hash')=json_extract(need,'$.profile.project_configuration_hash')
+             AND json_extract(p.value,'$.adapter')=json_extract(need,'$.profile.adapter')
+             AND json_extract(p.value,'$.adapter_hash')=json_extract(need,'$.profile.adapter_hash')
+             AND json_extract(p.value,'$.capability_key')=c.config_hash
+             AND (json_type(need,'$.origin') IS NULL OR (
+               json_extract(scope.value,'$.setup_operation_id')=json_extract(need,'$.origin.setup')
+               AND json_extract(scope.value,'$.fixture_project_id')=json_extract(need,'$.origin.fixture')
+               AND json_extract(scope.value,'$.fixture_repository_identity')=json_extract(need,'$.origin.repository')
+               AND json_extract(scope.value,'$.fixture_root_hash')=json_extract(need,'$.root_hash')
+               AND json_extract(p.value,'$.source')='project_default'
+               AND p.key=(SELECT first.key FROM json_each(scope.value,'$.profiles') first
+                    WHERE first.type='object' AND json_extract(first.value,'$.role')=json_extract(p.value,'$.role')
+                    ORDER BY first.key LIMIT 1)
+               AND CASE WHEN json_valid(json_extract(p.value,'$.capability_identity')) THEN
+                 NOT EXISTS(SELECT fullkey,type,atom FROM json_tree(json_extract(p.value,'$.capability_identity'))
+                   EXCEPT SELECT fullkey,type,atom FROM json_tree(json_extract(need,'$.identity')))
+                 AND NOT EXISTS(SELECT fullkey,type,atom FROM json_tree(json_extract(need,'$.identity'))
+                   EXCEPT SELECT fullkey,type,atom FROM json_tree(json_extract(p.value,'$.capability_identity')))
+               ELSE 0 END
+             ))
+         )",
+    )?;
+    let matches = statement
+        .query_map([serde_json::to_string(needs)?], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(matches)
+}
+
+pub(crate) fn runtime_profile_fields(probe: &serde_json::Value) -> serde_json::Value {
+    let mut profile = serde_json::Map::new();
+    for field in [
+        "role",
+        "settings_revision",
+        "profile_hash",
+        "project_config_revision_id",
+        "project_configuration_hash",
+        "adapter",
+        "adapter_hash",
+        "capability_key",
+    ] {
+        if let Some(value) = probe.get(field) {
+            profile.insert(field.into(), value.clone());
+        }
+    }
+    profile.into()
+}
+
+// A display hint can only refer to the exact, immutable published project scope.
+// Legacy probes may carry the original setup in the proof without an attempt.
+fn published_project_origin(
+    project: &str,
+    probe: &serde_json::Value,
+    identity: &serde_json::Value,
+    source: &str,
+) -> Option<String> {
+    let binding: serde_json::Value = serde_json::from_str(source).ok()?;
+    let proof = &binding["proof"];
+    let setup = binding["setup"].as_str()?;
+    let root_hash = sha256(binding["root"].as_str()?.as_bytes());
+    let expected = RuntimeScopeExpectation {
+        project_id: project,
+        task_id: None,
+        role: probe["role"].as_str()?.parse().ok()?,
+        settings_revision: None,
+        source: "project_default",
+        profile_hash: probe["profile_hash"].as_str()?,
+        project_config_revision_id: probe["project_config_revision_id"].as_str()?,
+        project_configuration_hash: probe["project_configuration_hash"].as_str()?,
+        adapter_name: probe["adapter"].as_str()?,
+        adapter_hash: probe["adapter_hash"].as_str()?,
+        capability_key: probe["capability_key"].as_str()?,
+        capability_identity: identity,
+        setup_operation_id: setup,
+        fixture_project_id: binding["fixture"].as_str()?,
+        fixture_repository_identity: binding["repository"].as_str()?,
+        fixture_root_hash: &root_hash,
+    };
+    let matched = runtime_scope_matches(&proof["runtime_scope"], &expected)
+        || proof["runtime_scopes"]
+            .as_array()
+            .is_some_and(|scopes| effort::find_scope(scopes, &expected).is_some());
+    matched.then(|| setup.to_owned())
+}
+
+pub(crate) fn runtime_admission_rows(
     connection: &Connection,
     project_id: &str,
+    ids: Option<&[String]>,
 ) -> Result<Vec<serde_json::Value>> {
-    let mut statement=connection.prepare("SELECT id,task_id,scope_hash,state,fresh_call_count,authorized_at,failure_reason,created_at,updated_at FROM trip_runtime_admissions WHERE project_id=?1 ORDER BY created_at DESC")?;
+    let mut statement=connection.prepare("SELECT id,task_id,scope_hash,state,fresh_call_count,authorized_at,failure_reason,created_at,updated_at,
+        EXISTS(SELECT 1 FROM trip_runtime_admissions newer JOIN trip_runtime_probes n ON n.admission_id=newer.id
+               JOIN trip_runtime_probes old ON old.admission_id=a.id AND old.role=n.role
+               WHERE newer.project_id=a.project_id AND newer.task_id IS a.task_id AND newer.rowid>a.rowid)
+        FROM trip_runtime_admissions a WHERE project_id=?1
+          AND (?2 IS NULL OR id IN (SELECT value FROM json_each(?2))) ORDER BY created_at DESC,id DESC")?;
     let admissions = statement
-        .query_map(params![project_id], |row| {
+        .query_map(
+            params![project_id, ids.map(serde_json::to_string).transpose()?],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, i64>(4)?,
+                    row.get::<_, Option<String>>(5)?,
+                    row.get::<_, Option<String>>(6)?,
+                    row.get::<_, String>(7)?,
+                    row.get::<_, String>(8)?,
+                    row.get::<_, bool>(9)?,
+                ))
+            },
+        )?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let batch = serde_json::to_string(&admissions.iter().map(|a| &a.0).collect::<Vec<_>>())?;
+    let mut probes = connection.prepare(
+        "SELECT p.role,p.settings_revision,p.profile_json,p.profile_hash,p.project_config_revision_id,p.project_configuration_hash,
+                p.adapter_name,p.adapter_hash,p.capability_key,p.nonce,p.state,p.session_id,p.capability_id,p.failure_reason,
+                p.published_at,p.attempt_id,p.workspace_path,s.status,s.readiness_state,s.hook_trust_state,
+                s.native_session_id IS NOT NULL,
+                COALESCE((SELECT json_extract(rr.metadata_json,'$.validation_observation.failure_category')
+                          FROM role_results rr WHERE rr.session_id=p.session_id AND rr.outcome='capability_observed'
+                          ORDER BY rr.created_at DESC LIMIT 1),
+                         CASE WHEN p.failure_reason IN ('os_denial','provider_denial','shell_construction','model_refusal','observation_unavailable','unexpected_result','authentication_missing') THEN p.failure_reason END),
+                (SELECT json_object(
+                    'id',r.id,'task_workspace_id',r.task_workspace_id,
+                    'workspace_id',r.workspace_id,'surface_id',r.surface_id,
+                    'binding_revision',r.binding_revision,'surface_state',r.surface_state,
+                    'attachment_state',r.attachment_state,
+                    'desired_input_state',r.desired_input_state,
+                    'actual_input_state',r.actual_input_state,
+                    'control_revision',r.control_revision,
+                    'applied_revision',r.applied_revision,
+                    'last_error',r.last_error,'updated_at',r.updated_at
+                 ) FROM cmux_session_surfaces r
+                 WHERE r.session_id=s.id AND r.role_generation_id=s.role_generation_id
+                   AND r.transcript_epoch=s.transcript_epoch
+                   AND r.process_identity_json=s.process_identity_json
+                 ORDER BY CASE
+                    WHEN r.surface_state IN ('opening','open','unknown')
+                     AND r.attachment_state IN ('pending','live') THEN 0
+                    ELSE 1
+                 END,r.created_at DESC,r.binding_revision DESC LIMIT 1),
+                p.capability_identity_json,p.admission_id,original.setup_operation_id,
+                (SELECT json_object('proof',json(CASE WHEN ?3 THEN NULL ELSE proof.proof_json END),'setup',origin.id,
+                                    'fixture',fixture.id,'repository',fixture.repository_identity,
+                                    'root',fixture.repository_path)
+                   FROM capabilities proof
+                   JOIN trip_project_state ps ON ps.project_id=?2
+                   JOIN trip_setup_operations selected ON selected.id=ps.setup_operation_id AND selected.project_id=?2
+                   JOIN trip_setup_operations serving ON serving.project_id=?2 AND serving.id=CASE
+                     WHEN selected.state='activated' THEN selected.id ELSE selected.supersedes_setup_operation_id END
+                   JOIN projects fixture ON fixture.id=serving.fixture_project_id
+                   JOIN trip_setup_operations origin ON origin.project_id=?2
+                     AND origin.id=CASE WHEN p.attempt_id IS NULL
+                       THEN json_extract(proof.proof_json,'$.runtime_scope.setup_operation_id')
+                       ELSE original.setup_operation_id END
+                   JOIN trip_config_revisions cfg ON cfg.id=p.project_config_revision_id AND cfg.project_id=?2
+                   WHERE p.state='published' AND p.settings_revision IS NULL
+                     AND proof.id=p.capability_id AND proof.config_hash=p.capability_key
+                     AND proof.provider=json_extract(p.profile_json,'$.provider') AND proof.role=p.role
+                     AND proof.status='supported' AND proof.mode='interactive_pty' AND proof.proof_json!='{}'
+                     AND cfg.configuration_hash=p.project_configuration_hash
+                     AND fixture.id=p.fixture_project_id AND fixture.repository_identity=p.fixture_repository_identity
+                     AND fixture.repository_path=p.fixture_root)
+         FROM trip_runtime_probes p LEFT JOIN sessions s ON s.id=p.session_id
+         LEFT JOIN attempts original ON original.id=p.attempt_id
+         WHERE p.admission_id IN (SELECT value FROM json_each(?1)) ORDER BY p.admission_id,p.role"
+    )?;
+    let probes = probes
+        .query_map(params![batch, project_id, ids.is_some()], |row| {
             Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, Option<String>>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, String>(3)?,
-                row.get::<_, i64>(4)?,
-                row.get::<_, Option<String>>(5)?,
-                row.get::<_, Option<String>>(6)?,
-                row.get::<_, String>(7)?,
-                row.get::<_, String>(8)?,
+            serde_json::json!({"role":row.get::<_,String>(0)?,"settings_revision":row.get::<_,Option<i64>>(1)?,"profile":serde_json::from_str::<serde_json::Value>(&row.get::<_,String>(2)?).unwrap_or_default(),"profile_hash":row.get::<_,String>(3)?,"project_config_revision_id":row.get::<_,String>(4)?,"project_configuration_hash":row.get::<_,String>(5)?,"adapter":row.get::<_,String>(6)?,"adapter_hash":row.get::<_,String>(7)?,"capability_key":row.get::<_,String>(8)?,"nonce":row.get::<_,String>(9)?,"state":row.get::<_,String>(10)?,"session_id":row.get::<_,Option<String>>(11)?,"capability_id":row.get::<_,Option<String>>(12)?,"failure_reason":row.get::<_,Option<String>>(13)?,"published_at":row.get::<_,Option<String>>(14)?,"attempt_id":row.get::<_,Option<String>>(15)?,"workspace_path":row.get::<_,Option<String>>(16)?,"session_status":row.get::<_,Option<String>>(17)?,"readiness":row.get::<_,Option<String>>(18)?,"hook_trust":row.get::<_,Option<String>>(19)?,"has_native_session":row.get::<_,Option<bool>>(20)?.unwrap_or(false),"failure_category":row.get::<_,Option<String>>(21)?,"cmux_surface":row.get::<_,Option<String>>(22)?.and_then(|value|serde_json::from_str::<serde_json::Value>(&value).ok())}),
+                row.get::<_, String>(23)?, row.get::<_, String>(24)?,
+                row.get::<_, Option<String>>(25)?, row.get::<_, Option<String>>(26)?,
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut by_admission = std::collections::HashMap::<String, Vec<serde_json::Value>>::new();
+    let mut needs = Vec::new();
+    let mut origins = std::collections::HashMap::new();
+    let mut distinct = std::collections::HashMap::new();
+    if ids.is_some() {
+        for (index, (probe, identity, _, _, source)) in probes.iter().enumerate() {
+            let Some(source) = source else { continue };
+            let origin: serde_json::Value = serde_json::from_str(source)?;
+            let Some(root) = origin["root"].as_str() else {
+                continue;
+            };
+            let need = serde_json::json!({
+                "id":probe["capability_id"],"project_id":project_id,"task_id":null,
+                "profile":runtime_profile_fields(probe),"origin":origin,"root_hash":sha256(root.as_bytes()),
+                "identity":serde_json::from_str::<serde_json::Value>(identity)?,
+            });
+            let key = *distinct.entry(need.to_string()).or_insert_with(|| {
+                needs.push(need);
+                needs.len() - 1
+            });
+            origins.insert(index, key);
+        }
+    }
+    let matched = if needs.is_empty() {
+        Default::default()
+    } else {
+        matching_runtime_scopes(connection, &needs)?
+    };
+    for (index, (mut probe, identity, admission, setup, source)) in probes.into_iter().enumerate() {
+        let identity: serde_json::Value = serde_json::from_str(&identity)?;
+        let verified = if ids.is_some() {
+            origins
+                .get(&index)
+                .filter(|key| matched.contains(*key))
+                .and_then(|key| needs[*key]["origin"]["setup"].as_str())
+                .map(str::to_owned)
+        } else {
+            source.as_deref().and_then(|evidence| {
+                published_project_origin(project_id, &probe, &identity, evidence)
+            })
+        };
+        probe["verified_origin"] = verified.is_some().into();
+        probe["setup_operation_id"] = serde_json::json!(verified.or(setup));
+        if let Some(version) = identity["executable_version"].as_str() {
+            probe["executable_version"] = version.into();
+        }
+        if let Some(contract) = identity.pointer("/security_policy/qualification_contract") {
+            probe["qualification_contract"] = contract.clone();
+        }
+        by_admission.entry(admission).or_default().push(probe);
+    }
     let mut result = Vec::with_capacity(admissions.len());
     for (
         id,
@@ -15397,63 +16084,39 @@ fn runtime_admission_rows(
         failure_reason,
         created_at,
         updated_at,
+        superseded,
     ) in admissions
     {
-        let mut probes=connection.prepare(
-            "SELECT p.role,p.settings_revision,p.profile_json,p.profile_hash,p.project_config_revision_id,p.project_configuration_hash,
-                    p.adapter_name,p.adapter_hash,p.capability_key,p.nonce,p.state,p.session_id,p.capability_id,p.failure_reason,
-                    p.published_at,p.attempt_id,p.workspace_path,s.status,s.readiness_state,s.hook_trust_state,
-                    s.native_session_id IS NOT NULL,
-                    COALESCE((SELECT json_extract(rr.metadata_json,'$.validation_observation.failure_category')
-                              FROM role_results rr WHERE rr.session_id=p.session_id AND rr.outcome='capability_observed'
-                              ORDER BY rr.created_at DESC LIMIT 1),
-                             CASE WHEN p.failure_reason IN ('os_denial','provider_denial','shell_construction','model_refusal','observation_unavailable','unexpected_result','authentication_missing') THEN p.failure_reason END),
-                    (SELECT json_object(
-                        'id',r.id,'task_workspace_id',r.task_workspace_id,
-                        'workspace_id',r.workspace_id,'surface_id',r.surface_id,
-                        'binding_revision',r.binding_revision,'surface_state',r.surface_state,
-                        'attachment_state',r.attachment_state,
-                        'desired_input_state',r.desired_input_state,
-                        'actual_input_state',r.actual_input_state,
-                        'control_revision',r.control_revision,
-                        'applied_revision',r.applied_revision,
-                        'last_error',r.last_error,'updated_at',r.updated_at
-                     ) FROM cmux_session_surfaces r
-                     WHERE r.session_id=s.id AND r.role_generation_id=s.role_generation_id
-                       AND r.transcript_epoch=s.transcript_epoch
-                       AND r.process_identity_json=s.process_identity_json
-                     ORDER BY CASE
-                        WHEN r.surface_state IN ('opening','open','unknown')
-                         AND r.attachment_state IN ('pending','live') THEN 0
-                        ELSE 1
-                     END,r.created_at DESC,r.binding_revision DESC LIMIT 1),
-                    p.capability_identity_json
-             FROM trip_runtime_probes p LEFT JOIN sessions s ON s.id=p.session_id
-             WHERE p.admission_id=?1 ORDER BY p.role"
-        )?;
-        let probes = probes
-            .query_map(params![id], |row| {
-                Ok((
-                serde_json::json!({"role":row.get::<_,String>(0)?,"settings_revision":row.get::<_,Option<i64>>(1)?,"profile":serde_json::from_str::<serde_json::Value>(&row.get::<_,String>(2)?).unwrap_or_default(),"profile_hash":row.get::<_,String>(3)?,"project_config_revision_id":row.get::<_,String>(4)?,"project_configuration_hash":row.get::<_,String>(5)?,"adapter":row.get::<_,String>(6)?,"adapter_hash":row.get::<_,String>(7)?,"capability_key":row.get::<_,String>(8)?,"nonce":row.get::<_,String>(9)?,"state":row.get::<_,String>(10)?,"session_id":row.get::<_,Option<String>>(11)?,"capability_id":row.get::<_,Option<String>>(12)?,"failure_reason":row.get::<_,Option<String>>(13)?,"published_at":row.get::<_,Option<String>>(14)?,"attempt_id":row.get::<_,Option<String>>(15)?,"workspace_path":row.get::<_,Option<String>>(16)?,"session_status":row.get::<_,Option<String>>(17)?,"readiness":row.get::<_,Option<String>>(18)?,"hook_trust":row.get::<_,Option<String>>(19)?,"has_native_session":row.get::<_,Option<bool>>(20)?.unwrap_or(false),"failure_category":row.get::<_,Option<String>>(21)?,"cmux_surface":row.get::<_,Option<String>>(22)?.and_then(|value|serde_json::from_str::<serde_json::Value>(&value).ok())}),
-                    row.get::<_, String>(23)?,
-                ))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        let probes = probes
-            .into_iter()
-            .map(|(mut probe, identity)| -> Result<_> {
-                let identity: serde_json::Value = serde_json::from_str(&identity)?;
-                if let Some(version) = identity["executable_version"].as_str() {
-                    probe["executable_version"] = version.into();
-                }
-                if let Some(contract) = identity.pointer("/security_policy/qualification_contract")
-                {
-                    probe["qualification_contract"] = contract.clone();
-                }
-                Ok(probe)
-            })
-            .collect::<Result<Vec<_>>>()?;
-        result.push(serde_json::json!({"id":id,"project_id":project_id,"task_id":task_id,"scope_hash":scope_hash,"state":state,"fresh_call_count":fresh_call_count,"authorized_at":authorized_at,"failure_reason":failure_reason,"probes":probes,"created_at":created_at,"updated_at":updated_at}));
+        let probes = by_admission.remove(&id).unwrap_or_default();
+        let count = |states: &[&str]| {
+            probes
+                .iter()
+                .filter(|p| states.contains(&p["state"].as_str().unwrap_or_default()))
+                .count()
+        };
+        let failed = count(&["failed", "stale"]);
+        let passed = count(&["current", "published"]);
+        let running = count(&["running", "awaiting_resume"]);
+        let unused = if failed > 0 || superseded {
+            count(&["authorized", "pending_approval"])
+        } else {
+            0
+        };
+        let display = if running > 0 {
+            "running"
+        } else if failed > 0 {
+            "failed"
+        } else {
+            state.as_str()
+        };
+        let reason = probes
+            .iter()
+            .find(|p| matches!(p["state"].as_str(), Some("failed" | "stale")))
+            .and_then(|p| p["failure_reason"].as_str())
+            .or(failure_reason.as_deref());
+        let summary = serde_json::json!({"state":display,"passed":passed,"failed":failed,"unused":unused,
+            "running":running,"superseded":superseded,"reason":reason});
+        result.push(serde_json::json!({"summary":summary,"id":id,"project_id":project_id,"task_id":task_id,"scope_hash":scope_hash,"state":state,"fresh_call_count":fresh_call_count,"authorized_at":authorized_at,"failure_reason":failure_reason,"probes":probes,"created_at":created_at,"updated_at":updated_at}));
     }
     Ok(result)
 }
@@ -15512,10 +16175,7 @@ fn task_verification_rows(connection: &Connection) -> Result<Vec<serde_json::Val
             "SELECT s.attempt_id,s.revision,s.check_id,s.required,a.candidate_hash,
                     c.command_kind,c.executable,c.arguments_json,c.shell_command,c.cwd,
                     a.phase,a.status,t.lifecycle,t.archived_at,c.enabled,
-                    a.id=(SELECT current.id FROM attempts current WHERE current.task_id=a.task_id ORDER BY current.created_at DESC LIMIT 1),
-                    EXISTS(SELECT 1 FROM check_runs cr WHERE cr.attempt_id=a.id AND cr.candidate_hash=a.candidate_hash
-                      AND cr.check_id=s.check_id AND cr.selected_check_revision=s.revision AND cr.status='finished'
-                      AND cr.exit_code=0 AND cr.freshness_state='current')
+                    a.id=(SELECT current.id FROM attempts current WHERE current.task_id=a.task_id ORDER BY current.created_at DESC LIMIT 1)
              FROM trip_selected_checks s JOIN attempts a ON a.id=s.attempt_id
              JOIN tasks t ON t.id=a.task_id
              JOIN trip_verification_checks c ON c.id=s.check_id
@@ -15540,12 +16200,14 @@ fn task_verification_rows(connection: &Connection) -> Result<Vec<serde_json::Val
                     row.get::<_, Option<String>>(13)?,
                     row.get::<_, bool>(14)?,
                     row.get::<_, bool>(15)?,
-                    row.get::<_, bool>(16)?,
                 ))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         rows
     };
+    // Every passing selection in the same snapshot shares the attempt's
+    // blockers. The permission wait, if any, belongs to an outstanding check.
+    let mut rerun_windows = HashMap::new();
     let mut result = Vec::with_capacity(selections.len());
     for (
         attempt_id,
@@ -15564,7 +16226,6 @@ fn task_verification_rows(connection: &Connection) -> Result<Vec<serde_json::Val
         archived_at,
         enabled,
         current_attempt,
-        current_success,
     ) in selections
     {
         let exact_command_hash = json_hash(
@@ -15577,13 +16238,14 @@ fn task_verification_rows(connection: &Connection) -> Result<Vec<serde_json::Val
             "family_unavailable_reason":null,"matching_rule":null,
             "action_state":"inactive","inactive_reason":null
         });
+        let mut waiting_for_files = false;
         if let Some(scope_hash) = scope_hash.as_deref() {
             let latest: Option<(String, String, Option<String>)> = connection
                 .query_row(
                     "SELECT decision,lifetime,consumed_at FROM trip_check_authorizations
                  WHERE attempt_id=?1 AND check_id=?2 AND selected_revision=?3
                    AND exact_command_hash=?4 AND scope_hash=?5
-                 ORDER BY created_at DESC,rowid DESC LIMIT 1",
+                 ORDER BY rowid DESC LIMIT 1",
                     params![
                         attempt_id,
                         check_id,
@@ -15623,13 +16285,7 @@ fn task_verification_rows(connection: &Connection) -> Result<Vec<serde_json::Val
                     authorization["family_compatible"] =
                         serde_json::json!(compatible_rule.is_some());
                     if !denied {
-                        if let Some((rule_id, rule_revision)) =
-                            crate::permissions::matching_service_check_rule(
-                                connection,
-                                &attempt_id,
-                                &family,
-                            )?
-                        {
+                        if let Some((rule_id, rule_revision)) = compatible_rule {
                             let display:String=connection.query_row(
                                 "SELECT display_family FROM trip_check_permission_rules WHERE id=?1",
                                 params![rule_id],|row|row.get(0))?;
@@ -15652,6 +16308,22 @@ fn task_verification_rows(connection: &Connection) -> Result<Vec<serde_json::Val
                 && enabled
                 && phase == "checks"
                 && crate::workflow::task_access::authorized_in(connection, &attempt_id)?;
+            // A file wait suspends launch authority. Keep the saved task
+            // grant out of the permission queue until release revalidates it.
+            if latest.is_none() && attempt_status == "needs_input" && phase == "checks" {
+                waiting_for_files = connection.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM task_access_grants g JOIN attempts a ON a.id=g.attempt_id
+                     JOIN audit_events e ON e.entity_id=a.id
+                     WHERE a.id=?1 AND g.state='active' AND e.created_at>=a.updated_at
+                       AND e.rowid=(SELECT max(rowid) FROM audit_events WHERE entity_id=a.id
+                         AND entity_kind='attempt' AND event_code='attempt.attention.changed')
+                       AND json_extract(e.detail_json,'$.reason')='check_files_unavailable'
+                       AND json_extract(e.detail_json,'$.check_id')=?2
+                       AND json_extract(e.detail_json,'$.revision')=a.selected_checks_revision
+                       AND json_extract(e.detail_json,'$.candidate')=a.candidate_hash)",
+                    params![attempt_id, check_id], |r| r.get(0),
+                )?;
+            }
             authorization["once_available"] = serde_json::json!(once);
             authorization["reusable"] = serde_json::json!(reusable);
             authorization["authorized"] = serde_json::json!(
@@ -15671,17 +16343,34 @@ fn task_verification_rows(connection: &Connection) -> Result<Vec<serde_json::Val
                 "pending"
             });
         }
-        let latest_run:Option<serde_json::Value>=connection.query_row(
-            "SELECT json_object('id',id,'candidate_hash',candidate_hash,'status',status,'launch_state',launch_state,
+        let mut latest_run:Option<serde_json::Value>=connection.query_row(
+            &format!("SELECT json_object('id',id,'candidate_hash',candidate_hash,'status',status,'launch_state',launch_state,
+                    'settled',json(CASE WHEN ({}) THEN 'true' ELSE 'false' END),
+                    'passed',json(CASE WHEN ({}) THEN 'true' ELSE 'false' END),
+                    'never_started',json(CASE WHEN ({}) AND ({}) THEN 'true' ELSE 'false' END),
                     'launch_error',launch_error,'exit_code',exit_code,'inputs_hash',inputs_hash,
                     'acceptance_coverage',json(acceptance_coverage_json),'elapsed_millis',elapsed_millis,
                     'freshness_state',freshness_state,'evidence',json(evidence_json),'created_at',created_at,'finished_at',finished_at)
-             FROM check_runs WHERE attempt_id=?1 AND check_id=?2 AND selected_check_revision=?3
+             FROM check_runs c WHERE attempt_id=?1 AND check_id=?2 AND selected_check_revision=?3
                  AND candidate_hash=?4
-             ORDER BY created_at DESC, rowid DESC LIMIT 1",
+             {}", crate::checks::FINISHED_CHECK, crate::checks::trip_pass_sql(), crate::checks::TERMINAL_REFUSAL,
+                crate::recovery::CHECK_UNSPAWNED, crate::checks::effective_run_order()),
             params![attempt_id,check_id,revision,candidate],|row|row.get::<_,String>(0)
         ).optional()?.and_then(|value|serde_json::from_str(&value).ok());
+        if let Some(run) = latest_run.as_mut() {
+            crate::checks::project_interruption(connection, &attempt_id, run)?;
+        }
+        let current_success = latest_run.as_ref().is_some_and(|run| run["passed"] == true);
+        let waived = phase == "checks"
+            && crate::workflow::progression::waived(
+                connection,
+                &attempt_id,
+                "checks",
+                candidate.as_deref().unwrap_or_default(),
+            )?;
+        authorization["checks_waived"] = waived.into();
         let active = current_attempt
+            && !waived
             && phase == "checks"
             && matches!(
                 attempt_status.as_str(),
@@ -15692,15 +16381,43 @@ fn task_verification_rows(connection: &Connection) -> Result<Vec<serde_json::Val
             && required
             && enabled
             && candidate.is_some();
-        authorization["action_state"] = serde_json::json!(if !active {
-            "inactive"
-        } else if current_success {
-            "current_receipt"
-        } else {
-            "actionable"
-        });
+        let held_failure = !current_success
+            && latest_run.as_ref().is_some_and(|run| {
+                run["status"] == "reconciled_interrupted"
+                    || (run["status"] == "finished"
+                        && (attempt_status == "needs_input"
+                            || (run["exit_code"] == 0 && run["inputs_hash"].is_null())))
+            });
+        authorization["action_state"] =
+            serde_json::json!(if !active || held_failure || waiting_for_files {
+                "inactive"
+            } else if current_success {
+                "current_receipt"
+            } else {
+                "actionable"
+            });
+        if active && current_success {
+            let window = match rerun_windows.get(&attempt_id) {
+                Some(window) => *window,
+                None => {
+                    let window = crate::checks::rerun_window(
+                        connection,
+                        &attempt_id,
+                        candidate.as_deref().unwrap_or_default(),
+                        &check_id,
+                    )?;
+                    rerun_windows.insert(attempt_id.clone(), window);
+                    window
+                }
+            };
+            authorization["rerun_available"] = window.is_some().into();
+            authorization["peer_approval_pending"] =
+                matches!(window, Some(crate::checks::RerunWindow::PeerApproval)).into();
+        }
         authorization["coverage_explanation"] = serde_json::json!(if !active {
             "This selection is inactive or its candidate is unavailable. Family compatibility grants no authorization."
+        } else if waiting_for_files {
+            "Restore the reviewed files. AgentPane will recheck Full access before starting."
         } else if authorization["state"] == "denied" {
             "The exact denial takes precedence over any compatible executable-family rule."
         } else if authorization["state"] == "approved_for_task" {
@@ -20075,6 +20792,10 @@ mod read_only_profile_boundary_tests {
     /// One code-review attempt bound to reviewer settings revision 1, with
     /// revision 2 activated afterwards against the same project configuration.
     fn fixture() -> (Store, std::path::PathBuf) {
+        reviewer_fixture("medium")
+    }
+
+    fn reviewer_fixture(next_effort: &str) -> (Store, std::path::PathBuf) {
         let root = std::env::temp_dir().join(format!(
             "agentpane-read-only-profile-{}",
             uuid::Uuid::new_v4()
@@ -20095,7 +20816,11 @@ mod read_only_profile_boundary_tests {
              VALUES('p','ready','fixture','compatible','{}','config',?1,?2,?3,?4,'manifest',?5,?5)",
             params![WORKFLOW_ID, PACKAGE_VERSION, source_hash(), overlay_hash(), NOW],
         ).unwrap();
-        let config = serde_json::json!({"roles":{"code_reviewer":{"profile":"review"}},"profiles":{"review":{"adapter":"codex-cli"}}});
+        let config = serde_json::json!({
+            "roles":{"code_reviewer":{"profile":"review"}},
+            "profiles":{"review":{"adapter":"codex-cli","provider":"codex","model":"gpt-5.6-sol",
+                "effort":"high","authority":"read-only","session":"retained"}}
+        });
         let adapters = serde_json::json!({"adapters":{"codex-cli":{"provider":"codex","kind":"builtin-cli","capabilities":{"read_only":true,"resume":true}}}});
         connection.execute(
             "INSERT INTO trip_config_revisions(id,project_id,revision,state,config_json,adapters_json,preflight_json,verification_json,source_hash,overlay_hash,configuration_hash,created_at,activated_at)
@@ -20124,7 +20849,7 @@ mod read_only_profile_boundary_tests {
             "INSERT INTO review_budgets(id,attempt_id,review_kind,initial_allowance) VALUES('budget','a','code',3)",
             [],
         ).unwrap();
-        for (revision, effort) in [(1, "high"), (2, "medium")] {
+        for (revision, effort) in [(1, "high"), (2, next_effort)] {
             connection.execute(
                 "INSERT INTO role_settings(id,task_id,role,revision,config_json,created_at) VALUES(?1,'t','code_reviewer',?2,?3,?4)",
                 params![format!("setting-{revision}"), revision, role_json(effort), NOW],
@@ -20149,7 +20874,7 @@ mod read_only_profile_boundary_tests {
                 security_policy: serde_json::json!({"qualification_contract":"functional-v2","synthetic_fixture":true}),
                 effective_argv: vec![],
                 environment_contract: vec![],
-                hook_revision: "synthetic".into(),
+                hook_revision: format!("synthetic-{revision}"),
                 capability_status: None,
                 compatibility: None,
             };
@@ -20215,6 +20940,103 @@ mod read_only_profile_boundary_tests {
     {
         exercise_diagnostics_runtime_binding(RoleKind::Manager, false)?;
         exercise_diagnostics_runtime_binding(RoleKind::CodeReviewer, false)
+    }
+
+    #[test]
+    fn interrupted_team_retry_keeps_unused_roles_in_history() -> Result<()> {
+        let (store, root) = fixture();
+        {
+            let db = store.lock()?;
+            db.execute_batch(
+                "INSERT INTO trip_runtime_admissions(id,project_id,scope_hash,state,fresh_call_count,authorized_at,created_at,updated_at)
+                 VALUES('batch','p','scope','authorized',6,'now','now','now');
+                 WITH roles(name,status) AS (VALUES ('manager','published'),('explorer','published'),
+                    ('plan_reviewer','failed'),('implementer','authorized'),('code_reviewer','authorized'),('final_verifier','authorized'))
+                 INSERT INTO trip_runtime_probes(admission_id,role,launch_config_json,profile_json,profile_hash,project_config_revision_id,
+                    project_configuration_hash,adapter_name,adapter_hash,capability_key,capability_identity_json,fixture_project_id,
+                    fixture_repository_identity,fixture_root,nonce,state,failure_reason,created_at,updated_at)
+                 SELECT 'batch',name,'{}','{}','profile','config','configuration','adapter','hash','key','{}','p',
+                    'identity','/fixture',name,status,CASE WHEN status='failed' THEN 'interrupted' END,'now','now' FROM roles;")?;
+            assert!(require_runtime_invitation(&db, "batch", "implementer").is_err());
+            let old = runtime_admission_rows(&db, "p", None)?;
+            assert_eq!(
+                old[0]["summary"],
+                serde_json::json!({"state":"failed","passed":2,"failed":1,"unused":3,
+                "running":0,"superseded":false,"reason":"interrupted"})
+            );
+            assert_eq!(
+                refresh_runtime_admission_state(&db, "batch", NOW)?,
+                "failed"
+            );
+            db.execute_batch(
+                "INSERT INTO trip_runtime_admissions(id,project_id,scope_hash,state,fresh_call_count,authorized_at,created_at,updated_at)
+                 VALUES('retry','p','fresh','authorized',4,'now','then','then');
+                 INSERT INTO trip_runtime_probes(admission_id,role,launch_config_json,profile_json,profile_hash,project_config_revision_id,
+                    project_configuration_hash,adapter_name,adapter_hash,capability_key,capability_identity_json,fixture_project_id,
+                    fixture_repository_identity,fixture_root,nonce,state,created_at,updated_at)
+                 SELECT 'retry',role,'{}',json_object('effort','medium'),'fresh','config','configuration','adapter','hash','key','{}',
+                    'p','identity','/fixture','new-'||role,'authorized','then','then'
+                 FROM trip_runtime_probes WHERE admission_id='batch' AND state!='published';")?;
+            require_runtime_invitation(&db, "retry", "implementer")?;
+            assert!(require_runtime_invitation(&db, "batch", "implementer").is_err());
+            assert_eq!(
+                db.execute(
+                    "UPDATE trip_runtime_probes SET state='published' WHERE admission_id='retry'",
+                    []
+                )?,
+                4
+            );
+            assert_eq!(refresh_runtime_admission_state(&db, "retry", NOW)?, "ready");
+            let history = runtime_admission_rows(&db, "p", None)?;
+            assert_eq!(history.len(), 2);
+            assert_eq!(history[1]["summary"]["superseded"], true);
+            assert_eq!(
+                history[1]["probes"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|p| p["state"] == "authorized")
+                    .count(),
+                3
+            );
+            require_project_ready(&db, "p")?;
+            // No failed probe can explain this refusal. Replacing just one
+            // role invalidates the whole invitation, including the other role.
+            db.execute_batch(
+                "INSERT INTO trip_runtime_admissions(id,project_id,scope_hash,state,fresh_call_count,authorized_at,created_at,updated_at)
+                 VALUES('healthy','p','healthy','authorized',2,'now','now','now'),
+                       ('independent','p','other','authorized',1,'now','now','now');
+                 INSERT INTO trip_runtime_probes(admission_id,role,launch_config_json,profile_json,profile_hash,project_config_revision_id,
+                    project_configuration_hash,adapter_name,adapter_hash,capability_key,capability_identity_json,fixture_project_id,
+                    fixture_repository_identity,fixture_root,nonce,state,created_at,updated_at)
+                 SELECT CASE WHEN role='manager' THEN 'independent' ELSE 'healthy' END,role,'{}','{}','profile',
+                    'config','configuration','adapter','hash','original','{}','p','identity','/fixture',role,'authorized','now','now'
+                 FROM trip_runtime_probes WHERE admission_id='batch' AND role IN ('implementer','explorer','manager');")?;
+            require_runtime_invitation(&db, "healthy", "explorer")?;
+            require_runtime_invitation(&db, "healthy", "implementer")?;
+            db.execute_batch(
+                "INSERT INTO trip_runtime_admissions(id,project_id,scope_hash,state,fresh_call_count,created_at,updated_at)
+                 VALUES('replacement','p','replacement','pending_approval',1,'now','now');
+                 INSERT INTO trip_runtime_probes(admission_id,role,launch_config_json,profile_json,profile_hash,project_config_revision_id,
+                    project_configuration_hash,adapter_name,adapter_hash,capability_key,capability_identity_json,fixture_project_id,
+                    fixture_repository_identity,fixture_root,nonce,state,created_at,updated_at)
+                 SELECT 'replacement',role,'{}','{}','profile','config','configuration','adapter','hash','alternate','{}',
+                    'p','identity','/fixture','replacement','pending_approval','now','now'
+                 FROM trip_runtime_probes WHERE admission_id='healthy' AND role='explorer';")?;
+            assert!(require_runtime_invitation(&db, "healthy", "implementer").is_err());
+            assert!(require_runtime_invitation(&db, "healthy", "explorer").is_err());
+            require_runtime_invitation(&db, "independent", "manager")?;
+            let current = current_runtime_ids(&db, "p")?;
+            assert!(current.contains(&"replacement".to_owned()));
+            assert!(current.contains(&"healthy".to_owned()));
+            let rows = runtime_admission_rows(&db, "p", Some(&current))?;
+            assert!(rows
+                .iter()
+                .any(|r| r["id"] == "healthy" && r["summary"]["superseded"] == true));
+        }
+        drop(store);
+        std::fs::remove_dir_all(root)?;
+        Ok(())
     }
 
     #[test]
@@ -20818,6 +21640,50 @@ mod read_only_profile_boundary_tests {
         reviews
             .bind_launch_intent(&request.request_id, "next-session", "next", 2)
             .unwrap();
+    }
+
+    #[test]
+    fn reserved_review_adopts_reverified_project_default_once() -> Result<()> {
+        for revision in [1, 2] {
+            let (store, root) = reviewer_fixture("high");
+            let reviews = crate::review::ReviewService::new(store.clone(), root.join("artifacts"));
+            let reserve = || {
+                reviews.reserve_request(
+                    "a",
+                    "code",
+                    "Review it",
+                    serde_json::json!({"attempt_id":"a"}),
+                )
+            };
+            let activate = |revision: i64, time: &str| -> Result<()> {
+                store.lock()?.execute(
+                    "UPDATE trip_task_profile_activations SET settings_id=?1,settings_revision=?2,
+                     activated_at=?3 WHERE id='activation-2'",
+                    params![format!("setting-{revision}"), revision, time],
+                )?;
+                Ok(())
+            };
+            activate(1, "2025-12-31T23:59:00Z")?;
+            let request = reserve()?;
+            assert_eq!(bound_revision(&store), (1, None));
+            activate(revision, "2026-01-01T00:01:00Z")?;
+            assert_eq!(reserve()?.request_id, request.request_id);
+            assert_eq!(
+                bound_revision(&store),
+                (revision, Some("activation-2".into()))
+            );
+            let db = store.lock()?;
+            assert!(matches!(
+                read_only_profile_boundary(&db, "a", RoleKind::CodeReviewer)?,
+                ReadOnlyProfileBoundary::Current
+            ));
+            let count: i64 = db.query_row(
+                "SELECT COUNT(*) FROM audit_events WHERE event_code='task.profile.materialized_at_safe_boundary'",
+                [], |row| row.get(0),
+            )?;
+            assert_eq!(count, 1);
+        }
+        Ok(())
     }
 
     #[test]

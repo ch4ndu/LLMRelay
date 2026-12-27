@@ -47,16 +47,23 @@ pairing: |
   intersection with supported capabilities. Require monitor for reads.
 reads:
   Page: "{features:[Feature], projects:[Project], total:int, needsCount:int, offset:int, tasks:[Task]}"
-  Project: "{project:Id, title:string}"
+  Project: "{project:Id, title:string, setup?:checking|mac}"
   Task: "{project:Id, task:Id, title:string, phase:string, updatedAt:ms, attempt?:Id, progress?:string, wait?:Wait, slots:int}"
   Wait: "QUESTION | PERMISSION | WATCH | BLOCKED | UNKNOWN"
   Detail: "{summary:Task, team:[Member], manager?:Recipient, question?:Id, questionText?:string, guidance:[Message], permissions:[Permission]}"
   Member: "{role:string, provider:string, phase:string, updatedAt:ms}"
-  Recipient: "{attempt:Id, generation:long, session:Id, taskVersion:long}"
+  Recipient: "{attempt:Id, generation:long, session:Id, taskVersion:long, binding?:64 lowercase hex digits}"
   Message: "{guidance:Id, revision:long, text:string, state:State, updatedAt:ms, editable:boolean, reason?:Reason}"
   Permission: "{target:Tool, provider:string, role:string, command:string, workspace:string, createdAt:ms}"
   Tool: "{attempt:Id, generation:long, session:Id, request:Id, requestBoot:Id, revision:long}"
   restrictions: |
+    Optional project setup status covers the current team or work access
+    check for this shared project. checking means in progress and mac means
+    return to the Mac. Omit it when inactive. No setup task, role, permission,
+    command, count or alert accompanies this status.
+    A cancelled isolated TRIP attempt returned via Fresh plan is historical.
+    Omit it from current decisions in backlog and ready. Show the lifecycle
+    until a replacement exists. Never fall back to an earlier attempt.
     Scope before paging and counts. total counts matching rows, needsCount
     counts all scoped waits. Max 64 projects, 64 members, 50 recent mobile
     messages and 32 actionable permissions per detail. Fail closed on overflow
@@ -70,6 +77,10 @@ reads:
     and questionText together only for a verified current Manager question
     recognized as a standalone question. Free-form summaries require review
     on the Mac. Reply requires the exact question ID.
+    QUESTION can remain visible without a recipient while an answer is queued
+    or the question needs the Mac. A structured Codex reply also requires the
+    opaque binding from this read. Echo it unchanged. Older clients omitting
+    it cannot send that reply. No native thread or turn identifiers are exposed.
     Filter guidance by the exact authenticated device grant before limiting.
     Message.text is the user's own text at the returned revision.
     Both texts must be nonblank and at most 8192 UTF-8 bytes each. If required
@@ -98,6 +109,19 @@ actions:
     compare canonical action hash including question. Conflict on mismatch.
     Status never writes. Unknown or missed receipt stays uncertain. Never
     replay under another boot or grant. Only acknowledged means acknowledged.
+    The structured Manager claims one answer between turns. Other queued
+    guidance in the attempt prevents admission. Taking Mac keyboard control
+    before claim cancels the answer with WATCH. If the bridge wakes but
+    cannot confirm a safe claim, including a missing process snapshot or a
+    competing permission wait, the exact unclaimed answer for that invocation
+    becomes CANCELLED with WATCH. Interruption or exit also retires that
+    untouched answer, even if the bridge never wakes. Finish on the Mac.
+    A reserved Manager switch reports CANCELLED with REPLACED. Ending the
+    pairing retires its unclaimed answers. A fresh grant cannot read the old
+    receipts or messages. Resume and re-pairing never resend them. Only a matching
+    private bridge submit can establish SUBMITTED. ACKNOWLEDGED requires an
+    explicit Manager acknowledgement for this invocation. An unconfirmed
+    claim remains UNCERTAIN. Never inject, retry or transfer it.
 admin:
   path: POST /desktop/mobile
   boundary: |

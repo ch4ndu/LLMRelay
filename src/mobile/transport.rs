@@ -13,12 +13,12 @@ pub(crate) struct Identity {
 pub(crate) struct Request<T> {
     pub version: u8,
     pub host: Identity,
-    #[serde(default, deserialize_with = "non_null_grant")]
+    #[serde(default, deserialize_with = "non_null_string")]
     pub grant: Option<String>,
     pub input: T,
 }
 
-fn non_null_grant<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Option<String>, D::Error> {
+fn non_null_string<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Option<String>, D::Error> {
     String::deserialize(input).map(Some)
 }
 
@@ -63,6 +63,12 @@ pub(crate) struct Recipient {
     pub generation: u64,
     pub session: String,
     pub task_version: i64,
+    #[serde(
+        default,
+        deserialize_with = "non_null_string",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub binding: Option<String>,
 }
 
 #[derive(Deserialize, Serialize, PartialEq, Eq)]
@@ -125,13 +131,20 @@ impl Request<Action> {
             !value.trim().is_empty() && value.len() <= 128 && !value.chars().any(char::is_control)
         };
         let text = |value: &str| !value.trim().is_empty() && value.len() <= 8192;
+        let key = &self.input.key;
         let recipient = |value: &Recipient| {
             id(&value.attempt)
                 && id(&value.session)
                 && i64::try_from(value.generation).is_ok()
                 && value.task_version >= 0
+                && value.binding.as_ref().is_none_or(|binding| {
+                    key.kind == Kind::Reply
+                        && binding.len() == 64
+                        && binding
+                            .bytes()
+                            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+                })
         };
-        let key = &self.input.key;
         if self.version != 1
             || !id(&self.host.instance)
             || !id(&self.host.boot)
@@ -231,6 +244,8 @@ pub(crate) struct Page {
 pub(crate) struct Project {
     pub project: String,
     pub title: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub setup: Option<String>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -734,10 +749,89 @@ enum Input {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mobile::tests::{effective, live, scope};
+    use crate::server::web_operation_tests::server_test_application;
     use serde_json::{json, Value};
 
     fn examples() -> Value {
         serde_json::from_str(include_str!("../../contracts/mobile/v1/examples.json")).unwrap()
+    }
+
+    #[test]
+    fn chat_rejects_null_before_reserving_a_first_turn() -> anyhow::Result<()> {
+        use crate::mobile::{access::Feature, companion, companion_tests::intent};
+
+        let (root, app, ..) = server_test_application();
+        let mut device = scope();
+        device.config.features.push(Feature::Chat);
+        let first = intent(&device, Feature::Chat, companion::Target::Project {})?;
+        let mut wire = json!({
+            "version": 1, "host": identity(&app), "grant": device.grant,
+            "input": {
+                "mode": "write", "key": first.key, "projectVersion": 1, "version": 1,
+                "body": {"feature": "chat", "payload": {
+                    "kind": "send", "epoch": Uuid::nil(), "revision": 0, "mode": "new",
+                    "message": "one", "consent": true, "profile": "print-v1/claude-opus-5-6/high"
+                }}
+            }
+        });
+        let parse = |wire: &Value| decode::<companion::Input>(&app, &serde_json::to_vec(wire)?);
+        assert_eq!(json!(parse(&wire)?.input), wire["input"]);
+        wire["input"]["body"]["payload"]["acknowledge"] = Value::Null;
+        assert!(matches!(
+            parse(&wire).map_err(failure),
+            Err(Failure::Invalid)
+        ));
+        assert!(first.existing(&app, &device)?.is_none());
+        assert_eq!(app.mobile.jobs.count()?, 0);
+
+        wire["input"]["key"]["operation"] = json!(Uuid::new_v4());
+        wire["input"]["body"]["payload"]["acknowledge"] = json!(first.key.operation);
+        assert_eq!(json!(parse(&wire)?.input), wire["input"]);
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn guide_rejects_null_before_queueing_for_an_unbound_manager() -> anyhow::Result<()> {
+        let (root, app, manager, _) = server_test_application();
+        effective(&app, &manager)?;
+        let device = scope();
+        let mut wire = json!({
+            "version": 1, "host": identity(&app), "grant": device.grant,
+            "input": {
+                "key": {
+                    "operation": Uuid::new_v4(), "project": "project", "task": "task", "kind": "guide"
+                },
+                "change": {"kind": "guide", "text": "Review the tests", "recipient": {
+                    "attempt": "attempt", "generation": 1,
+                    "session": manager.session_id, "taskVersion": 1
+                }}
+            }
+        });
+        let parse = |wire: &Value| decode::<Action>(&app, &serde_json::to_vec(wire)?);
+        let guide = parse(&wire)?;
+        assert!(guide.valid_shape());
+        assert_eq!(json!(guide.input), wire["input"]);
+        let counts = || -> anyhow::Result<(i64, i64)> {
+            Ok(app.store.lock()?.query_row(
+                "SELECT (SELECT COUNT(*) FROM operation_receipts WHERE operation_id=?1),
+                        (SELECT COUNT(*) FROM guidance_messages WHERE attempt_id='attempt')",
+                [guide.input.key.operation.to_string()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?)
+        };
+        wire["input"]["change"]["recipient"]["binding"] = Value::Null;
+        assert!(matches!(
+            parse(&wire).map_err(failure),
+            Err(Failure::Invalid)
+        ));
+        assert_eq!(counts()?, (0, 0));
+        let queued = app.apply_mobile(&device, &guide.input, &|| live(&manager))?;
+        assert_eq!(queued["state"], "QUEUED");
+        assert_eq!(counts()?, (1, 1));
+        std::fs::remove_dir_all(root)?;
+        Ok(())
     }
 
     #[test]
@@ -826,6 +920,12 @@ mod tests {
         let request: Request<Action> = serde_json::from_value(sample.clone()).unwrap();
         assert!(request.valid_shape());
         assert!(matches!(request.input.change, Change::Reply { question, .. } if question == "q1"));
+        let mut structured = sample.clone();
+        structured["input"]["change"]["recipient"]["binding"] = json!("a".repeat(64));
+        let bound: Request<Action> =
+            serde_json::from_slice(&serde_json::to_vec(&structured).unwrap()).unwrap();
+        assert!(bound.valid_shape());
+        assert_eq!(json!(bound.input), structured["input"]);
         sample["input"]["key"]["kind"] = json!("guide");
         let mismatch: Request<Action> = serde_json::from_value(sample.clone()).unwrap();
         assert!(!mismatch.valid_shape());

@@ -479,6 +479,41 @@ fn reserve_without_revalidation(
 }
 
 #[test]
+fn legacy_single_agent_lesson_requires_absence_of_selected_run_evidence() -> Result<()> {
+    let (store, root, _, recall) = populated_memory()?;
+    let entry = &recall.selection.references[0].entry_id;
+    let db = store.lock()?;
+    db.execute_batch(
+        "UPDATE role_generations SET role='single_agent' WHERE id='source';
+         UPDATE role_results SET outcome='result_ready' WHERE id='source';
+         UPDATE check_runs SET suite_name='startup' WHERE id='run';",
+    )?;
+    let visible = || accepted_candidate(&db, "p", "", entry);
+    assert!(visible()?.is_some());
+    for evidence in [
+        r#"{"ownership":"reserved"}"#,
+        r#"{"task_access_grant_id":"expired"}"#,
+        r#"{"check_authorization_id":null}"#,
+        "invalid",
+    ] {
+        db.execute(
+            "UPDATE check_runs SET evidence_json=?1 WHERE id='run'",
+            [evidence],
+        )?;
+        assert!(visible()?.is_none());
+    }
+    db.execute(
+        "UPDATE check_runs SET evidence_json='{}',inputs_hash='selected' WHERE id='run'",
+        [],
+    )?;
+    assert!(visible()?.is_none());
+    db.execute("UPDATE check_runs SET inputs_hash=NULL WHERE id='run'", [])?;
+    assert!(visible()?.is_some());
+    std::fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
 fn paged_lesson_recall_retries_only_a_busy_store_within_budget() -> Result<()> {
     let (store, root, context, expected) = populated_memory()?;
     let deadline = Instant::now() + Duration::from_secs(5);

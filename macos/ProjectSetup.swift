@@ -272,6 +272,7 @@ struct ProjectSetupWizard: View {
                     SetupMappingNotice(roles: single ? ["single_agent": writer] : team)
                 }
                 Toggle("Review separate paid tests for these settings", isOn: $paidTests)
+                if !single { Text(setupMacNotice).fixedSize(horizontal: false, vertical: true) }
                 if paidTests && single {
                     Text("Review a pending check for the selected agent. Enabling a matching result won’t run another test. A new test needs separate approval and can use several paid requests.")
                 } else if paidTests {

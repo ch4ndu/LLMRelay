@@ -104,7 +104,11 @@ extension J {
               case .array(let rows) = self["rows"] else { return false }
         var seen = Set<String>()
         return rows.allSatisfy { row in
-            row.fields.count == (selectable ? 17 : 16) && (row.fields["profile"] != nil) == selectable &&
+            let checked = row.fields["folder_unverified"] != nil
+            return row.fields.count == (selectable ? 17 : 16) + (checked ? 1 : 0) &&
+                (!checked || row["folder_unverified"].chatBoolean) &&
+                (!row["folder_unverified"].flag || row["state"] != "closed") &&
+                (row.fields["profile"] != nil) == selectable &&
                 row.chatProfile.validChatProfile && row["id"].chatIdentifier && seen.insert(row.id).inserted && row["epoch"].chatIdentifier &&
                 row["title"].present && row["folder"].chatPath && row.fields["project_id"] != nil &&
                 (row["project_id"].isNull || row["project_id"].chatIdentifier) &&

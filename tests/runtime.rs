@@ -734,18 +734,28 @@ async fn t10_pty_failure_cases(
                 hook_revision: "fixture".into(),
                 capability_status: CapabilityStatus::Unverified,
             };
+        }
+        // Only an ordinary task session can own a guidance delivery. The
+        // other child processes exercise validation without accepting input.
+        let accepts_guidance = mode == "dropped_enter";
+        let attempt_status = if accepts_guidance {
+            "running"
+        } else {
+            "capability_validation"
+        };
+        if provider == Provider::Claude || accepts_guidance {
             let now = chrono::Utc::now().to_rfc3339();
             database.execute("INSERT INTO tasks(id,project_id,title,lifecycle,created_at,updated_at) VALUES(?1,'t10-project',?1,'in_progress',?2,?2)", rusqlite::params![task,now]).unwrap();
-            database.execute("INSERT INTO attempts(id,task_id,context_id,phase,base_revision,configuration_revision,status,created_at,updated_at) VALUES(?1,?2,?1,'plan_review','t10-base',1,'capability_validation',?3,?3)", rusqlite::params![attempt,task,now]).unwrap();
+            database.execute("INSERT INTO attempts(id,task_id,context_id,phase,base_revision,configuration_revision,status,created_at,updated_at) VALUES(?1,?2,?1,'plan_review','t10-base',1,?4,?3,?3)", rusqlite::params![attempt,task,now,attempt_status]).unwrap();
             database.execute("INSERT INTO config_revisions(id,attempt_id,revision,config_json,created_at) VALUES(?1,?2,1,?3,?4)", rusqlite::params![config_id,attempt,serde_json::to_string(&config).unwrap(),now]).unwrap();
-            database.execute("INSERT INTO role_generations(id,attempt_id,role,provider,generation,config_revision,status,authority_generation,created_at,updated_at) VALUES(?1,?2,'plan_reviewer','claude',1,1,'launch_reserved',?1,?3,?3)", rusqlite::params![generation,attempt,now]).unwrap();
+            database.execute("INSERT INTO role_generations(id,attempt_id,role,provider,generation,config_revision,status,authority_generation,created_at,updated_at) VALUES(?1,?2,'plan_reviewer',?4,1,1,'launch_reserved',?1,?3,?3)", rusqlite::params![generation,attempt,now,provider.to_string()]).unwrap();
             database.execute("INSERT INTO role_credentials(id,role_generation_id,token_hash,permissions_json,created_at) VALUES(?1,?2,?3,'[\"report_hook\"]',?4)", rusqlite::params![credential,generation,auth::hash_secret(&token),now]).unwrap();
             reserve_local_pty_role(
                 &database,
                 &session,
                 &generation,
                 &epoch,
-                Some("T10"),
+                (!accepts_guidance).then_some("T10"),
                 &mut config,
             );
         } else {
@@ -780,7 +790,7 @@ async fn t10_pty_failure_cases(
                 )
                 .unwrap();
         }
-        assert_eq!(database.query_row("SELECT status||':'||(SELECT lifecycle FROM tasks WHERE id=task_id) FROM attempts WHERE id=?1", rusqlite::params![attempt], |row| row.get::<_,String>(0)).unwrap(), "capability_validation:in_progress");
+        assert_eq!(database.query_row("SELECT status||':'||(SELECT lifecycle FROM tasks WHERE id=task_id) FROM attempts WHERE id=?1", rusqlite::params![attempt], |row| row.get::<_,String>(0)).unwrap(), format!("{attempt_status}:in_progress"));
         assert_eq!(
             database
                 .query_row(
@@ -859,7 +869,7 @@ async fn t10_pty_failure_cases(
                 "idle_candidate"
             );
             let delivered = app.roles.deliver_guidance(&guidance).unwrap();
-            assert_eq!(delivered["action"], "guidance_delivered");
+            assert_eq!(delivered["action"], "guidance_delivered", "{delivered}");
             assert_eq!(delivered["state"], "written_awaiting_submit");
             assert_eq!(delivered["acknowledged"], false);
             t10_wait_for_marker(&directory.join("input")).await;
@@ -924,7 +934,7 @@ async fn t10_pty_failure_cases(
             receipts[1]["hook_event_id"]
         );
         assert_eq!(database.query_row("SELECT group_concat(event_name,',') FROM (SELECT event_name FROM hook_events WHERE session_id=?1 ORDER BY rowid)", rusqlite::params![session], |row| row.get::<_,String>(0)).unwrap(), expected_events);
-        assert_eq!(database.query_row("SELECT status||':'||(SELECT lifecycle FROM tasks WHERE id=task_id) FROM attempts WHERE id=?1", rusqlite::params![attempt], |row| row.get::<_,String>(0)).unwrap(), "capability_validation:in_progress");
+        assert_eq!(database.query_row("SELECT status||':'||(SELECT lifecycle FROM tasks WHERE id=task_id) FROM attempts WHERE id=?1", rusqlite::params![attempt], |row| row.get::<_,String>(0)).unwrap(), format!("{attempt_status}:in_progress"));
         assert!(app
             .supervisor
             .process_group_members(&session)

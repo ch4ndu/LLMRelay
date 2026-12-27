@@ -78,12 +78,15 @@ private fun Activity(task: Task, now: Long) {
 internal fun Queue(state: MobileState, snapshot: Snapshot) {
     val page = snapshot.page
     val needs = snapshot.selection.needs
+    if (state.online) for (project in page.projects) {
+        project.setupNotice?.let { Panel(project.title) { Text(it) } }
+    }
     Section(if (needs) "${page.needsCount} waiting" else "${page.total} tasks · ${page.needsCount} need you")
     if (page.tasks.isEmpty()) {
         Panel(when {
             page.offset > 0 -> "The queue changed"
             !state.online -> "Last confirmed list was empty"
-            needs -> "Nothing needs you"
+            needs -> "No tasks need you"
             else -> "No tasks in these projects"
         }) {
             Caption(if (page.offset > 0) "Go back to the first page." else "Only projects shared by your Mac appear here.")
@@ -123,13 +126,17 @@ internal fun Team(state: MobileState, snapshot: Snapshot, detail: Detail) {
     Activity(detail.summary, state.now)
     detail.questionText?.let { Panel("Manager asks") { Text(it) } }
     if (detail.summary.wait == Wait.QUESTION && detail.question == null) {
-        Text("Open Watch on your Mac to answer this question.")
+        Text("Check Watch on the Mac. If you already sent an answer, check its status before replying again.")
     }
     Button(
         enabled = !state.busy,
         onClick = { state.show(Screen.GUIDE) },
         modifier = Modifier.fillMaxWidth(),
-    ) { Text(if (detail.question == null) "Manager guidance" else "Reply to Manager") }
+    ) { Text(when {
+        detail.question != null -> "Reply to Manager"
+        detail.summary.wait == Wait.QUESTION -> "View guidance status"
+        else -> "Manager guidance"
+    }) }
     OutlinedButton(
         enabled = !state.busy,
         onClick = { state.show(Screen.TOOLS) },

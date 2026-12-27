@@ -37,6 +37,29 @@ pub(crate) const TRIP_TRANSPORT: &str = "codex_trip_stdio_v1";
 pub(crate) const INSTRUCTIONS: &str = "Use the agentpane_context tool first. References to role context and role report mean agentpane_context and agentpane_report here. Pass the report as a JSON string in the report argument. Never run the role CLI. Use ordinary sandboxed tools for workspace operations. For a command that needs a one-time user decision, use request_reviewed_command. It runs /bin/sh -c in the same worktree sandbox and cannot grant extra access. Never retry a declined or blocked operation.";
 pub(crate) const TRANSPORT: &str = "codex_app_server_v4";
 pub(crate) const MODEL: &str = "gpt-6.3-astra";
+pub(crate) const ULTRA_VERSION: &str = "codex-cli 0.180.0";
+
+#[cfg(test)]
+pub(crate) fn phone_turn_fixture(
+    claim: &Value,
+    thread: &str,
+    prior: &str,
+    effort: &str,
+) -> Result<(Value, Value)> {
+    let turn = manager_terminal::TurnRequest::from_phone(claim, thread, prior, effort)?;
+    Ok((turn.params, turn.phone.context("Missing phone proof")?))
+}
+
+pub(crate) fn trip_effort(version: &str, effort: &str) -> bool {
+    matches!(effort, "medium" | "high") || (version == ULTRA_VERSION && effort == "ultra")
+}
+
+// Version selection and the bridge both check the installed CLI. The
+// independent Single agent transport retains its existing effort choices.
+fn channel_effort(channel: Channel, effort: &str) -> bool {
+    providers::shared_effort(Provider::Codex, MODEL, effort)
+        || (channel != Channel::Writer && effort == "ultra")
+}
 
 fn arguments(
     scope: &SingleAgentReadScope,
@@ -45,10 +68,7 @@ fn arguments(
     channel: Channel,
     effort: &str,
 ) -> Result<Vec<String>> {
-    ensure!(
-        providers::shared_effort(Provider::Codex, MODEL, effort),
-        "Invalid Astra effort"
-    );
+    ensure!(channel_effort(channel, effort), "Invalid Astra effort");
     let (role, control) = canonical_socket_endpoints(socket)?;
     let mut args = vec![
         "app-server".into(),
@@ -109,6 +129,7 @@ fn argument_effort(args: &[String]) -> Result<&'static str> {
     match (choices.next(), choices.next()) {
         (Some("\"medium\""), None) => Ok("medium"),
         (Some("\"high\""), None) => Ok("high"),
+        (Some("\"ultra\""), None) => Ok("ultra"),
         _ => bail!("Missing or ambiguous Astra effort"),
     }
 }
@@ -174,7 +195,7 @@ fn validate_thread(
     };
     ensure!(
         result["modelProvider"] == "openai"
-            && providers::shared_effort(Provider::Codex, MODEL, effort)
+            && channel_effort(channel, effort)
             && result["reasoningEffort"] == effort
             && result["approvalsReviewer"] == "user"
             && model.len() <= 128
@@ -1017,6 +1038,22 @@ fn tool_result(success: bool, text: &str) -> Value {
     json!({"success":success,"contentItems":[{"type":"inputText","text":text}]})
 }
 
+fn failed_worker_page(error: anyhow::Error) -> Result<Value> {
+    // A dropped page response gives the worker no context. Never apply this
+    // recovery to commands, reports or permission requests with unknown outcomes.
+    let hint = if error.is::<tokio::time::error::Elapsed>() {
+        "The context page timed out. Refresh context_index once. If the page is still unavailable, report a blocker."
+    } else if matches!(
+        error.to_string().as_str(),
+        task_cli::STALE_PAGE | task_cli::STALE_OR_FOREIGN_PAGE | task_cli::STALE_CONTEXT
+    ) {
+        "This page is no longer current. Call context_index again and use only the new cursors."
+    } else {
+        return Err(error);
+    };
+    Ok(tool_result(false, hint))
+}
+
 fn field<'a>(item: &'a Value, key: &str) -> Result<&'a str> {
     item[key]
         .as_str()
@@ -1096,7 +1133,12 @@ impl Role {
             else {
                 return Ok(tool_result(false, "Invalid arguments. Retry this tool with only the advertised fields. Encode report and input as JSON object strings."));
             };
-            let mut result = self.call(operation).await?;
+            let worker_page = matches!(self.channel, Channel::Worker(_))
+                && matches!(operation, RoleOperation::ContextPage { .. });
+            let mut result = match self.call(operation).await {
+                Err(error) if worker_page => return failed_worker_page(error),
+                other => other?,
+            };
             if self.channel.profile_write() && p["tool"] == "context" {
                 *profile_write = Some(trip::profile_write_command(&result)?);
                 result["setup_write_command"] = json!(profile_write);
@@ -1130,6 +1172,7 @@ impl Role {
         turn: &str,
         mut terminal: Option<&mut ManagerTerminal>,
         manager_notice: Option<&str>,
+        phone_reply: Option<&Value>,
     ) -> Result<bool> {
         let mut active = BTreeMap::<String, Value>::new();
         let mut seen = BTreeSet::new();
@@ -1196,6 +1239,7 @@ impl Role {
                     // submission. Never persist ordinary terminal text here.
                     let fields = match manager_notice {
                         Some(text) => json!({"prompt":text}),
+                        None if phone_reply.is_some() => json!({"phone_reply":phone_reply}),
                         None => json!({}),
                     };
                     self.event("UserPromptSubmit", turn, fields).await?;
@@ -1690,6 +1734,10 @@ async fn run_channel(
         )
         .await??;
         let turn = field(&response["turn"], "id")?.to_owned();
+        ensure!(
+            previous.as_deref() != Some(turn.as_str()),
+            "Codex reused the previous turn"
+        );
         if let (Some(ui), Some(id)) = (&mut terminal, &request.terminal_id) {
             ui.acknowledge(id, &turn).await?;
         }
@@ -1699,6 +1747,7 @@ async fn run_channel(
                 &turn,
                 terminal.as_mut(),
                 request.notice.as_deref(),
+                request.phone.as_ref(),
             )
             .await?;
         if reported || terminal.is_none() {

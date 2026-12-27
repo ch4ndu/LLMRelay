@@ -182,6 +182,7 @@ struct Device {
 }
 
 pub(super) struct Enabled {
+    store: crate::store::Store,
     pub(super) config: Config,
     fingerprint: String,
     enrollment: Option<Enrollment>,
@@ -298,25 +299,19 @@ impl Access {
         self.enabled.as_mut().context(Failure::Unauthorized)
     }
 
-    fn revoke(&mut self) -> Result<()> {
+    fn revoke(&mut self) -> Result<Option<(crate::store::Store, String)>> {
         if let Some(enabled) = &mut self.enabled {
             enabled.enrollment = None;
             if let Some(device) = enabled.device.take() {
                 *device.scope.active.write().map_err(|_| Failure::Blocked)? = false;
                 self.reviews.lock().map_err(|_| Failure::Blocked)?.take();
-                self.revoked
-                    .push_front((device.scope.grant, device.verifier));
+                let grant = device.scope.grant;
+                self.revoked.push_front((grant.clone(), device.verifier));
                 self.revoked.truncate(8);
+                return Ok(Some((enabled.store.clone(), grant)));
             }
         }
-        Ok(())
-    }
-
-    fn close(&mut self, error: Option<Failure>) -> Result<()> {
-        self.revoke()?;
-        self.enabled = None;
-        self.error = error;
-        Ok(())
+        Ok(None)
     }
 
     pub(super) fn authenticate(&mut self, grant: &str, credential: &str) -> Result<Scope> {
@@ -347,24 +342,96 @@ struct Control {
     listener: Option<transport::Listener>,
 }
 
+enum EndAccess<'a> {
+    Revoke(&'a str),
+    Close(Option<Failure>),
+}
+
 #[derive(Default)]
 pub(crate) struct Runtime {
+    #[cfg(test)]
+    pub(super) transfers: std::sync::OnceLock<super::delivery::TransferScript>,
     control: Mutex<Control>,
     pub(super) access: Mutex<Access>,
     pub(crate) jobs: super::receipts::Workers,
 }
 
 impl Runtime {
+    pub(crate) fn guidance_scope(&self, project: &str) -> Result<Option<Scope>> {
+        let access = self.access.lock().map_err(|_| Failure::Blocked)?;
+        Ok(access
+            .enabled
+            .as_ref()
+            .and_then(|enabled| enabled.device.as_ref())
+            .map(|device| &device.scope)
+            .filter(|scope| scope.allows(project, Feature::Guidance))
+            .cloned())
+    }
+
     pub(crate) fn start(&self) {
         if let Ok(mut control) = self.control.lock() {
             control.started = true;
         }
     }
 
-    pub(super) fn failed(&self) {
-        if let Ok(mut access) = self.access.lock() {
-            let _ = access.close(Some(Failure::Blocked));
+    // A claim holds SQLite then the grant read guard. Fence new claims first
+    // and release both the writer and the access mutex before taking SQLite.
+    fn end_access(&self, request: EndAccess<'_>) -> Result<()> {
+        let retired = {
+            let mut access = self.access.lock().map_err(|_| Failure::Blocked)?;
+            match request {
+                EndAccess::Revoke(grant) => {
+                    ensure!(
+                        access
+                            .enabled()?
+                            .device
+                            .as_ref()
+                            .is_some_and(|d| d.scope.grant == grant),
+                        Failure::Replaced
+                    );
+                    access.revoke()?
+                }
+                EndAccess::Close(error) => {
+                    let retired = access.revoke()?;
+                    access.enabled = None;
+                    access.error = error;
+                    retired
+                }
+            }
+        };
+        if let Some((store, grant)) = retired {
+            store.retire_phone_grant(&grant)?;
         }
+        Ok(())
+    }
+
+    pub(super) fn failed(&self) {
+        if self
+            .end_access(EndAccess::Close(Some(Failure::Blocked)))
+            .is_err()
+        {
+            tracing::warn!("Mobile listener closed with unsettled access state");
+        }
+    }
+
+    fn enroll(&self, app: &Application, host: &Identity) -> Result<Value> {
+        // Even if SQLite was unavailable at revocation, the old grant stays
+        // fenced. Finish its cleanup before a new device can claim an offer.
+        let last = self
+            .access
+            .lock()
+            .map_err(|_| Failure::Blocked)?
+            .revoked
+            .front()
+            .map(|(id, _)| id.clone());
+        if let Some(grant) = last {
+            app.store.retire_phone_grant(&grant)?;
+        }
+        self.access
+            .lock()
+            .map_err(|_| Failure::Blocked)?
+            .enabled()?
+            .enroll(host)
     }
 
     pub(crate) async fn shutdown(self: &Arc<Self>) {
@@ -373,8 +440,9 @@ impl Runtime {
             tokio::task::spawn_blocking(move || {
                 let mut control = runtime.control.lock().unwrap_or_else(|e| e.into_inner());
                 control.started = false;
-                runtime.stop(&mut control)?;
-                runtime.jobs.wait()
+                let closed = runtime.stop(&mut control);
+                runtime.jobs.wait()?;
+                closed
             })
             .await,
             Ok(Ok(()))
@@ -384,11 +452,7 @@ impl Runtime {
     }
 
     fn stop(&self, control: &mut Control) -> Result<()> {
-        let closed = self
-            .access
-            .lock()
-            .map_err(|_| Failure::Blocked)?
-            .close(None);
+        let closed = self.end_access(EndAccess::Close(None));
         if let Some(listener) = control.listener.take() {
             listener.stop()?;
         }
@@ -442,10 +506,13 @@ impl Runtime {
                     config.valid(&super::summary::projects(&*app.store.lock()?, None)?),
                     Failure::Invalid
                 );
+                // A service crash can end a pairing without running close.
+                app.store.retire_prior_phone_boots(app.service_boot_id())?;
                 let mut access = self.access.lock().map_err(|_| Failure::Blocked)?;
                 let mut config = config.clone();
                 let (listener, fingerprint) = transport::listen(app, &mut config)?;
                 access.enabled = Some(Enabled {
+                    store: app.store.clone(),
                     config,
                     fingerprint,
                     enrollment: None,
@@ -454,28 +521,24 @@ impl Runtime {
                 control.listener = Some(listener);
                 return Ok(());
             }
+            if let Admin::Revoke {
+                confirmed: true,
+                ref grant,
+            } = request
+            {
+                return self.end_access(EndAccess::Revoke(grant));
+            }
+            if matches!(request, Admin::Enroll { confirmed: true }) {
+                offer = Some(self.enroll(app, &host)?);
+                return Ok(());
+            }
             let mut access = self.access.lock().map_err(|_| Failure::Blocked)?;
             match request {
                 Admin::Status {} => (),
-                Admin::Enroll { confirmed: true } => offer = Some(access.enabled()?.enroll(&host)?),
                 Admin::Approve {
                     confirmed: true,
                     pending,
                 } => access.enabled()?.approve(&pending)?,
-                Admin::Revoke {
-                    confirmed: true,
-                    grant,
-                } => {
-                    ensure!(
-                        access
-                            .enabled()?
-                            .device
-                            .as_ref()
-                            .is_some_and(|d| d.scope.grant == grant),
-                        Failure::Replaced
-                    );
-                    access.revoke()?;
-                }
                 _ => return Err(Failure::Invalid.into()),
             }
             Ok(())
@@ -534,6 +597,100 @@ pub(super) fn failure(error: anyhow::Error) -> Failure {
 }
 
 #[cfg(test)]
+impl Runtime {
+    // Exercise production pairing and revocation without opening a listener.
+    pub(super) fn pair_fixture(&self, app: &Application) -> Result<Scope> {
+        let mut access = self.access.lock().unwrap();
+        access.enabled.get_or_insert_with(|| Enabled {
+            store: app.store.clone(),
+            config: super::tests::scope().config,
+            fingerprint: "a".repeat(64),
+            enrollment: None,
+            device: None,
+        });
+        drop(access);
+        let offer = self.enroll(app, &identity(app))?;
+        let mut access = self.access.lock().unwrap();
+        let enabled = access.enabled()?;
+        let pending = enabled.pair(offer["offer"].as_str().unwrap(), "Fixture".into(), None)?;
+        let id = enabled
+            .enrollment
+            .as_ref()
+            .unwrap()
+            .pending
+            .as_ref()
+            .unwrap()
+            .pending
+            .clone();
+        enabled.approve(&id)?;
+        let device = enabled.claim(pending["exchange"].as_str().unwrap())?;
+        access.authenticate(
+            device["grant"].as_str().unwrap(),
+            device["credential"].as_str().unwrap(),
+        )
+    }
+
+    pub(super) fn revoke_fixture(&self, grant: &str) -> Result<()> {
+        self.end_access(EndAccess::Revoke(grant))
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn last_listener_loss_revokes_the_device_and_invalidates_pending_pairing() -> Result<()> {
+    let runtime = Runtime::default();
+    let host = Identity {
+        instance: "mac".into(),
+        boot: "boot".into(),
+    };
+    let store = crate::store::Store::open(std::path::Path::new(":memory:"))?;
+    let enable = || Enabled {
+        store: store.clone(),
+        config: super::tests::scope().config,
+        fingerprint: "a".repeat(64),
+        enrollment: None,
+        device: None,
+    };
+    let offer = {
+        let mut access = runtime.access.lock().unwrap();
+        access.enabled = Some(enable());
+        access.enabled()?.enroll(&host)?
+    };
+    runtime.failed();
+    let paired = {
+        let mut access = runtime.access.lock().unwrap();
+        assert!(access.enabled.is_none() && matches!(access.error, Some(Failure::Blocked)));
+        access.enabled = Some(enable());
+        let enabled = access.enabled()?;
+        let next = enabled.enroll(&host)?;
+        assert!(enabled
+            .pair(offer["offer"].as_str().unwrap(), "Old".into(), None)
+            .is_err());
+        let pending = enabled.pair(next["offer"].as_str().unwrap(), "New".into(), None)?;
+        let id = enabled
+            .enrollment
+            .as_ref()
+            .unwrap()
+            .pending
+            .as_ref()
+            .unwrap()
+            .pending
+            .clone();
+        enabled.approve(&id)?;
+        let device = enabled.claim(pending["exchange"].as_str().unwrap())?;
+        access.authenticate(
+            device["grant"].as_str().unwrap(),
+            device["credential"].as_str().unwrap(),
+        )?
+    };
+    assert!(runtime.guidance_scope("project")?.is_some());
+    runtime.failed();
+    assert!(paired.authorize().is_err());
+    assert!(runtime.guidance_scope("project")?.is_none());
+    Ok(())
+}
+
+#[cfg(test)]
 #[test]
 fn enrollment_is_single_use_and_revocation_fences_prior_admissions() -> Result<()> {
     let mut access = Access::default();
@@ -542,6 +699,7 @@ fn enrollment_is_single_use_and_revocation_fences_prior_admissions() -> Result<(
         boot: "boot".into(),
     };
     access.enabled = Some(Enabled {
+        store: crate::store::Store::open(std::path::Path::new(":memory:"))?,
         config: super::tests::scope().config,
         fingerprint: "a".repeat(64),
         enrollment: None,
@@ -575,7 +733,7 @@ fn enrollment_is_single_use_and_revocation_fences_prior_admissions() -> Result<(
     let grant = device["grant"].as_str().unwrap();
     let credential = device["credential"].as_str().unwrap();
     let scope = access.authenticate(grant, credential)?;
-    access.revoke()?;
+    assert!(access.revoke()?.is_some());
     assert!(scope.authorize().is_err());
     assert_eq!(
         failure(access.authenticate(grant, credential).err().unwrap()),

@@ -11,7 +11,7 @@ mod tests;
 
 use crate::operations::Application;
 use anyhow::{ensure, Result};
-pub(crate) use protection::check_folders;
+pub(crate) use protection::{check_folders, Folder, FolderChecks};
 use serde_json::{json, Value};
 pub(crate) use sessions::{drain, owns_peer, recover, workers_quiet};
 pub(crate) use store::{active, projection, require_closed};
@@ -31,10 +31,149 @@ pub(crate) fn available(app: &Application) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn desktop_projection(
+    db: &rusqlite::Connection,
+    access: Result<()>,
+    verified: &[Folder],
+) -> Result<Value> {
+    let mut chat = projection(db, Some(access))?;
+    // Both reads use the desktop snapshot. Never apply an earlier success
+    // to a new version, a changed physical folder, or a closing conversation.
+    let current = protection::open_folders_in(db)?;
+    if let Some(rows) = chat["rows"].as_array_mut() {
+        for row in rows {
+            row["folder_unverified"] = json!(current
+                .iter()
+                .any(|folder| row["id"] == folder.id && !verified.contains(folder)));
+        }
+    }
+    Ok(chat)
+}
+
 pub(crate) fn valid_command(body: &Value) -> bool {
     serde_json::from_value::<protocol::Command>(body.clone()).is_ok_and(|command| {
         command.valid_scope() && uuid::Uuid::parse_str(command.id()).is_ok_and(|id| !id.is_nil())
     })
+}
+
+impl Application {
+    // Hold a real probe past the deadline while the synthetic contract
+    // fixture exercises admission, verified Close and the next queue tick.
+    #[doc(hidden)]
+    pub fn synthetic_chat_folder_interleaving_for_tests<T>(
+        &self,
+        stalled: &str,
+        healthy: &str,
+        run: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        ensure!(
+            self.store.compatibility_bundles.is_synthetic(),
+            "Synthetic chat required"
+        );
+        let checks = &self.scheduler.folders;
+        let (started, release) = checks.pause_next(stalled);
+        let before = crate::server::desktop::desktop_state(self, Ok(()))?;
+        started.recv_timeout(std::time::Duration::from_secs(5))?;
+        let find = |state: &Value, id: &str| -> Result<Value> {
+            state["chat"]["rows"]
+                .as_array()
+                .and_then(|rows| rows.iter().find(|row| row["id"] == id))
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("Missing synthetic chat"))
+        };
+        let target = find(&before, healthy)?;
+        store::command(
+            self,
+            json!({
+                "kind":"pause", "operation_id":uuid::Uuid::new_v4().to_string(),
+                "chat_id":healthy, "epoch":target["epoch"], "expected_version":target["version"]
+            }),
+        )?;
+        let during = crate::server::desktop::desktop_state(self, Ok(()))?;
+        ensure!(
+            find(&during, stalled)?["folder_unverified"] == true
+                && find(&during, healthy)?["folder_unverified"] == false,
+            "Only the stalled folder should be held"
+        );
+        let result = run()?;
+        let after = crate::server::desktop::desktop_state(self, Ok(()))?;
+        ensure!(
+            find(&after, stalled)?["state"] == "closed"
+                && find(&after, healthy)?["folder_unverified"] == false
+                && !checks.quiet(),
+            "Lost folder verification or outstanding worker ownership"
+        );
+        release.send(())?;
+        Ok(result)
+    }
+
+    // The contract fixture supplies synthetic child/EOF evidence. Use the
+    // same worker inventory, versioned Close command and failed-exit hold.
+    #[doc(hidden)]
+    pub fn synthetic_chat_close_interleaving_for_tests(
+        &self,
+        id: &str,
+        epoch: &str,
+        version: i64,
+        while_closing: impl FnOnce() -> Result<()>,
+        observe_exit: impl FnOnce() -> Result<()> + Send + 'static,
+    ) -> Result<()> {
+        ensure!(
+            self.store.compatibility_bundles.is_synthetic(),
+            "Synthetic chat required"
+        );
+        let (release, wait) = std::sync::mpsc::channel();
+        let (finished, result) = std::sync::mpsc::channel();
+        {
+            let mut workers = self
+                .chats
+                .workers
+                .lock()
+                .map_err(|_| anyhow::anyhow!("Chat worker inventory unavailable."))?;
+            ensure!(!workers.contains_key(id), "Chat already has a worker");
+            let store = self.store.clone();
+            let chat = id.to_owned();
+            workers.insert(
+                chat.clone(),
+                std::thread::spawn(move || {
+                    if wait.recv().is_ok() {
+                        let exit = observe_exit();
+                        if exit.is_err() {
+                            let _ = sessions::hold_interrupted(&store, &chat);
+                        }
+                        let _ = finished.send(exit);
+                    }
+                }),
+            );
+        }
+        let action = (|| -> Result<()> {
+            let receipt = store::command(
+                self,
+                json!({
+                    "kind":"close", "operation_id":uuid::Uuid::new_v4().to_string(),
+                    "chat_id":id, "epoch":epoch, "expected_version":version
+                }),
+            )?;
+            ensure!(receipt.state == "closing", "Close was refused");
+            while_closing()?;
+            release.send(())?;
+            Ok(())
+        })();
+        drop(release);
+        let outcome = result.recv();
+        let worker = self
+            .chats
+            .workers
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Chat worker inventory unavailable."))?
+            .remove(id)
+            .ok_or_else(|| anyhow::anyhow!("Missing synthetic chat worker"))?;
+        worker
+            .join()
+            .map_err(|_| anyhow::anyhow!("Synthetic worker failed"))?;
+        action?;
+        outcome?
+    }
 }
 
 // Only the authenticated desktop frame supplies a retained native peer.

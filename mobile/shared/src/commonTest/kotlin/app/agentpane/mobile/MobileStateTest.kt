@@ -79,6 +79,7 @@ class MobileStateTest {
 
     @Test
     fun onlyVerifiedDeliveryClosesDecision() {
+        assertEquals("Cancelled · Open Watch on the Mac", Delivery.CANCELLED.label(Reason.WATCH))
         val decision = key.copy(kind = Kind.DECIDE)
         for (state in listOf(Delivery.RECORDED, Delivery.UNCERTAIN, Delivery.UNKNOWN, Delivery.ACKNOWLEDGED)) {
             assertFalse(Receipt(decision, state).confirmedFor(decision))
@@ -119,6 +120,21 @@ class MobileStateTest {
         assertNull(phone.reconciled(guidance, refused))
         assertNull(phone.reconciled(decision, refused.copy(state = Delivery.CANCELLED)))
         assertNull(phone.reconciled(guidance, cancelled.copy(state = Delivery.REFUSED)))
+    }
+
+    @Test
+    fun managerReplyCannotFollowAnotherInvocationOrAReturnedPlan() {
+        val bound = manager.copy(binding = "a".repeat(64))
+        val question = detail.copy(summary = task.copy(waitName = "QUESTION"), manager = bound,
+            question = QuestionId("question"), questionText = "Continue?", guidance = emptyList())
+        val original = snapshot.copy(detail = question)
+        val reply = Review(1, original, Kind.REPLY, "Continue")
+        assertEquals(bound, assertIs<Change.Reply>(reply.revalidate(original)).recipient)
+        for (recipient in listOf(manager, bound.copy(binding = "b".repeat(64)), bound.copy(generation = 3))) {
+            assertNull(reply.revalidate(original.copy(detail = question.copy(manager = recipient))))
+        }
+        val returned = Detail(task.copy(phase = "ready", attempt = null), emptyList(), emptyList(), emptyList())
+        assertNull(reply.revalidate(original.copy(detail = returned)))
     }
 
     @Test

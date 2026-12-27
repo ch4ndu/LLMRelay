@@ -295,6 +295,95 @@ impl WebOperation {
     }
 }
 
+#[derive(Debug, thiserror::Error)]
+enum ChatDelay {
+    #[error("Chat is changing. Backup deferred.")]
+    Busy,
+    #[error("Close and verify all chats before backup.")]
+    Open,
+}
+
+const CHAT_RECHECK: Duration = Duration::from_secs(30);
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BackupSummary {
+    schedule: String,
+    outcome: String,
+    last_success: Option<chrono::DateTime<chrono::Utc>>,
+    last_operation: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    retention_warning: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    durability_warning: Option<bool>,
+}
+
+fn backup_summary(app: &Application) -> Option<BackupSummary> {
+    use std::os::unix::fs::MetadataExt;
+    let scope = app.backup_schedule.get()?;
+    let path = app.paths.state.join("scheduled-backup.json");
+    if path.symlink_metadata().ok()?.mode() & 0o077 != 0 {
+        return None;
+    }
+    let raw = crate::delivery::regular(&path, 4096).ok()?;
+    let (entry, digest): (BackupSummary, String) = serde_json::from_slice(&raw).ok()?;
+    if &entry.schedule != scope
+        || crate::store::json_hash(&entry).ok()? != digest
+        || entry.last_success.is_some() != entry.last_operation.is_some()
+        || entry
+            .last_success
+            .is_some_and(|time| time > chrono::Utc::now())
+        || entry
+            .last_operation
+            .as_ref()
+            .is_some_and(|op| uuid::Uuid::parse_str(op).is_err())
+    {
+        return None;
+    }
+    let mut entry = entry;
+    // Older summaries used the most recent outcome as their only warning.
+    if entry.outcome == "retention_incomplete" {
+        entry.retention_warning = Some(true);
+    }
+    if entry.outcome == "publication_durability_unconfirmed" {
+        entry.durability_warning = Some(true);
+    }
+    Some(entry)
+}
+
+fn save_backup_summary(app: &Application, outcome: &str, operation: Option<&str>) -> Result<()> {
+    let Some(schedule) = app.backup_schedule.get() else {
+        return Ok(());
+    };
+    let mut entry = backup_summary(app).unwrap_or_else(|| BackupSummary {
+        schedule: schedule.clone(),
+        outcome: String::new(),
+        last_success: None,
+        last_operation: None,
+        retention_warning: None,
+        durability_warning: None,
+    });
+    entry.outcome = outcome.into();
+    match outcome {
+        "verified" | "retention_incomplete" => {
+            let id = operation.context("Missing published backup identity")?;
+            uuid::Uuid::parse_str(id)?;
+            entry.last_operation = Some(id.to_owned());
+            entry.last_success = Some(chrono::Utc::now());
+            entry.retention_warning = (outcome == "retention_incomplete").then_some(true);
+            entry.durability_warning = None;
+        }
+        "publication_durability_unconfirmed" => entry.durability_warning = Some(true),
+        _ => {}
+    }
+    let digest = crate::store::json_hash(&entry)?;
+    crate::config::atomic_write_mode(
+        &app.paths.state.join("scheduled-backup.json"),
+        &serde_json::to_vec(&(entry, digest))?,
+        Some(0o600),
+    )
+}
+
 struct ScheduledBackup {
     join_failed: bool,
     interval: Duration,
@@ -334,10 +423,15 @@ impl ScheduledBackup {
         {
             return;
         }
-        match crate::database::hold_active(&app.store) {
-            Ok(true) => return,
-            Ok(false) => {}
+        let store = app.store.clone();
+        match tokio::task::spawn_blocking(move || crate::database::hold_active(&store)).await {
             Err(error) => {
+                tracing::warn!(%error, "Could not confirm backup admission");
+                return;
+            }
+            Ok(Ok(true)) => return,
+            Ok(Ok(false)) => {}
+            Ok(Err(error)) => {
                 tracing::warn!(error=%error, "scheduled backup admission could not read restore hold");
                 return;
             }
@@ -364,8 +458,15 @@ impl ScheduledBackup {
                     )
                 }
             };
-            self.next_due = finished + self.interval;
-            record_backup_outcome(app, result);
+            let delayed = result.as_ref().is_err_and(|error| error.is::<ChatDelay>());
+            self.next_due = finished + if delayed { CHAT_RECHECK } else { self.interval };
+            let app = app.clone();
+            if tokio::task::spawn_blocking(move || record_backup_outcome(&app, result))
+                .await
+                .is_err()
+            {
+                self.join_failed = true;
+            }
         }
     }
 
@@ -381,6 +482,21 @@ fn run_scheduled_backup(
     destination: &std::path::Path,
     control: &OnlineBackupControl,
 ) -> Result<PublishedBackup> {
+    let _admission = app
+        .chats
+        .admission
+        .try_lock()
+        .map_err(|error| match error {
+            std::sync::TryLockError::WouldBlock => anyhow::Error::new(ChatDelay::Busy),
+            std::sync::TryLockError::Poisoned(_) => anyhow!("Chat ownership is unavailable."),
+        })?;
+    if crate::chat::active(&*app.store.lock()?)? > 0 {
+        return Err(ChatDelay::Open.into());
+    }
+    if app.is_draining() || crate::database::hold_active(&app.store)? {
+        bail!("scheduled backup suppressed before copying because service is draining or a restore hold is active")
+    }
+    crate::database::validate_online_backup_destination(&app.paths, &lock, destination)?;
     record_backup_event(
         app,
         "info",
@@ -389,12 +505,6 @@ fn run_scheduled_backup(
         None,
         serde_json::json!({"destination":destination}),
     );
-    crate::database::validate_online_backup_destination(&app.paths, &lock, destination)?;
-    let _admission = app
-        .chats
-        .admission
-        .try_lock()
-        .map_err(|_| anyhow::anyhow!("Chat is changing. Backup deferred."))?;
     crate::chat::require_closed(&*app.store.lock()?)?;
     if app.is_draining() || crate::database::hold_active(&app.store)? {
         bail!("scheduled backup suppressed before copying because service is draining or a restore hold is active")
@@ -403,7 +513,19 @@ fn run_scheduled_backup(
 }
 
 fn record_backup_outcome(app: &Application, result: Result<PublishedBackup>) {
+    if result.as_ref().is_err_and(|error| error.is::<ChatDelay>())
+        && backup_summary(app).is_some_and(|entry| entry.outcome == "chat_deferred")
+    {
+        // Rechecking an open chat should not displace other diagnostics.
+        return;
+    }
     let (severity, outcome, operation_id, detail) = match result {
+        Err(error) if error.is::<ChatDelay>() => (
+            "info",
+            "chat_deferred",
+            None,
+            serde_json::json!({"action":"Close all chats. AgentPane will try again automatically."}),
+        ),
         Err(error) => (
             "warn",
             "unpublished",
@@ -431,10 +553,17 @@ fn record_backup_outcome(app: &Application, result: Result<PublishedBackup>) {
             )
         }
     };
+    if let Err(error) = save_backup_summary(app, outcome, operation_id.as_deref()) {
+        tracing::warn!(%error, "Scheduled backup status could not be saved");
+    }
     record_backup_event(
         app,
         severity,
-        "backup.finished",
+        if outcome == "chat_deferred" {
+            "backup.deferred"
+        } else {
+            "backup.finished"
+        },
         outcome,
         operation_id.as_deref(),
         detail,
@@ -558,9 +687,16 @@ pub(crate) async fn serve_locked(
     if !restore_held {
         let _ = app.scheduler.reconcile_unknown()?;
     }
-    if let Some((_, destination)) = &backup_configuration {
+    if let Some((interval, destination)) = &backup_configuration {
+        use std::os::unix::fs::MetadataExt;
         crate::database::validate_online_backup_destination(&paths, &lock, destination)
             .context("scheduled backup destination is unsafe; choose a private destination outside the instance and repositories, or omit the backup flags")?;
+        let root = paths.root.metadata()?;
+        let scope = crate::store::json_hash(&(paths.root_key(),root.dev(),root.ino(),destination,interval.as_secs()))?;
+        app.backup_schedule.set(scope).map_err(|_| anyhow!("Backup configuration changed"))?;
+        if let Err(error) = save_backup_summary(&app, "scheduled", None) {
+            tracing::warn!(%error, "Backup history unavailable");
+        }
     }
     record_backup_event(
         &app,
@@ -789,6 +925,7 @@ pub(crate) async fn serve_locked(
         }
     }
 
+    app.request_drain();
     backup_cancelled.store(true, AtomicOrdering::SeqCst);
     let _ = shutdown_tx.send(true);
     app.mobile.shutdown().await;
@@ -818,6 +955,14 @@ pub(crate) async fn serve_locked(
         Err(_) => Some("Control connections did not close before the deadline.".into()),
     };
 
+    // A failed listener can bypass the ordinary drain observation.
+    let cleanup = Arc::clone(&app.store.cleanup);
+    let folders = app.scheduler.folders.clone();
+    tokio::task::spawn_blocking(move || {
+        folders.finish();
+        cleanup.finish()
+    })
+    .await??;
     let listener_failure = failure_tx
         .borrow()
         .clone()
@@ -1121,9 +1266,18 @@ fn command_features(features: &[String], command: &HumanCommand) -> Result<bool,
 }
 
 fn read_diagnostics(app: &Application) -> Result<Response> {
-    app.diagnostics
-        .read_sanitized(500)
-        .map(|events| Json(serde_json::json!({"events":events})).into_response())
+    let backup = app.backup_schedule.get().map(|_| {
+        let summary = backup_summary(app);
+        serde_json::json!({
+            "outcome":summary.as_ref().map_or("unknown", |s| s.outcome.as_str()),
+            "retention_warning":summary.as_ref().and_then(|s| s.retention_warning).unwrap_or(false),
+            "durability_warning":summary.as_ref().and_then(|s| s.durability_warning).unwrap_or(false),
+            "last_success":summary.and_then(|s| s.last_success)
+        })
+    });
+    app.diagnostics.read_sanitized(500).map(|events| {
+        Json(serde_json::json!({"events":events,"scheduled_backup":backup})).into_response()
+    })
 }
 
 fn runtime_bindings_bytes(app: &Application) -> Result<Vec<u8>> {
@@ -1488,6 +1642,7 @@ enum OperationSource {
         expected_epoch: String,
     },
     DesktopCheck {
+        rerun: Option<(String, i64)>,
         expected_candidate_hash: String,
     },
     DesktopCheckpoint {
@@ -1655,11 +1810,15 @@ fn execute_operation(
             (Some(check), None) => match source {
                 OperationSource::DesktopCheck {
                     expected_candidate_hash,
-                } => app.checks.run_selected_with_receipt(
+                    rerun,
+                } => app.checks.run_selected_request(
                     &operation_id,
                     &attempt_id,
                     &check,
                     Some(&expected_candidate_hash),
+                    rerun
+                        .as_ref()
+                        .map(|(id, revision)| (id.as_str(), *revision)),
                 ),
                 #[cfg(test)]
                 OperationSource::Browser => {
@@ -2283,11 +2442,107 @@ pub(crate) mod web_operation_tests {
         );
         assert!(!destination.exists());
         assert_eq!(app.drain_status().unwrap()["quiescent"], false);
+        app.backup_schedule.set("synthetic".into()).unwrap();
+        let due = Instant::now();
+        backup.worker = Some(tokio::spawn(
+            async move { (due, Err(ChatDelay::Open.into())) },
+        ));
+        backup.reap(&app).await;
+        assert_eq!(backup.next_due, due + CHAT_RECHECK);
+        assert_eq!(backup_summary(&app).unwrap().outcome, "chat_deferred");
+        assert!(!backup_due(due, backup.next_due, false, false, false));
         app.store
             .lock()
             .unwrap()
             .execute("UPDATE chats SET state='closed'", [])
             .unwrap();
+        let admission = app.chats.admission.lock().unwrap();
+        let busy = run_scheduled_backup(&app, lock.clone(), &destination, &control);
+        assert!(busy.is_err_and(|error| error.is::<ChatDelay>()));
+        drop(admission);
+        assert!(!destination.exists());
+        app.store
+            .lock()
+            .unwrap()
+            .execute("UPDATE chats SET state='held'", [])
+            .unwrap();
+        backup.tick(&app, &lock, due + CHAT_RECHECK).await;
+        backup.reap(&app).await;
+        assert!(!destination.exists());
+        assert_eq!(backup_summary(&app).unwrap().outcome, "chat_deferred");
+        app.store
+            .lock()
+            .unwrap()
+            .execute("UPDATE chats SET state='closed'", [])
+            .unwrap();
+        let retry = backup.next_due;
+        backup.tick(&app, &lock, retry).await;
+        backup.reap(&app).await;
+        let published = backup_summary(&app).unwrap();
+        assert!(published.last_success.is_some());
+        assert!(!backup_due(
+            Instant::now(),
+            backup.next_due,
+            false,
+            false,
+            false
+        ));
+        let uncertain = PublishedBackup {
+            snapshot: serde_json::json!({"operation_id":uuid::Uuid::new_v4().to_string()}),
+            publication: BackupPublication::DurabilityUnconfirmed("synthetic".into()),
+        };
+        record_backup_outcome(&app, Ok(uncertain));
+        assert_eq!(
+            backup_summary(&app).unwrap().last_success,
+            published.last_success
+        );
+        save_backup_summary(&app, "chat_deferred", None).unwrap();
+        save_backup_summary(&app, "scheduled", None).unwrap();
+        assert_eq!(backup_summary(&app).unwrap().durability_warning, Some(true));
+        let warning_id = uuid::Uuid::new_v4().to_string();
+        record_backup_outcome(
+            &app,
+            Ok(PublishedBackup {
+                snapshot: serde_json::json!({"operation_id":warning_id}),
+                publication: BackupPublication::RetentionWarning("synthetic".into()),
+            }),
+        );
+        let retained = backup_summary(&app).unwrap();
+        assert_eq!(
+            retained.last_operation.as_deref(),
+            Some(warning_id.as_str())
+        );
+        assert!(retained.durability_warning.is_none());
+        save_backup_summary(&app, "scheduled", None).unwrap();
+        record_backup_outcome(&app, Err(ChatDelay::Open.into()));
+        for _ in 0..501 {
+            record_backup_event(
+                &app,
+                "info",
+                "backup.configuration",
+                "configured",
+                None,
+                serde_json::json!({}),
+            );
+        }
+        let after_rotation = backup_summary(&app).unwrap();
+        assert_eq!(after_rotation.outcome, "chat_deferred");
+        assert_eq!(after_rotation.last_success, retained.last_success);
+        assert_eq!(after_rotation.retention_warning, Some(true));
+        // Use a regular file in place of the destination directory.
+        std::fs::remove_dir_all(&destination).unwrap();
+        std::fs::write(&destination, b"not a directory").unwrap();
+        let next = backup.next_due;
+        let before = Instant::now();
+        backup.tick(&app, &lock, next).await;
+        backup.reap(&app).await;
+        let failed = backup_summary(&app).unwrap();
+        assert_eq!(failed.outcome, "unpublished");
+        assert_eq!(failed.last_success, retained.last_success);
+        assert_eq!(failed.retention_warning, Some(true));
+        assert!(backup.next_due >= before + backup.interval);
+        assert_eq!(std::fs::read(&destination).unwrap(), b"not a directory");
+        std::fs::remove_file(&destination).unwrap();
         app.begin_drain().unwrap();
         assert!(app.is_draining());
         backup.tick(&app, &lock, Instant::now()).await;
@@ -3088,6 +3343,13 @@ pub(crate) mod web_operation_tests {
                 assert_eq!(send(body.clone()).status(), StatusCode::UNPROCESSABLE_ENTITY);
             }
             body["expected_candidate_hash"] = "reviewed".into();
+            for (prior, revision) in [(json!("run"), json!(null)), (json!(null), json!(1)),
+                (json!(""), json!(1)), (json!("run"), json!(0)), (json!("run"), json!("1"))] {
+                let mut invalid = body.clone();
+                invalid["prior_run_id"] = prior;
+                invalid["selected_revision"] = revision;
+                assert_eq!(send(invalid).status(), StatusCode::UNPROCESSABLE_ENTITY);
+            }
             assert!(serde_json::from_value::<WebOperation>(body.clone()).is_err());
             let stale = send(body.clone());
             let replay = send(body.clone());
@@ -4551,13 +4813,25 @@ updated: 2026-01-01T00:00:00Z
             );
         }
         assert!(blocker.is_file());
-        let expected_failure = std::fs::create_dir_all(&blocker).unwrap_err().to_string();
-        let failure: String = state.app.store.lock().unwrap().query_row(
-            "SELECT json_extract(result_json,'$.reason') FROM rework_intents WHERE new_attempt_id=?1",
-            [&staged.entity_id],
-            |row| row.get(0),
-        ).unwrap();
-        assert!(failure.contains(&expected_failure), "{failure}");
+        let (failure, recovering): (String, bool) = state
+            .app
+            .store
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT json_extract(i.result_json,'$.reason'),
+                    a.status='needs_recovery' AND t.attention='needs_recovery'
+             FROM rework_intents i JOIN attempts a ON a.id=i.new_attempt_id
+             JOIN tasks t ON t.id=a.task_id WHERE i.new_attempt_id=?1",
+                [&staged.entity_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert!(recovering);
+        assert!(
+            failure.contains("Could not inspect the reserved rework folder"),
+            "{failure}"
+        );
 
         let conflicting = HumanCommand::PrepareNextRunKnowledge {
             request: PrepareNextRunKnowledge {

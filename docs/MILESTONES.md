@@ -3,8 +3,8 @@
 **Now · Start fresh with [TRIP 0.19.0](#trip-explorer-workflow-upgrade).**
 Check the team on the Mac, then run the [joint trial](#joint-trial) with
 Android and iPhone. Record results in the [release checklist](STABILIZATION_CHECKLIST.md).
-Focus Queue is in the local build. The [compact UI redesign](#compact-ui-redesign)
-and [Slack Remote](#slack-remote) are follow-ups.
+Test the [Slack Remote pilot](#slack-remote) alongside native alerts.
+The [compact UI redesign](#compact-ui-redesign) is a follow-up.
 
 ## Now and next
 
@@ -17,7 +17,7 @@ Git-ignored `.local/` folder.
 | 01 | [Interactive Managers](#interactive-managers) | Next · Verify Claude Code and AGY Neon independently in Watch. |
 | 02 | [Permissions and overnight waits](#permissions-and-overnight-waits) | Next · Account for every request and find missed prompts. |
 | 03 | [Compact UI redesign](#compact-ui-redesign) | **Approved** · Four densities, resizable Queue, result review, live team and diff viewer. |
-| 04 | [Slack Remote](#slack-remote) | **Conditional** · Measure phone alerts before the [Slack pilot](SLACK_REMOTE.md). |
+| 04 | [Slack Remote](#slack-remote) | **Local pilot** · Compare [Slack 1](SLACK_REMOTE.md) with phone alerts. |
 | 05 | [Git worktrees and PR follow-up](#git-worktrees-and-pr-follow-up) | Proposed · Connect the reviewed commit to CI, comments and repair drafts. |
 | 06 | [New CLI versions (R11)](#new-cli-versions-r11) | Proposed · Establish which builds can be qualified on this Mac. |
 | 07 | [Shared activity and ACP](#shared-activity-and-acp) | Proposed · Pilot streamed activity with AGY. |
@@ -66,11 +66,11 @@ Local design references · [Approved plan](../.local/AGENTPANE_COMPACT_REDESIGN.
 
 ## Slack Remote
 
-**Proposed after the phone trial.** Compare wait, alert and response times on
+**Ready for a private-channel trial.** Compare wait, alert and response times on
 locked and backgrounded phones, on LAN and over Tailscale. Keep Android polling
-unchanged during the comparison. If missed alerts leave work idle, try Slack 1.
+unchanged. Record channel delivery and phone receipt separately.
 
-- **Slack 1.** Use an incoming webhook on the Mac for opt-in, one-way alerts to a private channel. Cover Manager questions, permission requests, blockers and review. Start with generic messages, quiet hours and duplicate suppression.
+- **Slack 1.** Opt into one-way alerts from the Mac for Manager questions, permissions, blockers, provider limits, review and local results awaiting a pull request decision. Choose projects, privacy, events and quiet hours. Completion is optional.
 - **Slack 2.** Consider links that reopen the current task after an access check, plus delayed alerts and digests.
 - **Slack 3.** Let a selected message become an editable draft. Saving it starts no agent.
 - **Deferred.** Reassess team sharing (Slack 4) after the pilot. Evaluate Slack MCP separately for authorized discussion context. Keep Manager replies, permissions, paid work and Git approvals inside AgentPane.

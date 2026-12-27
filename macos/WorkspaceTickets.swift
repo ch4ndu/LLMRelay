@@ -179,7 +179,13 @@ struct WorkspaceTicket: Identifiable {
                 status = waitReason ?? (delivery["reason"].present ? delivery["reason"].text : "Changes requested · Waiting for repair")
             } else {
                 lane = .done
-                status = (delivery.isNull ? "Accepted locally" : delivery.deliveryLabel) + (parked ? " · Place free" : "")
+                if delivery.isNull {
+                    status = "Accepted locally"
+                } else if delivery["state"] == "local" {
+                    status = "Accepted locally · " + delivery.deliveryLabel
+                } else {
+                    status = delivery.deliveryLabel
+                }
             }
         } else if parked && classification.0 == .running {
             lane = .queued

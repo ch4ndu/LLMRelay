@@ -1,3 +1,4 @@
+use crate::checks::{CheckChanged, CheckFilesUnavailable, CheckObservation};
 use crate::domain::{
     CurrentInputKind, CurrentInputUnavailableReason, DecisionActionBinding, DecisionControlPolicy,
     DecisionDisposition, DecisionEvidenceState, DecisionExplanation, DecisionNextAction,
@@ -218,7 +219,7 @@ fn tick_steps(app: &Application) -> Result<serde_json::Value> {
         };
         let value = match advanced {
             Ok(value) => value,
-            Err(error) if error.is::<ChecksHeld>() => continue,
+            Err(error) if error.is::<ChecksHeld>() || error.is::<CheckChanged>() => continue,
             Err(error) if ProviderFailureHeld::in_error(&error).is_some() => {
                 let refreshed = refreshed_attempt_decision(app, &attempt.id)?;
                 if fallback_decision.is_none() {
@@ -536,7 +537,7 @@ fn quiesce_retired_attempt_role(app: &Application) -> Result<Option<serde_json::
     ))
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 struct Attempt {
     id: String,
     task_id: String,
@@ -817,11 +818,25 @@ enum ImplementationSelection {
 
 enum ChecksSelection {
     MissingCandidate,
-    CheckFailed { check_id: String, status: String },
-    RunCheck { check_id: String },
-    NoSelectedChecks,
-    CheckExecutionUnsettled,
-    WaitForManagerStop { session_id: String },
+    CheckFailed {
+        check_id: String,
+        status: String,
+        run: String,
+        observed: CheckObservation,
+    },
+    RunCheck {
+        check_id: String,
+        observed: CheckObservation,
+    },
+    NoSelectedChecks(CheckObservation),
+    CheckExecutionUnsettled {
+        check_id: String,
+        run: String,
+        message: String,
+    },
+    WaitForManagerStop {
+        session_id: String,
+    },
     DispatchConformanceManager,
     StopManagerForConformance,
     ConformanceMissing,
@@ -830,7 +845,7 @@ enum ChecksSelection {
     WaitForFinalExplorerDecision,
     WaitForActivatedExplorer,
     ProviderHeld(ProviderFailureHeld),
-    Complete(ManagerCompletionBoundary),
+    Complete(ManagerCompletionBoundary, CheckObservation),
 }
 
 enum HandoffSelection {
@@ -1129,6 +1144,9 @@ fn single_agent_decision(
         SingleAgentStep::SettleProbe => ready("coordinator.single_agent.settle_probe"),
         SingleAgentStep::Hold { reason } => {
             waiting_on_person("workflow.single_agent.needs_person", Some(reason))
+        }
+        SingleAgentStep::CheckWait(wait) => {
+            waiting_on_person("workflow.single_agent.needs_person", Some(wait.reason()))
         }
         SingleAgentStep::ReportedHold(report) => waiting_on_person(
             "workflow.single_agent.needs_person",
@@ -2715,24 +2733,61 @@ fn evaluate_implementation(
     Ok(decision)
 }
 
+#[cfg(test)]
+pub(crate) fn selected_check_tick(db: &Connection, id: &str) -> Result<String> {
+    let Some(attempt) = attempts_from_connection(db, true)?
+        .into_iter()
+        .find(|a| a.id == id)
+    else {
+        return Ok("inactive".into());
+    };
+    Ok(match classify_checks(db, &attempt)? {
+        ChecksSelection::CheckFailed { status, .. } => status,
+        ChecksSelection::RunCheck { check_id, .. } => format!("run {check_id}"),
+        _ => "waiting".into(),
+    })
+}
+
 fn classify_checks(connection: &Connection, attempt: &Attempt) -> Result<ChecksSelection> {
     let Some(candidate) = attempt.candidate_hash.as_deref() else {
         return Ok(ChecksSelection::MissingCandidate);
     };
     crate::delivery::round::require(connection, &attempt.id)?;
-    if !crate::workflow::progression::waived(connection, &attempt.id, "checks", candidate)? {
-        if let Some((check_id, status)) = blocked_check_on(connection, attempt, candidate)? {
-            return Ok(ChecksSelection::CheckFailed { check_id, status });
+    let waived =
+        crate::workflow::progression::waived(connection, &attempt.id, "checks", candidate)?;
+    let observe = || CheckObservation::read(connection, &attempt.id, true);
+    if let Some((check_id, status, run)) = blocked_check_on(connection, attempt, candidate)? {
+        if status == "active" {
+            let name = check_name_on(connection, &check_id)?;
+            let mut message = format!("Waiting for {name} to finish.");
+            if waived {
+                message.push_str(" The waiver does not stop a running check.");
+            }
+            return Ok(ChecksSelection::CheckExecutionUnsettled {
+                check_id,
+                run,
+                message,
+            });
         }
+        if status == "uncertain" || !waived {
+            return Ok(ChecksSelection::CheckFailed {
+                check_id,
+                status,
+                run,
+                observed: observe()?,
+            });
+        }
+    }
+    if !waived {
+        let (configured, _) = selected_check_completion_on(connection, attempt, candidate)?;
         if let Some(check_id) = next_required_check_on(connection, attempt, candidate)? {
-            return Ok(ChecksSelection::RunCheck { check_id });
+            return Ok(ChecksSelection::RunCheck {
+                check_id,
+                observed: observe()?,
+            });
         }
-        let (configured, unsettled) = selected_check_completion_on(connection, attempt, candidate)?;
         if configured == 0 {
-            return Ok(ChecksSelection::NoSelectedChecks);
-        }
-        if unsettled {
-            return Ok(ChecksSelection::CheckExecutionUnsettled);
+            return Ok(ChecksSelection::NoSelectedChecks(observe()?));
         }
     }
     if !manager_conformance_ready_on(connection, attempt)? {
@@ -2779,9 +2834,10 @@ fn classify_checks(connection: &Connection, attempt: &Attempt) -> Result<ChecksS
         Some(false) => return Ok(ChecksSelection::WaitForActivatedExplorer),
         Some(true) => {}
     }
-    Ok(ChecksSelection::Complete(manager_completion_boundary(
-        connection, attempt,
-    )?))
+    Ok(ChecksSelection::Complete(
+        manager_completion_boundary(connection, attempt)?,
+        CheckObservation::read(connection, &attempt.id, true)?,
+    ))
 }
 
 fn held_check_decision(
@@ -2827,7 +2883,9 @@ fn evaluate_checks(
             serde_json::json!({"phase":attempt.phase}),
             serde_json::json!({"action":"held","reason":"frozen_candidate_missing"}),
         ),
-        ChecksSelection::CheckFailed { check_id, status } => phase_wait_decision(
+        ChecksSelection::CheckFailed {
+            check_id, status, ..
+        } => phase_wait_decision(
             attempt,
             prerequisites,
             "workflow.check_failure",
@@ -2842,7 +2900,7 @@ fn evaluate_checks(
                 "status":status,
             }),
         ),
-        ChecksSelection::RunCheck { check_id } => phase_wait_decision(
+        ChecksSelection::RunCheck { check_id, .. } => phase_wait_decision(
             attempt,
             prerequisites,
             "workflow.selected_check_authority_unobserved",
@@ -2857,7 +2915,7 @@ fn evaluate_checks(
                 "check_id":check_id,
             }),
         ),
-        ChecksSelection::NoSelectedChecks => phase_wait_decision(
+        ChecksSelection::NoSelectedChecks(_) => phase_wait_decision(
             attempt,
             prerequisites,
             "workflow.no_plan_selected_trip_checks",
@@ -2867,15 +2925,25 @@ fn evaluate_checks(
             serde_json::json!({"selected_checks_revision":attempt.selected_checks_revision}),
             serde_json::json!({"action":"held","reason":"no_plan_selected_trip_checks"}),
         ),
-        ChecksSelection::CheckExecutionUnsettled => phase_wait_decision(
+        ChecksSelection::CheckExecutionUnsettled {
+            check_id,
+            run,
+            message,
+        } => blocked_attempt_decision(
             attempt,
-            prerequisites,
             "workflow.check_execution_unsettled",
-            DecisionDisposition::Held,
-            DecisionEvidenceState::Uncertain,
+            DecisionDisposition::Waiting,
+            DecisionEvidenceState::Pending,
             DecisionOwner::Service,
-            serde_json::json!({"candidate_hash":candidate}),
-            serde_json::json!({"action":"held","reason":"check_failure"}),
+            serde_json::json!({"candidate_hash":candidate,"check_id":check_id,
+                "check_run_id":run}),
+            Some(message.clone()),
+            prerequisites,
+            serde_json::json!({"action":"waiting","for":"check_execution",
+                "check_id":check_id,"check_run_id":run,"message":message}),
+            AttemptDecisionFlow::Observe,
+            None,
+            Vec::new(),
         ),
         ChecksSelection::WaitForManagerStop { session_id } => phase_wait_decision(
             attempt,
@@ -2960,7 +3028,7 @@ fn evaluate_checks(
             }),
         ),
         ChecksSelection::ProviderHeld(held) => provider_hold_decision(attempt, prerequisites, held),
-        ChecksSelection::Complete(boundary) => manager_boundary_decision(
+        ChecksSelection::Complete(boundary, _) => manager_boundary_decision(
             attempt,
             prerequisites,
             "completed_checks_and_final_explorer",
@@ -3601,20 +3669,38 @@ fn classify_attempt_for_tick(
             transaction.commit()?;
             return Ok(None);
         };
-        let decision = evaluate_attempt(&transaction, &attempt)?;
-        if matches!(
+        let mut decision = evaluate_attempt(&transaction, &attempt)?;
+        if let AttemptAdvance::Checks(ChecksSelection::RunCheck { check_id, observed }) =
+            &mut decision.advance
+        {
+            observed.bind_inputs(&transaction, attempt_id, check_id)?;
+        }
+        let observed_at = Utc::now().to_rfc3339();
+        transaction.commit()?;
+        // A provisional check decision is audited only when the guarded
+        // transition commits. A superseded read has no effect to record.
+        if !matches!(
+            decision.advance,
+            AttemptAdvance::Checks(
+                ChecksSelection::RunCheck { .. }
+                    | ChecksSelection::CheckFailed { .. }
+                    | ChecksSelection::NoSelectedChecks(_)
+            )
+        ) && matches!(
             decision.explanation.disposition,
             DecisionDisposition::Waiting
                 | DecisionDisposition::Held
                 | DecisionDisposition::RetryDeferred
         ) {
-            audit_coordinator_decision(
-                &transaction,
+            if !record_attempt_observation(
+                &mut connection,
+                &attempt,
                 &decision.explanation,
-                &Utc::now().to_rfc3339(),
-            )?;
+                &observed_at,
+            )? {
+                return Ok(None);
+            }
         }
-        transaction.commit()?;
         Ok(Some((attempt, decision)))
     };
     classify().map_err(|error| {
@@ -3626,6 +3712,23 @@ fn classify_attempt_for_tick(
             serde_json::json!({}),
         )
     })
+}
+
+// This records an observation, never dispatch authority. A transcript frame
+// on another connection must not hold up the whole queue.
+fn record_attempt_observation(
+    connection: &mut Connection,
+    attempt: &Attempt,
+    decision: &DecisionExplanation,
+    observed_at: &str,
+) -> Result<bool> {
+    let write = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if !active_attempts_from_connection(&write)?.contains(attempt) {
+        return Ok(false);
+    }
+    audit_coordinator_decision(&write, decision, observed_at)?;
+    write.commit()?;
+    Ok(true)
 }
 
 fn refreshed_attempt_decision(
@@ -3651,7 +3754,7 @@ fn audit_coordinator_decision(
             "SELECT detail_json FROM audit_events
              WHERE event_code='decision.explanation.changed'
                AND entity_kind='task' AND entity_id=?1
-             ORDER BY created_at DESC,rowid DESC LIMIT 1",
+             ORDER BY rowid DESC LIMIT 1",
             params![task_id],
             |row| row.get(0),
         )
@@ -4607,13 +4710,26 @@ fn consume_review_result(
         "final" => "final_verifier",
         _ => bail!("unknown review kind"),
     };
-    let now = Utc::now().to_rfc3339();
     let mut connection = app.store.admission_connection()?;
-    let transaction = connection.transaction()?;
-    let row = eligible_review_result(&transaction, attempt, kind, expected_role)?;
-    let Some((request_id, result_id, verdict, summary, metadata)) = row else {
+    let read = connection.transaction()?;
+    let Some(observed) = eligible_review_result(&read, attempt, kind, expected_role)? else {
         return Ok(None);
     };
+    let access = if kind == "plan" && observed.2 == "needs_rework" {
+        Some(task_access::InspectedGrant::read(&read, &attempt.id, true)?)
+    } else {
+        None
+    };
+    read.commit()?;
+
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if eligible_review_result(&transaction, attempt, kind, expected_role)?.as_ref()
+        != Some(&observed)
+    {
+        return Ok(None);
+    }
+    let (request_id, result_id, verdict, summary, metadata) = observed;
+    let now = Utc::now().to_rfc3339();
     if !["approved", "request_changes", "needs_rework"].contains(&verdict.as_str()) {
         bail!("review returned an unsupported verdict")
     }
@@ -4640,10 +4756,9 @@ fn consume_review_result(
             })));
         }
     }
-    let plan_revision_grant = if kind == "plan" && verdict == "needs_rework" {
-        task_access::grant_id_in(&transaction, &attempt.id)?
-    } else {
-        None
+    let plan_revision_grant = match access {
+        Some(grant) => grant.current(&transaction)?,
+        None => None,
     };
     let repair_held = crate::workflow::progression::prepare_correction(
         &transaction,
@@ -4788,20 +4903,8 @@ fn blocked_check_on(
     connection: &Connection,
     attempt: &Attempt,
     candidate: &str,
-) -> Result<Option<(String, String)>> {
-    Ok(connection
-        .query_row(
-            "SELECT COALESCE(check_id,suite_name),status FROM check_runs
-             WHERE attempt_id=?1 AND candidate_hash=?2
-               AND selected_check_revision=(SELECT selected_checks_revision FROM attempts WHERE id=?1)
-               AND (status IN ('launch_ambiguous','launch_failed','precondition_failed')
-                 OR launch_state='capture_failed'
-                 OR (status='finished' AND COALESCE(exit_code,-1)!=0))
-             ORDER BY created_at DESC LIMIT 1",
-            params![attempt.id, candidate],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .optional()?)
+) -> Result<Option<(String, String, String)>> {
+    crate::checks::trip_blocker(connection, &attempt.id, candidate, None)
 }
 
 fn next_required_check_on(
@@ -4809,23 +4912,7 @@ fn next_required_check_on(
     attempt: &Attempt,
     candidate: &str,
 ) -> Result<Option<String>> {
-    Ok(connection
-        .query_row(
-            "SELECT selected.check_id FROM trip_selected_checks selected
-             JOIN attempts current ON current.id=selected.attempt_id
-             WHERE selected.attempt_id=?1
-               AND selected.revision=current.selected_checks_revision AND selected.required=1
-               AND NOT EXISTS(SELECT 1 FROM check_runs run
-                 WHERE run.attempt_id=selected.attempt_id AND run.candidate_hash=?2
-                   AND run.check_id=selected.check_id
-                   AND run.selected_check_revision=selected.revision
-                   AND run.status='finished' AND run.exit_code=0
-                   AND run.freshness_state='current')
-             ORDER BY selected.check_id LIMIT 1",
-            params![attempt.id, candidate],
-            |row| row.get(0),
-        )
-        .optional()?)
+    crate::checks::next_trip_check(connection, &attempt.id, candidate)
 }
 
 fn selected_check_completion_on(
@@ -4841,7 +4928,7 @@ fn selected_check_completion_on(
                      AND selected.required=1),
                 EXISTS(SELECT 1 FROM check_runs
                   WHERE attempt_id=?1 AND candidate_hash=?2
-                    AND status IN ('running','recovery_required'))",
+                    AND status IN ('launch_reserved','running','recovery_required'))",
         params![attempt.id, candidate],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?)
@@ -4887,39 +4974,216 @@ fn final_explorer_ready_on(
         .optional()?)
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static BEFORE_CHECK_HOLD: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
+}
+
+fn publish_check_hold(
+    app: &Application,
+    attempt: &Attempt,
+    expected: &CheckObservation,
+    check: Option<&str>,
+    run: Option<&str>,
+    hold: AttentionHold<'_>,
+) -> Result<bool> {
+    let candidate = attempt
+        .candidate_hash
+        .as_deref()
+        .context("Missing check candidate")?;
+    let mut reader = app.store.admission_connection()?;
+    let read = reader.transaction()?;
+    let observed = CheckObservation::read(&read, &attempt.id, true)?;
+    if !observed.same_obligation(expected)
+        || (run.is_none() && !expected.current(&read, &attempt.id)?)
+        || !observed.current(&read, &attempt.id)?
+    {
+        return Ok(false);
+    }
+    let inspection = if hold.code == "check_files_unavailable" {
+        None
+    } else {
+        Some(observed.inspect(&read, &attempt.id)?)
+    };
+    if hold.code == "check_needs_approval"
+        && crate::checks::selected_authorized_on(
+            &read,
+            &attempt.id,
+            check.context("Missing check selection")?,
+        )?
+    {
+        return Ok(false);
+    }
+    read.commit()?;
+    #[cfg(test)]
+    if let Some(change) = BEFORE_CHECK_HOLD.take() {
+        change();
+    }
+    if inspection.is_none()
+        && !observed.files_unavailable(
+            &app.store,
+            &attempt.id,
+            check.context("Missing selected check")?,
+        )?
+    {
+        return Ok(false);
+    }
+    let mut connection = app.store.lock()?;
+    let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if !observed.current(&tx, &attempt.id)?
+        || inspection.is_some_and(|files| files.verify().is_err())
+    {
+        return Ok(false);
+    }
+    let blocked = blocked_check_on(&tx, attempt, candidate)?;
+    let same = match (check, run) {
+        (Some(check), Some(run)) => blocked.is_some_and(|(id, status, actual)| {
+            id == check
+                && actual == run
+                && match hold.code {
+                    "check_not_started" => status == "not_started",
+                    "check_interrupted" => status == "interrupted",
+                    "check_evidence_incomplete" => status == "incomplete",
+                    "check_failed" => status == "finished",
+                    _ => status == "uncertain",
+                }
+        }),
+        (Some(check), None) => {
+            blocked.is_none()
+                && next_required_check_on(&tx, attempt, candidate)?.as_deref() == Some(check)
+                && !selected_check_completion_on(&tx, attempt, candidate)?.1
+        }
+        (None, None) => {
+            blocked.is_none()
+                && selected_check_completion_on(&tx, attempt, candidate)? == (0, false)
+        }
+        _ => false,
+    };
+    if !same {
+        return Ok(false);
+    }
+    commit_check_hold(tx, attempt, candidate, check, run, hold, None)
+}
+
+fn publish_check_safety_hold(
+    app: &Application,
+    attempt: &Attempt,
+    observed: &CheckObservation,
+    check: &str,
+    run: &str,
+    hold: AttentionHold<'_>,
+) -> Result<bool> {
+    let candidate = attempt
+        .candidate_hash
+        .as_deref()
+        .context("Missing check candidate")?;
+    let mut connection = app.store.lock()?;
+    let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if !observed.current_for_progress(&tx, &attempt.id)?
+        || !crate::workflow::progression::waived(&tx, &attempt.id, "checks", candidate)?
+        || !blocked_check_on(&tx, attempt, candidate)?
+            .is_some_and(|(id, state, actual)| id == check && state == "uncertain" && actual == run)
+    {
+        return Ok(false);
+    }
+    commit_check_hold(tx, attempt, candidate, Some(check), Some(run), hold, None)
+}
+
+fn commit_check_hold(
+    tx: rusqlite::Transaction<'_>,
+    attempt: &Attempt,
+    candidate: &str,
+    check: Option<&str>,
+    run: Option<&str>,
+    hold: AttentionHold<'_>,
+    previous_approval: Option<&str>,
+) -> Result<bool> {
+    let (status, attention) = if let Some(event) = previous_approval {
+        if !current_attention_hold(&tx, &attempt.id, "needs_input")?
+            .is_some_and(|h| h.event_id == event && h.reason == "check_needs_approval")
+        {
+            return Ok(false);
+        }
+        ("needs_input", "needs_input")
+    } else {
+        ("running", "none")
+    };
+    let now = Utc::now().to_rfc3339();
+    if tx.execute(
+        "UPDATE attempts SET status='needs_input',updated_at=?1 WHERE id=?2 AND task_id=?3
+          AND phase='checks' AND candidate_hash=?4 AND status=?5 AND selected_checks_revision=?6",
+        params![
+            now,
+            attempt.id,
+            attempt.task_id,
+            candidate,
+            status,
+            attempt.selected_checks_revision
+        ],
+    )? != 1
+    {
+        return Ok(false);
+    }
+    if tx.execute(
+        "UPDATE tasks SET attention='needs_input',version=version+1,updated_at=?1
+          WHERE id=?2 AND version=?3 AND attention=?4",
+        params![now, attempt.task_id, attempt.task_version, attention],
+    )? != 1
+    {
+        return Ok(false);
+    }
+    tx.execute(
+        "INSERT INTO audit_events(id,operation_id,actor_kind,event_code,entity_kind,entity_id,detail_json,created_at)
+         VALUES(?1,?2,'service','attempt.attention.changed','attempt',?3,?4,?5)",
+        params![uuid::Uuid::new_v4().to_string(),uuid::Uuid::new_v4().to_string(),attempt.id,
+            serde_json::json!({"attention":"needs_input","reason":hold.code,"message":hold.message,
+                "check_id":check,"check_run_id":run,"candidate":candidate,
+                "revision":attempt.selected_checks_revision}).to_string(),now],
+    )?;
+    tx.commit()?;
+    Ok(true)
+}
+
 pub(crate) fn settle_selected_check_result(
     app: &Application,
     task_id: &str,
     attempt_id: &str,
     check_id: &str,
     result: serde_json::Value,
+    observed: Option<&CheckObservation>,
 ) -> Result<serde_json::Value> {
     if result["evidence"]["task_access_stop_reason"].is_null()
-        && result
-            .get("recovery_required")
-            .and_then(serde_json::Value::as_bool)
-            != Some(true)
-        && result.get("passed").and_then(serde_json::Value::as_bool) != Some(true)
+        && result["recovery_required"] != true
+        && result["passed"] != true
     {
-        set_attention(
-            app,
-            task_id,
-            attempt_id,
-            "needs_input",
-            AttentionHold {
-                code: "check_failed",
-                message: format!(
-                    "The check {} did not pass. Open the Checks tab to read its result, then decide how to continue.",
-                    check_display_name(app, check_id)?
-                ),
-            },
-        )?;
+        let run = result["check_id"]
+            .as_str()
+            .context("Missing completed check run")?;
+        let attempt = active_attempts(app)?
+            .into_iter()
+            .find(|a| a.id == attempt_id && a.task_id == task_id);
+        if let Some(attempt) = attempt {
+            publish_check_hold(app, &attempt, observed.context("Missing selected check")?,
+                Some(check_id), Some(run), AttentionHold {
+                    code: "check_failed",
+                    message: format!("The check {} did not pass. Open Checks to review the result before requesting changes.",
+                        check_display_name(app, check_id)?),
+                })?;
+        }
     }
-    Ok(serde_json::json!({
-        "action":"check_finished",
-        "check_id":check_id,
-        "result":result,
-    }))
+    Ok(serde_json::json!({"action":"check_finished","check_id":check_id,"result":result}))
+}
+
+fn check_failure_hold(name: &str, status: &str) -> AttentionHold<'static> {
+    let (code, message) = match status {
+        "interrupted" => ("check_interrupted", format!("{name} stopped without a passing result. Recovery confirmed it stopped. Review Checks before deciding whether to waive checks for this revision.")),
+        "incomplete" => ("check_evidence_incomplete", format!("{name} exited successfully but its input evidence is missing. Review the saved run in Checks.")),
+        "not_started" => ("check_not_started", format!("{name} never started. Choose Retry to recheck permissions and try again.")),
+        "uncertain" => ("check_uncertain", format!("AgentPane cannot confirm that {name} stopped safely. Review recovery in Diagnostics.")),
+        _ => ("check_failed", format!("The check {name} did not pass. Open Checks to review the result before requesting changes.")),
+    };
+    AttentionHold { code, message }
 }
 
 fn advance_checks(
@@ -4929,73 +5193,139 @@ fn advance_checks(
 ) -> Result<serde_json::Value> {
     match selection {
         ChecksSelection::MissingCandidate => bail!("checks require a frozen candidate"),
-        ChecksSelection::CheckFailed { check_id, status } => {
-            set_attention(
+        ChecksSelection::CheckFailed {
+            check_id,
+            status,
+            run,
+            observed,
+        } => {
+            let name = check_display_name(app, &check_id)?;
+            let hold = check_failure_hold(&name, &status);
+            if status == "uncertain" && observed.waived {
+                if !publish_check_safety_hold(app, attempt, &observed, &check_id, &run, hold)? {
+                    return Ok(waiting(attempt, "check_recovery"));
+                }
+            } else if !publish_check_hold(
                 app,
-                &attempt.task_id,
-                &attempt.id,
-                "needs_input",
-                AttentionHold {
-                    code: "check_failed",
-                    message: format!(
-                        "The check {} did not pass. Open the Checks tab to read its result, then decide how to continue.",
-                        check_display_name(app, &check_id)?
-                    ),
-                },
-            )?;
+                attempt,
+                &observed,
+                Some(&check_id),
+                Some(&run),
+                hold,
+            )? {
+                return Ok(waiting(attempt, "check_changed"));
+            }
             Ok(serde_json::json!({
-                "action":"held",
-                "hold_recorded":true,
-                "reason":"check_failure",
-                "suite":check_id,
-                "status":status,
+                "action":"held","hold_recorded":true,"reason":"check_failure",
+                "suite":check_id,"status":status,
             }))
         }
-        ChecksSelection::RunCheck { check_id } => {
-            if !app.checks.selected_authorized(&attempt.id, &check_id)? {
-                set_attention(
-                    app,
-                    &attempt.task_id,
-                    &attempt.id,
-                    "needs_input",
-                    AttentionHold {
-                        code: "check_needs_approval",
-                        message: format!(
-                            "The check {} needs your approval before it can run. Approve or deny it in Approvals or in the task's Checks tab.",
-                            check_display_name(app, &check_id)?
-                        ),
-                    },
-                )?;
+        ChecksSelection::RunCheck { check_id, observed } => {
+            if observed.unavailable_message().is_none()
+                && !app.checks.selected_authorized(&attempt.id, &check_id)?
+            {
+                let hold = AttentionHold {
+                    code: "check_needs_approval",
+                    message: approval_wait_message(&check_display_name(app, &check_id)?),
+                };
+                if !publish_check_hold(app, attempt, &observed, Some(&check_id), None, hold)? {
+                    return Err(CheckChanged.into());
+                }
                 return Ok(serde_json::json!({
-                    "action":"held",
-                    "hold_recorded":true,
-                    "reason":"selected_check_requires_service_permission",
-                    "check_id":check_id,
+                    "action":"held","hold_recorded":true,
+                    "reason":"selected_check_requires_service_permission","check_id":check_id,
                 }));
             }
-            let result = app.checks.run_selected(&attempt.id, &check_id)?;
-            settle_selected_check_result(app, &attempt.task_id, &attempt.id, &check_id, result)
-        }
-        ChecksSelection::NoSelectedChecks => {
-            set_attention(
+            let result = match app.checks.run_observed(&attempt.id, &check_id, &observed) {
+                Ok(value) => value,
+                Err(error)
+                    if error.is::<CheckFilesUnavailable>()
+                        && !error.is::<crate::checks::CheckLaunchError>() =>
+                {
+                    let hold = AttentionHold {
+                        code: "check_files_unavailable",
+                        message: file_wait_message(&observed, &error),
+                    };
+                    if !publish_check_hold(app, attempt, &observed, Some(&check_id), None, hold)? {
+                        return Err(CheckChanged.into());
+                    }
+                    return Ok(serde_json::json!({
+                        "action":"held","hold_recorded":true,"attempt_id":attempt.id,
+                        "reason":"check_files_unavailable","check_id":check_id
+                    }));
+                }
+                Err(error) => {
+                    let Some(launch) = error.downcast_ref::<crate::checks::CheckLaunchError>()
+                    else {
+                        return Err(error);
+                    };
+                    let blocked = {
+                        let db = app.store.lock()?;
+                        blocked_check_on(
+                            &db,
+                            attempt,
+                            attempt.candidate_hash.as_deref().unwrap_or_default(),
+                        )?
+                    };
+                    if let Some((id, status, run)) = blocked {
+                        if id == check_id && run == launch.0 {
+                            return advance_checks(
+                                app,
+                                attempt,
+                                ChecksSelection::CheckFailed {
+                                    check_id,
+                                    status,
+                                    run,
+                                    observed,
+                                },
+                            );
+                        }
+                    }
+                    // A new selection can retire the obligation while the old
+                    // reservation is being refused. It cannot inherit that hold.
+                    let db = app.store.lock()?;
+                    if db.query_row(
+                        &format!(
+                            "SELECT EXISTS(SELECT 1 FROM check_runs c
+                            WHERE c.id=?1 AND c.attempt_id=?2 AND c.check_id=?3
+                              AND c.status IN ('precondition_failed','launch_failed') AND ({}))",
+                            crate::recovery::CHECK_UNSPAWNED
+                        ),
+                        params![launch.0, attempt.id, check_id],
+                        |r| r.get::<_, bool>(0),
+                    )? {
+                        return Err(CheckChanged.into());
+                    }
+                    return Err(error);
+                }
+            };
+            settle_selected_check_result(
                 app,
                 &attempt.task_id,
                 &attempt.id,
-                "needs_input",
-                AttentionHold {
-                    code: "no_checks_selected",
-                    message: "The approved plan selected no verification checks, so the result cannot be verified. Request rework with the checks that apply, or cancel the task.".into(),
-                },
-            )?;
+                &check_id,
+                result,
+                Some(&observed),
+            )
+        }
+        ChecksSelection::NoSelectedChecks(observed) => {
+            if !publish_check_hold(app, attempt, &observed, None, None, AttentionHold {
+                code: "no_checks_selected",
+                message: "The approved plan selected no verification checks, so the result cannot be verified. Request rework with the checks that apply, or cancel the task.".into(),
+            })? {
+                return Err(CheckChanged.into());
+            }
             Ok(serde_json::json!({
-                "action":"held",
-                "hold_recorded":true,
-                "reason":"no_plan_selected_trip_checks",
+                "action":"held","hold_recorded":true,"reason":"no_plan_selected_trip_checks",
             }))
         }
-        ChecksSelection::CheckExecutionUnsettled => Ok(serde_json::json!({
-            "action":"held",
-            "reason":"check_failure",
+        ChecksSelection::CheckExecutionUnsettled {
+            check_id,
+            run,
+            message,
+        } => Ok(serde_json::json!({
+            "action":"waiting","for":"check_execution","attempt_id":attempt.id,
+            "check_id":check_id,"check_run_id":run,"message":message,
         })),
         ChecksSelection::WaitForManagerStop { session_id } => Ok(serde_json::json!({
             "action":"waiting",
@@ -5078,7 +5408,7 @@ fn advance_checks(
             "candidate_hash":attempt.candidate_hash,
         })),
         ChecksSelection::ProviderHeld(held) => Ok(provider_hold_wait(&attempt.id, &held)),
-        ChecksSelection::Complete(boundary) => {
+        ChecksSelection::Complete(boundary, observed) => {
             if let Some(wait) = advance_manager_boundary(
                 app,
                 attempt,
@@ -5091,7 +5421,7 @@ fn advance_checks(
                 .candidate_hash
                 .as_deref()
                 .ok_or_else(|| anyhow!("checks require a frozen candidate"))?;
-            if !consume_completed_checks(app, attempt, candidate)? {
+            if !consume_completed_checks(app, attempt, candidate, &observed)? {
                 return Ok(serde_json::json!({
                     "action":"waiting",
                     "for":"completed_checks_manager_boundary_recheck",
@@ -5375,7 +5705,27 @@ fn retry_one_guidance(
         .roles
         .retry_ready_guidance_excluding(deferred_attempts)?
         .into_iter()
-        .find(|value| value.get("state").and_then(|state| state.as_str()) != Some("queued")))
+        .find(|value| {
+            value["state"] != "queued" && value["action"] != "guidance_delivery_already_claimed"
+        }))
+}
+
+const CHECK_FILES_WAIT: &str = "The check has not started. Restore the reviewed files and check the input size limits, or request changes.";
+
+fn approval_wait_message(name: &str) -> String {
+    format!("The check {name} needs your approval before it can run. Review its permission in Approvals or in the task's Checks tab.")
+}
+
+fn file_wait_message(observed: &CheckObservation, error: &anyhow::Error) -> String {
+    error
+        .downcast_ref::<crate::checks::MissingCheckExecutable>()
+        .map(ToString::to_string)
+        .unwrap_or_else(|| {
+            observed
+                .unavailable_message()
+                .unwrap_or(CHECK_FILES_WAIT)
+                .to_owned()
+        })
 }
 
 fn release_one_check_obligation_hold(
@@ -5384,42 +5734,130 @@ fn release_one_check_obligation_hold(
     if crate::database::hold_active(store)? {
         return Ok(None);
     }
-    let mut connection = store.lock()?;
-    let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    for attempt in attempts_from_connection(&tx, false)? {
+    let mut reader = store.admission_connection()?;
+    let attempts = attempts_from_connection(&reader, false)?;
+    for attempt in attempts {
         if attempt.phase != "checks"
             || attempt.status != "needs_input"
             || attempt.attention != "needs_input"
         {
             continue;
         }
-        let reason: Option<String> = tx
-            .query_row(
-                "SELECT json_extract(detail_json,'$.reason') FROM audit_events
-             WHERE entity_kind='attempt' AND entity_id=?1 AND event_code='attempt.attention.changed'
-             ORDER BY created_at DESC,rowid DESC LIMIT 1",
-                params![attempt.id],
-                |row| row.get(0),
-            )
-            .optional()?
-            .flatten();
         let Some(candidate) = attempt.candidate_hash.as_deref() else {
             continue;
         };
-        let (check_id, release_reason) = match reason.as_deref() {
-            Some("check_needs_approval") => {
-                let Some(check_id) = next_required_check_on(&tx, &attempt, candidate)? else {
+        let read = reader.transaction()?;
+        let last_hold = |db: &Connection| -> Result<Option<(String, String)>> {
+            Ok(db.query_row(
+                "SELECT e.id,e.detail_json FROM audit_events e JOIN attempts a ON a.id=e.entity_id
+                 WHERE a.id=?1 AND a.status='needs_input' AND e.created_at>=a.updated_at
+                   AND json_extract(e.detail_json,'$.attention')='needs_input'
+                   AND e.rowid=(SELECT max(rowid) FROM audit_events WHERE entity_kind='attempt'
+                       AND entity_id=?1 AND event_code='attempt.attention.changed')",
+                [&attempt.id], |r| Ok((r.get(0)?, r.get(1)?)),
+            ).optional()?)
+        };
+        let Some(event) = last_hold(&read)? else {
+            continue;
+        };
+        let detail: serde_json::Value = serde_json::from_str(&event.1)?;
+        // A manual rerun can change which check is next. Reconcile its
+        // outcome before asking whether the original permission was granted.
+        if detail["reason"] == "check_needs_approval"
+            && detail["candidate"] == candidate
+            && detail["revision"] == attempt.selected_checks_revision
+            && detail["check_run_id"].is_null()
+        {
+            if let Some(blocker) = blocked_check_on(&read, &attempt, candidate)? {
+                let (check, status, run) = &blocker;
+                if status == "active"
+                    || !detail["check_id"]
+                        .as_str()
+                        .is_some_and(|peer| peer != check.as_str())
+                    || checks_held(&read, &attempt.id)?
+                    || !crate::checks::rerun_for_approval(&read, &attempt.id, &event.0, run)?
+                {
+                    continue;
+                }
+                let observed = CheckObservation::read(&read, &attempt.id, true)?;
+                if observed.waived && status != "uncertain" {
+                    continue;
+                }
+                let hold = check_failure_hold(&check_name_on(&read, check)?, status);
+                read.commit()?;
+                let mut connection = store.lock()?;
+                let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                if last_hold(&tx)?.as_ref() != Some(&event)
+                    || !observed.current_for_progress(&tx, &attempt.id)?
+                    || blocked_check_on(&tx, &attempt, candidate)?.as_ref() != Some(&blocker)
+                    || !crate::checks::rerun_for_approval(&tx, &attempt.id, &event.0, run)?
+                {
+                    continue;
+                }
+                if !commit_check_hold(
+                    tx,
+                    &attempt,
+                    candidate,
+                    Some(check),
+                    Some(run),
+                    hold,
+                    Some(&event.0),
+                )? {
+                    continue;
+                }
+                return Ok(Some(
+                    serde_json::json!({"action":"held","hold_recorded":true,
+                    "attempt_id":attempt.id,"reason":"check_failure","suite":check,"status":status}),
+                ));
+            }
+        }
+        let restored_pass = |db: &Connection| -> Result<bool> {
+            let (Some(check), Some(run)) =
+                (detail["check_id"].as_str(), detail["check_run_id"].as_str())
+            else {
+                return Ok(false);
+            };
+            Ok(detail["candidate"] == candidate
+                && detail["revision"] == attempt.selected_checks_revision
+                && crate::checks::restored_trip_pass(db, &attempt.id, candidate, check, run)?
+                && blocked_check_on(db, &attempt, candidate)?.is_none())
+        };
+        let (check_id, release_reason) = match detail["reason"].as_str() {
+            Some("check_evidence_incomplete") if restored_pass(&read)? => {
+                (None, "check_inputs_restored")
+            }
+            Some("check_uncertain")
+                if detail["candidate"] == candidate
+                    && detail["revision"] == attempt.selected_checks_revision
+                    && crate::checks::settled_check(
+                        &read,
+                        &attempt.id,
+                        candidate,
+                        detail["check_run_id"].as_str().unwrap_or_default(),
+                    )? =>
+            {
+                (None, "check_settled")
+            }
+            Some("check_needs_approval" | "check_files_unavailable") => {
+                let Some(check_id) = next_required_check_on(&read, &attempt, candidate)? else {
                     continue;
                 };
-                if !crate::checks::selected_authorized_on(&tx, &attempt.id, &check_id)? {
+                if detail["check_id"].as_str().is_some_and(|id| id != check_id)
+                    || detail["candidate"]
+                        .as_str()
+                        .is_some_and(|hash| hash != candidate)
+                    || detail["revision"]
+                        .as_i64()
+                        .is_some_and(|rev| rev != attempt.selected_checks_revision)
+                {
                     continue;
                 }
                 (Some(check_id), "selected_check_authorized")
             }
             Some("manager_confirmation_missing") => {
-                if !manager_conformance_ready_on(&tx, &attempt)?
-                    || next_required_check_on(&tx, &attempt, candidate)?.is_some()
-                    || selected_check_completion_on(&tx, &attempt, candidate)?.0 == 0
+                if !manager_conformance_ready_on(&read, &attempt)?
+                    || next_required_check_on(&read, &attempt, candidate)?.is_some()
+                    || selected_check_completion_on(&read, &attempt, candidate)?.0 == 0
                 {
                     continue;
                 }
@@ -5427,21 +5865,237 @@ fn release_one_check_obligation_hold(
             }
             _ => continue,
         };
-        if crate::trip::require_attempt_ready(&tx, &attempt.id, None).is_err()
+        let observed = CheckObservation::read(&read, &attempt.id, true)?;
+        let safety = release_reason == "check_settled";
+        if (!safety && observed.waived)
+            || !observed.current_for_progress(&read, &attempt.id)?
+            || !crate::workflow::unsettled_effects(&read, &attempt.id)?.is_empty()
+        {
+            continue;
+        }
+        let mut covered_file_wait = false;
+        if let Some(check) = check_id.as_deref() {
+            let file_wait = detail["reason"] == "check_files_unavailable";
+            if (file_wait && checks_held(&read, &attempt.id)?)
+                || (!file_wait
+                    && !crate::checks::selected_authorized_on(&read, &attempt.id, check)?)
+            {
+                continue;
+            }
+            // Restoration can expose a missing or denied permission. Replace
+            // only the reason, leaving the attempt held until both are ready.
+            let change = match observed.inspect_inputs(&read, store, &attempt.id, check) {
+                Ok(files) if file_wait => {
+                    covered_file_wait = detail["check_id"] == check
+                        && detail["candidate"] == candidate
+                        && detail["revision"] == attempt.selected_checks_revision
+                        && detail["check_run_id"].is_null()
+                        && observed.file_wait_covered(&read, &attempt.id, check)?;
+                    if covered_file_wait
+                        || crate::checks::selected_authorized_on(&read, &attempt.id, check)?
+                    {
+                        None
+                    } else {
+                        Some((
+                            "check_needs_approval",
+                            approval_wait_message(&check_name_on(&read, check)?),
+                            Some(files),
+                        ))
+                    }
+                }
+                Ok(_) => None,
+                Err(error) if shared_infrastructure_failure(&error) => return Err(error),
+                Err(error) if error.is::<CheckChanged>() || file_wait => continue,
+                Err(error) => Some((
+                    "check_files_unavailable",
+                    file_wait_message(&observed, &error),
+                    None,
+                )),
+            };
+            if let Some((reason, message, files)) = change {
+                read.commit()?;
+                let mut connection = store.lock()?;
+                let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                if last_hold(&tx)?.as_ref() != Some(&event)
+                    || !observed.current(&tx, &attempt.id)?
+                    || !crate::workflow::unsettled_effects(&tx, &attempt.id)?.is_empty()
+                    || blocked_check_on(&tx, &attempt, candidate)?.is_some()
+                    || next_required_check_on(&tx, &attempt, candidate)? != check_id
+                    || files.is_some_and(|inspection| inspection.verify().is_err())
+                {
+                    continue;
+                }
+                let now = Utc::now().to_rfc3339();
+                let mut updated = detail;
+                updated["reason"] = reason.into();
+                updated["message"] = message.into();
+                tx.execute(
+                    "INSERT INTO audit_events(id,operation_id,actor_kind,event_code,entity_kind,entity_id,detail_json,created_at)
+                     VALUES(?1,?2,'service','attempt.attention.changed','attempt',?3,?4,?5)",
+                    params![uuid::Uuid::new_v4().to_string(), uuid::Uuid::new_v4().to_string(),
+                        attempt.id, updated.to_string(), now],
+                )?;
+                tx.execute(
+                    "UPDATE attempts SET updated_at=?1 WHERE id=?2",
+                    params![now, attempt.id],
+                )?;
+                tx.execute(
+                    "UPDATE tasks SET version=version+1,updated_at=?1 WHERE id=?2",
+                    params![now, attempt.task_id],
+                )?;
+                tx.commit()?;
+                return Ok(Some(
+                    serde_json::json!({"action":"held","hold_recorded":true,
+                    "reason":reason,"attempt_id":attempt.id,"check_id":check}),
+                ));
+            }
+        }
+        let inspection = match observed.inspect_decision(
+            &read,
+            &attempt.id,
+            check_id.as_deref(),
+            covered_file_wait,
+        ) {
+            Ok(inspection) => inspection,
+            Err(error) if shared_infrastructure_failure(&error) => return Err(error),
+            Err(_) => continue,
+        };
+        read.commit()?;
+        let mut connection = store.lock()?;
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if last_hold(&tx)?.as_ref() != Some(&event)
             || !crate::workflow::unsettled_effects(&tx, &attempt.id)?.is_empty()
+            || crate::trip::require_attempt_ready_state(&tx, &attempt.id, None).is_err()
+            || inspection.verify().is_err()
+        {
+            continue;
+        }
+        if release_reason == "check_inputs_restored" {
+            if !observed.current(&tx, &attempt.id)? || !restored_pass(&tx)? {
+                continue;
+            }
+        } else if safety {
+            if !observed.current_for_progress(&tx, &attempt.id)?
+                || !crate::checks::settled_check(
+                    &tx,
+                    &attempt.id,
+                    candidate,
+                    detail["check_run_id"].as_str().unwrap_or_default(),
+                )?
+            {
+                continue;
+            }
+        } else if !observed.current(&tx, &attempt.id)?
+            || blocked_check_on(&tx, &attempt, candidate)?.is_some()
+            || next_required_check_on(&tx, &attempt, candidate)? != check_id
+            || (check_id.is_none() && !manager_conformance_ready_on(&tx, &attempt)?)
         {
             continue;
         }
         let now = Utc::now().to_rfc3339();
-        tx.execute("UPDATE tasks SET attention='none',version=version+1,updated_at=?1 WHERE id=?2 AND version=?3 AND attention='needs_input'",params![now,attempt.task_id,attempt.task_version])?;
-        tx.execute(
-            "UPDATE attempts SET status='running' WHERE id=?1 AND status='needs_input'",
-            params![attempt.id],
-        )?;
+        if tx.execute(
+            "UPDATE tasks SET attention='none',version=version+1,updated_at=?1
+             WHERE id=?2 AND version=?3 AND attention='needs_input'",
+            params![now, attempt.task_id, attempt.task_version],
+        )? != 1
+            || tx.execute(
+                "UPDATE attempts SET status='running' WHERE id=?1 AND status='needs_input'
+              AND phase='checks' AND candidate_hash=?2 AND selected_checks_revision=?3",
+                params![attempt.id, candidate, attempt.selected_checks_revision],
+            )? != 1
+        {
+            continue;
+        }
         record_hold_release(&tx, &attempt.id, release_reason, None, &now)?;
         tx.commit()?;
         return Ok(Some(
             serde_json::json!({"action":"check_approval_hold_released","attempt_id":attempt.id,"check_id":check_id,"reason":release_reason}),
+        ));
+    }
+    release_restored_single_check(store, &mut reader)
+}
+
+// An unspent approval hides the Mac permission button. Resume only the
+// original file wait when the saved inputs and authority are usable again.
+fn release_restored_single_check(
+    store: &crate::store::Store,
+    reader: &mut Connection,
+) -> Result<Option<serde_json::Value>> {
+    let waits = {
+        let mut statement = reader.prepare(
+            "SELECT a.id,e.id,json_extract(e.detail_json,'$.check_id'),json_extract(e.detail_json,'$.input_binding')
+             FROM attempts a JOIN tasks t ON t.id=a.task_id JOIN audit_events e ON e.entity_id=a.id
+             WHERE a.phase='awaiting_checks' AND a.status='needs_input' AND t.attention='needs_input'
+               AND e.created_at>=a.updated_at AND e.rowid=(SELECT max(last.rowid) FROM audit_events last
+                 WHERE last.entity_kind='attempt' AND last.entity_id=a.id AND last.event_code='single_agent.attempt.held')
+               AND json_type(e.detail_json,'$.input_binding')='text'
+               AND json_type(e.detail_json,'$.check_id')='text'",
+        )?;
+        let rows = statement
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows
+    };
+    for (attempt, event, check, binding) in waits {
+        let read = reader.transaction()?;
+        let prepare = || -> Result<_> {
+            let observed = CheckObservation::read(&read, &attempt, false)?;
+            if !observed.current(&read, &attempt)?
+                || checks_held(&read, &attempt)?
+                || !crate::checks::single_agent_check_clear(&read, &attempt, None)?
+                || observed.single_input_binding(&read, &attempt, &check)? != binding
+            {
+                return Ok(None);
+            }
+            let files = observed.inspect_inputs(&read, store, &attempt, &check)?;
+            Ok(Some((observed, files)))
+        };
+        let (observed, files) = match prepare() {
+            Ok(Some(ready)) => ready,
+            Err(error) if shared_infrastructure_failure(&error) => return Err(error),
+            _ => continue,
+        };
+        read.commit()?;
+        let mut db = store.lock()?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if !observed.current(&tx, &attempt)?
+            || files.verify().is_err()
+            || !crate::checks::single_agent_check_clear(&tx, &attempt, None)?
+        {
+            continue;
+        }
+        let now = Utc::now().to_rfc3339();
+        if tx.execute(
+            "UPDATE attempts SET status='running',updated_at=?1 WHERE id=?2 AND status='needs_input'
+               AND phase='awaiting_checks' AND EXISTS(SELECT 1 FROM audit_events e
+                 WHERE e.id=?3 AND e.created_at>=attempts.updated_at AND e.rowid=(
+                   SELECT max(rowid) FROM audit_events WHERE entity_id=?2 AND entity_kind='attempt'
+                     AND event_code='single_agent.attempt.held'))",
+            params![now, attempt, event],
+        )? != 1 || tx.execute(
+            "UPDATE tasks SET version=version+1,attention='none',updated_at=?1
+             WHERE id=(SELECT task_id FROM attempts WHERE id=?2) AND attention='needs_input'",
+            params![now, attempt],
+        )? != 1 {
+            continue;
+        }
+        tx.execute(
+            "UPDATE workflow_result_bindings SET state_reason=NULL,updated_at=?1
+             WHERE attempt_id=?2 AND state='awaiting_checks'",
+            params![now, attempt],
+        )?;
+        record_hold_release(&tx, &attempt, "check_files_restored", None, &now)?;
+        tx.commit()?;
+        return Ok(Some(
+            serde_json::json!({"action":"check_approval_hold_released",
+            "attempt_id":attempt,"check_id":check,"reason":"check_files_restored"}),
         ));
     }
     Ok(None)
@@ -5793,13 +6447,52 @@ enum SingleAgentStep {
     Resume,
     StopWriter(crate::store::SingleAgentStopReceipt),
     FreezeResult,
-    RunCheck { check_id: String },
+    RunCheck {
+        check_id: String,
+        observed: CheckObservation,
+    },
+    CheckWait(CheckWait),
     ChecksHeld,
     CompleteChecks,
     SettleProbe,
-    Hold { reason: String },
+    Hold {
+        reason: String,
+    },
     ReportedHold(WriterReport),
     Wait,
+}
+
+#[derive(PartialEq)]
+enum CheckWaitCause {
+    IdentityMismatch,
+    Missing,
+    Denied,
+    Failed,
+    Refused,
+}
+
+#[derive(PartialEq)]
+struct CheckWait {
+    result_id: String,
+    snapshot_id: String,
+    check_id: String,
+    check_key: String,
+    observed: CheckObservation,
+    run_id: Option<String>,
+    cause: CheckWaitCause,
+}
+
+impl CheckWait {
+    fn reason(&self) -> String {
+        let key = &self.check_key;
+        match self.cause {
+            CheckWaitCause::IdentityMismatch => format!("The selected check {key} no longer matches this run's configuration or candidate. Request changes."),
+            CheckWaitCause::Missing => format!("The check {key} needs your authorization before it runs against this result."),
+            CheckWaitCause::Denied => format!("You denied the check {key}, so this result cannot be accepted. Authorize it or request changes."),
+            CheckWaitCause::Failed => format!("The check {key} did not pass against this result. Read its output, then authorize a rerun or request changes."),
+            CheckWaitCause::Refused => format!("The check {key} never started. Review the files and command in Checks. Choose Allow one check to try again or request changes."),
+        }
+    }
 }
 
 /// The run's one writer session: status, recorded process-group quiescence.
@@ -5972,82 +6665,89 @@ fn selected_checks_step(connection: &Connection, attempt_id: &str) -> Result<Sin
     use crate::checks::SingleAgentCheckAuthorization;
     let selected = {
         let mut statement = connection.prepare(
-            "SELECT s.check_id,c.check_key FROM workflow_result_bindings r
+            "SELECT s.check_id,c.check_key,r.id,r.snapshot_id FROM workflow_result_bindings r
              JOIN workflow_check_selections s ON s.attempt_id=r.attempt_id AND s.revision=r.selected_check_revision
              JOIN execution_verification_checks c ON c.id=s.check_id
              WHERE r.attempt_id=?1 AND r.state='awaiting_checks' ORDER BY c.check_key",
         )?;
         let rows = statement
             .query_map(params![attempt_id], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         rows
     };
-    for (check_id, check_key) in selected {
+    for (check_id, check_key, result_id, snapshot_id) in selected {
         let Some(identity) =
             crate::checks::single_agent_check_identity(connection, attempt_id, &check_id)?
         else {
-            return Ok(SingleAgentStep::Hold {
-                reason: format!("The selected check {check_key} no longer matches this run's configuration or candidate; request changes."),
-            });
+            return Ok(SingleAgentStep::CheckWait(CheckWait {
+                observed: CheckObservation::read(connection, attempt_id, false)?,
+                result_id,
+                snapshot_id,
+                check_id,
+                check_key,
+                run_id: None,
+                cause: CheckWaitCause::IdentityMismatch,
+            }));
         };
-        let latest: Option<(String, Option<i64>, String, String)> = connection
-            .query_row(
-                "SELECT status,exit_code,freshness_state,created_at FROM check_runs
-                 WHERE attempt_id=?1 AND candidate_hash=?2 AND check_id=?3
-                 ORDER BY created_at DESC,rowid DESC LIMIT 1",
-                params![attempt_id, identity.candidate_hash, check_id],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-            )
-            .optional()?;
-        let failed_at = match latest {
-            Some((status, _, _, _))
-                if matches!(
-                    status.as_str(),
-                    "launch_reserved" | "running" | "recovery_required" | "launch_ambiguous"
-                ) =>
-            {
-                return Ok(SingleAgentStep::Wait)
+        let latest =
+            crate::checks::single_agent_check_run(connection, attempt_id, &check_id, &identity)?;
+        if latest
+            .as_ref()
+            .is_some_and(|run| run.pending() || run.uncertain() || run.status == "unavailable")
+        {
+            return Ok(SingleAgentStep::Wait);
+        }
+        if let Some(pass) = latest.as_ref().filter(|run| run.passed == Some(true)) {
+            if !crate::workflow::check_authorization_used(
+                connection,
+                &pass.id,
+                &identity.command_hash,
+                &identity.scope_hash,
+            )? {
+                return Ok(SingleAgentStep::Wait);
             }
-            Some((status, Some(0), freshness, _))
-                if status == "finished" && freshness == "current" =>
-            {
-                continue
-            }
-            Some((_, _, _, created_at)) => Some(created_at),
-            None => None,
-        };
+            continue;
+        }
+        if !crate::checks::single_agent_check_clear(connection, attempt_id, None)? {
+            return Ok(SingleAgentStep::Wait);
+        }
         let authorization = crate::checks::single_agent_check_authorization(
             connection, attempt_id, &check_id, &identity,
         )?;
-        return Ok(match authorization {
-            SingleAgentCheckAuthorization::Denied => SingleAgentStep::Hold {
-                reason: format!("You denied the check {check_key}, so this result cannot be accepted. Authorize it or request changes."),
-            },
-            SingleAgentCheckAuthorization::Authorized(id) => {
-                let authorized_at: String = connection.query_row(
-                    "SELECT created_at FROM workflow_check_authorizations WHERE id=?1",
-                    params![id],
-                    |row| row.get(0),
-                )?;
-                // A failed run is retried only under a decision made after it.
-                if failed_at.is_some_and(|failed| failed >= authorized_at) {
-                    SingleAgentStep::Hold {
-                        reason: format!("The check {check_key} did not pass against this result. Read its output, then authorize a rerun or request changes."),
-                    }
-                } else {
-                    SingleAgentStep::RunCheck { check_id }
-                }
+        let observed = CheckObservation::read(connection, attempt_id, false)?;
+        let cause = match authorization {
+            SingleAgentCheckAuthorization::Authorized(_) => {
+                return Ok(SingleAgentStep::RunCheck { check_id, observed });
             }
-            SingleAgentCheckAuthorization::TaskAccess(_) if failed_at.is_none() => SingleAgentStep::RunCheck { check_id },
-            SingleAgentCheckAuthorization::Missing if failed_at.is_none() => SingleAgentStep::Hold {
-                reason: format!("The check {check_key} needs your authorization before it runs against this result."),
-            },
-            SingleAgentCheckAuthorization::TaskAccess(_) | SingleAgentCheckAuthorization::Missing => SingleAgentStep::Hold {
-                reason: format!("The check {check_key} did not pass against this result. Read its output, then authorize a rerun or request changes."),
-            },
-        });
+            SingleAgentCheckAuthorization::TaskAccess(_) if latest.is_none() => {
+                return Ok(SingleAgentStep::RunCheck { check_id, observed });
+            }
+            SingleAgentCheckAuthorization::Denied => CheckWaitCause::Denied,
+            _ if latest
+                .as_ref()
+                .is_some_and(|run| run.status == "not_started") =>
+            {
+                CheckWaitCause::Refused
+            }
+            _ if latest.is_some() => CheckWaitCause::Failed,
+            _ => CheckWaitCause::Missing,
+        };
+        return Ok(SingleAgentStep::CheckWait(CheckWait {
+            result_id,
+            snapshot_id,
+            check_id,
+            check_key,
+            observed,
+            run_id: latest.map(|run| run.id),
+            cause,
+        }));
     }
     Ok(SingleAgentStep::CompleteChecks)
 }
@@ -6075,9 +6775,10 @@ fn advance_one_single_agent_attempt(app: &Application) -> Result<Option<serde_js
     for attempt_id in attempts {
         let step = {
             let reader = app.store.independent_reader()?;
-            let connection = reader.lock()?;
-            single_agent_step(&connection, &app.store.compatibility_bundles, &attempt_id).map_err(
-                |error| {
+            let mut connection = reader.lock()?;
+            let read = connection.transaction()?;
+            let mut step = single_agent_step(&read, &app.store.compatibility_bundles, &attempt_id)
+                .map_err(|error| {
                     subject_failure(
                         error,
                         &attempt_id,
@@ -6085,8 +6786,21 @@ fn advance_one_single_agent_attempt(app: &Application) -> Result<Option<serde_js
                         StepEffect::None,
                         serde_json::json!({"workflow":"single_agent"}),
                     )
-                },
-            )?
+                })?;
+            if let SingleAgentStep::RunCheck { check_id, observed } = &mut step {
+                observed
+                    .bind_inputs(&read, &attempt_id, check_id)
+                    .map_err(|error| {
+                        subject_failure(
+                            error,
+                            &attempt_id,
+                            SubjectStep::AttemptClassification,
+                            StepEffect::None,
+                            serde_json::json!({"workflow":"single_agent","check_id":check_id}),
+                        )
+                    })?;
+            }
+            step
         };
         let failure = |error: anyhow::Error, effect: StepEffect| {
             subject_failure(
@@ -6168,11 +6882,41 @@ fn advance_one_single_agent_attempt(app: &Application) -> Result<Option<serde_js
                     "action":"single_agent_result_captured","attempt_id":attempt_id,"capture":captured
                 })));
             }
-            SingleAgentStep::RunCheck { check_id } => {
-                let result = match app.checks.run_single_agent_check(&attempt_id, &check_id) {
+            SingleAgentStep::RunCheck { check_id, observed } => {
+                let result = match app.checks.run_observed(&attempt_id, &check_id, &observed) {
                     Ok(result) => result,
-                    Err(error) if error.is::<ChecksHeld>() => continue,
-                    Err(error) => return Err(failure(error, StepEffect::Possible)),
+                    Err(error)
+                        if error.is::<CheckFilesUnavailable>()
+                            && !error.is::<crate::checks::CheckLaunchError>() =>
+                    {
+                        let held = hold_single_agent_attempt(
+                            app,
+                            &attempt_id,
+                            &file_wait_message(&observed, &error),
+                            SingleAgentHold::CheckFiles(&observed, &check_id),
+                        )
+                        .map_err(|error| failure(error, StepEffect::None))?;
+                        if held.is_some() {
+                            return Ok(held);
+                        }
+                        continue;
+                    }
+                    Err(error) => {
+                        if let Some(launch) =
+                            error.downcast_ref::<crate::checks::CheckLaunchError>()
+                        {
+                            return hold_single_agent_attempt(
+                                app,
+                                &attempt_id,
+                                "The command never started. Review the files and command in Checks. Choose Allow one check to try again or request changes.",
+                                SingleAgentHold::CheckRefused(&observed, &check_id, &launch.0),
+                            ).map_err(|error| failure(error, StepEffect::Possible));
+                        }
+                        if error.is::<ChecksHeld>() || error.is::<CheckChanged>() {
+                            continue;
+                        }
+                        return Err(failure(error, StepEffect::Possible));
+                    }
                 };
                 return Ok(Some(serde_json::json!({
                     "action":"single_agent_check_finished","attempt_id":attempt_id,
@@ -6208,6 +6952,20 @@ fn advance_one_single_agent_attempt(app: &Application) -> Result<Option<serde_js
                     })));
                 }
             }
+            SingleAgentStep::CheckWait(wait) => {
+                let effect = if wait.cause == CheckWaitCause::Refused {
+                    StepEffect::Possible
+                } else {
+                    StepEffect::None
+                };
+                return hold_single_agent_attempt(
+                    app,
+                    &attempt_id,
+                    &wait.reason(),
+                    SingleAgentHold::CheckWait(&wait),
+                )
+                .map_err(|error| failure(error, effect));
+            }
             SingleAgentStep::Hold { reason } => {
                 return hold_single_agent_attempt(
                     app,
@@ -6233,6 +6991,9 @@ fn advance_one_single_agent_attempt(app: &Application) -> Result<Option<serde_js
 
 enum SingleAgentHold<'a> {
     Waiting,
+    CheckWait(&'a CheckWait),
+    CheckRefused(&'a CheckObservation, &'a str, &'a str),
+    CheckFiles(&'a CheckObservation, &'a str),
     FailedStep,
     ProbeRefused,
     Reported(&'a WriterReport),
@@ -6250,9 +7011,104 @@ fn hold_single_agent_attempt(
         detail["role_generation_id"] = serde_json::json!(report.role_generation_id);
         detail["outcome"] = serde_json::json!(report.outcome);
     }
+    let prepared = if matches!(
+        source,
+        SingleAgentHold::CheckWait(_) | SingleAgentHold::CheckRefused(..)
+    ) {
+        let mut reader = app.store.admission_connection()?;
+        let db = reader.transaction()?;
+        if let SingleAgentHold::CheckRefused(_, check, id) = source {
+            if crate::workflow::end::blocks_attempt(&db, attempt_id)? {
+                return Ok(None);
+            }
+            let proven = db.query_row(
+                &format!(
+                    "SELECT EXISTS(SELECT 1 FROM check_runs c WHERE c.id=?1 AND c.attempt_id=?2
+                 AND c.check_id=?3 AND ({}) AND ({}))",
+                    crate::checks::TERMINAL_REFUSAL,
+                    crate::recovery::CHECK_UNSPAWNED
+                ),
+                params![id, attempt_id, check],
+                |r| r.get::<_, bool>(0),
+            )?;
+            if !proven {
+                // A conflicting reservation may already have been atomically
+                // transferred to recovery by the owner. Do not hold it twice.
+                if db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM recovery_records WHERE attempt_id=?1
+                       AND state='attention_required' AND json_extract(detail_json,'$.check_id')=?2)",
+                    params![attempt_id, id], |r| r.get::<_, bool>(0),
+                )? {
+                    return Ok(None);
+                }
+                bail!("The check may have started. Review recovery before trying again.")
+            }
+        }
+        if !crate::checks::single_agent_check_clear(&db, attempt_id, None)? {
+            return Ok(None);
+        }
+        let SingleAgentStep::CheckWait(current) =
+            single_agent_step(&db, &app.store.compatibility_bundles, attempt_id)?
+        else {
+            return Ok(None);
+        };
+        let unchanged = match source {
+            SingleAgentHold::CheckWait(expected) => expected == &current,
+            SingleAgentHold::CheckRefused(observed, check, id) => {
+                current.cause == CheckWaitCause::Refused
+                    && current.check_id == check
+                    && current.run_id.as_deref() == Some(id)
+                    && current.observed.same_obligation(observed)
+            }
+            _ => false,
+        };
+        if !unchanged {
+            return Ok(None);
+        }
+        detail["result_binding_id"] = current.result_id.into();
+        detail["snapshot_id"] = current.snapshot_id.into();
+        detail["check_id"] = current.check_id.into();
+        if current.cause == CheckWaitCause::Refused {
+            detail["check_run_id"] = current.run_id.into();
+        }
+        let inspection = current.observed.inspect(&db, attempt_id)?;
+        Some((current.observed, inspection))
+    } else {
+        None
+    };
+    #[cfg(test)]
+    if prepared.is_some() || matches!(source, SingleAgentHold::CheckFiles(..)) {
+        if let Some(change) = BEFORE_CHECK_HOLD.take() {
+            change();
+        }
+    }
+    if let SingleAgentHold::CheckFiles(observed, check) = source {
+        if !observed.files_unavailable(&app.store, attempt_id, check)? {
+            return Ok(None);
+        }
+        detail["check_id"] = check.into();
+    }
     let now = Utc::now().to_rfc3339();
     let mut connection = app.store.lock()?;
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if let Some((observed, inspection)) = prepared {
+        if !observed.current(&transaction, attempt_id)?
+            || !crate::checks::single_agent_check_clear(&transaction, attempt_id, None)?
+            || inspection.verify().is_err()
+        {
+            return Ok(None);
+        }
+    }
+    if let SingleAgentHold::CheckFiles(observed, check) = source {
+        if !observed.current(&transaction, attempt_id)?
+            || !crate::checks::single_agent_check_clear(&transaction, attempt_id, None)?
+        {
+            return Ok(None);
+        }
+        detail["input_binding"] = observed
+            .single_input_binding(&transaction, attempt_id, check)?
+            .into();
+    }
     let changed = transaction.execute(
         "UPDATE attempts SET status='needs_input',updated_at=?1 WHERE id=?2 AND status='running'",
         params![now, attempt_id],
@@ -6303,28 +7159,51 @@ fn retry_one_rework(
     app: &Application,
     deferred_attempts: &HashSet<String>,
 ) -> Result<Option<serde_json::Value>> {
-    let id = {
+    let candidates = {
         let connection = app.store.lock()?;
         let mut statement = connection.prepare(&format!(
-            "SELECT new_attempt_id FROM rework_intents i
+            "SELECT new_attempt_id,(SELECT p.repository_identity FROM attempts a
+                JOIN tasks t ON t.id=a.task_id JOIN projects p ON p.id=t.project_id
+                WHERE a.id=i.new_attempt_id) FROM rework_intents i
              WHERE state IN ('reserved','materializing') AND {}
                AND NOT EXISTS(SELECT 1 FROM parked_claims p JOIN task_place_waits w ON w.task_id=p.task_id
                  WHERE p.attempt_id=i.parent_attempt_id AND w.reason IS NOT NULL)
-             ORDER BY created_at",
+             ORDER BY i.created_at,i.id",
             coordinator_hold_absent("new_attempt_id")
         ))?;
-        let candidates = statement.query_map([], |row| row.get::<_, String>(0))?;
-        let mut selected = None;
-        for candidate in candidates {
-            let candidate = candidate?;
-            if !deferred_attempts.contains(&candidate) {
-                selected = Some(candidate);
-                break;
-            }
-        }
-        selected
+        let candidates = statement.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        candidates.collect::<rusqlite::Result<Vec<_>>>()?
     };
-    let Some(id) = id else { return Ok(None) };
+    let mut eligible = Vec::new();
+    for (candidate, repository) in candidates {
+        if !deferred_attempts.contains(&candidate) && !app.store.cleanup.removing(&repository)? {
+            eligible.push((candidate, repository));
+        }
+    }
+    let id = {
+        // One attempt per tick. Rotate the whole repository, including on a
+        // late pre-add lock miss. Scheduling order is not a durable state change.
+        use std::collections::VecDeque;
+        let mut turns = app
+            .rework_turns
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Cannot select the next rework attempt."))?;
+        let current: HashSet<_> = eligible.iter().cloned().collect();
+        turns.retain(|pair| current.contains(pair));
+        let queued: HashSet<_> = turns.iter().cloned().collect();
+        turns.extend(eligible.into_iter().filter(|pair| !queued.contains(pair)));
+        let Some((id, repository)) = turns.pop_front() else {
+            return Ok(None);
+        };
+        let (mut others, same): (VecDeque<_>, VecDeque<_>) =
+            turns.drain(..).partition(|(_, repo)| repo != &repository);
+        others.extend(same);
+        others.push_back((id.clone(), repository));
+        *turns = others;
+        id
+    };
     let rework_failure = |error: anyhow::Error, effect: StepEffect| {
         subject_failure(
             error,
@@ -7388,18 +8267,29 @@ fn run_control(
             ))
         }
         "retry" => {
-            let connection = app.store.lock()?;
-            connection.execute(
-                "UPDATE check_runs SET status='retry_superseded',finished_at=COALESCE(finished_at,?1)
-                 WHERE id=(SELECT cr.id FROM check_runs cr JOIN attempts a ON a.id=cr.attempt_id
-                   WHERE cr.attempt_id=?2 AND cr.candidate_hash=a.candidate_hash
-                     AND (cr.status IN ('launch_ambiguous','launch_failed','precondition_failed')
-                       OR cr.launch_state='capture_failed' OR (cr.status='finished' AND COALESCE(cr.exit_code,-1)!=0))
-                   ORDER BY cr.created_at DESC LIMIT 1)",
-                params![Utc::now().to_rfc3339(),attempt],
+            let mut connection = app.store.lock()?;
+            let tx =
+                connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let saved: String = tx.query_row(
+                "SELECT payload_json FROM controls WHERE id=?1 AND kind='retry'
+                 AND attempt_id=?2 AND state IN ('requested','draining') AND payload_json=?3",
+                params![id, attempt, payload],
+                |row| row.get(0),
             )?;
-            drop(connection);
-            finish_control(app, id, task, attempt, "none", "running", None, None)?;
+            let saved: serde_json::Value = serde_json::from_str(&saved)?;
+            crate::checks::apply_retry(&tx, attempt, saved["prelaunch_run"].as_str())?;
+            finish_control_in_transaction(
+                &tx,
+                id,
+                task,
+                attempt,
+                "none",
+                "running",
+                None,
+                None,
+                &Utc::now().to_rfc3339(),
+            )?;
+            tx.commit()?;
             Ok(Some(
                 serde_json::json!({"action":"retry_enabled","control_id":id,"attempt_id":attempt}),
             ))
@@ -7970,59 +8860,41 @@ fn advance_manager_boundary(
         }
     }
 }
-fn consume_completed_checks(app: &Application, attempt: &Attempt, candidate: &str) -> Result<bool> {
+fn consume_completed_checks(
+    app: &Application,
+    attempt: &Attempt,
+    candidate: &str,
+    observed: &CheckObservation,
+) -> Result<bool> {
     let now = Utc::now().to_rfc3339();
     let mut connection = app.store.lock()?;
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let waived =
+        crate::workflow::progression::waived(&transaction, &attempt.id, "checks", candidate)?;
+    if !observed.current_for_progress(&transaction, &attempt.id)?
+        || !manager_conformance_ready_on(&transaction, attempt)?
+        || final_explorer_ready_on(&transaction, attempt, candidate)? != Some(true)
+        || !matches!(
+            manager_completion_boundary(&transaction, attempt)?,
+            ManagerCompletionBoundary::Ready
+        )
+        || !crate::workflow::unsettled_effects(&transaction, &attempt.id)?.is_empty()
+        || blocked_check_on(&transaction, attempt, candidate)?.is_some_and(|(_, state, _)| {
+            !waived || matches!(state.as_str(), "uncertain" | "active")
+        })
+        || (!waived
+            && (selected_check_completion_on(&transaction, attempt, candidate)?.0 == 0
+                || next_required_check_on(&transaction, attempt, candidate)?.is_some()))
+    {
+        return Ok(false);
+    }
     let (eligible, final_repair_round): (bool, i64) = transaction.query_row(
         "SELECT
            a.phase='checks' AND a.status='running' AND a.candidate_hash=?2
-           AND t.attention='none' AND t.archived_at IS NULL
-           AND (?3 OR ((SELECT COUNT(*) FROM trip_selected_checks selected
-                WHERE selected.attempt_id=a.id AND selected.revision=a.selected_checks_revision
-                  AND selected.required=1)>0
-           AND NOT EXISTS(SELECT 1 FROM trip_selected_checks selected
-             WHERE selected.attempt_id=a.id AND selected.revision=a.selected_checks_revision
-               AND selected.required=1
-               AND NOT EXISTS(SELECT 1 FROM check_runs run
-                 WHERE run.attempt_id=a.id AND run.candidate_hash=a.candidate_hash
-                   AND run.check_id=selected.check_id
-                   AND run.selected_check_revision=selected.revision
-                   AND run.status='finished' AND run.exit_code=0
-                   AND run.freshness_state='current'))))
-           AND EXISTS(SELECT 1 FROM trip_conformance_receipts conformance
-             WHERE conformance.attempt_id=a.id
-               AND conformance.revision=a.manager_conformance_revision
-               AND conformance.candidate_hash=a.candidate_hash)
-           AND (?4 OR EXISTS(SELECT 1 FROM trip_explorer_decisions explorer
-             WHERE explorer.attempt_id=a.id AND explorer.stage='final'
-               AND explorer.candidate_hash=a.candidate_hash
-               AND (explorer.activated=0 OR explorer.outcome_json IS NOT NULL)))
-           AND NOT EXISTS(SELECT 1 FROM implementation_lanes lane
-             WHERE lane.attempt_id=a.id AND lane.required=1 AND lane.state!='yielded')
-           AND NOT EXISTS(SELECT 1 FROM role_generations writer
-             WHERE writer.attempt_id=a.id AND writer.role='implementer'
-               AND writer.status IN ('launch_reserved','running','stopping'))
-           AND EXISTS(SELECT 1 FROM role_settings rs
-             JOIN role_generations manager ON manager.id=rs.effective_generation_id
-             JOIN sessions session ON session.role_generation_id=manager.id
-             WHERE rs.task_id=t.id AND rs.role='manager' AND manager.attempt_id=a.id
-               AND manager.role='manager'
-               AND session.id=(SELECT latest.id FROM sessions latest
-                 WHERE latest.role_generation_id=manager.id
-                 ORDER BY latest.created_at DESC,latest.rowid DESC LIMIT 1)
-               AND ((manager.status='running' AND session.status='running'
-                       AND session.readiness_state='idle_candidate'
-                       AND EXISTS(SELECT 1 FROM role_credentials credential
-                         WHERE credential.role_generation_id=manager.id
-                           AND credential.revoked_at IS NULL))
-                 OR (manager.status='exited' AND session.status='exited'
-                       AND COALESCE(json_extract(session.exit_json,'$.process_group_quiescent'),0)=1))),
+           AND t.attention='none' AND t.archived_at IS NULL,
            a.final_repair_round
          FROM attempts a JOIN tasks t ON t.id=a.task_id WHERE a.id=?1",
-        params![attempt.id, candidate,
-            crate::workflow::progression::waived(&transaction,&attempt.id,"checks",candidate)?,
-            final_explorer_ready_on(&transaction,attempt,candidate)?==Some(true)],
+        params![attempt.id, candidate],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
     if !eligible {
@@ -8658,6 +9530,10 @@ fn set_attention(
 /// The check's configured command, quoted for a user-facing explanation.
 fn check_display_name(app: &Application, check_id: &str) -> Result<String> {
     let connection = app.store.lock()?;
+    check_name_on(&connection, check_id)
+}
+
+fn check_name_on(connection: &Connection, check_id: &str) -> Result<String> {
     let named: Option<String> = connection
         .query_row(
             "SELECT COALESCE(NULLIF(original_text,''),check_key) FROM trip_verification_checks WHERE id=?1",
@@ -8714,8 +9590,9 @@ pub(crate) fn record_hold_release(
     Ok(())
 }
 
-struct RecordedHold {
-    reason: String,
+pub(crate) struct RecordedHold {
+    pub(crate) event_id: String,
+    pub(crate) reason: String,
     message: String,
     /// The role result and generation a role-reported hold names.
     source: Option<(String, String)>,
@@ -8725,12 +9602,13 @@ struct RecordedHold {
 /// newest hold counts, and only while it still names the current attention
 /// and no later attempt change has superseded it; otherwise the generic
 /// explanation stands rather than a stale reason.
-fn current_attention_hold(
+pub(crate) fn current_attention_hold(
     connection: &Connection,
     attempt_id: &str,
     attention: &str,
 ) -> Result<Option<RecordedHold>> {
     type LatestHold = (
+        String,
         Option<String>,
         Option<String>,
         Option<String>,
@@ -8739,29 +9617,32 @@ fn current_attention_hold(
     );
     let latest: Option<LatestHold> = connection
         .query_row(
-            "SELECT json_extract(e.detail_json,'$.attention'),json_extract(e.detail_json,'$.reason'),
+            "SELECT e.id,json_extract(e.detail_json,'$.attention'),json_extract(e.detail_json,'$.reason'),
                     json_extract(e.detail_json,'$.message'),json_extract(e.detail_json,'$.result_id'),
                     json_extract(e.detail_json,'$.role_generation_id')
              FROM audit_events e JOIN attempts a ON a.id=e.entity_id
              WHERE e.event_code='attempt.attention.changed' AND e.entity_kind='attempt'
                AND e.entity_id=?1 AND e.created_at>=a.updated_at
-             ORDER BY e.created_at DESC,e.rowid DESC LIMIT 1",
+               AND e.rowid=(SELECT max(last.rowid) FROM audit_events last
+                   WHERE last.entity_id=e.entity_id AND last.entity_kind='attempt'
+                     AND last.event_code='attempt.attention.changed')",
             params![attempt_id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?)),
         )
         .optional()?;
-    Ok(
-        latest.and_then(|(recorded, reason, message, result_id, generation_id)| {
+    Ok(latest.and_then(
+        |(event_id, recorded, reason, message, result_id, generation_id)| {
             if recorded.as_deref() != Some(attention) {
                 return None;
             }
             Some(RecordedHold {
+                event_id,
                 reason: reason?,
                 message: message?,
                 source: result_id.zip(generation_id),
             })
-        }),
-    )
+        },
+    ))
 }
 
 /// The agent report behind the current input hold of an attempt, as recorded
@@ -8844,41 +9725,27 @@ fn current_single_agent_report_hold(
     connection: &Connection,
     attempt_id: &str,
 ) -> Result<Option<(CurrentInputKind, Option<(String, String)>)>> {
-    type LatestRunHold = (
-        Option<String>,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-    );
-    let latest: Option<LatestRunHold> = connection
-        .query_row(
-            "SELECT json_extract(e.detail_json,'$.outcome'),json_extract(e.detail_json,'$.result_id'),
-                    json_extract(e.detail_json,'$.role_generation_id'),json_extract(e.detail_json,'$.reason')
-             FROM audit_events e JOIN attempts a ON a.id=e.entity_id
-             WHERE e.event_code='single_agent.attempt.held' AND e.entity_kind='attempt'
-               AND e.entity_id=?1 AND e.created_at>=a.updated_at
-             ORDER BY e.created_at DESC,e.rowid DESC LIMIT 1",
-            params![attempt_id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-        )
-        .optional()?;
+    let latest = crate::workflow::current_single_agent_hold(connection, attempt_id)?;
     let reported_kind = |outcome: &str| match outcome {
         "needs_input" => Some(CurrentInputKind::Question),
         "blocked" => Some(CurrentInputKind::Blocked),
         _ => None,
     };
-    Ok(latest.and_then(
-        |(outcome, result_id, generation_id, reason)| match outcome {
-            Some(outcome) => Some((reported_kind(&outcome)?, result_id.zip(generation_id))),
-            // Baseline report holds stored only "The agent reported {outcome}:
-            // {summary}"; they show as report-raised with no recorded source.
-            None => {
-                let reported = reason.as_deref()?.strip_prefix("The agent reported ")?;
-                let (outcome, _) = reported.split_once(": ")?;
-                Some((reported_kind(outcome)?, None))
-            }
-        },
-    ))
+    Ok(latest.and_then(|hold| {
+        if let Some(outcome) = hold.outcome {
+            return Some((
+                reported_kind(&outcome)?,
+                hold.result_id.zip(hold.role_generation_id),
+            ));
+        }
+        // Baseline report holds had a reason but no source.
+        let reported = hold
+            .reason
+            .as_deref()?
+            .strip_prefix("The agent reported ")?;
+        let (outcome, _) = reported.split_once(": ")?;
+        Some((reported_kind(outcome)?, None))
+    }))
 }
 
 fn verify_input_source(
@@ -9189,6 +10056,397 @@ pub(crate) fn running_attempt_store(
         )
         .unwrap();
     (root, database, store)
+}
+
+#[test]
+fn coordinator_deduplicates_the_last_inserted_explanation() -> Result<()> {
+    let (root, _, store) = running_attempt_store("explanation-order");
+    let db = store.lock()?;
+    let attempt = active_attempts_from_connection(&db)?.remove(0);
+    let mut decision = held_check_decision(&attempt, Vec::new()).explanation;
+    audit_coordinator_decision(&db, &decision, "2099")?;
+    decision.primary_blocker.as_mut().unwrap().evidence["cause_hash"] = "updated".into();
+    audit_coordinator_decision(&db, &decision, "2000")?;
+    audit_coordinator_decision(&db, &decision, "2000")?;
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM audit_events WHERE entity_kind='task' AND entity_id='t'
+           AND event_code='decision.explanation.changed'",
+            [],
+            |row| row.get::<_, i64>(0),
+        )?,
+        2
+    );
+    drop(db);
+    drop(store);
+    std::fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
+fn single_agent_report_hold_never_falls_back_to_a_future_dated_question() -> Result<()> {
+    let (root, _, store) = running_attempt_store("report-hold-order");
+    let db = store.lock()?;
+    db.execute_batch(
+        "UPDATE attempts SET status='needs_input',updated_at='2026';
+         UPDATE tasks SET attention='needs_input';
+         INSERT INTO audit_events(id,operation_id,actor_kind,event_code,entity_kind,entity_id,detail_json,created_at)
+         VALUES('old','old','service','single_agent.attempt.held','attempt','a',
+            json_object('outcome','needs_input','result_id','old','role_generation_id','g1'),'2099'),
+               ('new','new','service','single_agent.attempt.held','attempt','a',
+            json_object('outcome','blocked','result_id','new','role_generation_id','g2'),'2026');",
+    )?;
+    assert_eq!(
+        current_single_agent_report_hold(&db, "a")?,
+        Some((CurrentInputKind::Blocked, Some(("new".into(), "g2".into()))))
+    );
+    db.execute("UPDATE attempts SET updated_at='2027'", [])?;
+    assert!(current_single_agent_report_hold(&db, "a")?.is_none());
+    drop(db);
+    drop(store);
+    std::fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
+fn single_agent_check_wait_rechecks_the_decision_before_publication() -> Result<()> {
+    let root = std::env::temp_dir().join(format!("check-wait-{}", uuid::Uuid::new_v4()));
+    let paths = crate::config::InstancePaths::resolve(Some(root.clone()))?;
+    paths.create()?;
+    let store = crate::store::Store::open(&paths.database)?;
+    crate::store::interruption_tests::seed_single_agent_turn(&store);
+    store.lock()?.execute_batch(
+        "UPDATE attempts SET phase='awaiting_checks',candidate_hash='candidate';
+         UPDATE sessions SET status='exited';
+         UPDATE role_generations SET status='exited';
+         INSERT INTO workflow_definitions(id,family,version,content_hash,definition_text,evaluator_id,
+            evaluator_revision,result_schema_revision,check_requirement,provenance,created_at)
+           VALUES('definition','single_agent','test','hash','{}','single_agent',1,1,'selected','fixture','now');
+         UPDATE workflow_run_bindings SET definition_id='definition',definition_hash='hash',
+            definition_state='available',execution_config_revision_id='config',execution_config_hash='config-hash';
+         INSERT INTO execution_verification_checks(id,execution_config_revision_id,check_key,command_kind,
+            shell_command,cwd,timeout_seconds,acceptance_rows_json,relevant_inputs_json,invalidation_json,original_text)
+           VALUES('check','config','marker','exact_shell','grep DONE result.txt','.',30,'[]','[]','{}','Check marker');
+         INSERT INTO workflow_check_selections(attempt_id,revision,check_id,selected_by,created_at)
+           VALUES('a',1,'check','human','now'),('a',2,'check','human','now');
+         INSERT INTO workspaces(id,attempt_id,repository_identity,path,base_revision,worktree_head,policy_json,state,created_at,updated_at)
+           VALUES('w','a','single-agent-stop','/fixture','base','base','{}','ready','now','now');
+         INSERT INTO snapshots(id,attempt_id,kind,snapshot_base,manifest_hash,manifest_json,complete,created_at,workspace_id)
+           VALUES('snapshot','a','candidate','base','candidate','{}',1,'now','w');
+         INSERT INTO role_results(id,operation_id,session_id,role_generation_id,outcome,summary,evidence_json,metadata_json,created_at)
+           VALUES('result','writer','s','g','result_ready','Ready','[]','{}','now');
+         INSERT INTO workflow_result_bindings(id,attempt_id,role_result_id,role_generation_id,session_id,transcript_epoch,
+            snapshot_id,candidate_hash,criteria_hash,evidence_hash,profile_binding_hash,selected_check_revision,state,created_at,updated_at)
+           VALUES('binding','a','result','g','s','first-turn','snapshot','candidate','criteria','evidence','profile',1,'awaiting_checks','now','now');",
+    )?;
+    let app = Application::new(paths, store.clone(), std::env::current_exe()?)?;
+    let select = || -> Result<CheckWait> {
+        let db = store.lock()?;
+        let SingleAgentStep::CheckWait(wait) =
+            single_agent_step(&db, &store.compatibility_bundles, "a")?
+        else {
+            bail!("expected a pending check decision");
+        };
+        Ok(wait)
+    };
+    let decide_check = |operation: &str, check: &str, decision: &str| -> Result<_> {
+        let command = {
+            let db = store.lock()?;
+            let identity = crate::checks::single_agent_check_identity(&db, "a", check)?.unwrap();
+            let run = crate::checks::single_agent_check_run(&db, "a", check, &identity)?;
+            let scope = crate::checks::single_agent_decision_scope(
+                &db,
+                "a",
+                check,
+                &identity,
+                run.as_ref(),
+            )?;
+            serde_json::from_value(serde_json::json!({
+                "kind":"authorize_check","operation_id":operation,"task_id":"t","attempt_id":"a",
+                "check_id":check,"exact_command_hash":identity.command_hash,"scope_hash":scope,
+                "decision":decision,"lifetime":"once"
+            }))?
+        };
+        crate::workflow::execute_workflow_command(&store, &command)
+    };
+    let decide = |operation: &str, decision: &str| decide_check(operation, "check", decision);
+    let publish = |wait: &CheckWait| {
+        hold_single_agent_attempt(&app, "a", &wait.reason(), SingleAgentHold::CheckWait(wait))
+    };
+    let observed = || -> Result<String> {
+        Ok(store.lock()?.query_row(
+            "SELECT json_array(t.version,t.attention,t.updated_at,a.status,a.updated_at,r.state_reason,r.updated_at,
+                (SELECT count(*) FROM audit_events),(SELECT revision FROM state_revision))
+             FROM tasks t JOIN attempts a ON a.task_id=t.id JOIN workflow_result_bindings r ON r.attempt_id=a.id
+             WHERE t.id='t'", [], |row| row.get(0),
+        )?)
+    };
+    let stale = |wait: &CheckWait| -> Result<()> {
+        let before = observed()?;
+        assert!(publish(wait)?.is_none());
+        assert_eq!(observed()?, before);
+        assert!(crate::workflow::current_single_agent_hold(&*store.lock()?, "a")?.is_none());
+        Ok(())
+    };
+    store.lock()?.execute(
+        "UPDATE workspaces SET path=?1",
+        [root.canonicalize()?.to_str().unwrap()],
+    )?;
+    store.lock()?.execute(
+        "UPDATE workflow_run_bindings SET definition_state='unavailable'",
+        [],
+    )?;
+    let mismatch = select()?;
+    assert!(mismatch.cause == CheckWaitCause::IdentityMismatch);
+    let writer = store.admission_connection()?;
+    let before_hold = observed()?;
+    BEFORE_CHECK_HOLD.set(Some(Box::new(move || {
+        writer
+            .execute(
+                "UPDATE workflow_run_bindings SET definition_state='available'",
+                [],
+            )
+            .unwrap();
+    })));
+    assert!(publish(&mismatch)?.is_none());
+    assert!(BEFORE_CHECK_HOLD.take().is_none());
+    let before: Vec<serde_json::Value> = serde_json::from_str(&before_hold)?;
+    let after: Vec<serde_json::Value> = serde_json::from_str(&observed()?)?;
+    // Only the competing restore may advance the dashboard revision.
+    assert_eq!(&before[..8], &after[..8]);
+    stale(&mismatch)?;
+    store.lock()?.execute(
+        "UPDATE workflow_run_bindings SET definition_state='unavailable'",
+        [],
+    )?;
+    store.lock()?.execute(
+        "UPDATE workflow_result_bindings SET selected_check_revision=2",
+        [],
+    )?;
+    stale(&mismatch)?;
+    store.lock()?.execute_batch(
+        "UPDATE workflow_result_bindings SET selected_check_revision=1;
+         INSERT INTO controls(id,attempt_id,kind,state,expected_version,payload_json,created_at,updated_at)
+         VALUES('mismatch-pause','a','pause_now','requested',1,'{}','now','now');",
+    )?;
+    stale(&mismatch)?;
+    store.lock()?.execute(
+        "UPDATE controls SET state='cancelled' WHERE id='mismatch-pause'",
+        [],
+    )?;
+    assert!(publish(&mismatch)?.is_some());
+    assert!(publish(&mismatch)?.is_none());
+    assert!(crate::workflow::current_single_agent_hold(&*store.lock()?, "a")?.is_some());
+    store.lock()?.execute(
+        "UPDATE workflow_run_bindings SET definition_state='available'",
+        [],
+    )?;
+    assert_eq!(
+        decide("restored", "authorized")?.detail["hold_released"],
+        true
+    );
+    let race_denial = |window: &'static str| -> Result<()> {
+        let change = {
+            let writer = store.clone();
+            Box::new(move || {
+                let command = {
+                    let db = writer.lock().unwrap();
+                    let identity = crate::checks::single_agent_check_identity(&db, "a", "check")
+                        .unwrap()
+                        .unwrap();
+                    let latest =
+                        crate::checks::single_agent_check_run(&db, "a", "check", &identity)
+                            .unwrap();
+                    let scope = crate::checks::single_agent_decision_scope(
+                        &db,
+                        "a",
+                        "check",
+                        &identity,
+                        latest.as_ref(),
+                    )
+                    .unwrap();
+                    serde_json::from_value(serde_json::json!({
+                        "kind":"authorize_check","operation_id":window,"task_id":"t","attempt_id":"a",
+                        "check_id":"check","exact_command_hash":identity.command_hash,"scope_hash":scope,
+                        "decision":"denied","lifetime":"once"
+                    })).unwrap()
+                };
+                crate::workflow::execute_workflow_command(&writer, &command).unwrap();
+            })
+        };
+        let before = |db: &Connection| -> Result<String> {
+            Ok(db.query_row(
+                "SELECT json_array(t.version,t.attention,t.updated_at,a.status,a.updated_at,a.step_budget,a.last_coordinator_at,
+                 (SELECT count(*) FROM check_runs),(SELECT count(*) FROM recovery_records),
+                 (SELECT count(*) FROM audit_events WHERE event_code='single_agent.attempt.held'),
+                 (SELECT count(*) FROM workflow_check_authorizations WHERE consumed_at IS NOT NULL),
+                 (SELECT count(*) FROM automatic_task_starts WHERE outcome='failure'))
+                 FROM tasks t JOIN attempts a ON a.task_id=t.id WHERE a.id='a'",
+                [], |r| r.get(0),
+            )?)
+        };
+        let initial = before(&*store.lock()?)?;
+        if window == "reload" {
+            crate::checks::BEFORE_CHECK_RELOAD.set(Some(change));
+        } else {
+            crate::checks::BEFORE_CHECK_RESERVE.set(Some(change));
+        }
+        let result = tick(&app)?;
+        assert_eq!(result["action"], "idle", "{result}");
+        assert!(crate::checks::BEFORE_CHECK_RELOAD.take().is_none());
+        assert!(crate::checks::BEFORE_CHECK_RESERVE.take().is_none());
+        assert_eq!(initial, before(&*store.lock()?)?);
+        let denied = select()?;
+        assert!(denied.cause == CheckWaitCause::Denied);
+        assert!(publish(&denied)?.is_some());
+        assert!(publish(&denied)?.is_none());
+        Ok(())
+    };
+    race_denial("reload")?;
+    decide("between-races", "authorized")?;
+    race_denial("reserve")?;
+    decide("after-races", "authorized")?;
+    store.lock()?.execute(
+        "UPDATE workflow_result_bindings SET selected_check_revision=2",
+        [],
+    )?;
+    let missing = select()?;
+    store.lock()?.execute(
+        "UPDATE workflow_result_bindings SET selected_check_revision=1",
+        [],
+    )?;
+    stale(&missing)?;
+    store.lock()?.execute(
+        "UPDATE workflow_result_bindings SET selected_check_revision=2",
+        [],
+    )?;
+    store
+        .lock()?
+        .execute("UPDATE attempts SET candidate_hash='replacement'", [])?;
+    stale(&missing)?;
+    store
+        .lock()?
+        .execute("UPDATE attempts SET candidate_hash='candidate'", [])?;
+    for kind in ["pause_now", "cancel"] {
+        store.lock()?.execute(
+            "INSERT INTO controls(id,attempt_id,kind,state,expected_version,payload_json,created_at,updated_at)
+             VALUES(?1,'a',?1,'requested',1,'{}','now','now')", [kind],
+        )?;
+        stale(&missing)?;
+        store
+            .lock()?
+            .execute("UPDATE controls SET state='cancelled' WHERE id=?1", [kind])?;
+    }
+    store.lock()?.execute_batch(
+        "INSERT INTO recovery_records(id,attempt_id,state,detail_json,created_at,updated_at)
+         VALUES('recovery','a','attention_required','{}','now','now');",
+    )?;
+    stale(&missing)?;
+    store.lock()?.execute_batch(
+        "UPDATE recovery_records SET state='resolved';
+         UPDATE workflow_result_bindings SET selected_check_revision=1;",
+    )?;
+    stale(&missing)?;
+    store.lock()?.execute(
+        "UPDATE workflow_result_bindings SET selected_check_revision=2",
+        [],
+    )?;
+    let reselected = select()?;
+    decide("deny", "denied")?;
+    stale(&reselected)?;
+    let denied = select()?;
+    decide("approve", "authorized")?;
+    stale(&denied)?;
+    stale(&reselected)?;
+    assert!(matches!(
+        selected_checks_step(&*store.lock()?, "a")?,
+        SingleAgentStep::RunCheck { .. }
+    ));
+
+    store.lock()?.execute_batch(
+        "INSERT INTO check_runs(id,attempt_id,candidate_hash,check_id,selected_check_revision,executable,
+            arguments_json,cwd,status,launch_state,exit_code,created_at,finished_at)
+         VALUES('exit','a','candidate','check',2,'grep','[]','.','finished','finished',1,'now','now');",
+    )?;
+    let failed = select()?;
+    decide("rerun", "authorized")?;
+    stale(&failed)?;
+    race_denial("failed-rerun")?;
+    decide("allow-failed-again", "authorized")?;
+    store.lock()?.execute_batch(
+        "INSERT INTO check_runs(id,attempt_id,candidate_hash,check_id,selected_check_revision,executable,
+            arguments_json,cwd,status,launch_state,evidence_json,created_at,finished_at)
+         VALUES('refusal','a','candidate','check',2,'grep','[]','.','launch_failed','proven_nondelivery',
+            json_object('delivery','proven_nondelivery'),'2099','2099');",
+    )?;
+    let refused = select()?;
+    decide("allow-once", "authorized")?;
+    stale(&refused)?;
+    assert!(hold_single_agent_attempt(
+        &app,
+        "a",
+        "stale",
+        SingleAgentHold::CheckRefused(&refused.observed, "check", "refusal")
+    )?
+    .is_none());
+    decide("revoke", "denied")?;
+    stale(&refused)?;
+    let current = select()?;
+    assert!(current.cause == CheckWaitCause::Denied);
+    assert!(publish(&current)?.is_some());
+    assert!(publish(&current)?.is_none());
+    store.lock()?.execute_batch(
+        "INSERT INTO execution_verification_checks(id,execution_config_revision_id,check_key,command_kind,
+            shell_command,cwd,timeout_seconds,acceptance_rows_json,relevant_inputs_json,invalidation_json,original_text)
+           VALUES('other','config','other','exact_shell','grep DONE other.txt','.',30,'[]','[]','{}','Other');
+         INSERT INTO workflow_check_selections(attempt_id,revision,check_id,selected_by,created_at)
+           VALUES('a',2,'other','human','now');",
+    )?;
+    assert_eq!(
+        decide_check("another", "other", "authorized")?.detail["hold_released"],
+        false
+    );
+    assert_eq!(
+        decide("after-hold", "authorized")?.detail["hold_released"],
+        true
+    );
+    assert!(matches!(
+        selected_checks_step(&*store.lock()?, "a")?,
+        SingleAgentStep::RunCheck { .. }
+    ));
+    drop(app);
+    drop(store);
+    std::fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
+fn coordinator_records_a_concurrent_observation_only_for_the_same_attempt_revision() -> Result<()> {
+    let (root, _, store) = running_attempt_store("coordinator-observation");
+    let mut connection = store.admission_connection()?;
+    for (change, expected) in [
+        ("UPDATE tasks SET updated_at='unrelated' WHERE id='t'", true),
+        ("UPDATE tasks SET version=version+1 WHERE id='t'", false),
+    ] {
+        let read = connection.transaction()?;
+        let attempt = active_attempts_from_connection(&read)?.pop().unwrap();
+        let decision =
+            ready_attempt_decision(&attempt, Vec::new(), "workflow.explorer_dispatch_available");
+        store.lock()?.execute(change, [])?;
+        read.commit()?;
+        assert_eq!(
+            record_attempt_observation(&mut connection, &attempt, &decision.explanation, "now")?,
+            expected
+        );
+    }
+    let count: i64 = connection.query_row(
+        "SELECT count(*) FROM audit_events WHERE event_code='decision.explanation.changed' AND entity_id='t'",
+        [], |row| row.get(0))?;
+    assert_eq!(count, 1);
+    drop(connection);
+    drop(store);
+    std::fs::remove_dir_all(root)?;
+    Ok(())
 }
 
 #[test]
@@ -9521,6 +10779,45 @@ fn planning_explorer_notice_revalidates_selected_obligation_before_enqueue() {
 }
 
 #[test]
+fn service_replacement_preserves_an_effect_free_coordinator_hold() -> Result<()> {
+    let (root, _, store) = running_attempt_store("closed-step");
+    let record =
+        |effect, cause: &str| -> Result<String> {
+            let error = subject_failure(
+                anyhow!("{cause}"),
+                "a",
+                SubjectStep::AttemptAdvance,
+                effect,
+                serde_json::json!({"phase":"awaiting_implementation_authorization",
+                               "advance":"task_implementation_authorization"}),
+            );
+            Ok(record_coordinator_failure(
+                &store,
+                error.downcast_ref::<TickSubject>().unwrap(),
+                cause,
+            )?
+            .0)
+        };
+    let hold = record(StepEffect::None, "reviewer check changed")?;
+    crate::recovery::verify_installed_root_quiescent(&store)?;
+    assert!(crate::recovery::verify_attempt_quiescent(&store, "a").is_err());
+    let state: String = store.lock()?.query_row(
+        "SELECT state FROM recovery_records WHERE id=?1",
+        [&hold],
+        |r| r.get(0),
+    )?;
+    assert_eq!(state, "attention_required");
+    store.lock()?.execute("UPDATE recovery_records SET detail_json=json_remove(detail_json,'$.effect_certainty') WHERE id=?1",[&hold])?;
+    assert!(crate::recovery::verify_installed_root_quiescent(&store).is_err());
+    store.lock()?.execute("UPDATE recovery_records SET detail_json=json_set(detail_json,'$.effect_certainty','none') WHERE id=?1",[&hold])?;
+    record(StepEffect::Possible, "unconfirmed launch")?;
+    assert!(crate::recovery::verify_installed_root_quiescent(&store).is_err());
+    drop(store);
+    std::fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
 fn coordinator_failure_holds_deduplicate_exact_causes_across_reopen() {
     let (root, database, store) = running_attempt_store("coordinator-failure-dedup");
     let failure = |cause: &str| {
@@ -9768,7 +11065,10 @@ fn finish_continue_with_restart_hold(
     attempt: &str,
 ) -> Result<Option<ContinueRefusal>> {
     let mut connection = app.store.admission_connection()?;
-    let tx = connection.transaction()?;
+    let read = connection.transaction()?;
+    let access = task_access::InspectedGrant::read(&read, attempt, false)?;
+    read.commit()?;
+    let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let now = Utc::now().to_rfc3339();
     let (expected_version, lifecycle, attention, status, phase, archived): (i64, String, String, String, String, bool) = tx.query_row(
         "SELECT c.expected_version,t.lifecycle,t.attention,a.status,a.phase,t.archived_at IS NOT NULL
@@ -9899,10 +11199,11 @@ fn finish_continue_with_restart_hold(
         tx.commit()?;
         return Ok(Some(ContinueRefusal::Ownership(disposition)));
     }
+    let restart = access.manual_restart_allowed(&tx)?;
     let eligible = version == expected_version + 1
         && !archived
         && latest_attempt
-        && task_access::restart_allowed_in(&tx, attempt, false)? != Some(false)
+        && restart != Some(false)
         && !crate::workflow::pending_continue(&tx, attempt, Some(id))?
         && crate::store::failure_stop_fence(&tx, attempt)? != Some(false)
         && (!matches!(phase.as_str(), "awaiting_review" | "review_running")
@@ -9911,7 +11212,8 @@ fn finish_continue_with_restart_hold(
             || parked
             || (rework.is_none()
                 && !manager_control_active
-                && crate::workflow::task_pause_control_allowed(&tx, attempt, "continue")?)
+                && restart == Some(true)
+                && crate::workflow::task_pause_control_matches(&tx, attempt, "continue")?)
             || (reserved_fresh_route
                 && rework.is_none()
                 && !manager_control_active

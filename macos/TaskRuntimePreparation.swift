@@ -92,6 +92,7 @@ struct RuntimeCheckBatch {
               let id = roles.first?.link.id, !id.isEmpty else { return stop }
         let group = setup.row("runtime_admissions", id)
         let probes = group["probes"].items
+        if group["summary"]["superseded"].flag { return stop }
         if let failed = probes.first(where: { $0["state"].oneOf("failed", "stale") }) {
             let role = failed["role"].text.roleTitle
             guard settledRuntimeChecks(probes, setup: setup) else {
@@ -265,6 +266,13 @@ private func runtimeGrant(_ scope: PreparationScope, team: [TaskRuntimeRole]) th
     let key = desktopDigest(String(decoding: try encoder.encode(binding), as: UTF8.self))
     var lines = [scope.projectSetup ? "Check access for future tasks in a separate copy." :
         scope.project["display_name"].text + " · " + scope.task["title"].text]
+    if let manager = team.first(where: { $0.role == "manager" }) {
+        let eligible = manager.row["phone_manager_reply"] == true &&
+            (!scope.main || manager.row["config"]["provider"] != "codex")
+        lines.append(eligible
+            ? "With guidance enabled, the phone can answer supported Manager questions after the Mac checks the live session. Other roles need the Mac."
+            : "Use the Mac for guidance with this team.")
+    }
     if scope.replacement != nil {
         lines.append("Check only this replacement Implementer. The handoff requires a separate confirmation.")
     }
@@ -276,6 +284,7 @@ private func runtimeGrant(_ scope: PreparationScope, team: [TaskRuntimeRole]) th
         let covered = team.filter { $0.supported && !included.contains($0.role) }
         let local = team.filter { $0.firstUse && !included.contains($0.role) }
         lines.append("Paid access tests · " + paid.map(\.name).joined(separator: ", "))
+        lines.append(setupMacNotice)
         if !covered.isEmpty {
             lines.append("Already verified · " + covered.map(\.name).joined(separator: ", "))
         }
@@ -296,7 +305,11 @@ private func runtimeGrant(_ scope: PreparationScope, team: [TaskRuntimeRole]) th
     let listed = Set((checks + activations).map(\.role))
     let members = team.filter { listed.contains($0.role) }
     let roster = members.map { role in
-        "\(role.name) · \(TicketRole(role.row["config"]).summary) · \(role.version.text)" + (role.custom ? " · Task only" : "")
+        let phone = role.role == "manager" && role.row["phone_manager_reply"].flag &&
+            (!scope.main || role.row["config"]["provider"] != "codex")
+        let guidance = phone ? "Phone replies for supported questions" : "Guidance on Mac only"
+        return "\(role.name) · \(TicketRole(role.row["config"]).summary) · \(role.version.text)" +
+            (role.custom ? " · Task only" : "") + " · " + guidance
     }.joined(separator: "\n")
     let title: String, heading: String
     if !paid.isEmpty {
@@ -410,6 +423,11 @@ func taskRuntimeStep(_ scope: PreparationScope, rows: [J], evidence: J, localRol
             guard role.canRefreshPreview(scope.replies) else {
                 return .blocked("\(failed["role"].text.roleTitle) couldn’t finish. Review the session, then dismiss this message and retry the check.")
             }
+            if missing == nil { missing = role }
+            continue
+        }
+        if group["summary"]["superseded"].flag {
+            guard role.canRefreshPreview(scope.replies) else { throw DesktopError.stale }
             if missing == nil { missing = role }
             continue
         }

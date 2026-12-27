@@ -3506,6 +3506,8 @@ fn guidance_requires_its_delivery_and_exit_or_an_unrelated_prompt_never_clears_i
         r#"{"prompt":"another instruction"}"#,
         32_000,
     );
+    assert_eq!(session.scalar::<i64>(
+        "SELECT COUNT(*) FROM guidance_messages WHERE submitted_at IS NOT NULL OR state='acknowledged'"),0);
     session.execute("UPDATE sessions SET status='exited',exit_json='{}';");
     session.observe(33_000, &ProcessSnapshot::Unavailable, false);
     assert_eq!(session.state(kind), "open:1:0:-");
@@ -3525,6 +3527,162 @@ fn guidance_requires_its_delivery_and_exit_or_an_unrelated_prompt_never_clears_i
     session.execute("UPDATE guidance_messages SET state='submitted';");
     session.observe(34_000, &ProcessSnapshot::Unavailable, false);
     assert_eq!(session.state(kind), "resolved:1:0:guidance_submitted");
+
+    // Submission settles the missing-prompt observation. The delivery
+    // remains actionable until acknowledged, even outside the first page.
+    session.execute(
+        "WITH RECURSIVE n(v) AS (VALUES(1) UNION ALL SELECT v+1 FROM n WHERE v<200)
+         INSERT INTO guidance_messages(id,attempt_id,role_generation_id,body,state,created_at)
+         SELECT 'new-'||v,'a','g','queued','queued','2026-03-02' FROM n;
+         INSERT INTO guidance_messages(id,attempt_id,role_generation_id,body,state,created_at)
+         VALUES('past','a','g','done','acknowledged','2026-03-03');",
+    );
+    let (snapshot, counts) = crate::workflow::state_with_chat(&session.store, None).unwrap();
+    assert_eq!(counts["a"]["active"], 201);
+    assert_eq!(counts["a"]["completed"], 1);
+    assert_eq!(snapshot.guidance.len(), 200);
+    let read = |kind: &str, cursor| {
+        crate::workflow::evidence_page(
+            &session.store,
+            "boot",
+            crate::domain::EvidencePageRequest {
+                kind: kind.into(),
+                revision: snapshot.revision.clone(),
+                project_id: "p".into(),
+                task_id: Some("t".into()),
+                attempt_id: Some("a".into()),
+                cursor,
+            },
+        )
+    };
+    let paired = crate::server::desktop::paired_state(
+        "boot",
+        crate::workflow::state_with_chat(&session.store, None).unwrap(),
+    )
+    .unwrap();
+    let after_visible = paired["guidance_counts"]["a"]["active_cursor"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let hidden = read("active", Some(after_visible.clone())).unwrap();
+    assert_eq!(hidden["rows"].as_array().unwrap().len(), 1);
+    assert_eq!(hidden["rows"][0]["id"], "guidance");
+    assert_eq!(hidden["remaining"], 0);
+    assert!(read("completed", Some(after_visible.clone())).is_err());
+    let first = read("active", None).unwrap();
+    let boundary = first["next_cursor"].as_str().unwrap().to_owned();
+    assert_eq!(first["remaining"], 161);
+    assert!(read("completed", Some(boundary.clone())).is_err());
+    assert_eq!(read("completed", None).unwrap()["rows"][0]["id"], "past");
+    let mut page = first;
+    for _ in 0..5 {
+        let cursor = page["next_cursor"].as_str().unwrap().to_owned();
+        page = read("active", Some(cursor)).unwrap();
+    }
+    assert_eq!(page["remaining"], 0);
+    assert_eq!(page["rows"][0]["id"], "guidance");
+    assert_eq!(page["rows"][0]["state"], "submitted");
+    assert_eq!(page["rows"][0]["delivery_session_id"], "s");
+    session.execute("UPDATE guidance_messages SET state='cancelled' WHERE id='new-1';");
+    assert!(read("active", Some(boundary)).is_err());
+    assert!(read("active", Some(after_visible)).is_err());
+
+    // One editable Manager message is beyond the compact snapshot. Reload
+    // its exact revision after editing before allowing cancellation.
+    let manager = ObservedSession::new("overflow-manager");
+    manager.execute(
+        "INSERT INTO role_generations(id,attempt_id,role,provider,generation,config_revision,
+             status,authority_generation,created_at,updated_at)
+           VALUES('mg','a','manager','codex',1,1,'running','mf','2026-01-01','2026-01-01');
+         INSERT INTO sessions(id,role_generation_id,provider,status,launch_config_json,
+             executable_version,transcript_epoch,readiness_state,created_at,updated_at)
+           VALUES('ms','mg','codex','running','{}','fixture','me','busy','2026-01-01','2026-01-01');
+         INSERT INTO guidance_messages(id,attempt_id,role_generation_id,body,state,reason,created_at)
+           VALUES('old','a','mg','original','queued','awaiting_supported_idle_boundary','2026-01-01');
+         WITH RECURSIVE n(v) AS (VALUES(1) UNION ALL SELECT v+1 FROM n WHERE v<200)
+         INSERT INTO guidance_messages(id,attempt_id,role_generation_id,body,state,created_at)
+           SELECT 'later-'||v,'a','g','pending','submitted','2026-01-02' FROM n;",
+    );
+    let hidden_message = || {
+        let snapshot = crate::workflow::state_with_chat(&manager.store, None).unwrap();
+        let revision = snapshot.0.revision.clone();
+        let version = snapshot
+            .0
+            .tasks
+            .iter()
+            .find(|t| t.id == "t")
+            .unwrap()
+            .version;
+        assert_eq!(snapshot.0.guidance.len(), 200);
+        assert!(!snapshot.0.guidance.iter().any(|row| row["id"] == "old"));
+        let paired = crate::server::desktop::paired_state("boot", snapshot).unwrap();
+        let page = crate::workflow::evidence_page(
+            &manager.store,
+            "boot",
+            crate::domain::EvidencePageRequest {
+                kind: "active".into(),
+                revision,
+                project_id: "p".into(),
+                task_id: Some("t".into()),
+                attempt_id: Some("a".into()),
+                cursor: Some(
+                    paired["guidance_counts"]["a"]["active_cursor"]
+                        .as_str()
+                        .unwrap()
+                        .into(),
+                ),
+            },
+        )
+        .unwrap();
+        assert_eq!(page["rows"].as_array().unwrap().len(), 1);
+        assert_eq!(page["rows"][0]["id"], "old");
+        assert_eq!(page["rows"][0]["state"], "queued");
+        (
+            version,
+            page["rows"][0]["message_revision"].as_i64().unwrap(),
+        )
+    };
+    let (version, revision) = hidden_message();
+    assert_eq!(revision, 1);
+    crate::workflow::execute(
+        &manager.store,
+        &crate::domain::HumanCommand::EditGuidance {
+            operation_id: "edit".into(),
+            task_id: "t".into(),
+            guidance_id: "old".into(),
+            expected_revision: revision,
+            expected_version: version,
+            body: "revised".into(),
+        },
+    )
+    .unwrap();
+    let (version, revision) = hidden_message();
+    assert_eq!(revision, 2);
+    crate::workflow::execute(
+        &manager.store,
+        &crate::domain::HumanCommand::CancelGuidance {
+            operation_id: "cancel".into(),
+            task_id: "t".into(),
+            guidance_id: "old".into(),
+            expected_revision: revision,
+            expected_version: version,
+        },
+    )
+    .unwrap();
+    manager.execute("UPDATE sessions SET readiness_state='idle_candidate' WHERE id='ms'");
+    let roles = crate::roles::RoleService::new(
+        manager.store.clone(),
+        crate::supervisor::Supervisor::new(manager.store.clone(), manager.root.join("transcripts")),
+    );
+    assert!(roles.deliver_next_for_session("ms").unwrap().is_none());
+    assert_eq!(
+        manager.scalar::<i64>(
+            "SELECT count(*) FROM guidance_messages WHERE id='old'
+        AND state='cancelled' AND message_revision=3 AND delivery_session_id IS NULL
+        AND submitted_digest IS NULL AND body='revised'"
+        ),
+        1
+    );
 }
 
 #[test]

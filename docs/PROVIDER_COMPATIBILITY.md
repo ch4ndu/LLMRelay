@@ -13,6 +13,11 @@ permission changes outside those profiles still need an app release. A new
 catalog cannot sign a user in, grant folder trust or carry project verification
 to a changed executable.
 
+Codex CLI 0.180.0 can run Astra 6.3 Ultra for TRIP roles in a separate
+workspace. Check the installed CLI and compatible profile in **AI tools**,
+then verify each role at Ultra. The structured Single agent writer
+continues to support Medium and High.
+
 For Opus 5.6 Medium or High, check Claude Code locally on Apple silicon.
 [2.1.354](provider-qualification-20261011.md#claude-code-21354-on-apple-silicon),
 [2.1.356](provider-qualification-20261011.md#claude-code-21356-on-apple-silicon)

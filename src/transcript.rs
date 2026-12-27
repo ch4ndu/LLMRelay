@@ -7,6 +7,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
@@ -19,6 +20,107 @@ type SessionCoordinator = Arc<Mutex<SessionCoordination>>;
 struct SessionCoordination {
     writer_generation: u64,
     active_writer: Weak<Mutex<TranscriptState>>,
+    revision: u64,
+    idle: Option<(IdleStamp, bool)>,
+}
+
+impl SessionCoordination {
+    fn invalidate(&mut self) {
+        self.idle = None;
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    fn stamp(&self, epoch: &str, after: u64) -> Option<IdleStamp> {
+        let writer = self.active_writer.upgrade()?;
+        let state = writer.lock().ok()?;
+        if after == 0 || state.epoch != epoch || state.sequence != after {
+            return None;
+        }
+        let open = state.file.as_ref()?.metadata().ok()?;
+        let path = fs::symlink_metadata(&state.path).ok()?;
+        let identity = |m: &fs::Metadata| {
+            (
+                m.dev(),
+                m.ino(),
+                m.len(),
+                m.mtime(),
+                m.mtime_nsec(),
+                m.ctime(),
+                m.ctime_nsec(),
+            )
+        };
+        if !path.is_file()
+            || state.bytes_written != path.len()
+            || identity(&open) != identity(&path)
+        {
+            return None;
+        }
+        Some(IdleStamp {
+            generation: self.writer_generation,
+            revision: self.revision,
+            epoch: epoch.into(),
+            after,
+            file: identity(&path),
+        })
+    }
+}
+
+#[derive(PartialEq)]
+struct IdleStamp {
+    generation: u64,
+    revision: u64,
+    epoch: String,
+    after: u64,
+    file: (u64, u64, u64, i64, i64, i64, i64),
+}
+
+pub(crate) struct WatchCursor {
+    coordinator: SessionCoordinator,
+    stamp: IdleStamp,
+    pub gap: Option<bool>,
+}
+
+impl WatchCursor {
+    // Decode outside the lock. Publish only if the same selection is still
+    // current after decoding, including any repair performed by the reader.
+    pub(crate) fn remember(self, gap: bool) {
+        if let Ok(mut state) = self.coordinator.lock() {
+            if state.stamp(&self.stamp.epoch, self.stamp.after).as_ref() == Some(&self.stamp) {
+                state.idle = Some((self.stamp, gap));
+            }
+        }
+    }
+}
+
+pub(crate) fn watch_cursor(
+    root: &Path,
+    session: &str,
+    epoch: &str,
+    after: u64,
+) -> Result<Option<WatchCursor>> {
+    let path = transcript_path(root, session)?;
+    let coordinator = session_coordinator(&path)?;
+    let mut state = coordinator
+        .lock()
+        .map_err(|_| anyhow::anyhow!("transcript session lock poisoned"))?;
+    let Some(stamp) = state.stamp(epoch, after) else {
+        state.idle = None;
+        return Ok(None);
+    };
+    let gap = state
+        .idle
+        .as_ref()
+        .filter(|(key, _)| key == &stamp)
+        .map(|(_, gap)| *gap);
+    if gap.is_none() {
+        state.idle = None;
+    }
+    drop(state);
+    Ok(Some(WatchCursor {
+        coordinator,
+        stamp,
+        gap,
+    }))
 }
 
 static SESSION_COORDINATORS: OnceLock<Mutex<HashMap<PathBuf, Weak<Mutex<SessionCoordination>>>>> =
@@ -53,6 +155,7 @@ impl TranscriptSink {
         let mut coordination = coordinator
             .lock()
             .map_err(|_| anyhow::anyhow!("transcript session lock poisoned"))?;
+        coordination.invalidate();
         coordination.writer_generation = coordination.writer_generation.saturating_add(1);
         let writer_generation = coordination.writer_generation;
         if let Some(active_writer) = coordination.active_writer.upgrade() {
@@ -94,13 +197,14 @@ impl TranscriptSink {
     }
 
     pub fn append(&self, bytes: &[u8]) -> Result<Option<TranscriptFrame>> {
-        let coordination = self
+        let mut coordination = self
             .coordinator
             .lock()
             .map_err(|_| anyhow::anyhow!("transcript session lock poisoned"))?;
         if self.writer_generation != coordination.writer_generation {
             return Ok(None);
         }
+        coordination.invalidate();
         let mut state = self
             .inner
             .lock()
@@ -223,11 +327,21 @@ fn transcript_path(root: &Path, session_id: &str) -> Result<PathBuf> {
     Ok(path)
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static SCAN_COUNTS: std::cell::Cell<(usize, usize, usize)> = const { std::cell::Cell::new((0,0,0)) };
+}
+
 fn scan_complete_frames(path: &Path) -> Result<(Vec<(TranscriptFrame, usize)>, Vec<u8>, bool)> {
     if !path.exists() {
         return Ok((Vec::new(), Vec::new(), false));
     }
     let file = File::open(path).with_context(|| format!("open transcript {}", path.display()))?;
+    #[cfg(test)]
+    SCAN_COUNTS.with(|counts| {
+        let (opens, bytes, frames) = counts.get();
+        counts.set((opens + 1, bytes, frames));
+    });
     let mut reader = BufReader::new(file);
     let mut stored = Vec::new();
     let mut complete = Vec::new();
@@ -235,6 +349,11 @@ fn scan_complete_frames(path: &Path) -> Result<(Vec<(TranscriptFrame, usize)>, V
     loop {
         line.clear();
         let count = reader.read_until(b'\n', &mut line)?;
+        #[cfg(test)]
+        SCAN_COUNTS.with(|counts| {
+            let (opens, bytes, frames) = counts.get();
+            counts.set((opens, bytes + count, frames + usize::from(count > 0)));
+        });
         if count == 0 {
             return Ok((stored, complete, false));
         }
@@ -586,6 +705,7 @@ fn rewrite_and_sync_active(
     stored: &[(TranscriptFrame, usize)],
     coordination: &mut SessionCoordination,
 ) -> Result<()> {
+    coordination.invalidate();
     let active = coordination.active_writer.upgrade();
     let mut active_state = active
         .as_ref()

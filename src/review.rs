@@ -883,8 +883,10 @@ impl ReviewService {
         };
         let now = Utc::now().to_rfc3339();
         let mut connection = self.store.admission_connection()?;
-        let transaction = connection.transaction()?;
-        crate::workspace::branch::verify_active(&transaction, attempt_id)?;
+        let read = connection.transaction()?;
+        let workspace = crate::workspace::admission::Inspected::read(&read, attempt_id)?;
+        read.commit()?;
+        let transaction = workspace.write(&mut connection)?;
         let existing: Option<String> = transaction
             .query_row(
                 "SELECT id FROM snapshots WHERE attempt_id=?1 AND kind=?2 AND manifest_hash=?3",

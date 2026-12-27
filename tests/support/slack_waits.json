@@ -1,0 +1,16 @@
+{
+  "instance_key": "instance", "incarnation": "boot", "revision": "2",
+  "projects": [
+    {"id":"p","name":"Private project","path":"/private","paused":false},
+    {"id":"b","name":"Beta","path":"/beta","paused":false}
+  ],
+  "tasks": [
+    {"id":"t","project_id":"p","title":"Private task","description":"private validation token","truncated":false,"lifecycle":"in_progress"},
+    {"id":"work","project_id":"b","title":"Private work","description":"private prompt","truncated":false,"lifecycle":"in_progress"}
+  ],
+  "attention": [], "sessions": [], "stop_task_ids": [],
+  "notification_waits": [
+    {"id":"v1:1111111111111111111111111111111111111111111111111111111111111111","kind":"blocker","project_id":"p","task_id":"t"},
+    {"id":"v1:2222222222222222222222222222222222222222222222222222222222222222","kind":"permission","project_id":"b","task_id":"work"}
+  ]
+}

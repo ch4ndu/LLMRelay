@@ -37,6 +37,74 @@ class InboxTest {
     }
 
     @Test
+    fun returnedDraftKeepsHistoryAndRetiresTheApprovalAlert() {
+        val held = fact.copy(wait = InboxWait.PLAN, episode = first)
+        val marked = InboxBaseline.capture(listOf(held), 200)
+        val returned = fact.copy(work = second, revision = second)
+        assertEquals(AwayChange.ATTEMPTED, marked.change(returned))
+        assertNotNull(InboxCheck(true, returned.episode).message(first))
+        val clear = InboxCount(0, emptyList()).presentation(InboxAlerts(), InboxPermission.ALLOWED, 720, setOf(first))
+        assertTrue(clear.seen.isEmpty())
+        assertNull(clear.message)
+        assertNotNull(InboxCount(1, listOf(second)).presentation(InboxAlerts(), InboxPermission.ALLOWED, 720, clear.seen).message)
+    }
+
+    @Test
+    fun checkedChangeRetiresTheFeedAndRequiresFreshFactsForWhileAway() {
+        fun review(rows: List<InboxFact>) = requestJson.encodeToString(InboxBaseline.capture(rows, 200))
+        for (hold in listOf(InboxWait.PLAN, InboxWait.CHANGES)) {
+            val held = fact.copy(wait = hold, episode = first)
+            val old = review(listOf(held))
+            val saved = assertNotNull(inboxRecord<InboxBaseline>(old))
+            val facts = InboxFacts()
+            facts.page(InboxPage(first, 1, 0, false, listOf(held)))
+            assertTrue(facts.check(held.task, InboxCheck(true, first)))
+            assertTrue(facts.canSave(old))
+            assertFalse(facts.check(held.task, InboxCheck(true, null)))
+            assertTrue(assertNotNull(facts.change).result.visible)
+            assertNull(facts.opening)
+            assertFalse(facts.canSave(old))
+            facts.dismiss()
+            assertNull(facts.change)
+            assertFalse(facts.canSave(old))
+
+            val returned = fact.copy(revision = second, work = second)
+            val fresh = review(listOf(returned))
+            val rows = List(31) { index ->
+                returned.copy(task = TaskId("task-$index"), key = index.toString(16).padStart(32, '0') + first.take(32))
+            }
+            facts.page(InboxPage(second, rows.size, 0, false, rows.take(30)))
+            assertFalse(facts.canSave(review(rows.take(30))))
+            facts.page(InboxPage(second, rows.size, 30, false, rows.drop(30)))
+            assertTrue(facts.canSave(review(rows)))
+            facts.page(InboxPage(second, 1, 0, true, listOf(returned)))
+            assertFalse(facts.canSave(fresh))
+            facts.page(InboxPage(second, 1, 0, false, listOf(returned)))
+            assertFalse(facts.canSave(old))
+            assertTrue(facts.canSave(fresh))
+            assertEquals(AwayChange.ATTEMPTED, saved.change(returned))
+            val replacement = returned.copy(attempts = 2)
+            facts.page(InboxPage(first, 1, 0, false, listOf(replacement)))
+            assertTrue(facts.check(fact.task, InboxCheck(true, null)))
+            assertFalse(facts.check(fact.task, InboxCheck(true, second)))
+            assertEquals(second, facts.change?.result?.episode)
+            assertFalse(facts.canSave(review(listOf(replacement))))
+            assertFalse(facts.check(fact.task, InboxCheck(true, second)))
+            assertEquals(fact.task, facts.opening)
+            facts.dismiss()
+            val nextHold = replacement.copy(wait = hold, episode = second)
+            facts.page(InboxPage(second, 1, 0, false, listOf(nextHold)))
+            assertTrue(facts.check(fact.task, InboxCheck(true, second)))
+            assertFalse(facts.check(fact.task, InboxCheck(false, null)))
+            assertFalse(assertNotNull(facts.change).result.visible)
+            assertNull(facts.opening)
+            facts.dismiss()
+            assertFalse(facts.canSave(review(listOf(nextHold))))
+            assertEquals(AwayChange.UNCHANGED, saved.change(held))
+        }
+    }
+
+    @Test
     fun renewalRequiresExplicitComparisonAndDoesNotCrossProjects() {
         val project = ProjectId("shared")
         val names = listOf("monitor", "history")

@@ -25,14 +25,15 @@ pub(crate) mod end;
 mod history_reads;
 mod ideas;
 pub(crate) mod mobile;
+mod notification_waits;
 pub(crate) mod progression;
 pub(crate) mod project_setup;
 pub(crate) mod start;
 pub(crate) mod task_access;
 
 pub(crate) use history_reads::{
-    comparison_observed_usage, history_cursor, history_read_position, usage_workflow_family,
-    HistoryDateRange,
+    comparison_observed_usage, evidence_page, history_cursor, history_read_position,
+    usage_workflow_family, HistoryDateRange,
 };
 pub use history_reads::{historical_source, history_search, task_activity, usage_comparisons};
 
@@ -472,6 +473,16 @@ pub(crate) fn task_pause_control_allowed(
     attempt: &str,
     action: &str,
 ) -> Result<bool> {
+    Ok(task_pause_control_matches(connection, attempt, action)?
+        && (action == "pause_now"
+            || task_access::restart_allowed_in(connection, attempt, false)? == Some(true)))
+}
+
+pub(crate) fn task_pause_control_matches(
+    connection: &Connection,
+    attempt: &str,
+    action: &str,
+) -> Result<bool> {
     if !matches!(action, "pause_now" | "continue") {
         return Ok(false);
     }
@@ -492,9 +503,7 @@ pub(crate) fn task_pause_control_allowed(
                     SELECT 1 FROM controls WHERE attempt_id=a.id AND kind='continue' AND state='requested'))))))",
         params![attempt,action], |row| row.get(0),
     )?;
-    Ok(eligible
-        && (action == "pause_now"
-            || task_access::restart_allowed_in(connection, attempt, false)? == Some(true)))
+    Ok(eligible)
 }
 
 fn prepared_single_agent_continue_allowed(
@@ -751,7 +760,13 @@ pub(crate) fn ordinary_control_policy(
             controls
                 .retain(|control| !matches!(control.as_str(), "continue" | "run_next" | "retry"));
         }
-        if crate::store::provider_failure_hold_in_attempt(connection, attempt_id)?.is_some() {
+        if crate::store::provider_failure_hold_in_attempt(connection, attempt_id)?.is_some()
+            || (phase.as_deref() == Some("checks")
+                && matches!(
+                    crate::checks::retry_run(connection, attempt_id)?,
+                    Some((_, false))
+                ))
+        {
             controls.retain(|control| control != "retry");
         }
     }
@@ -2147,7 +2162,6 @@ fn approve_plan_in(
     now: &str,
 ) -> Result<OperationResult> {
     task_version(transaction, task_id, expected_version)?;
-    crate::trip::require_attempt_ready(transaction, attempt_id, None)?;
     let approved_review: bool = transaction.query_row(
                 "SELECT EXISTS(SELECT 1 FROM review_requests WHERE attempt_id=?1 AND review_kind='plan' AND candidate_hash=?2 AND verdict='approved' AND delivery_state='finished')",
                 params![attempt_id, plan_hash], |row| row.get(0),
@@ -2199,9 +2213,48 @@ pub(crate) fn execute_authorized(
 ) -> Result<OperationResult> {
     app.store.require_execution_unheld("task access")?;
     let mut connection = app.store.admission_connection()?;
-    let tx = connection.transaction()?;
-    let grant = task_access::grant_id_in(&tx, attempt)?
+    let read = connection.transaction()?;
+    let grant = task_access::grant_id_in(&read, attempt)?
         .context("Task access changed. Refresh the task.")?;
+    let inspected = crate::workspace::admission::Inspected::read(&read, attempt)?;
+    crate::trip::require_attempt_ready_state(&read, attempt, None)?;
+    crate::trip::verify_policy_files(&read, attempt)?;
+    let runtime = crate::trip::CapabilityRuntime::from_store(
+        &app.store,
+        app.hooks.clone(),
+        app.paths.role_socket.clone(),
+        app.executable_path().to_owned(),
+    );
+    let prepared = match command {
+        HumanCommand::Trip {
+            action:
+                crate::domain::TripHumanAction::AuthorizeImplementation {
+                    task_id,
+                    attempt_id,
+                    plan_hash,
+                    expected_task_version,
+                },
+            ..
+        } if attempt_id == attempt => {
+            if progression::waived(&read, attempt, "plan_review", plan_hash)? {
+                bail!("Allow file changes separately after waiving plan review.")
+            }
+            Some(crate::trip::PreparedProfiles::for_implementation(
+                &read,
+                task_id,
+                attempt,
+                *expected_task_version,
+                plan_hash,
+                &runtime,
+            )?)
+        }
+        HumanCommand::ApprovePlan { attempt_id, .. } if attempt_id == attempt => None,
+        _ => bail!("This decision needs separate approval."),
+    };
+    read.commit()?;
+    let tx = inspected.write(&mut connection)?;
+    task_access::recheck_grant_in(&tx, attempt, &grant)?;
+    crate::trip::require_attempt_ready_state(&tx, attempt, None)?;
     let op = command.operation_id();
     let now = Utc::now().to_rfc3339();
     let result = match command {
@@ -2233,15 +2286,10 @@ pub(crate) fn execute_authorized(
             if progression::waived(&tx, attempt, "plan_review", plan_hash)? {
                 bail!("Allow file changes separately after waiving plan review.")
             }
-            crate::trip::require_attempt_ready(&tx, attempt, None)?;
             crate::trip::authorize_implementation_in(
                 &tx,
-                &crate::trip::CapabilityRuntime::from_store(
-                    &app.store,
-                    app.hooks.clone(),
-                    app.paths.role_socket.clone(),
-                    app.executable_path().to_owned(),
-                ),
+                &runtime,
+                prepared.context("Missing verified implementation profiles.")?,
                 op,
                 task_id,
                 attempt,
@@ -2379,6 +2427,66 @@ fn human_admission(command: &HumanCommand) -> bool {
             | HumanCommand::UpsertTaskRecipe { .. }
             | HumanCommand::UpsertSingleAgentRecipe { .. }
     ) || matches!(command, HumanCommand::Control {action, ..} if action == "continue")
+}
+
+// Desktop Continue on a paused task with task access verifies its worktree.
+// Inspect Git before taking the writer. The transaction below still checks the
+// receipt, task version, latest attempt, paused state and the original grant.
+fn paused_continue_attempt(db: &Connection, command: &HumanCommand) -> Result<Option<String>> {
+    let HumanCommand::Control {
+        action,
+        task_id,
+        expected_version,
+        payload,
+        ..
+    } = command
+    else {
+        return Ok(None);
+    };
+    if action != "continue" || payload.get("probe").is_some() {
+        return Ok(None);
+    }
+    let attempt: Option<String> = db
+        .query_row(
+            "SELECT a.id FROM attempts a JOIN tasks t ON t.id=a.task_id
+             WHERE t.id=?1 AND t.version=?2 AND t.attention='paused'
+             ORDER BY a.created_at DESC LIMIT 1",
+            params![task_id, expected_version],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if let Some(id) = &attempt {
+        if task_pause_control_matches(db, id, action)? {
+            return Ok(attempt);
+        }
+    }
+    Ok(None)
+}
+
+// A repair request can do a full Git inspection while another agent is
+// writing its transcript. Only the final state and ownership checks need
+// a writer. Use the same workspace checks as automatic plan decisions.
+fn inspect_review_workspace(
+    read: &Transaction<'_>,
+    attempt: &str,
+) -> Result<crate::workspace::admission::Inspected> {
+    crate::trip::require_attempt_ready_state(read, attempt, None)?;
+    let inspected = crate::workspace::admission::Inspected::read(read, attempt)?;
+    crate::trip::verify_policy_files(read, attempt)?;
+    Ok(inspected)
+}
+
+fn recheck_review_workspace(
+    tx: &Transaction<'_>,
+    attempt: &str,
+    workspace: Option<&crate::workspace::admission::Inspected>,
+) -> Result<()> {
+    if let Some(inspected) = workspace {
+        inspected.recheck(tx)?;
+        crate::trip::require_attempt_ready_state(tx, attempt, None)
+    } else {
+        crate::trip::require_attempt_ready(tx, attempt, None)
+    }
 }
 
 fn execute_human_once(
@@ -2546,6 +2654,7 @@ fn execute_human_once(
             }
         }
     }
+    let mut check_binding = None;
     let recovery_evidence = if let HumanCommand::ResolveRecovery {
         recovery_id,
         attempt_id,
@@ -2625,7 +2734,14 @@ fn execute_human_once(
         } else if decision == "confirm_quiescent" {
             Some(match session_id {
                 Some(session) => crate::recovery::verify_session_quiescent(store, session)?,
-                None => crate::recovery::verify_attempt_quiescent(store, attempt_id)?,
+                None => {
+                    {
+                        let db = store.lock()?;
+                        check_binding =
+                            crate::checks::recovery_check_binding(&db, attempt_id, recovery_id)?;
+                    }
+                    crate::recovery::verify_attempt_quiescent(store, attempt_id)?
+                }
             })
         } else {
             None
@@ -2652,9 +2768,48 @@ fn execute_human_once(
     };
     let mut admission_db;
     let mut connection;
+    let paused_attempt;
+    let mut paused_grant = None;
+    let mut inspected_repair = None;
+    let mut plan_workspace = None;
     let transaction = if deferred {
         admission_db = store.admission_connection()?;
-        admission_db.transaction()?
+        if mobile.is_none() {
+            paused_attempt = paused_continue_attempt(&admission_db, command)?;
+            if let Some(attempt) = paused_attempt.as_deref() {
+                let read = admission_db.transaction()?;
+                let access = task_access::InspectedGrant::read(&read, attempt, false)?;
+                read.rollback()?;
+                paused_grant = Some((attempt, access));
+            } else if let HumanCommand::RequestPlanChanges {
+                task_id,
+                attempt_id,
+                expected_version,
+                ..
+            } = command
+            {
+                let read = admission_db.transaction()?;
+                task_version(&read, task_id, *expected_version)?;
+                if task_workspace_mode(&read, task_id)?
+                    == crate::domain::WorkspaceMode::IsolatedWorktree
+                {
+                    plan_workspace = Some(inspect_review_workspace(&read, attempt_id)?);
+                }
+                read.rollback()?;
+            } else {
+                inspected_repair = progression::InspectedRepair::read(
+                    &mut admission_db,
+                    command,
+                    &store.compatibility_bundles,
+                    artifacts,
+                )?;
+            }
+        }
+        if paused_grant.is_some() || inspected_repair.is_some() || plan_workspace.is_some() {
+            admission_db.transaction_with_behavior(TransactionBehavior::Immediate)?
+        } else {
+            admission_db.transaction()?
+        }
     } else {
         connection = store.lock()?;
         connection.transaction_with_behavior(TransactionBehavior::Immediate)?
@@ -2696,6 +2851,7 @@ fn execute_human_once(
             command,
             runtime,
             artifacts,
+            inspected_repair,
             &mut publication,
             &now,
         )?,
@@ -3148,6 +3304,13 @@ fn execute_human_once(
         } => {
             validate_task(title, acceptance_criteria)?;
             require_task_editable(&transaction, task_id, *expected_version)?;
+            if transaction.query_row(
+                "SELECT title IS NOT ?2 FROM tasks WHERE id=?1",
+                params![task_id, title.trim()],
+                |row| row.get::<_, bool>(0),
+            )? {
+                allow_dependent_change(&transaction, task_id)?;
+            }
             let was_ready: bool = transaction.query_row(
                 "SELECT lifecycle='ready' FROM tasks WHERE id=?1",
                 params![task_id],
@@ -3246,6 +3409,7 @@ fn execute_human_once(
             if let Some(reason) = draft_deletion_blocker(&transaction, task_id)? {
                 bail!("{reason}")
             }
+            allow_dependent_change(&transaction, task_id)?;
             transaction.execute(
                 "DELETE FROM task_dependencies WHERE task_id=?1",
                 params![task_id],
@@ -3291,8 +3455,37 @@ fn execute_human_once(
             grant_id,
             &now,
         )?,
-        HumanCommand::EndTask { .. } | HumanCommand::RetryEndTask { .. } => {
-            end::request(&transaction, command, &now)?
+        HumanCommand::EndTask { task_id, .. } | HumanCommand::RetryEndTask { task_id, .. } => {
+            // End and the launch marker serialize on this immediate writer. Keep
+            // the pre-fence proof so a retry cannot certify an older failure.
+            let reserved: String = transaction.query_row(
+                &format!(
+                    "SELECT json_group_array(c.id) FROM check_runs c
+                     WHERE c.status='launch_reserved' AND c.launch_state='reserved'
+                       AND c.finished_at IS NULL AND json_type(c.evidence_json)='object'
+                       AND c.attempt_id IN (
+                         SELECT id FROM attempts WHERE task_id=?1
+                         UNION SELECT p.attempt_id FROM trip_runtime_probes p
+                           JOIN trip_runtime_admissions r ON r.id=p.admission_id WHERE r.task_id=?1)
+                       AND ({})",
+                    crate::recovery::CHECK_UNSPAWNED
+                ),
+                [task_id],
+                |row| row.get(0),
+            )?;
+            let receipt = end::request(&transaction, command, &now)?;
+            // task_end_attempts is authoritative only after the request. Bind
+            // the delivery field to the rows this fence actually terminalized.
+            transaction.execute(
+                "UPDATE check_runs SET evidence_json=json_insert(
+                    evidence_json,'$.delivery','proven_nondelivery')
+                 WHERE id IN (SELECT value FROM json_each(?1))
+                   AND attempt_id IN (SELECT attempt_id FROM task_end_attempts WHERE task_id=?2)
+                   AND status='launch_failed' AND launch_state='proven_nondelivery'
+                   AND finished_at=?3",
+                params![reserved, task_id, now],
+            )?;
+            receipt
         }
         HumanCommand::CleanupWorkspace { .. } => {
             bail!("Review workspace cleanup in the desktop app.")
@@ -3781,6 +3974,7 @@ fn execute_human_once(
                 {
                     bail!("Choose both the old and replacement dependency.")
                 }
+                crate::workspace::cleanup::allow_version_change(&transaction, from_task_id)?;
             }
             let same_project: bool = transaction.query_row(
                 "SELECT a.project_id=b.project_id AND b.archived_at IS NULL AND b.lifecycle!='cancelled'
@@ -3802,6 +3996,7 @@ fn execute_human_once(
             if cycle || task_id == depends_on_task_id {
                 bail!("dependency would create a cycle")
             }
+            crate::workspace::cleanup::allow_version_change(&transaction, depends_on_task_id)?;
             transaction.execute("INSERT INTO task_dependencies(task_id,depends_on_task_id,created_at) VALUES(?1,?2,?3)", params![task_id, depends_on_task_id, now])?;
             let mut change = result(
                 operation_id,
@@ -3839,6 +4034,7 @@ fn execute_human_once(
             ..
         } => {
             require_task_editable(&transaction, task_id, *expected_version)?;
+            crate::workspace::cleanup::allow_version_change(&transaction, depends_on_task_id)?;
             if transaction.execute(
                 "DELETE FROM task_dependencies WHERE task_id=?1 AND depends_on_task_id=?2",
                 params![task_id, depends_on_task_id],
@@ -4141,6 +4337,17 @@ fn execute_human_once(
                     .optional()?;
                 let attempt =
                     attempt.ok_or_else(|| anyhow!("task has no attempt for control {action}"))?;
+                let pause_allowed = || -> Result<bool> {
+                    let Some((expected, access)) = &paused_grant else {
+                        return task_pause_control_allowed(&transaction, &attempt, action);
+                    };
+                    ensure!(
+                        *expected == attempt
+                            && task_pause_control_matches(&transaction, &attempt, action)?,
+                        "The paused task changed. Refresh the task."
+                    );
+                    Ok(access.manual_restart_allowed(&transaction)? == Some(true))
+                };
                 if action == "retry" && probe_refused(&transaction, &attempt)? {
                     bail!("{PROBE_CHANGED}")
                 }
@@ -4413,7 +4620,7 @@ fn execute_human_once(
                     "continue" | "run_next" | "pause_after_role" | "pause_now" | "retry" | "cancel"
                 ) && !(action == "continue" && attention == "resume_failed")
                     && !initial_single_agent_start
-                    && !task_pause_control_allowed(&transaction, &attempt, action)?
+                    && !pause_allowed()?
                     && !ordinary_control_allowed(
                         &lifecycle,
                         &attention,
@@ -4717,8 +4924,17 @@ fn execute_human_once(
                     completed.detail = release;
                     completed
                 } else {
+                    let control_payload = if action == "retry" {
+                        match crate::checks::retry_run(&transaction, &attempt)? {
+                            Some((_,false)) => bail!("Retry requires proof the check never started. Review the result or recovery."),
+                            Some((run,true)) => serde_json::json!({"prelaunch_run":run}),
+                            None => serde_json::json!({"request":payload}),
+                        }
+                    } else {
+                        payload.clone()
+                    };
                     transaction.execute("INSERT INTO controls(id,attempt_id,kind,state,expected_version,payload_json,created_at,updated_at,requested_operation_id) VALUES(?1,?2,?3,'requested',?4,?5,?6,?6,?7)",
-                    params![uuid::Uuid::new_v4().to_string(), attempt, action, expected_version, serde_json::to_string(payload)?, now,operation_id])?;
+                    params![uuid::Uuid::new_v4().to_string(), attempt, action, expected_version, serde_json::to_string(&control_payload)?, now,operation_id])?;
                     let attention = match action.as_str() {
                         "pause_now" => "pause_requested",
                         "cancel" => "pause_requested",
@@ -4758,7 +4974,7 @@ fn execute_human_once(
                 plan_hash,
             )?
             .ok_or_else(|| anyhow!("This plan is no longer available for changes. Refresh the task and check the review budget."))?;
-            crate::trip::require_attempt_ready(&transaction, attempt_id, None)?;
+            recheck_review_workspace(&transaction, attempt_id, plan_workspace.as_ref())?;
             if needs_extra != *authorize_extra_review {
                 bail!("Refresh the task and confirm the required review allowance")
             }
@@ -4808,15 +5024,18 @@ fn execute_human_once(
             expected_version,
             plan_hash,
             ..
-        } => approve_plan_in(
-            &transaction,
-            operation_id,
-            task_id,
-            attempt_id,
-            *expected_version,
-            plan_hash,
-            &now,
-        )?,
+        } => {
+            crate::trip::require_attempt_ready(&transaction, attempt_id, None)?;
+            approve_plan_in(
+                &transaction,
+                operation_id,
+                task_id,
+                attempt_id,
+                *expected_version,
+                plan_hash,
+                &now,
+            )?
+        }
         HumanCommand::ReviewVerdict {
             task_id,
             attempt_id,
@@ -5035,16 +5254,10 @@ fn execute_human_once(
                         params![snapshot_id,attempt_id,candidate_hash],|row|row.get(0),
                     )?;
                     let final_gate: bool = transaction.query_row("SELECT EXISTS(SELECT 1 FROM review_requests WHERE attempt_id=?1 AND review_kind='final' AND candidate_hash=?2 AND verdict='approved' AND delivery_state='finished')",params![attempt_id,candidate_hash],|row|row.get(0))?;
-                    let checks_ok: bool = transaction.query_row(
-                        "SELECT EXISTS(SELECT 1 FROM trip_selected_checks s JOIN attempts a ON a.id=s.attempt_id
-                           WHERE s.attempt_id=?1 AND s.revision=a.selected_checks_revision AND s.required=1)
-                         AND NOT EXISTS(SELECT 1 FROM check_runs WHERE attempt_id=?1 AND candidate_hash=?2 AND status IN ('launch_reserved','running','recovery_required','launch_ambiguous'))
-                         AND NOT EXISTS(SELECT 1 FROM trip_selected_checks s JOIN attempts a ON a.id=s.attempt_id
-                           WHERE s.attempt_id=?1 AND s.revision=a.selected_checks_revision AND s.required=1
-                             AND NOT EXISTS(SELECT 1 FROM check_runs cr WHERE cr.attempt_id=?1 AND cr.candidate_hash=?2
-                               AND cr.check_id=s.check_id AND cr.selected_check_revision=s.revision AND cr.status='finished'
-                               AND cr.exit_code=0 AND cr.freshness_state='current'))",
-                        params![attempt_id,candidate_hash],|row|row.get(0),
+                    let checks_ok = crate::checks::trip_checks_passed(
+                        &transaction,
+                        attempt_id,
+                        candidate_hash.as_deref().unwrap_or_default(),
                     )?;
                     let conformance_ok:bool=transaction.query_row(
                         "SELECT EXISTS(SELECT 1 FROM attempts a JOIN trip_conformance_receipts c
@@ -5245,15 +5458,28 @@ fn execute_human_once(
                     |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                 )
                 .optional()?;
+            let structured_reply = matches!(mobile, Some(mobile::Admission::Original(context)) if context.bound_reply());
             if let Some((session, provider, capability_identity)) = manager_session {
                 if crate::store::interactive_codex_manager(&transaction, &session)? {
-                    bail!("Open Watch to type directly to this Manager.")
+                    if !structured_reply {
+                        bail!("Open Watch to type directly to this Manager.")
+                    }
+                } else {
+                    crate::roles::guidance_submission(
+                        &provider,
+                        capability_identity.as_deref(),
+                        body,
+                    )?;
                 }
-                crate::roles::guidance_submission(&provider, capability_identity.as_deref(), body)?;
             }
             let guidance_id = uuid::Uuid::new_v4().to_string();
-            transaction.execute("INSERT INTO guidance_messages(id,attempt_id,role_generation_id,body,state,reason,created_at) VALUES(?1,?2,?3,?4,'queued','awaiting_supported_idle_boundary',?5)",
-                params![guidance_id, attempt, role_generation_id, body, now])?;
+            let reason = if structured_reply {
+                "mobile_manager_reply"
+            } else {
+                "awaiting_supported_idle_boundary"
+            };
+            transaction.execute("INSERT INTO guidance_messages(id,attempt_id,role_generation_id,body,state,reason,created_at) VALUES(?1,?2,?3,?4,'queued',?5,?6)",
+                params![guidance_id, attempt, role_generation_id, body, reason, now])?;
             bump_task(&transaction, task_id, *expected_version, &now)?;
             let mut applied = result(
                 operation_id,
@@ -5263,7 +5489,7 @@ fn execute_human_once(
                 "guidance_queued",
             );
             if let Some(mobile::Admission::Original(context)) = mobile {
-                context.bind_guidance(&mut applied, guidance_id);
+                context.bind_guidance(&mut applied, guidance_id)?;
             }
             applied
         }
@@ -5327,21 +5553,15 @@ fn execute_human_once(
                 "plan_review" if current.0 == "planning" && current.1.is_some() => {}
                 "code_review" if current.0 == "implementation" && current.2.is_some() => {}
                 "final_review" if current.0 == "checks" && current.2.is_some() => {
-                    let checks_ok:bool=transaction.query_row(
-                        "SELECT EXISTS(SELECT 1 FROM trip_selected_checks s JOIN attempts a ON a.id=s.attempt_id
-                           WHERE s.attempt_id=?1 AND s.revision=a.selected_checks_revision AND s.required=1)
-                         AND NOT EXISTS(SELECT 1 FROM check_runs WHERE attempt_id=?1 AND candidate_hash=?2 AND status IN ('launch_reserved','running','recovery_required','launch_ambiguous'))
-                         AND NOT EXISTS(SELECT 1 FROM trip_selected_checks s JOIN attempts a ON a.id=s.attempt_id
-                           WHERE s.attempt_id=?1 AND s.revision=a.selected_checks_revision AND s.required=1
-                             AND NOT EXISTS(SELECT 1 FROM check_runs cr WHERE cr.attempt_id=?1 AND cr.candidate_hash=?2
-                               AND cr.check_id=s.check_id AND cr.selected_check_revision=s.revision AND cr.status='finished'
-                               AND cr.exit_code=0 AND cr.freshness_state='current'))
-                         AND EXISTS(SELECT 1 FROM attempts a JOIN trip_conformance_receipts c ON c.attempt_id=a.id
+                    let checks_ok = crate::checks::trip_checks_passed(
+                        &transaction, &attempt, current.2.as_deref().unwrap_or_default(),
+                    )? && transaction.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM attempts a JOIN trip_conformance_receipts c ON c.attempt_id=a.id
                            AND c.revision=a.manager_conformance_revision AND c.candidate_hash=a.candidate_hash WHERE a.id=?1)
                          AND EXISTS(SELECT 1 FROM trip_explorer_decisions d WHERE d.attempt_id=?1 AND d.stage='final'
                            AND d.candidate_hash=?2 AND (d.activated=0 OR d.outcome_json IS NOT NULL))
                          AND NOT EXISTS(SELECT 1 FROM implementation_lanes WHERE attempt_id=?1 AND required=1 AND state!='yielded')",
-                        params![attempt,current.2],|row|row.get(0))?;
+                        params![attempt,current.2],|row|row.get::<_, bool>(0))?;
                     if !checks_ok {
                         bail!("final review requires successful checks for the exact candidate")
                     }
@@ -5486,6 +5706,9 @@ fn execute_human_once(
                         transaction.execute("UPDATE role_credentials SET revoked_at=?1 WHERE role_generation_id=(SELECT role_generation_id FROM sessions WHERE id=?2) AND revoked_at IS NULL",params![now,session])?;
                         transaction.execute("UPDATE review_requests SET delivery_state='abandoned',ambiguity_state='human_abandoned_after_verified_quiescence',updated_at=?1 WHERE session_id=?2 AND attempt_id=?3 AND delivery_state='ambiguous'",params![now,session,attempt_id])?;
                     } else {
+                        if check_binding != crate::checks::recovery_check_binding(&transaction, attempt_id, recovery_id)? {
+                            bail!("Check ownership or capture evidence changed during recovery. Review it again.")
+                        }
                         let (record,kind,subject):(String,String,String)=transaction.query_row(
                             "SELECT id,COALESCE(json_extract(detail_json,'$.kind'),'check'),
                                     COALESCE(json_extract(detail_json,'$.check_id'),
@@ -5498,7 +5721,19 @@ fn execute_human_once(
                              ",
                             params![recovery_id,attempt_id],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?))
                         ).optional()?.ok_or_else(||anyhow!("no unresolved check, claim, or freeze recovery record matches the attempt"))?;
-                        transaction.execute("UPDATE recovery_records SET state='resolved_quiescent',detail_json=json_patch(detail_json,?1),resolved_at=?2,updated_at=?2 WHERE id=?3",params![serde_json::json!({"human_annotation":evidence,"verification":verified,"reconciled_id":&subject}).to_string(),now,record])?;
+                        let mut patch = serde_json::json!({
+                            "human_annotation":evidence,"verification":verified,"reconciled_id":&subject
+                        });
+                        if let Some(identity) = check_binding {
+                            patch["check_confirmation"] = serde_json::json!({
+                                "recovery_id":record,"operation_id":operation_id,"identity":identity
+                            });
+                        }
+                        transaction.execute(
+                            "UPDATE recovery_records SET state='resolved_quiescent',detail_json=json_patch(detail_json,?1),
+                               resolved_at=?2,updated_at=?2 WHERE id=?3",
+                            params![patch.to_string(),now,record],
+                        )?;
                         match kind.as_str() {
                             "database_restore_claim" => {
                                 if !ending {
@@ -5509,13 +5744,22 @@ fn execute_human_once(
                                 transaction.execute("UPDATE freeze_intents SET state='abandoned',error='database restore recovery verified quiescence',updated_at=?1 WHERE id=?2 AND state='recovery_required'",params![now,subject])?;
                             }
                             _ => {
+                                // Keep the original selected run and capture evidence.
+                                // Reconciliation proves absence, never a successful exit.
+                                let confirmation = patch.get("check_confirmation").map(ToString::to_string);
                                 transaction.execute("UPDATE check_runs SET status='reconciled_interrupted',
-                                    finished_at=?1,evidence_json=CASE WHEN ?4 THEN evidence_json ELSE ?2 END
-                                    WHERE id=?3 AND status='recovery_required'
+                                    finished_at=?1,evidence_json=CASE WHEN ?4 THEN evidence_json
+                                      WHEN ?5 IS NOT NULL THEN json_set(evidence_json,
+                                        '$.verification',json_extract(?2,'$.verification'),
+                                        '$.human_annotation',json_extract(?2,'$.human_annotation'),
+                                        '$.confirmation',json(?5))
+                                      ELSE ?2 END
+                                    WHERE id=?3 AND status='recovery_required' AND attempt_id=?6
                                       AND (NOT ?4 OR NOT EXISTS(SELECT 1 FROM recovery_records pending
                                         WHERE pending.state='attention_required' AND pending.attempt_id=check_runs.attempt_id
                                           AND json_extract(pending.detail_json,'$.check_id')=check_runs.id))",
-                                    params![now,serde_json::json!({"verification":verified,"human_annotation":evidence}).to_string(),subject,ending])?;
+                                    params![now,serde_json::json!({"verification":verified,"human_annotation":evidence}).to_string(),
+                                        subject,ending,confirmation,attempt_id])?;
                             }
                         }
                     }
@@ -5961,6 +6205,7 @@ fn execute_human_once(
             expected_version,
             ..
         } => {
+            crate::workspace::cleanup::allow_version_change(&transaction, task_id)?;
             let changed = transaction.execute(
                 "UPDATE tasks SET archived_at=?1,version=version+1,updated_at=?1
                  WHERE id=?2 AND version=?3 AND archived_at IS NULL
@@ -6250,6 +6495,11 @@ fn role_preparations_for(
                     connection.query_row(
                         "SELECT json_object('id',a.id,'scope_hash',a.scope_hash,'state',a.state,'fresh_call_count',a.fresh_call_count,'failure_reason',a.failure_reason,'failure_category',(SELECT json_extract(rr.metadata_json,'$.validation_observation.failure_category') FROM role_results rr WHERE rr.session_id=p.session_id AND rr.outcome='capability_observed' ORDER BY rr.created_at DESC LIMIT 1),'probe_state',p.state,'session_id',p.session_id,'session_status',s.status,'readiness',s.readiness_state,'hook_trust',s.hook_trust_state,'has_native_session',s.native_session_id IS NOT NULL),p.capability_identity_json,
                             (p.settings_revision IS CASE WHEN ?4='task_override' THEN ?6 ELSE NULL END
+                             AND NOT EXISTS(SELECT 1 FROM trip_runtime_admissions newer
+                               JOIN trip_runtime_probes next ON next.admission_id=newer.id
+                               JOIN trip_runtime_probes old ON old.admission_id=a.id AND old.role=next.role
+                               WHERE newer.project_id=a.project_id AND newer.task_id IS a.task_id
+                                 AND newer.rowid>a.rowid)
                              AND EXISTS(SELECT 1 FROM trip_project_state ps
                                JOIN trip_config_revisions cfg ON cfg.id=ps.active_config_revision_id AND cfg.project_id=ps.project_id
                                WHERE ps.project_id=a.project_id AND cfg.state='activated'
@@ -6261,7 +6511,7 @@ fn role_preparations_for(
                            AND ((?4='task_override' AND a.task_id=?1) OR (?4='project_default' AND a.task_id IS NULL))
                            AND p.role=?2 AND p.capability_key=?3
                            AND (current_scope OR s.status NOT IN ('exited','launch_failed'))
-                         ORDER BY current_scope,a.created_at DESC,a.rowid DESC LIMIT 1",
+                         ORDER BY current_scope,a.rowid DESC LIMIT 1",
                         params![task_id,role.to_string(),capability_key,source,project_id,revision],
                         |row|Ok((row.get::<_,String>(0)?, row.get::<_,String>(1)?,row.get::<_,bool>(2)?)),
                     ).optional()?.map(|(value, identity, current_scope)| -> Result<_> {
@@ -6298,6 +6548,18 @@ fn role_preparations_for(
                     "config":config,
                     "capability_key":capability_key,
                     "generic_capability_supported":generic_supported,
+                    "phone_manager_reply":role == RoleKind::Manager && match provider {
+                        crate::domain::Provider::Codex => {
+                            let launch = &prepared.config;
+                            launch.profile_version() == crate::providers::codex::CATALOG_BRIDGE_VERSION
+                                && launch.model == crate::providers::codex::structured_writer::MODEL
+                                && launch.security_policy["manager_terminal"] == crate::providers::codex::structured_writer::MANAGER_TERMINAL
+                                && launch.security_policy["denied_read_floor"]["additional_denied_roots"]
+                                    .as_array().is_some_and(Vec::is_empty)
+                                && crate::providers::codex::structured_writer::trip_effort(&launch.executable_version, &launch.effort)
+                        }
+                        crate::domain::Provider::Claude | crate::domain::Provider::Agy => true,
+                    },
                     "manager_terminal_supported":role == RoleKind::Manager
                         && (provider != crate::domain::Provider::Codex || crate::providers::codex::supports_manager_terminal(prepared.config.profile_version())),
                     "exact_runtime_authority":exact_runtime_authority,
@@ -6481,8 +6743,9 @@ pub(crate) fn desktop_attention(
     store: &Store,
     instance_key: &str,
 ) -> Result<(String, Vec<crate::domain::DesktopAttentionEntry>)> {
-    let snapshot = state(store)?;
-    let connection = store.lock()?;
+    let reader = desktop_reader(store)?;
+    let (snapshot, _) = project_state(store, &reader, None, true, true)?;
+    let connection = reader.lock()?;
     check_desktop_revision(&connection, &snapshot.revision)?;
     let observations = crate::store::open_attention_observations(&connection)?;
     let deferral = crate::coordinator::open_tick_deferral(&connection)?;
@@ -6677,6 +6940,35 @@ fn desktop_running_sessions_reject_a_changed_workspace_revision() -> Result<()> 
     Ok(())
 }
 
+#[cfg(test)]
+#[test]
+fn desktop_projections_use_one_revision_during_a_concurrent_write() -> Result<()> {
+    let root = std::env::temp_dir().join(format!("agentpane-desktop-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&root)?;
+    let store = Store::open(&root.join("state.sqlite3"))?;
+    let reader = desktop_reader(&store)?;
+    let before = project_state(&store, &reader, None, true, true)?.0.revision;
+    store.lock()?.execute(
+        "INSERT INTO projects(id,display_name,repository_path,repository_identity,base_revision,created_at,updated_at)
+         VALUES('project','project','/project','repo','base','2026-01-01','2026-01-01')",
+        [],
+    )?;
+    desktop_running_sessions(&reader, &before, &HashSet::new())?;
+    desktop_stop_tasks(&reader, &before, &HashSet::new())?;
+    assert_eq!(
+        project_state(&store, &reader, None, true, true)?.0.revision,
+        before
+    );
+    drop(reader);
+    assert_ne!(
+        desktop_workspace(&store, "instance", "host")?["revision"],
+        before
+    );
+    drop(store);
+    std::fs::remove_dir_all(root)?;
+    Ok(())
+}
+
 fn desktop_task_progress<'a>(
     task: &'a TaskDto,
     decisions: &'a [DecisionExplanation],
@@ -6741,12 +7033,13 @@ pub(crate) fn desktop_workspace(
     const DESCRIPTION_CHARS: usize = 8_192;
     const MAX_WORKSPACE_BYTES: usize = 8 * 1024 * 1024;
 
-    let mut snapshot = state(store)?;
+    let reader = desktop_reader(store)?;
+    let (mut snapshot, _) = project_state(store, &reader, None, true, true)?;
     snapshot.tasks.retain(|task| !task.archived);
     let visible_tasks: HashSet<_> = snapshot.tasks.iter().map(|task| task.id.as_str()).collect();
-    let sessions = desktop_running_sessions(store, &snapshot.revision, &visible_tasks)
+    let sessions = desktop_running_sessions(&reader, &snapshot.revision, &visible_tasks)
         .context("read running sessions for the native workspace")?;
-    let stop_tasks = desktop_stop_tasks(store, &snapshot.revision, &visible_tasks)?;
+    let stop_tasks = desktop_stop_tasks(&reader, &snapshot.revision, &visible_tasks)?;
     let mut workspace = json!({
         "instance_key": instance_key,
         "incarnation": incarnation,
@@ -6802,8 +7095,31 @@ pub(crate) fn desktop_workspace(
             })
         })
         .collect();
-    if serde_json::to_vec(&workspace)?.len() > MAX_WORKSPACE_BYTES {
+    let size = serde_json::to_vec(&workspace)?.len();
+    if size > MAX_WORKSPACE_BYTES {
         bail!("This workspace is too large to load. Open Diagnostics and check the service data size.")
+    }
+    // Extra notification evidence is optional. A raced read or full dashboard
+    // must not invalidate an otherwise usable workspace.
+    let reason = match notification_waits::project(&reader, &snapshot, instance_key, incarnation) {
+        Ok(waits)
+            if size + r#","notification_waits":"#.len() + serde_json::to_vec(&waits)?.len()
+                <= MAX_WORKSPACE_BYTES =>
+        {
+            workspace["notification_waits"] = serde_json::to_value(waits)?;
+            return Ok(workspace);
+        }
+        Ok(_) => "size",
+        Err(error) => match error.to_string().as_str() {
+            "Incomplete notification sources" => "sources",
+            "Too many notification waits" => "count",
+            _ => "refresh",
+        },
+    };
+    // An incomplete projection suspends every selected project. Keep diagnostics
+    // local and bounded, even when the underlying error includes private data.
+    if size + 64 <= MAX_WORKSPACE_BYTES {
+        workspace["notification_delay"] = json!(reason);
     }
     Ok(workspace)
 }
@@ -6900,39 +7216,140 @@ fn redact_historical_report(
 }
 
 pub fn state(store: &Store) -> Result<AppStateDto> {
-    state_with_chat(store, None)
+    projected_state(store, None, false, false).map(|(state, _)| state)
 }
 
-pub(crate) fn state_with_chat(store: &Store, chat: Option<Result<()>>) -> Result<AppStateDto> {
-    // A private in-memory dashboard has no second connection to its state.
-    let in_memory = store.lock()?.path().is_none_or(str::is_empty);
-    let reader = if in_memory {
-        store.clone()
+fn current_runtime_scopes(
+    db: &Connection,
+    setups: &[serde_json::Value],
+    capabilities: &mut [serde_json::Value],
+) -> Result<()> {
+    let mut needs = Vec::new();
+    let mut distinct = std::collections::HashSet::new();
+    for admission in setups
+        .iter()
+        .flat_map(|setup| setup["runtime_admissions"].as_array().into_iter().flatten())
+    {
+        for probe in admission["probes"].as_array().into_iter().flatten() {
+            if probe["state"] != "published" || !probe["capability_id"].is_string() {
+                continue;
+            }
+            let need = serde_json::json!({
+                "id":probe["capability_id"],"project_id":admission["project_id"],
+                "task_id":admission["task_id"],"profile":crate::trip::runtime_profile_fields(probe),
+            });
+            if distinct.insert(need.to_string()) {
+                needs.push(need);
+            }
+        }
+    }
+    let matched = crate::trip::matching_runtime_scopes(db, &needs)?;
+    let mut scopes = std::collections::HashMap::<String, Vec<serde_json::Value>>::new();
+    for (index, need) in needs.into_iter().enumerate() {
+        if matched.contains(&index) {
+            let id = need["id"].as_str().context("Missing runtime capability")?;
+            scopes.entry(id.to_owned()).or_default().push(serde_json::json!({
+                "project_id":need["project_id"],"task_id":need["task_id"],"profiles":[need["profile"]]
+            }));
+        }
+    }
+    for capability in capabilities {
+        if let Some(id) = capability["id"].as_str() {
+            if let Some(witnesses) = scopes.remove(id) {
+                capability["proof"]["runtime_scopes"] = witnesses.into();
+            }
+        }
+    }
+    Ok(())
+}
+
+fn actionable_setup_sessions(setups: &[serde_json::Value]) -> std::collections::BTreeSet<&str> {
+    let mut ids = std::collections::BTreeSet::new();
+    for setup in setups {
+        for session in setup["sessions"].as_array().into_iter().flatten() {
+            if session["attempt_id"].is_string()
+                && (session["attempt_id"] == setup["discovery_attempt_id"]
+                    || session["attempt_id"] == setup["probe_attempt_id"])
+                && !matches!(
+                    setup["state"].as_str(),
+                    Some("activated" | "aborted" | "superseded")
+                )
+            {
+                ids.extend(session["id"].as_str());
+            }
+        }
+        for admission in setup["runtime_admissions"].as_array().into_iter().flatten() {
+            if !matches!(
+                admission["state"].as_str(),
+                Some("running" | "awaiting_publication")
+            ) {
+                continue;
+            }
+            for probe in admission["probes"].as_array().into_iter().flatten() {
+                if matches!(probe["state"].as_str(), Some("running" | "awaiting_resume"))
+                    && probe["role"] != "final_verifier"
+                    && probe["profile"]["session"] == "retained"
+                    && probe["attempt_id"].is_string()
+                {
+                    ids.extend(probe["session_id"].as_str());
+                }
+            }
+        }
+    }
+    ids
+}
+
+pub(crate) fn state_with_chat(
+    store: &Store,
+    chat: Option<(Result<()>, &[crate::chat::Folder])>,
+) -> Result<(AppStateDto, serde_json::Value)> {
+    projected_state(store, chat, true, false)
+}
+
+fn projected_state(
+    store: &Store,
+    chat: Option<(Result<()>, &[crate::chat::Folder])>,
+    current: bool,
+    poll: bool,
+) -> Result<(AppStateDto, serde_json::Value)> {
+    let reader = desktop_reader(store)?;
+    project_state(store, &reader, chat, current, poll)
+}
+
+// The desktop's task list, sessions, stop targets and notification data share
+// one read snapshot, even when another task is writing progress.
+fn desktop_reader(store: &Store) -> Result<Store> {
+    if store.lock()?.path().is_none_or(str::is_empty) {
+        return Ok(store.clone());
+    }
+    store.independent_reader()
+}
+
+fn project_state(
+    store: &Store,
+    reader: &Store,
+    chat: Option<(Result<()>, &[crate::chat::Folder])>,
+    current: bool,
+    poll: bool,
+) -> Result<(AppStateDto, serde_json::Value)> {
+    let recorded = recorded_resource_processes(&*reader.lock()?)?;
+    let process_sample = if recorded.is_empty() {
+        None
     } else {
-        store.independent_reader()?
+        let sampled_keys = recorded.into_iter().map(|(key, _)| key).collect();
+        Some((sampled_keys, sample_process_resources()))
     };
-    let connection = reader.lock()?;
-    // Read before any projected row: without a read transaction, an external
-    // writer can only make the rows newer than this cursor, never older.
-    let read_revision = |connection: &Connection| {
-        crate::store::read_state_revision(connection)
-            .context("read state revision for the dashboard projection")
-    };
-    let revision = read_revision(&connection)?;
-    let recorded_before_sample = recorded_resource_processes(&connection)?;
-    let (connection, revision, process_sample) = if recorded_before_sample.is_empty() {
-        (connection, revision, None)
-    } else {
-        drop(connection);
-        let sampled_keys = recorded_before_sample
-            .into_iter()
-            .map(|(key, _)| key)
-            .collect();
-        let sample = sample_process_resources();
-        let connection = reader.lock()?;
-        let revision = read_revision(&connection)?;
-        (connection, revision, Some((sampled_keys, sample)))
-    };
+    // Sample before opening the read transaction. Rows, counts, physical
+    // folder bindings and the revision must refer to one committed state.
+    let mut db = reader.lock()?;
+    // Desktop polls append session and notification rows on this reader.
+    // Keep the outer snapshot alive until the independent reader is dropped.
+    if poll && db.is_autocommit() && db.path().is_some_and(|path| !path.is_empty()) {
+        db.execute_batch("BEGIN DEFERRED")?;
+    }
+    let connection = db.savepoint()?;
+    let revision = crate::store::read_state_revision(&connection)
+        .context("read state revision for the dashboard projection")?;
     let projects = {
         let mut statement = connection.prepare("SELECT p.id,p.display_name,p.repository_path,p.repository_identity,p.base_revision,p.queue_paused,p.version,p.settings_json,
             COALESCE((SELECT json_object('readiness',s.readiness,'reason',s.reason,'detected_installation',s.detected_installation,'detected',json(s.detected_json),'setup_operation_id',s.setup_operation_id,'active_config_revision_id',s.active_config_revision_id,'workflow_id',s.workflow_id,'package_version',s.package_version,'upstream_source_hash',s.upstream_source_hash,'overlay_hash',s.overlay_hash,'manifest_hash',s.manifest_hash,'activated_at',s.activated_at,'updated_at',s.updated_at,
@@ -7162,7 +7579,49 @@ pub(crate) fn state_with_chat(store: &Store, chat: Option<Result<()>>) -> Result
         "status": "unverified",
         "reason": crate::providers::codex::IMPLEMENTER_NATIVE_POLICY_REASON,
     })];
-    let mut capabilities = json_rows_no_param(&connection, "SELECT json_object('id',id,'rowid',rowid,'provider',provider,'version',executable_version,'role',role,'mode',mode,'config_hash',config_hash,'hook_hash',hook_hash,'status',status,'proof',json(proof_json),'gaps',json(gaps_json),'checked_at',checked_at) FROM capabilities ORDER BY provider,role")?;
+    let (mut trip_setups, trip_explorer, trip_lanes, trip_checks, trip_task_verification) =
+        crate::trip::projected_rows(&connection, current, poll)?;
+    // Historical probes retain their immutable capability IDs in History.
+    // Only bring their proof bodies into a poll if still referenced.
+    let proof = if current {
+        "CASE WHEN mode='interactive_pty' AND role!='single_agent'
+          THEN json_remove(proof_json,'$.runtime_scope','$.runtime_scopes') ELSE proof_json END"
+    } else {
+        "proof_json"
+    };
+    let select = format!("SELECT json_object('id',id,'rowid',rowid,'provider',provider,'version',executable_version,'role',role,'mode',mode,'config_hash',config_hash,'hook_hash',hook_hash,'status',status,'proof',json({proof}),'gaps',json(gaps_json),'checked_at',checked_at) FROM capabilities");
+    let mut capabilities = if current {
+        let keys: std::collections::BTreeSet<_> = trip_setups
+            .iter()
+            .flat_map(|setup| {
+                let receipts = setup["probe_receipts"].as_array().into_iter().flatten();
+                let probes = setup["runtime_admissions"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .flat_map(|a| a["probes"].as_array().into_iter().flatten());
+                receipts
+                    .chain(probes)
+                    .filter_map(|p| p["capability_key"].as_str())
+            })
+            .collect();
+        json_rows(&connection, &format!("{select}
+            WHERE id NOT IN (SELECT capability_id FROM trip_runtime_probes WHERE capability_id IS NOT NULL)
+               OR config_hash IN (SELECT value FROM json_each(?1)
+                   UNION SELECT capability_key FROM sessions WHERE status NOT IN ('exited','launch_failed')
+                   UNION SELECT capability_key FROM trip_attempt_profiles p JOIN attempts a ON a.id=p.attempt_id
+                       WHERE a.status NOT IN ('cancelled','done','failed')
+                   UNION SELECT a.capability_key FROM trip_task_profile_activations a
+                       JOIN trip_project_state s ON s.active_config_revision_id=a.project_config_revision_id
+                       JOIN tasks t ON t.id=a.task_id AND t.project_id=s.project_id
+                       WHERE t.archived_at IS NULL)
+            ORDER BY provider,role"), &serde_json::to_string(&keys)?)?
+    } else {
+        json_rows_no_param(&connection, &format!("{select} ORDER BY provider,role"))?
+    };
+    if current {
+        current_runtime_scopes(&connection, &trip_setups, &mut capabilities)?;
+    }
     for capability in &mut capabilities {
         if capability["role"] == "single_agent" {
             if capability["status"] != "supported" {
@@ -7305,12 +7764,46 @@ pub(crate) fn state_with_chat(store: &Store, chat: Option<Result<()>>) -> Result
         .iter()
         .map(|(binding, _)| &binding.session_id)
         .collect::<Vec<_>>();
+    let current_attempts = tasks
+        .iter()
+        .filter(|task| !task.archived && !matches!(task.lifecycle.as_str(), "done" | "cancelled"))
+        .filter_map(active_attempt_id)
+        .collect::<Vec<_>>();
+    let sources = serde_json::json!({"capacity":capacity_sessions, "attempts":current_attempts,
+        "setup":actionable_setup_sessions(&trip_setups),"current":current});
     let active_sessions = json_rows(
         &connection,
         &format!(
             r#"
+        -- A Manager can finish a turn by transferring work without filing a role report.
+        -- Collect these once instead of rescanning the control history for every session.
+        WITH manager_handoffs AS MATERIALIZED (
+            SELECT m.id
+            FROM controls c
+            JOIN role_generations g ON g.id=c.role_generation_id AND g.attempt_id=c.attempt_id
+            CROSS JOIN sessions m ON m.role_generation_id=g.id
+            JOIN attempts a ON a.id=c.attempt_id JOIN tasks t ON t.id=a.task_id
+            WHERE c.kind='transition_proposal' AND c.state='finished' AND g.role='manager'
+              AND g.status='exited' AND m.status='exited' AND m.validation_cell IS NULL
+              AND json_extract(m.exit_json,'$.success')=1
+              AND json_extract(m.exit_json,'$.process_group_quiescent')=1
+              AND json_extract(c.payload_json,'$.role_generation_id')=g.id
+              AND json_extract(c.payload_json,'$.expected_task_version')=c.expected_version
+              AND c.expected_version<t.version
+              AND json_extract(c.payload_json,'$.plan_hash') IS a.plan_hash
+              AND json_extract(c.payload_json,'$.candidate_hash') IS a.candidate_hash
+              AND (json_extract(c.payload_json,'$.source_phase'),json_extract(c.payload_json,'$.phase'))
+                  IN (('planning','plan_review'),('implementation','code_review'),
+                      ('checks','final_review'),('manager_handoff','human_review'))
+              AND c.created_at>=COALESCE((SELECT MAX(ri.created_at) FROM resume_invocations ri
+                                          WHERE ri.session_id=m.id),m.created_at)
+              AND NOT EXISTS(SELECT 1 FROM hook_events h WHERE h.session_id=m.id
+                  AND h.role_generation_id=g.id AND h.native_session_id=m.native_session_id
+                  AND h.event_name='UserPromptSubmit' AND h.received_at>c.created_at)
+        )
         SELECT json_object(
             'id',s.id,'role_generation_id',s.role_generation_id,'provider',s.provider,
+            'manager_transition_completed',json(CASE WHEN s.id IN manager_handoffs THEN 'true' ELSE 'false' END),
             'status',s.status,'launch_state',s.launch_state,'launch_error',s.launch_error,
             'exit_code',json_extract(s.exit_json,'$.code'),
             'exit_success',json_extract(s.exit_json,'$.success'),
@@ -7408,16 +7901,40 @@ pub(crate) fn state_with_chat(store: &Store, chat: Option<Result<()>>) -> Result
                            ON newest_generation.id=newest.role_generation_id
                          JOIN attempts newest_attempt ON newest_attempt.id=newest_generation.attempt_id
                          JOIN tasks newest_task ON newest_task.id=newest_attempt.task_id
+                         WHERE NOT json_extract(?1,'$.current') OR newest_attempt.setup_operation_id IS NULL
                          ORDER BY newest.created_at DESC,newest.id LIMIT 200)
+           OR s.id IN (SELECT value FROM json_each(?1,'$.setup'))
+           OR (a.setup_operation_id IS NOT NULL AND (
+                 s.status NOT IN ('exited','launch_failed')
+                 OR (s.status='exited' AND COALESCE(json_extract(s.exit_json,'$.process_group_quiescent'),0)!=1
+                     AND (s.process_identity_json IS NOT NULL OR s.recovery_anchor_json IS NOT NULL
+                          OR s.recovery_process_group_id IS NOT NULL))
+                 OR EXISTS(SELECT 1 FROM permission_requests pr WHERE pr.session_id=s.id AND pr.state='pending')
+                 OR EXISTS(SELECT 1 FROM provider_failure_holds h WHERE h.session_id=s.id AND {active_hold})))
            OR s.id IN (SELECT observation.session_id FROM attention_observations observation
                        WHERE observation.state='open' AND observation.session_id IS NOT NULL)
-           OR s.id IN (SELECT value FROM json_each(?1))
+           OR s.id IN (SELECT value FROM json_each(?1,'$.capacity'))
+           OR (a.id IN (SELECT value FROM json_each(?1,'$.attempts')) AND
+              (s.status='running' OR EXISTS(SELECT 1 FROM provider_failure_holds h
+                 WHERE h.session_id=s.id AND {active_hold})
+               OR EXISTS(SELECT 1 FROM permission_requests pr WHERE pr.session_id=s.id AND pr.state='pending')
+               OR EXISTS(SELECT 1 FROM guidance_messages gm WHERE gm.role_generation_id=rg.id
+                    AND (gm.delivery_session_id IS NULL OR gm.delivery_session_id=s.id)
+                    AND gm.state IN ('queued','delivery_reserved','written_awaiting_submit','delivery_unknown','submitted'))))
+           OR EXISTS(SELECT 1 FROM recovery_records r WHERE r.session_id=s.id AND r.state='attention_required'
+                 AND (a.setup_operation_id IS NOT NULL OR a.id IN (SELECT value FROM json_each(?1,'$.attempts'))
+                    OR (t.lifecycle='ending' AND r.process_identity_json=s.process_identity_json
+                       AND json_extract(r.detail_json,'$.kind')='graceful_stop_deadline'
+                       AND json_extract(r.detail_json,'$.interrupt_requested_at')=s.interrupt_requested_at
+                       AND json_extract(r.detail_json,'$.role_generation_id')=rg.id
+                       AND json_extract(r.detail_json,'$.transcript_epoch')=s.transcript_epoch)))
         ORDER BY s.created_at DESC,s.id
     "#,
+            active_hold = crate::store::provider_failure_hold_active("h"),
             late_keyboard = crate::store::AGY_LATE_KEYBOARD_SQL,
             activity = crate::store::AGY_VERIFIER_ACTIVITY_SQL
         ),
-        &serde_json::to_string(&capacity_sessions)?,
+        &sources.to_string(),
     )?;
     let mut active_sessions = active_sessions;
     for session in &mut active_sessions {
@@ -7521,23 +8038,12 @@ pub(crate) fn state_with_chat(store: &Store, chat: Option<Result<()>>) -> Result
             AND json_extract(newer.payload_json,'$.task_id') IS json_extract(controls.payload_json,'$.task_id')
             AND (newer.created_at>controls.created_at OR (newer.created_at=controls.created_at AND newer.rowid>controls.rowid))))
         ORDER BY created_at,rowid")?;
-    let mut guidance=json_rows_no_param(&connection,"SELECT json_object('id',id,'attempt_id',attempt_id,'role_generation_id',role_generation_id,'body',body,'state',state,'reason',reason,'message_revision',message_revision,'delivery_session_id',delivery_session_id,'unsubmitted',json(CASE WHEN submitted_text IS NULL AND submitted_digest IS NULL THEN 'true' ELSE 'false' END),'created_at',created_at,'acknowledged_at',acknowledged_at) FROM guidance_messages ORDER BY created_at DESC LIMIT 200")?;
-    for message in &mut guidance {
-        if let Some(id) = message.get("id").and_then(serde_json::Value::as_str) {
-            if let Some(reminder) = crate::store::report_reminder_display(&connection, id)? {
-                let body = message
-                    .get("body")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or_default();
-                message["body"] = serde_json::Value::String(format!(
-                    "Report reminder {} of {}. {} of {} reservations spent for this agent generation. {body}",
-                    reminder["ordinal"], reminder["generation_limit"],
-                    reminder["reservations_spent"], reminder["generation_limit"],
-                ));
-                message["report_reminder"] = reminder;
-            }
-        }
-    }
+    let guidance = history_reads::guidance_rows(&connection, None, current)?;
+    let counts = if current && !poll {
+        history_reads::guidance_counts(&connection)?
+    } else {
+        serde_json::Value::Null
+    };
     let check_suites=json_rows_no_param(&connection,"SELECT json_object('id',id,'project_id',project_id,'name',name,'position',position,'executable',executable,'arguments',json(arguments_json),'timeout_seconds',timeout_seconds,'enabled',enabled,'version',version) FROM check_suites ORDER BY project_id,position,name")?;
     let checks=json_rows_no_param(&connection,"SELECT json_object('id',id,'attempt_id',attempt_id,'candidate_hash',candidate_hash,'check_id',check_id,'selected_check_revision',selected_check_revision,'suite_name',suite_name,'suite_version',check_suite_version,'executable',executable,'arguments',json(arguments_json),'status',status,'launch_state',launch_state,'launch_error',launch_error,'failure_category',json_extract(evidence_json,'$.failure_category'),'exit_code',exit_code,'inputs_hash',inputs_hash,'acceptance_coverage',json(acceptance_coverage_json),'elapsed_millis',elapsed_millis,'freshness_state',freshness_state,'evidence',json(evidence_json),'created_at',created_at,'finished_at',finished_at) FROM check_runs ORDER BY created_at DESC LIMIT 200")?;
     let switches=json_rows_no_param(&connection,"SELECT json_object('id',si.id,'attempt_id',si.attempt_id,'role',si.role,'lane_id',COALESCE((SELECT lane_id FROM role_generations WHERE id=si.old_generation_id),(SELECT lane_id FROM role_generations WHERE id=si.new_generation_id),'default'),'old_generation_id',si.old_generation_id,'new_generation_id',si.new_generation_id,'requested_settings_revision',si.requested_settings_revision,'checkpoint_snapshot_id',si.checkpoint_snapshot_id,'handoff',CASE WHEN json_valid(si.handoff_json) THEN json(si.handoff_json) ELSE json_object('malformed_handoff',1) END,'state',si.state,'updated_at',si.updated_at,
@@ -7547,7 +8053,7 @@ pub(crate) fn state_with_chat(store: &Store, chat: Option<Result<()>>) -> Result
               AND event.event_code='switch.dispositioned_after_failure' AND json_valid(event.detail_json)
             ORDER BY event.rowid DESC LIMIT 1
         ) END) FROM switch_intents si ORDER BY si.created_at DESC LIMIT 200")?;
-    let mut recovery = json_rows_no_param(
+    let mut recovery = json_rows(
         &connection,
         r#"
         SELECT json_object(
@@ -7589,8 +8095,23 @@ pub(crate) fn state_with_chat(store: &Store, chat: Option<Result<()>>) -> Result
                 )
                 ELSE 1
             END
-        ) FROM recovery_records r ORDER BY r.created_at DESC LIMIT 200
+        ) FROM recovery_records r
+        WHERE r.id IN (SELECT id FROM recovery_records ORDER BY created_at DESC,id LIMIT 200)
+           OR (r.state='attention_required' AND (
+               r.id='database-restore-hold' OR r.attempt_id IN (SELECT value FROM json_each(?1,'$.attempts'))
+               OR EXISTS(SELECT 1 FROM attempts a JOIN tasks t ON t.id=a.task_id
+                   JOIN sessions s ON s.id=r.session_id JOIN role_generations g ON g.id=s.role_generation_id
+                   WHERE a.id=r.attempt_id AND g.attempt_id=a.id AND
+                    (a.setup_operation_id IS NOT NULL OR (t.lifecycle='ending'
+                     AND s.status IN ('interrupt_requested','recovery_required')
+                     AND r.process_identity_json=s.process_identity_json
+                     AND json_extract(r.detail_json,'$.kind')='graceful_stop_deadline'
+                     AND json_extract(r.detail_json,'$.interrupt_requested_at')=s.interrupt_requested_at
+                     AND json_extract(r.detail_json,'$.role_generation_id')=g.id
+                     AND json_extract(r.detail_json,'$.transcript_epoch')=s.transcript_epoch)))))
+        ORDER BY r.created_at DESC,r.id
     "#,
+        &sources.to_string(),
     )?;
     recovery.extend(json_rows_no_param(
         &connection,
@@ -7656,12 +8177,13 @@ pub(crate) fn state_with_chat(store: &Store, chat: Option<Result<()>>) -> Result
             redact_historical_report(request, &mut session, executable.as_deref())?;
         }
     }
-    let (mut trip_setups, trip_explorer, trip_lanes, trip_checks, trip_task_verification) =
-        crate::trip::state_rows(&connection)?;
     let mut decisions =
         crate::coordinator::read_only_decisions(&connection, &store.compatibility_bundles)?;
-    let (queue_decisions, start_requests) =
-        crate::scheduler::read_only_decisions(&connection, &store.compatibility_bundles)?;
+    let (queue_decisions, start_requests) = crate::scheduler::read_only_decisions(
+        &connection,
+        &store.compatibility_bundles,
+        &store.cleanup,
+    )?;
     decisions.extend(queue_decisions);
     for task in &mut tasks {
         task.workspace_mode = task_workspace_mode(&connection, &task.id)?;
@@ -8053,12 +8575,17 @@ pub(crate) fn state_with_chat(store: &Store, chat: Option<Result<()>>) -> Result
     });
     let (profile_sets, task_recipes, recipe_schedules) = crate::recipes::projection(&connection)?;
     let provider_validation = crate::store::provider_validation_state_in(&connection)?;
-    Ok(AppStateDto {
+    let state = AppStateDto {
         workspace_plans,
         workspace_cleanup: crate::workspace::cleanup::summaries(&connection)?,
         capacity: crate::scheduler::run_controls::capacity(&connection)?,
         deliveries: crate::delivery::summaries(&connection)?,
-        chat: crate::chat::projection(&connection, chat)?,
+        chat: match chat {
+            Some((access, verified)) => {
+                crate::chat::desktop_projection(&connection, access, verified)?
+            }
+            None => crate::chat::projection(&connection, None)?,
+        },
         schema: 8,
         generated_at: Utc::now().to_rfc3339(),
         revision: revision.to_string(),
@@ -8097,7 +8624,11 @@ pub(crate) fn state_with_chat(store: &Store, chat: Option<Result<()>>) -> Result
         provider_validation,
         scoped_writer_probes: true,
         workflow_execution,
-    })
+    };
+    connection.commit()?;
+    #[cfg(test)]
+    m7_setup_projection_tests::record_setup_read(&state);
+    Ok((state, counts))
 }
 
 fn backlog_readiness_decision(
@@ -9909,6 +10440,9 @@ fn runtime_probe_attention_is_superseded(
             .is_some_and(|probes| {
                 probes.iter().any(|replacement_probe| {
                     if !runtime_probe_identity_matches(probe, replacement_probe)
+                        || probe.get("executable_version").is_some_and(|version| {
+                            replacement_probe.get("executable_version") != Some(version)
+                        })
                         || !probe.get("profile").is_some_and(|profile| {
                             ["provider", "model", "effort"].into_iter().all(|key| {
                                 json_text(profile, key).is_some_and(|value| !value.is_empty())
@@ -9940,6 +10474,9 @@ fn runtime_probe_attention_is_superseded(
                             || current.get("config_hash") != probe.get("capability_key")
                             || !json_text(current, "version").is_some_and(|value| !value.is_empty())
                             || current.get("id") != replacement_probe.get("capability_id")
+                            || replacement_probe
+                                .get("executable_version")
+                                .is_some_and(|version| current.get("version") != Some(version))
                             || current["status"] != "supported"
                             || current["compatibility"]["status"] != "matched"
                             || json_text(current, "checked_at").is_none_or(str::is_empty)
@@ -10053,6 +10590,7 @@ fn continuation_actions(
             ));
         }
     }
+    let mut shown_failures = HashSet::new();
     for setup in trip_setups {
         let state = setup.get("state").and_then(serde_json::Value::as_str);
         if matches!(state, Some("applying" | "recovery_required")) {
@@ -10146,6 +10684,11 @@ fn continuation_actions(
                         })
                     {
                         continue;
+                    }
+                    if let Some(id) = json_text(admission, "id") {
+                        if !shown_failures.insert((id, probe.and_then(|p| json_text(p, "role")))) {
+                            continue;
+                        }
                     }
                     let failure_reason = probe
                         .and_then(|probe| json_text(probe, "failure_reason"))
@@ -10502,14 +11045,16 @@ fn continuation_actions(
                             .is_some_and(|key| session["capability_key"].as_str() == Some(key))
                         && payload["coding_started"] != true
                 });
-            let historical_role_session =
-                ordinary_task.is_some()
-                    && (!session_generation_current
-                        || unfinished_main_verification
-                        || (!completed_main_verification
-                            && session.get("reported_in_latest_invocation").is_some_and(
-                                |value| value.as_bool() == Some(true) || value.as_i64() == Some(1),
-                            )));
+            let completed_turn = (trip_task && session["manager_transition_completed"] == true)
+                || session
+                    .get("reported_in_latest_invocation")
+                    .is_some_and(|value| {
+                        value.as_bool() == Some(true) || value.as_i64() == Some(1)
+                    });
+            let historical_role_session = ordinary_task.is_some()
+                && (!session_generation_current
+                    || unfinished_main_verification
+                    || (!completed_main_verification && completed_turn));
             let matching_rejection = history.iter().find(|event| {
                 event.get("event_code").and_then(serde_json::Value::as_str)
                     == Some("session.resume.rejected")
@@ -16719,16 +17264,8 @@ pub(crate) fn task_workflow_projection(
                 params![attempt_id],
                 |row| row.get(0),
             )?;
-            let held_reason: Option<String> = connection
-                .query_row(
-                    "SELECT json_extract(detail_json,'$.reason') FROM audit_events
-                     WHERE event_code='single_agent.attempt.held' AND entity_id=?1
-                     ORDER BY created_at DESC,rowid DESC LIMIT 1",
-                    params![attempt_id],
-                    |row| row.get(0),
-                )
-                .optional()?
-                .flatten();
+            let held_reason =
+                current_single_agent_hold(connection, &attempt_id)?.and_then(|hold| hold.reason);
             let result_state = result.as_ref().map(|(dto, _)| dto.state.as_str());
             let repair_wait = if matches!(status.as_str(), "held" | "materialization_pending")
                 && connection.query_row(
@@ -16891,16 +17428,19 @@ pub(crate) fn task_workflow_projection(
                 if phase == "awaiting_checks"
                     && matches!(status.as_str(), "running" | "needs_input")
                     && !checks.is_empty()
+                    && crate::checks::single_agent_check_clear(connection, &attempt_id, None)?
                 {
                     available_actions.push("authorize_check".to_owned());
                 }
             }
             let selected_check_ids = {
+                let revision = result.as_ref().map(|(dto, _)| dto.selected_check_revision);
                 let mut statement = connection.prepare(
-                    "SELECT check_id FROM workflow_check_selections WHERE attempt_id=?1 ORDER BY check_id",
+                    "SELECT check_id FROM workflow_check_selections
+                     WHERE attempt_id=?1 AND (?2 IS NULL OR revision=?2) ORDER BY check_id",
                 )?;
                 let rows = statement
-                    .query_map(params![attempt_id], |row| row.get::<_, String>(0))?
+                    .query_map(params![attempt_id, revision], |row| row.get::<_, String>(0))?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
                 rows
             };
@@ -16989,6 +17529,46 @@ pub(crate) fn task_workflow_projection(
     }))
 }
 
+pub(crate) struct SingleAgentHoldEvent {
+    id: String,
+    pub reason: Option<String>,
+    pub outcome: Option<String>,
+    pub result_id: Option<String>,
+    pub role_generation_id: Option<String>,
+    check_id: Option<String>,
+    check_run_id: Option<String>,
+}
+
+// Test freshness only after choosing the last hold. A clock rollback can
+// otherwise make a previous question or review request appear current.
+pub(crate) fn current_single_agent_hold(
+    db: &Connection,
+    attempt: &str,
+) -> Result<Option<SingleAgentHoldEvent>> {
+    Ok(db
+        .query_row(
+            "SELECT e.id,json_extract(e.detail_json,'$.reason'),json_extract(e.detail_json,'$.outcome'),
+                    json_extract(e.detail_json,'$.result_id'),json_extract(e.detail_json,'$.role_generation_id'),
+                    json_extract(e.detail_json,'$.check_id'),json_extract(e.detail_json,'$.check_run_id')
+             FROM attempts a JOIN audit_events e ON e.entity_id=a.id
+             WHERE a.id=?1 AND a.status='needs_input' AND e.created_at>=a.updated_at
+               AND e.rowid=(SELECT rowid FROM audit_events
+                 WHERE entity_kind='attempt' AND entity_id=?1 AND event_code='single_agent.attempt.held'
+                 ORDER BY rowid DESC LIMIT 1)",
+            [attempt],
+            |row| Ok(SingleAgentHoldEvent {
+                id: row.get(0)?,
+                reason: row.get(1)?,
+                outcome: row.get(2)?,
+                result_id: row.get(3)?,
+                role_generation_id: row.get(4)?,
+                check_id: row.get(5)?,
+                check_run_id: row.get(6)?,
+            }),
+        )
+        .optional()?)
+}
+
 fn single_agent_check_projection(
     connection: &Connection,
     attempt_id: &str,
@@ -17030,21 +17610,28 @@ fn single_agent_check_projection(
             SingleAgentCheckAuthorization::Denied => "denied",
             SingleAgentCheckAuthorization::Missing => "missing",
         };
-        let latest: Option<(String, String, Option<i64>, String)> = connection
-            .query_row(
-                "SELECT id,status,exit_code,freshness_state FROM check_runs
-                 WHERE attempt_id=?1 AND candidate_hash=?2 AND check_id=?3
-                   AND selected_check_revision=?4
-                 ORDER BY created_at DESC,rowid DESC LIMIT 1",
-                params![
-                    attempt_id,
-                    identity.candidate_hash,
-                    check_id,
-                    result.selected_check_revision
-                ],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-            )
-            .optional()?;
+        let mut latest =
+            crate::checks::single_agent_check_run(connection, attempt_id, &check_id, &identity)?;
+        if let Some(run) = latest.as_mut() {
+            if run.passed == Some(true)
+                && !check_authorization_used(
+                    connection,
+                    &run.id,
+                    &identity.command_hash,
+                    &identity.scope_hash,
+                )?
+            {
+                run.passed = None;
+                run.status = "unavailable".into();
+            }
+        }
+        let scope_hash = crate::checks::single_agent_decision_scope(
+            connection,
+            attempt_id,
+            &check_id,
+            &identity,
+            latest.as_ref(),
+        )?;
         checks.push(crate::domain::SingleAgentCheckDto {
             check_id,
             check_key,
@@ -17055,13 +17642,11 @@ fn single_agent_check_projection(
             shell_command: identity.shell,
             cwd: identity.cwd,
             exact_command_hash: identity.command_hash,
-            scope_hash: identity.scope_hash,
+            scope_hash,
             authorization: authorization.to_owned(),
-            latest_run_passed: latest.as_ref().map(|(_, status, exit_code, freshness)| {
-                status == "finished" && *exit_code == Some(0) && freshness == "current"
-            }),
-            latest_run_status: latest.as_ref().map(|(_, status, _, _)| status.clone()),
-            latest_run_id: latest.map(|(id, _, _, _)| id),
+            latest_run_passed: latest.as_ref().and_then(|run| run.passed),
+            latest_run_status: latest.as_ref().map(|run| run.status.clone()),
+            latest_run_id: latest.map(|run| run.id),
         });
     }
     Ok(checks)
@@ -17082,6 +17667,98 @@ pub(crate) fn accepted_single_agent_checks(
         candidate,
         result.selected_check_revision,
     )
+}
+
+// Both completion and accepted history check the permission recorded by the
+// writer. Only the pre-ID human shape may use the original dated lookup.
+pub(crate) fn check_authorization_used(
+    db: &Connection,
+    run: &str,
+    command: &str,
+    scope: &str,
+) -> Result<bool> {
+    let valid = db.query_row(
+        "SELECT CASE WHEN json_valid(evidence_json) THEN
+           json_type(evidence_json)='object'
+           AND json_extract(evidence_json,'$.ownership') IS 'reserved'
+           AND json_extract(evidence_json,'$.suite') IS check_id AND suite_name=check_id
+           AND NOT EXISTS(SELECT 1 FROM json_each(evidence_json) GROUP BY key HAVING count(*)>1)
+           AND NOT EXISTS(SELECT 1 FROM json_each(evidence_json)
+             WHERE key IN ('check_authorization_id','task_access_grant_id')
+               AND (type!='text' OR trim(value)=''))
+           ELSE 0 END FROM check_runs WHERE id=?1",
+        [run],
+        |r| r.get::<_, Option<bool>>(0),
+    )?;
+    if valid != Some(true) {
+        return Ok(false);
+    }
+    let (human, access, reserved): (Option<String>, Option<String>, bool) = db.query_row(
+        "SELECT json_extract(c.evidence_json,'$.check_authorization_id'),
+                json_extract(c.evidence_json,'$.task_access_grant_id'),
+                EXISTS(SELECT 1 FROM audit_events e WHERE e.event_code='task_access.check_reserved'
+                    AND (e.operation_id=c.id OR json_extract(e.detail_json,'$.check_run_id')=c.id))
+             OR EXISTS(SELECT 1 FROM workflow_check_authorizations WHERE id=c.id)
+         FROM check_runs c WHERE c.id=?1",
+        [run],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+    let exact = "a.attempt_id=c.attempt_id AND a.check_id=c.check_id
+        AND a.selected_revision=c.selected_check_revision AND a.exact_command_hash=?2 AND a.scope_hash=?3";
+    match (human, access, reserved) {
+        (None, None, false) => Ok(db.query_row(&format!(
+            "SELECT coalesce((SELECT a.decision='authorized'
+                AND (a.lifetime='run' OR a.consumed_at IS NOT NULL)
+                AND NOT EXISTS(SELECT 1 FROM check_runs other WHERE other.id=a.id)
+             FROM workflow_check_authorizations a WHERE {exact} AND a.created_at<=c.created_at
+             ORDER BY a.created_at DESC,a.rowid DESC LIMIT 1),0) FROM check_runs c WHERE c.id=?1"),
+            params![run, command, scope], |r| r.get(0))?),
+        (None, Some(grant), true) => Ok(db.query_row(&format!(
+            "SELECT count(*)=1 FROM check_runs c JOIN workflow_check_authorizations a ON a.id=c.id
+             JOIN audit_events e ON e.operation_id=c.id AND e.event_code='task_access.check_reserved'
+             JOIN task_access_grants g ON g.attempt_id=c.attempt_id AND g.id=?4
+             WHERE c.id=?1 AND {exact} AND a.lifetime='once' AND a.consumed_at IS NOT NULL
+               AND a.decision='authorized' AND e.entity_kind='attempt' AND e.entity_id=c.attempt_id
+               AND e.actor_kind='service' AND json_extract(e.detail_json,'$.grant_id')=g.id
+               AND json_extract(e.detail_json,'$.check_run_id')=c.id
+               AND json_extract(e.detail_json,'$.check_id')=c.check_id
+               AND json_extract(e.detail_json,'$.selected_revision')=c.selected_check_revision
+               AND json_extract(e.detail_json,'$.candidate_hash')=c.candidate_hash
+               AND json_extract(e.detail_json,'$.exact_command_hash')=?2
+               AND json_extract(e.detail_json,'$.scope_hash')=?3"),
+            params![run, command, scope, grant], |r| r.get(0))?),
+        // Reservation requires the last exact decision. A current pass closes
+        // decisions for that selection, so it must still name that row. A
+        // failed run can legitimately have newer decisions for its retry.
+        (Some(id), None, false) => Ok(db.query_row(&format!(
+            "SELECT count(*)=1 FROM check_runs c JOIN workflow_check_authorizations a ON a.id=?4
+             JOIN audit_events e ON e.entity_kind='check_authorization' AND e.entity_id=a.id
+               AND e.actor_kind='human' AND e.event_code='workflow.command.applied'
+             LEFT JOIN check_runs prior ON prior.rowid=(SELECT max(p.rowid) FROM check_runs p
+                WHERE p.attempt_id=c.attempt_id AND p.check_id=c.check_id
+                  AND p.candidate_hash=c.candidate_hash AND p.rowid<c.rowid)
+             WHERE c.id=?1 AND {exact} AND a.decision='authorized'
+               AND NOT EXISTS(SELECT 1 FROM check_runs WHERE id=a.id)
+               AND (c.exit_code IS NOT 0 OR c.freshness_state!='current' OR a.rowid=(
+                   SELECT max(d.rowid) FROM workflow_check_authorizations d
+                   WHERE d.attempt_id=a.attempt_id AND d.check_id=a.check_id
+                     AND d.selected_revision=a.selected_revision
+                     AND d.exact_command_hash=a.exact_command_hash AND d.scope_hash=a.scope_hash))
+               AND (a.lifetime='run' OR (a.lifetime='once' AND a.consumed_at IS NOT NULL
+                 AND NOT EXISTS(SELECT 1 FROM check_runs other WHERE other.id!=c.id
+                   AND CASE WHEN json_valid(other.evidence_json)
+                     THEN json_extract(other.evidence_json,'$.check_authorization_id')=a.id ELSE 0 END)))
+               AND json_extract(e.detail_json,'$.state')='authorized'
+               AND json_extract(e.detail_json,'$.detail.attempt_id')=c.attempt_id
+               AND json_extract(e.detail_json,'$.detail.check_id')=c.check_id
+               AND json_extract(e.detail_json,'$.detail.failed_run_id') IS
+                   CASE WHEN prior.status='finished' AND prior.selected_check_revision=c.selected_check_revision
+                     AND (prior.exit_code IS NOT 0 OR prior.freshness_state!='current') THEN prior.id END
+               AND json_extract(e.detail_json,'$.detail.refused_run_id') IS
+                   CASE WHEN prior.status IN ('launch_failed','precondition_failed') THEN prior.id END"),
+            params![run, command, scope, id], |r| r.get(0))?),
+        _ => Ok(false),
+    }
 }
 
 pub(crate) fn accepted_check_evidence(
@@ -17174,12 +17851,7 @@ pub(crate) fn accepted_check_evidence(
             "SELECT cr.id,cr.status,cr.exit_code,cr.freshness_state FROM check_runs cr
              WHERE cr.id IN (SELECT value FROM json_each(?1)) AND cr.attempt_id=?2
                AND cr.candidate_hash=?3 AND cr.check_id=?4 AND cr.selected_check_revision=?5
-               AND cr.inputs_hash IS NOT NULL
-               AND (SELECT wa.decision FROM workflow_check_authorizations wa
-                    WHERE wa.attempt_id=cr.attempt_id AND wa.check_id=cr.check_id
-                      AND wa.selected_revision=cr.selected_check_revision
-                      AND wa.exact_command_hash=?6 AND wa.scope_hash=?7 AND wa.created_at<=cr.created_at
-                    ORDER BY wa.created_at DESC,wa.rowid DESC LIMIT 1)='authorized'",
+               AND cr.inputs_hash IS NOT NULL AND cr.launch_state='finished' AND cr.finished_at IS NOT NULL",
         )?;
         let runs = runs
             .query_map(
@@ -17188,9 +17860,7 @@ pub(crate) fn accepted_check_evidence(
                     attempt_id,
                     candidate,
                     check.check_id,
-                    revision,
-                    check.exact_command_hash,
-                    check.scope_hash
+                    revision
                 ],
                 |row| {
                     Ok((
@@ -17203,10 +17873,18 @@ pub(crate) fn accepted_check_evidence(
             )?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         if let [(id, status, exit_code, freshness)] = runs.as_slice() {
-            check.latest_run_id = Some(id.clone());
-            check.latest_run_status = Some(status.clone());
-            check.latest_run_passed =
-                Some(status == "finished" && *exit_code == Some(0) && freshness == "current");
+            if check_authorization_used(
+                connection,
+                id,
+                &check.exact_command_hash,
+                &check.scope_hash,
+            )? && crate::checks::settled_check(connection, attempt_id, candidate, id)?
+            {
+                check.latest_run_id = Some(id.clone());
+                check.latest_run_status = Some(status.clone());
+                check.latest_run_passed =
+                    Some(status == "finished" && *exit_code == Some(0) && freshness == "current");
+            }
         }
         checks.push(check);
     }
@@ -18821,28 +19499,22 @@ pub(crate) fn selected_check_receipts(
                 "SELECT cr.id FROM check_runs cr
                  WHERE cr.id=(SELECT latest.id FROM check_runs latest WHERE latest.attempt_id=?1
                      AND latest.candidate_hash=?2 AND latest.check_id=?3
-                   ORDER BY latest.created_at DESC,latest.rowid DESC LIMIT 1)
+                   ORDER BY latest.rowid DESC LIMIT 1)
                    AND cr.selected_check_revision=?4 AND cr.status='finished' AND cr.exit_code=0
-                   AND cr.freshness_state='current' AND cr.inputs_hash IS NOT NULL
-                   AND (SELECT wa.decision FROM workflow_check_authorizations wa
-                        WHERE wa.attempt_id=cr.attempt_id AND wa.check_id=cr.check_id
-                          AND wa.selected_revision=cr.selected_check_revision
-                          AND wa.exact_command_hash=?5 AND wa.scope_hash=?6 AND wa.created_at<=cr.created_at
-                        ORDER BY wa.created_at DESC,wa.rowid DESC LIMIT 1)='authorized'",
-                params![
-                    attempt_id,
-                    candidate_hash,
-                    check_id,
-                    revision,
-                    identity.command_hash,
-                    identity.scope_hash
-                ],
+                   AND cr.freshness_state='current' AND cr.inputs_hash IS NOT NULL",
+                params![attempt_id, candidate_hash, check_id, revision],
                 |row| row.get(0),
             )
             .optional()?;
-        receipts.push(run.ok_or_else(|| {
-            anyhow!("selected check {check_id} has no current authorized passing run against this exact candidate")
-        })?);
+        let Some(id) = run else {
+            bail!("selected check {check_id} has no current authorized passing run against this exact candidate")
+        };
+        ensure!(
+            check_authorization_used(connection, &id, &identity.command_hash, &identity.scope_hash)?
+                && crate::checks::settled_check(connection, attempt_id, candidate_hash, &id)?,
+            "selected check {check_id} has no current authorized passing run against this exact candidate"
+        );
+        receipts.push(id);
     }
     Ok(receipts)
 }
@@ -19177,7 +19849,7 @@ fn acceptance_lesson_evidence(
          JOIN projects project ON project.id=p.project_id AND project.repository_identity=w.repository_identity
          JOIN check_runs c ON c.id=(SELECT latest.id FROM check_runs latest
            WHERE latest.attempt_id=a.id AND latest.check_id=p.check_id AND latest.candidate_hash=o.candidate_hash
-           ORDER BY latest.created_at DESC,latest.rowid DESC LIMIT 1)
+           ORDER BY latest.rowid DESC LIMIT 1)
          WHERE c.selected_check_revision=p.selected_revision AND c.status='finished'
            AND c.exit_code=0 AND c.freshness_state='current' AND c.inputs_hash IS NOT NULL
            AND (o.published_at IS NULL OR rtrim(replace(c.created_at,'+00:00',''),'Z')
@@ -19381,13 +20053,51 @@ fn authorize_single_agent_check(
             decision.check_id
         )
     })?;
+    let latest = crate::checks::single_agent_check_run(
+        transaction,
+        decision.attempt_id,
+        decision.check_id,
+        &identity,
+    )?;
     if identity.command_hash != decision.exact_command_hash
-        || identity.scope_hash != decision.scope_hash
+        || crate::checks::single_agent_decision_scope(
+            transaction,
+            decision.attempt_id,
+            decision.check_id,
+            &identity,
+            latest.as_ref(),
+        )? != decision.scope_hash
     {
-        bail!("The check's command, configuration or candidate changed since you reviewed it; reload and review it again")
+        bail!("The check, its result or its permission changed since you reviewed it. Reload and review it again.")
     }
     if decision.decision == CheckAuthorizationDecision::Authorized {
         identity.require_local()?;
+    }
+    if !crate::checks::single_agent_check_clear(transaction, decision.attempt_id, None)?
+        || latest
+            .as_ref()
+            .is_some_and(|run| run.uncertain() || run.pending() || run.passed == Some(true))
+    {
+        bail!("Check ownership or recovery changed. Refresh before making a decision.")
+    }
+    if latest
+        .as_ref()
+        .is_some_and(|run| run.status == "not_started")
+    {
+        if !matches!(decision.lifetime, CheckAuthorizationLifetime::Once)
+            || (decision.decision == CheckAuthorizationDecision::Authorized
+                && matches!(
+                    crate::checks::single_agent_check_authorization(
+                        transaction,
+                        decision.attempt_id,
+                        decision.check_id,
+                        &identity,
+                    )?,
+                    crate::checks::SingleAgentCheckAuthorization::Authorized(_)
+                ))
+        {
+            bail!("Review the check that did not start and choose Allow one check again.")
+        }
     }
     let id = uuid::Uuid::new_v4().to_string();
     transaction.execute(
@@ -19412,7 +20122,21 @@ fn authorize_single_agent_check(
             now
         ],
     )?;
+    // A person may preauthorize a different selected check while this one
+    // is held. Older refusal events carried only the run ID.
+    let answers_hold =
+        current_single_agent_hold(transaction, decision.attempt_id)?.is_none_or(|hold| {
+            hold.check_id
+                .as_deref()
+                .is_none_or(|id| id == decision.check_id)
+                && hold.check_run_id.as_deref().is_none_or(|id| {
+                    latest
+                        .as_ref()
+                        .is_some_and(|run| run.status == "not_started" && run.id == id)
+                })
+        });
     let released = decision.decision == CheckAuthorizationDecision::Authorized
+        && answers_hold
         && transaction.execute(
             "UPDATE attempts SET status='running',updated_at=?1
              WHERE id=?2 AND status='needs_input' AND phase='awaiting_checks'
@@ -19445,6 +20169,15 @@ fn authorize_single_agent_check(
         "check_id": decision.check_id,
         "hold_released": released,
     });
+    // Both choices bind the human audit and replay receipt to the reviewed
+    // run. Keep the stored command and candidate scope stable for acceptance.
+    if let Some(run) = latest {
+        if run.status == "not_started" {
+            recorded.detail["refused_run_id"] = run.id.into();
+        } else if run.passed == Some(false) {
+            recorded.detail["failed_run_id"] = run.id.into();
+        }
+    }
     Ok(recorded)
 }
 
@@ -20604,6 +21337,7 @@ fn stage_terminal_replan(
 }
 
 fn task_version(transaction: &Transaction<'_>, task_id: &str, expected: i64) -> Result<()> {
+    crate::workspace::cleanup::allow_version_change(transaction, task_id)?;
     transaction
         .query_row(
             "SELECT id FROM tasks WHERE id=?1 AND version=?2",
@@ -20612,6 +21346,17 @@ fn task_version(transaction: &Transaction<'_>, task_id: &str, expected: i64) -> 
         )
         .optional()?
         .ok_or_else(|| anyhow!("task version is stale"))
+}
+
+// An interrupted retirement can already have a published plan even if
+// SQLite did not confirm its key. Fence its reviewed edges until reconciliation.
+fn allow_dependent_change(db: &Connection, task: &str) -> Result<()> {
+    let mut parents =
+        db.prepare("SELECT depends_on_task_id FROM task_dependencies WHERE task_id=?1")?;
+    for parent in parents.query_map([task], |row| row.get::<_, String>(0))? {
+        crate::workspace::cleanup::allow_version_change(db, &parent?)?;
+    }
+    Ok(())
 }
 
 fn draft_deletion_blocker(connection: &Connection, task_id: &str) -> Result<Option<String>> {
@@ -20688,6 +21433,7 @@ fn require_task_state(
 }
 
 fn bump_task(transaction: &Transaction<'_>, task_id: &str, expected: i64, now: &str) -> Result<()> {
+    crate::workspace::cleanup::allow_version_change(transaction, task_id)?;
     if transaction.execute(
         "UPDATE tasks SET version=version+1,updated_at=?1 WHERE id=?2 AND version=?3",
         params![now, task_id, expected],

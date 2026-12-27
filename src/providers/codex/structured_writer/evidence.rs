@@ -45,7 +45,6 @@ pub(crate) fn verify_runtime(
                AND json_extract(s.capability_identity_json,'$.executable_version')=?3
                AND json_extract(s.launch_config_json,'$.security_policy.transport')=?4
                AND json_extract(s.launch_config_json,'$.role')=?5 AND s.resume_count=?6
-               AND json_extract(s.launch_config_json,'$.effort') IN ('medium','high')
                AND json_extract(s.capability_identity_json,'$.effort')=json_extract(s.launch_config_json,'$.effort')
                AND ((?6=0 AND r.id IS NULL) OR (?6=1 AND r.state IN ('running','exited')
                   AND r.capability_key=s.capability_key AND r.capability_identity_json=s.capability_identity_json
@@ -62,6 +61,10 @@ pub(crate) fn verify_runtime(
             params![session,generation,version,TRANSPORT,role.to_string(),retained],
             |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?)),
         ).context("Codex verification lacks the bound worker invocation")?;
+    ensure!(
+        super::trip_effort(version, &effort),
+        "Unsupported Codex effort in probe evidence"
+    );
     let current: ProcessIdentity = serde_json::from_str(&current)?;
     let prior: Option<ProcessIdentity> = prior.as_deref().map(serde_json::from_str).transpose()?;
     ensure!(

@@ -387,13 +387,17 @@ fn verified(path: &str, identity: &str, checkout: Option<&str>) -> Result<Reposi
 }
 
 pub(crate) fn list(store: &crate::store::Store, query: Query) -> Result<Value> {
-    crate::chat::check_folders(store)?;
     let reader = store.independent_reader()?;
     let db = reader.lock()?;
     let id = query.project_id;
     let (version, default, path, identity, checkout) = registration(&db, &id)?;
     let mut result = json!({"project_id":id,"version":version,"default_branch":default,
         "branches":[],"truncated":false,"reason":""});
+    // Listing is local and read-only. A legacy project without a pinned checkout
+    // still needs the full Chat ownership check before we inspect its branches.
+    if checkout.is_none() {
+        crate::chat::check_folders(store)?;
+    }
     let choices = verified(&path, &identity, checkout.as_deref()).and_then(|repo| local(&repo));
     let Ok(choices) = choices else {
         result["reason"] = json!("Cannot verify the folder or local branch list. Check Project settings and the number of branches.");
@@ -680,7 +684,7 @@ fn absent(path: &Path) -> Result<bool> {
 
 // Only used across one inspection and its SQL settlement. Packing may change
 // this stamp between operations without changing the durable branch identity.
-fn ref_storage(common: &Path, name: &str) -> Result<(Option<String>, String)> {
+pub(super) fn ref_storage(common: &Path, name: &str) -> Result<(Option<String>, String)> {
     for relative in [
         "refs",
         "refs/heads",
@@ -797,6 +801,17 @@ fn attachment(proof: &str, oid: &str, admin: &Path, reference: &str) -> Result<S
 }
 
 fn owners(root: &Path, common: &Path, name: &str) -> Result<usize> {
+    inspect_owners(root, common, name, None)
+}
+
+pub(crate) fn unregistered(repo: &RepositoryInfo, destination: &Path) -> Result<()> {
+    ensure!(absent(destination)?, CHANGED);
+    inspect_owners(&repo.root, &repo.common_directory, "", Some(destination))?;
+    ensure!(absent(destination)?, CHANGED);
+    Ok(())
+}
+
+fn inspect_owners(root: &Path, common: &Path, name: &str, exclude: Option<&Path>) -> Result<usize> {
     let bytes = reservation::bounded_output(
         read_only_git_command(root)?.args(["worktree", "list", "--porcelain"]),
         1024 * 1024,
@@ -824,6 +839,12 @@ fn owners(root: &Path, common: &Path, name: &str) -> Result<usize> {
                 && seen.insert(folded_name(path)),
             CHANGED
         );
+        if let Some(exclude) = exclude {
+            ensure!(
+                folded_name(exclude.to_str().context(CHANGED)?) != folded_name(path),
+                CHANGED
+            );
+        }
         found |= root.as_os_str() == path;
         if index != 0 {
             linked.insert(path);
@@ -878,6 +899,7 @@ fn owners(root: &Path, common: &Path, name: &str) -> Result<usize> {
 #[cfg(test)]
 thread_local! {
     pub(crate) static INTERRUPT_AFTER: std::cell::Cell<&'static str> = const { std::cell::Cell::new("") };
+    pub(super) static AFTER_OWNER_CHECK: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
 }
 
 fn mutation(root: &Path, args: &[&str]) -> Result<()> {
@@ -942,6 +964,10 @@ impl Owner {
                 WHERE o.attempt_id=?1 AND (o.parent IS NULL OR o.parent=a.parent_attempt_id)",
                 [attempt], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,
                     r.get(5)?,r.get(6)?,r.get(7)?,r.get(8)?,r.get(9)?)))?;
+        #[cfg(test)]
+        if let Some(delay) = crate::checks::DURING_BRANCH.take() {
+            delay();
+        }
         let repo = inspect_for_registration(Path::new(&path))?;
         let (source, _) = reservation::project(db, &task)?;
         ensure!(
@@ -1585,14 +1611,60 @@ pub(super) fn cleanup_owner(db: &Connection, attempt: &str) -> Result<Owner> {
     Ok(owner)
 }
 
+// The parent's generation and the proof used by Owner::load_for_head can
+// change independently of the current branch owner.
+pub(crate) fn check_lineage(db: &Connection, attempt: &str) -> Result<Option<String>> {
+    Ok(db.query_row(
+        "SELECT json_array(o.parent,a.parent_attempt_id,p.task_id,p.status,p.base_revision,
+             prev.generation,prev.workspace_id,prev.task_id,prev.head,prev.state,
+             (SELECT json_group_array(json_array(r.operation_id,r.parent_attempt_id,r.state,
+                r.snapshot_id,s.attempt_id,s.workspace_id,s.complete,s.manifest_hash,
+                s.workspace_hash,s.original_base,s.candidate_head) ORDER BY r.rowid)
+              FROM rework_intents r LEFT JOIN snapshots s ON s.id=r.snapshot_id
+              WHERE r.new_attempt_id=o.attempt_id),
+             (SELECT json_group_array(json_array(d.operation_id,d.task_id) ORDER BY d.rowid)
+              FROM trip_progression_decisions d WHERE d.attempt_id=o.parent
+                AND d.action='fresh_plan' AND d.gate='planning'))
+         FROM task_branch_owners o JOIN attempts a ON a.id=o.attempt_id
+         LEFT JOIN attempts p ON p.id=o.parent LEFT JOIN task_branch_owners prev ON prev.attempt_id=p.id
+         WHERE o.attempt_id=?1 AND o.parent IS NOT NULL",
+        [attempt], |r| r.get(0),
+    ).optional()?)
+}
+
 pub(crate) fn verify_active(db: &Connection, attempt: &str) -> Result<()> {
-    if managed(db,attempt)? && db.query_row(
+    inspect_active(db, attempt).map(drop)
+}
+
+fn active(db: &Connection, attempt: &str) -> Result<bool> {
+    Ok(managed(db,attempt)? && db.query_row(
         "SELECT EXISTS(SELECT 1 FROM task_branch_owners o JOIN workspaces w ON w.id=o.workspace_id
         WHERE o.attempt_id=?1 AND (o.state='owned' OR (o.state='reserved' AND w.state='ready')))",
         [attempt],
         |r| r.get::<_, bool>(0),
-    )? {
-        verify(db, attempt)?;
+    )?)
+}
+
+pub(super) fn inspect_active(db: &Connection, attempt: &str) -> Result<Option<Owner>> {
+    if active(db, attempt)? {
+        prepare_acceptance(db, attempt)
+    } else {
+        Ok(None)
+    }
+}
+
+// Re-read the actual ref and ownership records under the short write transaction.
+// Full Git inspection took place in the read transaction.
+pub(super) fn recheck_active(
+    db: &Connection,
+    attempt: &str,
+    inspected: Option<&Owner>,
+) -> Result<()> {
+    ensure!(active(db, attempt)? == inspected.is_some(), CHANGED);
+    if let Some(owner) = inspected {
+        super::cleanup::require_live(db, &owner.task)?;
+        check_attachment(db, attempt, owner)?;
+        crate::delivery::round::check_marker(db, attempt, &owner.admin)?;
     }
     Ok(())
 }
@@ -1604,6 +1676,10 @@ pub(crate) fn prepare_acceptance(db: &Connection, attempt: &str) -> Result<Optio
     let owner = Owner::load(db, attempt, false)?;
     super::cleanup::require_live(db, &owner.task)?;
     owner.verify()?;
+    #[cfg(test)]
+    if let Some(change) = AFTER_OWNER_CHECK.take() {
+        change();
+    }
     crate::delivery::round::check_marker(db, attempt, &owner.admin)?;
     Ok(Some(owner))
 }

@@ -55,12 +55,23 @@ empty folder before pairing. See [retained data](../docs/OPERATIONS.md#start-fre
 
 ## When a task needs you
 
+- **Fresh plan** on the Mac returns the draft to the queue. The previous
+  attempt stays in history. Start the replacement on the Mac. A new approval
+  appears only when that attempt reaches a decision.
+- Stay near the Mac during **Check team** and **Check work access**. Even
+  requests to read role context, submit a report or run a supported command
+  during setup require the Mac. **Queue** and **Needs you** show the shared
+  project's progress separately from the task count.
 - Review the Manager and the current question before sending guidance.
   Sending may use provider credits. A queued message can still be waiting
   for delivery. Edit or cancel only while the app offers those actions.
   Queued phone guidance is cancelled when the Manager is replaced.
   Only recognized short questions such as “Should I continue?” can be
-  answered directly. Open the Mac for other reports.
+  answered directly. **Reply to Manager** is available for a supported
+  structured Codex Manager waiting on the same question in a separate copy.
+  Only **Acknowledged** confirms the Manager acknowledged your answer.
+  If you see **View guidance status**, check for an earlier answer and
+  use Watch on the Mac for terminal input or other reports.
 - Check the role, command and whether it affects the original folder
   or a separate copy before confirming **Allow once**
   or **Deny**. This decision cannot create a permanent rule. Use the Mac
@@ -87,13 +98,24 @@ task-specific actions.
   For tasks started with selected staged or working edits, review the
   diff on the Mac. Phone diffs and line comments are unavailable for them.
   Output is separate and can contain secrets despite filtering.
+- **Watch** follows the current role every six seconds while open in the
+  foreground. A gap can mean output was filtered or older text rolled off.
+  Pausing the view leaves the role running.
 - **Conversation** uses the Mac's current Claude Code account. Review
-  the full text before sending. Continuing sends previous turns again.
+  the model, effort and full text before sending. The phone uses its own
+  Opus 5.6 High setting. Changing a desktop chat does not change it.
+  Continuing sends previous turns again.
   Start over after six exchanges or an interruption. On Apple silicon,
   the Mac checks the executable against the pinned Claude Code 2.1.357
   and 2.1.358 builds and the current signed policy. Local restrictions
   can prevent sign-in or execution.
   Account changes, provider costs and loss of history are possible.
+  If delivery is uncertain, choose **Check request status**. Claude may
+  have received the earlier message. When the Mac verifies that the worker
+  stopped, choose **I understand. Prepare a new conversation**. Enter a new
+  message, choose **Review new conversation**, then **Start new and send**.
+  The old request stays uncertain. Never resend it to test the connection.
+  If the Mac cannot verify exit, check Chat there.
 - **Manage work** can save an idea on the phone without sending it.
   Reconnect to create a draft with a saved configuration. Before you
   select **Queue task**, check the starting branch, current commit and
@@ -142,8 +164,11 @@ and green checks. With `MAINTAIN` or `ADMIN`, you can still request
 publication from the phone. Review merge eligibility directly on the Mac.
 The target can move after the last check.
 
-Reviews expire within three minutes. If the phone directs you to the Mac,
-finish there. A phone review requires a stable base, no pre-push hook,
+After 90 seconds of preparation, finish on the Mac. A faster review gives
+you part of its three minutes to confirm. The Mac saves time to fetch and
+check the history again. Waiting never publishes or merges. If the Mac
+refuses the request, finish there. Dismissing the notice sends nothing.
+A phone review requires a stable base, no pre-push hook,
 a saved manifest within 256 entries and 4 MiB, and up to 16 ordinary
 text paths. All commits and the combined diff must fit 32 KiB of encoded
 changes, counting identical file contents once.
@@ -179,6 +204,13 @@ stop and enable access again and repeat pairing.
 
 ## Disconnect or recover
 
+If **Mobile access** says **BLOCKED**, choose **Refresh**. Check Local
+Network permission, the selected interface and address, port and shared
+projects. Compare the active listeners with the available networks. A
+network can return after a listener stops. Its presence now cannot tell
+you why access stopped. If access ended, enable it explicitly and pair
+again with a fresh QR code or manual offer.
+
 After Wi-Fi loss, reconnect to the same network and refresh. If the Mac
 is asleep, wake it. Check local network permission and whether the router
 isolates clients. A service restart requires enabling access and pairing
@@ -197,6 +229,7 @@ the phone locked and confirm local removal when storage works again.
 
 ## Joint trial on Android and iPhone
 
+Physical phone validation and paid setup comparisons remain owner checks.
 Use a test project on an awake Mac. Repeat the [pairing and recovery
 checks](../docs/MOBILE_ARCHITECTURE.md#qualification) on each phone.
 Start with monitoring and confirm actions are absent. Then test each

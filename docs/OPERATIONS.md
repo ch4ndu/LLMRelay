@@ -346,6 +346,48 @@ can establish another quiet baseline. This favors avoiding replay and historical
 notification floods; it does not promise exactly-once delivery or delivery of
 every episode. AgentPane remains the complete attention surface.
 
+### Slack alerts
+
+Slack alerts are optional and independent of macOS notification permission.
+The Mac sends messages to one private channel. Answer requests in AgentPane.
+
+1. Join or create a private channel. Check its membership and retention rules.
+   Get workspace approval to install an app if required.
+2. In [Slack app settings](https://api.slack.com/apps), create or select a dedicated
+   app. Enable [Incoming Webhooks](https://docs.slack.dev/messaging/sending-messages-using-incoming-webhooks/).
+   Choose **Add New Webhook to Workspace**, select the private channel and authorize it.
+   This setup needs no bot token, public endpoint, inbound port, MCP server or AI call.
+3. On the Mac, open **AgentPane → Settings → Notifications → Slack**.
+   Paste the URL into **Incoming webhook URL** and choose **Save webhook**.
+   Saving or replacing the URL turns off alerts and sends nothing. The URL stays
+   in macOS Keychain. Treat it like a password. Keep it out of chats and screenshots.
+4. Choose **Send generic test**. Confirm receipt in the intended channel and
+   on your phone. Check Slack mobile notifications for that channel if needed.
+   Once Slack accepts a request, phone delivery still depends on your settings
+   and connection.
+5. Under **Projects and privacy**, choose the projects to watch. Messages
+   are generic unless you allow a project name, task title or fixed event
+   summary for that project. Choose only labels that everyone in the channel
+   can read. AgentPane omits some labels for safety.
+6. Review **Events**, set local quiet hours if needed and enable **Send Slack
+   alerts**. Equal start and end times silence automatic alerts all day.
+   Leave the Mac awake and online with the menu app and service running.
+   **Close Window** is fine. **Quit AgentPane** stops alerts.
+
+If delivery is unknown, check the channel before sending another test.
+On Keychain failure use **Reconnect Slack**, test the destination and
+turn alerts back on. A service or app restart skips existing waits.
+
+**Send generic test** only checks the connection. Ordinary permission
+alerts cover task work. Approve setup and validation prompts, including
+one-time reports, on your Mac. Existing project blockers can still alert.
+If the service cannot verify the full set of current requests, recoveries
+and sessions, Slack settings shows why alerts are waiting and which
+selected projects are affected. Review pending requests on this Mac and
+refresh. Before sending, the Mac checks that the same request is still
+waiting and your settings still allow the alert. A request that closes
+while the Mac reads Keychain no longer qualifies.
+
 ### Optional cmux pairing
 
 Use **Watch** for the built-in terminal. For automatic output routing from
@@ -543,6 +585,39 @@ Close editors and shells using a listed folder before cleanup. If the
 review changes or a file is in use, check what remains. After a lost reply,
 use **Check request status**. Choose **Retry cleanup…** only after reviewing
 the remaining items. A database restore cannot bring deleted files back.
+
+Preview inspects the copies without reserving them for removal. While
+AgentPane inspects a cleanup request, other tasks can save decisions.
+Archiving the task during inspection invalidates the review. If another
+task starts in the repository, automatic cleanup can leave the copies
+for manual review. Later queue checks skip that retained result.
+
+Once removal starts, **Archive** and **Restore** wait until AgentPane
+confirms the remaining inventory and saves the final result. Starts and
+rework in the same repository wait while cleanup owns it. They resume
+automatically when it releases the repository, subject to independent
+holds. During shutdown, AgentPane stops between file operations and keeps
+the record of completed steps. An interrupted inspection requires a fresh
+review. An interrupted removal keeps its original plan and progress.
+Review remaining files before retrying. If the last file was already
+removed, AgentPane checks the saved record, folder ownership and completed
+steps before it records the result. This step removes no additional files.
+A replacement folder or a changed record keeps cleanup on hold.
+
+If a Chat folder disappears, open **Inbox → Review chat** and check the
+title and path. Reconnect the original volume and choose **Recheck folder**,
+or use **Close chat…** and, if offered, **Retry close…**. A replacement folder at
+the same path has a different identity. Starts wait until ownership can be
+verified or closure is confirmed. AgentPane rechecks remaining chats
+after a close. You can still list local branches in an independently
+verified checkout.
+
+**Quit AgentPane** requests a draining stop once. It allows up to 30 seconds
+for service communication and exit confirmation. If the service is still
+stopping or the reply was lost, refresh service status. A worker finishing
+cleanup, Chat or backup can still own the instance. If someone chooses
+**Start** while quit is pending, refresh to check the new service intent.
+The previous quit request cannot clear a newer Start.
 
 ## Continue with another agent
 
@@ -1217,12 +1292,21 @@ the same destination ownership, privacy and overlap checks as manual backups.
 The default is the private sibling directory described above. An unsafe enabled
 destination prevents startup. Correct it or omit the backup flags.
 
-The first backup is due one interval after startup. At most one backup runs;
-the next attempt is due one interval after that attempt finishes, including a
-failed attempt. Delayed service ticks do not produce a catch-up burst. Restart
-begins a new schedule and requires the flags again. Draining and database restore
-holds suppress new backups. This schedule is configured at launch, not saved in
-app settings, and does not run while the service is stopped.
+The first backup is due one interval after startup. At most one backup runs.
+An open chat or a busy Chat operation defers the backup. Close all chats
+and wait for closure to finish. The service rechecks after 30 seconds and
+keeps one backup due, even across several missed intervals. After a copy
+finishes or a destination fails, the next attempt waits a full interval.
+Diagnostics shows delays and the last confirmed backup for this schedule.
+An incomplete retention pass can still leave a durable backup. Unconfirmed
+publication leaves the previous success in place. A Chat delay can appear
+alongside either warning. After restart, the same instance, interval and
+destination keep the last confirmed success and outstanding warnings.
+Changing the schedule starts a separate record.
+
+Supply the flags again at launch. The next backup is due one interval
+after restart. Draining and database restore holds suppress new backups.
+The schedule runs only while the service is running.
 
 The worker uses its own read-only connection and a consistent committed WAL
 snapshot. It releases that source snapshot after copying and verifies the staged

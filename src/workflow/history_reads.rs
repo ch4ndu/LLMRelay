@@ -100,6 +100,182 @@ pub fn task_activity(
 
 const HISTORY_RESPONSE_LIMIT: usize = 128 * 1024;
 
+const ACTIVE_GUIDANCE: &str =
+    "('queued','delivery_reserved','written_awaiting_submit','delivery_unknown','submitted')";
+
+pub(super) fn guidance_rows(
+    db: &Connection,
+    ids: Option<&[String]>,
+    compact: bool,
+) -> Result<Vec<serde_json::Value>> {
+    let mut statement = db.prepare(&format!(
+        "SELECT json_object('id',id,'attempt_id',attempt_id,'role_generation_id',role_generation_id,'body',body,'state',state,'reason',reason,'message_revision',message_revision,'delivery_session_id',delivery_session_id,'unsubmitted',json(CASE WHEN submitted_text IS NULL AND submitted_digest IS NULL THEN 'true' ELSE 'false' END),'created_at',created_at,'acknowledged_at',acknowledged_at)
+         FROM guidance_messages WHERE
+           (?1 IS NOT NULL AND id IN (SELECT value FROM json_each(?1))) OR
+           (?1 IS NULL AND (state IN {ACTIVE_GUIDANCE} OR id IN
+             (SELECT id FROM guidance_messages WHERE state NOT IN {ACTIVE_GUIDANCE} ORDER BY created_at DESC,id DESC LIMIT 200)))
+         ORDER BY CASE WHEN ?1 IS NULL AND state IN {ACTIVE_GUIDANCE} THEN 0 ELSE 1 END,created_at DESC,id DESC
+         LIMIT CASE WHEN ?2 THEN 200 ELSE -1 END"))?;
+    let mut rows = Vec::new();
+    let mut size = 0;
+    let mut cursor = statement.query(params![
+        ids.map(serde_json::to_string).transpose()?,
+        compact
+    ])?;
+    while let Some(row) = cursor.next()? {
+        let encoded = row.get::<_, String>(0)?;
+        size += encoded.len();
+        if compact && size > 1024 * 1024 {
+            break;
+        }
+        rows.push(serde_json::from_str::<serde_json::Value>(&encoded)?);
+    }
+    for message in &mut rows {
+        if let Some(id) = message.get("id").and_then(serde_json::Value::as_str) {
+            if let Some(reminder) = crate::store::report_reminder_display(db, id)? {
+                let body = message
+                    .get("body")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default();
+                message["body"] = serde_json::Value::String(format!(
+                    "Report reminder {} of {}. {} of {} reservations spent for this agent generation. {body}",
+                    reminder["ordinal"], reminder["generation_limit"],
+                    reminder["reservations_spent"], reminder["generation_limit"],
+                ));
+                message["report_reminder"] = reminder;
+            }
+        }
+    }
+    Ok(rows)
+}
+
+fn evidence_reader(store: &Store) -> Result<Store> {
+    let memory = store.lock()?.path().is_none_or(str::is_empty);
+    if memory {
+        Ok(store.clone())
+    } else {
+        store.independent_reader()
+    }
+}
+
+pub(super) fn guidance_counts(db: &Connection) -> Result<serde_json::Value> {
+    let encoded: String = db.query_row(
+        &format!(
+        "SELECT json_group_object(attempt_id,json_object('active',active,'completed',total-active))
+           FROM (SELECT attempt_id,sum(state IN {ACTIVE_GUIDANCE}) active,count(*) total
+             FROM guidance_messages GROUP BY attempt_id)"),
+        [],
+        |r| r.get(0),
+    )?;
+    Ok(serde_json::from_str(&encoded)?)
+}
+
+pub(crate) fn evidence_page(
+    store: &Store,
+    boot: &str,
+    mut request: crate::domain::EvidencePageRequest,
+) -> Result<serde_json::Value> {
+    let cursor = request.cursor.take();
+    let reader = evidence_reader(store)?;
+    let db = reader.lock()?;
+    super::check_desktop_revision(&db, &request.revision)?;
+    let revision = request.revision.parse::<i64>()?;
+    ensure!(
+        !request.project_id.is_empty() && request.project_id.len() <= 256,
+        "Invalid project"
+    );
+    let filters = serde_json::to_value(&request)?;
+    let position = history_read_position(cursor.as_deref(), boot, revision, &filters)?;
+    let (offset, previous) = match position.as_slice() {
+        [] if cursor.is_none() => (0, None),
+        [count, id] if count.parse::<i64>()? > 0 => (count.parse::<i64>()?, Some(id)),
+        _ => bail!("Invalid page"),
+    };
+    let verification = request.kind == "verification";
+    let query = if verification {
+        ensure!(
+            request.task_id.is_none() && request.attempt_id.is_none(),
+            "Invalid verification scope"
+        );
+        "SELECT id,created_at FROM trip_runtime_admissions WHERE project_id=?1".to_owned()
+    } else {
+        ensure!(
+            matches!(request.kind.as_str(), "active" | "completed"),
+            "Invalid page"
+        );
+        let owned: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM attempts a JOIN tasks t ON t.id=a.task_id
+            WHERE t.project_id=?1 AND t.id=?2 AND a.id=?3)",
+            params![request.project_id, request.task_id, request.attempt_id],
+            |r| r.get(0),
+        )?;
+        ensure!(owned, "Invalid task or attempt");
+        format!(
+            "SELECT id,created_at FROM guidance_messages WHERE attempt_id=?1 AND
+            (state IN {ACTIVE_GUIDANCE})={}",
+            i32::from(request.kind == "active")
+        )
+    };
+    let owner = request.attempt_id.as_ref().unwrap_or(&request.project_id);
+    let mut page = db.prepare(&format!(
+        "SELECT id,count(*) OVER () FROM ({query})
+        ORDER BY created_at DESC,id DESC LIMIT 42 OFFSET ?2"
+    ))?;
+    let mut keys = page
+        .query_map(params![owner, (offset - 1).max(0)], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if let Some(previous) = previous {
+        ensure!(
+            keys.first().is_some_and(|(key, _)| key == previous) && keys.len() > 1,
+            "Invalid page boundary"
+        );
+        keys.remove(0);
+    }
+    let total = keys.first().map_or(0, |(_, count)| *count);
+    let ids = keys
+        .into_iter()
+        .take(40)
+        .map(|(id, _)| id)
+        .collect::<Vec<_>>();
+    let records = if verification {
+        crate::trip::runtime_admission_rows(&db, owner, Some(&ids))?
+    } else {
+        guidance_rows(&db, Some(&ids), false)?
+    };
+    ensure!(records.len() == ids.len(), "Evidence changed");
+    let mut bytes = 0;
+    let mut rows = Vec::new();
+    for (row, key) in records.into_iter().zip(&ids) {
+        ensure!(row["id"] == key.as_str(), "Evidence changed");
+        bytes += serde_json::to_vec(&row)?.len();
+        if bytes > 2 * 1024 * 1024 {
+            break;
+        }
+        rows.push(row);
+    }
+    ensure!(
+        ids.is_empty() || !rows.is_empty(),
+        "This record exceeds the page limit"
+    );
+    let seen = offset + rows.len() as i64;
+    let next = if total > seen {
+        Some(history_cursor(
+            boot,
+            revision,
+            &filters,
+            vec![seen.to_string(), ids[rows.len() - 1].clone()],
+        )?)
+    } else {
+        None
+    };
+    super::check_desktop_revision(&db, &request.revision)?;
+    Ok(
+        serde_json::json!({"scope":filters,"cursor":cursor,"rows":rows,"total":total,"remaining":total-seen,"next_cursor":next}),
+    )
+}
+
 #[derive(serde::Serialize, serde::Deserialize)]
 struct HistoryReadCursor {
     incarnation: String,

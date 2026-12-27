@@ -525,10 +525,10 @@ internal class MobileState(private val platform: MobilePlatform) {
                 invalidate()
                 if (failure.failure in setOf(Failure.UNAUTHORIZED, Failure.REPLACED, Failure.BLOCKED)) last = null
                 error = failure.failure.explanation()
-            } catch (_: Exception) {
+            } catch (failure: Exception) {
                 currentCoroutineContext().ensureActive()
                 invalidate()
-                error = "Could not verify the Mac. Check Wi-Fi or Tailscale and keep the Mac awake. If the service restarted, pair again."
+                error = connectionMessage(failure)
             } finally {
                 busy = false
             }
@@ -587,9 +587,13 @@ internal class MobileState(private val platform: MobilePlatform) {
         item: SavedOperation,
         current: () -> Boolean,
         expired: () -> Boolean,
+        acknowledged: String? = null,
         send: suspend () -> CompanionReceipt?,
     ): CompanionReceipt? {
-        require(item.belongsTo(stored.pairing) && requests.none { it.belongsTo(stored.pairing) && it.unresolved })
+        require(item.belongsTo(stored.pairing))
+        val outstanding = requests.filter { it.belongsTo(stored.pairing) && it.unresolved }
+        require(if (acknowledged == null) outstanding.isEmpty()
+            else outstanding.singleOrNull()?.allowsRecovery(item.key, acknowledged) == true)
         require(requests.size < 128)
         save(stored.copy(requests = requests + item))
         notice = "Result unknown. Check request status before trying again."
@@ -599,15 +603,21 @@ internal class MobileState(private val platform: MobilePlatform) {
 
         // Only this reservation, before entering transport, is known to be unsent.
         save(stored.copy(requests = requests.dropLast(1)))
-        notice = "The review expired before this phone sent the request. Check again for a new review."
+        noteUnsent(item)
         return null
+    }
+
+    internal fun noteUnsent(item: SavedOperation) {
+        notice = if (item.key.feature in Destination.DELIVERY.features)
+            "The review expired before this phone sent the request. Finish on the Mac."
+            else "The review expired before this phone sent the request. Check again for a new review."
     }
 
     internal suspend fun recordCompanion(item: SavedOperation, receipt: CompanionReceipt) {
         currentCoroutineContext().ensureActive()
         if (!ready || !item.belongsTo(stored.pairing) || !item.unresolved ||
             item !in requests || receipt.key != item.key) return
-        val next = item.copy(state = receipt.state, entity = receipt.entity)
+        val next = item.copy(state = receipt.state, entity = receipt.entity, chatAcknowledged = receipt.chatAcknowledged == true)
         if (next != item) save(stored.copy(requests = requests.map { if (it == item) next else it }))
         notice = next.label()
     }
@@ -870,6 +880,16 @@ internal class MobileState(private val platform: MobilePlatform) {
             }
         }
     }
+}
+
+internal fun connectionMessage(failure: Exception): String = when ((failure as? RouteUnavailable)?.reason) {
+    RouteUnavailable.Reason.VPN_ON_LAN ->
+        "A VPN is active on this phone. Direct Wi-Fi needs a connection without a VPN. If the Mac offers Tailscale, select it on both devices."
+    RouteUnavailable.Reason.LOCAL_NETWORK_REQUIRED ->
+        "Connect to the same private Wi-Fi or Ethernet network as the Mac."
+    RouteUnavailable.Reason.TUNNEL_REQUIRED ->
+        "Connect this phone to Tailscale and check that its address matches Mobile access on the Mac."
+    null -> "Could not verify the Mac. Check Wi-Fi or Tailscale and keep the Mac awake. If the service restarted, pair again."
 }
 
 private fun Failure.explanation() = when (this) {

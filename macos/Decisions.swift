@@ -329,17 +329,7 @@ struct DecisionContext {
     }
 
     func selectedRun(_ selection: J) -> J {
-        if !selection["latest_run"].isNull { return selection["latest_run"] }
-        guard selection["check_id"].filled, selection["selected_revision"].number != nil else { return .null }
-        let exact = matching("checks").filter {
-            $0["check_id"] == selection["check_id"] && $0["selected_check_revision"] == selection["selected_revision"] &&
-                $0["candidate_hash"] == selection["candidate_hash"]
-        }
-        if exact.count == 1 { return exact[0] }
-        let dates = exact.compactMap { $0["created_at"].timestampDate }
-        guard dates.count == exact.count, let newest = dates.max(), dates.filter({ $0 == newest }).count == 1,
-              let index = dates.firstIndex(of: newest) else { return .null }
-        return exact[index]
+        selection["latest_run"]
     }
 
     func currentPass(_ selection: J) -> Bool {
@@ -354,7 +344,7 @@ struct DecisionContext {
 
     func singlePass(_ check: J) -> Bool {
         boundResult && check["check_id"].filled && check["latest_run_passed"].flag &&
-            !["running", "launch_reserved", "launch_ambiguous", "recovery_required"].contains(check["latest_run_status"].text)
+            check["latest_run_status"] == "finished"
     }
 
     var sessions: [J] { matching("active_sessions").filter { $0["task_id"] == task["id"] } }
@@ -651,7 +641,11 @@ struct DecisionContext {
         let advanced = version.number.map { $0 < Int64.max && result["version"].number == $0 + 1 } ?? false
         let operation = request["kind"] == "trip" ? request["action"] : request["kind"]
         switch operation.text {
-        case "check_run": return result["candidate_hash"] == request["expected_candidate_hash"]
+        case "check_run":
+            return result["candidate_hash"] == request["expected_candidate_hash"] &&
+                result["selected_check_id"] == request["check_id"] && result["attempt_id"] == request["attempt_id"] &&
+                (!request["prior_run_id"].filled || (result["prior_run_id"] == request["prior_run_id"] &&
+                    result["selected_revision"] == request["selected_revision"] && result["check_id"] != request["prior_run_id"]))
         case "restart_resume":
             guard let session = request["session_ids"].items.first else { return false }
             return restartStatus(result, session: session) != nil
@@ -1134,6 +1128,7 @@ private struct TaskDecisions: View {
                 questions
                 if !context.single {
                     GuidancePanel(context: context)
+                        .id([context.manager.id, context.manager["role_generation_id"].text, context.manager["transcript_epoch"].text])
                     if instructionConflict { InstructionReview(context: context) }
                 }
             }
@@ -1235,6 +1230,10 @@ private struct TaskDecisions: View {
             if context.project.checksHeld {
                 Label("New checks are on hold. Open Queue preview → Run limits on the board to release them. Running checks continue.",
                       systemImage: "pause.circle")
+            }
+            if context.live && context.attempt["status"] == "needs_input" {
+                let reason = context.single ? context.run["stage_reason"] : context.task["progress"]["waiting_reason"]
+                if reason.filled { prose(reason.text) }
             }
             if context.single {
                 SingleChecks(context: context)
@@ -2919,6 +2918,7 @@ private struct CandidateFiles: View {
 
 func passedCheck(_ run: J, _ candidate: J) -> Bool {
     candidate.filled && run["candidate_hash"] == candidate && run["status"] == "finished" &&
+        run["settled"] != false && run["passed"] != false && run["inputs_hash"].isString &&
         run["exit_code"] == 0 && run["freshness_state"] == "current"
 }
 
@@ -2969,8 +2969,16 @@ private struct CheckEvidence: View {
             guard let selectedPass else { return "Passed on this result" }
             return selectedPass ? "Passed · No action needed" : "No passing result for this version"
         }
+        if run["never_started"].flag { return "Check never started" }
+        if run["status"] == "reconciled_interrupted" {
+            return run["settled"].flag ? "Interrupted · Stop confirmed" : "Interrupted"
+        }
+        if run["status"].oneOf("launch_ambiguous", "recovery_required") || run["launch_state"] == "capture_failed" {
+            return "Outcome unconfirmed"
+        }
         if run["status"] != "finished" { return run["status"].filled ? run["status"].words : "Status unavailable" }
         if let code = run["exit_code"].number, code != 0 { return "Failed · exit \(code)" }
+        if run["exit_code"] == 0 && run["inputs_hash"].isNull { return "Input evidence missing" }
         if run["candidate_hash"] != candidate || run["freshness_state"] != "current" { return "No passing result for this version" }
         return "Outcome unknown"
     }
@@ -3058,7 +3066,7 @@ private struct TripCheck: View {
             command["kind"] == check["command_kind"] && command["executable"] == check["executable"] &&
             command["arguments"] == check["arguments"] && command["shell"] == check["shell_command"] &&
             command["cwd"] == check["cwd"] && auth["source"] == "service_check" &&
-            (auth["action_state"] == "actionable" || rerun)
+            (auth["action_state"] == "actionable" || (rerun && auth["rerun_available"].flag))
     }
     private var familyAllowed: Bool {
         command["kind"] == "structured_argv" && !auth["family"].flag && preview["source"] == "service_check" &&
@@ -3076,6 +3084,13 @@ private struct TripCheck: View {
         VStack(alignment: .leading, spacing: 7) {
             prose("\(check["check_key"].text) · \(check["category"].words) · \(selection["required"].flag ? "required" : "optional")").font(.headline)
             if !run.isNull {
+                if auth["checks_waived"].flag {
+                    if run["status"].oneOf("launch_reserved", "running") {
+                        Text("Waiting for this check to finish. The waiver does not stop a running check.")
+                    } else if run["settled"] == false && !run["never_started"].flag {
+                        Text("AgentPane cannot confirm that this check stopped safely. Review recovery in Diagnostics.")
+                    }
+                }
                 CheckEvidence(run: run, candidate: context.attempt["candidate_hash"], selectedPass: passed)
             } else { Text("No run is recorded for this selection.") }
             if let text = checkCommand(command, single: false) {
@@ -3089,12 +3104,26 @@ private struct TripCheck: View {
                     evidence("Expected results covered", check["acceptance_rows"])
                     evidence("Invalidation rules", check["invalidation"])
                 }
-                if auth["state"] == "approved_for_task" {
+                if auth["checks_waived"].flag {
+                    Text("Checks were waived for this selection. Saved results remain available.")
+                } else if !passed && run["candidate_hash"] == context.attempt["candidate_hash"] &&
+                    (run["never_started"].flag || run["status"].oneOf("launch_ambiguous", "recovery_required",
+                        "launch_failed", "precondition_failed", "reconciled_interrupted") || run["launch_state"] == "capture_failed" ||
+                        (run["status"] == "finished" && (context.attempt["status"] == "needs_input" || run["inputs_hash"].isNull))) {
+                    taskCheckStatus(run)
+                    if run["never_started"].flag && !auth["authorized"].flag {
+                        Text("A one-time permission cannot be reused. Review any new permission request separately.")
+                        if !context.allows("retry") { permission(text) }
+                    }
+                } else if auth["state"] == "approved_for_task" {
                     if !passed { taskCheckStatus(run) }
                 } else if passed {
                     if actionable {
                         StudioDisclosure("Run this check again") {
                             CheckCommandPreview(text: description)
+                            if auth["peer_approval_pending"].flag {
+                                Text("Another check still needs permission. Running this check again leaves that decision open.")
+                            }
                             permission(text)
                         }
                     }
@@ -3110,14 +3139,26 @@ private struct TripCheck: View {
 
     @ViewBuilder private func taskCheckStatus(_ run: J) -> some View {
         let current = run["candidate_hash"] == context.attempt["candidate_hash"]
-        if current && (run["status"].oneOf("launch_ambiguous", "recovery_required") || run["launch_state"] == "capture_failed") {
+        if current && run["status"] == "reconciled_interrupted" && run["settled"].flag {
+            Text("Recovery confirmed this check stopped. It has no passing result. Review the evidence before deciding whether to waive checks for this revision.")
+        } else if current && (run["status"].oneOf("launch_ambiguous", "recovery_required", "reconciled_interrupted") || run["launch_state"] == "capture_failed" ||
+                       (run["status"] == "finished" && run["settled"] == false)) {
             Text("The outcome is unknown. Check recovery in Diagnostics before trying again.")
-        } else if current && (run["status"].oneOf("launch_failed", "precondition_failed") ||
-                              (run["status"] == "finished" && run["exit_code"] != 0)) {
-            Text(context.allows("retry")
-                 ? "This check didn’t pass. Read the evidence, then choose Retry in Task controls to run it again."
-                 : "This check didn’t pass. Read the evidence and review the available actions in Task controls.")
-        } else if !run.checkInProgress && !context.project.checksHeld {
+        } else if current && run["status"].oneOf("launch_failed", "precondition_failed") {
+            if run["never_started"] == true {
+                Text(context.allows("retry")
+                     ? "Choose Retry in Task controls to recheck this selection. Retry grants no new permission."
+                     : "This check never started. Review the launch details before continuing.")
+            } else {
+                Text("AgentPane cannot confirm whether the check started. Review recovery in Diagnostics.")
+            }
+        } else if current && run["status"] == "finished" && run["exit_code"] != 0 {
+            Text("This check didn’t pass. Read the evidence before requesting changes.")
+        } else if current && run["status"] == "finished" && run["inputs_hash"].isNull {
+            Text("AgentPane can’t verify which inputs this run checked. It cannot count as a pass or run again automatically.")
+        } else if current && run["status"] == "finished" && run["freshness_state"] != "current" {
+            Text("The result is out of date. Review the recorded inputs before continuing.")
+        } else if !run.checkInProgress && !context.project.checksHeld && context.attempt["status"] == "running" {
             Text("Approved for this task. AgentPane runs this check automatically.")
         }
     }
@@ -3153,12 +3194,20 @@ private struct TripCheck: View {
                     .desktopAction(.destructive)
             }
         }
-        if auth["authorized"].flag {
+        if auth["authorized"].flag && (rerun || context.attempt["status"] == "running") {
             let title = rerun ? "Run the approved check again" : "Run the approved check"
             Button(title) {
-                context.submit(title, ["kind": "check_run", "attempt_id": selection["attempt_id"], "check_id": selection["check_id"],
-                    "expected_candidate_hash": context.attempt["candidate_hash"]],
-                               "Request a service check using the existing permission.\n" + scope, route: .operation)
+                var request: J = ["kind": "check_run", "attempt_id": selection["attempt_id"],
+                    "check_id": selection["check_id"], "expected_candidate_hash": context.attempt["candidate_hash"]]
+                var detail = "Request a service check using the existing permission.\n" + scope
+                if rerun {
+                    let prior = context.selectedRun(selection)
+                    guard prior["id"].filled, context.currentPass(selection) else { return }
+                    request["prior_run_id"] = prior["id"]
+                    request["selected_revision"] = selection["selected_revision"]
+                    detail += "\nPrior run " + prior.id
+                }
+                context.submit(title, request, detail, route: .operation)
             }.desktopAction(.primary).disabled(context.project.checksHeld)
         }
         if familyAllowed {
@@ -3196,6 +3245,31 @@ private struct TripCheck: View {
     }
 }
 
+struct SingleCheckPresentation {
+    let status: String
+    let allowTitle: String?
+    let allowForRun: Bool
+
+    init(_ check: J, passed: Bool) {
+        let state = check["latest_run_status"]
+        let refused = state == "not_started"
+        let failed = state == "finished" && check["latest_run_passed"] == false
+        if passed {
+            status = "Passed · No action needed"
+        } else if refused {
+            status = "The command never started"
+        } else if state == "finished" {
+            status = "No passing result for this version"
+        } else {
+            status = state.filled ? state.words : "Not run"
+        }
+        let ready = !passed && (!state.filled || failed || (refused && check["latest_run_id"].filled))
+            && (check["authorization"] != "authorized" || failed)
+        allowTitle = ready ? (failed ? "Allow one more check" : "Allow one check") : nil
+        allowForRun = ready && !failed && !refused
+    }
+}
+
 @MainActor
 private struct SingleChecks: View {
     @Environment(\.studio) private var studio
@@ -3214,6 +3288,8 @@ private struct SingleChecks: View {
         } else {
             if context.singleChecksComplete {
                 StudioBadge("All selected checks passed on this result", .success)
+            } else if run["checks"].items.contains(where: { $0["latest_run_status"] == "not_started" }) {
+                Text("A check did not start. Only a new one-time permission can start it.")
             } else if context.project.checksHeld {
                 Text("Approved checks will wait until you release the hold.")
             } else if context.task["task_access"]["state"] == "active" {
@@ -3251,13 +3327,14 @@ private struct SingleChecks: View {
     }
 
     @ViewBuilder private func selected(_ check: J) -> some View {
-        let failed = check["latest_run_passed"] == false
         let passed = context.singlePass(check)
         let state = check["latest_run_status"]
-        let last = state.filled ? state.words : "Not run"
-        let status = passed ? "Passed · No action needed" : (state == "finished" ? "No passing result for this version" : last)
+        let presentation = SingleCheckPresentation(check, passed: passed)
         prose(check["check_key"].text).font(.headline)
-        StudioBadge(status, passed ? .success : .neutral)
+        StudioBadge(presentation.status, passed ? .success : .neutral)
+        if state == "not_started" && check["authorization"] != "authorized" {
+            Text("The earlier permission cannot start this check. Review the saved files and command before you allow one check.")
+        }
         if !passed && check["authorization"].filled { prose("Permission · " + check["authorization"].words) }
         if let command = checkCommand(check, single: true) {
             let scope = checkScope(check, command: command, directory: check["cwd"])
@@ -3267,16 +3344,14 @@ private struct SingleChecks: View {
                 facts(scope)
                 if check["latest_run_id"].filled { facts("Run " + check["latest_run_id"].text) }
             }
-            if context.boundResult && context.phase == "awaiting_checks" && context.offersRun("authorize_check") &&
-                !passed && (check["authorization"] != "authorized" || failed) && check["check_id"].filled &&
-                check["exact_command_hash"].digest && check["scope_hash"].digest &&
-                !["running", "launch_reserved", "launch_ambiguous", "recovery_required"].contains(check["latest_run_status"].text) {
+            if let title = presentation.allowTitle, context.boundResult, context.phase == "awaiting_checks",
+               context.offersRun("authorize_check"), check["check_id"].filled,
+               check["exact_command_hash"].digest, check["scope_hash"].digest {
                 HStack {
-                    let title = failed ? "Allow one more check" : "Allow one check"
                     Button(title) {
                         decide(check, title, "authorized", "once", "Let AgentPane run this command once for this result.\n" + scope)
                     }.desktopAction(.primary)
-                    if !failed {
+                    if presentation.allowForRun {
                         Button("Allow for this task run…") {
                             decide(check, "Allow for this task run", "authorized", "run", "Allow this check for this task run.\n" + scope)
                         }.desktopAction(.secondary)
@@ -3291,9 +3366,13 @@ private struct SingleChecks: View {
                     Text("The check is starting or running. Wait for its result.")
                 } else if ["launch_ambiguous", "recovery_required"].contains(state.text) {
                     Text("The check’s outcome is unknown. Review recovery in Diagnostics before trying again.")
+                } else if state == "unavailable" {
+                    Text("AgentPane can’t verify the saved check evidence. Review the run before continuing.")
                 } else if !context.boundResult {
                     Text("Refresh to verify the saved result before allowing a check.")
-                } else if check["authorization"] == "authorized" && !failed {
+                } else if context.attempt["status"] == "needs_input" && context.run["stage_reason"].filled {
+                    Text("The check is waiting for the issue shown above to be resolved.")
+                } else if check["authorization"] == "authorized" && check["latest_run_passed"] != false {
                     Text(context.project.checksHeld ? "Permission granted. New checks are on hold."
                          : "Permission granted. Waiting for the check to finish.")
                 } else {
@@ -3363,15 +3442,56 @@ private struct ManagerMessage: View {
     }
 }
 
+extension J {
+    func editableGuidance(attempt: J, manager: J) -> Bool {
+        attempt["status"] == "running" && self["attempt_id"] == attempt["id"] &&
+            manager["role"] == "manager" && manager["status"] == "running" && manager["role_generation_id"].present &&
+            manager["role_generation_id"] == self["role_generation_id"] && (self["message_revision"].number ?? 0) > 0 &&
+            !id.isEmpty && self["state"] == "queued" && self["report_reminder"].isNull &&
+            fields["delivery_session_id"] == J.null && self["unsubmitted"].flag &&
+            self["reason"].oneOf("awaiting_supported_idle_boundary", "human_guidance_edited")
+    }
+
+    func guidanceRequest(task: J, replacement: String?) -> J {
+        var request: J = ["kind": replacement == nil ? "cancel_guidance" : "edit_guidance", "task_id": task["id"],
+            "guidance_id": self["id"], "expected_version": task["version"], "expected_revision": self["message_revision"]]
+        if let replacement { request["body"] = .string(replacement) }
+        return request
+    }
+}
+
+struct QueuedGuidanceEdit: Equatable {
+    let original: J
+    var text: String
+
+    func canSave(over current: J?) -> Bool {
+        current == original && !text.trimmed.isEmpty && text != original["body"].text && text.utf8.count <= guidanceByteLimit
+    }
+}
+
 @MainActor
 private struct GuidancePanel: View {
     let context: DecisionContext
     private var manager: J { context.manager }
+    @StateObject private var active = EvidencePages()
+    @StateObject private var completed = EvidencePages()
+    // A refresh drops later pages until the service confirms their new revision.
+    @State private var edits = [String: QueuedGuidanceEdit]()
 
     var body: some View {
-        let messages = context.matching("guidance")
+        let counts = context.state["guidance_counts"][context.attempt.id]
+        let initial = context.matching("guidance")
+        let pending = initial.filter(\.activeGuidance)
+        let total = counts["active"].number ?? Int64(pending.count)
+        let history = counts["completed"].number ?? 0
+        let loaded = active.current(context.model) && active.remaining != nil
+        let actions = active.merged(with: pending, model: context.model)
+        let previous = completed.current(context.model) ? completed.rows : []
+        let messages = counts.isNull ? initial : actions + previous
         let available = context.canGuideManager
-        if available || context.runningManager || !messages.isEmpty {
+        let visible = Set(messages.filter(editable).map(\.id))
+        let missing = edits.keys.filter { !visible.contains($0) }.sorted()
+        if available || context.runningManager || !messages.isEmpty || total > 0 || history > 0 || !edits.isEmpty {
             DecisionPanel("Messages to the Manager", "bubble.left.and.bubble.right") {
                 if available {
                     ManagerMessage(context: context, session: manager, question: "")
@@ -3380,6 +3500,22 @@ private struct GuidancePanel: View {
                     context.managerKeyboardHelp
                 } else if context.runningManager && !context.managerAcceptsMessages {
                     Text("This Manager is view only. Give feedback when you review the plan or result.")
+                }
+                if Int64(actions.count) < total {
+                    Text("\(total - Int64(actions.count)) pending messages are outside this view.")
+                    Button(loaded ? "Show more pending messages" : "Load pending messages") {
+                        active.more("active", model: context.model)
+                    }.disabled(active.loading)
+                }
+                if active.failed || completed.failed || active.stale(context.model) || completed.stale(context.model) {
+                    Text("Messages changed or couldn’t load. Refresh this task before deciding.")
+                }
+                ForEach(missing, id: \.self) { id in
+                    if let edit = edits[id] {
+                        Text("This message isn’t in the current list. Check pending messages or copy your edit before discarding it.")
+                        Text(verbatim: edit.text).textSelection(.enabled)
+                        Button("Discard edit") { edits[id] = nil }
+                    }
                 }
                 ForEach(messages, id: \.id) { item in
                     Divider()
@@ -3406,21 +3542,30 @@ private struct GuidancePanel: View {
                         }
                     } else if item["state"] == "written_awaiting_submit" {
                         Text("Message entered. The provider hasn’t confirmed it was sent.")
+                        Button("Open History") { context.model.navigate(.history) }.desktopAction(.navigation)
+                    } else if item["state"].oneOf("delivery_reserved", "submitted") {
+                        Text(item["state"] == "submitted" ? "Submitted. Waiting for acknowledgement." : "Delivery reserved. Wait for confirmation.")
                     } else if editable(item) {
-                        QueuedGuidance(context: context, item: item)
-                            .id([item.id, item["message_revision"].digits, manager.id])
+                        QueuedGuidance(context: context, item: item, pages: active, edit: $edits[item.id])
+                            .id([item.id, manager.id])
                     }
                 }
-            }
+                if Int64(previous.count) < history {
+                    Button("Show completed messages · \(history - Int64(previous.count)) remaining") {
+                        completed.more("completed", model: context.model)
+                    }.disabled(completed.loading)
+                }
+            }.onDisappear { active.reset(); completed.reset() }
+                .task(id: context.key + [context.state["revision"].text]) {
+                    active.reset()
+                    completed.reset()
+                    if context.current && total > Int64(pending.count) { active.more("active", model: context.model) }
+                }
         }
     }
 
     private func editable(_ item: J) -> Bool {
-        context.runningManager && context.attempt["status"] == "running" &&
-            manager["role_generation_id"] == item["role_generation_id"] && item["message_revision"].number != nil &&
-            !item.id.isEmpty && item["state"] == "queued" && item["report_reminder"].isNull &&
-            item["delivery_session_id"].isNull && item["unsubmitted"].flag &&
-            ["awaiting_supported_idle_boundary", "human_guidance_edited"].contains(item["reason"].text)
+        context.runningManager && item.editableGuidance(attempt: context.attempt, manager: manager)
     }
 }
 
@@ -3428,22 +3573,25 @@ private struct GuidancePanel: View {
 private struct QueuedGuidance: View {
     let context: DecisionContext
     let item: J
-    @State private var editing = false
-    @State private var draft = ""
+    @ObservedObject var pages: EvidencePages
+    @Binding var edit: QueuedGuidanceEdit?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            if editing {
-                entry("Edit queued message", $draft, limit: guidanceByteLimit)
+            if let draft = edit {
+                entry("Edit queued message", Binding(get: { edit?.text ?? "" }, set: { edit?.text = $0 }), limit: guidanceByteLimit)
+                if draft.original != item {
+                    Text("The queued message changed. Copy any edits you want to keep, then discard this edit and reopen the message.")
+                }
                 HStack {
                     Button("Save changes") { submit(cancel: false) }
-                        .disabled(draft.trimmed.isEmpty || draft == item["body"].text || draft.utf8.count > guidanceByteLimit)
-                    Button("Discard edit") { editing = false }
+                        .disabled(!context.managerAcceptsMessages || !draft.canSave(over: item))
+                    Button("Discard edit") { edit = nil }
                 }
             } else {
                 HStack {
                     if context.managerAcceptsMessages {
-                        Button("Edit message") { draft = item["body"].text; editing = true }
+                        Button("Edit message") { edit = QueuedGuidanceEdit(original: item, text: item["body"].text) }
                     }
                     Button("Cancel queued message", role: .destructive) { submit(cancel: true) }.desktopAction(.destructive)
                 }
@@ -3452,13 +3600,18 @@ private struct QueuedGuidance: View {
     }
 
     private func submit(cancel: Bool) {
-        var request: J = ["kind": cancel ? "cancel_guidance" : "edit_guidance", "task_id": context.task["id"],
-            "guidance_id": item["id"], "expected_version": context.version, "expected_revision": item["message_revision"]]
-        if !cancel { request["body"] = .string(draft) }
+        let latest = pages.merged(with: context.model.state["guidance"].items, model: context.model)
+            .first { $0.id == item.id }
+        let submitted = edit
+        guard context.current, latest == item, cancel || submitted?.canSave(over: latest) == true, context.runningManager,
+              item.editableGuidance(attempt: context.attempt, manager: context.manager),
+              cancel || context.managerAcceptsMessages else { return context.model.showError(DesktopError.stale.localizedDescription) }
+        let draft = submitted?.text ?? ""
+        let request = item.guidanceRequest(task: context.task, replacement: cancel ? nil : draft)
         let change = cancel ? "" : "\n\nReplacement\n" + draft
         context.submit(cancel ? "Cancel queued message" : "Save changes", request,
             "Queued message \(item.id) · revision \(item["message_revision"].digits)\n\n" + item["body"].text + change) {
-            editing = false
+            if edit == submitted { edit = nil }
         }
     }
 }

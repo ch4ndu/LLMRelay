@@ -67,6 +67,8 @@ I see the agent or team, folder, checks and any full access.
   roles may use credits and which results can be reused. With Astra 6.3
   and Opus 5.6 I can switch between Medium and High for an otherwise
   unchanged role. I can see the effort tested and the effort I selected.
+  I can also select Astra 6.3 Ultra for a TRIP role on a supported Codex
+  installation. This effort needs its own check and stays selected on resume.
 
 I choose which project guidance, files, prior findings and checks apply.
 I can inspect the information sent along with the task. Advice in a document
@@ -145,6 +147,13 @@ Alert me to supported requests when notifications are enabled. Keep unrelated
 eligible work moving within my limits. When I return, **While away** should
 distinguish work completed, work attempted and work that never started.
 Silence is never approval or evidence of success.
+
+**Optional Slack alerts.** I can choose projects and events for a private
+channel in [Slack settings](docs/OPERATIONS.md#slack-alerts).
+Alerts start off. I can send a generic test before enabling them. I choose
+which projects can share names, titles or fixed summaries. Quiet hours
+defer new waits and resolved requests drop out. The Mac checks current
+work before sending. I still answer and approve in AgentPane.
 
 ### Start over safely
 

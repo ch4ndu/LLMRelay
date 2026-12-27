@@ -24,7 +24,7 @@ extension J {
 
     var deliveryLabel: String {
         switch self["state"].text {
-        case "local": return "Local result"
+        case "local": return "No merge recorded"
         case "ready": return "Ready for pull request review"
         case "blocked": return "Pull request unavailable"
         case "pushing": return "Push in progress"

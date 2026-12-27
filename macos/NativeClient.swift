@@ -218,9 +218,118 @@ enum BundledCLI {
     }
 }
 
+@MainActor
+final class EvidencePages: ObservableObject {
+    @Published private(set) var rows = [J]()
+    @Published private(set) var remaining: Int64?
+    @Published private(set) var loading = false
+    @Published private(set) var failed = false
+    private var cursor = J.null
+    private var source = J.null
+    private var origin: DesktopIdentity?
+    private var request: Task<Void, Never>?
+    private var token = UUID()
+
+    func reset() {
+        request?.cancel()
+        token = UUID()
+        loading = false
+        failed = false
+        remaining = nil
+        cursor = .null
+        rows = []
+        source = .null
+        origin = nil
+    }
+
+    func current(_ model: DesktopModel) -> Bool {
+        origin == model.identity && source["revision"] == model.state["revision"]
+            && source["project_id"].text == model.projectID &&
+            (source["kind"] == "verification" || (source["task_id"] == model.task["id"]
+                && source["attempt_id"] == model.task["active_attempt"]["id"]))
+    }
+
+    func stale(_ model: DesktopModel) -> Bool {
+        origin != nil && !current(model)
+    }
+
+    func merged(with initial: [J], model: DesktopModel) -> [J] {
+        guard current(model) else { return initial }
+        return Self.merge(initial, rows)
+    }
+
+    static func merge(_ initial: [J], _ page: [J]) -> [J] {
+        var seen = Set(initial.map(\.id))
+        return initial + page.filter { seen.insert($0.id).inserted }
+    }
+
+    func pageQuery(_ scope: J, snapshot: J) -> J {
+        source = scope
+        if scope["kind"] == "active", remaining == nil {
+            let attempt = scope["attempt_id"]
+            let boundary = snapshot["guidance_counts"][attempt.text]["active_cursor"]
+            if boundary.present {
+                rows = snapshot["guidance"].items.filter { $0["attempt_id"] == attempt && $0.activeGuidance }
+                cursor = boundary
+            }
+        }
+        var query = scope
+        query["cursor"] = cursor
+        return query
+    }
+
+    func append(_ reply: J, for query: J) throws {
+        let request = DesktopRequest(path: "/api/history/evidence", body: query)
+        let loaded = rows + reply["rows"].items
+        guard query.matches(source, "kind", "project_id", "task_id", "attempt_id", "revision"),
+              query["cursor"] == cursor, request.readMatches(reply),
+              let left = reply["remaining"].number, let total = reply["total"].number,
+              total >= left, total - left == Int64(loaded.count),
+              Set(loaded.map(\.id)).count == loaded.count else { throw DesktopError.invalid }
+        rows = loaded
+        cursor = reply["next_cursor"]
+        remaining = left
+    }
+
+    func more(_ kind: String, model: DesktopModel) {
+        if !current(model) || source["kind"].text != kind { reset() }
+        guard !loading, remaining != 0 else { return }
+        origin = model.identity
+        let project = kind == "verification"
+        let scope: J = ["kind": .string(kind), "project_id": .string(model.projectID), "revision": model.state["revision"],
+                        "task_id": project ? .null : model.task["id"], "attempt_id": project ? .null : model.task["active_attempt"]["id"]]
+        let query = pageQuery(scope, snapshot: model.state)
+        let id = UUID()
+        token = id
+        loading = true
+        failed = false
+        request = Task { [weak self] in
+            guard let self else { return }
+            defer { if token == id { loading = false } }
+            do {
+                let reply = try await model.read("/api/history/evidence", body: query)
+                guard token == id, current(model), !Task.isCancelled else { return }
+                try append(reply, for: query)
+            } catch {
+                if token == id && current(model) { failed = true }
+            }
+        }
+    }
+}
+
 struct DesktopIdentity: Codable, Equatable {
     let instanceKey: String
     let incarnation: String
+}
+
+// Only present the local restoration instruction from a confirmed refusal.
+// Keep all journal and retry decisions tied to the operation receipt.
+private func explainMissingExecutable(_ reason: J) throws {
+    let text = reason.text
+    guard text.hasPrefix("Restore the configured executable "),
+          text.utf8.count <= 512, text.rangeOfCharacter(from: .controlCharacters) == nil,
+          !sensitivePermissionText(text) else { return }
+    throw DesktopError.localCheckRefused(text, terminal: true)
 }
 
 enum DesktopError: LocalizedError {
@@ -317,6 +426,9 @@ struct DesktopRequest: Codable, Equatable {
     }
     // Allow the bounded version, account and usage checks to finish in sequence.
     var commandTimeout: TimeInterval {
+        if path == "/api/workspace/cleanup-preview" { return 120 }
+        // Confirmation rechecks the files before removing the reviewed copies.
+        if cleansWorkspace { return 300 }
         if isDelivery { return body?["action"] == "cancel" ? 30 : 1200 }
         if path == "/api/delivery/preview", body?["live"] == true { return 600 }
         // A cold preview also verifies the installed packages and runs local
@@ -369,6 +481,17 @@ struct DesktopRequest: Codable, Equatable {
                 return ["role-preparations", "content", "guidance-reauthorization", "activity"].contains(String(parts[3]))
             }
             return parts.count == 7 && route.hasPrefix("/api/providers/agy/sessions/") && parts.last == "startup"
+        }
+        if path == "/api/history/evidence" {
+            guard body.fields.count == 6, body["project_id"].boundedIdentifier,
+                  body["revision"].present, body.fields["cursor"] != nil,
+                  body["cursor"].isNull || (body["cursor"].present && body["cursor"].text.utf8.count <= 8192)
+            else { return false }
+            if body["kind"] == "verification" {
+                return body.fields["task_id"] == J.null && body.fields["attempt_id"] == J.null
+            }
+            return body["kind"].oneOf("active", "completed") && body["task_id"].boundedIdentifier
+                && body["attempt_id"].boundedIdentifier
         }
         if path == "/api/chat/read" { return body.validChatRead }
         if path == "/api/delivery/repositories" { return body.fields.count == 1 && body["project_id"].deliveryIdentifier }
@@ -575,6 +698,11 @@ struct DesktopRequest: Codable, Equatable {
             case "check_run":
                 guard body.has("attempt_id", "check_id", "expected_candidate_hash"),
                       body["suite_name"].isNull else { throw DesktopError.stale }
+                if body.fields["prior_run_id"] != nil || body.fields["selected_revision"] != nil {
+                    guard body["prior_run_id"].isString, body["prior_run_id"].boundedIdentifier,
+                          (body["selected_revision"].number ?? 0) > 0,
+                          body["expected_candidate_hash"].isDigest else { throw DesktopError.stale }
+                }
             case "switch_role_request":
                 guard body["operation_id"].boundedIdentifier else { throw DesktopError.invalid }
             case "workflow", "trip_setup_dispatch", "runtime_probe_launch", "runtime_probe_resume",
@@ -836,6 +964,9 @@ struct NativeClient: Sendable {
                    || (preflight && (body.fields["outcome_unknown"] == nil || body["outcome_unknown"] == false)))
             else { throw DesktopError.uncertain }
             let terminal = exact && body["terminal_refusal"].flag
+            if request.kind == "check_run", terminal {
+                try explainMissingExecutable(body["error"])
+            }
             if request.localCheck || request.startAction != nil || request.ideaCommand != nil || request.chatCommand, exact {
                 let reason = body["error"].text
                 if reason.utf8.count <= 512, reason.rangeOfCharacter(from: .controlCharacters) == nil,
@@ -859,7 +990,11 @@ struct NativeClient: Sendable {
             let value = request.path == "/api/operation" ? body["result"] : body
             guard body.fields["error"] == nil, !value.isNull, value.isArray || !value.fields.isEmpty,
                   request.readMatches(value) else { throw DesktopError.invalid }
-            if request.path == "/api/state" { try body.validateSnapshot(identity) }
+            if request.path == "/api/state" {
+                let resolved = try body.resolvingVerification()
+                try resolved.validateSnapshot(identity)
+                return resolved
+            }
         } else {
             try request.validateReceipt(body)
         }
@@ -868,6 +1003,77 @@ struct NativeClient: Sendable {
 }
 
 extension J {
+    func resolvingVerification() throws -> J {
+        let projects = Set(self["projects"].items.map(\.id))
+        let paired = fields["runtime_admissions"] != nil
+        var table = [String: J]()
+        if paired {
+            guard case .array(let rows) = self["runtime_admissions"] else { throw DesktopError.invalid }
+            for row in rows {
+                guard projects.contains(row["project_id"].text), row.validVerification, table[row.id] == nil
+                else { throw DesktopError.invalid }
+                table[row.id] = row
+            }
+        }
+        guard case .array(let setups) = self["trip_setups"] else { throw DesktopError.invalid }
+        var used = Set<String>()
+        var unique = Set<String>()
+        let resolved = try setups.map { original -> J in
+            let project = original["project_id"]
+            guard projects.contains(project.text), original["setup_operation_id"].present,
+                  unique.insert(original["setup_operation_id"].text).inserted else { throw DesktopError.invalid }
+            var seen = Set<String>()
+            if !paired {
+                guard original.fields["runtime_admission_ids"] == nil, original.fields["reuse_hints"] == nil,
+                      case .array(let rows) = original["runtime_admissions"], rows.allSatisfy({
+                          $0["project_id"] == project && $0.validVerification && seen.insert($0.id).inserted
+                      }) else { throw DesktopError.invalid }
+                return original
+            }
+            guard original.fields["runtime_admissions"] == nil,
+                  case .array(let ids) = original["runtime_admission_ids"],
+                  case .array(let hints) = original["reuse_hints"] else { throw DesktopError.invalid }
+            var setup = original
+            var rows = try ids.map { key -> J in
+                guard let row = table[key.text], row["project_id"] == project, seen.insert(key.text).inserted,
+                      row["probes"].items.allSatisfy({ $0.fields["carried_to"] == nil })
+                else { throw DesktopError.invalid }
+                used.insert(key.text)
+                return row
+            }
+            for entry in hints {
+                let hint = entry["carried_to"]
+                guard hint["setup_operation_id"] == setup["setup_operation_id"],
+                      hint.has("revision", "configuration_hash", "profile_hash"),
+                      let index = rows.firstIndex(where: { $0.id == entry.id }), rows[index]["task_id"].isNull
+                else { throw DesktopError.invalid }
+                var probes = rows[index]["probes"].items
+                guard let role = probes.firstIndex(where: { $0["role"] == entry["role"] }),
+                      probes[role]["state"] == "published", probes[role]["verified_origin"] == true,
+                      probes[role].fields["carried_to"] == nil else { throw DesktopError.invalid }
+                probes[role]["carried_to"] = hint
+                rows[index]["probes"] = .array(probes)
+            }
+            setup["runtime_admissions"] = .array(rows)
+            return setup
+        }
+        guard used.count == table.count else { throw DesktopError.invalid }
+        var snapshot = self
+        snapshot["trip_setups"] = .array(resolved)
+        return snapshot
+    }
+
+    fileprivate var validVerification: Bool {
+        guard self.has("id", "project_id"), fields["task_id"] != nil,
+              case .array(let probes) = self["probes"] else { return false }
+        var roles = Set<String>()
+        return probes.allSatisfy { $0["role"].present && roles.insert($0["role"].text).inserted }
+    }
+
+    var activeGuidance: Bool {
+        self["state"].oneOf("queued", "delivery_reserved", "written_awaiting_submit", "delivery_unknown", "submitted")
+    }
+
     static let snapshotEntryLimit: Int64 = 8192
     static let snapshotPathLimit = 256
     static let snapshotFileLimit: Int64 = 10 * 1024 * 1024
@@ -978,6 +1184,22 @@ private extension DesktopRequest {
     }
 
     func readMatches(_ value: J) -> Bool {
+        if path == "/api/history/evidence", let body {
+            guard value["scope"].matches(body, "project_id", "task_id", "attempt_id", "revision", "kind"),
+                  value.fields["cursor"] == body.fields["cursor"], value.fields["next_cursor"] != nil,
+                  case .array(let rows) = value["rows"], rows.count <= 40,
+                  let remaining = value["remaining"].number, remaining >= 0, value["total"].nonnegative,
+                  (remaining == 0 ? value["next_cursor"].isNull :
+                       value["next_cursor"].present && value["next_cursor"].text.utf8.count <= 8192 &&
+                       value["next_cursor"] != body["cursor"] && !rows.isEmpty)
+            else { return false }
+            return rows.allSatisfy { row in
+                if body["kind"] == "verification" { return row.validVerification && row["project_id"] == body["project_id"] }
+                return row["attempt_id"] == body["attempt_id"] && row.has("id", "state", "role_generation_id")
+                    && row["message_revision"].number != nil && row["body"].isString
+                    && row.activeGuidance == (body["kind"] == "active")
+            }
+        }
         if path == "/api/workspace/branches", let body { return isRead && value.matchesBranches(body) }
         if path == "/api/workspace/rounds", let body { return isRead && value.matchesRounds(body) }
         if path == "/api/workspace/cleanup-preview", let body { return isRead && value.matchesCleanupPreview(body) }
@@ -1060,7 +1282,14 @@ private extension DesktopRequest {
                     value["paths"].items.allSatisfy { $0.present } && value["truncated"].isBool
             }
             return value["content"].isString && value["content"].text.utf8.count <= 256 * 1024
-        case "/api/diagnostics": return value["events"].isArray
+        case "/api/diagnostics":
+            let backup = value["scheduled_backup"]
+            return value["events"].isArray && (backup.isNull ||
+                ((backup.fields.count == 2 || (backup.fields.count == 4 && backup["retention_warning"].isBool &&
+                    backup["durability_warning"].isBool)) &&
+                 backup["outcome"].oneOf("scheduled", "chat_deferred", "verified",
+                    "retention_incomplete", "publication_durability_unconfirmed", "unpublished", "unknown") &&
+                 (backup["last_success"].isNull || backup["last_success"].present)))
         case "/api/diagnostics/runtime-bindings": return value["bindings"].isArray
         case "/api/operation": break
         default: return true
@@ -1113,6 +1342,13 @@ private extension DesktopRequest {
         if kind == "check_run" && result["state"] == "rejected" {
             guard result.has("reason", "operation_id"), result["operation_id"].text == operationID,
                   result["proven_nondelivery"].flag else { throw DesktopError.uncertain }
+            if body["prior_run_id"].present {
+                guard result.matches(body, "attempt_id", "prior_run_id", "selected_revision"),
+                      result["selected_check_id"] == body["check_id"],
+                      result["candidate_hash"] == body["expected_candidate_hash"],
+                      result["check_id"] != body["prior_run_id"] else { throw DesktopError.uncertain }
+            }
+            try explainMissingExecutable(result["reason"])
             throw DesktopError.refused(terminal: true)
         }
         guard !result.fields.isEmpty,
@@ -1197,7 +1433,11 @@ private extension DesktopRequest {
             return result["operation_id"].matchesIdentifier(request["operation_id"]) && state == "stopping_old"
                 && result["intent_id"].boundedIdentifier
         case "check_run":
-            // The response's check_id identifies the run.
+            if request["prior_run_id"].present {
+                guard result.matches(request, "prior_run_id", "selected_revision"),
+                      result["check_id"].boundedIdentifier, result["check_id"] != request["prior_run_id"]
+                else { return false }
+            }
             return exact && result.matches(request, "attempt_id") && result.has("check_id", "candidate_hash", "selected_check_id")
                 && result["selected_check_id"] == request["check_id"]
                 && result["candidate_hash"] == request["expected_candidate_hash"]
@@ -4636,7 +4876,13 @@ final class DesktopModel: ObservableObject {
 
     func refresh() { refresh(feedback: true) }
 
-    private func refresh(feedback: Bool) {
+    func recheckFolder(_ row: J) {
+        guard page == .chat, !busy, !refreshing, chatTarget == ChatTarget(row),
+              ChatTarget(row).row(in: state) == row, row["folder_unverified"].flag else { return }
+        refresh(feedback: true, folder: row)
+    }
+
+    private func refresh(feedback: Bool, folder: J? = nil) {
         guard let client, !awaitingServicePoll else { return }
         if feedback && !showingRefresh { showingRefresh = true }
         guard !busy, !refreshing else { refreshQueued = true; return }
@@ -4687,6 +4933,13 @@ final class DesktopModel: ObservableObject {
                     await self.loadLocalForms(client.identity.instanceKey, generation: generation)
                 }
                 guard self.generation == generation, !Task.isCancelled, !self.busy else { return }
+                if let folder {
+                    let target = ChatTarget(folder)
+                    guard self.page == .chat, self.chatTarget == target,
+                          target.row(in: self.state) == folder,
+                          target.row(in: snapshot).matches(folder, "version", "folder", "project_id", "state")
+                    else { return }
+                }
                 try self.apply(snapshot, selectInitial: activation == nil)
                 if let activation {
                     let origin = self.binding
@@ -6219,10 +6472,22 @@ final class DesktopModel: ObservableObject {
                   body["feedback"].present, body["feedback"].text.utf8.count <= 4096,
                   body["authorize_extra_review"].isBool else { throw DesktopError.stale }
         }
-        if request.kind == "check_run",
-           let owner = state["tasks"].items.first(where: { $0["active_attempt"]["id"] == body["attempt_id"] }),
-           owner["active_attempt"]["candidate_hash"] != body["expected_candidate_hash"] {
-            throw DesktopError.stale
+        if request.kind == "check_run" {
+            let task = state.row("tasks", taskID)
+            let attempt = task["active_attempt"]
+            guard task["project_id"].text == projectID, attempt["id"] == body["attempt_id"],
+                  attempt["candidate_hash"] == body["expected_candidate_hash"] else { throw DesktopError.stale }
+            if body["prior_run_id"].present {
+                guard attempt["selected_checks_revision"] == body["selected_revision"],
+                      state["trip_task_verification"].items.contains(where: {
+                          $0.matches(body, "attempt_id", "check_id", "selected_revision") &&
+                              $0["candidate_hash"] == attempt["candidate_hash"] &&
+                              $0["latest_run"]["id"] == body["prior_run_id"] &&
+                              $0["authorization"]["authorized"].flag &&
+                              $0["authorization"]["rerun_available"].flag &&
+                              $0["authorization"]["action_state"] == "current_receipt"
+                      }) else { throw DesktopError.stale }
+            }
         }
         let command = request.kind == "workflow" ? body["command"] : body
         if target["kind"] == "recovery_record" && command["kind"] == "resolve_recovery" {
@@ -6273,7 +6538,7 @@ final class DesktopModel: ObservableObject {
                 if saved.request?.cleansWorkspace == true {
                     let owner = snapshot.row("tasks", saved.taskID)
                     let summary = snapshot.cleanupSummary(owner)
-                    inspectionStatus = "Cleanup is unconfirmed. Inspect the original task. Nothing was resent."
+                    inspectionStatus = "Cleanup is unconfirmed. Use Check request status before trying again. Nothing was resent."
                     if saved.identity == client.identity, owner["project_id"].matchesIdentifier(.string(saved.projectID)),
                        !summary.isNull {
                         inspectionStatus = summary.cleanupStatus + "\nThis does not confirm the saved operation. Nothing was resent."

@@ -12,6 +12,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 const HOLD: &str = "Cannot confirm workspace ownership. Keep the task copy and check recovery.";
@@ -107,6 +110,264 @@ const BUSY: &str =
     "Close files and terminals, finish active work and check recovery before cleanup.";
 const CHANGED: &str = "The reviewed task copy changed. Keep it and review cleanup again.";
 const LIMIT: u64 = 32 * 1024 * 1024;
+
+pub(crate) const WAIT: &str =
+    "Waiting for cleanup in this repository. AgentPane will continue automatically.";
+const RETIRING: &str =
+    "Cleanup is still in progress. Check cleanup status, then try again after it finishes.";
+
+#[derive(Default)]
+pub(crate) struct Runtime {
+    repositories: Mutex<Repositories>,
+    jobs: Mutex<BTreeMap<String, &'static str>>,
+    idle: Condvar,
+    worker: Mutex<Option<JoinHandle<Result<()>>>>,
+    last_merged: Mutex<Option<String>>,
+    stopping: AtomicBool,
+    #[cfg(test)]
+    pause: Mutex<
+        Option<(
+            &'static str,
+            std::sync::mpsc::Sender<()>,
+            std::sync::mpsc::Receiver<()>,
+        )>,
+    >,
+}
+
+#[derive(Default)]
+struct Repositories {
+    generation: u64,
+    active: BTreeMap<String, Access>,
+}
+
+struct Access {
+    physical: (u64, u64),
+    removal: bool,
+    owners: usize,
+}
+
+pub(crate) struct RepositoryGuard {
+    runtime: Arc<Runtime>,
+    identity: String,
+}
+
+impl Drop for RepositoryGuard {
+    fn drop(&mut self) {
+        let mut registry = self
+            .runtime
+            .repositories
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(access) = registry.active.get_mut(&self.identity) {
+            access.owners -= 1;
+            if access.owners == 0 {
+                if access.removal {
+                    registry.generation = registry.generation.wrapping_add(1);
+                }
+                registry.active.remove(&self.identity);
+            }
+        }
+    }
+}
+
+fn physical(identity: &str) -> Result<(u64, u64)> {
+    let path = Path::new(identity.strip_prefix("git:").context(HOLD)?);
+    let meta = fs::symlink_metadata(path)?;
+    ensure!(meta.is_dir() && path.canonicalize()? == path, HOLD);
+    Ok((meta.dev(), meta.ino()))
+}
+
+impl Runtime {
+    pub(crate) fn removing(&self, identity: &str) -> Result<bool> {
+        {
+            let registry = self
+                .repositories
+                .lock()
+                .map_err(|_| anyhow::anyhow!(HOLD))?;
+            if let Some(active) = registry.active.get(identity) {
+                return Ok(active.removal);
+            }
+            if !registry.active.values().any(|access| access.removal) {
+                return Ok(false);
+            }
+        }
+        let directory = physical(identity).ok();
+        let registry = self
+            .repositories
+            .lock()
+            .map_err(|_| anyhow::anyhow!(HOLD))?;
+        Ok(registry.active.iter().any(|(key, access)| {
+            access.removal && (key == identity || Some(access.physical) == directory)
+        }))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pause_at(
+        &self,
+        phase: &'static str,
+    ) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+        let (started, ready) = std::sync::mpsc::channel();
+        let (release, resume) = std::sync::mpsc::channel();
+        *self.pause.lock().unwrap() = Some((phase, started, resume));
+        (ready, release)
+    }
+
+    #[cfg(test)]
+    fn checkpoint(&self, phase: &str) {
+        let mut slot = self.pause.lock().unwrap();
+        if slot.as_ref().is_some_and(|(target, _, _)| *target == phase) {
+            let (_, started, resume) = slot.take().unwrap();
+            drop(slot);
+            started.send(()).unwrap();
+            resume.recv_timeout(Duration::from_secs(20)).unwrap();
+        }
+    }
+
+    pub(crate) fn generation(&self) -> Result<u64> {
+        Ok(self
+            .repositories
+            .lock()
+            .map_err(|_| anyhow::anyhow!(HOLD))?
+            .generation)
+    }
+
+    pub(crate) fn prepare(self: &Arc<Self>, identity: &str) -> Result<Option<RepositoryGuard>> {
+        self.acquire(identity, false)
+    }
+
+    fn acquire(self: &Arc<Self>, identity: &str, removal: bool) -> Result<Option<RepositoryGuard>> {
+        self.running()?;
+        let binding = physical(identity)?;
+        let mut registry = self
+            .repositories
+            .lock()
+            .map_err(|_| anyhow::anyhow!(HOLD))?;
+        for (key, access) in &registry.active {
+            if key == identity || access.physical == binding {
+                ensure!(access.physical == binding, CHANGED);
+                if removal || access.removal {
+                    return Ok(None);
+                }
+            }
+        }
+        let access = registry.active.entry(identity.into()).or_insert(Access {
+            physical: binding,
+            removal,
+            owners: 0,
+        });
+        access.owners += 1;
+        if removal {
+            registry.generation = registry.generation.wrapping_add(1);
+        }
+        drop(registry);
+        let guard = RepositoryGuard {
+            runtime: self.clone(),
+            identity: identity.into(),
+        };
+        ensure!(physical(identity)? == binding, CHANGED);
+        Ok(Some(guard))
+    }
+
+    pub(crate) fn stop(&self) {
+        self.stopping.store(true, Ordering::SeqCst);
+    }
+
+    pub(crate) fn running(&self) -> Result<()> {
+        ensure!(
+            !self.stopping.load(Ordering::SeqCst),
+            "Cleanup interrupted. Check cleanup status."
+        );
+        Ok(())
+    }
+
+    fn enter(self: &Arc<Self>, task: &str, phase: &'static str) -> Result<Job> {
+        let mut jobs = self.jobs.lock().map_err(|_| anyhow::anyhow!(HOLD))?;
+        self.running()?;
+        ensure!(!jobs.contains_key(task), RETIRING);
+        jobs.insert(task.into(), phase);
+        Ok(Job {
+            runtime: self.clone(),
+            task: task.into(),
+        })
+    }
+
+    fn reap(&self) -> Result<bool> {
+        let mut worker = self.worker.lock().map_err(|_| anyhow::anyhow!(HOLD))?;
+        if worker.as_ref().is_some_and(|w| !w.is_finished()) {
+            return Ok(false);
+        }
+        if let Some(finished) = worker.take() {
+            if let Err(error) = finished.join().map_err(|_| anyhow::anyhow!(HOLD))? {
+                tracing::warn!(%error, "Check cleanup status before retrying.");
+            }
+        }
+        Ok(true)
+    }
+
+    pub(crate) fn observation(&self) -> Result<Value> {
+        let reaped = self.reap()?;
+        let jobs = self.jobs.lock().map_err(|_| anyhow::anyhow!(HOLD))?;
+        Ok(
+            json!({"jobs":*jobs, "cancel_requested":self.stopping.load(Ordering::SeqCst),
+                  "quiescent": reaped && jobs.is_empty()}),
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn join_scheduled(&self) -> Result<()> {
+        let worker = self
+            .worker
+            .lock()
+            .unwrap()
+            .take()
+            .context("Missing cleanup worker")?;
+        worker.join().expect("cleanup worker panicked")
+    }
+
+    pub(crate) fn finish(&self) -> Result<()> {
+        self.stop();
+        let mut jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        while !jobs.is_empty() {
+            jobs = self.idle.wait(jobs).unwrap_or_else(|e| e.into_inner());
+        }
+        drop(jobs);
+        let worker = self.worker.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(handle) = worker {
+            if let Err(error) = handle.join().map_err(|_| anyhow::anyhow!(HOLD))? {
+                tracing::warn!(%error, "Cleanup interrupted. Check cleanup status.");
+            }
+        }
+        Ok(())
+    }
+}
+
+struct Job {
+    runtime: Arc<Runtime>,
+    task: String,
+}
+
+impl Job {
+    fn phase(&self, phase: &'static str) -> Result<()> {
+        let mut jobs = self
+            .runtime
+            .jobs
+            .lock()
+            .map_err(|_| anyhow::anyhow!(HOLD))?;
+        *jobs.get_mut(&self.task).context(HOLD)? = phase;
+        self.runtime.running()
+    }
+}
+
+impl Drop for Job {
+    fn drop(&mut self) {
+        self.runtime
+            .jobs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.task);
+        self.runtime.idle.notify_all();
+    }
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -243,6 +504,15 @@ impl Plan {
         Ok(storage)
     }
 
+    // The retirement key is stable across retries. Bind the journal's final
+    // write separately to the exact request that completed the removal.
+    fn completion_owner(&self) -> Result<Option<String>> {
+        self.operations
+            .last()
+            .map(|(id, digest, _)| json_hash(&(id, digest)))
+            .transpose()
+    }
+
     fn compact(&mut self) {
         for copy in &mut self.copies {
             copy.unexpected.clear();
@@ -259,6 +529,8 @@ struct Progress {
     next: usize,
     intent: bool,
     complete: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    completed_by: Option<String>,
 }
 
 fn frozen(root: &Path, admin: &Path, check_use: bool) -> Result<Vec<ReviewedEntry>> {
@@ -475,8 +747,11 @@ fn inspect_copy(
     paths: &InstancePaths,
     attempt: &str,
     dependents: &[Value],
+    runtime: &Runtime,
 ) -> Result<CopyPlan> {
+    runtime.running()?;
     let owner = verified_owner(db, paths, attempt)?;
+    runtime.running()?;
     let root = &owner.repo.root;
     let private = setup::exclusions(db, attempt)?;
     for dependent in dependents {
@@ -487,6 +762,7 @@ fn inspect_copy(
         16 * 1024 * 1024,
     )?;
     let mut tracked = BTreeMap::new();
+    runtime.running()?;
     for line in std::str::from_utf8(&tree)?.split_terminator('\0') {
         let (fields, name) = line.split_once('\t').context(CHANGED)?;
         ensure!(
@@ -498,8 +774,10 @@ fn inspect_copy(
         );
     }
     let names: Vec<_> = tracked.keys().copied().collect();
+    runtime.running()?;
     let blobs = super::committed_files_within(root, &owner.head, &names, LIMIT as usize)?
         .context(CHANGED)?;
+    runtime.running()?;
     ensure!(blobs.len() == names.len(), CHANGED);
     let mut expected = BTreeMap::new();
     let mut directories: BTreeSet<&Path> = BTreeSet::new();
@@ -519,7 +797,12 @@ fn inspect_copy(
     }
     let rounds = db.prepare("SELECT freeze_id FROM local_review_rounds WHERE attempt_id=?1 AND snapshot_id IS NOT NULL")?
         .query_map([attempt], |r| r.get::<_,String>(0))?.collect::<rusqlite::Result<BTreeSet<_>>>()?;
-    let entries = frozen(root, &owner.admin, true)?;
+    runtime.running()?;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut entries = ownership::freeze_tree(root, deadline, true)?;
+    runtime.running()?;
+    entries.extend(ownership::freeze_tree(&owner.admin, deadline, true)?);
+    runtime.running()?;
     let baseline = db
         .query_row(
             "SELECT b.entries_json FROM cleanup_baselines b
@@ -738,6 +1021,7 @@ impl CopyPlan {
         ensure!(
             progress.plan == key
                 && progress.next <= self.count
+                && (progress.complete || progress.completed_by.is_none())
                 && (!progress.complete || (!progress.intent && progress.next == self.count)),
             HOLD
         );
@@ -758,11 +1042,6 @@ impl CopyPlan {
                     .root
                     .file_name()
                     .is_some_and(|n| n == self.attempt.as_str())
-                && self
-                    .entries
-                    .iter()
-                    .all(|e| e.entry.path.starts_with(&self.root)
-                        || e.entry.path.starts_with(&self.admin))
                 && db.query_row(
                     "SELECT EXISTS(SELECT 1 FROM task_branch_owners o JOIN workspaces w
                 ON o.workspace_id=w.id AND w.attempt_id=o.attempt_id
@@ -791,7 +1070,10 @@ impl CopyPlan {
         let (repo, _) = reservation::project(db, task)?;
         self.verify_recorded_owner(db, paths, task, &repo.identity)?;
         ensure!(
-            self.admin.parent() == Some(repo.common_directory.join("worktrees").as_path()),
+            self.admin.parent() == Some(repo.common_directory.join("worktrees").as_path())
+                && self.entries.iter().all(|e| {
+                    e.entry.path.starts_with(&self.root) || e.entry.path.starts_with(&self.admin)
+                }),
             HOLD
         );
         for root in [&self.root, &self.admin] {
@@ -804,7 +1086,8 @@ impl CopyPlan {
         Ok(())
     }
 
-    fn remaining(&self, mut progress: Progress) -> Result<Progress> {
+    fn remaining(&self, mut progress: Progress, runtime: &Runtime) -> Result<Progress> {
+        runtime.running()?;
         ensure!(
             self.entries.len() == self.count
                 && json_hash(&(&self.entries, &self.unexpected))? == self.inventory,
@@ -830,14 +1113,22 @@ impl CopyPlan {
                     HOLD
                 );
                 current.extend(ownership::freeze_tree(root, deadline, true)?);
+                runtime.running()?;
             }
         }
         ensure!(current == self.entries[progress.next..], CHANGED);
         Ok(progress)
     }
 
-    fn remove(&self, paths: &InstancePaths, key: &str, reviewed: &Progress) -> Result<()> {
-        let mut progress = self.remaining(self.progress(paths, key)?)?;
+    fn remove(
+        &self,
+        paths: &InstancePaths,
+        key: &str,
+        reviewed: &Progress,
+        completed_by: Option<String>,
+        runtime: &Runtime,
+    ) -> Result<()> {
+        let mut progress = self.remaining(self.progress(paths, key)?, runtime)?;
         ensure!(&progress == reviewed, CHANGED);
         if progress.complete {
             return Ok(());
@@ -845,11 +1136,13 @@ impl CopyPlan {
         let file = self.record(paths)?;
         let deadline = Instant::now() + Duration::from_secs(120);
         while let Some(item) = self.entries.get(progress.next) {
+            runtime.running()?;
             progress.intent = true;
             save(&file, &progress)?;
             if item.entry.path.starts_with(&self.admin) {
                 ensure!(absent(&self.root)?, HOLD);
             }
+            runtime.running()?;
             item.unlink(deadline)?;
             #[cfg(test)]
             if item.entry.path == self.root && branch::INTERRUPT_AFTER.get() == "workspace-root" {
@@ -859,21 +1152,122 @@ impl CopyPlan {
             progress.next += 1;
             progress.intent = false;
             save(&file, &progress)?;
+            runtime.running()?;
         }
         ensure!(absent(&self.root)? && absent(&self.admin)?, HOLD);
         progress.complete = true;
+        progress.completed_by = completed_by;
         save(&file, &progress)
     }
 }
 
-fn scope(db: &Connection, paths: &InstancePaths, task: &str, version: i64) -> Result<Plan> {
+// Read the publication journal on the independent reader. Publication writes
+// replace files atomically. Check the directory generation, the exact task
+// receipts and each corresponding file again under the publication guard.
+#[derive(PartialEq)]
+struct Publication {
+    directory: Option<(u64, u64, i64, i64)>,
+    receipts: String,
+    binding: (String, bool),
+}
+
+impl Publication {
+    fn directory(paths: &InstancePaths) -> Result<Option<(u64, u64, i64, i64)>> {
+        let path = paths.root.join("pull-requests");
+        if absent(&path)? {
+            return Ok(None);
+        }
+        let m = fs::symlink_metadata(&path)?;
+        ensure!(m.is_dir() && path.canonicalize()? == path, HOLD);
+        Ok(Some((m.dev(), m.ino(), m.ctime(), m.ctime_nsec())))
+    }
+
+    fn receipts(db: &Connection, paths: &InstancePaths, task: &str) -> Result<String> {
+        let mut query = db.prepare(
+            "SELECT operation_id,request_hash,result_json
+            FROM operation_receipts WHERE actor_key=?1 AND operation_kind='pull_request_v5'
+            ORDER BY operation_id",
+        )?;
+        let mut rows = query.query([task])?;
+        let mut digest = Sha256::new();
+        while let Some(row) = rows.next()? {
+            let id: String = row.get(0)?;
+            let request: String = row.get(1)?;
+            let result: String = row.get(2)?;
+            ensure!(
+                Path::new(&id).file_name().and_then(|s| s.to_str()) == Some(id.as_str()),
+                HOLD
+            );
+            let file = paths.root.join("pull-requests").join(&id);
+            digest.update(json_hash(&(&id, request, result, stamp(&file)?))?);
+        }
+        Ok(format!("{:x}", digest.finalize()))
+    }
+
+    fn read(db: &Connection, paths: &InstancePaths, task: &str) -> Result<Self> {
+        let directory = Self::directory(paths)?;
+        let receipts = Self::receipts(db, paths, task)?;
+        let binding = delivery::reconcile::cleanup_binding(db, paths, task)?;
+        ensure!(
+            directory == Self::directory(paths)? && receipts == Self::receipts(db, paths, task)?,
+            CHANGED
+        );
+        Ok(Self {
+            directory,
+            receipts,
+            binding,
+        })
+    }
+
+    fn confirm(&self, db: &Connection, paths: &InstancePaths, task: &str) -> Result<()> {
+        Application::require_mobile_settled(db, Some(task))?;
+        ensure!(
+            self.directory == Self::directory(paths)?
+                && self.receipts == Self::receipts(db, paths, task)?,
+            CHANGED
+        );
+        if self.binding.1 {
+            let snapshot: String = db.query_row(
+                "SELECT a.accepted_snapshot_id FROM attempts a
+                JOIN task_branch_owners o ON o.attempt_id=a.id AND o.state='owned'
+                WHERE a.task_id=?1",
+                [task],
+                |r| r.get(0),
+            )?;
+            ensure!(delivery::dependencies::recorded(db, &snapshot)?, CHANGED);
+        }
+        Ok(())
+    }
+}
+
+fn dependent_rows(db: &Connection, task: &str) -> Result<Vec<Value>> {
+    let dependents = db
+        .prepare(
+            "SELECT t.id,t.title FROM task_dependencies d JOIN tasks t ON t.id=d.task_id
+        WHERE d.depends_on_task_id=?1 ORDER BY t.id",
+        )?
+        .query_map([task], |r| {
+            Ok(json!({"task_id":r.get::<_,String>(0)?,"title":r.get::<_,String>(1)?}))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(dependents)
+}
+
+fn scope(
+    db: &Connection,
+    paths: &InstancePaths,
+    task: &str,
+    version: i64,
+    repo: &super::RepositoryInfo,
+    publication: &Publication,
+) -> Result<Plan> {
     ensure!(
         reservation::ordinary(db, task)? && !crate::workflow::start::restore_held(db)?,
         HOLD
     );
     let ended: bool = db.query_row("SELECT t.lifecycle='cancelled' FROM tasks t
         JOIN projects p ON p.id=t.project_id
-        WHERE t.id=?1 AND t.version=?2 AND (
+        WHERE t.id=?1 AND t.version=?2 AND t.archived_at IS NULL AND (
           (t.lifecycle='cancelled' AND EXISTS(SELECT 1 FROM task_ends WHERE task_id=t.id
             AND phase='ended' AND version=t.version))
           OR (t.lifecycle='done' AND EXISTS(SELECT 1 FROM attempts a JOIN snapshots s ON s.id=a.accepted_snapshot_id
@@ -900,7 +1294,8 @@ fn scope(db: &Connection, paths: &InstancePaths, task: &str, version: i64) -> Re
         AND NOT EXISTS(SELECT 1 FROM delivery_holds WHERE repository_identity=p.repository_identity OR repository_identity IS NULL)
         AND NOT EXISTS(SELECT 1 FROM workspace_cleanup WHERE task_id=t.id AND remaining_count=0)",
         params![task,version], |r| r.get(0)).context(BUSY)?;
-    let (delivery, merged) = delivery::reconcile::cleanup_binding(db, paths, task)?;
+    publication.confirm(db, paths, task)?;
+    let (delivery, merged) = publication.binding.clone();
     ensure!(!(ended && merged), HOLD);
     let disposition = if ended {
         "ended"
@@ -919,16 +1314,17 @@ fn scope(db: &Connection, paths: &InstancePaths, task: &str, version: i64) -> Re
         claim,
         crate::workflow::end::cleanup_evidence(db, task).context(BUSY)?,
     ))?;
-    let dependents = db
-        .prepare(
-            "SELECT t.id,t.title FROM task_dependencies d JOIN tasks t ON t.id=d.task_id
-        WHERE d.depends_on_task_id=?1 ORDER BY t.id",
-        )?
-        .query_map([task], |r| {
-            Ok(json!({"task_id":r.get::<_,String>(0)?,"title":r.get::<_,String>(1)?}))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    let project = super::checkout_identity(&reservation::project(db, task)?.0)?;
+    let dependents = dependent_rows(db, task)?;
+    ensure!(
+        db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM tasks t JOIN projects p ON p.id=t.project_id
+         WHERE t.id=?1 AND p.repository_identity=?2 AND p.repository_path=?3)",
+            params![task, repo.identity, repo.root.to_str()],
+            |row| row.get::<_, bool>(0)
+        )?,
+        CHANGED
+    );
+    let project = super::checkout_identity(repo)?;
     Ok(Plan {
         task: task.into(),
         instance: instance(paths)?,
@@ -951,21 +1347,27 @@ struct Review {
     storage: String,
 }
 
-fn prepare(db: &Connection, paths: &InstancePaths, q: &Query) -> Result<Review> {
-    let mut plan = scope(db, paths, &q.task_id, q.expected_version)?;
+fn prepare(
+    db: &Connection,
+    paths: &InstancePaths,
+    mut plan: Plan,
+    runtime: &Runtime,
+) -> Result<Review> {
+    let task = plan.task.clone();
     let attempts = db
         .prepare(
             "SELECT w.attempt_id FROM workspaces w JOIN attempts a ON a.id=w.attempt_id
         WHERE a.task_id=?1 AND a.setup_operation_id IS NULL ORDER BY w.rowid",
         )?
-        .query_map([&q.task_id], |r| r.get::<_, String>(0))?
+        .query_map([&task], |r| r.get::<_, String>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     ensure!(!attempts.is_empty() && attempts.len() <= 256, HOLD);
-    let previous = saved(paths, &q.task_id)?;
+    let previous = saved(paths, &task)?;
     let retry = previous.is_some();
     if let Some(old) = previous {
         ensure!(
             old.task == plan.task
+                && old.instance == plan.instance
                 && old.project == plan.project
                 && old.disposition == plan.disposition
                 && old.version == plan.version
@@ -978,8 +1380,13 @@ fn prepare(db: &Connection, paths: &InstancePaths, q: &Query) -> Result<Review> 
         plan = old;
     } else {
         for attempt in attempts {
-            plan.copies
-                .push(inspect_copy(db, paths, &attempt, &plan.dependents)?);
+            plan.copies.push(inspect_copy(
+                db,
+                paths,
+                &attempt,
+                &plan.dependents,
+                runtime,
+            )?);
         }
     }
     let id = plan.key()?;
@@ -987,24 +1394,32 @@ fn prepare(db: &Connection, paths: &InstancePaths, q: &Query) -> Result<Review> 
         .query_row(
             "SELECT intent FROM workspace_cleanup
         WHERE task_id=?1 AND intent IS NOT NULL",
-            [&q.task_id],
+            [&task],
             |r| r.get(0),
         )
         .optional()?;
     ensure!(stored.as_ref().is_none_or(|key| retry && key == &id), HOLD);
     let mut positions = Vec::new();
+    let compact = plan.copies.iter().any(|c| c.entries.len() != c.count);
+    if compact {
+        ensure!(retry && stored.as_ref() == Some(&id), HOLD);
+        verify_complete(db, paths, &plan, &id)?;
+    }
     for copy in &plan.copies {
+        runtime.running()?;
         crate::operations::require_schedule_member_effects_quiescent_in(db, &copy.attempt)?;
         copy.verify_binding(db, paths, &plan.task)?;
         ensure!(retry || absent(&copy.record(paths)?)?, HOLD);
         let progress = copy.progress(paths, &id)?;
-        positions.push(if retry {
-            copy.remaining(progress)?
+        positions.push(if retry && !compact {
+            copy.remaining(progress, runtime)?
         } else {
             progress
         });
     }
+    runtime.running()?;
     let storage = plan.check_branch(db)?;
+    runtime.running()?;
     let action = if retry {
         "retry"
     } else if plan.disposition == "discarded" {
@@ -1053,11 +1468,14 @@ impl Review {
         let mut total = 0_u64;
         let mut workspaces = Vec::new();
         for (copy, progress) in self.plan.copies.iter().zip(&self.positions) {
-            let bytes = copy.entries[progress.next..]
-                .iter()
-                .try_fold(0_u64, |sum, e| {
-                    sum.checked_add(e.entry.bytes).context(CHANGED)
-                })?;
+            let remaining = if progress.complete {
+                &[][..]
+            } else {
+                copy.entries.get(progress.next..).context(CHANGED)?
+            };
+            let bytes = remaining.iter().try_fold(0_u64, |sum, e| {
+                sum.checked_add(e.entry.bytes).context(CHANGED)
+            })?;
             total = total.checked_add(bytes).context(CHANGED)?;
             workspaces.push(json!({"attempt_id":copy.attempt,"path":copy.root,"bytes":bytes,
                 "state":if progress.complete {"workspace_cleaned"} else {"workspace_retained"},
@@ -1071,8 +1489,14 @@ impl Review {
         if self.plan.disposition == "discarded" {
             lost.push("Discard this accepted result. Dependent tasks remain blocked.".into());
         }
+        let reason = if self.positions.iter().all(|position| position.complete) {
+            lost.clear();
+            "All copies are already removed. Retry to verify and finish recording cleanup."
+        } else {
+            "Review every listed copy and any additional files before removal."
+        };
         let body = json!({"task_id":self.plan.task,"version":self.plan.version,"review_key":self.key,
-            "state":"workspace_retained","reason":"Review every listed copy and any additional files before removal.",
+            "state":"workspace_retained","reason":reason,
             "actions":[self.action],"bytes":total,"workspaces":workspaces,"dependents":self.plan.dependents,
             "kept":["Original folder, local branch and commits, reports, checks, decisions, pull request history and any pushed work."],
             "lost":lost});
@@ -1084,35 +1508,152 @@ impl Review {
     }
 }
 
+fn inspect(
+    app: &Application,
+    q: &Query,
+    repo: &super::RepositoryInfo,
+    job: &Job,
+    inspection: Option<(&Path, &Value)>,
+) -> Result<Review> {
+    let reader = app.store.independent_reader()?;
+    let db = reader.lock()?;
+    let tx = db.unchecked_transaction()?;
+    let publication = Publication::read(&tx, &app.paths, &q.task_id)?;
+    let plan = scope(
+        &tx,
+        &app.paths,
+        &q.task_id,
+        q.expected_version,
+        repo,
+        &publication,
+    )?;
+    if let Some((file, record)) = inspection {
+        ensure!(record["disposition"] == plan.disposition, CHANGED);
+        if !absent(file)? {
+            let previous: Value = serde_json::from_slice(&delivery::regular(file, 16384)?)?;
+            ensure!(
+                previous["task"] == record["task"]
+                    && previous["instance"] == record["instance"]
+                    && previous["repository"] == record["repository"],
+                CHANGED
+            );
+        }
+        save(file, record)?;
+    }
+    #[cfg(test)]
+    job.runtime.checkpoint(if inspection.is_some() {
+        "inspecting"
+    } else {
+        "preview"
+    });
+    job.runtime.running()?;
+    let review = prepare(&tx, &app.paths, plan, &job.runtime)?;
+    tx.commit()?;
+    Ok(review)
+}
+
+fn revalidate(
+    db: &Connection,
+    paths: &InstancePaths,
+    repo: &super::RepositoryInfo,
+    review: &Review,
+    complete: bool,
+    publication: &Publication,
+) -> Result<()> {
+    let plan = &review.plan;
+    let current = scope(db, paths, &plan.task, plan.version, repo, publication)?;
+    ensure!(
+        current.instance == plan.instance
+            && current.project == plan.project
+            && current.actors == plan.actors
+            && current.disposition == plan.disposition
+            && current.dependents == plan.dependents
+            && current.delivery == plan.delivery,
+        CHANGED
+    );
+    let branch = &plan.copies.last().context(HOLD)?.branch;
+    ensure!(
+        branch::ref_storage(&repo.common_directory, branch)?.1 == review.storage,
+        CHANGED
+    );
+    let key = plan.key()?;
+    let stored: Option<String> = db
+        .query_row(
+            "SELECT intent FROM workspace_cleanup WHERE task_id=?1 AND intent IS NOT NULL",
+            [&plan.task],
+            |row| row.get(0),
+        )
+        .optional()?;
+    ensure!(
+        stored.as_ref().is_none_or(|s| s == &key)
+            && (!complete || stored.is_some())
+            && (review.action == "retry" || complete || stored.is_none()),
+        CHANGED
+    );
+    let attempts = db
+        .prepare(
+            "SELECT w.attempt_id FROM workspaces w JOIN attempts a ON a.id=w.attempt_id
+         WHERE a.task_id=?1 AND a.setup_operation_id IS NULL ORDER BY w.rowid",
+        )?
+        .query_map([&plan.task], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    ensure!(
+        attempts.iter().eq(plan.copies.iter().map(|c| &c.attempt)),
+        CHANGED
+    );
+    for (copy, position) in plan.copies.iter().zip(&review.positions) {
+        crate::operations::require_schedule_member_effects_quiescent_in(db, &copy.attempt)?;
+        copy.verify_recorded_owner(db, paths, &plan.task, &repo.identity)?;
+        let mut progress = copy.progress(paths, &key)?;
+        if complete {
+            ensure!(
+                progress.complete && absent(&copy.root)? && absent(&copy.admin)?,
+                CHANGED
+            );
+        } else {
+            if progress.intent {
+                let next = copy.entries.get(progress.next).context(HOLD)?;
+                next.check_parent()?;
+                if absent(&next.entry.path)? {
+                    progress.next += 1;
+                }
+                progress.intent = false;
+            }
+            ensure!(&progress == position, CHANGED);
+        }
+    }
+    Ok(())
+}
+
 pub fn preview(app: &Application, q: Query) -> Result<Value> {
     ensure!(
         q.expected_version > 0 && !q.task_id.trim().is_empty() && q.task_id.len() <= 256,
         HOLD
     );
-    locked(app, |db| {
-        let tx = db.transaction()?;
-        ensure!(
-            tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM tasks WHERE id=?1 AND version=?2)",
-                params![q.task_id, q.expected_version],
-                |r| r.get::<_, bool>(0)
-            )?,
-            CHANGED
-        );
-        match prepare(&tx, &app.paths, &q).and_then(|review| review.view()) {
-            Ok(view) => Ok(view),
-            Err(error) => {
-                let reason = error
-                    .downcast_ref::<&'static str>()
-                    .copied()
-                    .unwrap_or(BUSY);
-                Ok(
-                    json!({"task_id":q.task_id,"version":q.expected_version,"review_key":null,
-                    "state":"cleanup_held","reason":reason,"actions":[],"bytes":null,
-                    "workspaces":[],"kept":["Keep the task copies until verification succeeds."],
-                    "lost":[],"dependents":[]}),
-                )
-            }
+    let job = app.store.cleanup.enter(&q.task_id, "preview")?;
+    let result = (|| -> Result<Value> {
+        let reader = app.store.independent_reader()?;
+        let db = reader.lock()?;
+        let (repo, _) = reservation::project(&db, &q.task_id)?;
+        let review = inspect(app, &q, &repo, &job, None)?;
+        let view = review.view()?;
+        let tx = db.unchecked_transaction()?;
+        let publication = Publication::read(&tx, &app.paths, &q.task_id)?;
+        revalidate(&tx, &app.paths, &repo, &review, false, &publication)?;
+        job.runtime.running()?;
+        Ok(view)
+    })();
+    Ok(match result {
+        Ok(view) => view,
+        Err(error) => {
+            let reason = error
+                .downcast_ref::<&'static str>()
+                .copied()
+                .unwrap_or(BUSY);
+            json!({"task_id":q.task_id,"version":q.expected_version,"review_key":null,
+                "state":"cleanup_held","reason":reason,"actions":[],"bytes":null,
+                "workspaces":[],"kept":["Keep the task copies until verification succeeds."],
+                "lost":[],"dependents":[]})
         }
     })
 }
@@ -1209,56 +1750,401 @@ fn receipt(
     Ok(result)
 }
 
-fn apply(
-    db: &Connection,
-    paths: &InstancePaths,
-    mut review: Review,
-    operation: Option<(&str, &str)>,
-) -> Result<&'static str> {
-    let plan = &mut review.plan;
-    let repo = reservation::project(db, &plan.task)?.0;
-    let _write = crate::snapshot::comparison::delivery::repository_lock(&repo.common_directory)?;
-    let key = plan.key()?;
-    directory(paths, true)?;
-    let path = intent_path(paths, &plan.task)?;
-    if review.action == "retry" {
-        ensure!(
-            saved(paths, &plan.task)?.context(HOLD)?.key()? == key,
-            CHANGED
-        );
-    } else {
-        ensure!(absent(&path)?, CHANGED);
-    }
-    if let Some((id, hash)) = operation {
-        ensure!(
-            !plan.operations.iter().any(|(prior, _, _)| prior == id),
-            CHANGED
-        );
-        plan.operations.push((id.into(), hash.into(), false));
-    }
-    save(&path, plan)?;
-    ensure!(saved(paths, &plan.task)?.context(HOLD)?.key()? == key, HOLD);
-    status(db, &plan.task, "cleanup_held", BUSY, Some(&key))?;
-    ensure!(plan.check_branch(db)? == review.storage, CHANGED);
-    for (index, (copy, progress)) in plan.copies.iter().zip(&review.positions).enumerate() {
-        copy.verify_binding(db, paths, &plan.task)?;
-        if copy.remove(paths, &key, progress).is_err() {
-            db.execute(
-                "UPDATE workspace_cleanup SET remaining_count=?2 WHERE task_id=?1",
-                params![plan.task, plan.copies.len() - index],
-            )?;
-            return Ok("cleanup_held");
-        }
-    }
-    verify_complete(db, paths, plan, &key)?;
-    if let Some((_, _, complete)) = plan.operations.last_mut() {
-        *complete = true;
-    }
-    plan.compact();
-    save(&intent_path(paths, &plan.task)?, plan)?;
-    finish(db, plan, &key)
+struct Request<'a> {
+    id: &'a str,
+    digest: &'a str,
+    action: &'a str,
+    review_key: &'a str,
 }
 
+fn prior(db: &Connection, request: Option<&Request<'_>>) -> Result<Option<OperationResult>> {
+    let Some(request) = request else {
+        return Ok(None);
+    };
+    Store::operation_receipt_in(
+        db,
+        request.id,
+        "human_control",
+        "human_command",
+        request.digest,
+    )?
+    .map(serde_json::from_value)
+    .transpose()
+    .map_err(Into::into)
+}
+
+fn hold(
+    app: &Application,
+    q: &Query,
+    request: Option<&Request<'_>>,
+) -> Result<Option<OperationResult>> {
+    // A final commit may still need reconciliation. Do not turn its exact
+    // operation into a conflicting held receipt if a transient gate fails.
+    if let Some(req) = request {
+        if let Some(plan) = saved(&app.paths, &q.task_id)? {
+            if plan
+                .operations
+                .iter()
+                .any(|(id, _, done)| id == req.id && *done)
+            {
+                return Err(crate::trip::outcome_unknown(anyhow::anyhow!(BUSY)));
+            }
+        }
+    }
+    let mut db = app.store.admission_connection()?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if let Some(result) = prior(&tx, request)? {
+        return Ok(Some(result));
+    }
+    let version: i64 =
+        tx.query_row("SELECT version FROM tasks WHERE id=?1", [&q.task_id], |r| {
+            r.get(0)
+        })?;
+    let result = if let Some(req) = request {
+        Some(receipt(
+            &tx,
+            req.id,
+            req.digest,
+            &q.task_id,
+            version,
+            "cleanup_held",
+            false,
+        )?)
+    } else {
+        let existing: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM workspace_cleanup WHERE task_id=?1)",
+            [&q.task_id],
+            |r| r.get(0),
+        )?;
+        // A published plan can outlive a rolled-back writer. Suppress
+        // repeated automatic inspection without replacing that evidence.
+        // allow_version_change still checks the plan until reconciliation.
+        if !existing
+            && tx.query_row(
+                "SELECT lifecycle='done' FROM tasks WHERE id=?1",
+                [&q.task_id],
+                |row| row.get::<_, bool>(0),
+            )?
+        {
+            status(
+                &tx,
+                &q.task_id,
+                "workspace_retained",
+                "Review changes or resolve active work before removing task copies.",
+                None,
+            )?;
+        }
+        None
+    };
+    tx.commit()?;
+    Ok(result)
+}
+
+fn stamp(path: &Path) -> Result<(u64, u64, u64, i64, i64)> {
+    let m = fs::symlink_metadata(path)?;
+    ensure!(
+        m.is_file()
+            && m.nlink() == 1
+            && path.canonicalize()? == path
+            && m.uid() == unsafe { libc::geteuid() }
+            && m.mode() & 0o077 == 0,
+        HOLD
+    );
+    Ok((m.dev(), m.ino(), m.len(), m.ctime(), m.ctime_nsec()))
+}
+
+fn require_retirement(db: &Connection, plan: &Plan, key: &str) -> Result<()> {
+    ensure!(
+        db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM workspace_cleanup c JOIN tasks t ON t.id=c.task_id
+             WHERE c.task_id=?1 AND c.intent=?2 AND c.state='cleanup_held' AND t.version=?3)",
+            params![plan.task, key, plan.version],
+            |row| row.get::<_, bool>(0),
+        )? && dependent_rows(db, &plan.task)? == plan.dependents,
+        CHANGED
+    );
+    Ok(())
+}
+
+fn remove_reviewed(app: &Application, review: &Review, key: &str, job: &Job) -> Result<()> {
+    job.phase("removing")?;
+    #[cfg(test)]
+    job.runtime.checkpoint("removing");
+    let reader = app.store.independent_reader()?;
+    let db = reader.lock()?;
+    let plan = &review.plan;
+    let paths = &app.paths;
+    ensure!(
+        saved(paths, &plan.task)?.context(HOLD)?.key()? == key,
+        CHANGED
+    );
+    require_retirement(&db, plan, key)?;
+    // A change in a later copy must stop us before touching the first one.
+    for (copy, position) in plan.copies.iter().zip(&review.positions) {
+        job.runtime.running()?;
+        copy.verify_binding(&db, paths, &plan.task)?;
+        ensure!(
+            &copy.remaining(copy.progress(paths, key)?, &job.runtime)? == position,
+            CHANGED
+        );
+    }
+    ensure!(plan.check_branch(&db)? == review.storage, CHANGED);
+    for (copy, progress) in plan.copies.iter().zip(&review.positions) {
+        job.runtime.running()?;
+        copy.verify_binding(&db, paths, &plan.task)?;
+        ensure!(plan.check_branch(&db)? == review.storage, CHANGED);
+        require_retirement(&db, plan, key)?;
+        copy.remove(paths, key, progress, plan.completion_owner()?, &job.runtime)?;
+    }
+    job.runtime.running()?;
+    verify_complete(&db, paths, plan, key)?;
+    ensure!(
+        delivery::reconcile::cleanup_history(&db, paths, &plan.task)?
+            == (plan.delivery.clone(), plan.disposition == "merged"),
+        CHANGED
+    );
+    job.runtime.running()
+}
+
+fn run_cleanup(
+    app: &Application,
+    q: &Query,
+    request: Option<&Request<'_>>,
+    job: Job,
+) -> Result<Option<OperationResult>> {
+    let paths = &app.paths;
+    let task = &q.task_id;
+    let dir = directory(paths, true)?;
+    let path = intent_path(paths, task)?;
+    let inspection = path.with_extension("inspection");
+    if request.is_none() && !absent(&inspection)? {
+        // A prior inspection or retirement is never automatic retry authority.
+        return hold(app, q, None);
+    }
+    let staged = path.with_extension("prepared");
+    let reader = app.store.independent_reader()?;
+    let (repo, publication) = match (|| -> Result<_> {
+        let db = reader.lock()?;
+        let (repo, _) = reservation::project(&db, task)?;
+        Ok((repo, Publication::read(&db, paths, task)?))
+    })() {
+        Ok(pair) => pair,
+        Err(_) => return hold(app, q, request),
+    };
+    let initial = locked(app, |db| {
+        let tx = db.transaction()?;
+        if let Some(result) = prior(&tx, request)? {
+            return Ok(Err(result));
+        }
+        let plan = scope(&tx, paths, task, q.expected_version, &repo, &publication)?;
+        Ok(Ok(plan))
+    });
+    let initial = match initial {
+        Ok(Ok(plan)) => plan,
+        Ok(Err(result)) => return Ok(Some(result)),
+        Err(error)
+            if error.is::<rusqlite::Error>()
+                && !matches!(
+                    error.downcast_ref::<rusqlite::Error>(),
+                    Some(rusqlite::Error::QueryReturnedNoRows)
+                ) =>
+        {
+            return Err(error)
+        }
+        Err(_) => return hold(app, q, request),
+    };
+    // A previous inspection is never deletion authority. Only the live task owner
+    // can replace it, and every replacement needs a new complete inspection.
+    let expires = chrono::Utc::now() + chrono::Duration::minutes(30);
+    let record = json!({"instance":initial.instance, "repository":repo.identity,
+        "project":initial.project, "task":task, "version":q.expected_version,
+        "disposition":initial.disposition, "owner":uuid::Uuid::new_v4().to_string(),
+        "operation":request.map(|r| r.id), "request":request.map(|r| r.digest),
+        "review":request.map(|r| r.review_key), "expires":expires});
+    let inspected = inspect(app, q, &repo, &job, Some((&inspection, &record)));
+    // An exact replay after the last unlink may only settle. It cannot
+    // authorize another removal, even if the original reply was lost.
+    if let (Ok(review), Some(req)) = (&inspected, request) {
+        if let Some((_, digest, finished)) = review
+            .plan
+            .operations
+            .iter()
+            .find(|(id, _, _)| id == req.id)
+        {
+            ensure!(digest == req.digest, CHANGED);
+            if *finished {
+                let before = stamp(&path)?;
+                ensure!(
+                    delivery::regular(&path, LIMIT)? == serde_json::to_vec(&review.plan)?,
+                    CHANGED
+                );
+                let _owner = job.runtime.acquire(&repo.identity, true)?.context(BUSY)?;
+                return settle(app, review, &repo, &job, request, before);
+            }
+            return hold(app, q, request);
+        }
+    }
+    let mut review = match inspected {
+        Ok(review)
+            if review.view().is_ok()
+                && match request {
+                    Some(req) => req.review_key == review.key && req.action == review.action,
+                    None => {
+                        review.plan.disposition == "merged"
+                            && review.action == "delete"
+                            && review.plan.copies.iter().all(|c| c.unexpected.is_empty())
+                    }
+                } =>
+        {
+            review
+        }
+        _ => return hold(app, q, request),
+    };
+    job.runtime.running()?;
+    let key = review.plan.key()?;
+    let old = if review.action == "retry" {
+        let before = stamp(&path)?;
+        let previous = saved(paths, task)?.context(HOLD)?;
+        ensure!(
+            previous.key()? == key && previous.operations == review.plan.operations,
+            CHANGED
+        );
+        Some(before)
+    } else {
+        ensure!(absent(&path)?, CHANGED);
+        None
+    };
+    if let Some(req) = request {
+        ensure!(
+            !review.plan.operations.iter().any(|(id, _, _)| id == req.id),
+            CHANGED
+        );
+        review
+            .plan
+            .operations
+            .push((req.id.into(), req.digest.into(), false));
+    }
+    save(&staged, &review.plan)?;
+    let prepared = stamp(&staged)?;
+    ensure!(
+        delivery::regular(&staged, LIMIT)? == serde_json::to_vec(&review.plan)?,
+        HOLD
+    );
+    let Some(_owner) = job.runtime.acquire(&repo.identity, true)? else {
+        return hold(app, q, request);
+    };
+    job.phase("retiring")?;
+    let mut published = false;
+    let publication = Publication::read(&*reader.lock()?, paths, task)?;
+    let retirement = locked(app, |db| {
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let write = crate::snapshot::comparison::delivery::repository_lock(&repo.common_directory)?;
+        ensure!(prior(&tx, request)?.is_none(), CHANGED);
+        revalidate(&tx, paths, &repo, &review, false, &publication)?;
+        ensure!(
+            chrono::Utc::now() <= expires
+                && serde_json::from_slice::<Value>(&delivery::regular(&inspection, 16384)?)?
+                    == record
+                && stamp(&staged)? == prepared,
+            CHANGED
+        );
+        if let Some(before) = old {
+            ensure!(stamp(&path)? == before, CHANGED);
+        } else {
+            ensure!(absent(&path)?, CHANGED);
+        }
+        job.runtime.running()?;
+        fs::rename(&staged, &path)?;
+        published = true;
+        fs::File::open(&dir)?.sync_all()?;
+        status(&tx, task, "cleanup_held", BUSY, Some(&key))?;
+        tx.commit()?;
+        Ok(write)
+    });
+    let write = match retirement {
+        Ok(write) => write,
+        Err(error) if published => return Err(crate::trip::outcome_unknown(error)),
+        Err(_) => return hold(app, q, request),
+    };
+    let removed = if review.positions.iter().all(|p| p.complete) {
+        verify_complete(&*reader.lock()?, paths, &review.plan, &key)
+    } else {
+        remove_reviewed(app, &review, &key, &job)
+    };
+    drop(write);
+    if let Err(error) = removed {
+        tracing::warn!(%error, "Cleanup stopped. Review the remaining copies.");
+        return hold(app, q, request);
+    }
+    job.phase("settling")?;
+    #[cfg(test)]
+    job.runtime.checkpoint("settling");
+    #[cfg(test)]
+    if branch::INTERRUPT_AFTER.get() == "cleanup-before-plan-rewrite" {
+        branch::INTERRUPT_AFTER.set("");
+        return Err(crate::trip::outcome_unknown(anyhow::anyhow!(BUSY)));
+    }
+    if request.is_some() {
+        review.plan.operations.last_mut().context(HOLD)?.2 = true;
+    }
+    review.plan.compact();
+    save(&path, &review.plan)?;
+    settle(app, &review, &repo, &job, request, stamp(&path)?)
+}
+
+fn settle(
+    app: &Application,
+    review: &Review,
+    repo: &super::RepositoryInfo,
+    job: &Job,
+    request: Option<&Request<'_>>,
+    completed: (u64, u64, u64, i64, i64),
+) -> Result<Option<OperationResult>> {
+    let paths = &app.paths;
+    let plan = &review.plan;
+    let key = plan.key()?;
+    let path = intent_path(paths, &plan.task)?;
+    let reader = app.store.independent_reader()?;
+    let publication = {
+        let db = reader.lock()?;
+        verify_complete(&db, paths, plan, &key)?;
+        Publication::read(&db, paths, &plan.task)?
+    };
+    #[cfg(test)]
+    let _contended = if branch::INTERRUPT_AFTER.get() == "cleanup-final-gate" {
+        branch::INTERRUPT_AFTER.set("");
+        Some(
+            app.intake_lock
+                .try_lock()
+                .map_err(|_| anyhow::anyhow!(BUSY))?,
+        )
+    } else {
+        None
+    };
+    locked(app, |db| {
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        revalidate(&tx, paths, repo, review, true, &publication)?;
+        ensure!(stamp(&path)? == completed, CHANGED);
+        job.runtime.running()?;
+        let state = finish(&tx, plan, &key)?;
+        let mut result = None;
+        for (id, digest, finished) in &plan.operations {
+            let (version, outcome) = if *finished {
+                (plan.version.checked_add(1).context(HOLD)?, state)
+            } else {
+                (plan.version, "cleanup_held")
+            };
+            let saved = receipt(&tx, id, digest, &plan.task, version, outcome, false)?;
+            if request.is_some_and(|req| req.id == id && req.digest == digest) {
+                result = Some(saved);
+            }
+        }
+        ensure!(request.is_none() || result.is_some(), CHANGED);
+        tx.commit()?;
+        Ok(result)
+    })
+    .map_err(crate::trip::outcome_unknown)
+}
 pub(crate) fn execute(app: &Application, command: &HumanCommand) -> Result<OperationResult> {
     let HumanCommand::CleanupWorkspace {
         operation_id,
@@ -1271,94 +2157,79 @@ pub(crate) fn execute(app: &Application, command: &HumanCommand) -> Result<Opera
         anyhow::bail!(HOLD)
     };
     ensure!(valid_command(&serde_json::to_value(command)?), CHANGED);
-    let request = json_hash(command)?;
-    if let Some(prior) =
-        app.store
-            .operation_receipt(operation_id, "human_control", "human_command", &request)?
-    {
-        return Ok(serde_json::from_value(prior)?);
+    let digest = json_hash(command)?;
+    let request = Request {
+        id: operation_id,
+        digest: &digest,
+        action,
+        review_key,
+    };
+    if let Some(receipt) = prior(&*app.store.lock()?, Some(&request))? {
+        return Ok(receipt);
     }
-    locked(app, |db| {
-        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if let Some(prior) = Store::operation_receipt_in(
-            &tx,
-            operation_id,
-            "human_control",
-            "human_command",
-            &request,
-        )? {
-            return Ok(serde_json::from_value(prior)?);
-        }
-        let q = Query {
-            task_id: task_id.clone(),
-            expected_version: *expected_version,
-        };
-        let current = prepare(&tx, &app.paths, &q);
-        let state = match current {
-            Ok(review)
-                if review.key == *review_key
-                    && review.action == action.as_str()
-                    && review.view().is_ok() =>
-            {
-                apply(&tx, &app.paths, review, Some((operation_id, &request)))
-                    .map_err(crate::trip::outcome_unknown)?
-            }
-            _ => "cleanup_held",
-        };
-        let version = tx.query_row("SELECT version FROM tasks WHERE id=?1", [task_id], |r| {
-            r.get(0)
-        })?;
-        let result = receipt(&tx, operation_id, &request, task_id, version, state, false)
-            .map_err(crate::trip::outcome_unknown)?;
-        tx.commit()
-            .map_err(|e| crate::trip::outcome_unknown(e.into()))?;
-        Ok(result)
-    })
+    let job = app.store.cleanup.enter(task_id, "inspecting")?;
+    let q = Query {
+        task_id: task_id.clone(),
+        expected_version: *expected_version,
+    };
+    run_cleanup(app, &q, Some(&request), job)?.context(HOLD)
 }
 
-pub(crate) fn automatic(app: &Application) -> Result<()> {
-    let next = app
+fn next_merged(app: &Application) -> Result<Option<Query>> {
+    let cursor = app
         .store
-        .lock()?
-        .query_row(
-            "SELECT t.id,t.version FROM tasks t
+        .cleanup
+        .last_merged
+        .lock()
+        .map_err(|_| anyhow::anyhow!(HOLD))?
+        .clone();
+    let next = app.store.lock()?.query_row(
+        "SELECT t.id,t.version FROM tasks t
         JOIN operation_receipts r ON r.actor_key=t.id AND r.operation_kind='pull_request_v5'
-        WHERE t.lifecycle='done' AND json_extract(r.result_json,'$.state')='merged'
+        WHERE t.lifecycle='done' AND t.archived_at IS NULL AND json_extract(r.result_json,'$.state')='merged'
         AND NOT EXISTS(SELECT 1 FROM workspace_cleanup WHERE task_id=t.id)
         AND EXISTS(SELECT 1 FROM task_branch_owners WHERE task_id=t.id AND state='owned')
-        ORDER BY t.id LIMIT 1",
-            [],
-            |r| {
-                Ok(Query {
-                    task_id: r.get(0)?,
-                    expected_version: r.get(1)?,
-                })
-            },
-        )
-        .optional()?;
-    let Some(q) = next else { return Ok(()) };
-    locked(app, |db| {
-        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        match prepare(&tx, &app.paths, &q) {
-            Ok(review)
-                if review.plan.disposition == "merged"
-                    && review.action == "delete"
-                    && review.plan.copies.iter().all(|c| c.unexpected.is_empty())
-                    && review.view().is_ok() =>
-            {
-                apply(&tx, &app.paths, review, None)?;
-            }
-            _ => status(
-                &tx,
-                &q.task_id,
-                "workspace_retained",
-                "Review changes or resolve active work before removing task copies.",
-                None,
-            )?,
-        }
-        tx.commit()?;
-        Ok(())
-    })
+        ORDER BY CASE WHEN t.id>?1 THEN 0 ELSE 1 END, t.id LIMIT 1",
+        [cursor], |r| Ok(Query { task_id: r.get(0)?, expected_version: r.get(1)? }),
+    ).optional()?;
+    if let Some(q) = &next {
+        *app.store
+            .cleanup
+            .last_merged
+            .lock()
+            .map_err(|_| anyhow::anyhow!(HOLD))? = Some(q.task_id.clone());
+    }
+    Ok(next)
+}
+
+#[cfg(test)]
+pub(crate) fn automatic(app: &Application) -> Result<()> {
+    if let Some(q) = next_merged(app)? {
+        let job = app.store.cleanup.enter(&q.task_id, "inspecting")?;
+        run_cleanup(app, &q, None, job)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn schedule(app: &Application) -> Result<()> {
+    let runtime = &app.store.cleanup;
+    if !runtime.reap()? || app.is_draining() {
+        return Ok(());
+    }
+    let Some(q) = next_merged(app)? else {
+        return Ok(());
+    };
+    let mut worker = runtime.worker.lock().map_err(|_| anyhow::anyhow!(HOLD))?;
+    if worker.is_none() {
+        let job = runtime.enter(&q.task_id, "inspecting")?;
+        let app = app.clone();
+        *worker = Some(
+            std::thread::Builder::new()
+                .name("workspace-cleanup".into())
+                .spawn(move || run_cleanup(&app, &q, None, job).map(|_| ()))?,
+        );
+    }
+    Ok(())
 }
 
 pub(super) fn paths_for(db: &Connection) -> Result<InstancePaths> {
@@ -1380,6 +2251,26 @@ pub(crate) fn require_live(db: &Connection, task: &str) -> Result<()> {
         absent(&intent_path(&paths_for(db)?, task)?)?,
         "This task has a cleanup record. Check its retained history."
     );
+    Ok(())
+}
+
+pub(crate) fn allow_version_change(db: &Connection, task: &str) -> Result<()> {
+    let retired: Option<bool> = db
+        .query_row(
+            "SELECT remaining_count=0 AND state IN ('workspace_cleaned','result_discarded')
+         FROM workspace_cleanup WHERE task_id=?1 AND intent IS NOT NULL",
+            [task],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if let Some(terminal) = retired {
+        ensure!(terminal, RETIRING);
+    } else if db
+        .path()
+        .is_some_and(|p| Path::new(p).ends_with("state/agentpane.sqlite3"))
+    {
+        ensure!(absent(&intent_path(&paths_for(db)?, task)?)?, RETIRING);
+    }
     Ok(())
 }
 
@@ -1478,17 +2369,65 @@ fn reconcile(db: &Connection, paths: &InstancePaths, task: &str) -> Result<()> {
             )?);
         }
     }
+    if retired_repository.is_none() {
+        // Even completed journals need the original evidence before any receipts.
+        ensure!(dependent_rows(db, task)? == plan.dependents, HOLD);
+    }
     let mut complete = true;
+    let mut last_owner = None;
     for copy in &plan.copies {
         if let Some(repository) = &retired_repository {
             copy.verify_recorded_owner(db, paths, task, repository)?;
         } else {
             copy.verify_binding(db, paths, task)?;
         }
-        complete &= copy.progress(paths, &key)?.complete;
+        let progress = copy.progress(paths, &key)?;
+        complete &= progress.complete;
+        last_owner = progress.completed_by;
+    }
+    if complete && retired_repository.is_none() {
+        // Do all journal and Git reads before the first receipt or task write.
+        verify_complete(db, paths, &plan, &key)?;
+        let (delivery, merged) = delivery::reconcile::cleanup_history(db, paths, task)?;
+        ensure!(
+            plan.delivery == delivery && merged == (plan.disposition == "merged"),
+            HOLD
+        );
+    }
+    // A crash can leave the final journal durable before the compact plan.
+    // An older held receipt remains immutable. Without exact attribution a
+    // manual operation needs a fresh reviewed retry, even with no files left.
+    let mut settle = complete;
+    let mut recovered = None;
+    if complete {
+        match plan.operations.last() {
+            None => ensure!(plan.disposition == "merged", HOLD),
+            Some((id, digest, false)) => {
+                let prior =
+                    Store::operation_receipt_in(db, id, "human_control", "human_command", digest)?;
+                if last_owner == plan.completion_owner()?
+                    && (prior.is_none()
+                        || (retired_repository.is_some()
+                            && prior
+                                .as_ref()
+                                .is_some_and(|row| row["state"] == final_state)))
+                {
+                    recovered = Some(id);
+                } else {
+                    settle = false;
+                }
+            }
+            Some((_, _, true)) => {}
+        }
     }
     for (operation, request, finished) in &plan.operations {
-        let (state, version) = if *finished {
+        // An interrupted retry can follow an earlier plan rewrite whose
+        // database commit was lost. Defer that result until finish can commit.
+        if *finished && !settle && retired_repository.is_none() {
+            ensure!(complete, HOLD);
+            continue;
+        }
+        let (state, version) = if *finished || recovered == Some(operation) {
             ensure!(complete, HOLD);
             (final_state, plan.version.checked_add(1).context(HOLD)?)
         } else {
@@ -1508,22 +2447,20 @@ fn reconcile(db: &Connection, paths: &InstancePaths, task: &str) -> Result<()> {
         ensure!(complete, HOLD);
         return Ok(());
     }
-    if !complete {
+    if !settle {
         status(
             db,
             task,
             "cleanup_held",
-            "Review the remaining task copies before retrying interrupted cleanup.",
+            if complete {
+                "The copies are gone. Review cleanup again to confirm the result."
+            } else {
+                "Review the remaining task copies before retrying interrupted cleanup."
+            },
             Some(&key),
         )?;
         return Ok(());
     }
-    verify_complete(db, paths, &plan, &key)?;
-    let (delivery, merged) = delivery::reconcile::cleanup_history(db, paths, task)?;
-    ensure!(
-        plan.delivery == delivery && merged == (plan.disposition == "merged"),
-        HOLD
-    );
     finish(db, &plan, &key)?;
     Ok(())
 }
@@ -1536,9 +2473,40 @@ pub(crate) fn startup(store: &Store, paths: &InstancePaths) -> Result<()> {
     let tasks = db.prepare("SELECT DISTINCT task_id FROM task_branch_owners UNION SELECT task_id FROM workspace_cleanup")?
         .query_map([], |r| r.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
     for task in tasks {
-        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        reconcile(&tx, paths, &task)?;
-        tx.commit()?;
+        let tx = db.transaction()?;
+        if let Err(error) = reconcile(&tx, paths, &task) {
+            tx.rollback()?;
+            if error
+                .downcast_ref::<rusqlite::Error>()
+                .is_some_and(|cause| !matches!(cause, rusqlite::Error::QueryReturnedNoRows))
+            {
+                return Err(error);
+            }
+            let Some(plan) = saved(paths, &task)? else {
+                return Err(error);
+            };
+            let key = plan.key()?;
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let previous: Option<(String, Option<String>)> = tx
+                .query_row(
+                    "SELECT state,intent FROM workspace_cleanup WHERE task_id=?1",
+                    [&task],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            if previous.as_ref().is_some_and(|(state, _)| {
+                matches!(state.as_str(), "workspace_cleaned" | "result_discarded")
+            }) {
+                return Err(error);
+            }
+            let retained = previous.and_then(|(_, intent)| intent).unwrap_or(key);
+            status(&tx, &task, "cleanup_held",
+                "Cleanup could not confirm the saved task or its files. Keep the copies and check recovery.",
+                Some(&retained))?;
+            tx.commit()?;
+        } else {
+            tx.commit()?;
+        }
     }
     Ok(())
 }

@@ -132,6 +132,227 @@ fn mobile_is_off_and_unavailable_to_generic_desktop_dispatch() -> Result<()> {
     Ok(())
 }
 
+fn setup_discovery(app: &Application) -> Result<()> {
+    app.store.lock()?.execute_batch(
+        "INSERT INTO projects(id,display_name,repository_path,repository_identity,base_revision,
+            internal_purpose,queue_paused,created_at,updated_at)
+         VALUES('fixture','Private setup','/fixture','internal-repo','base','trip_setup_fixture',1,'now','now');
+         INSERT INTO tasks(id,project_id,title,lifecycle,attention,created_at,updated_at)
+         VALUES('validation','fixture','Private work','validation','paused','now','now');
+         INSERT INTO attempts(id,task_id,context_id,phase,base_revision,configuration_revision,status,
+             setup_operation_id,legacy_migration_required,created_at,updated_at)
+         VALUES('discovery','validation','context','planning','base',1,'held','setup',0,'now','now');
+         INSERT INTO trip_setup_operations(id,project_id,fixture_project_id,validation_task_id,
+             discovery_attempt_id,state,target_inventory_json,proposal_json,created_at,updated_at)
+         VALUES('setup','project','fixture','validation','discovery','discovery','{}','{}','now','now');
+         INSERT INTO trip_project_state(project_id,readiness,reason,detected_installation,setup_operation_id,updated_at)
+         VALUES('project','setup_in_progress','test','compatible','setup','now');
+         INSERT INTO trip_setup_permits(id,setup_operation_id,attempt_id,fixture_project_id,
+             fixture_repository_identity,role,profile_hash,settings_revision,purpose,approved_action,state,created_at)
+         VALUES('permit','setup','discovery','fixture','internal-repo','manager','profile',1,
+             'setup_discovery','bounded_inventory_and_contained_read','issued','now');
+         INSERT INTO role_generations(id,attempt_id,role,provider,generation,config_revision,status,
+             authority_generation,created_at,updated_at)
+         VALUES('discoverer','discovery','manager','codex',1,1,'running','owner','now','now');
+         INSERT INTO sessions(id,role_generation_id,provider,status,launch_config_json,executable_version,
+             transcript_epoch,setup_permit_id,launch_state,created_at,updated_at)
+         VALUES('discovery-session','discoverer','codex','running','{}','test','epoch','permit','started','now','now');",
+    )?;
+    Ok(())
+}
+
+fn work_access_probe(app: &Application) -> Result<()> {
+    app.store.lock()?.execute_batch(
+        "UPDATE trip_setup_operations SET state='activated' WHERE id='setup';
+         INSERT INTO trip_config_revisions(id,project_id,revision,state,config_json,adapters_json,
+             preflight_json,verification_json,source_hash,overlay_hash,configuration_hash,created_at)
+         VALUES('config','project',1,'active','{}','{}','{}','{}','source','overlay','hash','now');
+         UPDATE trip_project_state SET active_config_revision_id='config',readiness='ready' WHERE project_id='project';
+         INSERT INTO attempts(id,task_id,context_id,phase,base_revision,configuration_revision,status,
+             setup_operation_id,legacy_migration_required,created_at,updated_at)
+         VALUES('probe','validation','work-access','implementation','base',1,'held','setup',0,'now','now');
+         INSERT INTO trip_setup_permits(id,setup_operation_id,attempt_id,fixture_project_id,
+             fixture_repository_identity,role,profile_hash,settings_revision,purpose,approved_action,nonce,state,created_at)
+         VALUES('runtime','setup','probe','fixture','internal-repo','implementer','profile',1,
+             'runtime_probe','ordinary_runtime_capability','bound','issued','now');
+         INSERT INTO role_generations(id,attempt_id,role,provider,generation,config_revision,status,
+             authority_generation,created_at,updated_at)
+         VALUES('validator','probe','implementer','codex',1,1,'running','validator','now','now');
+         INSERT INTO sessions(id,role_generation_id,provider,status,launch_config_json,executable_version,
+             transcript_epoch,setup_permit_id,launch_state,created_at,updated_at)
+         VALUES('probe-session','validator','codex','running','{}','test','epoch','runtime','started','now','now');
+         INSERT INTO trip_runtime_admissions(id,project_id,task_id,scope_hash,state,fresh_call_count,created_at,updated_at)
+         VALUES('access','project','task','scope','running',1,'now','now');
+         INSERT INTO trip_runtime_probes(admission_id,role,settings_revision,launch_config_json,profile_json,
+             profile_hash,project_config_revision_id,project_configuration_hash,adapter_name,adapter_hash,
+             capability_key,capability_identity_json,fixture_project_id,fixture_repository_identity,
+             fixture_root,attempt_id,nonce,state,session_id,created_at,updated_at)
+         VALUES('access','implementer',1,'{}','{}','profile','config','hash','adapter','hash',
+             'policy','{}','fixture','internal-repo','/fixture','probe','bound','running','probe-session','now','now');",
+    )?;
+    Ok(())
+}
+
+fn setup_permission(app: &Application, session: &str, operation: &str) -> Result<()> {
+    // Synthetic hook data only. Use the same command classifier as the Mac.
+    let tool = "exec_command";
+    let executable = "/fixture/agentpane";
+    let command = match operation {
+        "context" => json!([executable, "role", "context"]),
+        "report" => json!([executable, "role", "report", "--json", "{}"]),
+        "git status" => json!(operation),
+        _ => unreachable!(),
+    };
+    let input = json!({"command":command,"cwd":"/fixture"});
+    let db = app.store.lock()?;
+    db.execute("DELETE FROM permission_requests WHERE id='private'", [])?;
+    assert_eq!(db.execute(
+        "INSERT INTO permission_requests(id,hook_invocation_nonce,connection_nonce,provider,project_id,
+            task_id,attempt_id,session_id,role_generation_id,role,service_boot_id,native_session_id,cwd,
+            policy_fingerprint,tool_name,input_json,input_digest,created_at,deadline_at,state,updated_at)
+         SELECT 'private','private-hook','private-connection',s.provider,'fixture','validation',g.attempt_id,
+            s.id,g.id,g.role,?2,'native','/fixture','policy',?3,?4,?5,'2026-01-01T00:00:00Z',
+            '9999-01-01T00:00:00Z','pending','2026-01-01T00:00:00Z'
+         FROM sessions s JOIN role_generations g ON g.id=s.role_generation_id WHERE s.id=?1",
+        params![session, app.service_boot_id(), tool, input.to_string(), crate::store::json_hash(&input)?],
+    )?, 1);
+    let (mac, rules) = crate::permissions::state_rows(&db)?;
+    let prompt = mac.iter().find(|p| p.id == "private").unwrap();
+    assert!(prompt.actionable);
+    assert_eq!(prompt.session_id, session);
+    assert_eq!(prompt.tool_name, tool);
+    assert_eq!(prompt.input, input);
+    if operation == "git status" {
+        assert_eq!(
+            actions::command("codex", tool, &prompt.input, "/fixture").as_deref(),
+            Some(operation)
+        );
+    } else {
+        assert!(crate::permissions::is_direct_role_command(
+            crate::domain::Provider::Codex,
+            tool,
+            &prompt.input,
+            std::path::Path::new(executable),
+            operation,
+        ));
+    }
+    assert!(rules.is_empty());
+    Ok(())
+}
+
+#[test]
+fn setup_projects_only_current_owner_status_and_keeps_permissions_on_mac() -> Result<()> {
+    let (root, app, ..) = server_test_application();
+    let device = scope();
+    let page = || {
+        summary::queue(
+            &app,
+            &device,
+            summary::Queue {
+                offset: 0,
+                limit: 1,
+                needs_only: true,
+            },
+        )
+    };
+    setup_discovery(&app)?;
+    app.store
+        .lock()?
+        .execute("UPDATE tasks SET archived_at='now' WHERE id='task'", [])?;
+    assert_eq!(
+        summary::queue(
+            &app,
+            &device,
+            summary::Queue {
+                offset: 0,
+                limit: 1,
+                needs_only: false,
+            }
+        )?["total"],
+        0
+    );
+    let mut unshared = scope();
+    unshared.config.projects = vec!["fixture".into()];
+    for session in ["discovery-session", "probe-session"] {
+        if session == "probe-session" {
+            work_access_probe(&app)?;
+        }
+        assert_eq!(page()?["projects"][0]["setup"], "checking");
+        for operation in ["context", "report", "git status"] {
+            setup_permission(&app, session, operation)?;
+            let value = page()?;
+            assert_eq!(value["projects"][0]["project"], "project");
+            assert_eq!(value["projects"][0]["setup"], "mac");
+            assert_eq!(value["needsCount"], 0);
+            assert_eq!(value["tasks"], json!([]));
+            for private in [
+                operation,
+                "exec_command",
+                "fixture",
+                "validation",
+                "private",
+                session,
+            ] {
+                assert!(!value.to_string().contains(private));
+            }
+            let hidden = summary::queue(
+                &app,
+                &unshared,
+                summary::Queue {
+                    offset: 0,
+                    limit: 1,
+                    needs_only: false,
+                },
+            )?;
+            assert_eq!(hidden["projects"], json!([]));
+            assert_eq!(hidden["tasks"], json!([]));
+        }
+        let revoked = scope();
+        let read = || {
+            summary::queue(
+                &app,
+                &revoked,
+                summary::Queue {
+                    offset: 0,
+                    limit: 1,
+                    needs_only: false,
+                },
+            )
+        };
+        assert_eq!(read()?["projects"][0]["setup"], "mac");
+        *revoked.active.write().unwrap() = false;
+        assert_eq!(failure(read().unwrap_err()), Failure::Revoked);
+        if session == "discovery-session" {
+            app.store
+                .lock()?
+                .execute("UPDATE trip_setup_operations SET state='activated'", [])?;
+            assert!(page()?["projects"][0].get("setup").is_none());
+        }
+    }
+    // Leave the original probe and its Mac wait active. A more recent
+    // admission for the same owner, task and role must supersede both.
+    app.store.lock()?.execute_batch(
+        "INSERT INTO trip_runtime_admissions(id,project_id,task_id,scope_hash,state,fresh_call_count,created_at,updated_at)
+         VALUES('next','project','task','new','authorized',1,'now','now');
+         INSERT INTO trip_runtime_probes(admission_id,role,settings_revision,launch_config_json,profile_json,
+             profile_hash,project_config_revision_id,project_configuration_hash,adapter_name,adapter_hash,
+             capability_key,capability_identity_json,fixture_project_id,fixture_repository_identity,
+             fixture_root,nonce,state,created_at,updated_at)
+         VALUES('next','implementer',2,'{}','{}','new','config','hash','adapter','hash',
+             'policy','{}','fixture','internal-repo','/fixture','next','authorized','now','now');",
+    )?;
+    assert_eq!(page()?["projects"][0]["setup"], "checking");
+    app.store.lock()?.execute_batch(
+        "UPDATE trip_runtime_probes SET state='published' WHERE admission_id='next';
+         UPDATE trip_runtime_admissions SET state='ready' WHERE id='next';",
+    )?;
+    assert!(page()?["projects"][0].get("setup").is_none());
+    *device.active.write().unwrap() = false;
+    assert_eq!(failure(page().unwrap_err()), Failure::Revoked);
+    std::fs::remove_dir_all(root)?;
+    Ok(())
+}
+
 #[test]
 fn queue_filters_before_counts_paging_and_waits() -> Result<()> {
     let (root, app, manager, _) = server_test_application();
@@ -498,6 +719,677 @@ fn interactive_codex_requires_watch_even_for_a_running_manager() -> Result<()> {
     Ok(())
 }
 
+// Model a resumed provider after the real interrupt/exit transaction. Keep
+// the native thread and generation, rotate the process, epoch and credential.
+fn resumed_phone_manager(
+    app: &Application,
+    previous: &AttachmentBinding,
+    context: &crate::domain::RoleContext,
+) -> Result<(AttachmentBinding, crate::domain::RoleContext)> {
+    let mut manager = previous.clone();
+    manager.transcript_epoch = Uuid::new_v4().to_string();
+    manager.process.pid += 100;
+    manager.process.process_group_id += 100;
+    manager.process.native_start_marker = "resumed-fixture".into();
+    let resumed = crate::domain::RoleContext {
+        credential_id: Uuid::new_v4().to_string(),
+        transcript_epoch: manager.transcript_epoch.clone(),
+        ..context.clone()
+    };
+    let mut db = app.store.lock()?;
+    let tx = db.transaction()?;
+    tx.execute(
+        "UPDATE role_credentials SET revoked_at=COALESCE(revoked_at,'now')
+        WHERE role_generation_id=?1",
+        [&manager.role_generation_id],
+    )?;
+    tx.execute(
+        "INSERT INTO role_credentials(id,role_generation_id,token_hash,permissions_json,created_at)
+        VALUES(?1,?2,?1,?3,'now')",
+        params![
+            resumed.credential_id,
+            manager.role_generation_id,
+            json!(resumed.permissions).to_string()
+        ],
+    )?;
+    assert_eq!(
+        tx.execute(
+            "UPDATE sessions SET status='running',launch_state='started',resume_count=1,
+        capability_key='fixture',transcript_epoch=?1,process_identity_json=?2,exit_json=NULL,
+        readiness_state='unknown' WHERE id=?3 AND status='exited' AND transcript_epoch=?4",
+            params![
+                manager.transcript_epoch,
+                serde_json::to_string(&manager.process)?,
+                manager.session_id,
+                previous.transcript_epoch
+            ]
+        )?,
+        1
+    );
+    tx.execute(
+        "INSERT INTO resume_invocations(id,session_id,resume_ordinal,transcript_epoch,
+        launch_config_json,capability_key,capability_identity_json,state,process_identity_json,
+        prior_transcript_epoch,hook_event_boundary_rowid,created_at,updated_at)
+        SELECT 'resume',id,1,transcript_epoch,launch_config_json,capability_key,'{}','running',
+          process_identity_json,?2,(SELECT MAX(rowid) FROM hook_events WHERE session_id=?1),
+          '2026-01-03T00:00:00Z','2026-01-03T00:00:00Z' FROM sessions WHERE id=?1",
+        params![manager.session_id, previous.transcript_epoch],
+    )?;
+    tx.execute(
+        "UPDATE role_generations SET status='running' WHERE id=?1",
+        [&manager.role_generation_id],
+    )?;
+    tx.commit()?;
+    Ok((manager, resumed))
+}
+
+#[test]
+fn structured_phone_answer_needs_the_original_turn_and_explicit_ack() -> Result<()> {
+    use crate::domain::{HookEnvelope, Provider, RoleContext, RoleKind, RolePeerProvenance};
+    use crate::provider_compatibility::{AuthorityBinding, BundleSet};
+    use crate::providers::codex::{
+        structured_writer::{MANAGER_TERMINAL, MODEL, TRIP_TRANSPORT, ULTRA_VERSION},
+        CATALOG_BRIDGE_VERSION,
+    };
+    use futures_util::FutureExt;
+    enum Event {
+        Immediate,
+        Keyboard,
+        Unavailable,
+        Permission,
+        Switch,
+        Revoked,
+        Interrupted,
+        Exited,
+        ListenerLost,
+        ClaimedThenInterrupted,
+        ClaimedThenRevoked,
+        SwitchingInterrupt,
+        MismatchedReceipt,
+    }
+    for (effort, event) in [
+        ("medium", Event::Immediate),
+        ("high", Event::Immediate),
+        ("ultra", Event::Immediate),
+        ("high", Event::Keyboard),
+        ("high", Event::Switch),
+        ("high", Event::Revoked),
+        ("high", Event::Interrupted),
+        ("high", Event::Unavailable),
+        ("high", Event::Permission),
+        ("high", Event::Exited),
+        ("high", Event::ListenerLost),
+        ("high", Event::ClaimedThenInterrupted),
+        ("high", Event::ClaimedThenRevoked),
+        ("high", Event::SwitchingInterrupt),
+        ("high", Event::MismatchedReceipt),
+    ] {
+        let (root, app, manager, other) = server_test_application();
+        effective(&app, &manager)?;
+        let device = app.mobile.pair_fixture(&app)?;
+        let snapshot = || live(&manager);
+        let thread = Uuid::new_v4().to_string();
+        let version = if effort == "ultra" {
+            ULTRA_VERSION
+        } else {
+            CATALOG_BRIDGE_VERSION
+        };
+        let cwd = root
+            .join("artifacts/worktrees")
+            .join(Uuid::new_v4().to_string());
+        std::fs::create_dir_all(&cwd)?;
+        let mut launch = json!({
+            "argv":[crate::providers::CODEX_TRIP_BRIDGE],"executable_version":version,
+            "provider":"codex","role":"manager","model":MODEL,"effort":effort,"cwd":cwd,
+            "security_policy":{"transport":TRIP_TRANSPORT,"instance_root":root,
+                "denied_read_floor":{"additional_denied_roots":[]}}
+        });
+        if effort == "ultra" {
+            let catalog = crate::catalog::Catalog::for_tests(
+                Provider::Codex,
+                version,
+                CATALOG_BRIDGE_VERSION,
+                "trip:manager",
+            );
+            let mapping = BundleSet::embedded().with_catalog(catalog).resolve(
+                Provider::Codex,
+                version,
+                RoleKind::Manager,
+            )?;
+            launch["compatibility"] = json!(AuthorityBinding::from(&mapping));
+        }
+        let context = RoleContext {
+            project_id: "project".into(),
+            task_id: "task".into(),
+            attempt_id: "attempt".into(),
+            role_generation_id: manager.role_generation_id.clone(),
+            session_id: manager.session_id.clone(),
+            credential_id: manager.role_generation_id.clone(),
+            transcript_epoch: manager.transcript_epoch.clone(),
+            configuration_revision: 1,
+            role: RoleKind::Manager,
+            provider: Provider::Codex,
+            lane_id: "default".into(),
+            permissions: crate::store::role_permissions(RoleKind::Manager),
+        };
+        let record_hook = |owner: &RoleContext,
+                           binding: &AttachmentBinding,
+                           name: &str,
+                           turn: &str,
+                           proof: Option<Value>| {
+            let peer = RolePeerProvenance {
+                peer_pid: binding.process.pid,
+                managed_root_pid: binding.process.pid,
+                peer_process_group_id: binding.process.process_group_id,
+                peer_start_marker: binding.process.native_start_marker.clone(),
+                managed_root_start_marker: binding.process.native_start_marker.clone(),
+                state: "managed_process_group_untrusted_payload".into(),
+            };
+            let mut payload = json!({"transport":TRIP_TRANSPORT,"model":MODEL,"effort":effort,
+                "hook_event_name":name,"session_id":thread,"turn_id":turn,"cwd":cwd});
+            if let Some(proof) = proof {
+                payload["phone_reply"] = proof;
+            }
+            app.store.save_hook_event(
+                owner,
+                &HookEnvelope {
+                    provider: Provider::Codex,
+                    payload,
+                },
+                &peer,
+            )
+        };
+        let hook = |name: &str, turn: &str, proof: Option<Value>| {
+            record_hook(&context, &manager, name, turn, proof)
+        };
+        {
+            let db = app.store.lock()?;
+            db.execute(
+                "UPDATE projects SET repository_path=?1",
+                [cwd.to_str().unwrap()],
+            )?;
+            db.execute(
+                "UPDATE role_credentials SET permissions_json=?1",
+                [json!(context.permissions).to_string()],
+            )?;
+            db.execute(
+                "UPDATE sessions SET launch_config_json=?1,executable_version=?2 WHERE id=?3",
+                params![launch.to_string(), version, manager.session_id],
+            )?;
+            assert!(!crate::store::terminal_input_supported(
+                &db,
+                &manager.session_id
+            )?);
+            launch["security_policy"]["manager_terminal"] = json!(MANAGER_TERMINAL);
+            db.execute(
+                "UPDATE sessions SET launch_config_json=?1 WHERE id=?2",
+                params![launch.to_string(), manager.session_id],
+            )?;
+        }
+        let question = |id: &str| -> Result<()> {
+            let db = app.store.lock()?;
+            db.execute_batch(
+                "UPDATE tasks SET attention='needs_input';
+                UPDATE attempts SET status='needs_input',legacy_migration_required=0;",
+            )?;
+            db.execute(
+                "INSERT INTO role_results(id,operation_id,session_id,role_generation_id,outcome,
+                summary,evidence_json,metadata_json,created_at)
+                VALUES(?3,?3,?1,?2,'needs_input','Continue?','[]','{}','2026-01-02T00:00:00Z')",
+                params![manager.session_id, manager.role_generation_id, id],
+            )?;
+            db.execute("INSERT INTO audit_events(id,operation_id,actor_kind,actor_id,event_code,
+                entity_kind,entity_id,detail_json,created_at)
+                VALUES(?4,?4,'role',?1,'role.result.recorded','session',?2,?3,'2026-01-02T00:00:00Z')",
+                params![manager.role_generation_id, manager.session_id, json!({"result_id":id}).to_string(), id])?;
+            db.execute("INSERT INTO audit_events(id,operation_id,actor_kind,event_code,entity_kind,
+                entity_id,detail_json,created_at)
+                VALUES(?2,?2,'service','attempt.attention.changed','attempt','attempt',?1,'2026-01-02T00:00:00Z')",
+                params![json!({"attention":"needs_input","reason":"role_needs_input","message":"Waiting",
+                    "result_id":id,"role_generation_id":manager.role_generation_id}).to_string(), format!("hold-{id}")])?;
+            assert!(actions::manager(&db, "project", "task", &snapshot()?)?.is_none());
+            Ok(())
+        };
+        hook("SessionStart", "first", None)?;
+        hook("UserPromptSubmit", "first", None)?;
+        question("q")?;
+        hook("Stop", "first", None)?;
+        let current =
+            actions::manager(&*app.store.lock()?, "project", "task", &snapshot()?)?.unwrap();
+        assert!(current.recipient.binding.is_some());
+        for change in [
+            "UPDATE sessions SET launch_config_json=json_remove(launch_config_json,'$.security_policy.manager_terminal')",
+            "UPDATE sessions SET launch_config_json=json_set(launch_config_json,
+                '$.security_policy.denied_read_floor.additional_denied_roots',json_array('fixture'))",
+            "UPDATE sessions SET executable_version='unsupported'",
+            "UPDATE sessions SET resume_count=1",
+            "UPDATE role_results SET summary='Private text. Continue?'",
+            "UPDATE role_credentials SET revoked_at='now'",
+        ] {
+            let mut db = app.store.lock()?;
+            let tx = db.transaction()?;
+            tx.execute(change, [])?;
+            assert!(actions::manager(&tx, "project", "task", &snapshot()?)?.is_none(), "{change}");
+            tx.rollback()?;
+        }
+        let body = format!(" {}\n", "é".repeat(4095));
+        let reply = || {
+            action(json!({"kind":"reply","recipient":current.recipient,
+            "question":"q","text":body}))
+        };
+        app.store.lock()?.execute(
+            "INSERT INTO guidance_messages(id,attempt_id,role_generation_id,body,state,reason,created_at)
+             VALUES('other','attempt',?1,'waiting','queued','engine_role_report_reminder','now')",
+            [&other.role_generation_id],
+        )?;
+        assert!(actions::manager(&*app.store.lock()?, "project", "task", &snapshot()?)?.is_none());
+        assert!(app.apply_mobile(&device, &reply(), &snapshot).is_err());
+        app.store
+            .lock()?
+            .execute("DELETE FROM guidance_messages WHERE id='other'", [])?;
+        for invalid in ["  ".to_owned(), "x".repeat(8193)] {
+            let bad = action(json!({"kind":"reply","recipient":current.recipient,
+                "question":"q","text":invalid}));
+            assert!(app.apply_mobile(&device, &bad, &snapshot).is_err());
+        }
+        // A detached process can exit without receiving even the initial wake.
+        if !matches!(event, Event::Exited) {
+            app.supervisor.attach_manager_notice_fixture(&manager);
+        }
+        let wait = || {
+            app.supervisor.wait_for_manager_notice(
+                &manager.session_id,
+                &manager.role_generation_id,
+                &manager.transcript_epoch,
+            )
+        };
+        let mut wake = std::pin::pin!(wait());
+        if !matches!(event, Event::Exited) {
+            assert!(wake.as_mut().now_or_never().is_none());
+        }
+        let request = reply();
+        let queued = app.apply_mobile(&device, &request, &snapshot)?;
+        assert_eq!(queued["state"], "QUEUED");
+        let id = queued["guidance"].as_str().unwrap();
+        assert!(app.roles.deliver_guidance(id).is_err());
+        assert!(app.store.acknowledge_guidance(&context, id).is_err());
+        let claim = |grant: &Scope| {
+            app.store
+                .claim_phone_reply(&context, grant, app.service_boot_id(), &snapshot()?)
+        };
+        let keyboard = || {
+            app.store.acquire_input_lease(
+                &manager.session_id,
+                "fixture",
+                "owner",
+                &serde_json::to_string(&manager.process)?,
+                &manager.role_generation_id,
+                "2999-01-01T00:00:00Z",
+            )
+        };
+        if matches!(event, Event::Keyboard) {
+            keyboard()?;
+        }
+        if !matches!(
+            event,
+            Event::Exited | Event::Interrupted | Event::Revoked | Event::ListenerLost
+        ) {
+            wake.now_or_never()
+                .expect("queue commit must wake this invocation")?;
+        }
+        if matches!(
+            event,
+            Event::Keyboard | Event::Unavailable | Event::Permission
+        ) {
+            if matches!(event, Event::Permission) {
+                app.store.lock()?.execute(
+                    "INSERT INTO permission_requests(id,hook_invocation_nonce,connection_nonce,provider,
+                       project_id,task_id,attempt_id,session_id,role_generation_id,role,service_boot_id,
+                       native_session_id,cwd,policy_fingerprint,tool_name,input_digest,input_json,
+                       created_at,deadline_at,state,updated_at)
+                     VALUES('competing','hook','connection','codex','project','task','attempt',?1,?2,
+                       'explorer',?3,'other','/fixture','policy','exec_command','digest','{}',
+                       '2026-01-01T00:00:00Z','2999-01-01T00:00:00Z','pending','now')",
+                    params![other.session_id, other.role_generation_id, app.service_boot_id()],
+                )?;
+            }
+            // One real wake, one claim. Only the claim sees the interruption.
+            let observed = if matches!(event, Event::Unavailable) {
+                ProcessSnapshot::Unavailable
+            } else {
+                snapshot()?
+            };
+            assert!(app
+                .store
+                .claim_phone_reply(&context, &device, app.service_boot_id(), &observed,)?
+                .is_none());
+            if matches!(event, Event::Keyboard) {
+                app.store
+                    .release_input_lease(&manager.session_id, "fixture")?;
+            } else if matches!(event, Event::Permission) {
+                app.store
+                    .lock()?
+                    .execute("DELETE FROM permission_requests WHERE id='competing'", [])?;
+            }
+            let restored = snapshot()?;
+            assert!(actions::manager(&*app.store.lock()?, "project", "task", &restored)?.is_none());
+            let receipt = actions::status(&app, &device, &request.key)?;
+            assert_eq!(receipt["state"], "CANCELLED");
+            assert_eq!(receipt["reason"], "WATCH");
+            assert_eq!(receipt["guidance"], id);
+            assert!(app.store.lock()?.query_row(
+                "SELECT state='cancelled' AND written_at IS NULL AND delivery_session_id IS NULL
+                    AND submitted_text IS NULL AND submitted_digest IS NULL
+                 FROM guidance_messages WHERE id=?1",
+                [id],
+                |row| row.get::<_, bool>(0),
+            )?);
+            assert!(wait().now_or_never().is_none());
+            // A later turn can ask the same words as a distinct question.
+            app.store
+                .lock()?
+                .execute("UPDATE role_results SET consumed_at='now' WHERE id='q'", [])?;
+            hook("UserPromptSubmit", "next", None)?;
+            question("next-question")?;
+            hook("Stop", "next", None)?;
+            let next =
+                actions::manager(&*app.store.lock()?, "project", "task", &restored)?.unwrap();
+            assert_eq!(next.question.unwrap().0, "next-question");
+            assert_ne!(next.recipient.binding, current.recipient.binding);
+            assert_eq!(actions::status(&app, &device, &request.key)?, receipt);
+            std::fs::remove_dir_all(root)?;
+            continue;
+        }
+        if matches!(event, Event::MismatchedReceipt) {
+            // The right grant and session alone cannot authorize cancellation.
+            assert_eq!(
+                app.store.lock()?.execute(
+                    "UPDATE operation_receipts SET request_hash='different' WHERE operation_id=?1",
+                    [request.key.operation.to_string()],
+                )?,
+                1
+            );
+            app.mobile.revoke_fixture(&device.grant)?;
+            app.store.mark_interrupt_requested(&manager.session_id)?;
+            assert!(app.store.lock()?.query_row(
+                "SELECT state='queued' AND reason='mobile_manager_reply' FROM guidance_messages WHERE id=?1",
+                [id], |row| row.get::<_, bool>(0),
+            )?);
+            std::fs::remove_dir_all(root)?;
+            continue;
+        }
+        if matches!(
+            event,
+            Event::Revoked
+                | Event::Interrupted
+                | Event::Exited
+                | Event::ListenerLost
+                | Event::ClaimedThenInterrupted
+                | Event::ClaimedThenRevoked
+        ) {
+            let claimed = matches!(
+                event,
+                Event::ClaimedThenInterrupted | Event::ClaimedThenRevoked
+            );
+            if claimed {
+                assert_eq!(claim(&device)?.unwrap()["id"], id);
+                assert_eq!(
+                    actions::status(&app, &device, &request.key)?["state"],
+                    "UNCERTAIN"
+                );
+            }
+            // No bridge claim after the authority disappears, even if the
+            // process exits before handling its notification.
+            let revoked = matches!(
+                event,
+                Event::Revoked | Event::ListenerLost | Event::ClaimedThenRevoked
+            );
+            let expected = if claimed { "UNCERTAIN" } else { "CANCELLED" };
+            let next_device = if revoked {
+                if matches!(event, Event::ListenerLost) {
+                    app.mobile.failed();
+                } else {
+                    app.mobile.revoke_fixture(&device.grant)?;
+                }
+                assert!(app.mobile.guidance_scope("project")?.is_none());
+                assert_eq!(
+                    failure(actions::status(&app, &device, &request.key).unwrap_err()),
+                    Failure::Revoked
+                );
+                // Retirement must already be durable before another pairing.
+                assert_eq!(
+                    app.store.lock()?.query_row(
+                        "SELECT state FROM guidance_messages WHERE id=?1",
+                        [id],
+                        |r| r.get::<_, String>(0),
+                    )?,
+                    if claimed {
+                        "delivery_unknown"
+                    } else {
+                        "cancelled"
+                    }
+                );
+                let fresh = app.mobile.pair_fixture(&app)?;
+                assert_ne!(fresh.grant, device.grant);
+                assert_eq!(
+                    failure(actions::status(&app, &fresh, &request.key).unwrap_err()),
+                    Failure::Unknown
+                );
+                assert!(
+                    actions::messages(&*app.store.lock()?, &fresh, "project", "task", None)?
+                        .is_empty()
+                );
+                fresh
+            } else {
+                if !matches!(event, Event::Exited) {
+                    app.store.mark_interrupt_requested(&manager.session_id)?;
+                    assert_eq!(
+                        actions::status(&app, &device, &request.key)?["state"],
+                        expected
+                    );
+                }
+                assert!(app.store.update_session_exit(
+                    &manager.session_id,
+                    &manager.transcript_epoch,
+                    &serde_json::to_string(&manager.process)?,
+                    r#"{"process_group_quiescent":true}"#,
+                )?);
+                let receipt = actions::status(&app, &device, &request.key)?;
+                assert_eq!(receipt["state"], expected);
+                assert_eq!(receipt["reason"], if claimed { "UNKNOWN" } else { "WATCH" });
+                device.clone()
+            };
+            if claimed {
+                assert!(app.store.lock()?.query_row(
+                    "SELECT state='delivery_unknown' AND reason GLOB 'phone_claim:*'
+                     AND delivery_session_id=?2 AND submitted_at IS NULL AND acknowledged_at IS NULL
+                     FROM guidance_messages WHERE id=?1",
+                    params![id, manager.session_id],
+                    |row| row.get::<_, bool>(0),
+                )?);
+                std::fs::remove_dir_all(root)?;
+                continue;
+            }
+            assert!(app.store.lock()?.query_row(
+                "SELECT state='cancelled' AND reason=?2 AND message_revision=1
+                    AND delivery_session_id IS NULL AND delivery_transcript_epoch IS NULL
+                    AND delivery_resume_invocation_id IS NULL AND written_at IS NULL
+                    AND submitted_at IS NULL AND submitted_text IS NULL AND submitted_digest IS NULL
+                    AND acknowledged_at IS NULL FROM guidance_messages WHERE id=?1",
+                params![id, actions::MAC_REPLY],
+                |row| row.get::<_, bool>(0),
+            )?);
+            app.store
+                .lock()?
+                .execute("UPDATE role_results SET consumed_at='now' WHERE id='q'", [])?;
+            let (active, owner) = if revoked {
+                (manager.clone(), context.clone())
+            } else {
+                let (resumed, owner) = resumed_phone_manager(&app, &manager, &context)?;
+                app.supervisor.attach_manager_notice_fixture(&resumed);
+                record_hook(&owner, &resumed, "SessionStart", "resumed", None)?;
+                (resumed, owner)
+            };
+            record_hook(&owner, &active, "UserPromptSubmit", "resumed", None)?;
+            question("another")?;
+            record_hook(&owner, &active, "Stop", "resumed", None)?;
+            let active_snapshot = || live(&active);
+            let next =
+                actions::manager(&*app.store.lock()?, "project", "task", &active_snapshot()?)?
+                    .unwrap();
+            assert_eq!(next.question.unwrap().0, "another");
+            assert_ne!(next.recipient.binding, current.recipient.binding);
+            let fresh_reply = || {
+                action(json!({"kind":"reply","recipient":next.recipient,
+                "question":"another","text":"New answer"}))
+            };
+            let fresh = app.apply_mobile(&next_device, &fresh_reply(), &active_snapshot)?;
+            assert_eq!(fresh["state"], "QUEUED");
+            assert_ne!(fresh["guidance"], id);
+            assert!(app
+                .apply_mobile(&next_device, &fresh_reply(), &active_snapshot)
+                .is_err());
+            let next_claim = || {
+                app.store.claim_phone_reply(
+                    &owner,
+                    &next_device,
+                    app.service_boot_id(),
+                    &active_snapshot()?,
+                )
+            };
+            let payload = next_claim()?.unwrap();
+            assert_eq!(payload["id"], fresh["guidance"]);
+            assert_eq!(payload["text"], "New answer");
+            assert!(next_claim()?.is_none());
+            std::fs::remove_dir_all(root)?;
+            continue;
+        }
+        if matches!(event, Event::Switch | Event::SwitchingInterrupt) {
+            let stopping = matches!(event, Event::SwitchingInterrupt);
+            app.store.lock()?.execute(
+                "INSERT INTO switch_intents(id,attempt_id,role,old_generation_id,
+                requested_settings_revision,handoff_json,state,created_at,updated_at)
+                VALUES('switch','attempt','manager',?1,2,'{}',?2,'now','now')",
+                params![
+                    manager.role_generation_id,
+                    if stopping {
+                        "stopping_old"
+                    } else {
+                        "ready_for_dispatch"
+                    }
+                ],
+            )?;
+            if stopping {
+                app.store.mark_interrupt_requested(&manager.session_id)?;
+                assert_eq!(
+                    actions::status(&app, &device, &request.key)?["reason"],
+                    "REPLACED"
+                );
+                app.store.lock()?.execute(
+                    "UPDATE switch_intents SET state='ready_for_dispatch' WHERE id='switch'",
+                    [],
+                )?;
+            } else {
+                assert!(claim(&device)?.is_none());
+            }
+            let next = seed_binding(&app, "manager", 2, "replacement");
+            app.store.lock()?.execute(
+                "INSERT INTO launch_permits(id,attempt_id,role,settings_revision,
+                switch_intent_id,state,created_at,consumed_generation_id)
+                VALUES('permit','attempt','manager',2,'switch','consumed','now',?1)",
+                [&next.role_generation_id],
+            )?;
+            app.cancel_switched_mobile_guidance("switch")?;
+            app.store
+                .mark_switch_dispatched("switch", &next.role_generation_id)?;
+            let receipt = actions::status(&app, &device, &request.key)?;
+            assert_eq!(receipt["state"], "CANCELLED");
+            assert_eq!(receipt["reason"], "REPLACED");
+            assert!(claim(&device)?.is_none());
+            assert!(!app.store.lock()?.query_row(
+                "SELECT EXISTS(SELECT 1 FROM guidance_messages WHERE role_generation_id=?1)",
+                [&next.role_generation_id],
+                |r| r.get::<_, bool>(0),
+            )?);
+            std::fs::remove_dir_all(root)?;
+            continue;
+        }
+        assert_eq!(queued, app.apply_mobile(&device, &request, &snapshot)?);
+        assert!(app.apply_mobile(&device, &reply(), &snapshot).is_err());
+        let unrelated = scope();
+        app.store.retire_phone_grant(&unrelated.grant)?;
+        app.store.retire_prior_phone_boots(app.service_boot_id())?;
+        assert_eq!(actions::status(&app, &device, &request.key)?, queued);
+        assert!(claim(&unrelated)?.is_none());
+        // A stale waiter cannot settle a different invocation's queue.
+        for stale in [
+            RoleContext {
+                credential_id: "expired".into(),
+                ..context.clone()
+            },
+            RoleContext {
+                transcript_epoch: "previous".into(),
+                ..context.clone()
+            },
+        ] {
+            assert!(app
+                .store
+                .claim_phone_reply(
+                    &stale,
+                    &device,
+                    app.service_boot_id(),
+                    &ProcessSnapshot::Unavailable,
+                )?
+                .is_none());
+            assert_eq!(actions::status(&app, &device, &request.key)?, queued);
+        }
+        let claimed = claim(&device)?.unwrap();
+        assert!(keyboard().is_err());
+        assert!(app
+            .store
+            .claim_phone_reply(
+                &context,
+                &device,
+                app.service_boot_id(),
+                &ProcessSnapshot::Unavailable,
+            )?
+            .is_none());
+        assert_eq!(
+            actions::status(&app, &device, &request.key)?["state"],
+            "UNCERTAIN"
+        );
+        assert_eq!(claimed["thread"], thread);
+        assert_eq!(claimed["prior"], "first");
+        assert_eq!(claimed["id"], id);
+        assert!(claim(&device)?.is_none());
+        assert!(app.store.acknowledge_guidance(&context, id).is_err());
+        let (params, proof) = crate::providers::codex::structured_writer::phone_turn_fixture(
+            &claimed, &thread, "first", effort,
+        )?;
+        assert_eq!(params["input"][0]["text"], body);
+        assert_eq!(params["effort"], effort);
+        let mut wrong = proof.clone();
+        wrong["digest"] = json!("wrong");
+        assert!(hook("UserPromptSubmit", "second", Some(wrong)).is_err());
+        assert!(hook("UserPromptSubmit", "first", Some(proof.clone())).is_err());
+        hook("UserPromptSubmit", "second", Some(proof))?;
+        assert_eq!(
+            actions::status(&app, &device, &request.key)?["state"],
+            "SUBMITTED"
+        );
+        assert_eq!(
+            app.store.acknowledge_guidance(&context, id)?["state"],
+            "acknowledged"
+        );
+        assert_eq!(
+            actions::status(&app, &device, &request.key)?["state"],
+            "ACKNOWLEDGED"
+        );
+        std::fs::remove_dir_all(root)?;
+    }
+    Ok(())
+}
+
 #[test]
 fn reply_requires_the_exact_unsuperseded_manager_question() -> Result<()> {
     let (root, app, manager, _) = server_test_application();
@@ -591,6 +1483,9 @@ fn permission_case(decision: &str, mac_first: bool) -> Result<()> {
             VALUES('ask','hook','hook',?1,'permission.requested','permission_request','request',?2,'2026-01-01T00:00:00Z')",
             params![writer.role_generation_id,json!({"transcript_epoch":writer.transcript_epoch,"input_digest":digest}).to_string()])?;
     }
+    setup_discovery(&app)?;
+    work_access_probe(&app)?;
+    setup_permission(&app, "probe-session", "git status")?;
     let page = summary::queue(
         &app,
         &device,
@@ -601,6 +1496,10 @@ fn permission_case(decision: &str, mac_first: bool) -> Result<()> {
         },
     )?;
     assert_eq!(page["tasks"][0]["wait"], "PERMISSION");
+    assert_eq!(page["projects"][0]["setup"], "mac");
+    assert_eq!(page["needsCount"], 1);
+    assert_eq!(page["tasks"][0]["task"], "task");
+    assert!(!page.to_string().contains("fixture"));
     {
         let db = app.store.lock()?;
         db.execute(
@@ -619,7 +1518,9 @@ fn permission_case(decision: &str, mac_first: bool) -> Result<()> {
     }
     let requests =
         actions::permissions(&*app.store.lock()?, "project", "task", boot, &snapshot()?)?;
+    assert_eq!(requests.len(), 1);
     let request = serde_json::to_value(&requests[0])?;
+    assert_eq!(request["target"]["request"], "request");
     assert_eq!(
         request["workspace"],
         if decision == "DENY" {
@@ -640,6 +1541,10 @@ fn permission_case(decision: &str, mac_first: bool) -> Result<()> {
         action(json!({"kind":"decide","decision":decision,"target":target}))
     };
     let reviewed = decide(1, boot);
+    let mut private_target = request["target"].clone();
+    private_target["request"] = json!("private");
+    let private = action(json!({"kind":"decide","decision":decision,"target":private_target}));
+    assert!(app.apply_mobile(&device, &private, &snapshot).is_err());
     {
         let db = app.store.lock()?;
         db.execute(
@@ -720,6 +1625,9 @@ fn permission_case(decision: &str, mac_first: bool) -> Result<()> {
             "approved_once"
         }
     );
+    let (mac, rules) = crate::permissions::state_rows(&*app.store.lock()?)?;
+    assert!(mac.iter().any(|row| row.id == "private" && row.actionable));
+    assert!(rules.is_empty());
     assert!(app
         .apply_mobile(&device, &decide(1, boot), &snapshot)
         .is_err());

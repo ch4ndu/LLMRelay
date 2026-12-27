@@ -27,6 +27,29 @@ class CompanionTest {
     private val key = CompanionKey("43ed91db-59a6-429f-805e-60660d35bcfe", project, CompanionTarget.Project, CompanionFeature.CHAT)
 
     @Test
+    fun acknowledgedChatRecoveryOnlyUnlocksAFreshKeyForTheSameProject() {
+        val old = SavedOperation(host, pair.grant.grant, key)
+        val next = key.copy(operation = "b5ae9b17-6a40-4db7-ad58-b617cd39a64e")
+        assertTrue(old.allowsRecovery(next, key.operation))
+        assertFalse(old.allowsRecovery(key, key.operation))
+        assertFalse(old.allowsRecovery(next, null))
+        assertFalse(old.allowsRecovery(next.copy(project = ProjectId("other")), key.operation))
+        assertFalse(old.copy(state = Outcome.PENDING).allowsRecovery(next, key.operation))
+        val known = old.copy(chatAcknowledged = true)
+        assertFalse(known.unresolved)
+        assertEquals(Outcome.UNCERTAIN, known.state)
+        assertFalse(known.allowsRecovery(next, key.operation))
+        assertFailsWith<IllegalArgumentException> { known.copy(state = Outcome.APPLIED) }
+        for (feature in Destination.DELIVERY.features) {
+            val delivery = next.copy(feature = feature, target = CompanionTarget.Task(TaskId("task")))
+            assertFalse(old.allowsRecovery(delivery, key.operation))
+            val refused = SavedOperation(host, pair.grant.grant, delivery, Outcome.REFUSED)
+            assertEquals("The Mac refused this delivery request. Finish on the Mac.", refused.label())
+            assertFailsWith<IllegalArgumentException> { refused.copy(chatAcknowledged = true) }
+        }
+    }
+
+    @Test
     @OptIn(ExperimentalCoroutinesApi::class)
     fun slowCompanionRequestKeepsTheEditorAcrossSkippedPollsButNotARealGap() {
         val clock = TestTimeSource()

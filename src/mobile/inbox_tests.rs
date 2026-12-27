@@ -13,6 +13,113 @@ fn read(app: &Application, scope: &Scope, payload: Value) -> Result<Value> {
 }
 
 #[test]
+fn fresh_plan_hides_only_the_returned_attempt_from_current_waits() -> Result<()> {
+    for phase in [
+        "awaiting_plan_approval",
+        "awaiting_implementation_authorization",
+    ] {
+        let (root, app, ..) = server_test_application();
+        let mut scope = crate::mobile::tests::scope();
+        scope
+            .config
+            .features
+            .extend([Feature::History, Feature::Control, Feature::Review]);
+        let inspect = |feature: &str, payload: Value| -> Result<Value> {
+            let request = serde_json::from_value(json!({
+                "mode":"read","project":"project","target":{"kind":"task","task":"task"},
+                "body":{"feature":feature,"payload":payload}
+            }))?;
+            Ok(dispatch(&app, &scope, &|| Ok(()), request)?["value"].take())
+        };
+        let queue = |needs_only| {
+            summary::queue(
+                &app,
+                &scope,
+                summary::Queue {
+                    offset: 0,
+                    limit: 1,
+                    needs_only,
+                },
+            )
+        };
+        let check = || read(&app, &scope, json!({"kind":"check","task":"task"}));
+        let count = || read(&app, &scope, json!({"kind":"count"}));
+        let tasks = || {
+            read(
+                &app,
+                &scope,
+                json!({"kind":"tasks","offset":0,"boundary":""}),
+            )
+        };
+        app.store
+            .lock()?
+            .execute("UPDATE attempts SET phase=?1", [phase])?;
+        let episode = check()?["episode"].take();
+        assert!(episode.is_string());
+        assert_eq!(queue(true)?["needsCount"], 1);
+        app.store.lock()?.execute_batch(
+            "INSERT INTO task_workflow_selections(task_id,family,selection_revision,selection_hash,
+                admission_state,created_at,updated_at)
+             SELECT id,'trip',1,'selection','draft',created_at,updated_at FROM tasks;
+             UPDATE attempts SET status='cancelled',updated_at='2026-02-01T00:00:00Z';
+             UPDATE tasks SET lifecycle='backlog',attention='none';",
+        )?;
+        assert_eq!(queue(false)?["tasks"][0]["attempt"], "attempt");
+        app.store.lock()?.execute_batch(
+            "INSERT INTO trip_progression_decisions(operation_id,task_id,attempt_id,action,gate,detail_json,created_at)
+             SELECT 'fresh',task_id,id,'fresh_plan','planning','{}',updated_at FROM attempts;",
+        )?;
+        for lifecycle in ["backlog", "ready"] {
+            app.store
+                .lock()?
+                .execute("UPDATE tasks SET lifecycle=?1", [lifecycle])?;
+            let page = queue(false)?;
+            let task = &page["tasks"][0];
+            assert_eq!(task["phase"], lifecycle);
+            assert!(task["attempt"].is_null() && task["progress"].is_null());
+            assert_eq!(task["updatedAt"], summary::millis("2026-01-01T00:00:00Z")?);
+            assert_eq!(queue(true)?["total"], 0);
+            assert_eq!(count()?["count"], 0);
+            assert!(check()?["episode"].is_null());
+            assert_eq!(tasks()?["rows"][0]["attempts"], 1);
+            let control = inspect("control", json!({"kind":"inspect"}))?;
+            assert!(control["attempt"].is_null() && control["phase"].is_null());
+            assert_eq!(control["canPause"], false);
+            assert_eq!(control["canResume"], false);
+            assert_eq!(
+                inspect("review", json!({"kind":"reports","offset":0}))?["items"],
+                json!([])
+            );
+            assert_eq!(
+                inspect(
+                    "review",
+                    json!({"kind":"files","revision":"","prior":"",
+                "search":"","offset":0})
+                )?["notice"],
+                "missing"
+            );
+        }
+        app.store.lock()?.execute_batch(
+            "UPDATE tasks SET lifecycle='in_progress';
+             INSERT INTO attempts(id,task_id,context_id,phase,base_revision,configuration_revision,status,created_at,updated_at)
+             VALUES('child','task','new-context','planning','base',1,'running','2026-03-01T00:00:00Z','2026-03-01T00:00:00Z');",
+        )?;
+        assert_eq!(queue(false)?["tasks"][0]["attempt"], "child");
+        assert_eq!(tasks()?["rows"][0]["attempts"], 2);
+        assert_eq!(count()?["count"], 0);
+        app.store
+            .lock()?
+            .execute("UPDATE attempts SET phase=?1 WHERE id='child'", [phase])?;
+        let replacement = check()?["episode"].take();
+        assert!(replacement.is_string());
+        assert_ne!(replacement, episode);
+        assert_eq!(count()?["count"], 1);
+        std::fs::remove_dir_all(root)?;
+    }
+    Ok(())
+}
+
+#[test]
 fn scoped_waits_require_history_and_recheck_the_episode() -> Result<()> {
     let (root, app, ..) = server_test_application();
     let mut scope = crate::mobile::tests::scope();

@@ -230,6 +230,10 @@ private struct MobilePanel: View {
             Text(verbatim: "Tailscale · \(tunnel.interface) · \(tunnel.address):\(config.port) · Phone \(tunnel.phone)")
         }
         if let listening = status.listening {
+            if !status.interfaces.contains(where: { $0.interface == config.interface && $0.address == config.address }) {
+                Text("The configured local address is missing from the network list. Check the interface and address, then choose Refresh.")
+                    .foregroundColor(studio.colors.warning)
+            }
             if !listening.contains(config.address) {
                 Text("Local network unavailable. Check the Mac’s connection and restart mobile access to restore it.")
                     .foregroundColor(studio.colors.warning)
@@ -407,7 +411,8 @@ private struct MobilePanel: View {
             switch error {
             case "EXPIRED": explanation = "Pairing expired. Start a new pairing."
             case "BUSY", "CONFLICT": explanation = "Access is busy. Check for a current pairing or choose another port."
-            case "BLOCKED", "INVALID": explanation = "Check the network address, port, selected projects and Local Network access in System Settings."
+            case "BLOCKED", "INVALID":
+                explanation = "Choose Refresh. Check Local Network access in System Settings, the interface, private address, port and shared projects. If access stopped, enable it again and pair again. A network that reappears cannot restore a pairing."
             case "REPLACED", "REVOKED": explanation = "Access changed. Review the current phone and permissions."
             case "UNSUPPORTED": explanation = DesktopError.unsupported.localizedDescription
             case "UNAUTHORIZED": explanation = "Open AgentPane on this Mac and reconnect to the service."

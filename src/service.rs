@@ -617,7 +617,15 @@ impl Layout {
 
     // A registered launchd job can remain loaded with no live process.
     fn loaded_job(&self, manifest: &Manifest) -> Result<Option<LaunchJob>> {
-        let (success, output) = launchctl(&["print", &self.target()])?;
+        self.loaded_job_before(manifest, None)
+    }
+
+    fn loaded_job_before(
+        &self,
+        manifest: &Manifest,
+        until: Option<Instant>,
+    ) -> Result<Option<LaunchJob>> {
+        let (success, output) = launchctl_before(&["print", &self.target()], until)?;
         if !success {
             if output.contains("Could not find service") {
                 return Ok(None);
@@ -1073,24 +1081,101 @@ pub(crate) async fn stop(paths: &InstancePaths) -> Result<serde_json::Value> {
 
 /// A drain acknowledgement alone does not mean the host has exited.
 pub(crate) async fn quit(paths: &InstancePaths) -> Result<()> {
-    let initial = status(paths).await?;
+    quit_with_budget(paths, Duration::from_secs(30)).await
+}
+
+async fn quit_with_budget(paths: &InstancePaths, budget: Duration) -> Result<()> {
+    let start = tokio::time::Instant::now();
+    let deadline = start + budget;
+    let result = tokio::time::timeout_at(deadline, async {
+        let (initial, client) =
+            tokio::time::timeout_at(start + budget / 3, observe_service(paths, true))
+                .await
+                .context("Status timed out. Shutdown is unconfirmed. Refresh service status.")??;
+        quit_observed(paths, initial, client, deadline - budget / 2, deadline).await
+    })
+    .await;
+    result.context(
+        "The service has not confirmed exit. Refresh service status before trying again.",
+    )?
+}
+
+fn quit_revision(
+    manifest: &Manifest,
+    generation: Option<&str>,
+    revision: Option<u64>,
+) -> Result<()> {
+    if Some(manifest.generation.as_str()) != generation || Some(manifest.revision) != revision {
+        bail!("The service intent changed during quit. Refresh service status.")
+    }
+    Ok(())
+}
+
+async fn quit_observed(
+    paths: &InstancePaths,
+    initial: ServiceStatus,
+    client: Option<control::ControlConnection>,
+    reply_deadline: tokio::time::Instant,
+    deadline: tokio::time::Instant,
+) -> Result<()> {
     if initial.observed == "offline_or_unavailable" {
         control::check_desktop_offline(&paths.control_socket).await?;
-        if !initial.desired_running
-            && !paths.lock_file.try_exists()?
-            && !paths.database.try_exists()?
-        {
+        let owned = paths.clone();
+        let unused = tokio::task::spawn_blocking(move || -> Result<bool> {
+            Ok(!owned.lock_file.try_exists()? && !owned.database.try_exists()?)
+        })
+        .await??;
+        if !initial.desired_running && unused && !initial.installed {
             return Ok(());
         }
     }
-    // Drain can finish after a busy coordinator interrupts the first reply.
-    // Wait for observed exit without ever repeating the stop request.
-    let stop_error = if initial.observed == "running" || initial.desired_running {
-        stop(paths).await.err()
+    let observed_revision = initial.revision;
+    let stopped_revision = if initial.desired_running {
+        Some(
+            observed_revision
+                .and_then(|r| r.checked_add(1))
+                .context("Service intent revision exhausted")?,
+        )
     } else {
-        None
+        observed_revision
     };
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let binding = match (&initial.generation, observed_revision) {
+        (Some(generation), Some(revision)) => Some(InstalledStopBinding {
+            generation: generation.clone(),
+            revision,
+            incarnation: initial.incarnation.clone(),
+        }),
+        (None, None) => None,
+        _ => bail!("Cannot verify the installed service revision."),
+    };
+    // A live installed owner compares generation, revision and boot under
+    // its lifecycle lock before changing intent and requesting drain.
+    if initial.desired_running && initial.observed != "running" {
+        let owned = paths.clone();
+        let generation = initial.generation.clone();
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            let layout = Layout::new(&owned)?;
+            let _lifecycle = layout.lock()?;
+            let mut manifest = layout
+                .read_manifest()?
+                .context("The service installation changed.")?;
+            quit_revision(&manifest, generation.as_deref(), observed_revision)?;
+            if Instant::now() >= reply_deadline.into_std() {
+                bail!("The service changed or quit timed out. Refresh service status.")
+            }
+            layout.set_desired_running(&mut manifest, false)
+        })
+        .await??;
+    }
+    // Send once on the same connection that identified the running owner.
+    let stop_error = match client {
+        Some(mut client)
+            if initial.observed == "running" && tokio::time::Instant::now() < reply_deadline =>
+        {
+            client.stop_before(reply_deadline, binding).await.err()
+        }
+        _ => None,
+    };
     loop {
         let owned = paths.clone();
         let generation = initial.generation.clone();
@@ -1107,11 +1192,15 @@ pub(crate) async fn quit(paths: &InstancePaths) -> Result<()> {
             let current = layout.read_manifest()?;
             if current.as_ref().is_some_and(|m| m.desired_running)
                 || current.as_ref().map(|m| &m.generation) != generation.as_ref()
+                || current.as_ref().map(|m| m.revision) != stopped_revision
             {
                 bail!("The service was restarted or replaced during quit. Check its status.")
             }
             if let Some(manifest) = current {
-                if matches!(layout.loaded_job(&manifest)?, Some(LaunchJob::Active(_))) {
+                if matches!(
+                    layout.loaded_job_before(&manifest, Some(deadline.into_std()))?,
+                    Some(LaunchJob::Active(_))
+                ) {
                     return Ok(false);
                 }
             }
@@ -1126,13 +1215,17 @@ pub(crate) async fn quit(paths: &InstancePaths) -> Result<()> {
         if stopped {
             return control::check_desktop_offline(&paths.control_socket).await;
         }
-        if tokio::time::Instant::now() >= deadline {
+        if tokio::time::Instant::now() + Duration::from_millis(20) >= deadline {
             if let Some(error) = stop_error {
                 return Err(error).context("Could not confirm that the service stopped");
             }
             bail!("The service is still stopping. Check its status before quitting again.")
         }
-        tokio::time::sleep(Duration::from_millis(400)).await;
+        tokio::time::sleep_until(
+            (tokio::time::Instant::now() + Duration::from_millis(400))
+                .min(deadline - Duration::from_millis(20)),
+        )
+        .await;
     }
 }
 
@@ -1216,6 +1309,13 @@ pub(crate) async fn uninstall(paths: &InstancePaths) -> Result<()> {
 }
 
 pub(crate) async fn status(paths: &InstancePaths) -> Result<ServiceStatus> {
+    Ok(observe_service(paths, false).await?.0)
+}
+
+async fn observe_service(
+    paths: &InstancePaths,
+    quitting: bool,
+) -> Result<(ServiceStatus, Option<control::ControlConnection>)> {
     let owned = paths.clone();
     let (mut status, layout, manifest) = tokio::task::spawn_blocking(move || -> Result<_> {
         let layout = Layout::new(&owned)?;
@@ -1247,19 +1347,28 @@ pub(crate) async fn status(paths: &InstancePaths) -> Result<ServiceStatus> {
         Ok((status, layout, manifest))
     })
     .await??;
-    if let Ok(response) = control::request(&paths.control_socket, &ControlRequest::Status).await {
-        if response.ok {
-            let (boot, draining) = validated_observation(&paths.root, &response.result)?;
-            status.observed = if draining { "draining" } else { "running" }.into();
-            status.incarnation = Some(boot);
-            status.pid = response.result["instance"]["pid"]
-                .as_u64()
-                .and_then(|v| u32::try_from(v).ok())
-                .filter(|&pid| pid > 0);
-            return Ok(status);
+    if let Ok(mut client) = control::ControlConnection::connect(&paths.control_socket).await {
+        match client.request(&ControlRequest::Status).await {
+            Ok(response) => {
+                let (boot, draining) = validated_observation(&paths.root, &response.result)?;
+                status.observed = if draining { "draining" } else { "running" }.into();
+                status.incarnation = Some(boot);
+                status.pid = response.result["instance"]["pid"]
+                    .as_u64()
+                    .and_then(|v| u32::try_from(v).ok())
+                    .filter(|&pid| pid > 0);
+                return Ok((status, Some(client)));
+            }
+            Err(error) if quitting => {
+                return Err(error)
+                    .context("Cannot confirm service status. Refresh before quitting.")
+            }
+            Err(_) => {}
         }
     }
-    if let Some(manifest) = manifest.filter(|m| m.desired_running && !status.pending_installation) {
+    if let Some(manifest) =
+        manifest.filter(|m| !quitting && m.desired_running && !status.pending_installation)
+    {
         status.startup_state = Some(
             tokio::task::spawn_blocking(move || match layout.loaded_job(&manifest) {
                 Ok(Some(LaunchJob::Active(_))) => StartupState::Starting,
@@ -1270,7 +1379,7 @@ pub(crate) async fn status(paths: &InstancePaths) -> Result<ServiceStatus> {
             .await?,
         );
     }
-    Ok(status)
+    Ok((status, None))
 }
 
 fn validated_observation(root: &Path, result: &serde_json::Value) -> Result<(String, bool)> {
@@ -1527,6 +1636,10 @@ fn checked_launchctl(args: &[&str]) -> Result<()> {
     Ok(())
 }
 fn launchctl(args: &[&str]) -> Result<(bool, String)> {
+    launchctl_before(args, None)
+}
+
+fn launchctl_before(args: &[&str], until: Option<Instant>) -> Result<(bool, String)> {
     let mut child = Command::new("/bin/launchctl")
         .args(args)
         .env_clear()
@@ -1552,7 +1665,8 @@ fn launchctl(args: &[&str]) -> Result<(bool, String)> {
     } else {
         5
     };
-    let deadline = Instant::now() + Duration::from_secs(limit);
+    let limit = Instant::now() + Duration::from_secs(limit);
+    let deadline = until.map_or(limit, |end| end.min(limit));
     let mut output = Vec::new();
     let result = (|| -> Result<(bool, String)> {
         let mut finished = None;
@@ -1792,6 +1906,125 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn quit_bounds_status_and_stop_with_one_deadline() -> Result<()> {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        for delay in ["hello", "status", "stop", "exit", "draining"] {
+            let root = std::env::temp_dir().join(format!("quit-budget-{}", uuid::Uuid::new_v4()));
+            let paths = InstancePaths::resolve(Some(root))?;
+            paths.create()?;
+            let lock = InstanceLock::acquire(&paths)?;
+            let listener = tokio::net::UnixListener::bind(&paths.control_socket)?;
+            let data_dir = paths.root.clone();
+            let (release, released) = tokio::sync::oneshot::channel::<()>();
+            let owner = tokio::spawn(async move {
+                let boot_id = uuid::Uuid::new_v4().to_string();
+                let (socket, _) = listener.accept().await?;
+                let (read, mut write) = socket.into_split();
+                let mut lines = BufReader::new(read).lines();
+                lines.next_line().await?.context("Missing negotiation")?;
+                let mut stops = 0;
+                if delay != "hello" {
+                    let descriptor = crate::protocol::Descriptor::new(
+                        "fixture".into(),
+                        crate::protocol::ClientKind::HumanCli,
+                    );
+                    let reply = serde_json::json!({"ok":true,"descriptor":descriptor});
+                    write.write_all(format!("{reply}\n").as_bytes()).await?;
+                    let status = lines.next_line().await?.context("Missing Status")?;
+                    assert_eq!(status, serde_json::to_string(&ControlRequest::Status)?);
+                    if delay != "status" {
+                        let reply = serde_json::json!({"ok":true,"error":null,"result":{
+                            "instance":{"data_dir":data_dir,"boot_id":boot_id},
+                            "coordinator":{"draining":false}
+                        }});
+                        write.write_all(format!("{reply}\n").as_bytes()).await?;
+                        let stop = lines.next_line().await?.context("Missing Stop")?;
+                        assert_eq!(
+                            stop,
+                            serde_json::to_string(&ControlRequest::Stop { drain: true })?
+                        );
+                        stops += 1;
+                    }
+                }
+                if delay == "draining" {
+                    let (second, _) = listener.accept().await?;
+                    let (read, mut response) = second.into_split();
+                    let mut refresh = BufReader::new(read).lines();
+                    refresh
+                        .next_line()
+                        .await?
+                        .context("Missing refresh negotiation")?;
+                    let descriptor = crate::protocol::Descriptor::new(
+                        "fixture".into(),
+                        crate::protocol::ClientKind::HumanCli,
+                    );
+                    let hello = serde_json::json!({"ok":true,"descriptor":descriptor});
+                    response.write_all(format!("{hello}\n").as_bytes()).await?;
+                    assert_eq!(
+                        refresh.next_line().await?.unwrap(),
+                        serde_json::to_string(&ControlRequest::Status)?
+                    );
+                    let reply = serde_json::json!({"ok":true,"error":null,"result":{
+                        "instance":{"data_dir":data_dir,"boot_id":boot_id},
+                        "coordinator":{"draining":true}
+                    }});
+                    response.write_all(format!("{reply}\n").as_bytes()).await?;
+                }
+                if delay == "exit" {
+                    drop(listener);
+                    drop(lock);
+                }
+                let _ = released.await;
+                Ok::<_, anyhow::Error>(stops)
+            });
+            let result = tokio::time::timeout(
+                Duration::from_secs(2),
+                quit_with_budget(&paths, Duration::from_millis(600)),
+            )
+            .await?;
+            if delay == "draining" {
+                let refreshed =
+                    tokio::time::timeout(Duration::from_secs(2), status(&paths)).await??;
+                assert_eq!(refreshed.observed, "draining");
+            }
+            let _ = release.send(());
+            assert_eq!(
+                owner.await??,
+                i32::from(matches!(delay, "stop" | "exit" | "draining"))
+            );
+            assert_eq!(result.is_ok(), delay == "exit", "{delay}: {result:?}");
+            assert_eq!(status(&paths).await?.observed, "offline_or_unavailable");
+            if delay == "draining" {
+                let layout =
+                    Layout::in_home(&paths, paths.root.clone(), unsafe { libc::geteuid() });
+                create_owned_directories(&paths.root, &layout.directory)?;
+                let mut manifest = layout.dormant_manifest(b"fixture executable")?;
+                layout.set_desired_running(&mut manifest, true)?;
+                let observed = manifest.clone();
+                quit_revision(
+                    &manifest,
+                    Some(&observed.generation),
+                    Some(observed.revision),
+                )?;
+                layout.set_desired_running(&mut manifest, true)?;
+                let current = layout.read_manifest()?.unwrap();
+                assert_eq!(observed.generation, current.generation);
+                assert!(quit_revision(
+                    &current,
+                    Some(&observed.generation),
+                    Some(observed.revision)
+                )
+                .is_err());
+                assert!(current.desired_running);
+            }
+            fs::remove_file(&paths.control_socket)?;
+            fs::remove_dir_all(&paths.root)?;
+            fs::remove_dir(&paths.socket_dir)?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn quit_waits_for_owner_release_without_creating_a_service() -> Result<()> {
         let root = std::env::temp_dir().join(format!("agentpane-quit-{}", uuid::Uuid::new_v4()));
         let paths = InstancePaths::resolve(Some(root))?;
@@ -1850,6 +2083,7 @@ mod tests {
         layout.publish(&manifest).unwrap();
         assert!(!layout.read_manifest().unwrap().unwrap().desired_running);
         layout.set_desired_running(&mut manifest, true).unwrap();
+        assert!(layout.read_manifest().unwrap().unwrap().desired_running);
         layout.set_desired_running(&mut manifest, false).unwrap();
         assert_eq!(layout.read_manifest().unwrap(), Some(manifest.clone()));
         assert!(!layout.login.exists());

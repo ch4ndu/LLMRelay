@@ -216,6 +216,18 @@ pub(super) fn record_coordinator_failure(
 /// wait for a person.
 fn held_subject_outcome_sql() -> String {
     format!("CASE
+      WHEN json_extract(r.detail_json,'$.operation')='guidance_delivery'
+       AND json_type(r.detail_json,'$.causal_identity.submitted_digest')='text'
+      THEN (SELECT 'guidance_settled' FROM guidance_messages g
+            WHERE g.id=json_extract(r.detail_json,'$.causal_identity.guidance_id')
+              AND g.attempt_id=r.attempt_id
+              AND g.role_generation_id=json_extract(r.detail_json,'$.causal_identity.role_generation_id')
+              AND g.message_revision=json_extract(r.detail_json,'$.causal_identity.message_revision')
+              AND g.delivery_session_id=json_extract(r.detail_json,'$.causal_identity.session_id')
+              AND g.delivery_transcript_epoch=json_extract(r.detail_json,'$.causal_identity.transcript_epoch')
+              AND g.delivery_resume_invocation_id IS json_extract(r.detail_json,'$.causal_identity.resume_invocation_id')
+              AND g.submitted_digest=json_extract(r.detail_json,'$.causal_identity.submitted_digest')
+              AND (g.state='abandoned' OR (g.state IN ('submitted','acknowledged') AND g.submitted_at IS NOT NULL)))
       WHEN json_extract(r.detail_json,'$.operation') IN
         ('retired_role_interrupt','setup_first_turn_stop','setup_stop_timeout',
          'codex_stop_reconciliation','guidance_delivery')

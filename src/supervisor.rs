@@ -5091,6 +5091,24 @@ exit 23
         })
     }
 
+    impl Supervisor {
+        pub(crate) fn attach_manager_notice_fixture(&self, binding: &AttachmentBinding) {
+            let mut handle = make_handle(
+                &binding.session_id,
+                SessionOwner::RoleGeneration(binding.role_generation_id.clone()),
+            );
+            let fixture = Arc::get_mut(&mut handle).unwrap();
+            fixture
+                .transcript_epoch
+                .clone_from(&binding.transcript_epoch);
+            fixture.process = binding.process.clone();
+            self.sessions
+                .write()
+                .unwrap()
+                .insert(binding.session_id.clone(), handle);
+        }
+    }
+
     #[test]
     fn manager_notice_wait_is_bound_to_one_invocation() -> Result<()> {
         use futures_util::FutureExt;
@@ -8181,8 +8199,74 @@ exit 23
                         .execute_batch("DROP TRIGGER edit_before_guidance_reservation;")
                         .unwrap();
                 }
-                let current = roles.retry_ready_guidance().unwrap();
-                assert_eq!(current[0]["state"], "written_awaiting_submit");
+                store.lock().unwrap().execute_batch(
+                    "UPDATE role_generations SET role='manager';
+                     UPDATE role_settings SET role='manager' WHERE id='settings';
+                     INSERT INTO guidance_messages(id,attempt_id,role_generation_id,body,state,reason,created_at)
+                     SELECT 'first',attempt_id,role_generation_id,'never submit','queued','awaiting_supported_idle_boundary','2000-01-01'
+                     FROM guidance_messages WHERE id='guidance';").unwrap();
+                let busy = roles
+                    .deliver_next_after_selection(session, || {
+                        store
+                            .lock()
+                            .unwrap()
+                            .execute(
+                                "UPDATE sessions SET readiness_state='busy' WHERE id=?1",
+                                [session],
+                            )
+                            .unwrap();
+                    })
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(busy["action"], "guidance_deferred");
+                assert!(std::fs::read(&terminal_input).unwrap().is_empty());
+                assert_eq!(
+                    store
+                        .lock()
+                        .unwrap()
+                        .query_row(
+                            "SELECT count(*) FROM guidance_messages
+                    WHERE id IN ('first','guidance') AND state='queued'",
+                            [],
+                            |r| r.get::<_, i64>(0)
+                        )
+                        .unwrap(),
+                    2
+                );
+                store
+                    .lock()
+                    .unwrap()
+                    .execute(
+                        "UPDATE sessions SET readiness_state='idle_candidate' WHERE id=?1",
+                        [session],
+                    )
+                    .unwrap();
+                let current = roles
+                    .deliver_next_after_selection(session, || {
+                        let cancel = crate::domain::HumanCommand::CancelGuidance {
+                            operation_id: "race-cancel".into(),
+                            task_id: "t".into(),
+                            guidance_id: "first".into(),
+                            expected_revision: 1,
+                            expected_version: version(),
+                        };
+                        crate::workflow::execute(&store, &cancel).unwrap();
+                    })
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(current["state"], "written_awaiting_submit");
+                let observed = String::from_utf8(std::fs::read(&terminal_input).unwrap()).unwrap();
+                assert!(!observed.contains("never submit"));
+                assert_eq!(observed.matches("Use the smaller scope now").count(), 1);
+                assert_eq!(
+                    store
+                        .lock()
+                        .unwrap()
+                        .query_row("SELECT COUNT(*) FROM recovery_records", [], |r| r
+                            .get::<_, i64>(0))
+                        .unwrap(),
+                    0
+                );
                 assert!(String::from_utf8(std::fs::read(&terminal_input).unwrap())
                     .unwrap()
                     .contains("Use the smaller scope now"));
@@ -8201,11 +8285,8 @@ exit 23
                     expected_version: version(),
                 };
                 assert!(crate::workflow::execute(&store, &late_cancel).is_err());
-                store
-                    .lock()
-                    .unwrap()
-                    .execute_batch("UPDATE role_generations SET role='implementer';")
-                    .unwrap();
+                assert_eq!(current["acknowledged"], false);
+                assert!(roles.deliver_next_for_session(session).unwrap().is_none());
             }
             let ordinary = if refusal == "policy" {
                 serde_json::json!({"state":"written_awaiting_submit"})
@@ -8219,6 +8300,32 @@ exit 23
                 "UserPromptSubmit",
                 serde_json::json!({"prompt":if refusal == "policy" {"Use the smaller scope now"} else {"Use the smaller scope"}}),
             );
+            if refusal == "policy" {
+                let db = store.lock().unwrap();
+                assert!(db
+                    .query_row(
+                        "SELECT state='submitted' AND acknowledged_at IS NULL
+                    AND delivery_session_id=?1 AND NOT EXISTS(SELECT 1 FROM recovery_records)
+                    AND EXISTS(SELECT 1 FROM guidance_messages WHERE id='first'
+                        AND state='cancelled' AND submitted_text IS NULL)
+                    FROM guidance_messages WHERE id='guidance'",
+                        [session],
+                        |r| r.get::<_, bool>(0)
+                    )
+                    .unwrap());
+                assert_eq!(
+                    String::from_utf8(std::fs::read(&terminal_input).unwrap())
+                        .unwrap()
+                        .matches("Use the smaller scope now")
+                        .count(),
+                    1
+                );
+                db.execute_batch(
+                    "UPDATE role_generations SET role='implementer';
+                    UPDATE role_settings SET role='implementer' WHERE id='settings';",
+                )
+                .unwrap();
+            }
             hook(
                 "Stop",
                 serde_json::json!({"background_tasks":[],"session_crons":[]}),

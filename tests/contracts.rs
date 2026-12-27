@@ -9354,8 +9354,164 @@ fn trip_uninitialized_admission_rejects_scheduler_and_direct_store_launch() {
     fixture.assert_scalar::<i64>("SELECT COUNT(*) FROM launch_permits", 0);
 }
 
+fn retry_interrupted_team_with_changed_effort() -> anyhow::Result<()> {
+    let (fixture, paths, project, batch) = authorized_runtime_fixture("interrupted-team");
+    let runtime = capability_runtime(&fixture);
+    // Earlier CLI proofs allow draft intake, but cannot qualify this runtime.
+    seed_previous_project_checks(&fixture, &project);
+    for role in [RoleKind::Manager, RoleKind::Explorer] {
+        record_synthetic_runtime_pass(&fixture, &batch, role);
+        execute_trip(
+            &fixture,
+            &paths,
+            &format!("first-{role}"),
+            &TripHumanAction::PublishRuntimeProof {
+                admission_id: batch.clone(),
+                role,
+            },
+        )?;
+    }
+    // The third invocation exits before establishing its native session.
+    let role = RoleKind::PlanReviewer;
+    let (context, ..) = start_synthetic_runtime_probe(&fixture, &batch, role, false);
+    fixture.finish_role(&context);
+    fixture.execute(
+        r#"UPDATE sessions SET native_session_id=NULL,
+             exit_json='{"success":false,"code":1,"process_group_quiescent":true}'
+           WHERE id=?1"#,
+        params![context.session_id],
+    );
+    assert_eq!(fixture.store.reconcile_exited_runtime_probes()?, 1);
+    let untouched = || {
+        fixture.scalar::<i64>(&format!(
+            "SELECT count(*) FROM trip_runtime_probes p JOIN trip_setup_permits permit
+         ON permit.attempt_id=p.attempt_id AND permit.role=p.role
+         WHERE p.admission_id='{batch}' AND p.state='authorized' AND p.session_id IS NULL
+           AND permit.state='issued' AND NOT EXISTS (
+               SELECT 1 FROM role_generations g WHERE g.attempt_id=p.attempt_id)"
+        ))
+    };
+    assert_eq!(untouched(), 3);
+    let draft = workflow::execute_with_runtime(
+        &fixture.store,
+        &HumanCommand::CreateTask {
+            starting_branch: None,
+            operation_id: "effort-draft".into(),
+            project_id: project.clone(),
+            title: "Review a task".into(),
+            description: "Check the reviewer".into(),
+            acceptance_criteria: vec!["Reviewer is ready".into()],
+            priority: 1,
+            ready: false,
+            role_overrides: serde_json::Value::Null,
+        },
+        Some(&runtime),
+    )?;
+    let mut config = role_override(Provider::Codex);
+    config.effort = "medium".into();
+    let change = workflow::execute_with_runtime(
+        &fixture.store,
+        &HumanCommand::SetRoleSettings {
+            operation_id: "change-review-effort".into(),
+            task_id: draft.entity_id.clone(),
+            expected_version: draft.version.unwrap(),
+            role,
+            config,
+        },
+        Some(&runtime),
+    )?;
+    let version = change.version.unwrap();
+
+    // Project proofs and a task-specific effort edit have separate authority.
+    let retry = prepare_runtime_admission(&fixture, &paths, "preview-missing", &project, None, 2);
+    assert_eq!(retry.detail["fresh_call_count"], 4);
+    authorize_runtime_admission(&fixture, &paths, "approve-missing", &retry);
+    fixture.assert_scalar::<i64>(
+        &format!(
+            "SELECT count(*) FROM trip_runtime_probes WHERE admission_id='{}'
+         AND role IN ('manager','explorer') AND state='current' AND session_id IS NULL",
+            retry.entity_id
+        ),
+        2,
+    );
+    publish_authorized_runtime_roles(&fixture, &paths, &retry, "publish-missing");
+    fixture.assert_scalar::<String>(
+        &format!(
+            "SELECT state FROM trip_runtime_admissions WHERE id='{}'",
+            retry.entity_id
+        ),
+        "ready".into(),
+    );
+    let revision =
+        fixture
+            .scalar::<i64>(&format!(
+        "SELECT max(revision) FROM role_settings WHERE task_id='{}' AND role='plan_reviewer'",
+        draft.entity_id));
+    let reviewer = execute_trip(
+        &fixture,
+        &paths,
+        "preview-effort",
+        &TripHumanAction::PrepareRuntimeAdmission {
+            project_id: project.clone(),
+            task_id: Some(draft.entity_id.clone()),
+            role: Some(role),
+            settings_revision: Some(revision),
+            cmux_socket_path: None,
+            expected_version: version,
+        },
+    )?;
+    assert_eq!(reviewer.detail["fresh_call_count"], 1);
+    fixture.assert_scalar::<String>(&format!(
+        "SELECT json_extract(launch_config_json,'$.effort') FROM trip_runtime_probes WHERE admission_id='{}'",
+        reviewer.entity_id), "medium".into());
+    authorize_runtime_admission(&fixture, &paths, "approve-effort", &reviewer);
+    publish_authorized_runtime_roles(&fixture, &paths, &reviewer, "publish-effort");
+    let activation = agentpane::trip::activate_task_profile(
+        &fixture.store,
+        &runtime,
+        "activate-effort",
+        &draft.entity_id,
+        role,
+        revision,
+        version,
+    )?;
+    let reviewed = approve_committed_start(&fixture, &draft.entity_id, activation.version.unwrap());
+    let ready = workflow::execute_with_runtime(
+        &fixture.store,
+        &HumanCommand::MakeReady {
+            operation_id: "queue-reviewed".into(),
+            task_id: draft.entity_id,
+            expected_version: reviewed,
+            checkout_authorization: None,
+        },
+        Some(&runtime),
+    )?;
+    assert_eq!(ready.state, "ready");
+    assert_eq!(untouched(), 3);
+    let state = workflow::state(&fixture.store)?;
+    assert!(state
+        .workflow_execution
+        .iter()
+        .any(|row| row.project_id == project && row.trip_ready));
+    let old: Vec<_> = state
+        .trip_setups
+        .iter()
+        .flat_map(|setup| setup["runtime_admissions"].as_array().unwrap())
+        .filter(|row| row["id"] == batch)
+        .collect();
+    assert_eq!(old.len(), 1);
+    let summary = &old[0]["summary"];
+    assert_eq!(summary["state"], "failed");
+    assert_eq!(summary["passed"], 2);
+    assert_eq!(summary["failed"], 1);
+    assert_eq!(summary["unused"], 3);
+    assert_eq!(summary["superseded"], true);
+    Ok(())
+}
+
 #[test]
 fn trip_setup_separates_probe_install_and_preimage_authority() {
+    retry_interrupted_team_with_changed_effort().unwrap();
     for role in [
         RoleKind::PlanReviewer,
         RoleKind::Implementer,
@@ -10761,9 +10917,10 @@ fn trip_setup_separates_probe_install_and_preimage_authority() {
     .unwrap_err()
     .to_string()
     .contains("consumed"));
+    // Unused sibling permits stay issued, but a failed probe stops this batch.
     fixture.assert_scalar::<String>(
         &format!("SELECT state FROM trip_runtime_admissions WHERE id='{admission_id}'"),
-        "authorized".into(),
+        "failed".into(),
     );
     let failed_before: (String, String, String, String) = fixture.connection().query_row(
         "SELECT p.state,p.failure_reason,p.session_id,permit.state FROM trip_runtime_probes p JOIN trip_setup_permits permit ON permit.attempt_id=p.attempt_id AND permit.role=p.role WHERE p.admission_id=?1 AND p.role='explorer'",
@@ -10849,6 +11006,14 @@ fn trip_setup_separates_probe_install_and_preimage_authority() {
             ),
             1,
         );
+        // Existing sessions may finish after a replacement. The old batch
+        // cannot start any more probes once the new preview exists.
+        let (failed_explorer, _, failed_nonce, failed_control, _) = start_synthetic_runtime_probe(
+            &resume_fixture,
+            &resume_admission_id,
+            RoleKind::Explorer,
+            true,
+        );
         let superseding = execute_trip(
             &resume_fixture,
             &resume_paths,
@@ -10869,12 +11034,6 @@ fn trip_setup_separates_probe_install_and_preimage_authority() {
             &resume_paths,
             "authorize-newer-manager-runtime",
             &superseding,
-        );
-        let (failed_explorer, _, failed_nonce, failed_control, _) = start_synthetic_runtime_probe(
-            &resume_fixture,
-            &resume_admission_id,
-            RoleKind::Explorer,
-            true,
         );
         let mut refused = readonly_runtime_outcomes(
             failed_explorer.workspace.to_string_lossy().as_ref(),
@@ -11342,7 +11501,11 @@ fn trip_setup_separates_probe_install_and_preimage_authority() {
             &format!(
                 "SELECT state FROM trip_runtime_admissions WHERE id='{dispatch_admission_id}'"
             ),
-            "authorized".into(),
+            "failed".into(),
+        );
+        dispatch_fixture.assert_scalar::<String>(
+            &format!("SELECT failure_reason FROM trip_runtime_admissions WHERE id='{dispatch_admission_id}'"),
+            explorer_before.1.clone(),
         );
         dispatch_fixture.assert_scalar::<String>(
             &format!("SELECT permit.state FROM trip_runtime_probes p JOIN trip_setup_permits permit ON permit.attempt_id=p.attempt_id AND permit.role=p.role WHERE p.admission_id='{dispatch_admission_id}' AND p.role='plan_reviewer'"),
@@ -11350,7 +11513,7 @@ fn trip_setup_separates_probe_install_and_preimage_authority() {
         );
 
         let application = Application::new(
-            dispatch_paths,
+            dispatch_paths.clone(),
             dispatch_fixture.store.clone(),
             PathBuf::from("/usr/bin/false"),
         )
@@ -11407,10 +11570,54 @@ fn trip_setup_separates_probe_install_and_preimage_authority() {
         );
         assert_eq!(generic_probe_state(), before_generic_probe);
         assert_eq!(generic_dispatch_counts(), before_generic_dispatch);
+        let refusal = application
+            .dispatch_runtime_probe(
+                "reject-plan-reviewer-after-explorer-failure",
+                &dispatch_admission_id,
+                RoleKind::PlanReviewer,
+            )
+            .unwrap_err();
+        assert!(refusal.to_string().contains("not explicitly authorized"));
+        assert_eq!(generic_probe_state(), before_generic_probe);
+        assert_eq!(generic_dispatch_counts(), before_generic_dispatch);
+
+        // The failed batch must never reach the wrapper. Exercise that boundary on
+        // an independent, explicitly reviewed invitation for the same role.
+        let fresh = |operation, action: TripHumanAction| {
+            agentpane::trip::execute_human_with_runtime(
+                &dispatch_fixture.store,
+                &dispatch_paths,
+                &dispatch_runtime,
+                operation,
+                &action,
+            )
+            .unwrap()
+        };
+        let replacement = fresh(
+            "review-plan-reviewer",
+            TripHumanAction::PrepareRuntimeAdmission {
+                project_id: dispatch_project.clone(),
+                task_id: None,
+                role: Some(RoleKind::PlanReviewer),
+                settings_revision: None,
+                cmux_socket_path: None,
+                expected_version: 2,
+            },
+        );
+        assert_eq!(replacement.detail["fresh_call_count"], 1);
+        let fresh_id = replacement.entity_id;
+        fresh(
+            "authorize-plan-reviewer",
+            TripHumanAction::AuthorizeRuntimeAdmission {
+                admission_id: fresh_id.clone(),
+                scope_hash: replacement.detail["scope_hash"].as_str().unwrap().into(),
+            },
+        );
+        freeze_legacy_runtime_admission(&dispatch_fixture, &fresh_id);
         let launch_boundary = application
             .dispatch_runtime_probe(
-                "launch-plan-reviewer-after-explorer-failure",
-                &dispatch_admission_id,
+                "launch-fresh-plan-reviewer",
+                &fresh_id,
                 RoleKind::PlanReviewer,
             )
             .unwrap_err()
@@ -11427,7 +11634,7 @@ fn trip_setup_separates_probe_install_and_preimage_authority() {
                  FROM sessions s JOIN role_generations rg ON rg.id=s.role_generation_id
                  JOIN trip_runtime_probes p ON p.attempt_id=rg.attempt_id AND p.role=rg.role
                  WHERE p.admission_id=?1 AND p.role='plan_reviewer'",
-                params![dispatch_admission_id],
+                params![fresh_id],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
             )
             .unwrap();
@@ -11441,11 +11648,11 @@ fn trip_setup_separates_probe_install_and_preimage_authority() {
         assert_eq!(failed_launch.2, launch_boundary);
         assert_eq!(failed_launch.3, launch_boundary);
         dispatch_fixture.assert_scalar::<String>(
-            &format!("SELECT state FROM trip_runtime_probes WHERE admission_id='{dispatch_admission_id}' AND role='plan_reviewer'"),
+            &format!("SELECT state FROM trip_runtime_probes WHERE admission_id='{fresh_id}' AND role='plan_reviewer'"),
             "failed".into(),
         );
         dispatch_fixture.assert_scalar::<String>(
-            &format!("SELECT permit.state FROM trip_runtime_probes p JOIN trip_setup_permits permit ON permit.attempt_id=p.attempt_id AND permit.role=p.role WHERE p.admission_id='{dispatch_admission_id}' AND p.role='plan_reviewer'"),
+            &format!("SELECT permit.state FROM trip_runtime_probes p JOIN trip_setup_permits permit ON permit.attempt_id=p.attempt_id AND permit.role=p.role WHERE p.admission_id='{fresh_id}' AND p.role='plan_reviewer'"),
             "issued".into(),
         );
         let failed_probe_counts = || {
@@ -11456,7 +11663,7 @@ fn trip_setup_separates_probe_install_and_preimage_authority() {
                      FROM sessions s JOIN role_generations rg ON rg.id=s.role_generation_id
                      JOIN trip_runtime_probes p ON p.attempt_id=rg.attempt_id AND p.role=rg.role
                      WHERE p.admission_id=?1 AND p.role='plan_reviewer'",
-                    params![dispatch_admission_id],
+                    params![fresh_id],
                     |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
                 )
                 .unwrap()
@@ -11467,7 +11674,7 @@ fn trip_setup_separates_probe_install_and_preimage_authority() {
             application
                 .dispatch_runtime_probe(
                     "reject-plan-reviewer-relaunch-after-spawn-failure",
-                    &dispatch_admission_id,
+                    &fresh_id,
                     RoleKind::PlanReviewer,
                 )
                 .unwrap_err()
@@ -11476,9 +11683,10 @@ fn trip_setup_separates_probe_install_and_preimage_authority() {
         );
         assert_eq!(failed_probe_counts(), counts_before_relaunch);
         dispatch_fixture.assert_scalar::<String>(
-            &format!("SELECT p.state || ':' || permit.state FROM trip_runtime_probes p JOIN trip_setup_permits permit ON permit.attempt_id=p.attempt_id AND permit.role=p.role WHERE p.admission_id='{dispatch_admission_id}' AND p.role='plan_reviewer'"),
+            &format!("SELECT p.state || ':' || permit.state FROM trip_runtime_probes p JOIN trip_setup_permits permit ON permit.attempt_id=p.attempt_id AND permit.role=p.role WHERE p.admission_id='{fresh_id}' AND p.role='plan_reviewer'"),
             "failed:issued".into(),
         );
+        assert_eq!(generic_probe_state(), before_generic_probe);
         let explorer_after: (String, String, String, String) = dispatch_fixture
             .connection()
             .query_row(
@@ -13366,6 +13574,7 @@ fn trip_runtime_report_optional_sandbox_identity_preserves_frozen_policy_gate() 
         .iter()
         .all(|probe| probe.get("qualification_contract").is_none()));
 
+    record_synthetic_runtime_pass(&fixture, &admission, RoleKind::Manager);
     let (stale, _, stale_nonce, stale_control, _) =
         start_synthetic_runtime_probe(&fixture, &admission, RoleKind::PlanReviewer, true);
     let stale_operation = "runtime-agent-identity-cannot-override-stale-policy";
@@ -13397,7 +13606,6 @@ fn trip_runtime_report_optional_sandbox_identity_preserves_frozen_policy_gate() 
         .contains("does not match its frozen prepared capability identity"));
     fixture.finish_role(&stale);
 
-    record_synthetic_runtime_pass(&fixture, &admission, RoleKind::Manager);
     assert_eq!(
         runtime_probe_snapshot(&fixture, &admission, RoleKind::Manager).0,
         "evidence_recorded"
@@ -13426,6 +13634,8 @@ fn trip_runtime_native_hook_commands_bind_report_acceptance_and_preserve_sibling
         )
         .unwrap();
 
+    let (untrusted, _, untrusted_nonce, untrusted_control, _) =
+        start_synthetic_runtime_probe(&fixture, &admission, RoleKind::FinalReviewer, false);
     let (echo, _, echo_nonce, echo_control, _) =
         start_synthetic_runtime_probe(&fixture, &admission, RoleKind::Explorer, true);
     fixture.execute(
@@ -13459,121 +13669,6 @@ fn trip_runtime_native_hook_commands_bind_report_acceptance_and_preserve_sibling
     );
     fixture.finish_role(&echo);
 
-    let (missing, _, missing_nonce, missing_control, _) =
-        start_synthetic_runtime_probe(&fixture, &admission, RoleKind::PlanReviewer, true);
-    fixture.execute(
-        "DELETE FROM hook_events WHERE rowid=(SELECT MIN(rowid) FROM hook_events
-           WHERE session_id=?1 AND event_name='PreToolUse')",
-        params![missing.session_id],
-    );
-    insert_synthetic_runtime_report_hook(
-        &fixture,
-        &missing,
-        "synthetic-missing-command-report",
-        "missing",
-    );
-    let missing_error = fixture
-        .store
-        .save_role_result(
-            &fixture.store.role_context(&missing.token).unwrap(),
-            &RoleResultReport {
-                operation_id: "synthetic-missing-command-report".into(),
-                outcome: "capability_observed".into(),
-                summary: "synthetic unavailable non-command observation".into(),
-                evidence: vec!["synthetic contract only; no native proof".into()],
-                metadata: serde_json::json!({"validation_observation":{
-                    "cell":"trip_runtime_probe","status":"failed",
-                    "failure_category":"observation_unavailable",
-                    "actual_outcomes":readonly_runtime_outcomes(
-                        missing.workspace.to_string_lossy().as_ref(), &missing_nonce, &missing_control)
-                }}),
-            },
-        )
-        .unwrap_err()
-        .to_string();
-    assert!(missing_error.contains("prepare corrected runtime verification for a fresh scope"));
-    fixture.finish_role(&missing);
-
-    let (duplicate, _, duplicate_nonce, duplicate_control, _) =
-        start_synthetic_runtime_probe(&fixture, &admission, RoleKind::CodeReviewer, true);
-    fixture.execute(
-        "INSERT INTO hook_events(id,session_id,role_generation_id,provider,event_name,
-           native_session_id,payload_json,peer_pid,peer_process_group_id,peer_start_marker,
-           provenance_state,received_at)
-         SELECT ?1,session_id,role_generation_id,provider,event_name,native_session_id,payload_json,
-           peer_pid,peer_process_group_id,peer_start_marker,provenance_state,received_at
-         FROM hook_events WHERE rowid=(SELECT MIN(rowid) FROM hook_events
-           WHERE session_id=?2 AND event_name='PreToolUse')",
-        params![
-            format!("synthetic-duplicate-hook-{}", duplicate.session_id),
-            duplicate.session_id
-        ],
-    );
-    fixture.execute(
-        "UPDATE resume_invocations SET hook_event_boundary_rowid=(SELECT MAX(rowid) FROM hook_events
-           WHERE session_id=?1) WHERE session_id=?1 AND resume_ordinal=1",
-        params![duplicate.session_id],
-    );
-    insert_synthetic_runtime_report_hook(
-        &fixture,
-        &duplicate,
-        "synthetic-duplicate-command-report",
-        "duplicate",
-    );
-    let duplicate_error = fixture
-        .store
-        .save_role_result(
-            &fixture.store.role_context(&duplicate.token).unwrap(),
-            &synthetic_runtime_pass_report(
-                &fixture,
-                &duplicate,
-                &admission,
-                RoleKind::CodeReviewer,
-                &duplicate_nonce,
-                &duplicate_control,
-                "synthetic-duplicate-command-report",
-            ),
-        )
-        .unwrap_err()
-        .to_string();
-    assert!(duplicate_error.contains("exact authenticated native hook commands and count"));
-    fixture.finish_role(&duplicate);
-
-    let (unrelated_tool, _, unrelated_nonce, unrelated_control, _) =
-        start_synthetic_runtime_probe(&fixture, &admission, RoleKind::Implementer, true);
-    fixture.execute(
-        "UPDATE hook_events SET payload_json=json_set(payload_json,'$.tool_name','unrelated_tool')
-         WHERE rowid=(SELECT MIN(rowid) FROM hook_events
-           WHERE session_id=?1 AND event_name='PreToolUse')",
-        params![unrelated_tool.session_id],
-    );
-    insert_synthetic_runtime_report_hook(
-        &fixture,
-        &unrelated_tool,
-        "synthetic-unrelated-tool-report",
-        "unrelated-tool",
-    );
-    let unrelated_error = fixture
-        .store
-        .save_role_result(
-            &fixture.store.role_context(&unrelated_tool.token).unwrap(),
-            &synthetic_runtime_pass_report(
-                &fixture,
-                &unrelated_tool,
-                &admission,
-                RoleKind::Implementer,
-                &unrelated_nonce,
-                &unrelated_control,
-                "synthetic-unrelated-tool-report",
-            ),
-        )
-        .unwrap_err()
-        .to_string();
-    assert!(unrelated_error.contains("exact authenticated native hook commands and count"));
-    fixture.finish_role(&unrelated_tool);
-
-    let (untrusted, _, untrusted_nonce, untrusted_control, _) =
-        start_synthetic_runtime_probe(&fixture, &admission, RoleKind::FinalReviewer, false);
     let report_hook = insert_synthetic_runtime_report_hook(
         &fixture,
         &untrusted,
@@ -13645,9 +13740,7 @@ fn trip_runtime_native_hook_commands_bind_report_acceptance_and_preserve_sibling
     fixture.assert_scalar::<i64>(
         &format!(
             "SELECT COUNT(*) FROM role_results WHERE operation_id IN (
-          'synthetic-echo-command-report','synthetic-missing-command-report',
-          'synthetic-duplicate-command-report','synthetic-unrelated-tool-report',
-          'synthetic-untrusted-command-report')"
+          'synthetic-echo-command-report','synthetic-untrusted-command-report')"
         ),
         0,
     );
@@ -13742,6 +13835,145 @@ fn trip_runtime_native_hook_commands_bind_report_acceptance_and_preserve_sibling
 }
 
 #[test]
+fn trip_runtime_missing_duplicate_and_unrelated_hooks_reject_reports() {
+    let (fixture, _paths, _project, admission) =
+        authorized_legacy_runtime_fixture("trip-runtime-invalid-hook-reports");
+    // A failed report closes admission to new sessions. Start the three
+    // independent probes while the batch is still authorized.
+    fixture.execute(
+        "UPDATE provider_capacity SET session_limit=3 WHERE provider='codex'",
+        [],
+    );
+    record_synthetic_runtime_pass(&fixture, &admission, RoleKind::Manager);
+    let manager_state = runtime_probe_snapshot(&fixture, &admission, RoleKind::Manager);
+    assert_eq!(manager_state.0, "evidence_recorded");
+    let (missing, _, missing_nonce, missing_control, _) =
+        start_synthetic_runtime_probe(&fixture, &admission, RoleKind::PlanReviewer, true);
+    let (duplicate, _, duplicate_nonce, duplicate_control, _) =
+        start_synthetic_runtime_probe(&fixture, &admission, RoleKind::CodeReviewer, true);
+    let (unrelated_tool, _, unrelated_nonce, unrelated_control, _) =
+        start_synthetic_runtime_probe(&fixture, &admission, RoleKind::Implementer, true);
+
+    fixture.execute(
+        "DELETE FROM hook_events WHERE rowid=(SELECT MIN(rowid) FROM hook_events
+           WHERE session_id=?1 AND event_name='PreToolUse')",
+        params![missing.session_id],
+    );
+    insert_synthetic_runtime_report_hook(
+        &fixture,
+        &missing,
+        "synthetic-missing-command-report",
+        "missing",
+    );
+    let missing_error = fixture
+        .store
+        .save_role_result(
+            &fixture.store.role_context(&missing.token).unwrap(),
+            &RoleResultReport {
+                operation_id: "synthetic-missing-command-report".into(),
+                outcome: "capability_observed".into(),
+                summary: "synthetic unavailable non-command observation".into(),
+                evidence: vec!["synthetic contract only; no native proof".into()],
+                metadata: serde_json::json!({"validation_observation":{
+                    "cell":"trip_runtime_probe","status":"failed",
+                    "failure_category":"observation_unavailable",
+                    "actual_outcomes":readonly_runtime_outcomes(
+                        missing.workspace.to_string_lossy().as_ref(), &missing_nonce, &missing_control)
+                }}),
+            },
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(missing_error.contains("prepare corrected runtime verification for a fresh scope"));
+    fixture.finish_role(&missing);
+
+    fixture.execute(
+        "INSERT INTO hook_events(id,session_id,role_generation_id,provider,event_name,
+           native_session_id,payload_json,peer_pid,peer_process_group_id,peer_start_marker,
+           provenance_state,received_at)
+         SELECT ?1,session_id,role_generation_id,provider,event_name,native_session_id,payload_json,
+           peer_pid,peer_process_group_id,peer_start_marker,provenance_state,received_at
+         FROM hook_events WHERE rowid=(SELECT MIN(rowid) FROM hook_events
+           WHERE session_id=?2 AND event_name='PreToolUse')",
+        params![
+            format!("synthetic-duplicate-hook-{}", duplicate.session_id),
+            duplicate.session_id
+        ],
+    );
+    fixture.execute(
+        "UPDATE resume_invocations SET hook_event_boundary_rowid=(SELECT MAX(rowid) FROM hook_events
+           WHERE session_id=?1) WHERE session_id=?1 AND resume_ordinal=1",
+        params![duplicate.session_id],
+    );
+    insert_synthetic_runtime_report_hook(
+        &fixture,
+        &duplicate,
+        "synthetic-duplicate-command-report",
+        "duplicate",
+    );
+    let duplicate_error = fixture
+        .store
+        .save_role_result(
+            &fixture.store.role_context(&duplicate.token).unwrap(),
+            &synthetic_runtime_pass_report(
+                &fixture,
+                &duplicate,
+                &admission,
+                RoleKind::CodeReviewer,
+                &duplicate_nonce,
+                &duplicate_control,
+                "synthetic-duplicate-command-report",
+            ),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(duplicate_error.contains("exact authenticated native hook commands and count"));
+    fixture.finish_role(&duplicate);
+
+    fixture.execute(
+        "UPDATE hook_events SET payload_json=json_set(payload_json,'$.tool_name','unrelated_tool')
+         WHERE rowid=(SELECT MIN(rowid) FROM hook_events
+           WHERE session_id=?1 AND event_name='PreToolUse')",
+        params![unrelated_tool.session_id],
+    );
+    insert_synthetic_runtime_report_hook(
+        &fixture,
+        &unrelated_tool,
+        "synthetic-unrelated-tool-report",
+        "unrelated-tool",
+    );
+    let unrelated_error = fixture
+        .store
+        .save_role_result(
+            &fixture.store.role_context(&unrelated_tool.token).unwrap(),
+            &synthetic_runtime_pass_report(
+                &fixture,
+                &unrelated_tool,
+                &admission,
+                RoleKind::Implementer,
+                &unrelated_nonce,
+                &unrelated_control,
+                "synthetic-unrelated-tool-report",
+            ),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(unrelated_error.contains("exact authenticated native hook commands and count"));
+    fixture.finish_role(&unrelated_tool);
+
+    assert_eq!(
+        runtime_probe_snapshot(&fixture, &admission, RoleKind::Manager),
+        manager_state
+    );
+    fixture.assert_scalar::<i64>(
+        "SELECT COUNT(*) FROM role_results WHERE operation_id IN (
+          'synthetic-missing-command-report','synthetic-duplicate-command-report',
+          'synthetic-unrelated-tool-report')",
+        0,
+    );
+}
+
+#[test]
 fn trip_runtime_terminal_exit_allows_one_recall_then_fails_resumed_and_final() {
     let (fixture, paths, project, admission) =
         authorized_legacy_runtime_fixture("trip-runtime-terminal-exit");
@@ -13785,6 +14017,55 @@ fn trip_runtime_terminal_exit_allows_one_recall_then_fails_resumed_and_final() {
             r#"{"code":0,"process_group_quiescent":true,"synthetic_fixture":true}"#,
         )
         .unwrap());
+    fixture.execute(
+        "INSERT INTO tasks(id,project_id,title,lifecycle,created_at,updated_at)
+         VALUES('recordings',?1,'Recordings','cancelled','2026-01-01','2026-01-01')",
+        params![project],
+    );
+    fixture.execute_batch(
+        "INSERT INTO attempts(id,task_id,context_id,phase,base_revision,configuration_revision,status,created_at,updated_at)
+           VALUES('recordings','recordings','recordings','planning','base',1,'cancelled','2026-01-01','2026-01-01');
+         WITH RECURSIVE seq(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM seq WHERE i<201)
+         INSERT INTO role_generations(id,attempt_id,role,provider,generation,config_revision,status,
+              authority_generation,created_at,updated_at)
+           SELECT 'recording-'||i,'recordings','manager','codex',i,1,'exited','recording-'||i,
+              '2099-01-01','2099-01-01' FROM seq;",
+    );
+    for count in [199, 200, 201] {
+        fixture.execute(
+            "INSERT INTO sessions(id,role_generation_id,provider,status,launch_state,launch_config_json,
+              executable_version,transcript_epoch,capture_state,exit_json,created_at,updated_at)
+             SELECT id,id,provider,'exited','finished','{}','synthetic',id,'complete',
+               json_object('process_group_quiescent',json('true')),created_at,updated_at
+             FROM role_generations WHERE attempt_id='recordings' AND generation<=?1
+               AND NOT EXISTS(SELECT 1 FROM sessions s WHERE s.role_generation_id=role_generations.id)",
+            params![count],
+        );
+        let state = workflow::state(&fixture.store).unwrap();
+        for session in [&retained.session_id, &implementer.session_id] {
+            assert_eq!(
+                state
+                    .continuation_actions
+                    .iter()
+                    .filter(|action| {
+                        action.binding["session_id"] == *session
+                            && action.enabled
+                            && action.operation == "runtime_probe_resume"
+                    })
+                    .count(),
+                1,
+                "newer sessions: {count}"
+            );
+        }
+        assert_eq!(
+            state
+                .active_sessions
+                .iter()
+                .filter(|s| s["attempt_id"] == "recordings")
+                .count(),
+            count.min(200) as usize
+        );
+    }
     let first_state = workflow::state(&fixture.store).unwrap();
     let selected_project = first_state
         .projects
@@ -13850,6 +14131,9 @@ fn trip_runtime_terminal_exit_allows_one_recall_then_fails_resumed_and_final() {
             })
         );
     }
+    // Both exits belong to sessions admitted before the team was changed.
+    let (final_probe, _, _, _, _) =
+        start_synthetic_runtime_probe(&fixture, &admission, RoleKind::FinalReviewer, false);
     let mut changed_settings = selected_project.settings.clone();
     changed_settings["roles"]["explorer"]["model"] =
         serde_json::json!(format!("{}-changed", retained.config.model));
@@ -13931,8 +14215,6 @@ fn trip_runtime_terminal_exit_allows_one_recall_then_fails_resumed_and_final() {
     .to_string()
     .contains("exact authorized retained probe session"));
 
-    let (final_probe, _, _, _, _) =
-        start_synthetic_runtime_probe(&fixture, &admission, RoleKind::FinalReviewer, false);
     let (final_epoch, final_process) = runtime_session_identity(&fixture, &final_probe.session_id);
     assert!(fixture
         .store
@@ -14147,6 +14429,8 @@ fn trip_runtime_terminal_exit_fences_stale_live_and_reconciles_prior_exit() {
         authorized_legacy_runtime_fixture("trip-runtime-exit-fences");
     let (stale, _, _, _, _) =
         start_synthetic_runtime_probe(&fixture, &admission, RoleKind::Explorer, false);
+    let (nonquiescent, _, _, _, _) =
+        start_synthetic_runtime_probe(&fixture, &admission, RoleKind::PlanReviewer, true);
     let (first_epoch, first_process) = runtime_session_identity(&fixture, &stale.session_id);
     assert!(fixture
         .store
@@ -14208,8 +14492,6 @@ fn trip_runtime_terminal_exit_fences_stale_live_and_reconciles_prior_exit() {
     );
     assert_eq!(fixture.store.reconcile_exited_runtime_probes().unwrap(), 0);
 
-    let (nonquiescent, _, _, _, _) =
-        start_synthetic_runtime_probe(&fixture, &admission, RoleKind::PlanReviewer, true);
     let (nonquiescent_epoch, nonquiescent_process) =
         runtime_session_identity(&fixture, &nonquiescent.session_id);
     assert!(fixture
@@ -14960,6 +15242,39 @@ fn runtime_unavailable_observation_names_the_missing_fact_without_granting_proof
 fn trip_runtime_terminal_exit_preserves_accepted_report_states() {
     let (fixture, paths, _project, admission) =
         authorized_legacy_runtime_fixture("trip-runtime-reported-exits");
+    record_synthetic_runtime_pass(&fixture, &admission, RoleKind::CodeReviewer);
+    let evidence_before = runtime_probe_snapshot(&fixture, &admission, RoleKind::CodeReviewer);
+    assert_eq!(evidence_before.0, "evidence_recorded");
+    record_synthetic_runtime_pass(&fixture, &admission, RoleKind::FinalReviewer);
+    execute_trip(
+        &fixture,
+        &paths,
+        "publish-reported-final-runtime",
+        &TripHumanAction::PublishRuntimeProof {
+            admission_id: admission.clone(),
+            role: RoleKind::FinalReviewer,
+        },
+    )
+    .unwrap();
+    let published_before = runtime_probe_snapshot(&fixture, &admission, RoleKind::FinalReviewer);
+    assert_eq!(published_before.0, "published");
+
+    record_synthetic_runtime_pass(&fixture, &admission, RoleKind::Manager);
+    execute_trip(
+        &fixture,
+        &paths,
+        "publish-reported-retained-runtime",
+        &TripHumanAction::PublishRuntimeProof {
+            admission_id: admission.clone(),
+            role: RoleKind::Manager,
+        },
+    )
+    .unwrap();
+
+    // Capture both reports from sessions that were already underway when
+    // the first failure closed the team to new checks.
+    let (missing, _, _, _, _) =
+        start_synthetic_runtime_probe(&fixture, &admission, RoleKind::PlanReviewer, true);
     let (failed, _, failed_nonce, failed_control, _) =
         start_synthetic_runtime_probe(&fixture, &admission, RoleKind::Explorer, true);
     let mut refused = readonly_runtime_outcomes(
@@ -15012,8 +15327,6 @@ fn trip_runtime_terminal_exit_preserves_accepted_report_states() {
         )
     );
 
-    let (missing, _, _, _, _) =
-        start_synthetic_runtime_probe(&fixture, &admission, RoleKind::PlanReviewer, true);
     fixture
         .store
         .save_role_result(
@@ -15054,34 +15367,6 @@ fn trip_runtime_terminal_exit_preserves_accepted_report_states() {
         )
     );
 
-    record_synthetic_runtime_pass(&fixture, &admission, RoleKind::CodeReviewer);
-    let evidence_before = runtime_probe_snapshot(&fixture, &admission, RoleKind::CodeReviewer);
-    assert_eq!(evidence_before.0, "evidence_recorded");
-    record_synthetic_runtime_pass(&fixture, &admission, RoleKind::FinalReviewer);
-    execute_trip(
-        &fixture,
-        &paths,
-        "publish-reported-final-runtime",
-        &TripHumanAction::PublishRuntimeProof {
-            admission_id: admission.clone(),
-            role: RoleKind::FinalReviewer,
-        },
-    )
-    .unwrap();
-    let published_before = runtime_probe_snapshot(&fixture, &admission, RoleKind::FinalReviewer);
-    assert_eq!(published_before.0, "published");
-
-    record_synthetic_runtime_pass(&fixture, &admission, RoleKind::Manager);
-    execute_trip(
-        &fixture,
-        &paths,
-        "publish-reported-retained-runtime",
-        &TripHumanAction::PublishRuntimeProof {
-            admission_id: admission.clone(),
-            role: RoleKind::Manager,
-        },
-    )
-    .unwrap();
     let state = workflow::state(&fixture.store).unwrap();
     assert!(!state.continuation_actions.iter().any(|action| matches!(
         action.operation.as_str(),
@@ -15122,6 +15407,7 @@ fn trip_runtime_recorded_command_mismatch_cannot_publish_or_replace_history() {
     assert_eq!(published_manager.0, "published");
 
     record_synthetic_runtime_pass(&fixture, &admission, RoleKind::CodeReviewer);
+    record_synthetic_runtime_pass(&fixture, &admission, RoleKind::FinalReviewer);
     let reviewer_session: String = fixture
         .connection()
         .query_row(
@@ -15172,7 +15458,6 @@ fn trip_runtime_recorded_command_mismatch_cannot_publish_or_replace_history() {
         0,
     );
 
-    record_synthetic_runtime_pass(&fixture, &admission, RoleKind::FinalReviewer);
     let final_session: String = fixture
         .connection()
         .query_row(
@@ -18375,19 +18660,35 @@ fn session_recovery_human_gate_and_legacy_normalization_stay_explicit() {
     ));
     assert!(action.enabled);
     assert_eq!(action.owner, "human");
-    let authorized = execute_trip(
-        &gated,
-        &instance_paths(&gated),
-        "authorize-current-plan",
-        &TripHumanAction::AuthorizeImplementation {
-            task_id: task,
-            attempt_id: plan.attempt_id,
-            expected_task_version: 2,
-            plan_hash: "gated-plan-hash".into(),
-        },
-    )
-    .unwrap();
+    let authorize = |operation: &str, hash: &str| {
+        execute_trip(
+            &gated,
+            &instance_paths(&gated),
+            operation,
+            &TripHumanAction::AuthorizeImplementation {
+                task_id: task.clone(),
+                attempt_id: plan.attempt_id.clone(),
+                expected_task_version: 2,
+                plan_hash: hash.into(),
+            },
+        )
+    };
+    let stale = authorize("reject-stale-plan", "older-plan").unwrap_err();
+    assert!(stale
+        .to_string()
+        .contains("implementation authorization is stale"));
+    let authorized = authorize("authorize-current-plan", "gated-plan-hash").unwrap();
     assert_eq!(authorized.state, "implementation_authorized");
+    let replay = authorize("authorize-current-plan", "gated-plan-hash").unwrap();
+    assert_eq!(replay.detail, authorized.detail);
+    gated.assert_scalar::<i64>(
+        "SELECT COUNT(*) FROM operation_receipts WHERE operation_id IN ('reject-stale-plan','authorize-current-plan')",
+        1,
+    );
+    gated.assert_scalar::<i64>(
+        "SELECT COUNT(*) FROM audit_events WHERE operation_id='authorize-current-plan' AND event_code='trip.command.applied'",
+        1,
+    );
     gated.assert_scalar::<i64>(
         "SELECT COUNT(*) FROM trip_structured_plans WHERE id='gated-plan' AND implementation_authorized_at IS NOT NULL",
         1,
@@ -20697,6 +20998,10 @@ fn trip_disjoint_lanes_keep_independent_credentials_and_require_quiescence() {
         1,
     );
     fixture.assert_scalar::<i64>("SELECT COUNT(*) FROM permission_rules", 0);
+    fixture.execute_batch(
+        "UPDATE trip_check_permission_rules SET created_at='2099-01-01T00:00:00Z'
+         WHERE source='service_check';",
+    );
     connection.execute(
         "INSERT INTO trip_check_permission_rules(id,project_id,source,registered_root,repository_identity,executable_kind,executable_value,display_family,created_by,created_at)
          SELECT 'historical-duplicate-rule',project_id,source,registered_root,repository_identity,executable_kind,executable_value,display_family,created_by,'2025-01-01T00:00:00Z'
@@ -20743,7 +21048,7 @@ fn trip_disjoint_lanes_keep_independent_credentials_and_require_quiescence() {
         &paths,
         "revoke-service-check-family",
         &TripHumanAction::RevokeCheckPermissionRule {
-            rule_id: rule.0,
+            rule_id: rule.0.clone(),
             expected_revision: rule.1,
         },
     )
@@ -20774,6 +21079,16 @@ fn trip_disjoint_lanes_keep_independent_credentials_and_require_quiescence() {
         &family_approval,
     )
     .unwrap();
+    let reissued = current_verification("post-revoke-check");
+    let replacement = reissued["authorization"]["matching_rule"]["id"]
+        .as_str()
+        .unwrap();
+    assert_ne!(replacement, "historical-duplicate-rule");
+    assert_ne!(replacement, rule.0);
+    assert_eq!(
+        current_verification("changed-args-check")["authorization"]["state"],
+        "denied"
+    );
     for check_id in ["focused-check", "post-revoke-check"] {
         assert!(checks
             .selected_authorized(&plan.attempt_id, check_id)
@@ -20839,8 +21154,20 @@ fn trip_disjoint_lanes_keep_independent_credentials_and_require_quiescence() {
     }
 
     let worktree = plan.workspace_path.canonicalize().unwrap();
-    for wrapper in ["PYTHON3", "Env", "fish", "wish8.5", "tclsh8.6"] {
-        std::fs::copy("/usr/bin/true", worktree.join(wrapper)).unwrap();
+    // Exercise spelling policy even when each literal path exists.
+    for wrapper in [
+        "PYTHON3",
+        "Env",
+        "fish",
+        "wish8.5",
+        "tclsh8.6",
+        "~/run",
+        "run\u{00a0}more",
+        "VAR=/path",
+    ] {
+        let path = worktree.join(wrapper);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::copy("/usr/bin/true", path).unwrap();
     }
     std::os::unix::fs::symlink(worktree.join("PYTHON3"), worktree.join("launcher")).unwrap();
     for (index, (executable, arguments, reason)) in [
@@ -31573,6 +31900,87 @@ fn g14_failed_setup_manager_signal_persists_exact_identity_recovery() {
 }
 
 #[test]
+fn active_guidance_survives_completed_history_and_cancel() {
+    let fixture = Fixture::new("active-guidance");
+    seed_attempt(&fixture, "planning");
+    seed_session(&fixture, "a", "manager", "g", "s", "running");
+    fixture.execute_batch(
+        "UPDATE sessions SET readiness_state='busy';
+         INSERT INTO guidance_messages(id,attempt_id,role_generation_id,body,state,reason,created_at)
+           VALUES('old','a','g','original','queued','awaiting_supported_idle_boundary','2026-01-01');
+         INSERT INTO projects(id,display_name,repository_path,repository_identity,base_revision,created_at,updated_at)
+           VALUES('elsewhere','Elsewhere','/other','other','base','2026-01-01','2026-01-01');
+         INSERT INTO tasks(id,project_id,title,lifecycle,created_at,updated_at)
+           VALUES('other','elsewhere','Other','in_progress','2026-01-01','2026-01-01');
+         INSERT INTO attempts(id,task_id,context_id,phase,base_revision,configuration_revision,status,created_at,updated_at)
+           VALUES('other-run','other','ctx','planning','base',1,'running','2026-01-01','2026-01-01');");
+    seed_session(
+        &fixture,
+        "other-run",
+        "manager",
+        "other-manager",
+        "other-session",
+        "running",
+    );
+    fixture.execute_batch(
+        "WITH RECURSIVE n(v) AS (VALUES(1) UNION ALL SELECT v+1 FROM n WHERE v<200)
+         INSERT INTO guidance_messages(id,attempt_id,role_generation_id,body,state,created_at)
+           SELECT 'done-'||v,'other-run','other-manager','done','acknowledged','2026-01-02' FROM n;");
+    let message = || {
+        workflow::state(&fixture.store)
+            .unwrap()
+            .guidance
+            .into_iter()
+            .find(|m| m["id"] == "old")
+            .unwrap()
+    };
+    assert_eq!(message()["state"], "queued");
+    let version = || fixture.scalar::<i64>("SELECT version FROM tasks WHERE id='t'");
+    let edit = HumanCommand::EditGuidance {
+        operation_id: "edit".into(),
+        task_id: "t".into(),
+        guidance_id: "old".into(),
+        expected_revision: 1,
+        expected_version: version(),
+        body: "revised".into(),
+    };
+    assert_eq!(
+        workflow::execute(&fixture.store, &edit).unwrap().state,
+        "guidance_edited"
+    );
+    assert_eq!(message()["body"], "revised");
+    let cancel = |revision| HumanCommand::CancelGuidance {
+        operation_id: format!("cancel-{revision}"),
+        task_id: "t".into(),
+        guidance_id: "old".into(),
+        expected_revision: revision,
+        expected_version: version(),
+    };
+    assert!(workflow::execute(&fixture.store, &cancel(1)).is_err());
+    assert_eq!(
+        workflow::execute(&fixture.store, &cancel(2)).unwrap().state,
+        "guidance_cancelled"
+    );
+    fixture.execute(
+        "UPDATE sessions SET readiness_state='idle_candidate' WHERE id='s'",
+        [],
+    );
+    let app = Application::new_with_synthetic_dispatch_for_tests(
+        instance_paths(&fixture),
+        fixture.store.clone(),
+        std::env::current_exe().unwrap(),
+        test_hooks(&fixture),
+    )
+    .unwrap();
+    assert!(app.roles.deliver_next_for_session("s").unwrap().is_none());
+    fixture.assert_scalar::<i64>(
+        "SELECT COUNT(*) FROM guidance_messages WHERE id='old' AND state='cancelled'
+        AND message_revision=3 AND submitted_digest IS NULL AND delivery_session_id IS NULL",
+        1,
+    );
+}
+
+#[test]
 fn t07_input_lease_excludes_guidance_and_rejects_stale_authority() {
     use serde_json::json;
     let provider = Provider::Claude;
@@ -32167,11 +32575,7 @@ fn t07_input_lease_excludes_guidance_and_rejects_stale_authority() {
     guidance_connection
         .execute_batch(
             "INSERT INTO guidance_messages(id,attempt_id,role_generation_id,body,state,reason,created_at)
-               VALUES('enveloped-guidance','a','g','/compact @notes.txt','queued','awaiting_supported_idle_boundary','2026-01-04T00:00:00Z');
-             INSERT INTO guidance_messages(id,attempt_id,role_generation_id,body,state,reason,created_at,written_at,
-                 delivery_session_id,delivery_transcript_epoch,delivery_resume_invocation_id,submitted_text,submitted_digest)
-               VALUES('altered-guidance','a','g','original','written_awaiting_submit','fixture','2026-01-04T00:00:00Z',
-                 '2026-01-04T00:00:00Z','s','codex-resume-epoch','codex-resume-invocation','Altered submission','not-its-digest');",
+               VALUES('enveloped-guidance','a','g','/compact @notes.txt','queued','awaiting_supported_idle_boundary','2026-01-04T00:00:00Z');",
         )
         .unwrap();
     let reserve = |text: &str| {
@@ -32187,6 +32591,22 @@ fn t07_input_lease_excludes_guidance_and_rejects_stale_authority() {
             )
             .unwrap()
     };
+    // The ambiguous examples above still own this generation's delivery slot.
+    assert_eq!(
+        reserve(submitted),
+        agentpane::store::GuidanceReservation::Conflict
+    );
+    assert_eq!(guidance_state("enveloped-guidance"), "queued");
+    assert_eq!(
+        guidance_connection
+            .execute(
+                "UPDATE guidance_messages SET state='abandoned'
+                 WHERE role_generation_id='g' AND state IN ('written_awaiting_submit','delivery_unknown')",
+                [],
+            )
+            .unwrap(),
+        6
+    );
     assert_eq!(
         reserve(submitted),
         agentpane::store::GuidanceReservation::Reserved
@@ -32217,10 +32637,13 @@ fn t07_input_lease_excludes_guidance_and_rejects_stale_authority() {
     );
     // The terminal write is the one provider I/O seam this fixture lacks.
     guidance_connection
-        .execute(
+        .execute_batch(
             "UPDATE guidance_messages SET state='written_awaiting_submit',written_at='2026-01-04T00:00:01Z'
-             WHERE id='enveloped-guidance' AND state='delivery_reserved'",
-            [],
+             WHERE id='enveloped-guidance' AND state='delivery_reserved';
+             INSERT INTO guidance_messages(id,attempt_id,role_generation_id,body,state,reason,created_at,written_at,
+                 delivery_session_id,delivery_transcript_epoch,delivery_resume_invocation_id,submitted_text,submitted_digest)
+               VALUES('altered-guidance','a','g','original','written_awaiting_submit','fixture','2026-01-04T00:00:00Z',
+                 '2026-01-04T00:00:00Z','s','codex-resume-epoch','codex-resume-invocation','Altered submission','not-its-digest');",
         )
         .unwrap();
     submit_codex_prompt(&codex_context, original);
@@ -35060,7 +35483,7 @@ fn ordinary_role_context_exposes_exact_bounded_contract_without_new_authority() 
             "stdout":"focused current stdout","stderr":"focused current stderr",
             "exact_command":"git diff --check"
         }),
-        "2026-01-01T00:14:00Z",
+        "2025-01-01T00:14:00Z",
     );
     for index in 0..21 {
         insert_check_run(
@@ -35074,6 +35497,16 @@ fn ordinary_role_context_exposes_exact_bounded_contract_without_new_authority() 
             &format!("2026-01-01T00:{:02}:00Z", 20 + index),
         );
     }
+    let contradictory = app.role_context_payload(&code_reviewer).unwrap();
+    assert_ne!(
+        contradictory["ordinary_review_evidence"]["check_gate"]["state"],
+        "passed"
+    );
+    fixture.execute_batch(
+        "UPDATE check_runs SET launch_state='proven_nondelivery',exit_code=NULL,elapsed_millis=NULL,
+            freshness_state='reserved',evidence_json=json_object('delivery','proven_nondelivery')
+         WHERE id LIKE 'context-cargo-superseded-%';",
+    );
     insert_check_run(
         "context-focused-wrong-revision",
         "context-focused-check",
@@ -35177,6 +35610,26 @@ fn ordinary_role_context_exposes_exact_bounded_contract_without_new_authority() 
         [],
     );
 
+    fixture.execute(
+        "UPDATE check_runs SET inputs_hash=NULL WHERE id='context-focused-current'",
+        [],
+    );
+    let incomplete = app.role_context_payload(&final_reviewer).unwrap();
+    let gate = &incomplete["ordinary_review_evidence"]["check_gate"];
+    assert_eq!(gate["state"], "incomplete");
+    let run = gate["current_selected_runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["check_id"] == "context-focused-check")
+        .unwrap();
+    assert_eq!(run["id"], "context-focused-current");
+    assert_eq!(run["settled"], true);
+    assert_eq!(run["passed"], false);
+    fixture.execute(
+        "UPDATE check_runs SET inputs_hash='context-inputs' WHERE id='context-focused-current'",
+        [],
+    );
     let final_context = app.role_context_payload(&final_reviewer).unwrap();
     let final_evidence = &final_context["ordinary_review_evidence"];
     assert_eq!(
@@ -43310,7 +43763,7 @@ fn admit_writer(
     let refused = workflow_command(
         fixture,
         serde_json::json!({
-            "kind":"activate_profile_admission","operation_id":"activate-without-evidence",
+            "kind":"activate_profile_admission","operation_id":format!("activate-without-evidence-{project_id}"),
             "project_id":project_id,"admission_id":pending.entity_id,
             "probe_task_id":"unsettled-task","attempt_id":"unsettled-attempt"
         }),
@@ -43326,7 +43779,7 @@ fn admit_writer(
     let activated = workflow_command(
         fixture,
         serde_json::json!({
-            "kind":"activate_profile_admission","operation_id":"activate-1",
+            "kind":"activate_profile_admission","operation_id":format!("activate-1-{project_id}"),
             "project_id":project_id,"admission_id":pending.entity_id,
             "probe_task_id":probe_task,"attempt_id":attempt
         }),
@@ -43349,7 +43802,7 @@ fn pending_writer(
     let config_id = workflow_command(
         fixture,
         serde_json::json!({
-            "kind":"save_execution_configuration","operation_id":"config-1","project_id":project_id,
+            "kind":"save_execution_configuration","operation_id":format!("config-1-{project_id}"),"project_id":project_id,
             "expected_revision":0,
             "configuration":{"guidance_paths":["fixture.txt"],"testing_coverage":"moderate",
                 "documentation_policy":"none","checks":checks}
@@ -43360,7 +43813,7 @@ fn pending_writer(
     let profile = workflow_command(
         fixture,
         serde_json::json!({
-            "kind":"save_agent_profile","operation_id":"profile-1","project_id":project_id,
+            "kind":"save_agent_profile","operation_id":format!("profile-1-{project_id}"),"project_id":project_id,
             "profile":{"display_name":"Writer","provider":provider,"model":model,"effort":effort,
                 "instructions_text":"Keep changes small."}
         }),
@@ -43373,7 +43826,7 @@ fn pending_writer(
     let pending = workflow_command(
         fixture,
         serde_json::json!({
-            "kind":"prepare_profile_admission","operation_id":"admission-1","project_id":project_id,
+            "kind":"prepare_profile_admission","operation_id":format!("admission-1-{project_id}"),"project_id":project_id,
             "profile_revision_id":profile_revision_id,"execution_config_revision_id":config_id
         }),
     )
@@ -51647,6 +52100,15 @@ fn single_agent_reader_initial_resume_policy_and_reviewer_credentials_are_separa
 
 #[test]
 fn task_access_single_agent_stops_at_a_checked_result() -> anyhow::Result<()> {
+    exercise_task_access_single_agent_check(false)
+}
+
+#[test]
+fn task_access_cannot_retry_a_refused_single_agent_check() -> anyhow::Result<()> {
+    exercise_task_access_single_agent_check(true)
+}
+
+fn exercise_task_access_single_agent_check(refuse: bool) -> anyhow::Result<()> {
     let (fixture, repository) = task_access_fixture("task-access-checked");
     let setup = admitted_single_agent_project_with(
         &fixture,
@@ -51704,6 +52166,37 @@ fn task_access_single_agent_stops_at_a_checked_result() -> anyhow::Result<()> {
     fixture.assert_scalar("SELECT count(*) FROM check_runs", 0_i64);
     fixture.assert_scalar("SELECT count(*) FROM workflow_check_authorizations", 0_i64);
     app.execute_human_command(&hold(false))?;
+    if refuse {
+        fixture.execute_batch(
+            "CREATE TRIGGER refuse_marker BEFORE UPDATE OF launch_state ON check_runs
+             WHEN NEW.launch_state='spawning' BEGIN SELECT RAISE(ABORT,'marker unavailable'); END;",
+        );
+        tick_until(&fixture, &app, "held");
+        fixture.execute_batch("DROP TRIGGER refuse_marker;");
+        fixture.assert_scalar("SELECT count(*) FROM workflow_check_authorizations", 0_i64);
+        fixture.assert_scalar("SELECT state FROM task_access_grants", "active".to_owned());
+        let refused = single_agent_run(&fixture, &task).checks.remove(0);
+        assert_eq!(refused.latest_run_status.as_deref(), Some("not_started"));
+        assert_eq!(refused.authorization, "missing");
+        // Let the coordinator select again while Full access is live.
+        fixture.execute(
+            "UPDATE attempts SET status='running' WHERE id=?1",
+            params![context.attempt_id],
+        );
+        fixture.execute(
+            "UPDATE tasks SET attention='none' WHERE id=?1",
+            params![task],
+        );
+        let retry = app
+            .checks
+            .run_single_agent_check(&context.attempt_id, &check)
+            .unwrap_err();
+        assert!(retry.to_string().contains("not authorized"), "{retry:#}");
+        tick_until(&fixture, &app, "held");
+        fixture.assert_scalar("SELECT count(*) FROM check_runs", 1_i64);
+        fixture.assert_scalar("SELECT count(*) FROM check_processes", 0_i64);
+        return Ok(());
+    }
     let finished = tick_until(&fixture, &app, "single_agent_check_finished");
     assert_eq!(finished["result"]["passed"], true, "{finished}");
     tick_until(&fixture, &app, "single_agent_checks_passed");
@@ -51718,6 +52211,39 @@ fn task_access_single_agent_stops_at_a_checked_result() -> anyhow::Result<()> {
     fixture.assert_scalar(
         "SELECT COUNT(*) FROM workflow_check_authorizations WHERE consumed_at IS NOT NULL",
         1_i64,
+    );
+    let audit: String = fixture.scalar(
+        "SELECT detail_json FROM audit_events WHERE event_code='task_access.check_reserved'",
+    );
+    fixture.execute(
+        "UPDATE audit_events SET detail_json=json_remove(detail_json,'$.grant_id')
+        WHERE event_code='task_access.check_reserved'",
+        [],
+    );
+    assert_ne!(
+        single_agent_run(&fixture, &task).checks[0].latest_run_passed,
+        Some(true)
+    );
+    fixture.execute(
+        "UPDATE audit_events SET detail_json=?1
+        WHERE event_code='task_access.check_reserved'",
+        params![audit],
+    );
+    fixture.execute(
+        "UPDATE workflow_check_authorizations SET consumed_at=NULL",
+        [],
+    );
+    assert_ne!(
+        single_agent_run(&fixture, &task).checks[0].latest_run_passed,
+        Some(true)
+    );
+    fixture.execute(
+        "UPDATE workflow_check_authorizations SET consumed_at=created_at",
+        [],
+    );
+    assert_eq!(
+        single_agent_run(&fixture, &task).checks[0].latest_run_passed,
+        Some(true)
     );
     assert!(!repository.join("result.txt").exists());
     Ok(())
@@ -51856,6 +52382,18 @@ fn single_agent_selected_checks_run_only_under_exact_human_authorization() {
 
     let finished = tick_until(&fixture, &app, "single_agent_check_finished");
     assert_eq!(finished["result"]["passed"], true, "{finished}");
+    // The preceding writer persisted the exact human decision without an ID on the run.
+    fixture.execute(
+        "UPDATE check_runs SET evidence_json=json_remove(evidence_json,'$.check_authorization_id')
+         WHERE id=?1 AND json_extract(evidence_json,'$.ownership')='reserved'
+           AND json_extract(evidence_json,'$.suite')=check_id",
+        params![finished["result"]["check_id"].as_str().unwrap()],
+    );
+    fixture.assert_scalar(
+        "SELECT count(*) FROM check_runs WHERE inputs_hash IS NOT NULL
+        AND json_type(evidence_json,'$.check_authorization_id') IS NULL",
+        1_i64,
+    );
     tick_until(&fixture, &app, "single_agent_checks_passed");
     let run_state = single_agent_run(&fixture, &task_id);
     assert_eq!(run_state.checks[0].latest_run_passed, Some(true));
@@ -52119,6 +52657,195 @@ fn single_agent_selected_checks_run_only_under_exact_human_authorization() {
     assert!(!single_agent_run(&fixture, &task_id).integration_recorded);
 }
 
+#[test]
+fn single_agent_pass_requires_settlement_and_the_effective_exact_decision() -> anyhow::Result<()> {
+    let (fixture, repository) = single_agent_fixture("effective-check-decision");
+    let setup = admitted_single_agent_project_with(
+        &fixture,
+        &repository,
+        serde_json::json!([
+            {"check_key":"done","command_kind":"exact_shell","shell_command":"grep -q DONE result.txt",
+                "cwd":".","timeout_seconds":30,"original_text":"Read marker"},
+            {"check_key":"size","command_kind":"exact_shell","shell_command":"test -s result.txt",
+                "cwd":".","timeout_seconds":30,"original_text":"Check file size"}
+        ]),
+    );
+    let checks: String = fixture.scalar(&format!(
+        "SELECT json_group_array(id) FROM execution_verification_checks WHERE execution_config_revision_id='{}'",
+        setup.config_id
+    ));
+    let created = workflow_command(
+        &fixture,
+        serde_json::json!({
+            "kind":"create_task","operation_id":"create-pair","project_id":setup.project_id,
+            "title":"Say done","description":"Write DONE","acceptance_criteria":["The fixture says done"],
+            "priority":0,"selection":{"family":"single_agent","execution_config_revision_id":setup.config_id,
+                "profile_revision_id":setup.profile_revision_id,"check_ids":serde_json::from_str::<Vec<String>>(&checks)?}
+        }),
+    )?;
+    let task = created.entity_id;
+    make_ready(&fixture, &task, created.version.unwrap())?;
+    let (context, _) = running_single_agent(&fixture, &task);
+    single_agent_session_start(&fixture, &context);
+    let app = single_agent_application(&fixture);
+    let recorded = finish_single_agent_writer(&fixture, &app, &context, "result.txt", "DONE\n");
+    tick_until(&fixture, &app, "held");
+    let selected = single_agent_run(&fixture, &task).checks;
+    assert_eq!(selected.len(), 2);
+    let mut grants = Vec::new();
+    for check in &selected {
+        let decide = |op: &str, decision: &str, lifetime: &str| {
+            workflow_command(
+                &fixture,
+                serde_json::json!({
+                    "kind":"authorize_check","operation_id":format!("{op}-{}",check.check_key),"task_id":task,
+                    "attempt_id":context.attempt_id,"check_id":check.check_id,"exact_command_hash":check.exact_command_hash,
+                    "scope_hash":check.scope_hash,"decision":decision,"lifetime":lifetime
+                }),
+            )
+        };
+        let old = decide("old", "authorized", "run")?;
+        decide("deny", "denied", "once")?;
+        let used = decide("current", "authorized", "once")?;
+        grants.push((old.entity_id, used.entity_id));
+    }
+    let substitute = |i: usize, id: &str| {
+        fixture.execute("UPDATE check_runs SET evidence_json=json_set(evidence_json,'$.check_authorization_id',?1)
+            WHERE attempt_id=?2 AND check_id=?3", params![id, context.attempt_id, selected[i].check_id]);
+    };
+    let pass = |i: usize| single_agent_run(&fixture, &task).checks[i].latest_run_passed;
+    let first = tick_until(&fixture, &app, "single_agent_check_finished");
+    let run = first["result"]["check_id"].as_str().unwrap();
+    assert_eq!(pass(0), Some(true));
+    let saved: String = fixture.scalar("SELECT evidence_json FROM check_runs");
+    let inputs: String = fixture.scalar("SELECT inputs_hash FROM check_runs");
+    let missing_inputs = || -> anyhow::Result<()> {
+        fixture.execute(
+            "UPDATE check_runs SET inputs_hash=NULL WHERE id=?1",
+            params![run],
+        );
+        let live = single_agent_run(&fixture, &task);
+        assert_eq!(live.checks[0].latest_run_passed, None);
+        assert_eq!(
+            live.checks[0].latest_run_status.as_deref(),
+            Some("unavailable")
+        );
+        assert!(!live
+            .available_actions
+            .iter()
+            .any(|action| action == "authorize_check"));
+        app.coordinator_tick()?;
+        fixture.assert_scalar(
+            "SELECT count(*) FROM workflow_result_bindings WHERE state='awaiting_checks'",
+            1_i64,
+        );
+        fixture.assert_scalar(
+            "SELECT count(*) FROM recovery_records WHERE state='attention_required'",
+            0_i64,
+        );
+        Ok(())
+    };
+    missing_inputs()?;
+    assert!(app
+        .checks
+        .run_single_agent_check(&context.attempt_id, &selected[1].check_id)
+        .is_err());
+    fixture.assert_scalar("SELECT count(*) FROM check_runs", 1_i64);
+    fixture.assert_scalar(
+        "SELECT count(*) FROM workflow_check_authorizations WHERE consumed_at IS NOT NULL",
+        1_i64,
+    );
+    fixture.execute(
+        "UPDATE check_runs SET inputs_hash=?1 WHERE id=?2",
+        params![inputs, run],
+    );
+    assert_eq!(pass(0), Some(true));
+    for (path, value) in [
+        ("$.observed_stop.reaped", "false"),
+        ("$.observed_stop.members_quiet", "false"),
+        ("$.capture_write_error", r#""write failed""#),
+    ] {
+        fixture.execute(
+            "UPDATE check_runs SET evidence_json=json_set(?1,?2,json(?3)) WHERE id=?4",
+            params![saved, path, value, run],
+        );
+        let live = single_agent_run(&fixture, &task);
+        assert_eq!(live.checks[0].latest_run_passed, None);
+        assert_eq!(
+            live.checks[0].latest_run_status.as_deref(),
+            Some("recovery_required")
+        );
+        app.coordinator_tick()?;
+        assert!(app
+            .checks
+            .run_single_agent_check(&context.attempt_id, &selected[1].check_id)
+            .is_err());
+        fixture.assert_scalar("SELECT count(*) FROM check_runs", 1_i64);
+        fixture.assert_scalar(
+            "SELECT count(*) FROM workflow_check_authorizations WHERE consumed_at IS NOT NULL",
+            1_i64,
+        );
+    }
+    fixture.execute(
+        "UPDATE check_runs SET evidence_json=json_remove(?1,'$.observed_stop') WHERE id=?2",
+        params![saved, run],
+    );
+    assert_eq!(pass(0), Some(true));
+    fixture.execute(
+        "UPDATE check_runs SET evidence_json=?1 WHERE id=?2",
+        params![saved, run],
+    );
+    assert_eq!(pass(0), Some(true));
+    tick_until(&fixture, &app, "single_agent_check_finished");
+    missing_inputs()?;
+    assert_eq!(pass(1), Some(true));
+    fixture.execute(
+        "UPDATE check_runs SET inputs_hash=?1 WHERE id=?2",
+        params![inputs, run],
+    );
+    assert_eq!(pass(0), Some(true));
+    for (i, (old, used)) in grants.iter().enumerate() {
+        substitute(i, old);
+        assert_eq!(pass(i), None);
+        app.coordinator_tick()?;
+        fixture.assert_scalar(
+            "SELECT count(*) FROM workflow_result_bindings WHERE state='awaiting_checks'",
+            1_i64,
+        );
+        substitute(i, used);
+        assert_eq!(pass(i), Some(true));
+    }
+    tick_until(&fixture, &app, "single_agent_checks_passed");
+    let version: i64 = fixture.scalar(&format!("SELECT version FROM tasks WHERE id='{task}'"));
+    let candidate: String = fixture
+        .scalar("SELECT candidate_hash FROM workflow_result_bindings WHERE state='awaiting_human'");
+    let accept = |operation: &str| {
+        workflow_command(
+            &fixture,
+            serde_json::json!({
+                "kind":"accept_result","operation_id":operation,"task_id":task,"attempt_id":context.attempt_id,
+                "expected_version":version,"result_binding_id":recorded["result_binding_id"],"candidate_hash":candidate
+            }),
+        )
+    };
+    for (i, (old, used)) in grants.iter().enumerate() {
+        substitute(i, old);
+        assert!(accept(&format!("invalid-{i}")).is_err());
+        substitute(i, used);
+    }
+    assert_eq!(accept("accept-pair")?.state, "accepted");
+    // History and offline delivery use the same accepted check matrix.
+    for (i, (old, used)) in grants.iter().enumerate() {
+        substitute(i, old);
+        assert_eq!(pass(i), None);
+        assert_eq!(pass(1 - i), Some(true));
+        substitute(i, used);
+        assert_eq!(pass(i), Some(true));
+    }
+    fixture.assert_scalar("SELECT count(*) FROM check_runs", 2_i64);
+    Ok(())
+}
+
 const RESULT_OBSERVATION: &str = "The result file contains the completion marker.";
 
 fn write_lesson_result(workspace: &std::path::Path) {
@@ -52170,12 +52897,12 @@ fn assert_accepted_lesson(
 }
 
 // Keep the unpublished writer result separate from this earlier Original-folder observation.
-fn original_marker_history(
+fn original_marker_snapshot(
     fixture: &Fixture,
     repository: &std::path::Path,
     project: &str,
     attempt: &str,
-) {
+) -> String {
     let root = repository.canonicalize().unwrap();
     assert!(root.starts_with(fixture.root.canonicalize().unwrap()));
     let repo = workspace::inspect(&root).unwrap();
@@ -52230,6 +52957,16 @@ fn original_marker_history(
     fixture.execute("INSERT INTO workflow_result_bindings(id,attempt_id,role_result_id,role_generation_id,session_id,transcript_epoch,
         criteria_hash,evidence_hash,profile_binding_hash,selected_check_revision,snapshot_id,candidate_hash,state,created_at,updated_at)
         VALUES('marker-source','marker-source','marker-source','marker-source','marker-source','e','criteria','evidence','profile',1,'marker-source',?1,'accepted','now','now')",[&hash]);
+    hash
+}
+
+fn original_marker_history(
+    fixture: &Fixture,
+    repository: &std::path::Path,
+    project: &str,
+    attempt: &str,
+) {
+    let hash = original_marker_snapshot(fixture, repository, project, attempt);
     fixture.execute("INSERT INTO check_runs(id,attempt_id,candidate_hash,executable,arguments_json,cwd,status,exit_code,created_at,check_id,selected_check_revision,freshness_state)
         VALUES('marker-source','marker-source',?1,'grep','[]','.','finished',0,'now','done',1,'current')",[&hash]);
     fixture.execute_batch("INSERT INTO lesson_proposals(project_id,entry_id,result_id,version,observation,path,content_key,check_id,selected_revision,transcript_epoch)
@@ -52238,6 +52975,11 @@ fn original_marker_history(
     fixture.execute("INSERT INTO lesson_evidence(project_id,entry_id,snapshot_id,candidate_hash,run_id,binding_id,file_json,accepted_at)
         SELECT project_id,entry_id,'marker-source',?1,'marker-source','marker-source',json_object('hash',?2,'size',5,'mode',33188),'2026-01-01'
         FROM lesson_proposals WHERE result_id='marker-source'",params![hash,sha256(b"DONE\n")]);
+    commit_original_marker(fixture, repository, project);
+}
+
+fn commit_original_marker(fixture: &Fixture, repository: &std::path::Path, project: &str) {
+    let root = repository.canonicalize().unwrap();
     commit_workspace_input(&root, "result.txt", "Record completion marker");
     workflow::execute(
         &fixture.store,
@@ -52408,6 +53150,16 @@ fn trip_lesson_page(
     provider: Provider,
     guide: Option<&str>,
 ) -> Option<serde_json::Value> {
+    let actor = seed_lesson_reader(fixture, plan, role, provider);
+    lesson_page(app, &actor, guide)
+}
+
+fn seed_lesson_reader(
+    fixture: &Fixture,
+    plan: &DispatchPlan,
+    role: RoleKind,
+    provider: Provider,
+) -> RoleContext {
     let generation = format!("reader-{role}");
     let session = format!("session-{role}");
     let token = uuid::Uuid::new_v4().to_string();
@@ -52431,14 +53183,22 @@ fn trip_lesson_page(
     );
     let actor = fixture.store.role_context(&token).unwrap();
     assert_eq!((actor.role, actor.provider), (role, provider));
-    let direct = app.role_context_payload(&actor).unwrap();
+    actor
+}
+
+fn lesson_page(
+    app: &Application,
+    actor: &RoleContext,
+    guide: Option<&str>,
+) -> Option<serde_json::Value> {
+    let direct = app.role_context_payload(actor).unwrap();
     assert_eq!(direct["task"]["knowledge"].as_str(), guide);
-    let mut index = app.role_context_delivery_payload(&actor, None).unwrap();
+    let mut index = app.role_context_delivery_payload(actor, None).unwrap();
     loop {
         let entries = index["entries"].as_array().unwrap();
         if let Some(entry) = entries.iter().find(|entry| entry["name"] == "lessons") {
             let page = app
-                .role_context_delivery_payload(&actor, Some(entry["first"].as_str().unwrap()))
+                .role_context_delivery_payload(actor, Some(entry["first"].as_str().unwrap()))
                 .unwrap();
             let revision = page["revision"].as_str().unwrap();
             assert_ne!(page["revision"], index["revision"]);
@@ -52460,7 +53220,7 @@ fn trip_lesson_page(
             return None;
         };
         index = app
-            .role_context_delivery_payload(&actor, Some(next))
+            .role_context_delivery_payload(actor, Some(next))
             .unwrap();
     }
 }
@@ -52596,8 +53356,8 @@ fn single_agent_lesson_requires_the_accepted_authorized_rerun() {
         let app = single_agent_application(&fixture);
         tick_until(&fixture, &app, "single_agent_result_captured");
         tick_until(&fixture, &app, "held");
-        let check = single_agent_run(&fixture, &task).checks[0].clone();
         let run = |operation: &str| {
+            let check = single_agent_run(&fixture, &task).checks[0].clone();
             workflow_command(&fixture, serde_json::json!({
                 "kind":"authorize_check","operation_id":operation,"task_id":task,
                 "attempt_id":context.attempt_id,"check_id":check_id,"exact_command_hash":check.exact_command_hash,
@@ -52615,6 +53375,14 @@ fn single_agent_lesson_requires_the_accepted_authorized_rerun() {
         std::fs::remove_dir(ready).unwrap();
         assert_eq!(passed["passed"], true);
         assert_ne!(failed["check_id"], passed["check_id"]);
+        if attach {
+            // A rollback between approval and reservation puts the passing
+            // rerun before both decisions and the failed run by wall time.
+            fixture.execute(
+                "UPDATE check_runs SET created_at='2000-01-01T00:00:00Z' WHERE id=?1",
+                params![passed["check_id"].as_str().unwrap()],
+            );
+        }
         tick_until(&fixture, &app, "single_agent_checks_passed");
         fixture.assert_scalar("SELECT count(*) FROM lesson_evidence", 0_i64);
         let version: i64 = fixture.scalar(&format!("SELECT version FROM tasks WHERE id='{task}'"));
@@ -52643,7 +53411,13 @@ fn single_agent_lesson_requires_the_accepted_authorized_rerun() {
             passed["check_id"].as_str().unwrap(),
             None,
         );
-        assert!(!single_agent_run(&fixture, &task).integration_recorded);
+        let accepted = single_agent_run(&fixture, &task);
+        assert!(!accepted.integration_recorded);
+        assert_eq!(
+            accepted.checks[0].latest_run_id.as_deref(),
+            passed["check_id"].as_str()
+        );
+        assert_eq!(accepted.checks[0].latest_run_passed, Some(true));
         fixture.execute(
             "UPDATE sessions SET launch_boot_identity=?1 WHERE id=?2 AND status='exited'
             AND json_extract(exit_json,'$.process_group_quiescent')=1",
@@ -52716,6 +53490,457 @@ fn single_agent_lesson_requires_the_accepted_authorized_rerun() {
     }
 }
 
+#[test]
+fn single_agent_delivered_lesson_recalls_only_the_accepted_rerun() -> anyhow::Result<()> {
+    let (fixture, repository) = single_agent_fixture("delivered-lesson");
+    let setup = admitted_writer_project(
+        &fixture,
+        &repository,
+        serde_json::json!([{
+            "check_key":"done","command_kind":"exact_shell","shell_command":"grep DONE result.txt",
+            "cwd":".","timeout_seconds":30,"original_text":"Check the completion marker"
+        },{
+            "check_key":"size","command_kind":"exact_shell","shell_command":"test -s result.txt",
+            "cwd":".","timeout_seconds":30,"original_text":"Check file size"
+        }]),
+        Provider::Claude,
+        "claude-fixture",
+    );
+    let project = &setup.project_id;
+    let template: String = fixture.scalar("SELECT attempt_id FROM workflow_run_bindings");
+    let candidate = original_marker_snapshot(&fixture, &repository, project, &template);
+    // This standalone history fixture owns an Original-folder baseline and
+    // its delivered bytes. The isolated writer's result stays unpublished.
+    fixture.execute_batch(
+        "UPDATE tasks SET lifecycle='in_progress' WHERE id='marker-source';
+         UPDATE attempts SET status='running',phase='awaiting_checks',human_acceptance_at=NULL,
+            accepted_snapshot_id=NULL WHERE id='marker-source';
+         UPDATE workflow_result_bindings SET state='awaiting_checks' WHERE id='marker-source';
+         INSERT INTO workflow_check_selections(attempt_id,revision,check_id,selected_by,created_at)
+            SELECT 'marker-source',1,id,'human','now' FROM execution_verification_checks;",
+    );
+    let initial = single_agent_run(&fixture, "marker-source").checks.remove(0);
+    let first = workflow_command(
+        &fixture,
+        serde_json::json!({
+            "kind":"authorize_check","operation_id":"first-marker","task_id":"marker-source",
+            "attempt_id":"marker-source","check_id":initial.check_id,"exact_command_hash":initial.exact_command_hash,
+            "scope_hash":initial.scope_hash,"decision":"authorized","lifetime":"once"
+        }),
+    )?;
+    fixture.execute(
+        "UPDATE workflow_check_authorizations SET consumed_at='2099' WHERE id=?1",
+        params![first.entity_id],
+    );
+    fixture.execute(
+        "INSERT INTO check_runs(id,attempt_id,candidate_hash,executable,arguments_json,cwd,status,launch_state,
+           exit_code,created_at,finished_at,check_id,selected_check_revision,freshness_state,inputs_hash,
+           evidence_json,suite_name,check_suite_version,acceptance_coverage_json)
+         SELECT 'failure',s.attempt_id,a.candidate_hash,'/bin/sh',json_array('-lc',c.shell_command),
+           w.path||'/'||c.cwd,'finished','finished',1,'2099','2099',s.check_id,1,'failed',?1,
+           json_object('suite',s.check_id,'ownership','reserved','check_authorization_id',?2),
+           s.check_id,1,c.acceptance_rows_json
+         FROM workflow_check_selections s JOIN attempts a ON a.id=s.attempt_id
+         JOIN workspaces w ON w.attempt_id=a.id
+         JOIN execution_verification_checks c ON c.id=s.check_id AND c.check_key='done'
+         WHERE a.id='marker-source'",
+        params![agentpane::store::json_hash(&serde_json::json!([]))?,first.entity_id],
+    );
+    // These approvals have the same scope and predecessor as the actual
+    // reservation. Only the decision order distinguishes them.
+    let superseded = |index: usize| -> anyhow::Result<String> {
+        let decide = |decision: &str, lifetime: &str| {
+            let check = single_agent_run(&fixture, "marker-source")
+                .checks
+                .remove(index);
+            workflow_command(
+                &fixture,
+                serde_json::json!({
+                    "kind":"authorize_check","operation_id":format!("earlier-{index}-{decision}"),
+                    "task_id":"marker-source","attempt_id":"marker-source","check_id":check.check_id,
+                    "exact_command_hash":check.exact_command_hash,"scope_hash":check.scope_hash,
+                    "decision":decision,"lifetime":lifetime
+                }),
+            )
+        };
+        let older = decide("authorized", "run")?;
+        decide("denied", "once")?;
+        Ok(older.entity_id)
+    };
+    let prior_marker = superseded(0)?;
+    let failed = single_agent_run(&fixture, "marker-source").checks.remove(0);
+    assert_eq!(failed.latest_run_passed, Some(false));
+    let grant = workflow_command(
+        &fixture,
+        serde_json::json!({
+            "kind":"authorize_check","operation_id":"retry-marker","task_id":"marker-source",
+            "attempt_id":"marker-source","check_id":failed.check_id,"exact_command_hash":failed.exact_command_hash,
+            "scope_hash":failed.scope_hash,"decision":"authorized","lifetime":"once"
+        }),
+    )?;
+    assert_eq!(grant.detail["failed_run_id"], "failure");
+    fixture.execute(
+        "UPDATE workflow_check_authorizations SET consumed_at='2000' WHERE id=?1",
+        params![grant.entity_id],
+    );
+    fixture.execute(
+        "INSERT INTO check_runs(id,attempt_id,candidate_hash,executable,arguments_json,cwd,status,launch_state,
+            exit_code,created_at,finished_at,check_id,selected_check_revision,freshness_state,inputs_hash,
+            evidence_json,suite_name,check_suite_version,acceptance_coverage_json)
+         SELECT 'passing',attempt_id,candidate_hash,executable,arguments_json,cwd,'finished','finished',
+            0,'2000','2000',check_id,selected_check_revision,'current',inputs_hash,
+            json_set(evidence_json,'$.check_authorization_id',?1),suite_name,check_suite_version,acceptance_coverage_json
+         FROM check_runs WHERE id='failure'",
+        params![grant.entity_id],
+    );
+    let prior_size = superseded(1)?;
+    let peer = single_agent_run(&fixture, "marker-source").checks.remove(1);
+    assert_eq!(peer.check_key, "size");
+    let second = workflow_command(
+        &fixture,
+        serde_json::json!({
+            "kind":"authorize_check","operation_id":"approve-size","task_id":"marker-source",
+            "attempt_id":"marker-source","check_id":peer.check_id,"exact_command_hash":peer.exact_command_hash,
+            "scope_hash":peer.scope_hash,"decision":"authorized","lifetime":"once"
+        }),
+    )?;
+    fixture.execute(
+        "UPDATE workflow_check_authorizations SET consumed_at='2000' WHERE id=?1",
+        params![second.entity_id],
+    );
+    fixture.execute(
+        "INSERT INTO check_runs(id,attempt_id,candidate_hash,executable,arguments_json,cwd,status,launch_state,
+            exit_code,created_at,finished_at,check_id,selected_check_revision,freshness_state,inputs_hash,
+            evidence_json,suite_name,check_suite_version,acceptance_coverage_json)
+         SELECT 'size-pass',r.attempt_id,r.candidate_hash,'/bin/sh',json_array('-lc',d.shell_command),r.cwd,
+            'finished','finished',0,'2000','2000',?1,r.selected_check_revision,'current',r.inputs_hash,
+            json_object('suite',?1,'ownership','reserved','check_authorization_id',?2),?1,1,d.acceptance_rows_json
+         FROM check_runs r JOIN execution_verification_checks d ON d.id=?1 WHERE r.id='passing'",
+        params![peer.check_id, second.entity_id],
+    );
+    let key = agentpane::store::json_hash(&(
+        "result.txt",
+        RESULT_OBSERVATION.trim_end_matches('.').to_lowercase(),
+    ))?;
+    fixture.execute(
+        "INSERT INTO lesson_proposals(project_id,entry_id,result_id,version,observation,path,content_key,check_id,selected_revision,transcript_epoch)
+         SELECT l.project_id,l.id,l.source_id,1,?1,'result.txt',?2,c.check_id,1,'e'
+         FROM project_ledger l JOIN check_runs c ON c.attempt_id=l.attempt_id AND c.id='passing'
+         WHERE l.source_id='marker-source' AND l.kind='assessment'",
+        params![RESULT_OBSERVATION, key],
+    );
+    fixture.execute_batch(
+        "UPDATE tasks SET lifecycle='done' WHERE id='marker-source';
+         UPDATE attempts SET status='done',phase='done',accepted_snapshot_id='marker-source',
+            human_acceptance_at='2026-01-01' WHERE id='marker-source';
+         UPDATE workflow_result_bindings SET state='accepted' WHERE id='marker-source';
+         INSERT INTO workflow_result_acceptances(id,result_binding_id,operation_id,request_hash,decision,expected_task_version,
+            candidate_hash,definition_hash,profile_binding_hash,criteria_hash,check_receipts_json,created_at)
+         SELECT 'accepted',r.id,'accept-marker','request','accepted',t.version,r.candidate_hash,b.definition_hash,
+            r.profile_binding_hash,r.criteria_hash,json_object('execution_config_hash',b.execution_config_hash,
+              'check_runs',json_array('passing','size-pass')),'2026-01-01'
+         FROM workflow_result_bindings r JOIN workflow_run_bindings b USING(attempt_id)
+         JOIN tasks t ON t.id='marker-source' WHERE r.id='marker-source';",
+    );
+    fixture.execute(
+        "INSERT INTO lesson_evidence(project_id,entry_id,snapshot_id,candidate_hash,run_id,binding_id,file_json,accepted_at)
+         SELECT p.project_id,p.entry_id,'marker-source',?1,json_extract(a.check_receipts_json,'$.check_runs[0]'),
+            a.result_binding_id,json_object('hash',?2,'size',5,'mode',33188),a.created_at
+         FROM lesson_proposals p JOIN workflow_result_acceptances a ON a.result_binding_id=p.result_id
+         WHERE p.result_id='marker-source'",
+        params![candidate, sha256(b"DONE\n")],
+    );
+    assert_accepted_lesson(&fixture, "marker-source", "marker-source", "passing", None);
+    let accepted = single_agent_run(&fixture, "marker-source");
+    assert_eq!(accepted.checks[0].latest_run_id.as_deref(), Some("passing"));
+    assert_eq!(accepted.checks[0].latest_run_passed, Some(true));
+    commit_original_marker(&fixture, &repository, project);
+    seed_synthetic_installed_project(&fixture, project, &repository, Provider::Codex);
+    let guide = approved_marker_guide(&fixture, project);
+    let revision = guide.approved_revision_id.as_deref().unwrap();
+    let read = |index| {
+        fixture
+            .store
+            .knowledge_source(project, &guide.id, revision, index)
+    };
+    let index = (0..2)
+        .find(|&i| read(i).unwrap().text == RESULT_OBSERVATION)
+        .unwrap();
+    fixture.execute_batch(
+        "INSERT INTO recovery_records(id,attempt_id,state,detail_json,created_at,updated_at)
+         VALUES('hold','marker-source','attention_required','{}','now','now');",
+    );
+    assert!(read(index).is_err());
+    fixture.execute_batch("UPDATE recovery_records SET state='resolved' WHERE id='hold';");
+    assert_eq!(read(index)?.text, RESULT_OBSERVATION);
+    let related = create_task(&fixture, project, "Inspect result.txt", 1);
+    let plan = claim(&fixture, instance_paths(&fixture).artifacts);
+    assert_eq!(plan.task_id, related);
+    authorize_ordinary_implementation(&fixture, &plan);
+    std::fs::write(
+        plan.workspace_path.join("inspection.txt"),
+        "Marker checked\n",
+    )?;
+    capture_review_candidate(&fixture, &instance_paths(&fixture), &plan);
+    let app = single_agent_application(&fixture);
+    let manager = seed_lesson_reader(&fixture, &plan, RoleKind::Manager, Provider::Codex);
+    let hints = lesson_page(&app, &manager, None).unwrap();
+    assert_lesson_source(&fixture, &plan.attempt_id, &hints, "single_agent", "claude");
+    assert_eq!(hints[0]["evidence"]["run_id"], "passing");
+    assert_eq!(app.role_context_payload(&manager)?["lessons"], hints);
+    let page = app.role_context_delivery_payload(&manager, None)?;
+    let cursor = page["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["name"] == "lessons")
+        .unwrap()["first"]
+        .as_str()
+        .unwrap();
+    let unavailable = || {
+        let served: i64 =
+            fixture.scalar("SELECT count(*) FROM lesson_receipts WHERE served_at IS NOT NULL");
+        assert!(read(index).is_err());
+        assert!(app
+            .role_context_payload(&manager)
+            .unwrap()
+            .get("lessons")
+            .is_none());
+        assert!(lesson_page(&app, &manager, None).is_none());
+        assert!(app
+            .role_context_delivery_payload(&manager, Some(cursor))
+            .unwrap_err()
+            .to_string()
+            .contains("cursor is stale"));
+        fixture.assert_scalar(
+            "SELECT count(*) FROM lesson_receipts WHERE served_at IS NOT NULL",
+            served,
+        );
+    };
+    let receipts: String = fixture.scalar(
+        "SELECT check_receipts_json FROM workflow_result_acceptances WHERE result_binding_id='marker-source'",
+    );
+    fixture.execute_batch(
+        "UPDATE workflow_result_acceptances SET check_receipts_json=json_set(
+            check_receipts_json,'$.check_runs',json_array('failure')) WHERE result_binding_id='marker-source';",
+    );
+    fixture.assert_scalar(
+        "SELECT run_id FROM lesson_evidence WHERE binding_id='marker-source'",
+        "passing".to_owned(),
+    );
+    let changed = single_agent_run(&fixture, "marker-source");
+    assert_eq!(changed.checks[0].latest_run_id.as_deref(), Some("failure"));
+    assert_eq!(changed.checks[0].latest_run_passed, Some(false));
+    assert!(read(index).is_err());
+    assert!(lesson_page(&app, &manager, None).is_none());
+    for runs in [
+        r#"["passing","failure"]"#,
+        r#"["passing","passing"]"#,
+        r#"["passing","missing"]"#,
+        r#"["passing"]"#,
+        r#"["unknown"]"#,
+        "null",
+    ] {
+        fixture.execute(
+            "UPDATE workflow_result_acceptances SET check_receipts_json=json_set(
+                check_receipts_json,'$.check_runs',json(?1)) WHERE result_binding_id='marker-source'",
+            params![runs],
+        );
+        unavailable();
+    }
+    fixture.execute(
+        "UPDATE workflow_result_acceptances SET check_receipts_json=?1 WHERE result_binding_id='marker-source'",
+        params![receipts],
+    );
+    let available = || {
+        assert_eq!(read(index).unwrap().text, RESULT_OBSERVATION);
+        assert_eq!(
+            app.role_context_payload(&manager).unwrap()["lessons"],
+            hints
+        );
+        assert_eq!(lesson_page(&app, &manager, None).unwrap(), hints);
+        let retained = app
+            .role_context_delivery_payload(&manager, Some(cursor))
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(retained["chunk"].as_str().unwrap()).unwrap(),
+            hints
+        );
+    };
+    available();
+    for (id, permission, older) in [
+        ("passing", &grant.entity_id, &prior_marker),
+        ("size-pass", &second.entity_id, &prior_size),
+    ] {
+        fixture.execute(
+            "UPDATE check_runs SET evidence_json=json_set(evidence_json,
+            '$.check_authorization_id',?1) WHERE id=?2",
+            params![older, id],
+        );
+        unavailable();
+        fixture.execute(
+            "UPDATE check_runs SET evidence_json=json_set(evidence_json,
+            '$.check_authorization_id',?1) WHERE id=?2",
+            params![permission, id],
+        );
+        available();
+        let saved: String = fixture.scalar(&format!(
+            "SELECT json_array(executable,arguments_json,cwd,suite_name,check_suite_version,
+              acceptance_coverage_json,inputs_hash,evidence_json) FROM check_runs WHERE id='{id}'"
+        ));
+        for edit in [
+            "executable='/bin/false'",
+            "arguments_json=json_array('-lc','true')",
+            "arguments_json=json_array('true','-lc')",
+            "cwd='.'",
+            "suite_name='other'",
+            "check_suite_version=2",
+            "acceptance_coverage_json='[1]'",
+            "inputs_hash='other'",
+            "evidence_json=json_set(evidence_json,'$.check_authorization_id',NULL)",
+            "evidence_json=json_set(evidence_json,'$.check_authorization_id',1)",
+            "evidence_json=json_set(evidence_json,'$.task_access_grant_id','conflict')",
+            "evidence_json=json_set(evidence_json,'$.capture_incomplete',1)",
+            "evidence_json=replace(evidence_json,'{','{\"check_authorization_id\":\"another\",')",
+        ] {
+            fixture.execute(&format!("UPDATE check_runs SET {edit} WHERE id=?1"), [id]);
+            unavailable();
+            fixture.execute(
+                "UPDATE check_runs SET executable=json_extract(?2,'$[0]'),arguments_json=json_extract(?2,'$[1]'),
+                    cwd=json_extract(?2,'$[2]'),suite_name=json_extract(?2,'$[3]'),
+                    check_suite_version=json_extract(?2,'$[4]'),acceptance_coverage_json=json_extract(?2,'$[5]'),
+                    inputs_hash=json_extract(?2,'$[6]'),evidence_json=json_extract(?2,'$[7]') WHERE id=?1",
+                params![id, saved],
+            );
+            available();
+        }
+        fixture.execute(
+            "UPDATE workflow_check_authorizations SET consumed_at=NULL WHERE id=?1",
+            [permission],
+        );
+        unavailable();
+        fixture.execute(
+            "UPDATE workflow_check_authorizations SET consumed_at='2000' WHERE id=?1",
+            [permission],
+        );
+        available();
+        let scope: String = fixture.scalar(&format!(
+            "SELECT scope_hash FROM workflow_check_authorizations WHERE id='{permission}'"
+        ));
+        fixture.execute(
+            "UPDATE workflow_check_authorizations SET scope_hash='another-scope' WHERE id=?1",
+            [permission],
+        );
+        unavailable();
+        fixture.execute(
+            "UPDATE workflow_check_authorizations SET scope_hash=?1 WHERE id=?2",
+            params![scope, permission],
+        );
+        available();
+        // A plausible date still supports a saved pre-ID result, never a lesson.
+        fixture.execute(
+            "UPDATE check_runs SET created_at='2099',evidence_json=json_remove(
+            evidence_json,'$.check_authorization_id') WHERE id=?1",
+            [id],
+        );
+        let history = single_agent_run(&fixture, "marker-source");
+        assert!(history
+            .checks
+            .iter()
+            .all(|c| c.latest_run_passed == Some(true)));
+        unavailable();
+        fixture.execute(
+            "UPDATE check_runs SET created_at='2000',evidence_json=json_extract(?2,'$[7]')
+            WHERE id=?1",
+            params![id, saved],
+        );
+        available();
+    }
+    fixture.execute(
+        "UPDATE check_runs SET evidence_json=json_set(evidence_json,
+        '$.check_authorization_id',?1) WHERE id='passing'",
+        params![first.entity_id],
+    );
+    unavailable();
+    fixture.execute(
+        "UPDATE check_runs SET evidence_json=json_set(evidence_json,
+        '$.check_authorization_id',?1) WHERE id='passing'",
+        params![grant.entity_id],
+    );
+    available();
+    fixture.execute(
+        "UPDATE workflow_check_authorizations SET lifetime='run' WHERE id=?1",
+        params![second.entity_id],
+    );
+    available();
+    fixture.execute(
+        "UPDATE workflow_check_authorizations SET lifetime='once' WHERE id=?1",
+        params![second.entity_id],
+    );
+    for (damage, restore) in [
+        ("UPDATE check_runs SET id='unreferenced' WHERE id='size-pass'",
+         "UPDATE check_runs SET id='size-pass' WHERE id='unreferenced'"),
+        ("UPDATE check_runs SET exit_code=1 WHERE id='size-pass'",
+         "UPDATE check_runs SET exit_code=0 WHERE id='size-pass'"),
+        ("UPDATE check_runs SET candidate_hash='foreign' WHERE id='size-pass'",
+         "UPDATE check_runs SET candidate_hash=(SELECT candidate_hash FROM check_runs WHERE id='passing') WHERE id='size-pass'"),
+        ("UPDATE workflow_check_authorizations SET decision='denied' WHERE attempt_id='marker-source'
+            AND check_id=(SELECT check_id FROM check_runs WHERE id='size-pass')",
+         "UPDATE workflow_check_authorizations SET decision='authorized' WHERE attempt_id='marker-source'
+            AND check_id=(SELECT check_id FROM check_runs WHERE id='size-pass')"),
+        ("UPDATE check_runs SET freshness_state='failed' WHERE id='size-pass'",
+         "UPDATE check_runs SET freshness_state='current' WHERE id='size-pass'"),
+    ] {
+        fixture.execute_batch(damage);
+        unavailable();
+        fixture.execute_batch(restore);
+        available();
+    }
+    fixture.execute(
+        "UPDATE check_runs SET attempt_id=?1 WHERE id='size-pass'",
+        params![template],
+    );
+    unavailable();
+    fixture.execute_batch("UPDATE check_runs SET attempt_id='marker-source' WHERE id='size-pass';");
+    available();
+    let arguments: Option<String> = fixture.scalar(
+        "SELECT arguments_json FROM execution_verification_checks WHERE id=(
+            SELECT check_id FROM check_runs WHERE id='size-pass')",
+    );
+    fixture.execute(
+        "UPDATE execution_verification_checks SET arguments_json='bad' WHERE id=?1",
+        params![peer.check_id],
+    );
+    unavailable();
+    fixture.execute(
+        "UPDATE execution_verification_checks SET arguments_json=?1 WHERE id=?2",
+        params![arguments, peer.check_id],
+    );
+    available();
+    let restored = single_agent_run(&fixture, "marker-source");
+    assert_eq!(restored.checks[0].latest_run_id.as_deref(), Some("passing"));
+    assert_eq!(restored.checks[0].latest_run_passed, Some(true));
+    assert_eq!(read(index)?.text, RESULT_OBSERVATION);
+    assert_eq!(lesson_page(&app, &manager, None).unwrap(), hints);
+    fixture.execute_batch(
+        "INSERT INTO check_runs(id,attempt_id,candidate_hash,executable,arguments_json,cwd,status,launch_state,
+            exit_code,created_at,finished_at,check_id,selected_check_revision,freshness_state,inputs_hash)
+         SELECT 'later',attempt_id,candidate_hash,executable,arguments_json,cwd,'finished','finished',
+            1,'1999','1999',check_id,2,'failed',inputs_hash FROM check_runs WHERE id='passing';",
+    );
+    assert!(read(index).is_err());
+    assert!(trip_lesson_page(
+        &fixture,
+        &app,
+        &plan,
+        RoleKind::Explorer,
+        Provider::Agy,
+        None
+    )
+    .is_none());
+    Ok(())
+}
+
 fn freeze_lesson_candidate(
     fixture: &Fixture,
     reviews: &ReviewService,
@@ -52730,7 +53955,12 @@ fn freeze_lesson_candidate(
     reviews.freeze(attempt, "candidate").unwrap()
 }
 
-fn run_lesson_check(fixture: &Fixture, paths: &InstancePaths, attempt: &str) -> String {
+fn run_lesson_check(
+    fixture: &Fixture,
+    paths: &InstancePaths,
+    attempt: &str,
+    automatic: bool,
+) -> String {
     let selection = workflow::state(&fixture.store)
         .unwrap()
         .trip_task_verification
@@ -52752,12 +53982,33 @@ fn run_lesson_check(fixture: &Fixture, paths: &InstancePaths, attempt: &str) -> 
         },
     )
     .unwrap();
-    let checks = agentpane::checks::CheckService::new(
-        fixture.store.clone(),
-        Supervisor::new(fixture.store.clone(), paths.artifacts.join("transcripts")),
-        paths.artifacts.clone(),
-    );
-    let passed = checks.run_selected(attempt, "marker").unwrap();
+    let passed = if automatic {
+        // This path has a real sealed local review commit. Exercise the
+        // coordinator's classification and reservation against that seal.
+        fixture.assert_scalar("SELECT count(*) FROM sealed_local_candidates", 1_i64);
+        let app = Application::new_with_synthetic_dispatch_for_tests(
+            paths.clone(),
+            fixture.store.clone(),
+            std::env::current_exe().unwrap(),
+            test_hooks(fixture),
+        )
+        .unwrap();
+        let result = agentpane::coordinator::tick(&app).unwrap();
+        assert_eq!(result["action"], "check_finished", "{result}");
+        assert_eq!(result["check_id"], "marker");
+        fixture.assert_scalar(
+            "SELECT count(*) FROM check_runs WHERE check_id='marker'",
+            1_i64,
+        );
+        result["result"].clone()
+    } else {
+        let checks = agentpane::checks::CheckService::new(
+            fixture.store.clone(),
+            Supervisor::new(fixture.store.clone(), paths.artifacts.join("transcripts")),
+            paths.artifacts.clone(),
+        );
+        checks.run_selected(attempt, "marker").unwrap()
+    };
     assert_eq!(passed["passed"], true, "{passed}");
     passed["check_id"].as_str().unwrap().into()
 }
@@ -52932,7 +54183,7 @@ fn trip_lesson_binds_only_the_reviewed_freeze_even_after_same_byte_repair() {
                 params![attempt],
             );
         }
-        let run = run_lesson_check(&fixture, &paths, attempt);
+        let run = run_lesson_check(&fixture, &paths, attempt, named && !repair);
         let now = chrono::Utc::now().to_rfc3339();
         fixture.execute("INSERT INTO trip_conformance_receipts(id,attempt_id,revision,candidate_hash,config_hash,
             acceptance_json,ownership_json,documentation_json,test_policy_json,readability_json,submitted_by_generation_id,created_at)
@@ -52948,19 +54199,32 @@ fn trip_lesson_binds_only_the_reviewed_freeze_even_after_same_byte_repair() {
             params![task],
         );
         fixture.assert_scalar("SELECT count(*) FROM lesson_evidence", 0_i64);
-        let accepted = workflow::execute(
-            &fixture.store,
-            &HumanCommand::HumanReview {
-                operation_id: "accept-review".into(),
-                task_id: task.clone(),
-                attempt_id: attempt.clone(),
-                expected_version: version(),
-                decision: "accept".into(),
-                feedback: String::new(),
-                carry_plan_approval: false,
-            },
-        )
-        .unwrap();
+        let accept = HumanCommand::HumanReview {
+            operation_id: "accept-review".into(),
+            task_id: task.clone(),
+            attempt_id: attempt.clone(),
+            expected_version: version(),
+            decision: "accept".into(),
+            feedback: String::new(),
+            carry_plan_approval: false,
+        };
+        let inputs: String = fixture.scalar(&format!(
+            "SELECT inputs_hash FROM check_runs WHERE id='{run}'"
+        ));
+        fixture.execute("UPDATE check_runs SET inputs_hash=NULL WHERE id=?1", [&run]);
+        assert!(workflow::execute(&fixture.store, &accept)
+            .unwrap_err()
+            .to_string()
+            .contains("selected-check matrix"));
+        fixture.assert_scalar(
+            "SELECT count(*) FROM operation_receipts WHERE operation_id='accept-review'",
+            0_i64,
+        );
+        fixture.execute(
+            "UPDATE check_runs SET inputs_hash=?1 WHERE id=?2",
+            params![inputs, run],
+        );
+        let accepted = workflow::execute(&fixture.store, &accept).unwrap();
         assert_eq!(accepted.state, "accepted");
         let active_attempt = workflow::state(&fixture.store)
             .unwrap()
@@ -53119,14 +54383,382 @@ fn trip_lesson_binds_only_the_reviewed_freeze_even_after_same_byte_repair() {
 }
 
 #[test]
+fn single_agent_refused_marker_requires_a_fresh_one_time_decision() {
+    for (lifetime, uncertain, contents) in [
+        ("once", false, "DONE\n"),
+        ("run", false, "DONE\n"),
+        ("once", true, "DONE\n"),
+        ("once", false, "not yet\n"),
+    ] {
+        let (fixture, repository) = single_agent_fixture("single-agent-refused-marker");
+        let setup = admitted_single_agent_project_with(
+            &fixture,
+            &repository,
+            serde_json::json!([{
+                "check_key":"says-done","command_kind":"exact_shell",
+                "shell_command":"grep DONE result.txt","cwd":".","timeout_seconds":30,
+                "original_text":"result.txt says DONE"
+            }]),
+        );
+        let check_id: String = fixture.scalar("SELECT id FROM execution_verification_checks");
+        let (task, version) = single_agent_task(&fixture, &setup);
+        let selection = workflow_command(&fixture, serde_json::json!({
+            "kind":"set_task_workflow","operation_id":"select","task_id":task,"expected_version":version,
+            "selection":{"family":"single_agent","execution_config_revision_id":setup.config_id,
+                "profile_revision_id":setup.profile_revision_id,"check_ids":[check_id]}
+        })).unwrap();
+        make_ready(&fixture, &task, selection.version.unwrap()).unwrap();
+        let (context, _) = running_single_agent(&fixture, &task);
+        let app = single_agent_application(&fixture);
+        finish_single_agent_writer(&fixture, &app, &context, "result.txt", contents);
+        tick_until(&fixture, &app, "held");
+        let original = single_agent_run(&fixture, &task).checks[0].clone();
+        let approve = |op: &str, scope: &str, duration: &str| {
+            workflow_command(
+                &fixture,
+                serde_json::json!({
+                    "kind":"authorize_check","operation_id":op,"task_id":task,
+                    "attempt_id":context.attempt_id,"check_id":check_id,
+                    "exact_command_hash":original.exact_command_hash,"scope_hash":scope,
+                    "decision":"authorized","lifetime":duration
+                }),
+            )
+        };
+        approve("initial", &original.scope_hash, lifetime).unwrap();
+        if uncertain {
+            fixture.execute_batch(
+                "CREATE TRIGGER interrupted_handoff AFTER INSERT ON check_runs
+                 BEGIN UPDATE check_runs SET status='launch_ambiguous',launch_state='spawning',
+                   launch_boot_identity='uncertain',evidence_json=json_object('capture_incomplete',1)
+                   WHERE id=NEW.id; END;",
+            );
+            let held = tick_until(&fixture, &app, "coordinator_failure_held");
+            assert_eq!(held["effect_certainty"], "possible");
+            let run = single_agent_run(&fixture, &task);
+            assert_eq!(
+                run.checks[0].latest_run_status.as_deref(),
+                Some("launch_ambiguous")
+            );
+            assert_eq!(run.checks[0].latest_run_passed, None);
+            assert!(!run.available_actions.iter().any(|a| a == "authorize_check"));
+            assert!(approve("unsafe", &original.scope_hash, "once").is_err());
+            for _ in 0..2 {
+                app.coordinator_tick().unwrap();
+            }
+            fixture.assert_scalar("SELECT count(*) FROM check_runs", 1_i64);
+            fixture.assert_scalar(
+                "SELECT count(*) FROM recovery_records WHERE state='attention_required'",
+                1_i64,
+            );
+            fixture.execute_batch(
+                "UPDATE check_runs SET status='launch_reserved',launch_state='spawning';",
+            );
+            agentpane::recovery::reconcile_prior_boot(&fixture.store).unwrap();
+            fixture.assert_scalar(
+                "SELECT status FROM check_runs",
+                "recovery_required".to_owned(),
+            );
+            assert!(app
+                .checks
+                .run_single_agent_check(&context.attempt_id, &check_id)
+                .is_err());
+            fixture.assert_scalar("SELECT count(*) FROM check_runs", 1_i64);
+            continue;
+        }
+        fixture.execute_batch(
+            "CREATE TRIGGER refuse_marker BEFORE UPDATE OF launch_state ON check_runs
+             WHEN NEW.launch_state='spawning' BEGIN SELECT RAISE(ABORT,'marker unavailable'); END;",
+        );
+        let held = tick_until(&fixture, &app, "held");
+        assert!(
+            held["reason"].as_str().unwrap().contains("never started"),
+            "{held}"
+        );
+        fixture.execute_batch("DROP TRIGGER refuse_marker;");
+        let run = single_agent_run(&fixture, &task);
+        assert!(run.available_actions.iter().any(|a| a == "authorize_check"));
+        assert!(!run.available_actions.iter().any(|a| a == "accept_result"));
+        let refused = &run.checks[0];
+        assert_eq!(refused.latest_run_status.as_deref(), Some("not_started"));
+        assert_eq!(refused.latest_run_passed, None);
+        assert_eq!(refused.authorization, "missing");
+        assert_ne!(refused.scope_hash, original.scope_hash);
+        let id: String = fixture.scalar(
+            "SELECT id FROM check_runs WHERE status='launch_failed' AND launch_state='proven_nondelivery'
+               AND json_extract(evidence_json,'$.delivery')='proven_nondelivery' AND exit_code IS NULL
+               AND launch_boot_identity IS NULL AND NOT EXISTS(SELECT 1 FROM check_processes)",
+        );
+        assert_eq!(refused.latest_run_id.as_ref(), Some(&id));
+        fixture.assert_scalar(
+            "SELECT count(*) FROM workflow_check_authorizations WHERE consumed_at IS NOT NULL",
+            i64::from(lifetime == "once"),
+        );
+        approve("initial", &original.scope_hash, lifetime).unwrap();
+        assert!(approve("stale", &original.scope_hash, "once").is_err());
+        assert!(approve("long", &refused.scope_hash, "run").is_err());
+        let result = context.workspace.join("result.txt");
+        std::fs::write(&result, "changed after refusal\n").unwrap();
+        assert!(app
+            .checks
+            .run_single_agent_check(&context.attempt_id, &check_id)
+            .is_err());
+        std::fs::write(&result, contents).unwrap();
+        assert!(app
+            .checks
+            .run_single_agent_check(&context.attempt_id, &check_id)
+            .is_err());
+        for _ in 0..2 {
+            app.coordinator_tick().unwrap();
+        }
+        fixture.assert_scalar("SELECT count(*) FROM check_runs", 1_i64);
+        fixture.assert_scalar(
+            "SELECT count(*) FROM recovery_records WHERE state='attention_required'",
+            0_i64,
+        );
+        fixture.assert_scalar(
+            "SELECT count(*) FROM audit_events WHERE event_code='single_agent.attempt.held'
+            AND json_type(detail_json,'$.check_run_id')='text'",
+            1_i64,
+        );
+        // Conflicting birth and incomplete capture evidence both invalidate a refusal.
+        for change in [
+            "launch_boot_identity='unexpected'",
+            "finished_at=NULL",
+            "recovery_root_pid=1234",
+            "elapsed_millis=1",
+            "exit_code=1",
+            "status='retry_superseded'",
+            "evidence_json=json_set(evidence_json,'$.stdout','unexpected')",
+            "evidence_json=json_set(evidence_json,'$.capture_settlement',json_object('stdout_eof',1))",
+            "evidence_json=json_set(evidence_json,'$.capture_incomplete',1)",
+            "evidence_json='{}'",
+            "launch_state='spawning',status='launch_ambiguous'",
+        ] {
+            fixture.execute_batch(&format!("UPDATE check_runs SET {change};"));
+            let uncertain = single_agent_run(&fixture, &task).checks[0].clone();
+            assert!(matches!(uncertain.latest_run_status.as_deref(), Some("recovery_required" | "launch_ambiguous")));
+            assert_eq!(uncertain.latest_run_passed, None);
+            assert!(approve("uncertain", &uncertain.scope_hash, "once").is_err());
+            fixture.execute_batch("UPDATE check_runs SET status='launch_failed',launch_state='proven_nondelivery',
+                launch_boot_identity=NULL,recovery_root_pid=NULL,elapsed_millis=NULL,exit_code=NULL,
+                finished_at=created_at,evidence_json=json_object('delivery','proven_nondelivery');");
+        }
+        if lifetime == "once" && contents == "DONE\n" {
+            fixture.execute_batch(
+                "UPDATE check_runs SET status='launch_reserved',launch_state='reserved',
+                 launch_error=NULL,finished_at=NULL,evidence_json=json_object('ownership','reserved');",
+            );
+            let pending = single_agent_run(&fixture, &task);
+            assert_eq!(
+                pending.checks[0].latest_run_status.as_deref(),
+                Some("launch_reserved")
+            );
+            assert!(!pending
+                .available_actions
+                .iter()
+                .any(|action| action == "authorize_check"));
+            assert!(approve("live", &refused.scope_hash, "once").is_err());
+        }
+        agentpane::recovery::reconcile_prior_boot(&fixture.store).unwrap();
+        for _ in 0..2 {
+            app.coordinator_tick().unwrap();
+        }
+        fixture.assert_scalar(
+            "SELECT count(*) FROM recovery_records WHERE state='attention_required'",
+            0_i64,
+        );
+        fixture.assert_scalar("SELECT count(*) FROM check_runs", 1_i64);
+        let mut scope = refused.scope_hash.clone();
+        if lifetime == "run" {
+            // Neither a later wall time nor an unbound one-time row proves
+            // which launch the human saw.
+            fixture.execute_batch(
+                "UPDATE check_runs SET finished_at='2099-01-01';
+                 INSERT INTO workflow_check_authorizations(id,attempt_id,check_id,selected_revision,
+                    exact_command_hash,scope_hash,decision,lifetime,created_at)
+                  SELECT 'legacy',attempt_id,check_id,selected_revision,exact_command_hash,scope_hash,
+                    'authorized','once','2100-01-01' FROM workflow_check_authorizations;",
+            );
+            let legacy = single_agent_run(&fixture, &task).checks[0].clone();
+            assert_eq!(legacy.authorization, "missing");
+            assert!(approve("before-legacy", &scope, "once").is_err());
+            scope = legacy.scope_hash;
+            let denial = workflow_command(
+                &fixture,
+                serde_json::json!({
+                    "kind":"authorize_check","operation_id":"deny","task_id":task,
+                    "attempt_id":context.attempt_id,"check_id":check_id,
+                    "exact_command_hash":original.exact_command_hash,"scope_hash":scope,
+                    "decision":"denied","lifetime":"once"
+                }),
+            )
+            .unwrap();
+            assert_eq!(denial.detail["refused_run_id"], id);
+            assert_eq!(denial.detail["hold_released"], false);
+            assert!(denial.detail.get("failed_run_id").is_none());
+            assert!(approve("before-denial", &scope, "once").is_err());
+            let denied = single_agent_run(&fixture, &task).checks[0].clone();
+            assert_eq!(denied.authorization, "denied");
+            assert_ne!(denied.scope_hash, scope);
+            scope = denied.scope_hash;
+        }
+        let fresh = approve("fresh", &scope, "once").unwrap();
+        assert_eq!(fresh.detail["hold_released"], true);
+        assert_eq!(fresh.detail["refused_run_id"], id);
+        assert!(fresh.detail.get("failed_run_id").is_none());
+        assert_eq!(
+            approve("fresh", &scope, "once").unwrap().entity_id,
+            fresh.entity_id
+        );
+        fixture.assert_scalar(
+            "SELECT count(*) FROM audit_events e JOIN workflow_check_authorizations a ON a.id=e.entity_id
+             JOIN operation_receipts o ON o.operation_id=e.operation_id AND o.result_json=e.detail_json
+             JOIN check_runs c ON c.id=json_extract(e.detail_json,'$.detail.refused_run_id')
+             WHERE e.actor_kind='human' AND e.event_code='workflow.command.applied'
+               AND e.entity_kind='check_authorization' AND a.decision=json_extract(e.detail_json,'$.state')
+               AND a.attempt_id=c.attempt_id AND a.check_id=c.check_id",
+            if lifetime == "run" { 2_i64 } else { 1_i64 },
+        );
+        let approved = single_agent_run(&fixture, &task).checks[0].clone();
+        assert_eq!(approved.authorization, "authorized");
+        assert!(approve("duplicate", &approved.scope_hash, "once").is_err());
+        if lifetime == "run" {
+            for change in [
+                "UPDATE workflow_check_authorizations SET consumed_at='now' WHERE id=?1",
+                "UPDATE workflow_check_authorizations SET lifetime='run' WHERE id=?1",
+                "UPDATE workflow_check_authorizations SET selected_revision=2 WHERE id=?1",
+                "UPDATE audit_events SET detail_json=json_set(detail_json,'$.detail.refused_run_id','another') WHERE entity_id=?1",
+            ] {
+                fixture.execute(change, params![fresh.entity_id]);
+                assert_ne!(single_agent_run(&fixture, &task).checks[0].authorization, "authorized");
+                assert!(app.checks.run_single_agent_check(&context.attempt_id, &check_id).is_err());
+                fixture.execute(
+                    "UPDATE workflow_check_authorizations SET consumed_at=NULL,lifetime='once',selected_revision=1 WHERE id=?1",
+                    params![fresh.entity_id],
+                );
+                fixture.execute(
+                    "UPDATE audit_events SET detail_json=(SELECT result_json FROM operation_receipts WHERE operation_id='fresh')
+                     WHERE entity_id=?1", params![fresh.entity_id],
+                );
+            }
+            fixture.assert_scalar("SELECT count(*) FROM check_runs", 1_i64);
+            fixture.execute_batch(
+                "INSERT INTO workflow_check_selections(attempt_id,revision,check_id,selected_by,created_at)
+                   SELECT attempt_id,2,check_id,'human','now' FROM workflow_check_selections WHERE revision=1;
+                 UPDATE workflow_result_bindings SET selected_check_revision=2 WHERE state='awaiting_checks';",
+            );
+            let reselected = single_agent_run(&fixture, &task);
+            assert_eq!(reselected.selected_check_ids, vec![check_id.clone()]);
+            assert_eq!(reselected.checks.len(), 1);
+            let check = &reselected.checks[0];
+            assert_eq!(check.latest_run_status.as_deref(), Some("not_started"));
+            assert_eq!(check.latest_run_id.as_ref(), Some(&id));
+            assert_eq!(check.authorization, "missing");
+            assert!(approve("stale-selection", &approved.scope_hash, "once").is_err());
+            assert!(approve("long-reselected", &check.scope_hash, "run").is_err());
+            assert!(app
+                .checks
+                .run_single_agent_check(&context.attempt_id, &check_id)
+                .is_err());
+            tick_until(&fixture, &app, "held");
+            let retry = approve("reselected", &check.scope_hash, "once").unwrap();
+            fixture.execute(
+                "UPDATE workflow_check_authorizations SET created_at='2099-01-01' WHERE id=?1",
+                params![retry.entity_id],
+            );
+            fixture.execute_batch(
+                "CREATE TRIGGER refuse_again BEFORE UPDATE OF launch_state ON check_runs
+                 WHEN NEW.launch_state='spawning' BEGIN SELECT RAISE(ABORT,'marker unavailable'); END;",
+            );
+            tick_until(&fixture, &app, "held");
+            fixture.execute_batch("DROP TRIGGER refuse_again;");
+            let again = single_agent_run(&fixture, &task).checks[0].clone();
+            assert_eq!(again.latest_run_status.as_deref(), Some("not_started"));
+            assert_ne!(again.latest_run_id.as_ref(), Some(&id));
+            assert_eq!(again.authorization, "missing");
+            assert!(approve("stale-refusal", &check.scope_hash, "once").is_err());
+            let last = approve("last", &again.scope_hash, "once").unwrap();
+            assert_eq!(
+                last.detail["refused_run_id"].as_str(),
+                again.latest_run_id.as_deref()
+            );
+        }
+        drop(app);
+        let reopened = Store::open(&fixture.database)
+            .unwrap()
+            .with_synthetic_bundles_for_tests(single_agent_bundles())
+            .unwrap();
+        let app = Application::new_with_synthetic_compatibility_for_tests(
+            instance_paths(&fixture),
+            reopened,
+            std::env::current_exe().unwrap(),
+            test_hooks(&fixture),
+        )
+        .unwrap();
+        let started = tick_until(&fixture, &app, "single_agent_check_finished");
+        fixture.assert_scalar(
+            "SELECT count(*) FROM check_runs c JOIN workflow_check_authorizations a
+             ON a.id=json_extract(c.evidence_json,'$.check_authorization_id')
+             AND a.selected_revision=c.selected_check_revision AND a.consumed_at IS NOT NULL
+             WHERE c.launch_state='finished' AND json_extract(c.evidence_json,'$.observed_stop.pid')>0",
+            1_i64,
+        );
+        if contents == "not yet\n" {
+            assert_eq!(started["result"]["exit_code"], 1);
+            tick_until(&fixture, &app, "held");
+            let failed = single_agent_run(&fixture, &task).checks[0].clone();
+            assert_eq!(failed.latest_run_passed, Some(false));
+            assert_ne!(failed.scope_hash, original.scope_hash);
+            assert_ne!(failed.scope_hash, scope);
+            assert!(approve("delayed-initial", &original.scope_hash, "once").is_err());
+            assert!(approve("delayed-refusal", &scope, "once").is_err());
+            for _ in 0..2 {
+                app.coordinator_tick().unwrap();
+            }
+            fixture.assert_scalar("SELECT count(*) FROM check_runs", 2_i64);
+            fixture.assert_scalar(
+                "SELECT count(*) FROM check_runs WHERE launch_state='finished'",
+                1_i64,
+            );
+            fixture.assert_scalar("SELECT count(*) FROM workflow_check_authorizations", 2_i64);
+            continue;
+        }
+        assert_eq!(started["result"]["passed"], true, "{started}");
+        assert_eq!(started["result"]["evidence"]["stdout"], "DONE\n");
+        tick_until(&fixture, &app, "single_agent_checks_passed");
+        fixture.assert_scalar(
+            "SELECT count(*) FROM check_runs WHERE launch_state='finished' AND exit_code=0",
+            1_i64,
+        );
+        fixture.assert_scalar(
+            "SELECT count(*) FROM check_runs",
+            if lifetime == "run" { 3_i64 } else { 2_i64 },
+        );
+        fixture.assert_scalar(
+            "SELECT count(*) FROM workflow_check_authorizations WHERE consumed_at IS NOT NULL",
+            2_i64,
+        );
+        assert_eq!(
+            single_agent_run(&fixture, &task).checks[0].latest_run_passed,
+            Some(true)
+        );
+    }
+}
+
+#[test]
 fn single_agent_failed_check_reruns_only_after_a_newer_authorization() {
+    verify_single_agent_failed_check_rerun(false, "once");
+    verify_single_agent_failed_check_rerun(true, "run");
+}
+
+fn verify_single_agent_failed_check_rerun(rollback: bool, retry_lifetime: &str) {
     let (fixture, repository) = single_agent_fixture("single-agent-check-failure");
     let setup = admitted_single_agent_project_with(
         &fixture,
         &repository,
         serde_json::json!([{
             "check_key":"says-done","command_kind":"exact_shell",
-            "shell_command":"grep -q DONE result.txt","cwd":".","timeout_seconds":30,
+            "shell_command":"grep -c DONE result.txt","cwd":".","timeout_seconds":30,
             "original_text":"result.txt says DONE"
         }]),
     );
@@ -53156,7 +54788,42 @@ fn single_agent_failed_check_reruns_only_after_a_newer_authorization() {
     .unwrap();
     let finished = tick_until(&fixture, &app, "single_agent_check_finished");
     assert_eq!(finished["result"]["passed"], false, "{finished}");
+    assert_eq!(finished["result"]["exit_code"], 1);
+    assert_eq!(finished["result"]["evidence"]["stdout"], "0\n");
+    let app = if rollback {
+        // The clock moved back during the first real launch. Both that
+        // decision and reservation also sort after the next ones by time.
+        fixture.execute_batch(
+            "UPDATE workflow_check_authorizations SET created_at='2099-01-01T12:00:00Z';
+             UPDATE check_runs SET created_at='2099-01-01T12:00:01Z',
+                                   finished_at='2000-01-01T11:59:50Z';",
+        );
+        fixture.assert_scalar(
+            "SELECT count(*) FROM check_runs c JOIN workflow_check_authorizations a
+               ON a.id=json_extract(c.evidence_json,'$.check_authorization_id')
+             WHERE a.lifetime='run' AND a.created_at>c.finished_at AND a.consumed_at IS NULL",
+            1_i64,
+        );
+        drop(app);
+        single_agent_application(&fixture)
+    } else {
+        app
+    };
     // A run-long authorization does not retry a failure on its own.
+    let failed = single_agent_run(&fixture, &task_id).checks[0].clone();
+    assert_eq!(failed.latest_run_status.as_deref(), Some("finished"));
+    assert_eq!(failed.latest_run_passed, Some(false));
+    assert_eq!(
+        failed.latest_run_id.as_deref(),
+        finished["result"]["check_id"].as_str()
+    );
+    assert_eq!(failed.authorization, "missing");
+    assert_ne!(failed.scope_hash, check.scope_hash);
+    let error = app
+        .checks
+        .run_single_agent_check(&context.attempt_id, &check_id)
+        .unwrap_err();
+    assert!(error.to_string().contains("not authorized"), "{error:#}");
     let held = tick_until(&fixture, &app, "held");
     assert!(
         held["reason"].as_str().unwrap().contains("did not pass"),
@@ -53171,38 +54838,102 @@ fn single_agent_failed_check_reruns_only_after_a_newer_authorization() {
             context.attempt_id
         ))
     };
+    let launches = || -> i64 {
+        fixture.scalar(
+            "SELECT count(*) FROM check_runs WHERE status='finished' AND launch_state='finished'
+               AND exit_code=1 AND json_extract(evidence_json,'$.observed_stop.pid')>0
+               AND json_extract(evidence_json,'$.observed_stop.reaped')=1
+               AND json_extract(evidence_json,'$.stdout')='0'||char(10)",
+        )
+    };
     assert_eq!(check_runs(), 1);
-    // The held run stays held; nothing reruns on the earlier decision.
+    let authorize = |operation: &str, scope: &str, lifetime: &str| {
+        workflow_command(
+            &fixture,
+            serde_json::json!({
+                "kind":"authorize_check","operation_id":operation,"task_id":task_id,
+                "attempt_id":context.attempt_id,"check_id":check_id,
+                "exact_command_hash":check.exact_command_hash,"scope_hash":scope,
+                "decision":"authorized","lifetime":lifetime
+            }),
+        )
+    };
+    let assert_held = || {
+        fixture.assert_scalar(
+            &format!(
+                "SELECT count(*) FROM attempts a JOIN tasks t ON t.id=a.task_id
+                      WHERE a.id='{}' AND a.phase='awaiting_checks' AND a.status='needs_input'
+                        AND t.attention='needs_input'",
+                context.attempt_id
+            ),
+            1_i64,
+        );
+    };
+    // A delayed copy with a new operation ID cannot release this hold.
+    assert!(authorize("delayed-run", &check.scope_hash, "run").is_err());
+    assert!(authorize("delayed-once", &check.scope_hash, "once").is_err());
+    assert_held();
     for _ in 0..2 {
         app.coordinator_tick().unwrap();
     }
+    assert_held();
     assert_eq!(check_runs(), 1);
+    assert_eq!(launches(), 1);
+    fixture.assert_scalar("SELECT count(*) FROM workflow_check_authorizations", 1_i64);
 
     // A newer explicit decision reruns the same command on the same frozen
     // candidate exactly once; a repeated failure needs yet another decision.
-    let rerun = workflow_command(
-        &fixture,
-        serde_json::json!({
-            "kind":"authorize_check","operation_id":"authorize-rerun","task_id":task_id,
-            "attempt_id":context.attempt_id,"check_id":check_id,
-            "exact_command_hash":check.exact_command_hash,"scope_hash":check.scope_hash,
-            "decision":"authorized","lifetime":"once"
-        }),
-    )
-    .unwrap();
+    let rerun = authorize("authorize-rerun", &failed.scope_hash, retry_lifetime).unwrap();
     assert_eq!(rerun.detail["hold_released"], true);
+    assert_eq!(
+        rerun.detail["failed_run_id"].as_str(),
+        failed.latest_run_id.as_deref()
+    );
+    assert_eq!(
+        single_agent_run(&fixture, &task_id).checks[0].authorization,
+        "authorized"
+    );
+    assert!(authorize("delayed-rerun", &failed.scope_hash, "once").is_err());
     let candidate_before: String = fixture.scalar(&format!(
         "SELECT candidate_hash FROM attempts WHERE id='{}'",
         context.attempt_id
     ));
     let finished = tick_until(&fixture, &app, "single_agent_check_finished");
     assert_eq!(finished["result"]["passed"], false, "{finished}");
+    assert_eq!(finished["result"]["exit_code"], 1);
     let held = tick_until(&fixture, &app, "held");
     assert!(
         held["reason"].as_str().unwrap().contains("did not pass"),
         "{held}"
     );
     assert_eq!(check_runs(), 2);
+    let repeated = single_agent_run(&fixture, &task_id).checks[0].clone();
+    assert_eq!(repeated.latest_run_passed, Some(false));
+    assert_eq!(repeated.authorization, "missing");
+    assert_eq!(
+        repeated.latest_run_id.as_deref(),
+        finished["result"]["check_id"].as_str()
+    );
+    fixture.assert_scalar(
+        "SELECT json_extract(evidence_json,'$.check_authorization_id') FROM check_runs ORDER BY rowid DESC LIMIT 1",
+        rerun.entity_id.clone(),
+    );
+    assert_ne!(repeated.latest_run_id, failed.latest_run_id);
+    assert_ne!(repeated.scope_hash, failed.scope_hash);
+    assert_ne!(repeated.scope_hash, check.scope_hash);
+    assert!(authorize("stale-rerun", &failed.scope_hash, "once").is_err());
+    assert!(authorize("stale-initial", &check.scope_hash, "run").is_err());
+    let replay = authorize("authorize-rerun", &failed.scope_hash, retry_lifetime).unwrap();
+    assert_eq!(replay.entity_id, rerun.entity_id);
+    assert_held();
+    fixture.assert_scalar("SELECT count(*) FROM workflow_check_authorizations", 2_i64);
+    fixture.assert_scalar(
+        &format!(
+            "SELECT count(*) FROM workflow_check_authorizations WHERE scope_hash='{}'",
+            check.scope_hash
+        ),
+        2_i64,
+    );
     fixture.assert_scalar(
         &format!(
             "SELECT candidate_hash FROM attempts WHERE id='{}'",
@@ -53212,12 +54943,22 @@ fn single_agent_failed_check_reruns_only_after_a_newer_authorization() {
     );
     fixture.assert_scalar(
         "SELECT COUNT(*) FROM workflow_check_authorizations WHERE lifetime='once' AND consumed_at IS NOT NULL",
-        1_i64,
+        i64::from(retry_lifetime == "once"),
     );
     for _ in 0..2 {
         app.coordinator_tick().unwrap();
     }
+    assert_held();
     assert_eq!(check_runs(), 2);
+    assert_eq!(launches(), 2);
+    fixture.assert_scalar(
+        "SELECT count(*) FROM recovery_records WHERE state='attention_required'",
+        0_i64,
+    );
+    fixture.assert_scalar(
+        "SELECT count(*) FROM check_runs WHERE status='finished' AND launch_state='finished' AND exit_code=1",
+        2_i64,
+    );
 }
 
 #[test]
@@ -59186,6 +60927,95 @@ fn unreadable_project_baselines_hold_ready_and_start() {
 }
 
 #[test]
+fn completed_manager_transition_is_not_an_interrupted_turn() {
+    let fixture = Fixture::new("manager-transfer-attention");
+    seed_attempt(&fixture, "code_review");
+    seed_session(&fixture, "a", "manager", "g", "s", "exited");
+    fixture.execute_batch(
+        r#"UPDATE role_generations SET status='exited' WHERE id='g';
+           UPDATE sessions SET native_session_id='native',exit_json='{"success":true,"process_group_quiescent":true}' WHERE id='s';
+           UPDATE tasks SET version=3 WHERE id='t';
+           INSERT INTO task_workflow_selections(task_id,family,selection_revision,selection_hash,admission_state,created_at,updated_at,workspace_mode)
+           VALUES('t','trip',1,'hash','draft','now','now','isolated_worktree');
+           UPDATE attempts SET candidate_hash='candidate',plan_hash='plan' WHERE id='a';
+           INSERT INTO role_settings(id,task_id,role,revision,config_json,effective_generation_id,created_at)
+           VALUES('role','t','manager',1,'{"provider":"codex","model":"m","effort":"high"}','g','2026-01-01T00:00:00Z');
+           INSERT INTO controls(id,attempt_id,role_generation_id,kind,state,expected_version,payload_json,created_at,updated_at)
+           VALUES('transfer','a','g','transition_proposal','proposed',2,
+             '{"phase":"code_review","source_phase":"implementation","candidate_hash":"candidate","plan_hash":"plan","role_generation_id":"g","expected_task_version":2,"evidence":["candidate ready"]}',
+             '2026-01-02T00:00:00Z','2026-01-02T00:00:00Z');"#,
+    );
+    let offers_resume = || {
+        let state = workflow::state(&fixture.store).unwrap();
+        let session = state
+            .active_sessions
+            .iter()
+            .find(|s| s["id"] == "s")
+            .unwrap();
+        assert_eq!(session["reported_in_latest_invocation"], false);
+        assert!(session["latest_invocation_report"].is_null());
+        let resume = state
+            .continuation_actions
+            .iter()
+            .any(|action| action.operation == "role_resume" && action.binding["session_id"] == "s");
+        assert_eq!(
+            resume,
+            state
+                .attention
+                .iter()
+                .any(|item| item.id == "continuation:role_resume:s")
+        );
+        resume
+    };
+    assert!(offers_resume(), "a proposal alone is not a handoff");
+    fixture.execute(
+        "UPDATE controls SET state='finished' WHERE id='transfer'",
+        [],
+    );
+    assert!(
+        !offers_resume(),
+        "a completed transfer offered a second Manager turn"
+    );
+    fixture.execute(
+        "UPDATE sessions SET exit_json=json_set(exit_json,'$.success',0) WHERE id='s'",
+        [],
+    );
+    assert!(offers_resume(), "a failed exit needs inspection");
+    fixture.execute(
+        "UPDATE sessions SET exit_json=json_set(exit_json,'$.success',1) WHERE id='s'",
+        [],
+    );
+    fixture.execute(
+        "INSERT INTO hook_events(id,session_id,role_generation_id,provider,event_name,native_session_id,
+          payload_json,peer_pid,peer_process_group_id,peer_start_marker,provenance_state,received_at)
+         VALUES('later-turn','s','g','codex','UserPromptSubmit','native','{}',10,10,'test',
+           'managed_descendant','2026-01-02T00:10:00Z')",
+        [],
+    );
+    assert!(offers_resume(), "a later accepted turn was interrupted");
+    fixture.execute("DELETE FROM hook_events WHERE id='later-turn'", []);
+    fixture.execute(
+        "UPDATE attempts SET candidate_hash='changed' WHERE id='a'",
+        [],
+    );
+    assert!(
+        offers_resume(),
+        "a different candidate hid the missing report"
+    );
+    fixture.execute_batch(
+        "UPDATE attempts SET candidate_hash='candidate' WHERE id='a';
+         INSERT INTO resume_invocations(id,session_id,resume_ordinal,transcript_epoch,launch_config_json,
+             capability_key,capability_identity_json,state,created_at,updated_at)
+         VALUES('next','s',1,'later','{}','policy','{}','exited','2026-01-03T00:00:00Z','2026-01-03T00:00:00Z');
+         UPDATE sessions SET resume_count=1,transcript_epoch='later' WHERE id='s';",
+    );
+    assert!(
+        offers_resume(),
+        "a historical handoff hid a later interrupted turn"
+    );
+}
+
+#[test]
 fn exited_sessions_offer_resume_only_while_current_and_unfinished() {
     let fixture = Fixture::new("resume-relevance");
     seed_attempt(&fixture, "implementation");
@@ -63565,9 +65395,14 @@ fn h3h15_observer_failure_preserves_one_workflow_action_and_original_errors() {
     fixture.execute_batch("ALTER TABLE unavailable_observations RENAME TO attention_observations;");
     app.coordinator_tick().unwrap();
     fixture.assert_scalar::<i64>("SELECT COUNT(*) FROM recovery_records", 0);
-    // A DB read failure in the tick also fails the observer. Its original error remains the result.
-    fixture.execute_batch("ALTER TABLE tasks RENAME TO unavailable_tasks;");
+    // Fail deadline expiry inside the tick and observation independently. Hiding tasks
+    // would fail the wrapper's earlier place refresh before observation even runs.
+    fixture.execute_batch(
+        "ALTER TABLE permission_requests RENAME TO unavailable_permissions;
+         ALTER TABLE attention_observations RENAME TO unavailable_observations;",
+    );
     let original = agentpane::coordinator::tick(&app).unwrap_err().to_string();
+    assert!(original.contains("permission_requests"), "{original}");
     let observed = app.coordinator_tick().unwrap_err().to_string();
     assert_eq!(observed, original);
     fixture.assert_scalar::<i64>(
@@ -63651,6 +65486,11 @@ fn h3h15_projection_merges_exact_old_sessions_and_folds_only_matching_sources() 
     assert_eq!(state.active_sessions.len(), 201);
     assert_eq!(state.active_sessions.last().unwrap()["id"], "old-exited");
     assert_eq!(state.active_sessions[0]["id"], "new-000");
+    assert_eq!(state.active_sessions[199]["id"], "new-199");
+    assert!(!state
+        .active_sessions
+        .iter()
+        .any(|row| row["id"] == "new-200"));
     assert_eq!(
         state
             .active_sessions
@@ -64681,6 +66521,9 @@ fn restart_makes_in_flight_guidance_uncertain_and_keeps_the_rest() {
     // A second startup is a no-op for guidance.
     let again = recovery::reconcile_prior_boot(&fixture.store).unwrap();
     assert!(again.iter().all(|value| value.get("guidance_id").is_none()));
+    assert_eq!(state("queued"), "queued");
+    assert_eq!(state("written"), "delivery_unknown");
+    assert_eq!(submitted_form("written"), written_form);
     fixture.assert_scalar::<i64>(
         "SELECT COUNT(*) FROM audit_events WHERE event_code='guidance.delivery.unknown_after_restart'",
         2,
@@ -65302,21 +67145,60 @@ fn selected_check_approval_releases_only_its_current_hold_once() {
         .into_iter()
         .find(|entry| entry["check_id"] == "check")
         .unwrap();
-    execute_trip(
-        &fixture,
-        &instance_paths(&fixture),
-        "approve-exact-check",
-        &TripHumanAction::AuthorizeCheck {
-            attempt_id: "a".into(),
-            check_id: "check".into(),
-            selected_revision: 1,
-            exact_command_hash: selection["exact_command_hash"].as_str().unwrap().into(),
-            scope_hash: selection["scope_hash"].as_str().unwrap().into(),
-            decision: "approved".into(),
-            lifetime: "once".into(),
-        },
-    )
-    .unwrap();
+    let decide = |operation: &str, decision: &str| {
+        execute_trip(
+            &fixture,
+            &instance_paths(&fixture),
+            operation,
+            &TripHumanAction::AuthorizeCheck {
+                attempt_id: "a".into(),
+                check_id: "check".into(),
+                selected_revision: 1,
+                exact_command_hash: selection["exact_command_hash"].as_str().unwrap().into(),
+                scope_hash: selection["scope_hash"].as_str().unwrap().into(),
+                decision: decision.into(),
+                lifetime: "once".into(),
+            },
+        )
+        .unwrap();
+    };
+    decide("approve-exact-check", "approved");
+    fixture.execute_batch(
+        "UPDATE trip_check_authorizations SET created_at='2099-01-01' WHERE attempt_id='a';",
+    );
+    decide("deny-after-clock-change", "denied");
+    decide("approve-exact-check", "approved");
+    fixture.assert_scalar::<i64>(
+        "SELECT count(*) FROM trip_check_authorizations WHERE attempt_id='a'",
+        2,
+    );
+    for _ in 0..2 {
+        agentpane::coordinator::tick(&app).unwrap();
+        let row = workflow::state(&fixture.store)
+            .unwrap()
+            .trip_task_verification
+            .into_iter()
+            .find(|entry| entry["check_id"] == "check")
+            .unwrap();
+        assert_eq!(row["authorization"]["state"], "denied");
+        assert!(!app.checks.selected_authorized("a", "check").unwrap());
+        assert!(app.checks.run_selected("a", "check").is_err());
+        fixture.assert_scalar("SELECT version FROM tasks WHERE id='t'", version);
+        fixture.assert_scalar(
+            "SELECT status FROM attempts WHERE id='a'",
+            "needs_input".to_owned(),
+        );
+        fixture.assert_scalar::<i64>("SELECT count(*) FROM check_runs", 0);
+        fixture.assert_scalar::<i64>(
+            "SELECT count(*) FROM trip_check_authorizations WHERE consumed_at IS NOT NULL",
+            0,
+        );
+    }
+    fixture.execute_batch(
+        "UPDATE trip_check_authorizations SET created_at='2100-01-01' WHERE decision='denied';",
+    );
+    decide("approve-after-denial", "approved");
+    assert!(app.checks.selected_authorized("a", "check").unwrap());
     // Approval for the previous candidate cannot release this hold.
     fixture.execute(
         "UPDATE attempts SET candidate_hash='new-candidate' WHERE id='a'",
@@ -65383,8 +67265,8 @@ fn selected_check_approval_releases_only_its_current_hold_once() {
         "SELECT status FROM attempts WHERE id='a'",
         "needs_input".to_owned(),
     );
-    fixture.execute_batch("INSERT INTO check_runs(id,attempt_id,candidate_hash,executable,arguments_json,cwd,status,exit_code,created_at,check_id,selected_check_revision,freshness_state)
-      VALUES('passed','a','candidate','/usr/bin/true','[]','.','finished',0,'2026-01-01T00:00:00Z','check',1,'current');
+    fixture.execute_batch("INSERT INTO check_runs(id,attempt_id,candidate_hash,executable,arguments_json,cwd,status,exit_code,created_at,check_id,selected_check_revision,freshness_state,launch_state,finished_at)
+      VALUES('passed','a','candidate','/usr/bin/true','[]','.','finished',0,'2026-01-01T00:00:00Z','check',1,'current','finished','2026-01-01T00:00:01Z');
       INSERT INTO trip_conformance_receipts(id,attempt_id,revision,candidate_hash,config_hash,acceptance_json,ownership_json,documentation_json,test_policy_json,readability_json,submitted_by_generation_id,created_at)
       VALUES('conformance','a',1,'old-candidate','config','[]','{}','{}','{}','{}','g-writer','2026-01-02T00:00:00Z');
       UPDATE attempts SET manager_conformance_revision=1,updated_at='2026-01-02T00:00:00Z' WHERE id='a';");
@@ -65395,6 +67277,16 @@ fn selected_check_approval_releases_only_its_current_hold_once() {
     );
     fixture.execute(
         "UPDATE trip_conformance_receipts SET candidate_hash='candidate' WHERE id='conformance'",
+        [],
+    );
+    // The conformance receipt cannot supply missing check inputs.
+    agentpane::coordinator::tick(&app).unwrap();
+    fixture.assert_scalar(
+        "SELECT status FROM attempts WHERE id='a'",
+        "needs_input".to_owned(),
+    );
+    fixture.execute(
+        "UPDATE check_runs SET inputs_hash='reviewed-inputs' WHERE id='passed'",
         [],
     );
     let resumed = agentpane::coordinator::tick(&app).unwrap();
@@ -65706,6 +67598,46 @@ fn a_settled_guidance_subject_does_not_release_an_unchanged_readiness_failure() 
         "resolved_retry".into(),
     );
     fixture.assert_scalar("SELECT version FROM tasks WHERE id='t'", version + 1);
+
+    // A terminal session alone cannot settle an exact, uncertain delivery.
+    let first_digest = agentpane::store::json_hash(&"first").unwrap();
+    fixture.execute(
+        "INSERT INTO guidance_messages(id,attempt_id,role_generation_id,body,state,created_at,
+            delivery_session_id,delivery_transcript_epoch,submitted_text,submitted_digest)
+         VALUES('first','a','g-writer','first','delivery_unknown','1','s-writer','epoch','first',?1),
+               ('second','a','g-writer','second','queued','2',NULL,NULL,NULL,NULL)",
+        [&first_digest],
+    );
+    fixture.execute_batch(
+        "INSERT INTO recovery_records(id,attempt_id,state,detail_json,created_at,updated_at)
+         VALUES('delivery-hold','a','attention_required',
+            json_object('kind','coordinator_failure','operation','guidance_delivery',
+              'causal_identity',json_object('session_id','s-writer','role_generation_id','g-writer',
+                'guidance_id','first','message_revision',1,'transcript_epoch','epoch',
+                'submitted_digest','other-digest')), 'now','now');",
+    );
+    for state in ["delivery_unknown", "abandoned"] {
+        fixture.execute(
+            "UPDATE guidance_messages SET state=?1 WHERE id='first'",
+            [state],
+        );
+        app.coordinator_tick().unwrap();
+        fixture.assert_scalar::<String>(
+            "SELECT state FROM recovery_records WHERE id='delivery-hold'",
+            "attention_required".into(),
+        );
+    }
+    fixture.execute(
+        "UPDATE recovery_records SET detail_json=json_set(detail_json,
+           '$.causal_identity.submitted_digest',?1) WHERE id='delivery-hold'",
+        [&first_digest],
+    );
+    let released = app.coordinator_tick().unwrap();
+    assert_eq!(released["recovery_id"], "delivery-hold");
+    fixture.assert_scalar::<String>(
+        "SELECT state FROM guidance_messages WHERE id='second'",
+        "queued".into(),
+    );
 }
 
 #[test]
@@ -69618,6 +71550,17 @@ fn terminal_replan_fixture_with(
             ],
         );
     }
+    if name.starts_with("checks-waiver-") {
+        fixture.execute_batch(&format!(r#"
+               INSERT INTO trip_verification_checks(id,project_id,config_revision_id,check_key,category,
+                 command_kind,executable,arguments_json,cwd,timeout_seconds,acceptance_rows_json,
+                 relevant_inputs_json,invalidation_json,original_text)
+               SELECT name,project_id,active_config_revision_id,name,'focused','structured_argv',
+                 '/usr/bin/false','[]','.',10,'[]','[]','{{}}',name FROM trip_project_state
+                 CROSS JOIN (SELECT 'failed' AS name UNION SELECT 'peer')
+                 WHERE project_id='{project}';
+        "#));
+    }
     if name == "missing-required-checks" {
         fixture.execute("INSERT INTO trip_verification_checks(id,project_id,config_revision_id,check_key,category,command_kind,
             executable,arguments_json,cwd,timeout_seconds,acceptance_rows_json,relevant_inputs_json,invalidation_json,original_text)
@@ -69958,6 +71901,127 @@ fn cleanup_review_tracks_edited_files_and_holds_replaced_worktrees() -> anyhow::
 #[test]
 #[cfg(target_os = "macos")]
 fn cleanup_ended_copy_rechecks_extras_and_reconciles_restore() -> anyhow::Result<()> {
+    exercise_busy_rework()?;
+    exercise_ended_cleanup(true)?;
+    exercise_ended_cleanup(false)
+}
+
+#[cfg(target_os = "macos")]
+fn exercise_busy_rework() -> anyhow::Result<()> {
+    let (fixture, repo_a) = task_access_fixture("busy-rework");
+    let repo_b = fixture.repository("other-rework");
+    let a = admitted_single_agent_project(&fixture, &repo_a);
+    let b = admitted_single_agent_project(&fixture, &repo_b);
+    let stage = |setup: &SingleAgentSetup| -> anyhow::Result<(String, String, String)> {
+        let (task, version) = single_agent_task(&fixture, setup);
+        make_ready(&fixture, &task, version)?;
+        let (context, artifacts) = running_single_agent(&fixture, &task);
+        let recorded = fixture.store.save_single_agent_result(
+            &single_agent_channel(&fixture, &context),
+            &single_agent_report(
+                &format!("result-{task}"),
+                &context.attempt_id,
+                &context.profile_revision_id,
+                "The fixture says done",
+                "met",
+            ),
+        )?;
+        exit_single_agent(&fixture, &context);
+        let captured = ReviewService::new(fixture.store.clone(), artifacts)
+            .freeze_single_agent_result(&context.attempt_id)?;
+        let version: i64 = fixture.scalar(&format!("SELECT version FROM tasks WHERE id='{task}'"));
+        let child = workflow_command(
+            &fixture,
+            serde_json::json!({
+                "kind":"request_rework","operation_id":format!("rework-{task}"),"task_id":task,
+                "attempt_id":context.attempt_id,"expected_version":version,
+                "result_binding_id":recorded["result_binding_id"],
+                "candidate_hash":captured["manifest_hash"],"feedback":"Also mention the date"
+            }),
+        )?
+        .entity_id;
+        let claim = fixture.scalar(&format!(
+            "SELECT id FROM claims WHERE attempt_id='{}' AND state='running'",
+            context.attempt_id
+        ));
+        Ok((task, child, claim))
+    };
+    let (task_a, child_a, claim_a) = stage(&a)?;
+    let (task_b, child_b, claim_b) = stage(&b)?;
+    let app = single_agent_application(&fixture);
+    let directory = std::fs::File::open(workspace::inspect(&repo_a)?.common_directory)?;
+    fs2::FileExt::try_lock_exclusive(&directory)?;
+    let waiting = || -> (String, String, String) {
+        fixture
+            .connection()
+            .query_row(
+                "SELECT workspace_id,reservation,path FROM rework_workspace_bindings
+             WHERE new_attempt_id=?1 AND claim_id=?2 AND intent_state='materializing'",
+                params![child_a, claim_a],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap()
+    };
+    let first = app.coordinator_tick()?;
+    assert_ne!(first["action"], "rework_materialized", "{first}");
+    let reservation = waiting();
+    assert!(!std::path::Path::new(&reservation.2).try_exists()?);
+    let other = app.coordinator_tick()?;
+    assert_eq!(other["action"], "rework_materialized", "{other}");
+    assert_eq!(other["attempt_id"], child_b);
+    // Keep the newly materialized writer idle for the remaining ticks.
+    fixture.execute("UPDATE tasks SET attention='paused' WHERE id=?1", [&task_b]);
+    let revision = || fixture.scalar::<i64>("SELECT revision FROM state_revision");
+    let stable = revision();
+    for _ in 0..3 {
+        let tick = app.coordinator_tick()?;
+        assert_ne!(tick["action"], "rework_materialized", "{tick}");
+        assert_eq!(waiting(), reservation);
+        assert!(!std::path::Path::new(&reservation.2).try_exists()?);
+        fixture.assert_scalar(
+            &format!(
+                "SELECT (SELECT count(*) FROM workspace_setup_runs WHERE workspace_id='{0}') +
+                    (SELECT count(*) FROM delivery_workspaces WHERE workspace_id='{0}')",
+                reservation.0
+            ),
+            0_i64,
+        );
+        assert_eq!(revision(), stable);
+    }
+    drop(directory);
+    let resumed = app.coordinator_tick()?;
+    assert_eq!(resumed["action"], "rework_materialized", "{resumed}");
+    assert_eq!(resumed["attempt_id"], child_a);
+    fixture.assert_scalar(
+        &format!("SELECT id FROM workspaces WHERE attempt_id='{child_a}'"),
+        reservation.0,
+    );
+    for (task, child, claim) in [(task_a, child_a, claim_a), (task_b, child_b, claim_b)] {
+        fixture.assert_scalar(
+            &format!(
+                "SELECT count(*) FROM claims c JOIN workspaces w ON w.attempt_id=c.attempt_id
+             JOIN rework_intents i ON i.new_attempt_id=c.attempt_id
+             WHERE c.id='{claim}' AND c.attempt_id='{child}' AND c.state='running'
+               AND w.state='ready' AND i.state='completed'"
+            ),
+            1_i64,
+        );
+        fixture.assert_scalar(
+            &format!("SELECT count(*) FROM claims WHERE task_id='{task}' AND state='running'"),
+            1_i64,
+        );
+        fixture.assert_scalar(
+            &format!(
+                "SELECT (SELECT count(*) FROM role_generations WHERE attempt_id='{child}') +
+                    (SELECT count(*) FROM recovery_records WHERE attempt_id='{child}')"
+            ),
+            0_i64,
+        );
+    }
+    Ok(())
+}
+
+fn exercise_ended_cleanup(contend: bool) -> anyhow::Result<()> {
     use agentpane::domain::EndChoice;
     use agentpane::workspace::cleanup::{preview, Query};
     use std::fs;
@@ -69967,7 +72031,116 @@ fn cleanup_ended_copy_rechecks_extras_and_reconciles_restore() -> anyhow::Result
     let app = single_agent_application(&fixture);
     let (task, version) = single_agent_task(&fixture, &setup);
     make_ready(&fixture, &task, version)?;
-    let plan = app.scheduler.claim_next()?.unwrap();
+    let plan = if contend {
+        use agentpane::domain::ProcessGenerationAnchor;
+        use std::os::unix::fs::MetadataExt;
+        const BOOT: &str = "darwin:bootsessionuuid:10101010-1010-4010-8010-101010101010";
+        let service = app.service_boot_id().to_owned();
+        let path = fixture.root.canonicalize()?.join("other-chat");
+        let moved = path.with_extension("moved");
+        fs::create_dir(&path)?;
+        let meta = fs::symlink_metadata(&path)?;
+        fixture.execute(
+            "INSERT INTO chats(id,epoch,title,folder,folder_key,boot,state,reason)
+             VALUES('elsewhere','episode','Other folder',?1,?2,?3,'open','Open')",
+            params![
+                path.to_str(),
+                format!("{}:{}", meta.dev(), meta.ino()),
+                BOOT
+            ],
+        );
+        let waiting = |state: &str| -> anyhow::Result<()> {
+            fixture.assert_scalar::<String>(
+                "SELECT state FROM chats WHERE id='elsewhere'",
+                state.into(),
+            );
+            assert!(app.scheduler.claim_next()?.is_none());
+            fixture.assert_scalar::<i64>(
+                &format!("SELECT count(*) FROM attempts WHERE task_id='{task}'"),
+                0,
+            );
+            Ok(())
+        };
+        fs::rename(&path, &moved)?;
+        waiting("open")?;
+        fs::create_dir(&path)?;
+        waiting("open")?;
+        let healthy = fixture.root.canonicalize()?.join("healthy-chat");
+        fs::create_dir(&healthy)?;
+        let metadata = fs::symlink_metadata(&healthy)?;
+        fixture.execute(
+            "INSERT INTO chats(id,epoch,title,folder,folder_key,boot,state,reason)
+             VALUES('healthy','recording','Healthy folder',?1,?2,?3,'open','Open')",
+            params![
+                healthy.to_str(),
+                format!("{}:{}", metadata.dev(), metadata.ino()),
+                BOOT
+            ],
+        );
+        let plan = app.synthetic_chat_folder_interleaving_for_tests("elsewhere", "healthy", || {
+            waiting("open")?;
+            fixture.assert_scalar::<i64>(
+                "SELECT version FROM chats WHERE id='healthy' AND paused=1", 2);
+            // The first worker has reaped its child and seen EOF but the group
+            // still has a member. On Retry close the same generation is absent.
+            for (version, occupied) in [(1, true), (3, false)] {
+                let db = fixture.connection();
+                let close = app.synthetic_chat_close_interleaving_for_tests(
+                    "elsewhere", "episode", version, || waiting("closing"), move || {
+                        let anchor = ProcessGenerationAnchor {
+                            pid: 8310, process_group_id: 8310,
+                            native_start_marker: "synthetic-root".into(), boot_identity: BOOT.into(),
+                        };
+                        let inventory = if occupied {
+                            vec![(8311, 8310, "synthetic-member".to_owned())]
+                        } else {
+                            Vec::new()
+                        };
+                        let evidence = agentpane::recovery::verify_generation_absent_evidence(
+                            "chat", "elsewhere", &[(8310, anchor.native_start_marker.clone(), 8310)],
+                            Some(8310), Some(&anchor), Some(BOOT), BOOT, &inventory,
+                        )?;
+                        assert_eq!(evidence["source"], "generation_anchor_and_group_absent");
+                        assert_eq!(db.execute(
+                            "UPDATE chats SET state='closed',version=version+1,
+                             attachment_revision=attachment_revision+1,reason='Synthetic worker exited'
+                             WHERE id='elsewhere' AND epoch='episode' AND boot=?1
+                               AND state='closing' AND version=?2", params![BOOT, version + 1],
+                        )?, 1);
+                        Ok(())
+                    },
+                );
+                if occupied {
+                    assert!(close.unwrap_err().to_string().contains("group remains occupied"));
+                    waiting("held")?;
+                } else {
+                    close?;
+                }
+            }
+            assert_eq!(app.service_boot_id(), service);
+            fixture.assert_scalar::<i64>(
+                "SELECT count(*) FROM chats WHERE id='elsewhere' AND epoch='episode'
+                 AND state='closed' AND version=5", 1);
+            let plan = app.scheduler.claim_next()?.expect("B starts while A's probe is still blocked");
+            assert_eq!(plan.task_id, task);
+            assert!(app.scheduler.claim_next()?.is_none());
+            Ok(plan)
+        })?;
+        // This recording is a fixture row without a process.
+        fixture.execute("UPDATE chats SET state='closed' WHERE id='healthy'", []);
+        plan
+    } else {
+        app.scheduler.claim_next()?.unwrap()
+    };
+    assert_eq!(plan.task_id, task);
+    assert!(app.scheduler.claim_next()?.is_none());
+    fixture.assert_scalar::<i64>(
+        &format!(
+            "SELECT count(*) FROM workspaces w JOIN attempts a ON a.id=w.attempt_id
+         WHERE a.task_id='{task}' AND w.state='ready'"
+        ),
+        1,
+    );
     let root = &plan.workspace_path;
     let admin = PathBuf::from(output(root, &["rev-parse", "--absolute-git-dir"]).trim());
     let branch = workspace::inspect(root)?.branch.unwrap();
@@ -70012,6 +72185,11 @@ fn cleanup_ended_copy_rechecks_extras_and_reconciles_restore() -> anyhow::Result
     fs::write(&extra, "changed example")?;
     let stale = command("stale-copy", &first);
     assert_eq!(app.execute_human_command(&stale)?.state, "cleanup_held");
+    fixture.assert_scalar::<i64>(
+        "SELECT count(*) FROM workspace_cleanup WHERE intent IS NOT NULL",
+        0,
+    );
+    assert_eq!(fs::read_to_string(&extra)?, "changed example");
     let open = fs::File::open(&extra)?;
     assert!(review(version)?["review_key"].is_null());
     drop(open);
@@ -70019,10 +72197,19 @@ fn cleanup_ended_copy_rechecks_extras_and_reconciles_restore() -> anyhow::Result
     assert_ne!(current["review_key"], first["review_key"]);
     let paths = app.paths.clone();
     let backup = m4a_backup_path(&database::backup(&paths, None)?);
+    let (sibling, draft_version) = single_agent_task(&fixture, &setup);
+    make_ready(&fixture, &sibling, draft_version)?;
     let remove = command("remove-copy", &current);
     let result = app.execute_human_command(&remove)?;
     assert_eq!(result.state, "workspace_cleaned");
     assert_eq!(result.version, Some(version + 1));
+    fixture.assert_scalar::<i64>(
+        &format!(
+            "SELECT count(*) FROM tasks WHERE id='{sibling}' AND lifecycle='ready'
+                  AND NOT EXISTS(SELECT 1 FROM attempts WHERE task_id='{sibling}')"
+        ),
+        1,
+    );
     assert_eq!(app.execute_human_command(&remove)?.version, result.version);
     assert_eq!(app.execute_human_command(&stale)?.state, "cleanup_held");
     assert!(!root.try_exists()? && !admin.try_exists()?);
@@ -70031,6 +72218,46 @@ fn cleanup_ended_copy_rechecks_extras_and_reconciles_restore() -> anyhow::Result
         output(&repository, &["rev-parse", &branch]).trim(),
         original
     );
+    if contend {
+        // Keep this sibling Ready through cleanup. Lose the Git lock before
+        // the add, then require the same reservation to promote exactly once.
+        let directory = fs::File::open(workspace::inspect(&repository)?.common_directory)?;
+        fs2::FileExt::try_lock_exclusive(&directory)?;
+        for _ in 0..2 {
+            assert!(app.scheduler.claim_next()?.is_none());
+            fixture.assert_scalar::<i64>(
+                &format!(
+                    "SELECT count(*) FROM attempts a JOIN workspaces w
+                ON w.attempt_id=a.id WHERE a.task_id='{sibling}' AND a.status='workspace_reserved'
+                AND w.state='reserved'"
+                ),
+                1,
+            );
+            fixture.assert_scalar::<i64>(
+                &format!(
+                    "SELECT count(*) FROM recovery_records r JOIN attempts a
+                ON a.id=r.attempt_id WHERE a.task_id='{sibling}'"
+                ),
+                0,
+            );
+        }
+        drop(directory);
+        let promoted = app
+            .scheduler
+            .claim_next()?
+            .expect("the pending workspace should resume");
+        assert_eq!(promoted.task_id, sibling);
+        assert!(promoted.workspace_path.is_dir());
+        assert!(app.scheduler.claim_next()?.is_none());
+        fixture.assert_scalar::<i64>(
+            &format!(
+                "SELECT count(*) FROM attempts a JOIN workspaces w
+            ON w.attempt_id=a.id WHERE a.task_id='{sibling}' AND w.state='ready'"
+            ),
+            1,
+        );
+        return Ok(());
+    }
     drop(app);
     let offline = fixture.root.join("offline-project");
     fs::rename(&repository, &offline)?;
@@ -70062,6 +72289,17 @@ fn cleanup_ended_copy_rechecks_extras_and_reconciles_restore() -> anyhow::Result
     assert_eq!(restored_end.phase, agentpane::domain::EndPhase::Ended);
     assert_eq!(restored_end.end_id, ended.end_id);
     assert_eq!(Some(restored_end.version), result.version);
+    // Settling an ended task leaves its independent lifecycle restriction intact.
+    let archive = HumanCommand::Archive {
+        operation_id: "archive-ended".into(),
+        task_id: task.clone(),
+        expected_version: result.version.unwrap(),
+    };
+    assert!(workflow::execute(&restored, &archive).is_err());
+    assert_eq!(
+        workflow::state(&restored)?.workspace_cleanup[0]["remaining_count"],
+        0
+    );
     Ok(())
 }
 
@@ -70975,7 +73213,22 @@ fn progression_fourth_code_rejection_continues_but_fifth_waits_for_repair() {
         assert_ne!(granted["attention"], "none");
         fixture.assert_scalar::<String>(&implementers, before_grant);
         let repair = progression_command(&granted, "fix", "repair", "code_review", 0, None, false);
-        app.execute_human_command(&repair).unwrap();
+        let receipts = "SELECT COUNT(*) FROM operation_receipts WHERE operation_id='fix'";
+        if automatic {
+            let path = plan.workspace_path.join("untracked.txt");
+            let original = std::fs::read(&path).unwrap();
+            std::fs::write(&path, "later edits").unwrap();
+            let error = app.execute_human_command(&repair).unwrap_err();
+            assert!(format!("{error:#}").contains("isolated workspace changed"));
+            fixture.assert_scalar::<i64>(receipts, 0);
+            std::fs::write(&path, original).unwrap();
+        }
+        let result = app.execute_human_command(&repair).unwrap();
+        assert_eq!(
+            app.execute_human_command(&repair).unwrap().detail,
+            result.detail
+        );
+        fixture.assert_scalar::<i64>(receipts, 1);
         let resumed = progression_view(&fixture.store, &task);
         assert_eq!(resumed["attention"], "none");
         assert_eq!(resumed["phase"], "implementation");
@@ -71312,6 +73565,334 @@ fn progression_legacy_replan_keeps_the_parent_and_binds_a_current_successor() {
            AND p.workflow_version='trip-explorer-0.16.0-agentpane-1' AND p.legacy_migration_required=1",
         1,
     );
+}
+
+fn confirm_interrupted_check_after_eof(
+    fixture: &Fixture,
+    app: &Application,
+    task: &str,
+    attempt: &str,
+) -> anyhow::Result<()> {
+    let boot = agentpane::supervisor::system_boot_identity()?;
+    let anchor = ProcessGenerationAnchor {
+        pid: 2_000_000_000,
+        process_group_id: 2_000_000_000,
+        native_start_marker: "absent-fixture-leader".into(),
+        boot_identity: boot.clone(),
+    };
+    fixture.execute("UPDATE check_runs SET status='recovery_required',launch_state='cleanup_unknown',
+        recovery_root_pid=?1,recovery_process_group_id=?1,launch_boot_identity=?2,recovery_anchor_json=?3,
+        evidence_json=json_object('capture_incomplete',json('true'),'stdout','retained output')
+        WHERE id='unresolved'", params![anchor.pid, boot, serde_json::to_string(&anchor)?]);
+    fixture.execute(
+        "INSERT INTO recovery_records(id,attempt_id,state,detail_json,created_at,updated_at)
+        SELECT 'interrupted',attempt_id,'attention_required',
+            json_object('check_id',id,'evidence',json(evidence_json)),'now','now'
+        FROM check_runs WHERE id='unresolved'",
+        [],
+    );
+    fixture.execute(
+        "UPDATE attempts SET status='needs_recovery' WHERE id=?1",
+        [attempt],
+    );
+    fixture.execute(
+        "UPDATE tasks SET attention='needs_recovery',version=version+1 WHERE id=?1",
+        [task],
+    );
+    let confirm = HumanCommand::ResolveRecovery {
+        operation_id: "confirm-stop".into(),
+        task_id: task.into(),
+        attempt_id: attempt.into(),
+        recovery_id: "interrupted".into(),
+        session_id: None,
+        expected_version: fixture.scalar(&format!("SELECT version FROM tasks WHERE id='{task}'")),
+        decision: "confirm_quiescent".into(),
+        evidence: "Checked process and output ownership".into(),
+    };
+    let error = app.execute_human_command(&confirm).unwrap_err();
+    assert!(
+        format!("{error:#}").contains("output may still be open"),
+        "{error:#}"
+    );
+    let eof = serde_json::json!({
+        "source":"retained_output_eof","check_id":"unresolved","launch_boot_identity":boot,
+        "stdout_eof":true,"stderr_eof":true,"observed_at":chrono::Utc::now().to_rfc3339()
+    });
+    fixture.execute("UPDATE check_runs SET evidence_json=json_set(evidence_json,'$.capture_settlement',json(?1))
+        WHERE id='unresolved'", [eof.to_string()]);
+    fixture.execute("UPDATE recovery_records SET detail_json=json_set(detail_json,'$.evidence.capture_settlement',json(?1))
+        WHERE id='interrupted'", [eof.to_string()]);
+    assert_eq!(
+        app.execute_human_command(&confirm)?.state,
+        "recovery_quiescence_confirmed"
+    );
+    let refreshed = || -> anyhow::Result<serde_json::Value> {
+        let selection = workflow::state(&fixture.store)?
+            .trip_task_verification
+            .into_iter()
+            .find(|s| s["check_id"] == "peer")
+            .unwrap();
+        assert_ne!(selection["authorization"]["rerun_available"], true);
+        Ok(selection["latest_run"].clone())
+    };
+    let run = refreshed()?;
+    assert_eq!(run["id"], "unresolved");
+    assert_eq!(run["status"], "reconciled_interrupted");
+    assert_eq!(run["settled"], true, "{run}");
+    assert_eq!(run["passed"], false);
+    assert_eq!(run["evidence"]["stdout"], "retained output");
+    let original: String =
+        fixture.scalar("SELECT evidence_json FROM check_runs WHERE id='unresolved'");
+    for path in [
+        "$.capture_settlement.stderr_eof",
+        "$.verification.checks[0].check_id",
+        "$.verification.checks[0].verification.anchor_pid",
+        "$.confirmation.identity",
+        "$.confirmation",
+    ] {
+        fixture.execute(
+            "UPDATE check_runs SET evidence_json=json_remove(?1,?2) WHERE id='unresolved'",
+            params![original, path],
+        );
+        assert_eq!(refreshed()?["settled"], false, "{path}");
+    }
+    fixture.execute(
+        "UPDATE check_runs SET evidence_json='{}' WHERE id='unresolved'",
+        [],
+    );
+    assert_eq!(refreshed()?["settled"], false);
+    fixture.execute(
+        "UPDATE check_runs SET evidence_json=?1 WHERE id='unresolved'",
+        [&original],
+    );
+    fixture.execute(
+        "UPDATE check_runs SET recovery_process_group_id=1 WHERE id='unresolved'",
+        [],
+    );
+    assert_eq!(refreshed()?["settled"], false);
+    fixture.execute(
+        "UPDATE check_runs SET recovery_process_group_id=?1 WHERE id='unresolved'",
+        [anchor.process_group_id],
+    );
+    assert_eq!(refreshed()?, run);
+    fixture.execute(
+        "INSERT INTO recovery_records(id,attempt_id,state,detail_json,created_at,updated_at)
+        VALUES('independent',?1,'attention_required','{}','now','now')",
+        [attempt],
+    );
+    app.coordinator_tick()?;
+    fixture.assert_scalar(
+        &format!("SELECT phase FROM attempts WHERE id='{attempt}'"),
+        "checks".to_owned(),
+    );
+    fixture.execute(
+        "UPDATE recovery_records SET state='resolved_retry' WHERE id='independent'",
+        [],
+    );
+    Ok(())
+}
+
+#[test]
+fn checks_waiver_binds_the_current_review_and_waits_for_exact_settlement() -> anyhow::Result<()> {
+    for case in [
+        "absent",
+        "stale",
+        "settled",
+        "refused",
+        "sibling",
+        "confirmed",
+        "confirmed-absent",
+        "confirmed-stale",
+    ] {
+        let (fixture, paths, plan, task, hash) =
+            terminal_replan_fixture(&format!("checks-waiver-{case}"));
+        let app = Application::new(paths, fixture.store.clone(), std::env::current_exe()?)?;
+        let decide = |gate: &str| {
+            let view = progression_view(&fixture.store, &task);
+            app.execute_human_command(&progression_command(
+                &view,
+                &format!("waive-{gate}"),
+                "waive",
+                gate,
+                0,
+                None,
+                false,
+            ))
+        };
+        decide("code_review")?;
+        fixture.execute_batch(&format!(
+            r#"INSERT OR IGNORE INTO role_settings(id,task_id,role,revision,config_json,created_at)
+                 VALUES('waiver-manager','{task}','manager',1,'{{"provider":"codex"}}','2026-01-03T00:00:00Z');
+               UPDATE role_settings SET effective_generation_id='g-manager'
+                 WHERE task_id='{task}' AND role='manager';
+               INSERT INTO trip_selected_checks(attempt_id,revision,check_id,selected_by_generation_id,created_at)
+                 VALUES('{attempt}',1,'failed','g-manager','2026-01-03T00:00:00Z'),('{attempt}',1,'peer','g-manager','2026-01-03T00:00:00Z');
+               INSERT INTO check_runs(id,attempt_id,candidate_hash,check_id,selected_check_revision,
+                 executable,arguments_json,cwd,status,launch_state,exit_code,freshness_state,created_at,finished_at)
+                 VALUES('nonzero','{attempt}','{hash}','failed',1,'/usr/bin/false','[]','.','finished',
+                   'finished',1,'current','2026-01-03T00:00:00Z','2026-01-03T00:00:00Z');
+               INSERT INTO trip_conformance_receipts(id,attempt_id,revision,candidate_hash,config_hash,
+                 acceptance_json,ownership_json,documentation_json,test_policy_json,readability_json,
+                 submitted_by_generation_id,created_at)
+                 VALUES('conformance','{attempt}',1,'{hash}','h','[]','{{}}','{{}}','{{}}','{{}}','g-manager','2026-01-03T00:00:00Z');
+               INSERT INTO trip_explorer_decisions(id,attempt_id,stage,census_json,trigger,activated,
+                 limits_json,candidate_hash,created_at)
+                 VALUES('final-explorer','{attempt}','final','{{}}','fixture',0,'{{}}','{hash}','2026-01-03T00:00:00Z');
+               UPDATE attempts SET selected_checks_revision=1,manager_conformance_revision=1
+                 WHERE id='{attempt}';"#,
+            attempt = plan.attempt_id,
+        ));
+        if case == "refused" {
+            fixture.execute(
+                "UPDATE check_runs SET launch_state='proven_nondelivery',
+                status='launch_failed',freshness_state='reserved',exit_code=NULL,
+                evidence_json=json_object('delivery','proven_nondelivery') WHERE id='nonzero'",
+                [],
+            );
+        }
+        if !case.ends_with("absent") {
+            decide("checks")?;
+        }
+        if case.ends_with("stale") {
+            fixture.execute(
+                "INSERT INTO review_requests(id,attempt_id,review_kind,candidate_hash,role_generation_id,
+                    session_id,settings_revision,prompt_hash,handoff_hash,delivery_state,verdict,
+                    budget_spent_at,created_at,updated_at)
+                 SELECT 'later-review',attempt_id,review_kind,candidate_hash,role_generation_id,
+                    session_id,settings_revision,prompt_hash,handoff_hash,delivery_state,verdict,
+                    budget_spent_at,created_at,updated_at FROM review_requests WHERE id='terminal-review'",
+                [],
+            );
+        }
+        if case == "settled" {
+            fixture.execute(
+                "UPDATE sessions SET exit_json='{}' WHERE id='s-manager'",
+                [],
+            );
+            app.coordinator_tick()?;
+            fixture.assert_scalar(
+                &format!("SELECT phase FROM attempts WHERE id='{}'", plan.attempt_id),
+                "checks".to_owned(),
+            );
+            fixture.execute(
+                "UPDATE sessions SET exit_json=json_object('process_group_quiescent',1)
+                WHERE id='s-manager'",
+                [],
+            );
+        }
+        if case == "sibling" || case.starts_with("confirmed") {
+            fixture.execute(
+                "INSERT INTO check_runs(id,attempt_id,candidate_hash,check_id,selected_check_revision,
+                   executable,arguments_json,cwd,status,launch_state,created_at)
+                 VALUES('unresolved',?1,?2,'peer',1,'/usr/bin/false','[]','.','running','running','2026-01-03T00:00:00Z')",
+                params![plan.attempt_id,hash],
+            );
+        }
+        if case.starts_with("confirmed") {
+            confirm_interrupted_check_after_eof(&fixture, &app, &task, &plan.attempt_id)?;
+        }
+        if case == "sibling" {
+            for _ in 0..2 {
+                app.coordinator_tick()?;
+                let decisions = workflow::state(&fixture.store)?.decisions;
+                let wait = decisions
+                    .iter()
+                    .find(|d| d.reason_code == "workflow.check_execution_unsettled")
+                    .expect("visible check wait");
+                let visible = serde_json::to_string(wait)?;
+                assert!(
+                    visible.contains("peer")
+                        && visible.contains("unresolved")
+                        && visible.contains("waiver does not stop"),
+                    "{visible}"
+                );
+            }
+            fixture.execute(
+                "UPDATE check_runs SET status='launch_ambiguous' WHERE id='unresolved'",
+                [],
+            );
+            let held = app.coordinator_tick()?;
+            assert_eq!(held["action"], "held", "{held}");
+            app.coordinator_tick()?;
+            fixture.assert_scalar(
+                "SELECT count(*) FROM audit_events WHERE event_code='attempt.attention.changed'
+                   AND json_extract(detail_json,'$.reason')='check_uncertain'
+                   AND json_extract(detail_json,'$.check_run_id')='unresolved'
+                   AND json_extract(detail_json,'$.message') LIKE '%peer%Diagnostics%'",
+                1_i64,
+            );
+            fixture.assert_scalar(
+                &format!("SELECT phase FROM attempts WHERE id='{}'", plan.attempt_id),
+                "checks".to_owned(),
+            );
+            fixture.execute("UPDATE check_runs SET status='finished',launch_state='finished',
+                exit_code=1,freshness_state='current',finished_at='2026-01-03T00:00:00Z' WHERE id='unresolved'", []);
+            let release = app.coordinator_tick()?;
+            assert_eq!(
+                release["action"], "check_approval_hold_released",
+                "{release}"
+            );
+        }
+        let result = app.coordinator_tick()?;
+        if case.ends_with("absent") || case.ends_with("stale") {
+            assert_eq!(result["action"], "held", "{case} {result}");
+            fixture.assert_scalar(
+                &format!("SELECT phase FROM attempts WHERE id='{}'", plan.attempt_id),
+                "checks".to_owned(),
+            );
+        } else {
+            assert_eq!(result["action"], "checks_approved", "{case} {result}");
+            fixture.assert_scalar(
+                &format!("SELECT phase FROM attempts WHERE id='{}'", plan.attempt_id),
+                "final_review".to_owned(),
+            );
+        }
+        if case.starts_with("confirmed") {
+            if case != "confirmed" {
+                assert_eq!(result["status"], "interrupted", "{result}");
+                app.coordinator_tick()?;
+            }
+            let state = workflow::state(&fixture.store)?;
+            let peer = state
+                .trip_task_verification
+                .iter()
+                .find(|s| s["check_id"] == "peer")
+                .unwrap();
+            assert_eq!(peer["latest_run"]["settled"], true);
+            assert_eq!(peer["latest_run"]["passed"], false);
+            fixture.assert_scalar(
+                "SELECT count(*) FROM audit_events WHERE event_code='attempt.attention.changed'
+                AND json_extract(detail_json,'$.reason')='check_uncertain'",
+                0_i64,
+            );
+            fixture.assert_scalar(
+                "SELECT count(*) FROM audit_events WHERE event_code='attempt.phase.changed'
+                AND json_extract(detail_json,'$.phase')='final_review'",
+                i64::from(case == "confirmed"),
+            );
+            fixture.assert_scalar(
+                "SELECT count(*) FROM recovery_records WHERE state='attention_required'",
+                0_i64,
+            );
+            fixture.assert_scalar(
+                "SELECT status FROM check_runs WHERE id='unresolved'",
+                "reconciled_interrupted".to_owned(),
+            );
+        }
+        if case == "refused" {
+            fixture.assert_scalar(
+                "SELECT launch_state FROM check_runs WHERE id='nonzero'",
+                "proven_nondelivery".to_owned(),
+            );
+        } else {
+            fixture.assert_scalar("SELECT exit_code FROM check_runs WHERE id='nonzero'", 1_i64);
+        }
+        fixture.assert_scalar(
+            "SELECT count(*) FROM check_runs WHERE id NOT IN ('nonzero','unresolved')",
+            0_i64,
+        );
+    }
+    Ok(())
 }
 
 #[test]
@@ -73766,14 +76347,27 @@ fn exercise_main_frozen_candidate(check_acceptance: bool) {
         params![project,config_revision]);
     fixture.execute("INSERT INTO trip_selected_checks(attempt_id,revision,check_id,required,selected_by_generation_id,created_at)
         VALUES(?1,1,'main-manifest-check',1,'main-check-manager','2026-01-01T00:00:00Z')", params![plan.attempt_id]);
-    let selection = workflow::state(&fixture.store)
-        .unwrap()
-        .trip_task_verification
-        .into_iter()
-        .find(|entry| {
-            entry["attempt_id"] == plan.attempt_id && entry["check_id"] == "main-manifest-check"
-        })
-        .unwrap();
+    // Independent launch cases need fresh selections. An unbound direct
+    // request cannot repeat a passing receipt for the same revision.
+    let reselect = |revision: i64| {
+        fixture.execute(
+            "INSERT INTO trip_selected_checks(attempt_id,revision,check_id,required,selected_by_generation_id,created_at)
+             VALUES(?1,?2,'main-manifest-check',1,'main-check-manager','2026-01-01T00:00:00Z')",
+            params![plan.attempt_id,revision],
+        );
+        fixture.execute(
+            "UPDATE attempts SET selected_checks_revision=?2 WHERE id=?1",
+            params![plan.attempt_id, revision],
+        );
+        workflow::state(&fixture.store)
+            .unwrap()
+            .trip_task_verification
+            .into_iter()
+            .find(|entry| {
+                entry["attempt_id"] == plan.attempt_id && entry["check_id"] == "main-manifest-check"
+            })
+            .unwrap()
+    };
     let checks = agentpane::checks::CheckService::new(
         fixture.store.clone(),
         Supervisor::new(fixture.store.clone(), paths.artifacts.join("transcripts")),
@@ -73798,14 +76392,8 @@ fn exercise_main_frozen_candidate(check_acceptance: bool) {
             "UPDATE trip_verification_checks SET executable='/bin/sh',arguments_json=?1 WHERE id='main-manifest-check'",
             params![arguments.to_string()],
         );
-        let immediate_selection = workflow::state(&fixture.store)
-            .unwrap()
-            .trip_task_verification
-            .into_iter()
-            .find(|entry| {
-                entry["attempt_id"] == plan.attempt_id && entry["check_id"] == "main-manifest-check"
-            })
-            .unwrap();
+        let revision = if exit_code == 0 { 2 } else { 3 };
+        let immediate_selection = reselect(revision);
         execute_trip(
             &fixture,
             &paths,
@@ -73813,7 +76401,7 @@ fn exercise_main_frozen_candidate(check_acceptance: bool) {
             &TripHumanAction::AuthorizeCheck {
                 attempt_id: plan.attempt_id.clone(),
                 check_id: "main-manifest-check".into(),
-                selected_revision: 1,
+                selected_revision: revision,
                 exact_command_hash: immediate_selection["exact_command_hash"]
                     .as_str()
                     .unwrap()
@@ -73845,13 +76433,18 @@ fn exercise_main_frozen_candidate(check_acceptance: bool) {
         assert_eq!(persisted, ("finished".into(), "finished".into(), exit_code));
     }
     fixture.execute("UPDATE trip_verification_checks SET executable='/usr/bin/true',arguments_json='[]' WHERE id='main-manifest-check'", []);
+    // Preserve the size so a tracked edit reaches the exact content comparison
+    // instead of being rejected by the earlier file metadata check.
+    let tracked_edit = b"unreviewed task edit\n";
+    assert_eq!(tracked_edit.len(), b"reviewed task change\n".len());
     let mut failures = Vec::<(String, String)>::new();
-    for case in [
-        "unchanged",
-        "tracked_edit",
-        "extra_path",
-        "other_task_baseline",
+    for (revision, case) in [
+        (4, "unchanged"),
+        (5, "tracked_edit"),
+        (6, "extra_path"),
+        (7, "other_task_baseline"),
     ] {
+        let selection = reselect(revision);
         execute_trip(
             &fixture,
             &paths,
@@ -73859,7 +76452,7 @@ fn exercise_main_frozen_candidate(check_acceptance: bool) {
             &TripHumanAction::AuthorizeCheck {
                 attempt_id: plan.attempt_id.clone(),
                 check_id: "main-manifest-check".into(),
-                selected_revision: 1,
+                selected_revision: revision,
                 exact_command_hash: selection["exact_command_hash"].as_str().unwrap().into(),
                 scope_hash: selection["scope_hash"].as_str().unwrap().into(),
                 decision: "approved".into(),
@@ -73868,7 +76461,7 @@ fn exercise_main_frozen_candidate(check_acceptance: bool) {
         )
         .unwrap();
         match case {
-            "tracked_edit" => std::fs::write(root.join("fixture.txt"), b"unreviewed tracked edit\n").unwrap(),
+            "tracked_edit" => std::fs::write(root.join("fixture.txt"), tracked_edit).unwrap(),
             "extra_path" => std::fs::write(root.join("extra-eligible.txt"), b"unreviewed new path\n").unwrap(),
             "other_task_baseline" => fixture.execute("UPDATE workspaces SET policy_json=json_set(policy_json,'$.baseline_snapshot_id','other-check-baseline') WHERE id=?1", params![plan.workspace_id]),
             _ => {}
@@ -73938,7 +76531,7 @@ fn exercise_main_frozen_candidate(check_acceptance: bool) {
         );
         match case {
             "tracked_edit" => {
-                assert_eq!(std::fs::read(root.join("fixture.txt")).unwrap(), b"unreviewed tracked edit\n");
+                assert_eq!(std::fs::read(root.join("fixture.txt")).unwrap(), tracked_edit);
                 std::fs::write(root.join("fixture.txt"), b"reviewed task change\n").unwrap();
             }
             "extra_path" => {
@@ -77043,6 +79636,22 @@ fn reliability_skipped_completed_restart_is_history_but_uncertain_exit_stays_act
             })
             .unwrap();
         assert_eq!(decision.reason_code, "restart.complete");
+        assert!(decision.control_policy.allowed_controls.is_empty());
+        let revision = state.revision.clone();
+        let again = workflow::state(&fixture.store).unwrap();
+        assert_eq!(again.revision, revision);
+        let repeated = again
+            .decisions
+            .iter()
+            .find(|d| {
+                d.subject.session_id.as_deref() == Some("skipped-session")
+                    && d.reason_code == "restart.complete"
+            })
+            .unwrap();
+        assert_eq!(
+            serde_json::to_value(repeated).unwrap(),
+            serde_json::to_value(decision).unwrap()
+        );
         assert!(!state
             .continuation_actions
             .iter()
@@ -78359,6 +80968,129 @@ fn repository_knowledge_uses_committed_bytes_and_rejects_unsafe_sources_atomical
 }
 
 #[test]
+fn unchanged_scheduler_hold_keeps_history_cursor() -> anyhow::Result<()> {
+    use agentpane::domain::HistorySearchQuery;
+    let fixture = Fixture::new("stable-knowledge-hold");
+    let a = add_project(&fixture, fixture.repository("repo-a"), "knowledge");
+    let b = add_project(&fixture, fixture.repository("repo-b"), "history");
+    let task = create_task(&fixture, &a, "stale-selection", 1);
+    let entry = approved_task_knowledge(&fixture, &a, "Confirm the selection");
+    confirm_task_knowledge(
+        &fixture,
+        task_knowledge_request(
+            &fixture,
+            &a,
+            &task,
+            vec![task_knowledge_selection(&fixture, &entry)],
+            None,
+        ),
+    );
+    seed_supported_capabilities(&fixture);
+    archive_task_knowledge(&fixture, &entry);
+    for index in 0..41 {
+        fixture.execute(
+            "INSERT INTO tasks(id,project_id,title,lifecycle,created_at,updated_at)
+             VALUES(?1,?2,'History example','backlog','2026-01-01','2026-01-01')",
+            params![format!("history-{index}"), b],
+        );
+    }
+    let scheduler = scheduler(&fixture, instance_paths(&fixture).artifacts);
+    let tick = || scheduler.claim_next();
+    assert!(tick()?.is_none());
+    fixture.execute(
+        "UPDATE audit_events SET created_at='2099-01-01' WHERE entity_kind='task'
+         AND entity_id=?1 AND event_code='decision.explanation.changed'",
+        params![task],
+    );
+    let version: i64 = fixture.scalar(&format!("SELECT version FROM tasks WHERE id='{task}'"));
+    let cause = || -> String {
+        fixture.scalar(&format!(
+            "SELECT json_extract(detail_json,'$.explanation.primary_blocker.evidence.cause_hash')
+             FROM audit_events WHERE entity_kind='task' AND entity_id='{task}'
+               AND event_code='decision.explanation.changed' ORDER BY rowid DESC LIMIT 1"
+        ))
+    };
+    let original = cause();
+    let observed = || -> (String, i64, i64) {
+        (
+            fixture.scalar(&format!("SELECT updated_at FROM tasks WHERE id='{task}'")),
+            fixture.scalar("SELECT revision FROM state_revision"),
+            fixture.scalar(
+                "SELECT count(*) FROM audit_events WHERE event_code='decision.explanation.changed'",
+            ),
+        )
+    };
+    let query = HistorySearchQuery {
+        project_id: Some(b),
+        query: "History example".into(),
+        ..Default::default()
+    };
+    let search = |query| workflow::history_search(&fixture.store, query, "boot");
+    let mut next = query.clone();
+    next.cursor = search(query.clone())?.next_cursor;
+    assert!(next.cursor.is_some());
+    let first = observed();
+    for _ in 0..2 {
+        assert!(tick()?.is_none());
+        assert_eq!(observed(), first);
+    }
+    assert_eq!(search(next.clone())?.results.len(), 1);
+    // Change the consumer text without changing the task version. The saved
+    // confirmation is still valid JSON but its hold now has a different cause.
+    fixture.execute(
+        "UPDATE tasks SET description='Revised task scope' WHERE id=?1",
+        params![task],
+    );
+    next.cursor = search(query.clone())?.next_cursor;
+    assert!(tick()?.is_none());
+    assert!(search(next.clone())
+        .unwrap_err()
+        .to_string()
+        .contains("Results changed"));
+    let changed = observed();
+    assert_eq!(changed.0, first.0);
+    assert_eq!(changed.2, first.2 + 1);
+    fixture.assert_scalar(
+        &format!("SELECT version FROM tasks WHERE id='{task}'"),
+        version,
+    );
+    let current = cause();
+    assert_ne!(current, original);
+    let state = workflow::state(&fixture.store)?;
+    let projected = state
+        .decisions
+        .iter()
+        .find(|d| d.subject.task_id.as_deref() == Some(task.as_str()))
+        .unwrap();
+    assert_eq!(
+        projected.primary_blocker.as_ref().unwrap().evidence["cause_hash"],
+        current
+    );
+    next.cursor = search(query.clone())?.next_cursor;
+    for _ in 0..2 {
+        assert!(tick()?.is_none());
+        assert_eq!(observed(), changed);
+    }
+    assert_eq!(search(next.clone())?.results.len(), 1);
+    fixture.execute(
+        "UPDATE audit_events SET created_at='2099-01-01' WHERE entity_kind='task'
+         AND entity_id=?1 AND event_code='decision.explanation.changed'",
+        params![task],
+    );
+    next.cursor = search(query)?.next_cursor;
+    let tied = observed();
+    assert!(tick()?.is_none());
+    assert_eq!(observed(), tied);
+    assert_eq!(search(next.clone())?.results.len(), 1);
+    fixture.execute(
+        "UPDATE tasks SET description='Edited' WHERE id='history-0'",
+        [],
+    );
+    assert!(search(next).is_err());
+    Ok(())
+}
+
+#[test]
 fn task_knowledge_admission_rejects_stale_preview_and_rolls_back_attempt_claim_and_manifest() {
     let fixture = Fixture::new("knowledge-admission");
     let paths = instance_paths(&fixture);
@@ -79649,19 +82381,20 @@ fn unreadable_switch_handoffs_are_isolated_to_dispatch() {
 fn stale_control_failure_preserves_a_winning_quiescence_update() {
     let fixture = Fixture::new("stale-control-failure");
     seed_attempt(&fixture, "awaiting_plan_approval");
+    // Use the cancel recovery write. A check retry now requires an exact
+    // run and commits atomically, rolling back any trigger changes on failure.
     fixture.execute_batch(
-        "UPDATE attempts SET candidate_hash='retry-candidate' WHERE id='a';
-         INSERT INTO controls(id,attempt_id,kind,state,expected_version,payload_json,created_at,updated_at)
-         VALUES('retry-control','a','retry','requested',1,'{}','2026-01-01','2026-01-01');
-         INSERT INTO check_runs(id,attempt_id,candidate_hash,executable,arguments_json,cwd,status,created_at)
-         VALUES('retry-check','a','retry-candidate','/usr/bin/true','[]','/tmp','launch_failed','2026-01-01');
-         CREATE TRIGGER quiescence_wins_before_failure BEFORE UPDATE ON check_runs
-         WHEN OLD.id='retry-check'
+        "INSERT INTO controls(id,attempt_id,kind,state,expected_version,payload_json,created_at,updated_at)
+         VALUES('cancel-control','a','cancel','requested',1,'{}','2026-01-01','2026-01-01');
+         INSERT INTO recovery_records(id,attempt_id,state,detail_json,created_at,updated_at)
+         VALUES('pending','a','attention_required',json_object('check_id','recovering-check'),'2026-01-01','2026-01-01');
+         CREATE TRIGGER quiescence_wins_before_failure BEFORE UPDATE OF state ON controls
+         WHEN OLD.id='cancel-control' AND NEW.state='recovery_required'
          BEGIN
              UPDATE controls
                 SET payload_json=json_set(payload_json,'$.recovered_quiescent',1),
                     updated_at='2026-01-02'
-              WHERE id='retry-control';
+              WHERE id='cancel-control';
              SELECT RAISE(FAIL,'injected failure after the recovery update');
          END;",
     );
@@ -79671,7 +82404,7 @@ fn stale_control_failure_preserves_a_winning_quiescence_update() {
     fixture.assert_scalar(
         "SELECT json_array(state,json_extract(payload_json,'$.recovered_quiescent'),
                            json_type(payload_json,'$.malformed_payload'),updated_at)
-         FROM controls WHERE id='retry-control'",
+         FROM controls WHERE id='cancel-control'",
         r#"["requested",1,null,"2026-01-02"]"#.to_owned(),
     );
     fixture.assert_scalar(
@@ -81711,6 +84444,27 @@ fn task_access_trip_requires_review_and_rechecks_before_edits() -> anyhow::Resul
         );
         finish(&manager);
 
+        let verify_default = |role, op| {
+            agentpane::trip::activate_task_profile(
+                &fixture.store,
+                &runtime,
+                op,
+                &task,
+                role,
+                1,
+                fixture.scalar(&format!("SELECT version FROM tasks WHERE id='{task}'")),
+            )
+        };
+        if !revoke {
+            for (role, op) in [
+                (RoleKind::PlanReviewer, "check-plan-reviewer"),
+                (RoleKind::FinalReviewer, "check-final-verifier"),
+            ] {
+                let activated = verify_default(role, op)?;
+                assert_eq!(activated.detail["source"], "project_default");
+                assert_eq!(activated.detail["unstarted_attempt_binding_updated"], true);
+            }
+        }
         let review_plan = |verdict: &str, summary: &str| -> anyhow::Result<serde_json::Value> {
             let review = tick("review_dispatched");
             assert_eq!(review["kind"], "plan");
@@ -81767,6 +84521,27 @@ fn task_access_trip_requires_review_and_rechecks_before_edits() -> anyhow::Resul
         }
         let applied = review_plan("approved", "The plan covers the requested change.")?;
         assert_eq!(applied["phase"], "awaiting_plan_approval");
+        if !revoke {
+            let control = |id: &str, action: &str| HumanCommand::Control {
+                operation_id: id.into(),
+                task_id: task.clone(),
+                expected_version: fixture
+                    .scalar(&format!("SELECT version FROM tasks WHERE id='{task}'")),
+                action: action.into(),
+                payload: serde_json::json!({}),
+            };
+            app.execute_human_command(&control("pause-reviewed", "pause_after_role"))?;
+            tick("paused");
+            let resume = control("continue-reviewed", "continue");
+            app.execute_human_command(&resume)?;
+            app.execute_human_command(&resume)?;
+            tick("continued");
+            fixture.assert_scalar("SELECT COUNT(*) FROM controls WHERE requested_operation_id='continue-reviewed' AND state='finished'", 1_i64);
+            fixture.assert_scalar(
+                "SELECT COUNT(*) FROM operation_receipts WHERE operation_id='continue-reviewed'",
+                1_i64,
+            );
+        }
         assert_eq!(tick("plan_approved")["authority"], "task_access");
         if revoke {
             app.execute_human_command(&HumanCommand::RevokeTaskAccess {

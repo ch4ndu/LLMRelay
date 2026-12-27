@@ -1498,6 +1498,25 @@ pub(crate) fn pin_binding(db: &Connection, attempt: &str) -> Result<Option<(Stri
     Ok(Some((task, base)))
 }
 
+pub(crate) fn check_binding(db: &Connection, attempt: &str) -> Result<Option<String>> {
+    let Some(setup) = setup_binding(db, attempt)? else {
+        return Ok(None);
+    };
+    let review: String = db.query_row(
+        "SELECT json_array(q.task_id,q.branch,q.reviewed_base,q.reserved_base,q.explicit_review,
+            a.setup_operation_id,b.selected_tip,b.branch)
+         FROM attempts a JOIN task_workspace_plans q ON q.task_id=a.task_id
+         LEFT JOIN task_starting_branches b ON b.task_id=q.task_id WHERE a.id=?1",
+        [attempt],
+        |r| r.get(0),
+    )?;
+    Ok(Some(json_hash(&(
+        setup,
+        review,
+        super::branch::check_lineage(db, attempt)?,
+    ))?))
+}
+
 pub(crate) fn setup_binding(db: &Connection, attempt: &str) -> Result<Option<String>> {
     let Some((task, base)) = pin_binding(db, attempt)? else {
         return Ok(None);

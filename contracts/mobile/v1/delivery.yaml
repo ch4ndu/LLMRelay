@@ -16,8 +16,19 @@ examples: |
 review: |
   The host reads Git and GitHub on a bounded worker. A preview stays in memory
   for the current pairing, boot, project, task, versions and feature. A new
-  review replaces the previous one. validForMs is remaining time, capped at
-  180000 ms. Discard it when stale or no longer connected.
+  review replaces the previous one. Pending has exactly id and phase. Poll
+  only that ID and never start work on Poll. Show elapsed preparation locally.
+  Start a monotonic clock at admission, including queue delay. At 90 seconds
+  (deliveryPreparationSeconds) or for unknown timing, return review_on_mac
+  without proof. The phone applies the same cutoff even with an older host
+  and discards late results. Waiting alone can never approve an action.
+  A complete review expires 180 seconds after preparation. Reserve the measured
+  preparation duration plus 30 seconds for the second fetch and validation.
+  validForMs is the remaining confirmation window after subtracting this
+  reserve, rounded down to milliseconds. Withhold at zero. The phone also
+  subtracts the full response round trip. Discard stale or disconnected reviews.
+  At worker start the reserve must still fit strictly before both the original
+  expiry and the 120 second job deadline. Confirmation extends neither.
   Pending and held responses have no action. A held reason is review_on_mac,
   unavailable, pending_outcome or stale. No backend text is shown.
   The version 1 review contains repository, visibility, account, task branch,
@@ -59,6 +70,10 @@ scope: |
   Once launched, a transfer may finish after the phone disconnects or loses
   access. A target change after the final check cannot be excluded atomically.
 recovery: |
+  On a proven REFUSED publish or merge receipt, show “The Mac refused this
+  delivery request. Finish on the Mac.” The reason is unknown. Suppress the
+  matching check while the refusal is shown. Dismissal starts nothing.
+  An expired local confirmation proven unsent also directs the user to the Mac.
   The host links a mobile receipt to an exact delivery journal operation.
   A recorded request alone never proves delivery. Pending work blocks
   competing publication on the Mac and phone for that repository or

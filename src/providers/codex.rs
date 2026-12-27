@@ -342,8 +342,9 @@ pub(crate) fn prepare_with_bundles(
         None => super::executable_and_version(Provider::Codex)?,
     };
     let contract_binding = bundles.resolve(Provider::Codex, &version, role)?;
-    super::require_trip_selection(
+    super::require_installed_trip_selection(
         Provider::Codex,
+        &version,
         contract_binding.profile_version(),
         model,
         effort,

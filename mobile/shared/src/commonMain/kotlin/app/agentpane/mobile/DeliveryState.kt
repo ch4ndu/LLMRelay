@@ -65,13 +65,18 @@ internal fun deliveryResult(value: JsonObject): DeliveryResult {
 internal val DeliveryAction.feature get() =
     if (this == DeliveryAction.MERGE) CompanionFeature.MERGE else CompanionFeature.PUBLISH
 
+internal const val PREPARATION_SECONDS = 90
+
 internal class DeliveryRead(
     val feature: CompanionFeature,
     val task: Task,
     private val clock: TimeSource = TimeSource.Monotonic,
 ) {
     val id = Uuid.random().toString()
-    private var deadline: TimeMark = clock.markNow() + 120.seconds
+    private var started = clock.markNow()
+    private var sentOnce = false
+    private var deadline: TimeMark = started + PREPARATION_SECONDS.seconds
+    val elapsedSeconds get() = started.elapsedNow().inWholeSeconds
     private var versions: Pair<Long, Long>? = null
     private var scope: CompanionBinding? = null
     var ready by mutableStateOf<Projection<DeliveryReview>?>(null)
@@ -85,6 +90,16 @@ internal class DeliveryRead(
 
     fun nextWakeMs() = (-deadline.elapsedNow()).inWholeMilliseconds.coerceIn(1L, 1_000L)
 
+    fun markSent(): TimeMark {
+        val sent = clock.markNow()
+        if (!sentOnce && versions == null) {
+            sentOnce = true
+            started = sent
+            deadline = sent + PREPARATION_SECONDS.seconds
+        }
+        return sent
+    }
+
     fun request(): DeliveryRequest = if (versions == null) DeliveryRequest.Review(id) else DeliveryRequest.Poll(id)
 
     fun stop(reason: DeliveryHold = DeliveryHold.STALE) {
@@ -96,7 +111,8 @@ internal class DeliveryRead(
     fun accept(result: Projection<JsonObject>, binding: CompanionBinding, sent: TimeMark) {
         if (!pending) return
         val pair = result.projectVersion to result.version
-        if (expired || (scope != null && scope != binding) ||
+        if (expired) return stop(DeliveryHold.REVIEW_ON_MAC)
+        if ((scope != null && scope != binding) ||
             result.project != binding.route.project || result.target != binding.route.target ||
             result.feature != feature || feature !in binding.features || CompanionFeature.REVIEW !in binding.features ||
             binding.route.destination != Destination.DELIVERY || result.target !is CompanionTarget.Task ||
@@ -107,7 +123,8 @@ internal class DeliveryRead(
         } catch (_: IllegalArgumentException) {
             return stop(DeliveryHold.REVIEW_ON_MAC)
         }
-        if (value.id != id || expired) return stop()
+        if (value.id != id) return stop()
+        if (expired) return stop(DeliveryHold.REVIEW_ON_MAC)
         scope = binding
         versions = pair
         when (value) {

@@ -1313,6 +1313,7 @@ struct ProviderCapacityRows: View {
 @MainActor
 struct ProjectVerificationHistory: View {
     @ObservedObject var model: DesktopModel
+    @StateObject private var pages = EvidencePages()
 
     private var runtimeChecks: [J]? {
         let active = model.state.activeTripSetup(for: model.project)
@@ -1389,7 +1390,7 @@ struct ProjectVerificationHistory: View {
     }
 
     @ViewBuilder private var tripChecks: some View {
-        let checks = runtimeChecks
+        let checks: [J]? = runtimeChecks.map { pages.merged(with: $0, model: model) }
         let setup = model.state.activeTripSetup(for: model.project)
         let local = setupRoles.filter { setup.locallyCheckedRole($0) }
         Text("TRIP").font(.headline)
@@ -1418,10 +1419,28 @@ struct ProjectVerificationHistory: View {
                 $0["project_id"].text == model.projectID && $0["id"] == check["task_id"]
             }
             let context = check["task_id"].isNull ? "Project team" : task?["title"].text ?? "Task team"
-            StudioDisclosure(context + " · " + check["updated_at"].localTime + " · " + check["state"].text.readable) {
+            StudioDisclosure(context + " · " + check["updated_at"].localTime + " · " + verificationSummary(check)) {
                 teamDetails(check["probes"].items)
             }
         }
+        if model.state.fields["runtime_admissions"] != nil {
+            if pages.failed || pages.stale(model) { Text("Verification history changed or couldn’t load. Refresh to try again.") }
+            if !pages.current(model) || pages.remaining != 0 {
+                Button(pages.current(model) && pages.remaining != nil ? "Show older runs" : "Show all verification runs") {
+                    pages.more("verification", model: model)
+                }.disabled(pages.loading)
+            }
+        }
+    }
+
+    private func verificationSummary(_ check: J) -> String {
+        let summary = check["summary"]
+        guard !summary.isNull else { return check["state"].text.readable }
+        var parts = [summary["state"].text.readable, "\(countText(summary["passed"])) passed",
+                     "\(countText(summary["failed"])) failed", "\(countText(summary["unused"])) unused"]
+        if summary["superseded"].flag { parts.append("Superseded") }
+        if summary["reason"].present { parts.append(String(summary["reason"].text.prefix(160))) }
+        return parts.joined(separator: " · ")
     }
 
     private func teamDetails(_ probes: [J]) -> some View {

@@ -45,7 +45,7 @@ private val DeliveryAction.effect get() = when (this) {
 }
 
 private val DeliveryHold.message get() = when (this) {
-    DeliveryHold.REVIEW_ON_MAC -> "This phone cannot show the complete review safely. Review the changes on the Mac."
+    DeliveryHold.REVIEW_ON_MAC -> "The Mac could not prepare a complete review in time or within phone limits. Finish on the Mac."
     DeliveryHold.UNAVAILABLE -> "No action is available. Check the task and GitHub access on the Mac."
     DeliveryHold.PENDING_OUTCOME -> "An earlier change is unresolved. Use Check outcome in Mobile access on the Mac before trying again."
     DeliveryHold.STALE -> "The review expired or changed. Check again for a new review."
@@ -62,6 +62,7 @@ internal fun DeliveryScreen(state: CompanionState) {
         return
     }
     val requests = state.operations.filter { it.key.feature in features }
+    val blocked = requests.filter { it.state == Outcome.REFUSED || it.unresolved }.map { it.key.feature }.toSet()
     var selected by remember(state.binding) { mutableStateOf<DeliveryRead?>(null) }
     val read = selected
     var confirm by remember(read) { mutableStateOf(false) }
@@ -71,10 +72,19 @@ internal fun DeliveryScreen(state: CompanionState) {
             read?.stop()
         }
     }
-    LaunchedEffect(read, read?.ready, read?.sending) {
+    var elapsed by remember(read) { mutableStateOf(0L) }
+    LaunchedEffect(read, read?.ready, read?.sending, blocked) {
         if (read == null) return@LaunchedEffect
+        if (read.feature in blocked && (!read.sending || requests.any {
+                it.key.feature == read.feature && it.state == Outcome.REFUSED
+            })) {
+            confirm = false
+            selected = null
+            return@LaunchedEffect
+        }
         fun active() = selected === read && state.online && state.deliveryTask == read.task
         while (active() && !read.expired && read.hold == null) {
+            elapsed = read.elapsedSeconds
             if (read.sending) {
                 if (!state.busy && read.ready?.submitted == true) {
                     selected = null
@@ -86,10 +96,16 @@ internal fun DeliveryScreen(state: CompanionState) {
             } else if (read.ready?.let { !state.matchesDelivery(it) } == true) break
             delay(read.nextWakeMs())
         }
-        read.stop(read.hold ?: DeliveryHold.STALE)
+        confirm = false
+        if (read.sending && read.ready?.submitted == true) {
+            selected = null
+        } else {
+            read.stop(read.hold ?: if ((read.pending || read.sending) && read.expired)
+                DeliveryHold.REVIEW_ON_MAC else DeliveryHold.STALE)
+        }
     }
 
-    val shown = read?.ready?.takeIf { read.task == task && !read.sending && !read.expired && state.matchesDelivery(it) }
+    val shown = read?.ready?.takeIf { read.feature !in blocked && read.task == task && !read.sending && !read.expired && state.matchesDelivery(it) }
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(16.dp),
@@ -99,6 +115,7 @@ internal fun DeliveryScreen(state: CompanionState) {
             Panel("GitHub delivery") {
                 Caption("The Mac checks the accepted task and GitHub destination. Each change needs your approval.")
                 features.forEach { choice ->
+                    if (choice in blocked || (read?.feature == choice && read.hold != null && read.hold != DeliveryHold.STALE)) return@forEach
                     OutlinedButton(
                         enabled = state.online && !state.busy && read?.sending != true &&
                             !(read?.pending == true && read.feature == choice),
@@ -115,8 +132,7 @@ internal fun DeliveryScreen(state: CompanionState) {
                     !state.online -> Caption("Reconnect to the Mac and check again.")
                     read?.hold != null -> read.hold?.let { Caption(it.message) }
                     read?.sending == true -> Caption("Checking the request with the Mac…")
-                    read?.pending == true -> Caption(if (read.feature == CompanionFeature.MERGE)
-                        "Checking merge on the Mac…" else "Checking publication on the Mac…")
+                    read?.pending == true -> Caption("Preparing review on the Mac · $elapsed of $PREPARATION_SECONDS seconds")
                 }
             }
         }

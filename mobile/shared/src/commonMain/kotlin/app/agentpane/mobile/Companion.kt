@@ -156,8 +156,15 @@ internal class Projection<T>(
 internal enum class Outcome { PENDING, APPLIED, REFUSED, UNCERTAIN }
 
 @Serializable
-internal data class CompanionReceipt(val key: CompanionKey, val state: Outcome, val entity: String? = null) {
+internal data class CompanionReceipt(
+    val key: CompanionKey,
+    val state: Outcome,
+    val entity: String? = null,
+    val chatAcknowledged: Boolean? = null,
+) {
     init {
+        require(chatAcknowledged == null ||
+            (chatAcknowledged && key.feature == CompanionFeature.CHAT && state == Outcome.UNCERTAIN))
         if (entity != null) {
             require(state == Outcome.APPLIED)
             checkId(entity)
@@ -172,8 +179,15 @@ internal data class SavedOperation(
     val key: CompanionKey,
     val state: Outcome = Outcome.UNCERTAIN,
     val entity: String? = null,
+    val chatAcknowledged: Boolean = false,
 ) {
-    val unresolved get() = state == Outcome.PENDING || state == Outcome.UNCERTAIN
+    init { require(!chatAcknowledged || (key.feature == CompanionFeature.CHAT && state == Outcome.UNCERTAIN)) }
+    val unresolved get() = state == Outcome.PENDING || (state == Outcome.UNCERTAIN && !chatAcknowledged)
+
+    fun allowsRecovery(next: CompanionKey, acknowledged: String?) =
+        unresolved && state == Outcome.UNCERTAIN && key.feature == CompanionFeature.CHAT &&
+            key.target == CompanionTarget.Project && key.operation == acknowledged && next.operation != acknowledged &&
+            key.copy(operation = next.operation) == next
 
     fun belongsTo(pair: Pairing?) = pair != null && host == pair.host && grant == pair.grant.grant
 }

@@ -30,7 +30,15 @@ paging: |
   selection with gap on truncation. Older records may lack exact ownership.
   Show only fixed outcomes, no raw audit detail. Use a typed project or task filter.
   An unavailable check returns visible false and null episode. Never open that task.
+  A Check contradicting loaded task facts retires those pages, including
+  While away. Keep the change notice and earlier review. Require fresh,
+  complete pages without a feed gap before saving a new review.
 tasks: |
+  After Fresh plan returns a cancelled isolated TRIP attempt to backlog or
+  ready, keep it only in attempt facts and the journal. Exclude its phase,
+  timestamp and hold from the current row, boundaries, Count and Check.
+  Retain separate task holds. A replacement has its own attempt and episode.
+  Project setup progress has no task episode.
   One row per visible task, in priority order PERMISSION, QUESTION, PLAN, CHANGES,
   REVIEW, RECOVERY, WATCH, PAUSED, BLOCKED, CLEAR then newest update and task ID.
   Since is null for unknown wait start. Completed means task lifecycle done.

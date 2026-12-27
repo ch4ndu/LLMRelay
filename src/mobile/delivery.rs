@@ -1,8 +1,8 @@
 use super::access::{Feature, Scope};
 use super::companion::{check_target, Call, Target};
-use super::receipts::{Job, Outcome, Slot};
+use super::receipts::{Job, Outcome, Slot, JOB_LIMIT};
 use super::transport::{operation_uuid, Failure};
-use crate::delivery::service::{self, Action, Approval, Capability, Link, Policy, Repository};
+use crate::delivery::service::{self, Action, Capability, Link, Policy, Repository};
 use crate::{operations::Application, snapshot::comparison, store::json_hash};
 use anyhow::{ensure, Context, Result};
 use rusqlite::Connection;
@@ -17,6 +17,12 @@ mod admin;
 #[cfg(test)]
 #[path = "delivery_tests.rs"]
 mod delivery_tests;
+#[cfg(test)]
+pub(super) use delivery_tests::TransferScript;
+#[cfg(test)]
+use delivery_tests::{preview, reserve as reserve_delivery, Approval};
+#[cfg(not(test))]
+use service::{preview, reserve as reserve_delivery, Approval};
 #[path = "delivery_legacy.rs"]
 mod legacy;
 #[path = "publication.rs"]
@@ -58,8 +64,41 @@ fn permission(action: Action) -> Feature {
     }
 }
 
-const READ_LIMIT: Duration = Duration::from_secs(120);
+const MARGIN: Duration = Duration::from_secs(30);
+const READ_LIMIT: Duration = JOB_LIMIT.saturating_sub(MARGIN);
 const LIFETIME: Duration = Duration::from_secs(180);
+
+fn now(_app: &Application) -> Instant {
+    #[cfg(test)]
+    if let Some(script) = _app.mobile.transfers.get() {
+        return script.now();
+    }
+    Instant::now()
+}
+
+fn repeat_budget(start: Instant, ready: Instant) -> Option<Duration> {
+    let elapsed = ready.checked_duration_since(start)?;
+    (elapsed < READ_LIMIT).then(|| elapsed + MARGIN)
+}
+
+fn confirmation_ms(now: Instant, hard: Instant, reserve: Duration) -> u64 {
+    if reserve >= JOB_LIMIT {
+        return 0;
+    }
+    hard.saturating_duration_since(now)
+        .saturating_sub(reserve)
+        .as_millis() as u64
+}
+
+fn repeat_deadline(
+    now: Instant,
+    job: Instant,
+    hard: Instant,
+    reserve: Duration,
+) -> Option<Instant> {
+    let limit = job.min(hard);
+    (reserve < JOB_LIMIT && limit.saturating_duration_since(now) > reserve).then_some(limit)
+}
 
 #[derive(Clone, Serialize, PartialEq)]
 struct Selection {
@@ -107,6 +146,8 @@ pub(super) type Reviews = Arc<Mutex<Option<Entry>>>;
 pub(super) struct Entry {
     selection: Selection,
     generation: Uuid,
+    started: Instant,
+    reserve: Duration,
     expires: Instant,
     phase: Phase,
     timer: Option<tokio::task::AbortHandle>,
@@ -139,25 +180,32 @@ fn ready(id: Uuid, valid_for_ms: u64, review: impl Serialize) -> Value {
 }
 
 impl Entry {
-    fn projection(&self) -> Result<Value> {
+    fn projection(&self, now: Instant) -> Result<Value> {
         let id = self.selection.id;
-        let remaining = self
-            .expires
-            .saturating_duration_since(Instant::now())
-            .as_millis() as u64;
-        if remaining == 0 {
-            return Ok(held(id, "stale"));
-        }
         Ok(match &self.phase {
+            // Pending has a preparation cutoff, never a rounded approval lifetime.
+            Phase::Pending if repeat_budget(self.started, now).is_none() => {
+                held(id, "review_on_mac")
+            }
             Phase::Pending => pending(id),
             Phase::Held(reason) => held(id, reason),
-            Phase::Ready(approval, proof) => ready(id, remaining, approval.review(proof)?),
+            Phase::Ready(approval, proof) => match confirmation_ms(now, self.expires, self.reserve)
+            {
+                0 => held(id, "stale"),
+                remaining => ready(id, remaining, approval.review(proof)?),
+            },
         })
     }
 
-    fn approved(&self, selection: &Selection, action: Action, proof: &str) -> Result<&Approval> {
+    fn approved(
+        &self,
+        selection: &Selection,
+        action: Action,
+        proof: &str,
+        now: Instant,
+    ) -> Result<&Approval> {
         ensure!(
-            self.selection == *selection && Instant::now() < self.expires,
+            self.selection == *selection && confirmation_ms(now, self.expires, self.reserve) > 0,
             Failure::Replaced
         );
         match &self.phase {
@@ -184,7 +232,7 @@ impl Guard<'_> {
             && !self.app.is_draining()
             && self.app.service_boot_id() == self.selection.boot
             && self.scope.grant == self.selection.grant
-            && Instant::now() < self.deadline
+            && now(self.app) < self.deadline
     }
 
     fn source(&self, db: &Connection) -> Result<publication::Source> {
@@ -277,7 +325,7 @@ fn inspect(guard: &Guard<'_>, generation: Uuid) -> Result<Phase> {
             selected.target.task().context(Failure::Invalid)?,
         )
     };
-    let approval = service::preview(guard.app, target.clone(), capability, guard)?;
+    let approval = preview(guard.app, target.clone(), capability, guard)?;
     ensure!(
         approval.target() == &target && permission(approval.action()) == selected.feature,
         Failure::Replaced
@@ -303,7 +351,11 @@ fn complete(
     generation: Uuid,
     runtime: &tokio::runtime::Handle,
 ) -> Result<()> {
-    let result = inspect(guard, generation);
+    let result = if guard.allowed() {
+        inspect(guard, generation)
+    } else {
+        Err(Failure::Replaced.into())
+    };
     let db = guard.app.store.lock()?;
     let _grant = guard.scope.authorize()?;
     let mut cache = reviews.lock().map_err(|_| Failure::Blocked)?;
@@ -311,16 +363,24 @@ fn complete(
         .as_mut()
         .filter(|e| e.generation == generation)
         .context(Failure::Replaced)?;
-    if !guard.live() || entry.selection.current(&db, guard.scope).is_err() {
+    if !guard.app.dispatch_enabled()
+        || guard.app.is_draining()
+        || guard.app.service_boot_id() != entry.selection.boot
+        || entry.selection.current(&db, guard.scope).is_err()
+    {
         cache.take();
         return Ok(());
     }
-    entry.phase = match result {
-        Ok(phase) => phase,
-        Err(error) if error.is::<service::Pending>() => Phase::Held("pending_outcome"),
-        Err(_) => Phase::Held("review_on_mac"),
+    let now = now(guard.app);
+    entry.phase = match (result, repeat_budget(entry.started, now)) {
+        (Ok(phase), Some(reserve)) => {
+            entry.reserve = reserve;
+            phase
+        }
+        (Err(error), _) if error.is::<service::Pending>() => Phase::Held("pending_outcome"),
+        _ => Phase::Held("review_on_mac"),
     };
-    entry.expires = Instant::now() + LIFETIME;
+    entry.expires = now + LIFETIME;
     let expires = entry.expires;
     let weak = Arc::downgrade(reviews);
     entry.timer = Some(
@@ -345,11 +405,14 @@ fn read(call: &Call<'_>, reviews: Reviews, id: Uuid, start: bool) -> Result<Valu
         );
         let selection = Selection::new(call, id, (pv, version));
         let mut cache = reviews.lock().map_err(|_| Failure::Blocked)?;
+        let sampled = now(call.app);
         if let Some(entry) = cache.as_ref() {
-            if entry.selection == selection && Instant::now() < entry.expires {
-                return entry.projection();
+            if entry.selection == selection
+                && (matches!(entry.phase, Phase::Pending) || sampled < entry.expires)
+            {
+                return entry.projection(sampled);
             }
-            if entry.selection.id == id || Instant::now() >= entry.expires {
+            if entry.selection.id == id || sampled >= entry.expires {
                 cache.take();
             }
         }
@@ -357,10 +420,13 @@ fn read(call: &Call<'_>, reviews: Reviews, id: Uuid, start: bool) -> Result<Valu
             return Ok(held(id, "stale"));
         }
         let generation = Uuid::new_v4();
-        let deadline = Instant::now() + READ_LIMIT;
+        let started = sampled;
+        let deadline = started + READ_LIMIT;
         *cache = Some(Entry {
             selection: selection.clone(),
             generation,
+            started,
+            reserve: Duration::ZERO,
             expires: deadline,
             phase: Phase::Pending,
             timer: None,
@@ -394,7 +460,7 @@ fn read(call: &Call<'_>, reviews: Reviews, id: Uuid, start: bool) -> Result<Valu
             reading: Some((&reviews, generation)),
             job: None,
         };
-        if !guard.allowed() || complete(&guard, &reviews, generation, &timer).is_err() {
+        if complete(&guard, &reviews, generation, &timer).is_err() {
             discard(&reviews, generation);
         }
     });
@@ -414,23 +480,34 @@ fn approve(
         Failure::Invalid
     );
     let selection = Selection::new(call, id, (intent.project_version, intent.version));
-    let (approval, deadline) = {
+    let (approval, deadline, reserve) = {
         let db = call.app.store.lock()?;
         let _grant = intent.admit(call.app, call.scope, &db)?;
         (call.check_peer)()?;
         let cache = reviews.lock().map_err(|_| Failure::Blocked)?;
         let entry = cache.as_ref().context(Failure::Replaced)?;
         (
-            entry.approved(&selection, action, &proof)?.clone(),
+            entry
+                .approved(&selection, action, &proof, now(call.app))?
+                .clone(),
             entry.expires,
+            entry.reserve,
         )
     };
-    let reservation = service::reserve(call.app, approval, Uuid::new_v4())?;
+    ensure!(
+        confirmation_ms(now(call.app), deadline, reserve) > 0,
+        Failure::Replaced
+    );
+    let reservation = reserve_delivery(call.app, approval, Uuid::new_v4())?;
     ensure!(reservation.link().action == action, Failure::Conflict);
     let admit = reservation.admission();
     let approved = selection.clone();
     call.enqueue(
         |tx| {
+            ensure!(
+                confirmation_ms(now(call.app), deadline, reserve) > 0,
+                Failure::Replaced
+            );
             let guard = Guard {
                 app: call.app,
                 scope: call.scope,
@@ -441,19 +518,25 @@ fn approve(
             };
             let link = admit(tx, &guard)?;
             let mut cache = reviews.lock().map_err(|_| Failure::Blocked)?;
-            cache
-                .as_ref()
-                .context(Failure::Replaced)?
-                .approved(&selection, action, &proof)?;
+            cache.as_ref().context(Failure::Replaced)?.approved(
+                &selection,
+                action,
+                &proof,
+                now(call.app),
+            )?;
             cache.take();
             admin::marker(intent, &selection.boot, &link)
         },
         move |job| {
+            let Some(limit) = repeat_deadline(now(&job.app), job.deadline, deadline, reserve)
+            else {
+                return Ok(Outcome::Refused);
+            };
             let guard = Guard {
                 app: &job.app,
                 scope: &job.scope,
                 selection: &approved,
-                deadline: job.deadline.min(deadline),
+                deadline: limit,
                 reading: None,
                 job: Some(job),
             };

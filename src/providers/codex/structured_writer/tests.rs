@@ -180,7 +180,12 @@ async fn check_policy(executable: &Path, release: &str, read_only: bool) -> Resu
 
 async fn check_local_policy(executable: &Path, release: &str, policy: LocalPolicy) -> Result<()> {
     fs::create_dir_all(".local")?;
-    for effort in ["high", "medium"] {
+    let ultra = policy == LocalPolicy::Reviewer
+        && release == ULTRA_VERSION.trim_start_matches("codex-cli ");
+    for effort in ["high", "medium"]
+        .into_iter()
+        .chain(ultra.then_some("ultra"))
+    {
         let base = Path::new(".local").canonicalize()?.join(format!(
             "cw-{}",
             &uuid::Uuid::new_v4().simple().to_string()[..10]
@@ -623,8 +628,8 @@ fn astra_effort_shares_only_the_role_qualification() -> Result<()> {
         ]
         .map(String::from)
         .to_vec();
-        if effort == "medium" {
-            argv.push("--effort=medium".into());
+        if effort != "high" {
+            argv.push(format!("--effort={effort}"));
         }
         let mut launch = argv.clone();
         launch.push("prompt".into());
@@ -658,6 +663,11 @@ fn astra_effort_shares_only_the_role_qualification() -> Result<()> {
         json!(medium)
     );
     assert_ne!(providers::supervised_key(&medium)?, key);
+    let ultra = build("ultra")?;
+    assert_ne!(capability_identity_key(&ultra)?, key);
+    assert!(providers::at_role_effort(&high, "ultra").is_none());
+    assert!(providers::at_role_effort(&ultra, "high").is_none());
+    assert!(providers::at_role_effort(&ultra, "medium").is_none());
     for mut changed in [medium.clone(), high.clone()] {
         changed.security_policy["account_hash"] = "other".into();
         assert_ne!(capability_identity_key(&changed)?, key);
@@ -675,7 +685,35 @@ fn astra_effort_shares_only_the_role_qualification() -> Result<()> {
 }
 
 #[test]
-fn medium_thread_keeps_its_effort_on_launch_and_resume() -> Result<()> {
+fn ultra_needs_an_exact_installed_astra_trip_profile() -> Result<()> {
+    let profile = super::super::CATALOG_BRIDGE_VERSION;
+    let eligible = |version, profile, model| {
+        providers::require_installed_trip_selection(
+            Provider::Codex,
+            version,
+            profile,
+            model,
+            "ultra",
+        )
+    };
+    eligible(ULTRA_VERSION, profile, MODEL)?;
+    assert!(eligible(profile, profile, MODEL).is_err());
+    assert!(eligible("codex-cli 0.180.1", profile, MODEL).is_err());
+    assert!(eligible(ULTRA_VERSION, profile, "astra-alias").is_err());
+    assert!(eligible(ULTRA_VERSION, "unknown", MODEL).is_err());
+    assert!(providers::require_installed_writer_selection(
+        Provider::Codex,
+        ULTRA_VERSION,
+        profile,
+        MODEL,
+        "ultra"
+    )
+    .is_err());
+    Ok(())
+}
+
+#[test]
+fn thread_keeps_its_effort_on_launch_and_resume() -> Result<()> {
     let cwd = std::env::current_dir()?;
     let id = uuid::Uuid::new_v4().to_string();
     for channel in [
@@ -688,11 +726,21 @@ fn medium_thread_keeps_its_effort_on_launch_and_resume() -> Result<()> {
             thread["reasoningEffort"] = "medium".into();
             validate_thread(&thread, &cwd, resume, false, channel, "medium")?;
             assert!(validate_thread(&thread, &cwd, resume, false, channel, "high").is_err());
+            assert!(validate_thread(&thread, &cwd, resume, false, channel, "ultra").is_err());
+            thread["reasoningEffort"] = "ultra".into();
+            let check = validate_thread(&thread, &cwd, resume, false, channel, "ultra");
+            if channel == Channel::Writer {
+                assert!(check.is_err());
+            } else {
+                check?;
+            }
         }
     }
     let args = ["--config", r#"model_reasoning_effort="medium""#].map(String::from);
     assert_eq!(argument_effort(&args)?, "medium");
-    assert!(argument_effort(&[args.clone(), args].concat()).is_err());
+    let ultra = ["--config", r#"model_reasoning_effort="ultra""#].map(String::from);
+    assert_eq!(argument_effort(&ultra)?, "ultra");
+    assert!(argument_effort(&[args, ultra].concat()).is_err());
     Ok(())
 }
 
@@ -1034,6 +1082,22 @@ fn patch_update_requires_an_active_file_change_on_this_turn() {
 }
 
 #[tokio::test]
+async fn worker_page_timeout_preserves_the_turn_only_for_a_local_deadline() -> Result<()> {
+    let expired = timeout(Duration::ZERO, std::future::pending::<()>())
+        .await
+        .context("AgentPane did not confirm the role operation")
+        .unwrap_err();
+    let message = failed_worker_page(expired)?;
+    assert_eq!(message["success"], false);
+    let hint = message["contentItems"][0]["text"].as_str().unwrap();
+    assert!(hint.contains("timed out") && hint.contains("context_index"));
+    let remote =
+        anyhow::anyhow!("AgentPane did not confirm the role operation: deadline has elapsed");
+    assert!(failed_worker_page(remote).is_err());
+    Ok(())
+}
+
+#[tokio::test]
 async fn manager_returns_reference_page_as_dynamic_tool_text() -> Result<()> {
     use crate::providers::agy_role_tools::tests::{
         assert_returned_page, reference_page, reply_with_page,
@@ -1057,20 +1121,78 @@ async fn manager_returns_reference_page_as_dynamic_tool_text() -> Result<()> {
         cwd: PathBuf::from("/fixture"),
         thread: "thread".into(),
     };
-    let listener = tokio::net::UnixListener::bind(&role.socket)?;
     let (cursor, page) = reference_page();
-    let params = json!({"tool":"context_page","arguments":{"cursor":cursor}});
+    let old = format!("v1:lessons:0:{}:{}", "a".repeat(32), "b".repeat(32));
+    let params = json!({"tool":"context_page","arguments":{"cursor":old}});
     let mut profile_write = None;
     let result = timeout(Duration::from_secs(5), async {
+        for error in [
+            task_cli::STALE_OR_FOREIGN_PAGE,
+            task_cli::STALE_PAGE,
+            task_cli::STALE_CONTEXT,
+            "role context is unavailable",
+        ] {
+            let listener = tokio::net::UnixListener::bind(&role.socket)?;
+            let reject = async {
+                let (mut stream, _) = listener.accept().await?;
+                let mut line = String::new();
+                BufReader::new(&mut stream).read_line(&mut line).await?;
+                let request = RoleRequest::decode_frame(line.as_bytes())?;
+                assert_eq!(request.credential, "fixture");
+                assert!(matches!(
+                    request.operation,
+                    RoleOperation::ContextPage { cursor } if cursor == old
+                ));
+                let response = json!({"ok":false,"result":null,"error":error});
+                stream.write_all(format!("{response}\n").as_bytes()).await?;
+                Ok::<_, anyhow::Error>(())
+            };
+            let (response, sent) = tokio::join!(
+                role.tool(&mut server, &params, "turn", "call", &mut profile_write),
+                reject
+            );
+            sent?;
+            tokio::fs::remove_file(&role.socket).await?;
+            if error == "role context is unavailable" {
+                assert_eq!(response.unwrap_err().to_string(), error);
+                continue;
+            }
+            let message = response?;
+            assert_eq!(message["success"], false);
+            let hint = message["contentItems"][0]["text"]
+                .as_str()
+                .context("Missing hint")?;
+            assert!(hint.contains("context_index") && !hint.contains(&old));
+        }
+
+        // Fetch a fresh cursor through the same worker, then read the page.
+        let listener = tokio::net::UnixListener::bind(&role.socket)?;
+        let index = json!({"tool":"context_index","arguments":{}});
+        let listing = json!({"v":1,"section":"index","cursor":cursor});
+        let (index_result, ()) = tokio::try_join!(
+            role.tool(&mut server, &index, "turn", "new-index", &mut profile_write),
+            reply_with_page(listener, RoleOperation::ContextIndex, &listing)
+        )?;
+        assert_eq!(index_result["success"], true);
+        let listing: Value = serde_json::from_str(
+            index_result["contentItems"][0]["text"]
+                .as_str()
+                .context("Missing index")?,
+        )?;
+        tokio::fs::remove_file(&role.socket).await?;
+        let listener = tokio::net::UnixListener::bind(&role.socket)?;
+        let params = json!({"tool":"context_page","arguments":{"cursor":listing["cursor"]}});
         tokio::try_join!(
-            role.tool(&mut server, &params, "turn", "call", &mut profile_write),
+            role.tool(&mut server, &params, "turn", "new-page", &mut profile_write),
             reply_with_page(listener, RoleOperation::ContextPage { cursor }, &page)
         )
     })
     .await;
     drop(server);
     child.wait().await?;
-    tokio::fs::remove_file(&role.socket).await?;
+    if role.socket.exists() {
+        tokio::fs::remove_file(&role.socket).await?;
+    }
     let (returned, ()) = result??;
     assert_eq!(returned["success"], true);
     assert_eq!(returned["contentItems"][0]["type"], "inputText");

@@ -3,6 +3,7 @@ package app.agentpane.mobile
 import io.ktor.client.HttpClient
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.io.IOException
 import kotlinx.serialization.Serializable
 
 @Serializable
@@ -89,6 +90,10 @@ internal sealed interface ScanResult {
 
 internal fun interface Scanner {
     suspend fun scan(): ScanResult
+}
+
+internal class RouteUnavailable(val reason: Reason) : IOException() {
+    enum class Reason { VPN_ON_LAN, LOCAL_NETWORK_REQUIRED, TUNNEL_REQUIRED }
 }
 
 internal fun interface PinnedTransport {

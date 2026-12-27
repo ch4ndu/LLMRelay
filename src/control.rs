@@ -478,6 +478,24 @@ impl ControlConnection {
         Self::require_success(response)
     }
 
+    pub(crate) async fn stop_before(
+        &mut self,
+        deadline: tokio::time::Instant,
+        installation: Option<crate::service::InstalledStopBinding>,
+    ) -> Result<()> {
+        let request = match installation {
+            Some(binding) => ControlRequest::StopInstalled { binding },
+            None => ControlRequest::Stop { drain: true },
+        };
+        let result = tokio::time::timeout_at(deadline, self.request_raw(&request)).await;
+        self.poison();
+        let response = result.context("Stop reply timed out. Shutdown is unconfirmed.")??;
+        if !response.ok {
+            bail!("Stop was refused: {}", response.error.unwrap_or_default());
+        }
+        Ok(())
+    }
+
     /// Uses a deadline only for callers whose interactive terminal state must
     /// remain recoverable. A timed-out request may have left either side in
     /// the middle of a frame, so both socket halves are dropped before the
@@ -2815,8 +2833,17 @@ mod tests {
              VALUES('validation','check','codex','running','{}','fixture','epoch','2026-01-03','2026-01-03');",
         )?;
         let recent = crate::workflow::state(&app.store)?.active_sessions;
-        assert_eq!(recent.len(), 200);
-        assert!(recent.iter().all(|session| session["status"] == "exited"));
+        assert_eq!(recent.len(), 201);
+        assert_eq!(
+            recent
+                .iter()
+                .filter(|row| row["status"] == "exited")
+                .count(),
+            200
+        );
+        assert!(recent
+            .iter()
+            .any(|row| row["id"] == binding.session_id && row["status"] == "running"));
         let workspace = crate::workflow::desktop_workspace(&app.store, "instance", "boot")?;
         assert_eq!(workspace["tasks"][0]["truncated"], false);
         let running = workspace["sessions"].as_array().unwrap();

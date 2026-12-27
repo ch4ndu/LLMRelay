@@ -20,14 +20,47 @@ import kotlinx.serialization.json.encodeToJsonElement
 import kotlinx.serialization.json.jsonObject
 
 class ProtocolTest {
+    @Test
+    fun activeVpnOverWifiExplainsWhyTheLanRequestCannotStart() {
+        val failure = assertFailsWith<RouteUnavailable> {
+            requireAndroidTransport(ConnectionRoute.LAN, vpn = true, ordinary = false, local = true)
+        }
+        assertEquals(RouteUnavailable.Reason.VPN_ON_LAN, failure.reason)
+        assertTrue("VPN" in connectionMessage(failure))
+        assertFalse("private" in connectionMessage(java.io.IOException("private")))
+        requireAndroidTransport(ConnectionRoute.LAN, vpn = false, ordinary = true, local = true)
+        requireAndroidTransport(ConnectionRoute.TAILSCALE, vpn = true, ordinary = false, local = false)
+        assertEquals(RouteUnavailable.Reason.LOCAL_NETWORK_REQUIRED, assertFailsWith<RouteUnavailable> {
+            requireAndroidTransport(ConnectionRoute.LAN, vpn = false, ordinary = true, local = false)
+        }.reason)
+        assertEquals(RouteUnavailable.Reason.TUNNEL_REQUIRED, assertFailsWith<RouteUnavailable> {
+            requireAndroidTransport(ConnectionRoute.TAILSCALE, vpn = false, ordinary = true, local = true)
+        }.reason)
+    }
+
     private val examples = checkNotNull(javaClass.getResourceAsStream("/examples.json")).bufferedReader().use {
         replyJson.parseToJsonElement(it.readText()).jsonObject
+    }
+
+    @Test
+    fun chatProfileAndSetupStatusAreBoundedAndOptionalOnOldHosts() {
+        val profile = replyJson.decodeFromJsonElement<ConversationProfile>(examples.getValue("chatProfile"))
+        assertTrue(profile.supported)
+        val empty = Project(ProjectId("project"), "Shared")
+        assertNull(empty.setupNotice)
+        assertTrue(checkNotNull(empty.copy(setup = "checking").setupNotice).contains("progress"))
+        assertTrue(checkNotNull(empty.copy(setup = "mac").setupNotice).contains("Mac"))
     }
 
     @Test
     fun deliveryUsesTheSameReadPollAndApprovalAsTheHost() {
         fun projection(name: String) = deliveryProjection(examples.getValue(name).jsonObject)
         val pending = projection("deliveryPending")
+        assertEquals(setOf("id", "phase"), pending.value.keys)
+        assertFailsWith<IllegalArgumentException> {
+            deliveryResult(JsonObject(pending.value + ("elapsed" to JsonPrimitive(1))))
+        }
+        assertEquals(PREPARATION_SECONDS.toString(), examples.getValue("deliveryPreparationSeconds").toString())
         val id = assertIs<DeliveryResult.Pending>(deliveryResult(pending.value)).id
         fun input(request: DeliveryRequest) = CompanionInput(
             Mode.READ, pending.project, pending.target, companionBody(pending.feature, request),
@@ -85,6 +118,52 @@ class ProtocolTest {
     }
 
     @Test
+    fun freshChatPersistsBothKeysAndNeedsTheHostToRetireTheOldReminder() = runBlocking {
+        val features = listOf("monitor", "chat")
+        val pair = Pairing(Endpoint("10.0.0.1", 8443, "a".repeat(64)), Identity("mac", "boot"),
+            Grant(GrantId("chat"), Secret("b".repeat(64)), features))
+        val project = ProjectId("project")
+        val key = CompanionKey("b5ae9b17-6a40-4db7-ad58-b617cd39a64e", project,
+            CompanionTarget.Project, CompanionFeature.CHAT)
+        val old = SavedOperation(pair.host, pair.grant.grant, key)
+        val fresh = old.copy(key = key.copy(operation = "bb34e32d-a710-4d51-8114-643ebc5806a3"))
+        var saved = PhoneState(pair, requests = listOf(old))
+        val platform = object : MobilePlatform() {
+            override val storage = object : SecureStorage {
+                override suspend fun load() = saved
+                override suspend fun save(state: PhoneState) { saved = state }
+            }
+        }
+        platform.setForeground(true)
+        val owner = MobileState(platform)
+        owner.restore(saved)
+        val page = Page(features, listOf(Project(project, "Shared")), 0, 0, 0, emptyList())
+        owner.acceptRead(owner.beginRead(), Snapshot(Selection(), page, null, Feature.supported(features)))
+        owner.open(CompanionRoute(Destination.CONVERSATION, project))
+        val state = CompanionState(owner, checkNotNull(owner.binding))
+        assertFalse(state.canWrite)
+        assertFalse(state.canSendChat(fresh.key.operation))
+        assertTrue(state.canSendChat(key.operation))
+        assertFailsWith<IllegalArgumentException> {
+            owner.dispatchCompanion(fresh, { true }, { false }) { error("Missing acknowledgement") }
+        }
+        var sent = 0
+        owner.dispatchCompanion(fresh, { state.online }, { false }, key.operation) {
+            assertEquals(listOf(old, fresh), saved.requests)
+            sent++
+            null
+        }
+        assertEquals(1, sent)
+        assertFalse(state.canSendChat(key.operation))
+        owner.recordCompanion(fresh, CompanionReceipt(fresh.key, Outcome.APPLIED))
+        assertFalse(state.canWrite)
+        owner.recordCompanion(old, CompanionReceipt(key, Outcome.UNCERTAIN, chatAcknowledged = true))
+        assertTrue(state.canWrite)
+        assertEquals(Outcome.UNCERTAIN, saved.requests.first().state)
+        assertTrue(saved.requests.first().chatAcknowledged)
+    }
+
+    @Test
     fun expiredReviewReleasesOnlyAnUnsentReservation() = runBlocking {
         val input = requestJson.decodeFromJsonElement<CompanionInput>(examples.getValue("deliveryConfirm"))
         val key = checkNotNull(input.key)
@@ -115,6 +194,7 @@ class ProtocolTest {
             error("Expired review reached transport")
         }
         assertTrue(deadline.hasPassedNow())
+        assertTrue(owner.notice.orEmpty().contains("Finish on the Mac"))
         assertTrue(saved.requests.isEmpty())
         assertTrue(state.canWrite)
 

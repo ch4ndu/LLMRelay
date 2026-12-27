@@ -317,6 +317,11 @@ private struct ChatDetail: View {
                 }
                 Text(verbatim: chatMode(row.chatProfile) + " · " + row["folder"].text)
                     .font(.callout).textSelection(.enabled)
+                if row["folder_unverified"].flag {
+                    ChatWarning("Task starts are waiting. Reconnect the original folder and recheck it, or close this chat. A replacement folder with the same name cannot take its place.")
+                    Button("Recheck folder") { model.recheckFolder(row) }
+                        .disabled(blocked || model.refreshing || row["state"] == "closing")
+                }
                 if row["reason"].present { Text(verbatim: row["reason"].text).textSelection(.enabled) }
                 if row["state"] == "held" { ChatWarning("Claude may still be running. The folder stays reserved. Review the hold, then retry close.") }
                 if live {

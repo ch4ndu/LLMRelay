@@ -266,7 +266,7 @@ struct TaskCleanup: View {
                         Text(verbatim: preview.cleanupDetails(task: task, project: model.project))
                             .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
                         if preview["actions"].items.isEmpty {
-                            Text("No cleanup action is available. Check the workspace status and refresh after resolving any hold.")
+                            Text("Review the workspace status and refresh after resolving the hold. If a cleanup reply is missing, use Check request status first.")
                         } else if preview.hasUnexpectedFiles {
                             Toggle("I reviewed every unexpected entry above and understand these files may be deleted.", isOn: $reviewedExtras)
                         }

@@ -34,11 +34,30 @@ impl Context<'_> {
         format!("mobile:{}", self.scope.grant)
     }
 
-    pub(super) fn bind_guidance(&self, applied: &mut OperationResult, guidance: String) {
+    pub(super) fn bind_guidance(
+        &self,
+        applied: &mut OperationResult,
+        guidance: String,
+    ) -> Result<()> {
         applied.detail = json!({"guidance":guidance,"message_revision":1});
-        if let Change::Reply { question, .. } = &self.action.change {
+        if let Change::Reply {
+            question,
+            recipient,
+            text,
+        } = &self.action.change
+        {
             applied.detail["question"] = json!(question);
+            if let Some(binding) = &recipient.binding {
+                applied.detail["reply_binding"] = json!(binding);
+                applied.detail["reply_boot"] = json!(self.app.service_boot_id());
+                applied.detail["reply_digest"] = json!(crate::store::json_hash(text)?);
+            }
         }
+        Ok(())
+    }
+
+    pub(super) fn bound_reply(&self) -> bool {
+        matches!(&self.action.change, Change::Reply { recipient, .. } if recipient.binding.is_some())
     }
 
     // Revocation takes the write side. Keep this guard until SQLite commits

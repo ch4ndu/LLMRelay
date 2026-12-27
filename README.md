@@ -33,6 +33,8 @@ Open the **Tasks** menu to switch between Ideas, Up next, Board, Templates, Sche
 
 Click the gear (⌘,) for **Settings**. **Appearance** has six themes, System, Light and Dark modes, two spacing options and a separate app icon. Open **AI tools** or **Saved teams** to manage your choices. **Service and recovery** shows the local service controls.
 
+Choose which projects and events can send [Slack alerts](docs/OPERATIONS.md#slack-alerts) in **Settings → Notifications → Slack**. **Send generic test** checks the connection. Project setup and validation prompts, including requests to approve a one-time report, appear only on your Mac. Open [project setup](docs/PROJECT_SETUP.md#capability-checks-and-setup-recovery) to review them.
+
 ## Choose how you want to work
 
 You can save an idea before you set up a project. When you're ready to run it, choose a project and use **Run with…** to select an available agent or team. Under **Project settings → Repository**, the default workflow affects future tasks only.
@@ -137,7 +139,8 @@ records what each tested build demonstrated.
 ## Pause, restart and recover
 
 - Use **Pause now** to interrupt a task. To end it before accepting the result, choose **End task…**. Review the affected tasks and folders, then choose whether to keep the work or start over. Wait for confirmation before reusing the folder. Switching to Manual leaves running tasks, approved checks and separately authorized starts in place.
-- **Close window** (⌘W) leaves the service running. **Quit AgentPane** (⌘Q) stops the selected service and waits for it to exit. **Stop service** keeps the app open.
+- **Close window** (⌘W) leaves the service running. **Quit AgentPane** (⌘Q) asks the selected service to stop and waits for it to exit. If AgentPane can’t confirm that it stopped, refresh the service status. **Stop service** keeps the app open.
+- If [workspace cleanup](docs/OPERATIONS.md#review-workspace-cleanup) takes too long to reply, choose [Check request status](docs/OPERATIONS.md#requests-with-an-uncertain-result) before trying again. If a copy changed, keep it and review the changes on your Mac.
 - After restarting, open the task and choose **Resume after restart** when offered. If an action’s outcome is unclear, refresh and inspect the recorded result before trying again. See [restart and recovery](docs/OPERATIONS.md#restart-and-restore).
 - Choose **Settings → Service and recovery → Start fresh…** or **Recovery steps → Start fresh…**. **Keep old data** is selected initially. Check the location and stop status before confirming.
 

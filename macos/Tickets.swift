@@ -2454,6 +2454,14 @@ struct TicketWriterFields: View {
     }
 }
 
+func ticketEfforts(provider: String, model: String, role: String) -> [String] {
+    if provider == "codex" && model == "gpt-6.3-astra" {
+        return role == "single_agent" ? ["medium", "high"] : ["medium", "high", "ultra"]
+    }
+    if provider == "claude" && model == "claude-opus-5-6" { return ["medium", "high"] }
+    return providerEfforts(provider)
+}
+
 @MainActor
 struct TicketRoleFields: View {
     @Environment(\.studio) private var studio
@@ -2467,9 +2475,7 @@ struct TicketRoleFields: View {
 
     var body: some View {
         let label = ticketLabel(role)
-        let supportedPair = (value.provider == "codex" && value.model == "gpt-6.3-astra") ||
-            (value.provider == "claude" && value.model == "claude-opus-5-6")
-        let efforts = supportedPair ? ["medium", "high"] : providerEfforts(value.provider)
+        let efforts = ticketEfforts(provider: value.provider, model: value.model, role: role)
         let defaults = model.project["settings"]["roles"].fields.values
         let known = Array(defaults) + model.task["role_settings"].items.map { $0["config"] }
         let models = known.filter { $0["provider"].text == value.provider }.map { $0["model"].text }
@@ -2492,6 +2498,10 @@ struct TicketRoleFields: View {
                     if !efforts.contains(value.effort) { Text(value.effort.isEmpty ? "Choose" : value.effort).tag(value.effort) }
                     ForEach(efforts, id: \.self) { Text($0).tag($0) }
                 }.accessibilityLabel(label + " effort")
+            }
+            if value.provider == "codex" && value.model == "gpt-6.3-astra" && value.effort == "ultra" && role != "single_agent" {
+                Text("Ultra needs its own check with Codex CLI 0.180.0 in a separate workspace.")
+                    .font(.callout).foregroundColor(.secondary)
             }
             Text("Model name").font(.callout.bold())
             TextField("Exact model name", text: $value.model).accessibilityLabel(label + " model name")

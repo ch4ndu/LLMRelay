@@ -75,6 +75,11 @@ A different role, model, CLI build, adapter or permission policy needs its
 own check. Single agent has a separate writer check. Chat has no paid
 role qualification.
 
+**Astra 6.3 Ultra** is available for TRIP in a separate workspace with
+Codex CLI 0.180.0. Choose Ultra for each Codex role that should use it.
+Each role needs a matching Ultra check. Medium and High results cannot
+qualify Ultra, and an Ultra result cannot qualify either lower effort.
+
 Review [supported roles and folders](PROVIDER_COMPATIBILITY.md#where-agents-can-work)
 in **AI tools** and prepare the selected team for this project. A role check
 alone cannot establish [interactive Manager support](TASKDECK_MANAGER.md).
@@ -187,6 +192,12 @@ specify the location again and repeat the parallel choice if wanted.
 Selecting a location alone does not approve access or start the task.
 
 ### Service rules for parallel work and review
+
+After **Queue task**, a start or rework request can wait for cleanup in
+the same Git repository, including a linked checkout. Leave it queued.
+AgentPane rechecks the other prerequisites once removal stops. Other
+repositories can proceed. An unchanged setup or knowledge hold leaves
+History pages stable. Refresh History when the reason or task changes.
 
 In **Settings → Task limits**, set how many tasks may run across the app
 and in each project. Both limits start at two and can range from one to
@@ -311,7 +322,26 @@ structured result and AgentPane waits for its processes to stop before capturing
 the worktree), **Checks** (only when checks were selected) and **Your review**.
 Each selected check is required. Review the exact command before choosing
 **Allow one check** or **Allow for this task run…**. **Deny** blocks that check.
-A failed check requires a new authorization to run again.
+If the configured program is missing or cannot run, restore it at the
+shown path and check its execute permission. A wait before reservation
+leaves the approval unused. AgentPane rechecks the result, inputs and
+permission before automatic work continues. For a shell command, the
+configured program is `/bin/sh`. A missing tool inside the script can
+still produce a failed run. Read the exit status and output.
+
+If a check shows **Unavailable**, review its saved evidence. A successful
+exit without a record of the inputs cannot count as a pass. AgentPane
+waits before starting another selected check or offering the result for
+acceptance.
+
+If **Checks** says **The command never started**, any one-time approval for
+that attempt is spent. Review the saved files, command and folder. Restore
+the reviewed files if they changed, then choose **Allow one check**. An
+earlier task or run permission cannot start this check again. If the command
+ran and failed, read its output before choosing **Allow one more check**.
+If AgentPane cannot tell whether the command started, review recovery in
+**Diagnostics** and wait for confirmation before trying again.
+
 The result panel shows the agent's summary and per-criterion evidence, labelled
 as the agent's own report. **Accept result** completes the task only when the
 service offers it for that exact result and captured candidate; if the result
@@ -508,7 +538,18 @@ keyboard lease delays shutdown. The service revokes the session credential
 when it requests the stop, then waits for the process group to exit.
 Earlier checks can still use the same live Manager.
 
-Queued ordinary user guidance for the current Manager offers **Edit guidance** and **Cancel guidance** until delivery is reserved. Both actions check the task version and message revision; edits retain the existing nonblank and encoded submission-size validation. If an edit wins before reservation, delivery defers the stale prepared text and a later ordinary evaluation can use the new revision. If reservation wins, the change is refused. Submitted or uncertain text, generated reminders, and historical generations cannot be changed through these controls. Cancelled guidance remains recorded.
+Open **Messages to the Manager** and load any remaining pending messages.
+For a queued message, choose **Edit message → Save changes** or **Cancel
+queued message**. Both actions check the current task version and message
+revision. If cancellation wins, the next eligible message can proceed at a
+safe pause. If delivery was already reserved, refresh to see its progress.
+Generated reminders, messages for earlier Managers and reserved or submitted
+messages are read-only. A paste alone cannot confirm submission. For an
+uncertain outcome, open the delivery session or History before acting.
+Choose **Show more pending messages** to extend the list while editing.
+If the message changed, copy your draft before reopening the message.
+Choose **Show completed messages** to page through cancellations and
+acknowledgements separately.
 
 In **Decisions → Task notes**, **Save note on task** saves a note, including on completed tasks. Comments do not send agent instructions, approve work, or advance a workflow. A draft with comments is retained as task history and cannot be deleted; use Archive when available. The task timeline reads durable records across attempts, independently of the recent global activity window; **Load older** retrieves earlier pages. Events retain their actor, time, and attempt, with links when a corresponding report, check, or review is available. Events without a recorded task association are omitted rather than assigned by inference, and the view discloses that historical limitation.
 
@@ -712,6 +753,23 @@ attachments together must fit in 512 KiB. Provider message limits also apply.
 
 ## TRIP verification
 
+Before AgentPane reserves a run, a missing executable leaves the task
+waiting. Restore the file and its execute permission at the shown path.
+An approved automatic check can then run once the selection and files
+are verified. If Full access still covers the check, AgentPane verifies
+the workspace and grant again without asking for another approval.
+If a manual request failed before reservation, refresh
+**Checks** and review the current run before requesting it again.
+
+If **Checks** confirms a check never started, use **Retry** when offered.
+AgentPane verifies the current selection, candidate and permissions again.
+Retry grants no permission. A one-time approval may already be spent.
+Review any new request separately. If the command ran and failed,
+review the result before requesting changes. If launch or output capture
+is uncertain, review recovery in Diagnostics. A plan approval, permission
+to change files, authorization to run checks and acceptance of the saved
+result are separate decisions.
+
 TRIP preparation asks you to review at least one project check before
 saving a new team. If an existing project has no commands, add one under
 **Project settings → Tests** before queueing the task. The reviewed plan
@@ -720,6 +778,33 @@ timeouts and invalidation rules. If the plan omits an applicable check,
 ask the Manager to revise it before approving.
 
 Open **Decisions → Checks** to inspect commands, selections, permissions and current or stale evidence. Editing project commands creates a configuration revision. Historical configured suites and receipts remain available as migration inputs; their presence never grants permission to run them under a new plan.
+
+While another check is outstanding, open **Decisions → Checks → Selected checks**
+and expand **Run this check again** on a passing check. Review the command,
+folder, candidate and prior run. With a matching reusable permission or
+project rule, choose **Run the approved check again**. For one-time access,
+choose **Allow one more check** first. That grants permission only. Refresh,
+review the pass again and choose **Run the approved check again**. If the
+reply is lost, inspect the saved operation and run before trying again.
+If another check is waiting for permission, that decision stays open.
+You can rerun the passing check while you consider it. If the rerun fails,
+the task shows that result first. Any permission you gave the other check
+stays saved. Wait for any active check to finish and resolve other holds
+before requesting a rerun.
+
+For the same candidate and selection, the latest saved result for each
+required check counts even if the clock changed. Earlier results remain in
+History. A checks waiver can let a settled failure stand. It cannot stop a
+running check, settle uncertain output or replace other review decisions.
+Wait for a running check to finish. If AgentPane cannot confirm it stopped
+safely, open **Diagnostics** and review recovery.
+
+After recovery confirms that an interrupted check stopped and its output
+closed, the run stays interrupted. It cannot count as a pass or restart
+automatically. Continuing with this result requires a separate checks
+waiver for the current revision. A successful exit with missing input
+evidence also leaves checks incomplete. Review the saved run in **Checks**.
+An earlier pass cannot replace the missing evidence.
 
 A check executes only after its actual command and scope are approved. Choose **Allow one check** or **Deny**. For eligible commands, review **Allow future checks in this project** before choosing **Create project rule**. A reusable rule is available only when the structured executable and arguments can be represented safely; its preview explains the executable family, argument coverage, and scope. Shell syntax and unsupported wrapper forms require exact approval. Rules can be revoked, and a matching rule never selects a new check or bypasses the reviewed command, current candidate, working directory, or input-freshness requirements.
 
@@ -904,6 +989,12 @@ TRIP agents can request more entries. The fresh Final Verifier receives neither
 ledger history nor approved notes. Put requirements
 in the task or approved plan. AgentPane does not import private CLI histories
 into this ledger. See [shared project history](TASKDECK_LEDGER_DELIVERY.md#shared-project-history).
+
+For a Single agent result with selected checks, every accepted check must
+match its recorded command, inputs and permission before AgentPane can
+share a lesson. An older pass saved without a permission ID can still
+support result review, acceptance and delivery when its exact permission
+can be verified. The lesson and its source stay out of recall.
 
 In **Context → Lesson delivery for this task**, check which role received a hint
 and why it matched. Use **Memory → Lessons** to verify evidence,

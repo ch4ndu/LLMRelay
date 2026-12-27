@@ -1,5 +1,7 @@
 import Foundation
 
+let setupMacNotice = "Stay near this Mac during setup. Only the Mac can approve setup requests, including role context, reports and commands. A paired phone can show progress."
+
 @MainActor
 func nextTeamPreparation(_ scope: PreparationScope, model: DesktopModel) async throws -> PreparationStep {
     let step = teamPreparationStep(scope)
@@ -27,7 +29,7 @@ func nextTeamPreparation(_ scope: PreparationScope, model: DesktopModel) async t
             command.grant = previous
         } else {
             command.grant = PreparationGrant(command.id, "Collect the \(session["role"].text.roleTitle) report",
-                "\(agent.summary) · \(version)\n\nResume this check once with the original installation to collect the report. This can make paid requests.",
+                "\(agent.summary) · \(version)\n\nResume this check once with the original installation to collect the report. This can make paid requests. " + setupMacNotice,
                 presentation: .init(heading: "Resume the \(session["role"].text.roleTitle) check?", button: "Collect report",
                                     usage: "Uses your AI accounts’ allowance"))
         }
@@ -210,7 +212,11 @@ private struct TeamPreparation {
     private var authorizeID: String { "team-authorize-" + setupID + "-" + setup["proposal_hash"].text }
     private var roster: String {
         setupRoles.compactMap { role in
-            scope.roles[role].map { role.roleTitle + " · " + $0.summary }
+            scope.roles[role].map { profile in
+                let phone = role == "manager" && (!scope.main || profile.provider != "codex")
+                let guidance = phone ? "Phone replies depend on the live session" : "Guidance on Mac only"
+                return role.roleTitle + " · " + profile.summary + " · " + guidance
+            }
         }.joined(separator: "\n")
     }
 
@@ -223,6 +229,7 @@ private struct TeamPreparation {
         if !paid.isEmpty {
             lines.append("May use credits · " + paid.map(\.roleTitle).joined(separator: ", "))
             lines.append("Each role can make several requests. The final cost depends on your provider.")
+            lines.append(setupMacNotice)
         }
         if !saved.isEmpty {
             lines.append("Saved results to verify · " + saved.map(\.roleTitle).joined(separator: ", "))
@@ -589,7 +596,7 @@ private struct TeamPreparation {
             let access = role == "implementer" ? "This role can edit the separate copy." : "This role can only read the separate copy."
             grant = PreparationGrant("team-recheck-" + attempt.text + "-" + role, "Check \(name) again",
                 "The saved result no longer covers this check. \(access) Collecting a new report can use several paid requests.\n\n" +
-                TicketRole(profile).summary + scope.checkNotice,
+                TicketRole(profile).summary + scope.checkNotice + "\n" + setupMacNotice,
                 presentation: .init(heading: "Check \(name) again?", button: "Check \(name)",
                                     usage: "Uses your AI accounts’ allowance", explainTrip: true))
         }

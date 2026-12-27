@@ -63,7 +63,11 @@ fn workspace_cleanup_holds_an_open_file_at_review_and_unlink() -> Result<()> {
     assert!(reviewed[0].unlink(deadline).is_err());
     assert_eq!(fs::read(&path)?, b"reviewed");
     drop(reader);
-    reviewed[0].unlink(deadline)?;
+    fs::write(&path, b"changed after review")?;
+    assert!(reviewed[0].unlink(deadline).is_err());
+    assert_eq!(fs::read(&path)?, b"changed after review");
+    let fresh = ownership::freeze_tree(&paths.state, deadline, true)?;
+    fresh[0].unlink(deadline)?;
     assert!(!path.try_exists()?);
     fs::remove_dir_all(home)?;
     Ok(())
@@ -214,7 +218,7 @@ fn workspace_switch_active_preview_reads_committed_wal_without_changing_the_host
         1
     );
     store.lock()?.execute_batch(
-        "PRAGMA wal_checkpoint(TRUNCATE); PRAGMA wal_autocheckpoint=0;
+        "PRAGMA main.wal_checkpoint(TRUNCATE); PRAGMA wal_autocheckpoint=0;
          INSERT INTO projects(id,display_name,repository_path,repository_identity,base_revision,created_at,updated_at)
            VALUES('p','p','/synthetic/project','repo','base','now','now');
          INSERT INTO tasks(id,project_id,title,lifecycle,created_at,updated_at) VALUES
@@ -323,7 +327,7 @@ fn workspace_switch_startup_streams_committed_schema_past_review_limit() -> Resu
     let wal = paths.database.with_extension("sqlite3-wal");
     let shm = paths.database.with_extension("sqlite3-shm");
     store.lock()?.execute_batch(
-        "PRAGMA wal_checkpoint(TRUNCATE); PRAGMA wal_autocheckpoint=0;
+        "PRAGMA main.wal_checkpoint(TRUNCATE); PRAGMA wal_autocheckpoint=0;
          INSERT INTO projects(id,display_name,repository_path,repository_identity,base_revision,created_at,updated_at)
          VALUES('committed','fixture','/fixture','repo','base','now','now');",
     )?;

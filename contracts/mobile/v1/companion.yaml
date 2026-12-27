@@ -14,7 +14,7 @@ wire:
   projection: '{project:Id,target:Target,feature:Feature,projectVersion:long,version:long,value:object}'
   write: '{mode:"write",key:Key,projectVersion:long,version:long,body:Body}'
   status: '{mode:"status",key:Key}'
-  receipt: '{key:Key,state:PENDING|APPLIED|REFUSED|UNCERTAIN,entity?:Id}'
+  receipt: '{key:Key,state:PENDING|APPLIED|REFUSED|UNCERTAIN,entity?:Id,chatAcknowledged?:true}'
   rules: |
     Echo both versions from a live projection. For project targets version equals
     projectVersion. For task targets version is the task version. Key and body
@@ -141,6 +141,10 @@ rust:
     Job states are mobile_pending, mobile_applied, mobile_refused and
     mobile_uncertain. Use exact actor, kind, id and hash for conditional updates.
     Pending after interruption requires readback. Phone status only reads.
+    Only an UNCERTAIN chat receipt can include chatAcknowledged. This records
+    an explicit acknowledgement in a separate New reservation. It leaves the
+    original result uncertain and never authorizes replay. See conversation.yaml.
+    Publish and merge use the original receipt shape and job deadline.
     APPLIED confirms the admitted change, never downstream task completion.
     No replay after lost response. A new grant cannot look up an old key.
 phone: |

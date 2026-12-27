@@ -79,6 +79,7 @@ pub struct Application {
     pub(crate) delivery_runner: Arc<Mutex<Option<crate::delivery::Active>>>,
     pub hooks: HookAssets,
     pub diagnostics: DiagnosticSink,
+    pub(crate) backup_schedule: Arc<std::sync::OnceLock<String>>,
     pub scheduler: Scheduler,
     pub reviews: ReviewService,
     pub roles: RoleService,
@@ -92,6 +93,8 @@ pub struct Application {
     coordinator_lock: Arc<Mutex<()>>,
     pub(crate) intake_lock: Arc<Mutex<()>>,
     pub(crate) rework_lock: Arc<Mutex<()>>,
+    pending_rework_adds: Arc<Mutex<HashMap<String, String>>>,
+    pub(crate) rework_turns: Arc<Mutex<std::collections::VecDeque<(String, String)>>>,
     permission_boot_id: Arc<String>,
     permission_notify: Arc<tokio::sync::Notify>,
     pub(crate) blocking_operations: Arc<tokio::sync::Semaphore>,
@@ -155,7 +158,7 @@ pub(crate) enum ReworkPreparation {
     Held(serde_json::Value),
 }
 
-#[derive(PartialEq)]
+#[derive(PartialEq, serde::Serialize)]
 struct ReworkReservation {
     intent_state: String,
     claim: String,
@@ -317,6 +320,7 @@ impl Application {
             delivery_runner: Arc::default(),
             hooks,
             diagnostics,
+            backup_schedule: Arc::default(),
             scheduler,
             reviews,
             roles,
@@ -330,6 +334,8 @@ impl Application {
             coordinator_lock: Arc::new(Mutex::new(())),
             intake_lock: Arc::new(Mutex::new(())),
             rework_lock: Arc::new(Mutex::new(())),
+            pending_rework_adds: Arc::default(),
+            rework_turns: Arc::default(),
             permission_boot_id,
             mobile: Arc::default(),
             permission_notify: Arc::new(tokio::sync::Notify::new()),
@@ -634,6 +640,8 @@ impl Application {
     }
 
     pub(crate) fn request_drain(&self) {
+        self.store.cleanup.stop();
+        self.scheduler.folders.stop();
         self.dispatch_enabled.store(false, Ordering::SeqCst);
         self.draining.store(true, Ordering::SeqCst);
     }
@@ -659,9 +667,16 @@ impl Application {
     }
 
     pub(crate) fn desktop_snapshot(&self) -> Result<crate::domain::DesktopSnapshot> {
+        Self::attention_snapshot(&self.store, self.paths.root_key(), self.service_boot_id())
+    }
+
+    pub(crate) fn attention_snapshot(
+        store: &Store,
+        instance_key: String,
+        boot: &str,
+    ) -> Result<crate::domain::DesktopSnapshot> {
         use crate::domain::{DesktopSnapshot, DesktopSnapshotState};
-        let instance_key = self.paths.root_key();
-        let projected = crate::workflow::desktop_attention(&self.store, &instance_key);
+        let projected = crate::workflow::desktop_attention(store, &instance_key);
         let (revision, mut entries, state) = match projected {
             Ok((revision, entries)) => (revision, entries, DesktopSnapshotState::Complete),
             Err(_) => ("0".into(), Vec::new(), DesktopSnapshotState::Unavailable),
@@ -677,7 +692,7 @@ impl Application {
         entries.truncate(100);
         let mut snapshot = DesktopSnapshot {
             instance_key,
-            incarnation: self.service_boot_id().into(),
+            incarnation: boot.into(),
             revision,
             count,
             state: if count > entries.len() {
@@ -911,14 +926,17 @@ impl Application {
         let checks = self.checks.active_status()?;
         let chats = crate::chat::active(&*self.store.lock()?)?;
         let mobile_jobs = self.mobile.jobs.count()?;
+        let cleanup = self.store.cleanup.observation()?;
         let quiescent = observed
+            && cleanup["quiescent"] == true
+            && self.scheduler.folders.quiet()
             && mobile_jobs == 0
             && active.is_empty()
             && checks.is_empty()
             && chats == 0
             && crate::chat::workers_quiet(self)?;
         Ok(
-            serde_json::json!({"draining":self.draining.load(Ordering::SeqCst),"new_dispatch":self.dispatch_enabled(),"active":active,"active_checks":checks,"active_chats":chats,"active_mobile_jobs":mobile_jobs,"process_inventory":inventory,"quiescent":quiescent}),
+            serde_json::json!({"draining":self.draining.load(Ordering::SeqCst),"new_dispatch":self.dispatch_enabled(),"active":active,"active_checks":checks,"active_chats":chats,"active_mobile_jobs":mobile_jobs,"cleanup":cleanup,"process_inventory":inventory,"quiescent":quiescent}),
         )
     }
 
@@ -942,7 +960,7 @@ impl Application {
         if let Some(action) = crate::workflow::end::advance_one(self)? {
             return Ok(action);
         }
-        if let Err(error) = crate::workspace::cleanup::automatic(self) {
+        if let Err(error) = crate::workspace::cleanup::schedule(self) {
             tracing::warn!(%error, "Task copies retained. Review cleanup before retrying.");
         }
         let ticked = if let Some(action) = self.settle_one_provider_check()? {
@@ -3423,6 +3441,11 @@ impl Application {
     fn prepare_validation_attempt(&self, task: &str, project_path: &Path) -> Result<String> {
         use rusqlite::{params, TransactionBehavior};
         let repository = crate::workspace::inspect(project_path)?;
+        let _access = self
+            .store
+            .cleanup
+            .prepare(&repository.identity)?
+            .context(crate::workspace::cleanup::WAIT)?;
         let attempt = uuid::Uuid::new_v4().to_string();
         let workspace_id = uuid::Uuid::new_v4().to_string();
         let claim = uuid::Uuid::new_v4().to_string();
@@ -4170,6 +4193,7 @@ impl Application {
                              ('launch_reserved','running','interrupt_requested','recovery_required'))",
                     rusqlite::params![admission_id, role_text], |row| row.get(0),
                 ).optional()?.ok_or_else(||anyhow!("ordinary runtime probe is not explicitly authorized or already has active, consumed, or recorded evidence; prepare corrected runtime verification for a fresh scope"))?;
+                crate::trip::require_runtime_invitation(&connection, admission_id, &role_text)?;
                 let attempt_id = attempt.insert(candidate);
                 crate::trip::require_current_runtime_admission_scope(
                     &connection,
@@ -5925,7 +5949,7 @@ impl Application {
     ) -> Result<ReworkPreparation> {
         use rusqlite::params;
         let _rework_guard = self.rework_control_guard()?;
-        let (intent, parent, task, identity, snapshot, intent_state, prior_result): (
+        let (intent, parent, task, identity, snapshot, intent_state, prior_result, original_stamp): (
             String,
             String,
             String,
@@ -5933,6 +5957,7 @@ impl Application {
             String,
             String,
             Option<String>,
+            String,
         ) = {
             let connection = self.store.lock()?;
             // A replayed human receipt reaches this boundary without coordinator selection.
@@ -5940,7 +5965,7 @@ impl Application {
                 return Ok(ReworkPreparation::Deferred);
             }
             connection.query_row(
-                "SELECT ri.id,ri.parent_attempt_id,a.task_id,p.repository_identity,ri.snapshot_id,ri.state,ri.result_json
+                "SELECT ri.id,ri.parent_attempt_id,a.task_id,p.repository_identity,ri.snapshot_id,ri.state,ri.result_json,ri.updated_at
                  FROM rework_intents ri JOIN attempts a ON a.id=ri.new_attempt_id
                  JOIN tasks t ON t.id=a.task_id JOIN projects p ON p.id=t.project_id
                  WHERE a.id=?1",
@@ -5954,6 +5979,7 @@ impl Application {
                         row.get(4)?,
                         row.get(5)?,
                         row.get(6)?,
+                        row.get(7)?,
                     ))
                 },
             )?
@@ -5981,6 +6007,9 @@ impl Application {
             "reserved" | "materializing" => {}
             state => bail!("rework intent has unsupported state {state}"),
         }
+        let Some(_access) = self.store.cleanup.prepare(&identity)? else {
+            return Ok(ReworkPreparation::Deferred);
+        };
         let transferred = if intent_state == "materializing" {
             let reader = self.store.independent_reader()?;
             let db = reader.lock()?;
@@ -6037,6 +6066,12 @@ impl Application {
             }
         }
         let now = chrono::Utc::now().to_rfc3339();
+        // A refused add keeps its exact reservation across coordinator turns.
+        let reservation_stamp = if intent_state == "materializing" {
+            original_stamp.as_str()
+        } else {
+            now.as_str()
+        };
         let reservation = |db: &rusqlite::Connection, state: &str| -> Result<ReworkReservation> {
             let (binding, manifest): (ReworkReservation, String) = db.query_row(
                 "SELECT b.claim_id,b.parent_workspace_id,b.separate_workspace,b.workspace_id,
@@ -6049,7 +6084,7 @@ impl Application {
                    AND b.path=?7 AND parent.path=?8 AND b.reservation=?9 AND w.state=?10
                    AND json_extract(w.policy_json,'$.workspace_mode')=?11 AND parent.policy_json=?12",
                 params![intent, attempt_id, parent, snapshot, task, identity, destination.to_string_lossy(),
-                    parent_path, now, state, if borrowed { "main_checkout" } else { "isolated_worktree" },parent_policy],
+                    parent_path, reservation_stamp, state, if borrowed { "main_checkout" } else { "isolated_worktree" },parent_policy],
                 |row| Ok((ReworkReservation {
                     claim: row.get(0)?,
                     parent_workspace: row.get(1)?,
@@ -6066,7 +6101,7 @@ impl Application {
             }
             Ok(binding)
         };
-        let reserved_workspace = {
+        let (reserved_workspace, inserted) = {
             let mut connection = self.store.admission_connection()?;
             let transaction = connection.transaction()?;
             if crate::coordinator::coordinator_hold_open(&transaction, attempt_id)? {
@@ -6132,9 +6167,9 @@ impl Application {
             } else {
                 None
             };
-            let reserved = transaction.execute(
-                "UPDATE rework_intents SET state='materializing',updated_at=?1
-                 WHERE id=?2 AND state=?7
+            let eligible = transaction.query_row(
+                "SELECT EXISTS(SELECT 1 FROM rework_intents
+                 WHERE updated_at=?1 AND id=?2 AND state=?7
                    AND new_attempt_id=?3 AND parent_attempt_id=?4 AND snapshot_id=?5
                    AND EXISTS(SELECT 1 FROM attempts a JOIN tasks t ON t.id=a.task_id
                      JOIN attempts p ON p.id=a.parent_attempt_id AND p.task_id=t.id
@@ -6146,9 +6181,9 @@ impl Application {
                      AND c.kind IN ('pause_now','pause_after_role','cancel'))
                    AND NOT EXISTS(SELECT 1 FROM controls c WHERE c.attempt_id=?3
                      AND c.kind IN ('manager_stop','manager_change')
-                     AND c.state NOT IN ('finished','cancelled','superseded','rejected'))",
+                     AND c.state NOT IN ('finished','cancelled','superseded','rejected')))",
                 params![
-                    now,
+                    original_stamp,
                     intent,
                     attempt_id,
                     parent,
@@ -6156,8 +6191,18 @@ impl Application {
                     task,
                     intent_state
                 ],
+                |row| row.get::<_, bool>(0),
             )?;
-            if reserved != 1 {
+            if !eligible {
+                return Ok(ReworkPreparation::Deferred);
+            }
+            if intent_state == "reserved"
+                && transaction.execute(
+                    "UPDATE rework_intents SET state='materializing',updated_at=?1
+                 WHERE id=?2 AND state='reserved' AND updated_at=?3",
+                    params![now, intent, original_stamp],
+                )? != 1
+            {
                 return Ok(ReworkPreparation::Deferred);
             }
             let inserted = transaction.execute(
@@ -6177,6 +6222,9 @@ impl Application {
                     snapshot
                 ],
             )?;
+            if inserted == 1 && intent_state == "materializing" {
+                bail!("The existing rework workspace reservation is missing.");
+            }
             if !borrowed {
                 // A replay must prove its existing owner before reservation can insert one.
                 if inserted == 0 {
@@ -6196,20 +6244,97 @@ impl Application {
             }
             let owners = reservation(&transaction, "reserved")?;
             transaction.commit()?;
-            owners
+            (owners, inserted == 1)
         };
         // Preserve a partial recovery record without materializing or transferring its claim.
         if reserved_workspace.intent_state != "materializing" {
             bail!("The rework intent changed while reserving its workspace.")
         }
-        let fresh = !borrowed && !transferred && !destination.exists();
-        let materialized = if !fresh {
+        let previous = self
+            .pending_rework_adds
+            .lock()
+            .map_err(|_| anyhow!("Cannot confirm rework ownership."))?
+            .get(attempt_id)
+            .cloned();
+        let binding = crate::store::json_hash(&(
+            &intent,
+            attempt_id,
+            &task,
+            &identity,
+            &destination,
+            &snapshot,
+            reservation_stamp,
+            &reserved_workspace,
+        ))?;
+        // The reservation is durable. A failed folder inspection must reach
+        // the same recovery transaction as a failed worktree creation.
+        let destination_exists = if borrowed || transferred {
+            Ok(true)
+        } else {
+            destination.try_exists()
+        };
+        let fresh = matches!(destination_exists, Ok(false));
+        let resume = previous
+            .as_ref()
+            .is_some_and(|expected| *expected == binding);
+        let proven = if fresh && resume {
+            let reader = self.store.independent_reader()?;
+            let db = reader.lock()?;
+            let (repo, _) = crate::workspace::reservation::project(&db, &task)?;
+            repo.identity == identity
+                && crate::workspace::branch::unregistered(&repo, &destination).is_ok()
+        } else {
+            inserted && previous.is_none()
+        };
+        let materialized = if let Err(error) = destination_exists {
+            Err(error).context("Could not inspect the reserved rework folder")
+        } else if (fresh && !proven) || (!fresh && previous.is_some()) {
+            Err(anyhow!(
+                "The interrupted workspace has no matching pre-launch reservation. Check recovery."
+            ))
+        } else if !fresh {
             self.reviews.verify_rework_source(&intent, &destination)
         } else {
+            self.store.cleanup.running()?;
+            // Under the rework guard, consume this generation's proof only
+            // when the attempt is actually about to enter materialization.
+            if resume {
+                anyhow::ensure!(
+                    self.pending_rework_adds
+                        .lock()
+                        .map_err(|_| anyhow!("Cannot confirm rework ownership."))?
+                        .remove(attempt_id)
+                        .as_ref()
+                        == Some(&binding),
+                    "Rework reservation changed."
+                );
+            }
             self.reviews
                 .materialize_rework(&snapshot, &destination)
                 .and_then(|_| self.reviews.verify_rework_source(&intent, &destination))
         };
+        if fresh
+            && materialized
+                .as_ref()
+                .is_err_and(|e| e.is::<crate::workspace::BeforeAddBusy>())
+        {
+            // The lock refused the add before Git ran. Keep that evidence
+            // across a failed reader open or query. The continuation must
+            // still prove both the binding and absence of registration.
+            self.pending_rework_adds
+                .lock()
+                .map_err(|_| anyhow!("Cannot retain rework ownership."))?
+                .insert(attempt_id.to_owned(), binding);
+            let reader = self.store.independent_reader()?;
+            let db = reader.lock()?;
+            let (repo, _) = crate::workspace::reservation::project(&db, &task)?;
+            if repo.identity == identity
+                && crate::workspace::branch::unregistered(&repo, &destination).is_ok()
+                && reservation(&db, "reserved")? == reserved_workspace
+            {
+                return Ok(ReworkPreparation::Deferred);
+            }
+        }
         let materialized = materialized.and_then(|verified| {
             if verified && transferred {
                 let reader = self.store.independent_reader()?;
@@ -6271,6 +6396,10 @@ impl Application {
                 )?;
             }
             transaction.commit()?;
+            self.pending_rework_adds
+                .lock()
+                .map_err(|_| anyhow!("Cannot clear rework ownership."))?
+                .remove(attempt_id);
             bail!("rework workspace outcome requires recovery: {reason}")
         }
         let trip_policy = {
@@ -6291,7 +6420,7 @@ impl Application {
                 connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let binding = serde_json::json!({
                 "intent":intent, "parent":parent, "snapshot":snapshot, "task":task,
-                "claim":reserved_workspace.claim, "workspace":reserved_workspace.workspace, "reservation":now,
+                "claim":reserved_workspace.claim, "workspace":reserved_workspace.workspace, "reservation":reservation_stamp,
                 "parent_workspace":reserved_workspace.parent_workspace, "base":reserved_workspace.base,
                 "head":reserved_workspace.head, "manifest_hash":reserved_workspace.manifest_hash,
                 "repository":identity, "destination":destination

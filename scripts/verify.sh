@@ -34,18 +34,26 @@ fi
 python3 -B scripts/test_provider_compatibility.py
 cargo fmt --check
 cargo check --locked
-# Both lesson tests have a 100 ms Git budget. The macOS cleanup cases need exclusive
-# file use during review and deletion. Run these once without sibling tests.
+# Lesson lookup and delivery share a 100 ms deadline. The macOS cleanup
+# cases need exclusive file use during review and deletion.
 trip_lesson=trip_lesson_binds_only_the_reviewed_freeze_even_after_same_byte_repair
 single_lesson=single_agent_lesson_requires_the_accepted_authorized_rerun
+lesson_index=task_cli::tests::agy_explorer_first_index_includes_lesson_cursor
+lesson_page=task_cli::tests::lesson_page_survives_unrelated_writes_but_rejects_task_changes
+lesson_receipt=task_cli::tests::lesson_receipt_tracks_the_flushed_frame_and_leaves_failed_delivery_unknown
+delivered_lesson=single_agent_delivered_lesson_recalls_only_the_accepted_rerun
 discard=delivery::tests::cleanup_discard_and_merged_history_survive_restore
 open_file=service::reset_tests::workspace_cleanup_holds_an_open_file_at_review_and_unlink
 ended=cleanup_ended_copy_rechecks_extras_and_reconciles_restore
-cargo test --locked --lib --test contracts -- --exact --test-threads=1 \
-    "$trip_lesson" "$single_lesson" "$discard" "$open_file" "$ended"
-cargo test --locked -- --exact \
-    --skip "$trip_lesson" --skip "$single_lesson" \
+# Run the broad checks before the slow cleanup fixtures. Complete each test
+# binary in this group so one failure can expose related failures in the others.
+cargo test --locked --no-fail-fast -- --exact \
+    --skip "$lesson_index" --skip "$lesson_page" --skip "$lesson_receipt" \
+    --skip "$trip_lesson" --skip "$single_lesson" --skip "$delivered_lesson" \
     --skip "$discard" --skip "$open_file" --skip "$ended"
+cargo test --locked --lib --test contracts -- --exact --test-threads=1 \
+    "$lesson_index" "$lesson_page" "$lesson_receipt" \
+    "$trip_lesson" "$single_lesson" "$delivered_lesson" "$discard" "$open_file" "$ended"
 if [ "$(uname -s)" = Darwin ]; then
     cargo build --locked --release
     sh "$root/scripts/build-macos-menu.sh" compile

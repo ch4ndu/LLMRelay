@@ -13,6 +13,8 @@ internal enum class ConversationMode {
 internal enum class ConversationAvailability {
     @SerialName("ready") READY,
     @SerialName("busy") BUSY,
+    @SerialName("recovery") RECOVERY,
+    @SerialName("recoverable") RECOVERABLE,
     @SerialName("unavailable") UNAVAILABLE,
 }
 
@@ -28,6 +30,8 @@ internal sealed interface ConversationRequest {
         val mode: ConversationMode,
         val message: String,
         val consent: Boolean,
+        val profile: String,
+        val acknowledge: String? = null,
     ) : ConversationRequest
 }
 
@@ -42,14 +46,23 @@ internal class ConversationTurn(val message: String, val reply: String) {
 }
 
 @Serializable
+internal data class ConversationProfile(val model: String, val effort: String, val id: String) {
+    val supported get() = model == "claude-opus-5-6" && effort == "high" && id == "print-v1/$model/$effort"
+}
+
+@Serializable
 internal class ConversationData(
     val availability: ConversationAvailability,
     val epoch: String,
     val revision: Int,
     val turns: List<ConversationTurn>,
     val interrupted: Boolean,
+    val profile: ConversationProfile? = null,
+    val recovery: String? = null,
 ) {
     init {
+        require(availability != ConversationAvailability.RECOVERABLE || recovery != null)
+        require(recovery == null || Regex("[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}").matches(recovery))
         require(turns.size <= 6)
         require(revision == 2 * turns.size + (if (interrupted) 1 else 0))
         if (turns.isEmpty() && !interrupted) {
@@ -59,11 +72,13 @@ internal class ConversationData(
         }
     }
 
-    val canContinue get() = !interrupted && turns.size in 1..5
+    val canContinue get() = recovery == null && !interrupted && turns.size in 1..5
 
-    fun confirmed(mode: ConversationMode, message: String): ConversationRequest.Send? {
-        if (availability != ConversationAvailability.READY || !message.validConversationText()) return null
+    fun confirmed(mode: ConversationMode, message: String, acknowledged: String? = null): ConversationRequest.Send? {
+        if (profile?.supported != true || !message.validConversationText() || recovery != acknowledged) return null
+        val required = if (recovery == null) ConversationAvailability.READY else ConversationAvailability.RECOVERABLE
+        if (availability != required) return null
         if (mode == ConversationMode.CONTINUE && !canContinue) return null
-        return ConversationRequest.Send(epoch, revision, mode, message, consent = true)
+        return ConversationRequest.Send(epoch, revision, mode, message, true, profile.id, acknowledged)
     }
 }

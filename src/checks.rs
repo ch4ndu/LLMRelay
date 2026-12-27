@@ -12,11 +12,16 @@ use crate::{
 };
 use anyhow::{anyhow, bail, Context, Result};
 use chrono::Utc;
+use nix::{
+    dir::Dir,
+    fcntl::{AtFlags, OFlag},
+    sys::stat::{fstat, fstatat, FileStat, Mode},
+};
 use rusqlite::{params, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use sha2::Digest;
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{BTreeSet, HashMap, VecDeque},
     io::Read,
     os::{fd::AsRawFd, unix::process::CommandExt},
     path::{Path, PathBuf},
@@ -144,7 +149,523 @@ impl ScheduledCheckLimit {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static BEFORE_MARKER: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
+    pub(crate) static BEFORE_CHECK_RELOAD: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
+    pub(crate) static BEFORE_CHECK_RESERVE: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
+    static AFTER_MARKER: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
+    static SPAWN_ATTEMPTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static BACKGROUND_FINISHED: std::cell::Cell<Option<std::sync::mpsc::Sender<()>>> =
+        const { std::cell::Cell::new(None) };
+    static BEFORE_BACKGROUND_COMPLETION: std::cell::Cell<Option<std::sync::mpsc::Receiver<()>>> =
+        const { std::cell::Cell::new(None) };
+    static BEFORE_FINAL_FILES: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
+    pub(crate) static DURING_BRANCH: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
+    static DURING_SEALED_INSPECTION: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
+    pub(crate) static DURING_GRANT: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
+    static DURING_FAMILY: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
+}
+
+// Keep execution safety separate from the outcome. A later receipt can replace
+// a settled result, but can never settle an earlier uncertain launch.
+pub(crate) const FINISHED_CHECK: &str = "c.status='finished' AND c.launch_state='finished'
+    AND c.finished_at IS NOT NULL AND CASE WHEN json_valid(c.evidence_json) THEN
+        json_type(c.evidence_json)='object'
+        AND json_extract(c.evidence_json,'$.capture_write_error') IS NULL
+        AND coalesce(json_extract(c.evidence_json,'$.observed_stop.reaped'),1)=1
+        AND coalesce(json_extract(c.evidence_json,'$.observed_stop.members_quiet'),1)=1
+        AND coalesce(json_extract(c.evidence_json,'$.capture_incomplete'),0)=0
+        AND coalesce(json_extract(c.evidence_json,'$.descendants_remained_after_kill'),0)=0
+    ELSE 0 END";
+
+const ACTIVE_CHECK: &str = "c.status IN ('running','launch_reserved')
+    AND c.launch_state NOT IN ('delivery_unknown','cleanup_unknown','capture_failed','proven_nondelivery')
+    AND c.finished_at IS NULL";
+
+// Use after selecting the effective receipt. Filtering by this predicate
+// before ordering would let an older pass hide incomplete evidence.
+pub(crate) fn trip_pass_sql() -> String {
+    format!("({FINISHED_CHECK}) AND c.exit_code IS 0 AND c.freshness_state='current' AND c.inputs_hash IS NOT NULL")
+}
+
+// Append to a query scoped to one attempt, candidate, revision and check (alias c).
+pub(crate) fn effective_run_order() -> String {
+    format!(
+        "AND NOT (c.status='retry_superseded' AND ({proof}))
+             ORDER BY CASE WHEN ({ACTIVE_CHECK}) THEN 1
+                           WHEN ({FINISHED_CHECK}) OR (({TERMINAL_REFUSAL}) AND ({proof})) THEN 2
+                           ELSE 0 END, c.rowid DESC LIMIT 1",
+        proof = crate::recovery::CHECK_UNSPAWNED
+    )
+}
+
+pub(crate) fn next_trip_check(
+    db: &rusqlite::Connection,
+    attempt: &str,
+    candidate: &str,
+) -> Result<Option<String>> {
+    Ok(db
+        .query_row(
+            &format!(
+                "SELECT s.check_id FROM trip_selected_checks s JOIN attempts a ON a.id=s.attempt_id
+         WHERE a.id=?1 AND s.revision=a.selected_checks_revision AND s.required=1
+           AND NOT coalesce((SELECT ({})
+               FROM check_runs c WHERE c.attempt_id=a.id AND c.candidate_hash=?2
+                 AND c.selected_check_revision=s.revision AND c.check_id=s.check_id {}),0)
+         ORDER BY s.check_id LIMIT 1",
+                trip_pass_sql(),
+                effective_run_order()
+            ),
+            params![attempt, candidate],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
+pub(crate) fn restored_trip_pass(
+    db: &rusqlite::Connection,
+    attempt: &str,
+    candidate: &str,
+    check: &str,
+    run: &str,
+) -> Result<bool> {
+    Ok(db
+        .query_row(
+            &format!(
+                "SELECT c.id=?4 AND ({}) FROM check_runs c
+         JOIN attempts a ON a.id=c.attempt_id AND a.candidate_hash=c.candidate_hash
+         JOIN trip_selected_checks s ON s.attempt_id=a.id AND s.revision=a.selected_checks_revision
+           AND s.revision=c.selected_check_revision AND s.required=1 AND s.check_id=c.check_id
+         WHERE c.attempt_id=?1 AND c.candidate_hash=?2 AND c.check_id=?3 {}",
+                trip_pass_sql(),
+                effective_run_order()
+            ),
+            params![attempt, candidate, check, run],
+            |row| row.get(0),
+        )
+        .optional()?
+        .unwrap_or(false))
+}
+
+pub(crate) fn trip_blocker(
+    db: &rusqlite::Connection,
+    attempt: &str,
+    candidate: &str,
+    retrying_failure: Option<&str>,
+) -> Result<Option<(String, String, String)>> {
+    let mut statement = db.prepare(&format!(
+        "WITH runs AS (
+           SELECT c.id,coalesce(c.check_id,c.suite_name) AS name,c.rowid AS insertion,
+             c.selected_check_revision=a.selected_checks_revision AND EXISTS(
+                 SELECT 1 FROM trip_selected_checks s WHERE s.attempt_id=a.id
+                    AND s.revision=a.selected_checks_revision AND s.required=1
+                    AND s.check_id=c.check_id) AS current_revision,
+             row_number() OVER (PARTITION BY c.selected_check_revision,c.check_id ORDER BY c.rowid DESC) AS position,
+             CASE WHEN ({ACTIVE_CHECK}) THEN 'active'
+                  WHEN ({TERMINAL_REFUSAL}) AND ({proof}) THEN 'not_started'
+                  WHEN c.status='reconciled_interrupted' THEN 'interrupted'
+                  WHEN NOT ({FINISHED_CHECK}) THEN 'uncertain'
+                  WHEN ({passed}) THEN 'passed'
+                  WHEN c.exit_code IS 0 AND c.freshness_state='current' THEN 'incomplete'
+                  ELSE 'finished' END AS outcome
+           FROM check_runs c JOIN attempts a ON a.id=c.attempt_id
+           WHERE a.id=?1 AND c.candidate_hash=?2
+             AND NOT (c.status='retry_superseded' AND ({proof})))
+         SELECT name,outcome,id,coalesce(current_revision,0) FROM runs
+         WHERE outcome IN ('uncertain','active','interrupted') OR (current_revision AND position=1
+           AND (outcome IN ('not_started','incomplete') OR (outcome='finished' AND name IS NOT ?3)))
+         ORDER BY CASE outcome WHEN 'uncertain' THEN 0 WHEN 'interrupted' THEN 1 WHEN 'active' THEN 2
+                  WHEN 'finished' THEN 3 ELSE 4 END,insertion DESC",
+        proof = crate::recovery::CHECK_UNSPAWNED, passed = trip_pass_sql()))?;
+    let mut rows = statement.query(params![attempt, candidate, retrying_failure])?;
+    let mut interruption = None;
+    while let Some(row) = rows.next()? {
+        let entry: (String, String, String) = (row.get(0)?, row.get(1)?, row.get(2)?);
+        match entry.1.as_str() {
+            "interrupted" => {
+                if !verified_interruption(db, attempt, candidate, &entry.2)? {
+                    return Ok(Some((entry.0, "uncertain".into(), entry.2)));
+                }
+                // Match effective_run_order: another row cannot erase an
+                // interruption. Only a current selection needs a waiver.
+                if row.get::<_, bool>(3)? && interruption.is_none() {
+                    interruption = Some(entry);
+                }
+            }
+            "active" | "uncertain" => return Ok(Some(entry)),
+            _ => return Ok(interruption.or(Some(entry))),
+        }
+    }
+    Ok(interruption)
+}
+
+// The live verifier runs outside the writer. Bind its observation to the
+// original check and generation, including the exact recorded descendants.
+pub(crate) fn recovery_check_binding(
+    db: &rusqlite::Connection,
+    attempt: &str,
+    recovery: &str,
+) -> Result<Option<String>> {
+    let identity = db.query_row(
+        "SELECT json_array(r.id,c.attempt_id,c.id,c.check_id,c.selected_check_revision,c.candidate_hash,
+            c.inputs_hash,c.executable,c.arguments_json,c.cwd,c.check_suite_version,c.launch_state,
+            c.launch_boot_identity,c.recovery_root_pid,c.recovery_process_group_id,c.recovery_anchor_json,
+            json_extract(c.evidence_json,'$.capture_incomplete'),json_extract(c.evidence_json,'$.capture_settlement'),
+            json_extract(r.detail_json,'$.evidence.capture_incomplete'),
+            json_extract(r.detail_json,'$.evidence.capture_settlement'),
+            (SELECT json_group_array(json_array(p.pid,p.native_start_marker,p.process_group_id,p.parent_pid)
+                ORDER BY p.pid,p.native_start_marker) FROM check_processes p WHERE p.check_id=c.id))
+         FROM recovery_records r JOIN check_runs c ON c.id=json_extract(r.detail_json,'$.check_id')
+           AND c.attempt_id=r.attempt_id
+         WHERE r.attempt_id=?1 AND r.id=?2 AND r.session_id IS NULL AND c.check_id IS NOT NULL
+           AND NOT EXISTS(SELECT 1 FROM workflow_run_bindings b WHERE b.attempt_id=c.attempt_id
+             AND b.family='single_agent') AND NOT EXISTS(SELECT 1 FROM task_end_attempts WHERE attempt_id=c.attempt_id)",
+        params![attempt, recovery], |row| row.get::<_, String>(0),
+    ).optional()?;
+    identity.as_ref().map(crate::store::json_hash).transpose()
+}
+
+fn verified_interruption(
+    db: &rusqlite::Connection,
+    attempt: &str,
+    candidate: &str,
+    run: &str,
+) -> Result<bool> {
+    // Older confirmations replaced check evidence with the verification.
+    // The resolved recovery record still carries the original capture facts.
+    let saved = db.query_row(
+        "SELECT r.id,c.evidence_json,r.detail_json,c.launch_boot_identity,c.recovery_anchor_json,
+            (SELECT count(*) FROM check_processes WHERE check_id=c.id)
+         FROM check_runs c JOIN recovery_records r ON r.attempt_id=c.attempt_id
+           AND r.session_id IS NULL AND r.state='resolved_quiescent' AND r.resolved_at=c.finished_at
+           AND json_extract(r.detail_json,'$.check_id')=c.id AND json_extract(r.detail_json,'$.reconciled_id')=c.id
+         JOIN audit_events e ON e.actor_kind='human' AND e.event_code='human.command.applied'
+           AND e.entity_kind='attempt' AND e.entity_id=c.attempt_id AND e.created_at=r.resolved_at
+           AND json_extract(e.detail_json,'$.state') IN ('recovery_quiescence_confirmed','recovery_identity_confirmed_more_pending')
+         JOIN operation_receipts o ON o.operation_id=e.operation_id AND o.result_json=e.detail_json
+           AND o.created_at=e.created_at
+         WHERE c.id=?3 AND c.attempt_id=?1 AND c.candidate_hash=?2 AND c.status='reconciled_interrupted'
+           AND json_valid(c.evidence_json) AND NOT EXISTS(SELECT 1 FROM task_end_attempts WHERE attempt_id=c.attempt_id)
+           AND NOT EXISTS(SELECT 1 FROM recovery_records pending WHERE pending.attempt_id=c.attempt_id
+              AND pending.state='attention_required' AND json_extract(pending.detail_json,'$.check_id')=c.id)
+           AND (json_type(c.evidence_json,'$.confirmation') IS NULL OR
+             (json_extract(c.evidence_json,'$.confirmation.operation_id')=e.operation_id
+              AND json_extract(c.evidence_json,'$.confirmation.recovery_id')=r.id))",
+        params![attempt, candidate, run], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?, r.get::<_, Option<String>>(3)?, r.get::<_, Option<String>>(4)?,
+            r.get::<_, i64>(5)?)),
+    ).optional()?;
+    let Some((id, raw, record, boot, anchor, count)) = saved else {
+        return Ok(false);
+    };
+    let evidence: serde_json::Value = serde_json::from_str(&raw)?;
+    let record: serde_json::Value = serde_json::from_str(&record)?;
+    let verified = &evidence["verification"];
+    if verified["attempt_id"] != attempt
+        || record["verification"] != *verified
+        || record.get("check_confirmation") != evidence.get("confirmation")
+        || record["human_annotation"] != evidence["human_annotation"]
+        || evidence["human_annotation"]
+            .as_str()
+            .is_none_or(|note| note.trim().is_empty())
+    {
+        return Ok(false);
+    }
+    if let Some(binding) = evidence.get("confirmation") {
+        if binding["identity"].as_str().is_none()
+            || binding["identity"].as_str() != recovery_check_binding(db, attempt, &id)?.as_deref()
+        {
+            return Ok(false);
+        }
+    } else if !evidence.as_object().is_some_and(|fields| fields.len() == 2) {
+        // Only the original two-field confirmation may use the legacy proof.
+        return Ok(false);
+    }
+    let Some(checks) = verified["checks"].as_array() else {
+        return Ok(false);
+    };
+    let mut proofs = checks.iter().filter(|item| item["check_id"] == run);
+    let Some(check) = proofs.next() else {
+        return Ok(false);
+    };
+    let generation = &check["verification"];
+    if proofs.next().is_some()
+        || generation["recorded_identities"] != count
+        || check.get("capture_settlement").is_none()
+    {
+        return Ok(false);
+    }
+    let anchor = anchor
+        .as_deref()
+        .and_then(|s| serde_json::from_str::<crate::domain::ProcessGenerationAnchor>(s).ok());
+    let boot = boot.as_deref();
+    let absent = match generation["source"].as_str() {
+        Some("operating_system_boot_changed") => anchor
+            .as_ref()
+            .map(|a| a.boot_identity.as_str())
+            .or(boot)
+            .is_some_and(|prior| {
+                generation["recorded_boot"] == prior
+                    && crate::supervisor::boot_identity_proves_reboot(
+                        prior,
+                        generation["current_boot"].as_str().unwrap_or_default(),
+                    )
+            }),
+        Some(
+            "generation_anchor_and_group_absent"
+            | "generation_anchor_pid_reused_group_absent"
+            | "process_group_leader_generation_replaced",
+        ) => anchor.is_some_and(|a| {
+            a.process_group_id > 0
+                && a.pid == a.process_group_id as u32
+                && !a.native_start_marker.trim().is_empty()
+                && Some(a.boot_identity.as_str()) == boot
+                && generation["anchor_pid"] == a.pid
+                && generation["process_group_id"] == a.process_group_id
+        }),
+        _ => false,
+    };
+    if !absent {
+        return Ok(false);
+    }
+    let capture = &record["evidence"];
+    let incomplete = [capture, &evidence]
+        .iter()
+        .any(|value| value["capture_incomplete"] == true || value["capture_incomplete"] == 1);
+    let source = if evidence.get("confirmation").is_some() {
+        if capture.get("capture_settlement").is_some()
+            && capture["capture_settlement"] != evidence["capture_settlement"]
+        {
+            return Ok(false);
+        }
+        &evidence
+    } else {
+        capture
+    };
+    let Ok(settlement) =
+        crate::recovery::verify_capture_settlement(run, boot, source, incomplete, generation)
+    else {
+        return Ok(false);
+    };
+    Ok(settlement.as_ref().unwrap_or(&serde_json::Value::Null) == &check["capture_settlement"])
+}
+
+pub(crate) fn settled_check(
+    db: &rusqlite::Connection,
+    attempt: &str,
+    candidate: &str,
+    run: &str,
+) -> Result<bool> {
+    let settled: bool = db.query_row(
+        &format!(
+            "SELECT EXISTS(SELECT 1 FROM check_runs c WHERE c.attempt_id=?1 AND c.candidate_hash=?2
+         AND c.id=?3 AND (({FINISHED_CHECK}) OR (c.status!='launch_reserved' AND ({}))))",
+            crate::recovery::CHECK_UNSPAWNED
+        ),
+        params![attempt, candidate, run],
+        |r| r.get(0),
+    )?;
+    Ok(settled || verified_interruption(db, attempt, candidate, run)?)
+}
+
+pub(crate) fn project_interruption(
+    db: &rusqlite::Connection,
+    attempt: &str,
+    run: &mut serde_json::Value,
+) -> Result<()> {
+    if run["status"] == "reconciled_interrupted" {
+        let settled = verified_interruption(
+            db,
+            attempt,
+            run["candidate_hash"].as_str().unwrap_or_default(),
+            run["id"].as_str().unwrap_or_default(),
+        )?;
+        run["settled"] = settled.into();
+    }
+    Ok(())
+}
+
+pub(crate) fn trip_checks_passed(
+    db: &rusqlite::Connection,
+    attempt: &str,
+    candidate: &str,
+) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM trip_selected_checks s JOIN attempts a ON a.id=s.attempt_id
+         WHERE a.id=?1 AND s.revision=a.selected_checks_revision AND s.required=1)",
+        [attempt],
+        |r| r.get::<_, bool>(0),
+    )? && trip_blocker(db, attempt, candidate, None)?.is_none()
+        && next_trip_check(db, attempt, candidate)?.is_none())
+}
+
+pub(crate) fn retry_run(
+    db: &rusqlite::Connection,
+    attempt: &str,
+) -> Result<Option<(String, bool)>> {
+    let candidate: Option<String> = db
+        .query_row(
+            "SELECT candidate_hash FROM attempts WHERE id=?1 AND phase='checks'",
+            [attempt],
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten();
+    let Some(candidate) = candidate else {
+        return Ok(None);
+    };
+    let waived = crate::workflow::progression::waived(db, attempt, "checks", &candidate)?;
+    Ok(trip_blocker(db, attempt, &candidate, None)?
+        .map(|(_, state, id)| (id, !waived && state == "not_started")))
+}
+
+pub(crate) fn apply_retry(
+    tx: &rusqlite::Transaction<'_>,
+    attempt: &str,
+    expected: Option<&str>,
+) -> Result<()> {
+    match (retry_run(tx, attempt)?, expected) {
+        (Some((run, true)), Some(expected)) if run == expected => {
+            if tx.execute(
+                "UPDATE check_runs SET status='retry_superseded' WHERE id=?1
+                 AND status IN ('launch_failed','precondition_failed')",
+                [run],
+            )? != 1
+            {
+                bail!("Check changed before Retry")
+            }
+        }
+        (None, None) => {}
+        _ => bail!("Check evidence changed. Refresh before deciding how to continue."),
+    }
+    Ok(())
+}
+
+fn check_attempt_clear(db: &rusqlite::Connection, attempt: &str) -> Result<bool> {
+    if crate::workflow::end::blocks_attempt(db, attempt)? {
+        return Ok(false);
+    }
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM attempts a JOIN tasks t ON t.id=a.task_id
+         WHERE a.id=?1 AND t.archived_at IS NULL AND a.id=(
+             SELECT id FROM attempts WHERE task_id=t.id ORDER BY created_at DESC,rowid DESC LIMIT 1)
+           AND NOT EXISTS(SELECT 1 FROM controls WHERE attempt_id=a.id AND
+             (state IN ('requested','draining') OR (kind IN ('cancel','pause_now','manager_stop','manager_change')
+              AND state NOT IN ('rejected','finished','cancelled','superseded'))))
+           AND NOT EXISTS(SELECT 1 FROM workspace_cleanup WHERE task_id=t.id AND intent IS NOT NULL)
+           AND NOT EXISTS(SELECT 1 FROM recovery_records WHERE (attempt_id=a.id OR id='database-restore-hold')
+              AND state='attention_required'))",
+        [attempt], |r| r.get(0),
+    )?)
+}
+
+// Only an explicit desktop rerun may run alongside another selection's
+// permission question. Keep the question in place for its original owner.
+#[derive(Clone, Copy)]
+pub(crate) enum RerunWindow {
+    Running,
+    PeerApproval,
+}
+
+pub(crate) fn rerun_window(
+    db: &rusqlite::Connection,
+    attempt: &str,
+    candidate: &str,
+    check: &str,
+) -> Result<Option<RerunWindow>> {
+    if checks_held(db, attempt)?
+        || !check_attempt_clear(db, attempt)?
+        || !crate::workflow::unsettled_effects(db, attempt)?.is_empty()
+        || trip_blocker(db, attempt, candidate, None)?.is_some()
+    {
+        return Ok(None);
+    }
+    let state = db.query_row(
+        "SELECT a.status,t.attention FROM attempts a JOIN tasks t ON t.id=a.task_id
+         WHERE a.id=?1 AND a.phase='checks' AND a.candidate_hash=?2 AND t.lifecycle NOT IN ('cancelled','done')
+           AND NOT EXISTS(SELECT 1 FROM sessions x JOIN role_generations g ON g.id=x.role_generation_id
+               WHERE g.attempt_id=a.id AND g.role!='manager' AND x.status NOT IN ('exited','launch_failed'))
+           AND NOT EXISTS(SELECT 1 FROM check_runs c WHERE c.attempt_id=a.id
+               AND c.status IN ('launch_reserved','running','recovery_required','launch_ambiguous'))
+           AND (a.status='running' OR NOT EXISTS(SELECT 1 FROM recipe_schedule_fires f
+               WHERE f.task_id=t.id AND f.authorization_id IS NOT NULL))",
+        params![attempt, candidate], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+    ).optional()?;
+    let Some((status, attention)) = state else {
+        return Ok(None);
+    };
+    if status == "running" && attention == "none" {
+        return Ok(Some(RerunWindow::Running));
+    }
+    if status != "needs_input" || attention != "needs_input" {
+        return Ok(None);
+    }
+    let Some(peer) = next_trip_check(db, attempt, candidate)? else {
+        return Ok(None);
+    };
+    if peer == check || selected_authorized_on(db, attempt, &peer)? {
+        return Ok(None);
+    }
+    let exact: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM attempts a JOIN audit_events e ON e.entity_id=a.id
+         WHERE a.id=?1 AND e.created_at>=a.updated_at
+           AND e.rowid=(SELECT max(rowid) FROM audit_events WHERE entity_id=a.id
+               AND entity_kind='attempt' AND event_code='attempt.attention.changed')
+           AND json_extract(e.detail_json,'$.attention')='needs_input'
+           AND json_extract(e.detail_json,'$.reason')='check_needs_approval'
+           AND json_extract(e.detail_json,'$.candidate')=a.candidate_hash
+           AND json_extract(e.detail_json,'$.revision')=a.selected_checks_revision
+           AND json_extract(e.detail_json,'$.check_id')=?2
+           AND json_extract(e.detail_json,'$.check_run_id') IS NULL)",
+        params![attempt, peer],
+        |r| r.get(0),
+    )?;
+    Ok(exact.then_some(RerunWindow::PeerApproval))
+}
+
+// A desktop rerun leaves the peer's question open while it owns the
+// process. Only its recorded reservation can displace that exact question.
+pub(crate) fn rerun_for_approval(
+    db: &rusqlite::Connection,
+    attempt: &str,
+    hold: &str,
+    run: &str,
+) -> Result<bool> {
+    let proof = db.query_row(
+        "SELECT e.detail_json,o.request_hash FROM check_runs c JOIN attempts a ON a.id=c.attempt_id
+         JOIN audit_events e ON e.entity_id=c.check_id AND e.entity_kind='operation'
+           AND e.event_code='browser.launch.reserved' AND e.actor_kind='human'
+         JOIN operation_receipts o ON o.operation_id=e.operation_id
+           AND o.actor_key='human_control' AND o.operation_kind='check_run'
+         WHERE c.attempt_id=?1 AND c.id=?3 AND c.candidate_hash=a.candidate_hash
+           AND c.selected_check_revision=a.selected_checks_revision
+           AND json_extract(e.detail_json,'$.operation_kind')='check_run'
+           AND json_extract(e.detail_json,'$.authority.peer_approval_hold_id')=?2
+           AND json_extract(e.detail_json,'$.authority.check_run_id')=c.id
+           AND json_extract(e.detail_json,'$.authority.attempt_id')=a.id
+           AND json_extract(e.detail_json,'$.authority.check_id')=c.check_id
+           AND json_extract(e.detail_json,'$.authority.candidate_hash')=a.candidate_hash
+           AND json_extract(e.detail_json,'$.authority.selected_revision')=a.selected_checks_revision
+           AND json_extract(e.detail_json,'$.authority.inputs_hash')=c.inputs_hash
+           AND EXISTS(SELECT 1 FROM check_runs p WHERE p.attempt_id=a.id AND p.check_id=c.check_id
+               AND p.candidate_hash=a.candidate_hash AND p.selected_check_revision=a.selected_checks_revision
+               AND p.rowid<c.rowid AND p.id=json_extract(e.detail_json,'$.authority.prior_run_id'))",
+        params![attempt, hold, run], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+    ).optional()?;
+    let Some((detail, hash)) = proof else {
+        return Ok(false);
+    };
+    let detail: serde_json::Value = serde_json::from_str(&detail)?;
+    Ok(crate::store::json_hash(&serde_json::json!({
+        "input_hash":detail["input_hash"], "authority":detail["authority"],
+    }))? == hash)
+}
+
 struct SelectedCheckBinding {
+    observed: Option<CheckObservation>,
+    automatic: bool,
+    rerun: Option<RerunWindow>,
     schedule_limit: Option<ScheduledCheckLimit>,
     check_id: String,
     selected_revision: i64,
@@ -155,7 +676,7 @@ struct SelectedCheckBinding {
     scope_hash: String,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 enum SelectedCheckAuthority {
     Exact(String),
     TaskAccess {
@@ -172,6 +693,13 @@ enum SelectedCheckAuthority {
 }
 
 impl SelectedCheckBinding {
+    fn launch_status(&self) -> &'static str {
+        match self.rerun {
+            Some(RerunWindow::PeerApproval) => "needs_input",
+            _ => "running",
+        }
+    }
+
     /// Resolve the exact command again so a later denial, a replaced selection
     /// or a revoked task grant wins even during candidate verification.
     fn require_task_access(
@@ -208,17 +736,44 @@ fn task_check_stopped(connection: &rusqlite::Connection, attempt: &str, run: &st
     if crate::workflow::end::blocks_attempt(connection, attempt)? {
         return Ok(true);
     }
-    let grant: Option<String> = connection.query_row(
+    let Some(grant) = check_grant(connection, attempt, run)? else {
+        return Ok(false);
+    };
+    Ok(task_access::grant_id_in(connection, attempt)?.as_ref() != Some(&grant))
+}
+
+fn check_grant(
+    connection: &rusqlite::Connection,
+    attempt: &str,
+    run: &str,
+) -> Result<Option<String>> {
+    Ok(connection.query_row(
         "SELECT json_extract(evidence_json,'$.task_access_grant_id') FROM check_runs
          WHERE id=?1 AND attempt_id=?2 AND json_type(evidence_json,'$.task_access_grant_id') IS NOT NULL",
         params![run,attempt], |row| row.get(0),
-    ).optional()?;
-    let Some(grant) = grant else { return Ok(false) };
-    Ok(task_access::grant_id_in(connection, attempt)?.as_ref() != Some(&grant))
+    ).optional()?)
 }
 
 const TASK_CHECK_STOP: &str =
     "Full access paused, ended or changed. Review the task before running this check again.";
+
+// Only the caller still holding the spawn gate can use this marker. Its
+// initial capture flag must still be set and no birth may have been recorded.
+const OWNED_SPAWN_MARKER: &str = "
+    c.status='launch_reserved' AND c.launch_state='spawning'
+    AND c.freshness_state IN ('reserved','unknown')
+    AND c.recovery_root_pid IS NULL AND c.recovery_process_group_id IS NULL
+    AND c.recovery_anchor_json IS NULL AND c.exit_code IS NULL AND c.finished_at IS NULL
+    AND c.elapsed_millis IS NULL AND c.launch_error IS NULL
+    AND c.launch_boot_identity IS NOT NULL
+    AND (c.check_id IS NULL OR json_extract(c.evidence_json,'$.ownership')='reserved')
+    AND json_type(c.evidence_json,'$.capture_incomplete')='true'
+    AND NOT EXISTS(SELECT 1 FROM json_each(c.evidence_json)
+      WHERE key NOT IN ('suite','ownership','check_authorization_id','task_access_grant_id','capture_incomplete')
+         OR (key!='capture_incomplete' AND type!='text')
+         OR (key='ownership' AND value!='reserved') OR (key='suite' AND value!=c.suite_name))
+    AND NOT EXISTS(SELECT 1 FROM json_each(c.evidence_json) GROUP BY key HAVING count(*)>1)
+    AND NOT EXISTS(SELECT 1 FROM check_processes p WHERE p.check_id=c.id)";
 
 pub(crate) struct SelectedCommand<'a> {
     pub(crate) workspace: &'a str,
@@ -320,6 +875,7 @@ pub(crate) fn selected_check_spec(command: &SelectedCommand<'_>) -> Result<(Chec
 /// Authorization, reservation and acceptance all derive the hashes here, so a
 /// changed command, configuration or candidate never matches an earlier
 /// decision.
+#[derive(PartialEq)]
 pub(crate) struct SingleAgentCheckIdentity {
     pub workspace: String,
     pub candidate_hash: String,
@@ -407,11 +963,319 @@ pub(crate) fn single_agent_check_identity(
     }))
 }
 
+fn selected_identity(
+    db: &rusqlite::Connection,
+    attempt: &str,
+    check_id: &str,
+    trip: bool,
+) -> Result<Option<SingleAgentCheckIdentity>> {
+    let current = if !trip {
+        single_agent_check_identity(db, attempt, check_id)?
+    } else {
+        db.query_row(
+            "SELECT w.path,a.candidate_hash,a.selected_checks_revision,c.command_kind,c.executable,
+                    c.arguments_json,c.shell_command,c.cwd,c.timeout_seconds,c.acceptance_rows_json,c.relevant_inputs_json
+             FROM attempts a JOIN workspaces w ON w.attempt_id=a.id AND w.state='ready'
+             JOIN trip_selected_checks s ON s.attempt_id=a.id AND s.revision=a.selected_checks_revision AND s.required=1
+             JOIN trip_verification_checks c ON c.id=s.check_id AND c.enabled=1
+             WHERE a.id=?1 AND a.phase='checks' AND s.check_id=?2",
+            params![attempt,check_id], |r| Ok(SingleAgentCheckIdentity {
+                workspace:r.get(0)?, candidate_hash:r.get(1)?, selected_revision:r.get(2)?,
+                command_kind:r.get(3)?, executable:r.get(4)?, arguments:r.get(5)?, shell:r.get(6)?,
+                cwd:r.get(7)?, timeout_seconds:r.get(8)?, acceptance:r.get(9)?, relevant_inputs:r.get(10)?,
+                command_hash:String::new(), scope_hash:String::new(),
+            })).optional()?
+    };
+    let Some(mut row) = current else {
+        return Ok(None);
+    };
+    if row.command_hash.is_empty() {
+        row.command_hash = crate::store::json_hash(&serde_json::json!({
+            "kind":row.command_kind,"executable":row.executable,"arguments":row.arguments,
+            "shell":row.shell,"cwd":row.cwd
+        }))?;
+        row.scope_hash = crate::store::json_hash(&serde_json::json!({
+            "attempt_id":attempt,"candidate_hash":row.candidate_hash,"check_id":check_id,
+            "selected_revision":row.selected_revision,"cwd":row.cwd
+        }))?;
+    }
+    Ok(Some(row))
+}
+
+impl SingleAgentCheckIdentity {
+    fn configured_executable(&self) -> Result<&Path> {
+        let path = match self.command_kind.as_str() {
+            "exact_shell" => "/bin/sh",
+            _ => self
+                .executable
+                .as_deref()
+                .context("Missing configured executable")?,
+        };
+        Ok(Path::new(path))
+    }
+
+    fn executable_ready(&self) -> Result<()> {
+        executable_ready(self.configured_executable()?)
+    }
+
+    fn spec(&self) -> Result<(CheckSpec, String)> {
+        selected_check_spec(&SelectedCommand {
+            workspace: &self.workspace,
+            kind: &self.command_kind,
+            executable: self.executable.clone(),
+            arguments: self.arguments.as_deref(),
+            shell: self.shell.clone(),
+            cwd: &self.cwd,
+            timeout_seconds: self.timeout_seconds,
+            revision: self.selected_revision,
+            relevant_inputs: &self.relevant_inputs,
+        })
+    }
+}
+
+impl SelectedCheckBinding {
+    fn marker_identity(
+        &self,
+        db: &rusqlite::Connection,
+        attempt: &str,
+    ) -> Result<SingleAgentCheckIdentity> {
+        let trip = !matches!(
+            self.authority,
+            SelectedCheckAuthority::SingleAgent(_)
+                | SelectedCheckAuthority::TaskAccess {
+                    single_agent: true,
+                    ..
+                }
+        );
+        let row = selected_identity(db, attempt, &self.check_id, trip)?
+            .context("selected check changed before launch")?;
+        if row.command_hash != self.exact_command_hash
+            || row.scope_hash != self.scope_hash
+            || row.selected_revision != self.selected_revision
+            || row.acceptance != self.acceptance_coverage
+        {
+            bail!("selected command, candidate or scope changed before launch")
+        }
+        Ok(row)
+    }
+
+    fn require_marker_authority(
+        &self,
+        db: &rusqlite::Connection,
+        attempt: &str,
+        inspection: &CheckInspection,
+    ) -> Result<()> {
+        let valid = match &self.authority {
+            SelectedCheckAuthority::SingleAgent(id) | SelectedCheckAuthority::Exact(id) => {
+                let (table, decision, reusable) =
+                    if matches!(self.authority, SelectedCheckAuthority::Exact(_)) {
+                        ("trip_check_authorizations", "approved", "reusable")
+                    } else {
+                        ("workflow_check_authorizations", "authorized", "run")
+                    };
+                db.query_row(&format!("SELECT id=?6 AND decision=?7 AND
+                    (lifetime=?8 OR (lifetime='once' AND consumed_at IS NOT NULL)) FROM {table}
+                    WHERE attempt_id=?1 AND check_id=?2 AND selected_revision=?3 AND exact_command_hash=?4
+                      AND scope_hash=?5 ORDER BY rowid DESC LIMIT 1"),
+                    params![attempt,self.check_id,self.selected_revision,self.exact_command_hash,
+                            self.scope_hash,id,decision,reusable], |r|r.get::<_,bool>(0)).optional()?.unwrap_or(false)
+            }
+            SelectedCheckAuthority::Family { id, revision, .. } => {
+                inspection.matches_rule(db, attempt, id, *revision)?
+            }
+            SelectedCheckAuthority::TaskAccess { grant_id, .. } => {
+                inspection.grant.as_ref() == Some(grant_id)
+            }
+        };
+        if !valid {
+            bail!("check authority changed after reservation")
+        }
+        Ok(())
+    }
+}
+
 pub(crate) enum SingleAgentCheckAuthorization {
     Authorized(String),
     TaskAccess(String),
     Denied,
     Missing,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("Could not launch the selected check")]
+pub(crate) struct CheckLaunchError(pub String);
+
+pub(crate) struct SingleAgentCheckRun {
+    pub id: String,
+    pub status: String,
+    pub passed: Option<bool>,
+}
+
+impl SingleAgentCheckRun {
+    pub fn uncertain(&self) -> bool {
+        matches!(
+            self.status.as_str(),
+            "launch_ambiguous" | "recovery_required"
+        )
+    }
+
+    pub fn pending(&self) -> bool {
+        matches!(self.status.as_str(), "launch_reserved" | "running")
+    }
+}
+// End and superseded retries can prove quiescence but grant no new authority.
+pub(crate) const TERMINAL_REFUSAL: &str = "
+    c.status IN ('precondition_failed','launch_failed')
+    AND c.launch_state='proven_nondelivery' AND c.finished_at IS NOT NULL
+    AND NOT EXISTS(SELECT 1 FROM task_end_attempts e WHERE e.attempt_id=c.attempt_id)";
+// Reservations and decisions are inserted serially. Use insertion order
+// within each table, since the wall clock can move backwards between writes.
+pub(crate) fn single_agent_check_run(
+    db: &rusqlite::Connection,
+    attempt: &str,
+    check: &str,
+    identity: &SingleAgentCheckIdentity,
+) -> Result<Option<SingleAgentCheckRun>> {
+    Ok(db
+        .query_row(
+            &format!(
+                "SELECT c.id,c.status,c.exit_code,c.freshness_state,c.selected_check_revision,
+                    ({TERMINAL_REFUSAL}) AND ({}),
+                    ({FINISHED_CHECK}),c.inputs_hash IS NOT NULL
+             FROM check_runs c WHERE c.attempt_id=?1 AND c.candidate_hash=?2 AND c.check_id=?3
+             ORDER BY c.rowid DESC LIMIT 1",
+                crate::recovery::CHECK_UNSPAWNED
+            ),
+            params![attempt, identity.candidate_hash, check],
+            |r| {
+                let raw: String = r.get(1)?;
+                let (status, passed) = match raw.as_str() {
+                    "launch_reserved" | "running" | "launch_ambiguous" => (raw, None),
+                    "finished" if r.get::<_, bool>(6)? => {
+                        // A new selection needs its own result. Never look past
+                        // this run for an older pass or refusal.
+                        if r.get::<_, Option<i64>>(4)? != Some(identity.selected_revision) {
+                            return Ok(None);
+                        }
+                        let passed = r.get::<_, Option<i64>>(2)? == Some(0)
+                            && r.get::<_, String>(3)? == "current";
+                        // The process settled, but completion needs a receipt
+                        // for the inputs even when the selected list was empty.
+                        if passed && !r.get::<_, bool>(7)? {
+                            ("unavailable".into(), None)
+                        } else {
+                            (raw, Some(passed))
+                        }
+                    }
+                    _ if r.get::<_, bool>(5)? => ("not_started".into(), None),
+                    _ => ("recovery_required".into(), None),
+                };
+                Ok(Some(SingleAgentCheckRun {
+                    id: r.get(0)?,
+                    status,
+                    passed,
+                }))
+            },
+        )
+        .optional()?
+        .flatten())
+}
+
+// Bind a retry sheet to the refusal or failed run the person reviewed and
+// the latest decision for it. Keep the original command and candidate scope
+// on the stored authorization and acceptance receipt.
+pub(crate) fn single_agent_decision_scope(
+    db: &rusqlite::Connection,
+    attempt: &str,
+    check: &str,
+    identity: &SingleAgentCheckIdentity,
+    latest: Option<&SingleAgentCheckRun>,
+) -> Result<String> {
+    if let Some(run) = latest.filter(|run| run.status == "not_started" || run.passed == Some(false))
+    {
+        let decision = latest_check_decision(db, attempt, check, identity)?.map(|row| row.id);
+        return crate::store::json_hash(&(&run.status, &identity.scope_hash, &run.id, decision));
+    }
+    Ok(identity.scope_hash.clone())
+}
+
+pub(crate) struct CheckDecision {
+    pub id: String,
+    decision: String,
+    lifetime: String,
+    consumed: bool,
+}
+
+pub(crate) fn latest_check_decision(
+    db: &rusqlite::Connection,
+    attempt: &str,
+    check: &str,
+    identity: &SingleAgentCheckIdentity,
+) -> Result<Option<CheckDecision>> {
+    Ok(db
+        .query_row(
+            "SELECT id,decision,lifetime,consumed_at IS NOT NULL FROM workflow_check_authorizations
+         WHERE attempt_id=?1 AND check_id=?2 AND selected_revision=?3
+           AND exact_command_hash=?4 AND scope_hash=?5
+         ORDER BY rowid DESC LIMIT 1",
+            params![
+                attempt,
+                check,
+                identity.selected_revision,
+                identity.command_hash,
+                identity.scope_hash
+            ],
+            |row| {
+                Ok(CheckDecision {
+                    id: row.get(0)?,
+                    decision: row.get(1)?,
+                    lifetime: row.get(2)?,
+                    consumed: row.get(3)?,
+                })
+            },
+        )
+        .optional()?)
+}
+
+pub(crate) fn single_agent_check_clear(
+    db: &rusqlite::Connection,
+    attempt: &str,
+    own_run: Option<&str>,
+) -> Result<bool> {
+    if crate::workflow::end::blocks_attempt(db, attempt)? {
+        return Ok(false);
+    }
+    Ok(db.query_row(&format!(
+        "SELECT EXISTS(SELECT 1 FROM attempts a JOIN tasks t ON t.id=a.task_id
+           JOIN workflow_result_bindings b ON b.attempt_id=a.id AND b.candidate_hash=a.candidate_hash
+           JOIN snapshots s ON s.id=b.snapshot_id AND s.attempt_id=a.id AND s.complete=1
+             AND s.manifest_hash=b.candidate_hash AND s.kind='candidate'
+           WHERE a.id=?1 AND a.phase='awaiting_checks' AND b.state='awaiting_checks'
+             AND t.archived_at IS NULL AND t.lifecycle IN ('in_progress','awaiting_review')
+             AND ((a.status='running' AND t.attention='none')
+               OR (a.status='needs_input' AND t.attention='needs_input'))
+             AND a.id=(SELECT id FROM attempts WHERE task_id=t.id ORDER BY created_at DESC,rowid DESC LIMIT 1)
+             AND NOT EXISTS(SELECT 1 FROM controls WHERE attempt_id=a.id AND
+                (state IN ('requested','draining') OR (kind IN ('cancel','pause_now','manager_stop','manager_change')
+                 AND state NOT IN ('rejected','finished','cancelled','superseded'))))
+             AND NOT EXISTS(SELECT 1 FROM recovery_records WHERE attempt_id=a.id AND state='attention_required')
+             AND NOT EXISTS(SELECT 1 FROM check_runs c WHERE c.attempt_id=a.id AND c.id IS NOT ?2 AND (
+               c.status IN ('launch_reserved','running','launch_ambiguous','recovery_required',
+                       'reconciled_interrupted','reconciled_cancelled')
+               OR c.launch_state IN ('spawning','capture_failed','cleanup_unknown')
+               OR (c.status='finished' AND NOT ({FINISHED_CHECK}))
+               OR (c.status='finished' AND c.exit_code=0 AND c.freshness_state='current'
+                 AND c.inputs_hash IS NULL AND c.candidate_hash=b.candidate_hash
+                 AND c.selected_check_revision=b.selected_check_revision
+                 AND EXISTS(SELECT 1 FROM workflow_check_selections sel WHERE sel.attempt_id=a.id
+                   AND sel.revision=b.selected_check_revision AND sel.check_id=c.check_id)
+                 AND NOT EXISTS(SELECT 1 FROM check_runs newer WHERE newer.attempt_id=a.id
+                   AND newer.candidate_hash=b.candidate_hash AND newer.check_id=c.check_id
+                   AND newer.rowid>c.rowid))
+               OR COALESCE(json_extract(c.evidence_json,'$.capture_incomplete'),0)!=0
+               OR (c.status IN ('precondition_failed','launch_failed') AND NOT (({TERMINAL_REFUSAL}) AND ({}))))))",
+        crate::recovery::CHECK_UNSPAWNED
+    ), params![attempt, own_run], |r| r.get(0))?)
 }
 
 pub(crate) fn require_local_check(
@@ -442,36 +1306,79 @@ pub(crate) fn single_agent_check_authorization(
     check_id: &str,
     identity: &SingleAgentCheckIdentity,
 ) -> Result<SingleAgentCheckAuthorization> {
+    single_agent_authorization(connection, attempt, check_id, identity, true)
+}
+
+// The writer only validates an exact human decision. Grant inspection follows
+// the live repository and must stay on the independent preparation reader.
+fn single_agent_authorization(
+    connection: &rusqlite::Connection,
+    attempt: &str,
+    check_id: &str,
+    identity: &SingleAgentCheckIdentity,
+    inspect_grant: bool,
+) -> Result<SingleAgentCheckAuthorization> {
     if identity.require_local().is_err() {
         return Ok(SingleAgentCheckAuthorization::Denied);
     }
-    let latest: Option<(String, String, String, Option<String>)> = connection
-        .query_row(
-            "SELECT id,decision,lifetime,consumed_at FROM workflow_check_authorizations
-             WHERE attempt_id=?1 AND check_id=?2 AND selected_revision=?3
-               AND exact_command_hash=?4 AND scope_hash=?5
-             ORDER BY created_at DESC,rowid DESC LIMIT 1",
-            params![
-                attempt,
-                check_id,
-                identity.selected_revision,
-                identity.command_hash,
-                identity.scope_hash
-            ],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-        )
-        .optional()?;
-    Ok(match latest {
-        Some((_, decision, _, _)) if decision == "denied" => SingleAgentCheckAuthorization::Denied,
-        Some((id, _, lifetime, consumed)) if lifetime == "run" || consumed.is_none() => {
-            SingleAgentCheckAuthorization::Authorized(id)
+    let run = single_agent_check_run(connection, attempt, check_id, identity)?;
+    if run
+        .as_ref()
+        .is_some_and(|run| run.uncertain() || run.status == "unavailable")
+    {
+        return Ok(SingleAgentCheckAuthorization::Missing);
+    }
+    let latest = latest_check_decision(connection, attempt, check_id, identity)?;
+    let Some(grant) = latest else {
+        // Full access is never a substitute for a decision about a retry.
+        if !inspect_grant
+            || run
+                .as_ref()
+                .is_some_and(|run| run.status == "not_started" || run.passed == Some(false))
+        {
+            return Ok(SingleAgentCheckAuthorization::Missing);
         }
-        Some(_) => SingleAgentCheckAuthorization::Missing,
-        None => task_access::grant_id_in(connection, attempt)?.map_or(
+        return Ok(task_access::grant_id_in(connection, attempt)?.map_or(
             SingleAgentCheckAuthorization::Missing,
             SingleAgentCheckAuthorization::TaskAccess,
-        ),
-    })
+        ));
+    };
+    if grant.decision == "denied" {
+        return Ok(SingleAgentCheckAuthorization::Denied);
+    }
+    let refused = run.as_ref().is_some_and(|run| run.status == "not_started");
+    let usable = match grant.lifetime.as_str() {
+        "once" => !grant.consumed,
+        "run" => !refused,
+        _ => false,
+    };
+    if grant.decision != "authorized" || !usable {
+        return Ok(SingleAgentCheckAuthorization::Missing);
+    }
+    // The decision and its human audit commit together. A clock comparison
+    // cannot establish which refusal or failure the person reviewed.
+    if let Some(run) = run.filter(|run| refused || run.passed == Some(false)) {
+        let field = if refused {
+            "$.detail.refused_run_id"
+        } else {
+            "$.detail.failed_run_id"
+        };
+        let reviewed: bool = connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM audit_events
+             WHERE entity_kind='check_authorization' AND entity_id=?1
+               AND actor_kind='human' AND event_code='workflow.command.applied'
+               AND json_extract(detail_json,'$.state')='authorized'
+               AND json_extract(detail_json,'$.detail.attempt_id')=?2
+               AND json_extract(detail_json,'$.detail.check_id')=?3
+               AND json_extract(detail_json,?4)=?5)",
+            params![grant.id, attempt, check_id, field, run.id],
+            |row| row.get(0),
+        )?;
+        if !reviewed {
+            return Ok(SingleAgentCheckAuthorization::Missing);
+        }
+    }
+    Ok(SingleAgentCheckAuthorization::Authorized(grant.id))
 }
 
 #[derive(Clone)]
@@ -517,12 +1424,87 @@ enum BrowserCheckRun {
 
 #[derive(Clone, Copy)]
 struct CheckLaunchReceipt<'a> {
+    rerun: Option<(&'a str, i64)>,
     launch: BrowserLaunchReceipt<'a>,
     attempt_id: &'a str,
     expected_candidate_hash: Option<&'a str>,
 }
 
 impl CheckLaunchReceipt<'_> {
+    fn record_refusal(self, store: &Store, candidate: &str, run: &str) -> Result<bool> {
+        let receipt = self.launch;
+        let mut connection = store.lock()?;
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let Some(pending) = browser_launch_receipt_in(
+            &tx,
+            receipt.operation_id,
+            receipt.operation_kind,
+            receipt.input_hash,
+        )?
+        else {
+            return Ok(false);
+        };
+        if pending["state"] != "reserved"
+            || pending["entity_id"] != receipt.entity_id
+            || pending["input_hash"] != receipt.input_hash
+        {
+            return Ok(false);
+        }
+        // Only the caller that observed the refusal can settle the exact
+        // launch. A reserved receipt found during replay proves nothing.
+        let proof = tx.query_row(
+            &format!("SELECT c.launch_error,e.detail_json,o.request_hash
+             FROM check_runs c JOIN audit_events e ON e.operation_id=?1
+             JOIN operation_receipts o ON o.operation_id=e.operation_id
+              AND o.actor_key='human_control' AND o.operation_kind='check_run'
+             WHERE c.id=?2 AND c.attempt_id=?3 AND c.check_id=?4 AND c.candidate_hash=?5
+               AND e.event_code='browser.launch.reserved' AND e.entity_id=c.check_id
+               AND json_extract(e.detail_json,'$.operation_kind')='check_run'
+               AND json_extract(e.detail_json,'$.input_hash')=?6
+               AND json_extract(e.detail_json,'$.authority.check_run_id')=c.id
+               AND json_extract(e.detail_json,'$.authority.attempt_id')=c.attempt_id
+               AND json_extract(e.detail_json,'$.authority.check_id')=c.check_id
+               AND json_extract(e.detail_json,'$.authority.candidate_hash')=c.candidate_hash
+               AND json_extract(e.detail_json,'$.authority.selected_revision')=c.selected_check_revision
+               AND json_extract(e.detail_json,'$.authority.inputs_hash')=c.inputs_hash
+               AND c.launch_error=json_extract(c.evidence_json,'$.error')
+               AND ({TERMINAL_REFUSAL}) AND ({})", crate::recovery::CHECK_UNSPAWNED),
+            params![receipt.operation_id, run, self.attempt_id, receipt.entity_id, candidate, receipt.input_hash],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)),
+        ).optional()?;
+        let Some((reason, detail, hash)) = proof else {
+            return Ok(false);
+        };
+        let detail: serde_json::Value = serde_json::from_str(&detail)?;
+        if crate::store::json_hash(&serde_json::json!({
+            "input_hash":receipt.input_hash, "authority":detail["authority"],
+        }))? != hash
+        {
+            return Ok(false);
+        }
+        if let Some((prior, revision)) = self.rerun {
+            if detail["authority"]["prior_run_id"] != prior
+                || detail["authority"]["selected_revision"] != revision
+                || prior == run
+            {
+                return Ok(false);
+            }
+        }
+        let result = serde_json::json!({
+            "state":"rejected", "operation_id":receipt.operation_id, "reason":reason,
+            "attempt_id":self.attempt_id, "candidate_hash":candidate, "check_id":run,
+            "selected_check_id":receipt.entity_id, "proven_nondelivery":true,
+            "prior_run_id":self.rerun.map(|r| r.0), "selected_revision":self.rerun.map(|r| r.1),
+        });
+        let saved = tx.execute(
+            "UPDATE operation_receipts SET result_json=?1 WHERE operation_id=?2
+             AND actor_key='human_control' AND operation_kind='check_run' AND request_hash=?3",
+            params![result.to_string(), receipt.operation_id, hash],
+        )?;
+        tx.commit()?;
+        Ok(saved == 1)
+    }
+
     fn finalize_started(
         self,
         store: &Store,
@@ -561,7 +1543,9 @@ impl CheckLaunchReceipt<'_> {
                AND json_extract(detail_json,'$.authority.check_run_id')=?3
                AND json_extract(detail_json,'$.authority.check_id')=?4
                AND json_extract(detail_json,'$.authority.attempt_id')=?5
-               AND json_extract(detail_json,'$.authority.candidate_hash')=?6)",
+               AND json_extract(detail_json,'$.authority.candidate_hash')=?6
+               AND (?7 IS NULL OR (json_extract(detail_json,'$.authority.prior_run_id')=?7
+                 AND json_extract(detail_json,'$.authority.selected_revision')=?8 AND ?7!=?3)))",
             params![
                 receipt.operation_id,
                 receipt.input_hash,
@@ -569,6 +1553,8 @@ impl CheckLaunchReceipt<'_> {
                 receipt.entity_id,
                 self.attempt_id,
                 candidate,
+                self.rerun.map(|r| r.0),
+                self.rerun.map(|r| r.1),
             ],
             |row| row.get(0),
         )?;
@@ -586,6 +1572,17 @@ impl CheckLaunchReceipt<'_> {
         }
         result["operation_id"] = receipt.operation_id.into();
         result["selected_check_id"] = receipt.entity_id.into();
+        if let Some((prior, revision)) = self.rerun {
+            if result.get("prior_run_id").is_some_and(|id| id != prior)
+                || result
+                    .get("selected_revision")
+                    .is_some_and(|rev| rev != revision)
+            {
+                bail!("The check result does not match the reviewed run")
+            }
+            result["prior_run_id"] = prior.into();
+            result["selected_revision"] = revision.into();
+        }
         Ok(result)
     }
 
@@ -604,11 +1601,1401 @@ impl CheckLaunchReceipt<'_> {
     }
 }
 
+// Bind the expensive content read to the names the child will use. Recheck
+// the metadata of each distinct component at the marker and again at handoff.
+// This catches both replacement and in-place edits during lock acquisition
+// without hashing files or running Git under the writer.
+#[derive(Clone, PartialEq)]
+struct CheckPath {
+    device: u64,
+    inode: u64,
+    mode: u32,
+    owner: u32,
+    links: u64,
+    length: u64,
+    modified: (i64, i64),
+    changed: (i64, i64),
+}
+
+impl CheckPath {
+    fn read(path: &Path, directory: bool) -> Result<Self> {
+        let m = std::fs::symlink_metadata(path)
+            .context("Cannot confirm the selected check input or working directory")?;
+        if (directory && !m.is_dir()) || (!directory && !m.is_file()) {
+            bail!("Check input or working directory changed before launch")
+        }
+        Ok(Self::stamp(&m))
+    }
+
+    fn stamp(m: &std::fs::Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt;
+        Self {
+            device: m.dev(),
+            inode: m.ino(),
+            mode: m.mode(),
+            owner: m.uid(),
+            links: m.nlink(),
+            length: m.len(),
+            modified: (m.mtime(), m.mtime_nsec()),
+            changed: (m.ctime(), m.ctime_nsec()),
+        }
+    }
+
+    fn from_stat(m: FileStat) -> Self {
+        Self {
+            device: m.st_dev as u64,
+            inode: m.st_ino,
+            mode: u32::from(m.st_mode),
+            owner: m.st_uid,
+            links: u64::from(m.st_nlink),
+            length: m.st_size as u64,
+            modified: (m.st_mtime, m.st_mtime_nsec),
+            changed: (m.st_ctime, m.st_ctime_nsec),
+        }
+    }
+
+    fn at(parent: &Dir, name: &std::ffi::OsStr) -> Result<Option<Self>> {
+        match fstatat(Some(parent.as_raw_fd()), name, AtFlags::AT_SYMLINK_NOFOLLOW) {
+            Ok(stat) => Ok(Some(Self::from_stat(stat))),
+            Err(nix::errno::Errno::ENOENT) => Ok(None),
+            Err(error) => Err(error).context("Cannot inspect the candidate directory"),
+        }
+    }
+}
+
+const CHECK_DIRECTORY: OFlag = OFlag::O_RDONLY
+    .union(OFlag::O_DIRECTORY)
+    .union(OFlag::O_NOFOLLOW)
+    .union(OFlag::O_CLOEXEC)
+    .union(OFlag::O_NONBLOCK);
+
+fn candidate_directory(path: &Path) -> Result<Dir> {
+    let mut dir = Dir::open("/", CHECK_DIRECTORY, Mode::empty())?;
+    #[cfg(target_os = "macos")]
+    if path.starts_with("/var") || path.starts_with("/tmp") || path.starts_with("/etc") {
+        dir = Dir::openat(
+            Some(dir.as_raw_fd()),
+            "private",
+            CHECK_DIRECTORY,
+            Mode::empty(),
+        )?;
+    }
+    for part in path.strip_prefix("/")?.components() {
+        let std::path::Component::Normal(name) = part else {
+            bail!("Invalid candidate directory")
+        };
+        dir = Dir::openat(Some(dir.as_raw_fd()), name, CHECK_DIRECTORY, Mode::empty())?;
+    }
+    Ok(dir)
+}
+
+// Git reads the last core.excludesFile, or the XDG ignore file if unset.
+// Ask the same Git as snapshot_paths to expand paths and follow includes.
+// Keep only file names, never arbitrary configuration values or ignore text.
+fn git_ignore_sources(root: &Path) -> Result<BTreeSet<PathBuf>> {
+    let home = std::env::var_os("HOME")
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from);
+    let xdg = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| home.as_ref().map(|base| base.join(".config")))
+        .context("Cannot locate Git's default ignore rules")?;
+    let git_home = root.join(xdg).join("git");
+    let mut sources = BTreeSet::from([git_home.join("config")]);
+    if let Some(home) = home {
+        sources.insert(root.join(home).join(".gitconfig"));
+    }
+    let mut git = crate::workspace::read_only_git_command(root)?;
+    git.args([
+        "config",
+        "--includes",
+        "--show-origin",
+        "--null",
+        "--path",
+        "--get-regexp",
+        r"^(core\.excludesfile|include\.path|includeif\..*\.path)$",
+    ]);
+    let output = crate::workspace::reservation::bounded_status(&mut git, 1024 * 1024)?;
+    let mut excludes = git_home.join("ignore");
+    match output.status.code() {
+        Some(1) if output.stdout.is_empty() => {}
+        Some(0) if output.stdout.ends_with(&[0]) => {
+            let mut fields = std::str::from_utf8(&output.stdout)?.split_terminator('\0');
+            while let Some(origin) = fields.next() {
+                let origin = origin
+                    .strip_prefix("file:")
+                    .filter(|name| !name.is_empty())
+                    .context("Cannot locate the source of Git ignore settings")?;
+                let origin = root.join(origin);
+                let (key, value) = fields
+                    .next()
+                    .and_then(|entry| entry.split_once('\n'))
+                    .filter(|(_, value)| !value.is_empty())
+                    .context("Cannot resolve Git ignore settings")?;
+                if key == "core.excludesfile" {
+                    excludes = root.join(value);
+                } else if key == "include.path"
+                    || (key.starts_with("includeif.") && key.ends_with(".path"))
+                {
+                    // A missing include can appear after Git has read its parent.
+                    let parent = origin
+                        .parent()
+                        .context("Invalid Git configuration source")?;
+                    sources.insert(parent.join(value));
+                } else {
+                    bail!("Cannot identify the Git ignore setting")
+                }
+                sources.insert(origin);
+            }
+        }
+        _ => bail!("Cannot confirm Git ignore settings for this check"),
+    }
+    sources.insert(excludes);
+    Ok(sources)
+}
+
+// Config and ignore files may be outside the worktree. Observe missing
+// files too, without following a link introduced in any component.
+fn ignore_source_stamp(path: &Path) -> Result<Option<CheckPath>> {
+    let parent = path.parent().context("Missing Git settings folder")?;
+    let name = path.file_name().context("Missing Git settings file name")?;
+    let dir = match candidate_directory(parent) {
+        Ok(dir) => dir,
+        Err(error)
+            if error.downcast_ref::<nix::errno::Errno>() == Some(&nix::errno::Errno::ENOENT) =>
+        {
+            return Ok(None);
+        }
+        Err(error) => return Err(error).context("Cannot verify the Git settings folder"),
+    };
+    let stamp = CheckPath::at(&dir, name)?;
+    if let Some(file) = &stamp {
+        let kind = file.mode & u32::from(libc::S_IFMT);
+        let disabled = path == Path::new("/dev/null") && kind == u32::from(libc::S_IFCHR);
+        if kind != u32::from(libc::S_IFREG) && !disabled {
+            bail!("Cannot safely verify a Git ignore or configuration file")
+        }
+    }
+    Ok(stamp)
+}
+
+// Ask Git about the directory itself. An ignored child says nothing about
+// whether its parent can acquire eligible files. Tracked paths are bound
+// separately even when a later ignore rule covers their parent.
+fn ignored_directories(
+    root: &Path,
+    paths: &[PathBuf],
+    deadline: Instant,
+) -> Result<std::collections::HashSet<PathBuf>> {
+    let mut ignored = std::collections::HashSet::new();
+    for batch in paths.chunks(64) {
+        if Instant::now() >= deadline {
+            bail!("Candidate directory inspection timed out")
+        }
+        let mut git = crate::workspace::read_only_git_command(root)?;
+        git.args([
+            "-c",
+            "core.quotePath=false",
+            "check-ignore",
+            "--no-index",
+            "--",
+        ])
+        .args(batch);
+        let output = crate::workspace::reservation::bounded_status(&mut git, 1024 * 1024)?;
+        if !matches!(output.status.code(), Some(0 | 1)) {
+            bail!("Cannot verify Git ignore rules for the candidate")
+        }
+        for line in std::str::from_utf8(&output.stdout)?.lines() {
+            let path = Path::new(line);
+            if !batch.iter().any(|item| item == path) || !ignored.insert(path.to_owned()) {
+                bail!("Cannot identify an ignored candidate directory")
+            }
+        }
+    }
+    Ok(ignored)
+}
+
+// The selected command may run any script in the candidate, including a
+// script absent from relevant_inputs. Bind the entire manifest before the
+// content comparison. Missing leaves and directory/file transitions matter
+// too. Never follow a symlink to inspect a deleted descendant.
+#[derive(Default)]
+struct CandidateFiles {
+    names: std::collections::BTreeMap<PathBuf, Option<CheckPath>>,
+    ignore_sources: std::collections::BTreeMap<PathBuf, Option<CheckPath>>,
+    directories: Vec<(PathBuf, u64, u64)>,
+    // Group names by parent so the final pass opens each directory only once.
+    checkout: std::collections::BTreeMap<PathBuf, CandidateDirectory>,
+}
+
+struct CandidateDirectory {
+    stamp: CheckPath,
+    entries: std::collections::BTreeMap<std::ffi::OsString, Option<CheckPath>>,
+}
+
+impl CandidateDirectory {
+    fn open(&self, path: &Path) -> Result<Dir> {
+        let dir = candidate_directory(path).context("Candidate directory changed before launch")?;
+        if CheckPath::from_stat(fstat(dir.as_raw_fd())?) != self.stamp {
+            bail!("Frozen candidate directory changed before launch")
+        }
+        Ok(dir)
+    }
+
+    fn bind(&mut self, dir: &Dir, name: &std::ffi::OsStr) -> Result<Option<CheckPath>> {
+        use std::collections::btree_map::Entry;
+        let stamp = match self.entries.entry(name.to_owned()) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => entry.insert(CheckPath::at(dir, name)?),
+        };
+        Ok(stamp.clone())
+    }
+}
+
+impl CandidateFiles {
+    fn observe(path: &Path) -> Result<Option<CheckPath>> {
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) => Ok(Some(CheckPath::stamp(&meta))),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error).context("Cannot confirm a frozen candidate path"),
+        }
+    }
+
+    fn bind(&mut self, path: &Path) -> Result<Option<&CheckPath>> {
+        use std::collections::btree_map::Entry;
+        let stamp = match self.names.entry(path.to_owned()) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => entry.insert(Self::observe(path)?),
+        };
+        Ok(stamp.as_ref())
+    }
+
+    fn capture(
+        db: &rusqlite::Connection,
+        attempt: &str,
+        root: &Path,
+        manifest: &SnapshotManifest,
+    ) -> Result<Self> {
+        let mut files = Self::default();
+        files.checkout.insert(
+            root.to_owned(),
+            CandidateDirectory {
+                stamp: CheckPath::read(root, true)?,
+                entries: Default::default(),
+            },
+        );
+        files.bind_checkout(db, attempt, root, Some(manifest))?;
+        files.bind_membership(db, attempt, root)?;
+        let mut last_parent: Option<(PathBuf, Dir)> = None;
+        for entry in &manifest.entries {
+            let relative = Path::new(&entry.path);
+            if entry.path.is_empty()
+                || relative
+                    .components()
+                    .any(|c| !matches!(c, std::path::Component::Normal(_)))
+            {
+                bail!("Invalid frozen candidate path")
+            }
+            let mut path = root.to_owned();
+            let mut parts = relative.components().peekable();
+            while let Some(part) = parts.next() {
+                let child = path.join(part);
+                // The traversal already pinned eligible parent directories.
+                // Only tracked exceptions need a new walk through ignored ones.
+                if parts.peek().is_some() && files.checkout.contains_key(&child) {
+                    path = child;
+                    continue;
+                }
+                let parent = files
+                    .checkout
+                    .get_mut(&path)
+                    .context("Missing candidate parent")?;
+                if last_parent.as_ref().is_none_or(|(name, _)| name != &path) {
+                    last_parent = Some((path.clone(), parent.open(&path)?));
+                }
+                let (_, directory) = last_parent
+                    .as_ref()
+                    .context("Missing candidate directory")?;
+                let stamp = parent.bind(directory, part.as_os_str())?;
+                path = child;
+                let kind = stamp.as_ref().map(|m| m.mode & u32::from(libc::S_IFMT));
+                if parts.peek().is_some() {
+                    if kind != Some(u32::from(libc::S_IFDIR)) {
+                        if entry.deleted {
+                            break;
+                        }
+                        bail!("Frozen candidate directory changed before launch")
+                    }
+                    files
+                        .checkout
+                        .entry(path.clone())
+                        .or_insert(CandidateDirectory {
+                            stamp: stamp.context("Missing candidate folder")?,
+                            entries: Default::default(),
+                        });
+                } else if !entry.deleted {
+                    let leaf = stamp.context("Frozen candidate disappeared before launch")?;
+                    let matches = match entry.kind.as_str() {
+                        "file" => {
+                            kind == Some(u32::from(libc::S_IFREG)) && leaf.length == entry.bytes
+                        }
+                        "symlink" => kind == Some(u32::from(libc::S_IFLNK)),
+                        _ => false,
+                    };
+                    if leaf.mode != entry.mode || !matches {
+                        bail!("Frozen candidate entry changed before launch")
+                    }
+                }
+            }
+        }
+        files.verify()?;
+        Ok(files)
+    }
+
+    fn bind_membership(
+        &mut self,
+        db: &rusqlite::Connection,
+        attempt: &str,
+        root: &Path,
+    ) -> Result<()> {
+        use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let private = crate::workspace::setup::exclusions(db, attempt)?;
+        let mut level = vec![PathBuf::new()];
+        let mut seen = 0;
+        while !level.is_empty() {
+            let mut next = Vec::new();
+            for relative in level {
+                let path = root.join(&relative);
+                let parent = self
+                    .checkout
+                    .get_mut(&path)
+                    .context("Missing candidate directory")?;
+                let mut dir = parent.open(&path)?;
+                parent.bind(&dir, OsStr::new(".gitignore"))?;
+                let fd = dir.as_raw_fd();
+                for entry in dir.iter() {
+                    seen += 1;
+                    if seen > 250_000 || Instant::now() >= deadline {
+                        bail!("Could not inspect the candidate directory within the check limit")
+                    }
+                    let entry = entry?;
+                    let name = entry.file_name();
+                    if matches!(name.to_bytes(), b"." | b".." | b".git") {
+                        continue;
+                    }
+                    let stat = fstatat(Some(fd), name, AtFlags::AT_SYMLINK_NOFOLLOW)?;
+                    if stat.st_mode & libc::S_IFMT != libc::S_IFDIR {
+                        continue;
+                    }
+                    let child = relative.join(OsStr::from_bytes(name.to_bytes()));
+                    let text = child
+                        .to_str()
+                        .context("Cannot identify a candidate directory")?;
+                    if text.starts_with(':')
+                        || private
+                            .paths
+                            .iter()
+                            .any(|item| item.eq_ignore_ascii_case(text))
+                        || text.contains(['\n', '\r', '\t', '"', '\\'])
+                    {
+                        bail!("Cannot safely verify a candidate directory")
+                    }
+                    private.check(text.as_bytes())?;
+                    self.checkout.insert(
+                        root.join(&child),
+                        CandidateDirectory {
+                            stamp: CheckPath::from_stat(stat),
+                            entries: Default::default(),
+                        },
+                    );
+                    next.push(child);
+                }
+            }
+            let ignored = ignored_directories(root, &next, deadline)?;
+            for child in &ignored {
+                self.checkout.remove(&root.join(child));
+            }
+            next.retain(|path| !ignored.contains(path));
+            if Instant::now() >= deadline {
+                bail!("Candidate directory inspection timed out")
+            }
+            level = next;
+        }
+        Ok(())
+    }
+
+    fn bind_checkout(
+        &mut self,
+        db: &rusqlite::Connection,
+        attempt: &str,
+        root: &Path,
+        manifest: Option<&SnapshotManifest>,
+    ) -> Result<()> {
+        let pointer = root.join(".git");
+        self.bind(&pointer)?
+            .context("Missing checkout registration")?;
+        let repo = crate::workspace::inspect_for_registration(root)?;
+        if repo.root != root
+            || manifest.is_some_and(|m| {
+                repo.identity != m.repository_identity || repo.head != m.candidate_head
+            })
+        {
+            bail!("Candidate checkout changed before launch")
+        }
+        let common = &repo.common_directory;
+        let admin = if pointer == *common {
+            pointer
+        } else {
+            let bytes = crate::delivery::regular(&pointer, 4096)?;
+            let target = std::str::from_utf8(&bytes)?
+                .trim_end()
+                .strip_prefix("gitdir: ")
+                .context("Cannot confirm checkout registration")?;
+            let admin = root.join(target).canonicalize()?;
+            if admin.parent() != Some(common.join("worktrees").as_path()) {
+                bail!("Candidate checkout registration changed before launch")
+            }
+            self.bind(&admin)?
+                .context("Missing checkout administration")?;
+            for name in [
+                "commondir",
+                "gitdir",
+                "agentpane-owner",
+                "agentpane-attached",
+                "agentpane-transfer",
+            ] {
+                self.bind(&admin.join(name))?;
+            }
+            admin
+        };
+        for name in [
+            "HEAD",
+            "HEAD.lock",
+            "index",
+            "index.lock",
+            "agentpane-review",
+        ] {
+            self.bind(&admin.join(name))?;
+        }
+        for name in ["packed-refs", "packed-refs.lock"] {
+            self.bind(&common.join(name))?;
+        }
+        self.bind_ignore_sources(root, common, &admin)?;
+        if let Some(branch) = &repo.branch {
+            if Path::new(branch)
+                .components()
+                .any(|c| !matches!(c, std::path::Component::Normal(_)))
+            {
+                bail!("Cannot confirm the candidate branch")
+            }
+            for base in ["refs/heads", "logs/refs/heads"] {
+                let reference = common.join(base).join(branch);
+                self.bind(&reference)?;
+                let mut lock = reference.into_os_string();
+                lock.push(".lock");
+                self.bind(Path::new(&lock))?;
+            }
+        }
+        if crate::workspace::branch::managed(db, attempt)? {
+            self.bind_ownership(db, attempt, root, common)?;
+            for name in ["config.worktree", "info/attributes", "info/grafts", "hooks"] {
+                self.bind(&common.join(name))?;
+            }
+            let hooks = common.join("hooks");
+            if hooks.try_exists()? {
+                for (index, entry) in std::fs::read_dir(hooks)?.enumerate() {
+                    if index >= 96 {
+                        bail!("Too many Git hooks to verify.")
+                    }
+                    self.bind(&entry?.path())?;
+                }
+            }
+            let freeze: Option<String> = db.query_row(
+                "SELECT freeze_id FROM local_review_rounds WHERE attempt_id=?1 ORDER BY rowid DESC LIMIT 1",
+                [attempt], |r| r.get(0),
+            ).optional()?;
+            if let Some(id) = freeze {
+                let dir = admin.join(format!("agentpane-review-{}", uuid::Uuid::parse_str(&id)?));
+                self.bind(&dir)?;
+                self.bind(&dir.join("record"))?;
+            }
+            crate::delivery::round::check_marker(db, attempt, &admin)?;
+            if !crate::workspace::index_matches_base(root, &repo.head)? {
+                bail!("The managed checkout index changed before launch")
+            }
+        }
+        Ok(())
+    }
+
+    fn bind_ignore_sources(&mut self, root: &Path, common: &Path, admin: &Path) -> Result<()> {
+        let mut paths = BTreeSet::from([
+            common.join("config"),
+            common.join("info/exclude"),
+            admin.join("config.worktree"),
+        ]);
+        let mut git = crate::workspace::read_only_git_command(root)?;
+        git.args(["var", "GIT_CONFIG_SYSTEM"]);
+        let output = crate::workspace::reservation::bounded_status(&mut git, 16 * 1024)?;
+        if output.status.success() {
+            let system = std::str::from_utf8(&output.stdout)?
+                .strip_suffix('\n')
+                .filter(|s| s.starts_with('/') && !s.contains('\n'))
+                .context("Cannot locate the system Git settings")?;
+            paths.insert(PathBuf::from(system));
+        } else if matches!(output.status.code(), Some(1 | 129)) && output.stdout.is_empty() {
+            // Older Apple Git predates GIT_CONFIG_SYSTEM. Cover both
+            // conventional system locations, even if neither exists yet.
+            let mut git = crate::workspace::read_only_git_command(root)?;
+            git.arg("--exec-path");
+            let exec = crate::workspace::reservation::bounded_status(&mut git, 16 * 1024)?;
+            let directory = std::str::from_utf8(&exec.stdout)?
+                .strip_suffix('\n')
+                .filter(|s| exec.status.success() && s.starts_with('/') && !s.contains('\n'))
+                .context("Cannot locate the Git installation")?;
+            let directory = Path::new(directory);
+            let prefix = directory
+                .ancestors()
+                .nth(2)
+                .filter(|_| {
+                    directory.ends_with("libexec/git-core") || directory.ends_with("lib/git-core")
+                })
+                .context("Cannot confirm the system Git settings location")?;
+            paths.insert(prefix.join("etc/gitconfig"));
+            paths.insert(PathBuf::from("/etc/gitconfig"));
+        } else {
+            bail!("Cannot confirm the system Git settings for this check")
+        }
+        let sources = git_ignore_sources(root)?;
+        for path in paths.union(&sources) {
+            self.ignore_sources
+                .insert(path.clone(), ignore_source_stamp(path)?);
+        }
+        if sources != git_ignore_sources(root)? {
+            bail!("Git ignore settings changed during preparation")
+        }
+        Ok(())
+    }
+
+    fn bind_ownership(
+        &mut self,
+        db: &rusqlite::Connection,
+        attempt: &str,
+        root: &Path,
+        common: &Path,
+    ) -> Result<()> {
+        // Match the directory identities in delivery::generation and the
+        // project registration without depending on unrelated sibling writes.
+        let source: String = db.query_row(
+            "SELECT p.repository_path FROM projects p JOIN tasks t ON t.project_id=p.id
+             JOIN attempts a ON a.task_id=t.id WHERE a.id=?1",
+            [attempt],
+            |r| r.get(0),
+        )?;
+        let database = Path::new(db.path().context("Missing workspace database")?);
+        for path in [database, root, common] {
+            let parent = path.parent().context("Missing checkout parent")?;
+            self.bind_directory(parent)?;
+            if path != common {
+                self.bind_directory(parent.parent().context("Missing checkout ancestor")?)?;
+            }
+        }
+        self.bind_directory(common)?;
+        self.bind_directory(Path::new(&source))?;
+        let source_pointer = Path::new(&source).join(".git");
+        if source_pointer != common {
+            self.bind(&source_pointer)?
+                .context("Missing project registration")?;
+        }
+
+        // An existing sibling can claim the branch with an in-place HEAD
+        // change. Capture the list and its ownership inputs before the live
+        // branch check. Do no enumeration in the marker transaction.
+        self.bind(&common.join("HEAD"))?;
+        let registrations = common.join("worktrees");
+        self.bind(&registrations)?
+            .context("Missing worktree registrations")?;
+        for entry in std::fs::read_dir(registrations)? {
+            let entry = entry?;
+            if !entry.file_type()?.is_dir() {
+                bail!("Cannot verify a worktree registration")
+            }
+            self.bind_directory(&entry.path())?;
+            for name in ["HEAD", "gitdir"] {
+                self.bind(&entry.path().join(name))?
+                    .context("Incomplete worktree registration")?;
+            }
+        }
+        Ok(())
+    }
+
+    fn bind_directory(&mut self, path: &Path) -> Result<()> {
+        let stamp = CheckPath::read(path, true)?;
+        self.directories
+            .push((path.to_owned(), stamp.device, stamp.inode));
+        Ok(())
+    }
+
+    fn verify(&self) -> Result<()> {
+        // Only compare known names here. Bound the lock-held metadata pass
+        // independently of the earlier Git enumeration and byte comparison.
+        let start = Instant::now();
+        for (path, directory) in &self.checkout {
+            let dir = directory.open(path)?;
+            for (name, expected) in &directory.entries {
+                if CheckPath::at(&dir, name)? != *expected {
+                    bail!("Frozen candidate or checkout changed before launch")
+                }
+                if start.elapsed() > Duration::from_millis(200) {
+                    bail!("Could not confirm the frozen candidate in time. Review and retry the check.")
+                }
+            }
+            if start.elapsed() > Duration::from_millis(200) {
+                bail!("Could not confirm the frozen candidate in time. Review and retry the check.")
+            }
+        }
+        for (path, device, inode) in &self.directories {
+            let now = CheckPath::read(path, true)?;
+            if (now.device, now.inode) != (*device, *inode) {
+                bail!("Checkout identity changed before launch")
+            }
+            if start.elapsed() > Duration::from_millis(200) {
+                bail!("Could not confirm the frozen candidate in time. Review and retry the check.")
+            }
+        }
+        for (path, expected) in &self.names {
+            if Self::observe(path)? != *expected {
+                bail!("Frozen candidate or checkout changed before launch")
+            }
+            if start.elapsed() > Duration::from_millis(200) {
+                bail!("Could not confirm the frozen candidate in time. Review and retry the check.")
+            }
+        }
+        for (path, expected) in &self.ignore_sources {
+            if ignore_source_stamp(path)? != *expected {
+                bail!("Git ignore settings changed before launch")
+            }
+            if start.elapsed() > Duration::from_millis(200) {
+                bail!("Could not confirm the frozen candidate in time. Review and retry the check.")
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct CheckPaths(std::collections::BTreeMap<PathBuf, (bool, CheckPath)>);
+
+impl CheckPaths {
+    fn capture(
+        db: &rusqlite::Connection,
+        attempt: &str,
+        trip: bool,
+        selection: Option<&SingleAgentCheckIdentity>,
+    ) -> Result<Self> {
+        // Use the same read snapshot as inspect(). Capture these stamps
+        // first so a replacement cannot inherit the previous file's hash.
+        let (policy, inventory, commands, workspace): (String, Option<String>, Option<i64>, String) = db.query_row(
+            "SELECT w.policy_json,s.inventory_json,json_array_length(q.review_json,'$.commands'),w.path
+             FROM workspaces w JOIN attempts a ON a.id=w.attempt_id
+             LEFT JOIN task_workspace_plans q ON q.task_id=a.task_id
+             LEFT JOIN workspace_setup_runs s ON s.workspace_id=w.id AND s.state='ready'
+             WHERE w.attempt_id=?1 AND w.state='ready'",
+            [attempt],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )?;
+        let mut inputs: Vec<String> = selection
+            .map(|s| serde_json::from_str(&s.relevant_inputs))
+            .transpose()?
+            .unwrap_or_default();
+        if trip {
+            let policy: serde_json::Value = serde_json::from_str(&policy)?;
+            let files = policy["files"]
+                .as_object()
+                .context("Missing verified check policy")?;
+            inputs.extend(files.keys().cloned());
+        }
+        if let Some(raw) = inventory {
+            let inventory: serde_json::Value = serde_json::from_str(&raw)?;
+            let files = inventory["files"]
+                .as_array()
+                .context("Missing private setup inventory")?;
+            for file in files {
+                let path = file["path"]
+                    .as_str()
+                    .context("Missing private setup path")?;
+                inputs.push(path.to_owned());
+            }
+            if !files.is_empty() {
+                inputs.push(".gitignore".into());
+            }
+            if commands.context("Missing workspace setup review")? > 0 {
+                inputs.push("setup.sh".into());
+            }
+        }
+        let root = Path::new(&workspace);
+        let mut paths = Self::default();
+        paths
+            .0
+            .insert(root.to_owned(), (true, CheckPath::read(root, true)?));
+        for (relative, directory) in selection
+            .into_iter()
+            .map(|s| (&s.cwd, true))
+            .chain(inputs.iter().map(|input| (input, false)))
+        {
+            if escapes_root(Path::new(relative)) {
+                bail!("Check input or working directory escapes the workspace")
+            }
+            let mut path = root.to_owned();
+            let mut parts = Path::new(relative).components().peekable();
+            while let Some(part) = parts.next() {
+                if part == std::path::Component::CurDir {
+                    continue;
+                }
+                path.push(part.as_os_str());
+                let is_dir = directory || parts.peek().is_some();
+                if let Some((prior_dir, _)) = paths.0.get(&path) {
+                    if *prior_dir != is_dir {
+                        bail!("Check inputs conflict with a workspace directory")
+                    }
+                } else {
+                    paths
+                        .0
+                        .insert(path.clone(), (is_dir, CheckPath::read(&path, is_dir)?));
+                }
+            }
+        }
+        Ok(paths)
+    }
+
+    fn verify(&self) -> Result<()> {
+        let start = Instant::now();
+        for (path, (directory, expected)) in &self.0 {
+            if CheckPath::read(path, *directory)? != *expected
+                || start.elapsed() > Duration::from_millis(200)
+            {
+                bail!("Check input or working directory changed before launch")
+            }
+        }
+        Ok(())
+    }
+}
+
+// Compare only evidence for this attempt. Other projects may commit while the
+// read transaction verifies Git, private setup inputs and the worktree policy.
+#[derive(Clone, PartialEq)]
+struct CheckWorkspace {
+    records: String,
+    setup: Option<String>,
+    access: Option<String>,
+    trip: bool,
+}
+
+impl CheckWorkspace {
+    fn binding(db: &rusqlite::Connection, attempt: &str, trip: bool) -> Result<Self> {
+        let records = db.query_row(
+            "SELECT json_array(a.id,a.task_id,a.parent_attempt_id,a.status,a.phase,a.base_revision,
+                    a.candidate_hash,a.selected_checks_revision,a.configuration_revision,a.configuration_hash,
+                    a.plan_hash,a.scope_hash,a.workflow_hash,a.structured_plan_id,a.final_repair_round,
+                    p.id,p.repository_identity,p.repository_path,p.base_revision,p.internal_purpose,
+                    registered.version,registered.branch,registered.checkout_json,starting.selected_tip,
+                    w.id,w.state,w.path,w.repository_identity,w.base_revision,w.worktree_head,w.policy_json,
+                    (SELECT json_array(s.id,s.attempt_id,s.workspace_id,s.kind,s.complete,s.manifest_hash,
+                        s.workspace_hash,s.snapshot_base,s.original_base,s.candidate_head,origin.task_id)
+                     FROM snapshots s JOIN attempts origin ON origin.id=s.attempt_id
+                     WHERE s.id=json_extract(w.policy_json,'$.baseline_snapshot_id')),
+                    o.task_id,o.workspace_id,o.parent,o.branch,o.generation,o.head,o.state,
+                    ps.active_config_revision_id,ps.setup_operation_id,ps.manifest_hash,ps.readiness,
+                    ps.workflow_id,ps.package_version,ps.upstream_source_hash,ps.overlay_hash,
+                    (SELECT json_group_array(json_array(id,state,repository_identity,separate_workspace)
+                        ORDER BY id) FROM claims WHERE attempt_id=a.id),
+                    (SELECT json_array(r.freeze_id,r.proof,r.snapshot_id,r.candidate_hash,r.commit_oid,r.tree,
+                        EXISTS(SELECT 1 FROM sealed_local_candidates c WHERE c.attempt_id=a.id
+                          AND c.snapshot_id=r.snapshot_id AND c.candidate_hash=a.candidate_hash))
+                     FROM local_review_rounds r WHERE r.attempt_id=a.id ORDER BY r.rowid DESC LIMIT 1),
+                    (SELECT json_group_array(json_array(id,workspace_id,complete,manifest_hash,
+                        workspace_hash,snapshot_base,original_base,candidate_head)
+                        ORDER BY id) FROM snapshots WHERE attempt_id=a.id AND kind='candidate'
+                        AND manifest_hash=a.candidate_hash))
+             FROM attempts a JOIN tasks t ON t.id=a.task_id JOIN projects p ON p.id=t.project_id
+             LEFT JOIN project_starting_branches registered ON registered.project_id=p.id
+             LEFT JOIN task_starting_branches starting ON starting.task_id=t.id
+             LEFT JOIN workspaces w ON w.attempt_id=a.id
+             LEFT JOIN task_branch_owners o ON o.attempt_id=a.id
+             LEFT JOIN trip_project_state ps ON ps.project_id=p.id
+             WHERE a.id=?1 AND NOT EXISTS (
+                SELECT 1 FROM workspace_cleanup WHERE task_id=t.id AND intent IS NOT NULL)",
+            [attempt], |row| row.get(0),
+        ).context("Check workspace is unavailable or retiring")?;
+        Ok(Self {
+            records,
+            setup: crate::workspace::reservation::check_binding(db, attempt)?,
+            access: task_access::check_access_binding(db, attempt)?,
+            trip,
+        })
+    }
+
+    fn inspect(&self, db: &rusqlite::Connection, attempt: &str) -> Result<()> {
+        if self.trip {
+            crate::trip::require_attempt_ready(db, attempt, None)?;
+        }
+        crate::workspace::setup::require_ready(db, attempt)
+    }
+
+    fn revalidate(&self, db: &rusqlite::Connection, attempt: &str) -> Result<()> {
+        if Self::binding(db, attempt, self.trip)? != *self {
+            bail!("Check workspace, setup or candidate changed during preparation")
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("The selected check changed before reservation. Refresh to see the current decision.")]
+pub(crate) struct CheckChanged;
+
+#[derive(Debug, thiserror::Error)]
+#[error("The selected check files could not be verified before reservation.")]
+pub(crate) struct CheckFilesUnavailable;
+
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "Restore the configured executable {0} and its execute permission. The check has not started."
+)]
+pub(crate) struct MissingCheckExecutable(String);
+
+fn before_reservation(error: anyhow::Error) -> anyhow::Error {
+    if crate::coordinator::shared_infrastructure_failure(&error) || error.is::<CheckChanged>() {
+        return error;
+    }
+    let message = error.to_string();
+    error.context(CheckFilesUnavailable).context(message)
+}
+
+// Immutable database identities, taken on the same snapshot as classification.
+// Keep consumption and the latest run separate: reservation itself changes both.
+#[derive(Clone, PartialEq)]
+pub(crate) struct CheckObservation {
+    workspace: CheckWorkspace,
+    selection: String,
+    authority: String,
+    progress: String,
+    inputs: Option<Result<String, String>>,
+    held: bool,
+    pub(crate) waived: bool,
+    missing_executable: Option<String>,
+}
+
+impl CheckObservation {
+    pub(crate) fn read(db: &rusqlite::Connection, attempt: &str, trip: bool) -> Result<Self> {
+        let workspace = CheckWorkspace::binding(db, attempt, trip)?;
+        let (candidate, selection, authority, progress): (Option<String>, String, String, String) =
+            db.query_row(
+                &format!("SELECT a.candidate_hash,json_array(t.id,t.version,t.lifecycle,t.attention,t.archived_at,
+                    a.phase,a.status,a.setup_operation_id,b.family,b.definition_id,b.definition_state,
+                    CASE WHEN ?2 AND a.status='needs_input' THEN (
+                       SELECT json_array(e.id,e.created_at,e.detail_json,a.updated_at)
+                       FROM audit_events e WHERE e.entity_kind='attempt' AND e.entity_id=a.id
+                         AND e.event_code='attempt.attention.changed' ORDER BY e.rowid DESC LIMIT 1) END,
+                    b.definition_hash,b.scope_hash,b.selection_hash,b.execution_config_revision_id,b.execution_config_hash,
+                    r.id,r.role_result_id,r.snapshot_id,r.candidate_hash,r.selected_check_revision,r.state,
+                    r.role_generation_id,r.session_id,r.transcript_epoch,r.criteria_hash,r.evidence_hash,r.profile_binding_hash,
+                    (SELECT id FROM attempts WHERE task_id=t.id ORDER BY created_at DESC,rowid DESC LIMIT 1),
+                    (SELECT json_array(id,state,result_snapshot_id) FROM freeze_intents
+                       WHERE attempt_id=a.id AND kind='candidate' ORDER BY rowid DESC LIMIT 1),
+                    (SELECT json_group_array(json_array(s.rowid,s.created_at,s.check_id,s.required,s.selected_by_generation_id,
+                       c.config_revision_id,c.enabled,c.command_kind,c.executable,c.arguments_json,c.shell_command,
+                       c.cwd,c.timeout_seconds,c.relevant_inputs_json,c.acceptance_rows_json,c.check_key) ORDER BY s.check_id)
+                     FROM trip_selected_checks s LEFT JOIN trip_verification_checks c ON c.id=s.check_id
+                     WHERE s.attempt_id=a.id AND s.revision=a.selected_checks_revision),
+                    (SELECT json_group_array(json_array(s.rowid,s.created_at,s.check_id,c.execution_config_revision_id,
+                       c.command_kind,c.executable,c.arguments_json,c.shell_command,c.cwd,c.timeout_seconds,
+                       c.relevant_inputs_json,c.acceptance_rows_json,c.check_key) ORDER BY s.check_id)
+                     FROM workflow_check_selections s LEFT JOIN execution_verification_checks c ON c.id=s.check_id
+                     WHERE s.attempt_id=a.id AND s.revision=r.selected_check_revision)),
+                 json_array(g.id,g.state,g.task_id,g.ready_version,g.scope_hash,g.folder,g.reserved_attempt,
+                    (SELECT json_group_array(json_array(id,kind,state) ORDER BY id) FROM controls
+                     WHERE attempt_id=a.id AND state NOT IN ('finished','cancelled','superseded','rejected')),
+                    (SELECT json_group_array(id ORDER BY id) FROM recovery_records
+                     WHERE (attempt_id=a.id OR id='database-restore-hold') AND state='attention_required'),
+                    (SELECT json_group_array(json_array(s.id,s.status,s.transcript_epoch) ORDER BY s.id)
+                       FROM sessions s JOIN role_generations rg ON rg.id=s.role_generation_id
+                       WHERE rg.attempt_id=a.id AND rg.role!='manager' AND s.status NOT IN ('exited','launch_failed')),
+                    (SELECT json_group_array(json_array(id,revision,registered_root,repository_identity,
+                        executable_kind,executable_value,created_at,rowid,revoked_at) ORDER BY id)
+                     FROM trip_check_permission_rules rule WHERE project_id=t.project_id AND source='service_check'
+                        AND ?2 AND EXISTS(SELECT 1 FROM trip_check_authorizations issued
+                            JOIN attempts origin ON origin.id=issued.attempt_id
+                            JOIN tasks owner ON owner.id=origin.task_id
+                            WHERE issued.matching_rule_id=rule.id AND issued.decision='approved'
+                              AND issued.lifetime='family' AND owner.project_id=rule.project_id)),
+                    (SELECT json_group_array(json_array(id,check_id,exact_command_hash,scope_hash,
+                        decision,lifetime,matching_rule_id,created_at,rowid) ORDER BY rowid)
+                     FROM trip_check_authorizations WHERE attempt_id=a.id
+                       AND selected_revision=a.selected_checks_revision),
+                    (SELECT json_group_array(json_array(id,check_id,exact_command_hash,scope_hash,
+                        decision,lifetime,rowid) ORDER BY rowid)
+                     FROM workflow_check_authorizations WHERE attempt_id=a.id
+                       AND selected_revision=r.selected_check_revision)),
+                 json_array(
+                    (SELECT json_group_array(json_array(id,consumed_at) ORDER BY rowid)
+                     FROM trip_check_authorizations WHERE attempt_id=a.id AND selected_revision=a.selected_checks_revision),
+                    (SELECT json_group_array(json_array(id,consumed_at) ORDER BY rowid)
+                     FROM workflow_check_authorizations WHERE attempt_id=a.id AND selected_revision=r.selected_check_revision),
+                    (SELECT json_group_array(json_array(c.id,c.check_id,c.selected_check_revision,c.status,
+                        c.exit_code,c.launch_state,c.finished_at,c.freshness_state,c.inputs_hash,c.rowid,
+                        c.launch_boot_identity,c.launch_error,c.recovery_root_pid,c.recovery_process_group_id,
+                        c.recovery_anchor_json,c.elapsed_millis,c.executable,c.arguments_json,c.cwd,c.check_suite_version,
+                        c.acceptance_coverage_json,c.suite_name,
+                        CASE WHEN NOT json_valid(c.evidence_json) OR c.status IN
+                            ('launch_reserved','precondition_failed','launch_failed','retry_superseded')
+                            THEN c.evidence_json ELSE json_array(json_extract(c.evidence_json,'$.capture_incomplete'),
+                                json_extract(c.evidence_json,'$.descendants_remained_after_kill'),
+                                json_extract(c.evidence_json,'$.observed_stop.reaped'),
+                                json_extract(c.evidence_json,'$.observed_stop.members_quiet'),
+                                json_extract(c.evidence_json,'$.capture_write_error')) END,
+                        EXISTS(SELECT 1 FROM check_processes p WHERE p.check_id=c.id)) ORDER BY c.rowid)
+                     FROM check_runs c WHERE c.attempt_id=a.id AND c.candidate_hash=a.candidate_hash
+                       AND (NOT ({FINISHED_CHECK}) OR c.rowid IN (
+                         SELECT max(last.rowid) FROM check_runs last WHERE last.attempt_id=a.id
+                           AND last.candidate_hash=a.candidate_hash
+                         GROUP BY last.check_id,last.selected_check_revision))))
+                 FROM attempts a JOIN tasks t ON t.id=a.task_id
+                 LEFT JOIN workflow_run_bindings b ON b.attempt_id=a.id
+                 LEFT JOIN workflow_result_bindings r ON r.attempt_id=a.id AND r.state='awaiting_checks'
+                 LEFT JOIN task_access_grants g ON g.attempt_id=a.id WHERE a.id=?1"),
+                params![attempt, trip], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)),
+            )?;
+        let waived = trip
+            && crate::workflow::progression::waived(
+                db,
+                attempt,
+                "checks",
+                candidate.as_deref().unwrap_or_default(),
+            )?;
+        Ok(Self {
+            workspace,
+            selection,
+            authority,
+            progress,
+            inputs: None,
+            missing_executable: None,
+            held: checks_held(db, attempt)?,
+            waived,
+        })
+    }
+
+    pub(crate) fn bind_inputs(
+        &mut self,
+        db: &rusqlite::Connection,
+        attempt: &str,
+        check: &str,
+    ) -> Result<()> {
+        if let Some(identity) = selected_identity(db, attempt, check, self.workspace.trip)? {
+            if let Err(error) = identity.executable_ready() {
+                if !error.is::<CheckFilesUnavailable>() {
+                    return Err(error);
+                }
+                self.missing_executable = Some(error.to_string());
+            } else if !serde_json::from_str::<Vec<String>>(&identity.relevant_inputs)?.is_empty() {
+                // Retain an unavailable file as part of this classification.
+                // Recheck it against the same obligation before publishing a wait.
+                self.inputs = Some(
+                    identity
+                        .spec()
+                        .map(|(_, hash)| hash)
+                        .map_err(|error| format!("{error:#}")),
+                );
+            }
+        }
+        Ok(())
+    }
+    pub(crate) fn unavailable_message(&self) -> Option<&str> {
+        self.missing_executable.as_deref()
+    }
+
+    pub(crate) fn inspect_inputs(
+        &self,
+        db: &rusqlite::Connection,
+        store: &Store,
+        attempt: &str,
+        check: &str,
+    ) -> Result<CheckInspection> {
+        let row =
+            selected_identity(db, attempt, check, self.workspace.trip)?.context(CheckChanged)?;
+        row.executable_ready()?;
+        if !serde_json::from_str::<Vec<String>>(&row.relevant_inputs)?.is_empty() {
+            row.spec()?;
+        }
+        let files = CheckInspection::prepare(db, attempt, &self.workspace, Some(&row), None)?;
+        crate::delivery::round::live(store, attempt)?;
+        files.verify()?;
+        Ok(files)
+    }
+
+    pub(crate) fn files_unavailable(
+        &self,
+        store: &Store,
+        attempt: &str,
+        check: &str,
+    ) -> Result<bool> {
+        let mut reader = store.admission_connection()?;
+        let read = reader.transaction()?;
+        if !self.current(&read, attempt)? {
+            return Ok(false);
+        }
+        match self.inspect_inputs(&read, store, attempt, check) {
+            Ok(_) => Ok(false),
+            Err(error) if error.is::<CheckChanged>() => Ok(false),
+            Err(error) if crate::coordinator::shared_infrastructure_failure(&error) => Err(error),
+            Err(_) => Ok(true),
+        }
+    }
+
+    // The hold itself changes task version, status and attention. Bind the
+    // remaining authority and run evidence across just that transition.
+    pub(crate) fn single_input_binding(
+        &self,
+        db: &rusqlite::Connection,
+        attempt: &str,
+        check: &str,
+    ) -> Result<String> {
+        if self.workspace.trip || self.held {
+            return Err(CheckChanged.into());
+        }
+        let row = single_agent_check_identity(db, attempt, check)?.context(CheckChanged)?;
+        let result: String = db.query_row(
+            "SELECT json_array(id,role_result_id,snapshot_id,role_generation_id,session_id,transcript_epoch)
+             FROM workflow_result_bindings WHERE attempt_id=?1 AND state='awaiting_checks'",
+            [attempt], |r| r.get(0),
+        )?;
+        let decision = latest_check_decision(db, attempt, check, &row)?
+            .map(|d| (d.id, d.decision, d.lifetime, d.consumed));
+        let grant: Option<String> = db.query_row(
+            "SELECT json_array(id,state,ready_version,scope_hash,folder) FROM task_access_grants
+             WHERE attempt_id=?1", [attempt], |r| r.get(0),
+        ).optional()?;
+        let run =
+            single_agent_check_run(db, attempt, check, &row)?.map(|r| (r.id, r.status, r.passed));
+        crate::store::json_hash(&(
+            result,
+            row.command_hash,
+            row.scope_hash,
+            row.relevant_inputs,
+            row.workspace,
+            decision,
+            grant,
+            run,
+        ))
+    }
+
+    pub(crate) fn same_obligation(&self, other: &Self) -> bool {
+        self.workspace == other.workspace
+            && self.selection == other.selection
+            && self.authority == other.authority
+            && self.held == other.held
+            && self.waived == other.waived
+    }
+
+    pub(crate) fn current(&self, db: &rusqlite::Connection, attempt: &str) -> Result<bool> {
+        if self.waived {
+            return Ok(false);
+        }
+        self.current_for_progress(db, attempt)
+    }
+
+    pub(crate) fn current_for_progress(
+        &self,
+        db: &rusqlite::Connection,
+        attempt: &str,
+    ) -> Result<bool> {
+        if !check_attempt_clear(db, attempt)? {
+            return Ok(false);
+        }
+        let current = Self::read(db, attempt, self.workspace.trip)?;
+        Ok(self.same_obligation(&current) && self.progress == current.progress)
+    }
+
+    pub(crate) fn require_current(&self, db: &rusqlite::Connection, attempt: &str) -> Result<()> {
+        if !self.current(db, attempt)? {
+            return Err(CheckChanged.into());
+        }
+        Ok(())
+    }
+}
+
+// Only prepare on an independent read snapshot. Under the spawn gate the
+// caller compares the database binding and these already enumerated names.
+pub(crate) struct CheckInspection {
+    files: CandidateFiles,
+    paths: CheckPaths,
+    grant: Option<String>,
+    pub(crate) family: Option<crate::permissions::ServiceCheckFamily>,
+}
+
+impl CheckInspection {
+    pub(crate) fn for_authorization(
+        db: &rusqlite::Connection,
+        attempt: &str,
+        check: &str,
+        family: bool,
+    ) -> Result<Self> {
+        let mut files = CandidateFiles::default();
+        let root: Option<String> = db
+            .query_row(
+                "SELECT path FROM workspaces WHERE attempt_id=?1 AND state='ready'",
+                [attempt],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let paths = if let Some(root) = root {
+            if crate::workspace::branch::managed(db, attempt)? {
+                files.bind_checkout(db, attempt, Path::new(&root), None)?;
+            }
+            CheckPaths::capture(db, attempt, true, None)?
+        } else {
+            CheckPaths::default()
+        };
+        let mut inspection = Self {
+            files,
+            paths,
+            grant: None,
+            family: None,
+        };
+        if family {
+            let identity = selected_identity(db, attempt, check, true)?
+                .context("The selected check is unavailable for a family decision")?;
+            if identity.command_kind != "structured_argv" {
+                bail!("exact shell commands remain exact-only and cannot become reusable families")
+            }
+            inspection.bind_family(db, attempt, &identity)?;
+        }
+        Ok(inspection)
+    }
+
+    fn prepare(
+        db: &rusqlite::Connection,
+        attempt: &str,
+        workspace: &CheckWorkspace,
+        selection: Option<&SingleAgentCheckIdentity>,
+        binding: Option<&SelectedCheckBinding>,
+    ) -> Result<Self> {
+        let mut files = CandidateFiles::default();
+        let managed = crate::workspace::branch::managed(db, attempt)?;
+        if managed {
+            let root: String = db.query_row(
+                "SELECT path FROM workspaces WHERE attempt_id=?1",
+                [attempt],
+                |r| r.get(0),
+            )?;
+            files.bind_checkout(db, attempt, Path::new(&root), None)?;
+            #[cfg(test)]
+            if let Some(pause) = DURING_SEALED_INSPECTION.take() {
+                pause();
+            }
+        }
+        let paths = if managed
+            || selection.is_some()
+            || workspace.trip
+                && db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM workspaces WHERE attempt_id=?1 AND state='ready')",
+                    [attempt],
+                    |r| r.get::<_, bool>(0),
+                )? {
+            CheckPaths::capture(db, attempt, workspace.trip, selection)?
+        } else {
+            CheckPaths::default()
+        };
+        if let Some(selection) = selection {
+            let executable = selection.configured_executable()?;
+            executable_ready(executable)?;
+            files
+                .bind(executable)?
+                .context("Missing check executable")?;
+            files
+                .bind(&executable.canonicalize()?)?
+                .context("Missing resolved check executable")?;
+        }
+        workspace.inspect(db, attempt)?;
+        if !task_access::can_advance_in(db, attempt)? {
+            bail!(TASK_CHECK_STOP)
+        }
+        let grant = task_access::grant_id_in(db, attempt)?;
+        let mut inspected = Self {
+            files,
+            paths,
+            grant,
+            family: None,
+        };
+        if let Some(binding) = binding {
+            match &binding.authority {
+                SelectedCheckAuthority::TaskAccess {
+                    grant_id,
+                    single_agent,
+                } => {
+                    binding.require_task_access(db, attempt, grant_id, *single_agent)?;
+                }
+                SelectedCheckAuthority::Family { .. } => {
+                    let row = selection.context("Missing selected command")?;
+                    inspected.bind_family(db, attempt, row)?;
+                }
+                _ => {}
+            }
+        }
+        inspected.verify()?;
+        Ok(inspected)
+    }
+
+    fn bind_family(
+        &mut self,
+        db: &rusqlite::Connection,
+        attempt: &str,
+        row: &SingleAgentCheckIdentity,
+    ) -> Result<()> {
+        let root = Path::new(&row.workspace);
+        let supplied = root
+            .join(&row.cwd)
+            .join(row.executable.as_deref().context("Missing executable")?);
+        for part in supplied
+            .ancestors()
+            .take_while(|p| *p != root && p.parent().is_some())
+        {
+            self.files
+                .bind(part)?
+                .context("Missing check executable path")?;
+        }
+        #[cfg(test)]
+        if let Some(delay) = DURING_FAMILY.take() {
+            delay();
+        }
+        let resolved = crate::permissions::service_check_family(
+            db,
+            attempt,
+            &row.command_kind,
+            row.executable.as_deref(),
+            &row.cwd,
+        )?;
+        let path = if resolved.executable_kind == "project_relative" {
+            root.join(&resolved.executable_value)
+        } else {
+            PathBuf::from(&resolved.executable_value)
+        };
+        self.files
+            .bind(&path)?
+            .context("Missing resolved check executable")?;
+        if supplied.canonicalize()? != path {
+            bail!("Check executable changed during inspection")
+        }
+        self.family = Some(resolved);
+        Ok(())
+    }
+
+    fn matches_rule(
+        &self,
+        db: &rusqlite::Connection,
+        attempt: &str,
+        id: &str,
+        revision: i64,
+    ) -> Result<bool> {
+        let family = self
+            .family
+            .as_ref()
+            .context("Missing inspected check rule")?;
+        Ok(
+            crate::permissions::matching_service_check_rule(db, attempt, family)?
+                .is_some_and(|(current, rev)| current == id && revision == rev),
+        )
+    }
+
+    pub(crate) fn verify(&self) -> Result<()> {
+        self.paths.verify()?;
+        self.files.verify()
+    }
+}
+
+impl CheckObservation {
+    // Only the file-wait release may inspect Full access while held. This
+    // returns no launch authority. Reservation still requires grant_id_in
+    // after the attempt is running again.
+    pub(crate) fn file_wait_covered(
+        &self,
+        db: &rusqlite::Connection,
+        attempt: &str,
+        check: &str,
+    ) -> Result<bool> {
+        if !self.workspace.trip || self.workspace.access.is_none() || self.held || self.waived {
+            return Ok(false);
+        }
+        let Some(row) = selected_identity(db, attempt, check, true)? else {
+            return Ok(false);
+        };
+        // The same precedence as selected_check_authority. Even a spent
+        // exact decision prevents falling back to the task grant.
+        let eligible: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM attempts a JOIN tasks t ON t.id=a.task_id
+             WHERE a.id=?1 AND a.status='needs_input' AND t.attention='needs_input'
+               AND NOT EXISTS(SELECT 1 FROM trip_check_authorizations d WHERE d.attempt_id=a.id
+                 AND d.check_id=?2 AND d.selected_revision=a.selected_checks_revision
+                 AND d.exact_command_hash=?3 AND d.scope_hash=?4))",
+            params![attempt, check, row.command_hash, row.scope_hash],
+            |r| r.get(0),
+        )?;
+        Ok(eligible
+            && row.require_local().is_ok()
+            && task_access::restart_allowed_in(db, attempt, true)? == Some(true))
+    }
+
+    pub(crate) fn inspect_decision(
+        &self,
+        db: &rusqlite::Connection,
+        attempt: &str,
+        check: Option<&str>,
+        covered_file_wait: bool,
+    ) -> Result<CheckInspection> {
+        let Some(check) = check else {
+            return self.inspect(db, attempt);
+        };
+        let identity =
+            selected_identity(db, attempt, check, true)?.context("Missing check selection")?;
+        identity.executable_ready()?;
+        let mut inspection =
+            CheckInspection::prepare(db, attempt, &self.workspace, Some(&identity), None)?;
+        match trip_selected_authority_on(db, attempt, check, None)? {
+            Some(SelectedCheckAuthority::Family { id, revision, .. }) => {
+                inspection.bind_family(db, attempt, &identity)?;
+                if !inspection.matches_rule(db, attempt, &id, revision)? {
+                    return Err(CheckChanged.into());
+                }
+            }
+            None if covered_file_wait && self.file_wait_covered(db, attempt, check)? => {}
+            None => return Err(CheckChanged.into()),
+            _ => {}
+        }
+        inspection.verify()?;
+        Ok(inspection)
+    }
+
+    pub(crate) fn inspect(
+        &self,
+        db: &rusqlite::Connection,
+        attempt: &str,
+    ) -> Result<CheckInspection> {
+        CheckInspection::prepare(db, attempt, &self.workspace, None, None)
+    }
+}
+
+struct CheckHandoff<'a> {
+    workspace: &'a CheckWorkspace,
+    files: CandidateFiles,
+}
+
 enum CheckReservation {
     Reserved {
         workspace: String,
         candidate: String,
         snapshot: String,
+        verified: CheckWorkspace,
     },
     Existing(serde_json::Value),
 }
@@ -629,7 +3016,7 @@ impl CheckService {
     }
 
     pub fn run_selected(&self, attempt: &str, check_id: &str) -> Result<serde_json::Value> {
-        self.run_selected_inner(attempt, check_id, false, None)
+        self.run_selected_inner(attempt, check_id, true, None, None)
             .and_then(browser_check_run_result)
     }
 
@@ -649,6 +3036,23 @@ impl CheckService {
         check_id: &str,
         expected_candidate_hash: Option<&str>,
     ) -> Result<serde_json::Value> {
+        self.run_selected_request(
+            operation_id,
+            attempt,
+            check_id,
+            expected_candidate_hash,
+            None,
+        )
+    }
+
+    pub(crate) fn run_selected_request(
+        &self,
+        operation_id: &str,
+        attempt: &str,
+        check_id: &str,
+        expected_candidate_hash: Option<&str>,
+        rerun: Option<(&str, i64)>,
+    ) -> Result<serde_json::Value> {
         let mut input = serde_json::json!({
             "attempt_id":attempt,"check_id":check_id,
         });
@@ -657,6 +3061,13 @@ impl CheckService {
                 bail!("expected_candidate_hash is required")
             }
             input["expected_candidate_hash"] = hash.into();
+        }
+        if let Some((prior, revision)) = rerun {
+            if prior.trim().is_empty() || revision < 1 || expected_candidate_hash.is_none() {
+                bail!("Review the current check result before running it again.")
+            }
+            input["prior_run_id"] = prior.into();
+            input["selected_revision"] = revision.into();
         }
         let request_hash = crate::store::json_hash(&input)?;
         if operation_id.trim().is_empty() {
@@ -669,6 +3080,7 @@ impl CheckService {
             entity_id: check_id,
         };
         let request = CheckLaunchReceipt {
+            rerun,
             launch: receipt,
             attempt_id: attempt,
             expected_candidate_hash,
@@ -679,7 +3091,7 @@ impl CheckService {
         {
             return self.replay_browser_check_receipt(request, existing);
         }
-        match self.run_selected_inner(attempt, check_id, true, Some(request)) {
+        match self.run_selected_inner(attempt, check_id, true, None, Some(request)) {
             Ok(BrowserCheckRun::Started(result)) => request.finalize_started(&self.store, result),
             Ok(BrowserCheckRun::Existing(existing)) => {
                 self.replay_browser_check_receipt(request, existing)
@@ -694,7 +3106,16 @@ impl CheckService {
                         if existing.get("state").and_then(serde_json::Value::as_str)
                             == Some("reserved") =>
                     {
-                        if expected_candidate_hash.is_some() {
+                        if let Some(candidate) = expected_candidate_hash {
+                            if let Some(run) = error.downcast_ref::<CheckLaunchError>() {
+                                if request.record_refusal(&self.store, candidate, &run.0)? {
+                                    return Err(CheckedOperationRefused::from_terminal_receipt(
+                                        operation_id,
+                                        error,
+                                    )
+                                    .into());
+                                }
+                            }
                             return Err(error);
                         }
                         self.store.finalize_browser_launch_receipt(
@@ -768,6 +3189,33 @@ impl CheckService {
                     params![receipt.operation_id, receipt.operation_kind, receipt.input_hash],
                     |row| row.get::<_, bool>(0),
                 ).optional()?.unwrap_or(false);
+            if let Some((prior, revision)) = request.rerun {
+                let candidate = request
+                    .expected_candidate_hash
+                    .context("Missing reviewed candidate")?;
+                if existing
+                    .get("attempt_id")
+                    .is_some_and(|id| id != request.attempt_id)
+                    || existing
+                        .get("candidate_hash")
+                        .is_some_and(|hash| hash != candidate)
+                    || existing
+                        .get("selected_check_id")
+                        .is_some_and(|id| id != receipt.entity_id)
+                    || existing.get("prior_run_id").is_some_and(|id| id != prior)
+                    || existing
+                        .get("selected_revision")
+                        .is_some_and(|rev| rev != revision)
+                    || existing["check_id"] == prior
+                {
+                    bail!("The refusal does not match the reviewed check.")
+                }
+                existing["attempt_id"] = request.attempt_id.into();
+                existing["candidate_hash"] = candidate.into();
+                existing["selected_check_id"] = receipt.entity_id.into();
+                existing["prior_run_id"] = prior.into();
+                existing["selected_revision"] = revision.into();
+            }
             existing["operation_id"] = receipt.operation_id.into();
             existing["proven_nondelivery"] = proven_nondelivery.into();
         } else if existing["state"] != "reserved" {
@@ -776,156 +3224,130 @@ impl CheckService {
         Ok(existing)
     }
 
-    fn run_selected_inner(
-        &self,
-        attempt: &str,
-        check_id: &str,
-        background: bool,
-        browser_receipt: Option<CheckLaunchReceipt<'_>>,
-    ) -> Result<BrowserCheckRun> {
-        self.store
-            .require_execution_unheld("selected check execution")?;
-        crate::delivery::round::live(&self.store, attempt)?;
-        let (
-            workspace,
-            candidate,
-            revision,
-            kind,
-            executable,
-            arguments,
-            shell,
-            cwd,
-            timeout,
-            acceptance,
-            relevant,
-        ) = {
-            let reader = self.store.independent_reader()?;
-            let connection = reader.lock()?;
-            if let Some(receipt) = browser_receipt {
-                receipt.require_candidate(&connection, attempt)?;
-            }
-            crate::trip::require_attempt_ready(&connection, attempt, None)?;
-            connection.query_row(
-                "SELECT w.path,a.candidate_hash,a.selected_checks_revision,c.command_kind,c.executable,c.arguments_json,c.shell_command,c.cwd,c.timeout_seconds,c.acceptance_rows_json,c.relevant_inputs_json
-                 FROM attempts a JOIN workspaces w ON w.attempt_id=a.id
-                 JOIN trip_selected_checks s ON s.attempt_id=a.id AND s.revision=a.selected_checks_revision AND s.check_id=?2 AND s.required=1
-                 JOIN trip_verification_checks c ON c.id=s.check_id AND c.enabled=1
-                 WHERE a.id=?1 AND a.phase='checks'",
-                params![attempt,check_id],|row|Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?,row.get::<_,i64>(2)?,row.get::<_,String>(3)?,row.get::<_,Option<String>>(4)?,row.get::<_,Option<String>>(5)?,row.get::<_,Option<String>>(6)?,row.get::<_,String>(7)?,row.get::<_,i64>(8)?,row.get::<_,String>(9)?,row.get::<_,String>(10)?))
-            ).optional()?.ok_or_else(||anyhow!("selected check is unavailable for the current selection revision"))?
-        };
-        require_local_check(
-            executable.as_deref(),
-            arguments.as_deref(),
-            shell.as_deref(),
-        )?;
-        let command_identity = serde_json::json!({"kind":&kind,"executable":&executable,"arguments":&arguments,"shell":&shell,"cwd":&cwd});
-        let command_hash = crate::store::json_hash(&command_identity)?;
-        let scope_hash = crate::store::json_hash(
-            &serde_json::json!({"attempt_id":attempt,"candidate_hash":&candidate,"check_id":check_id,"selected_revision":revision,"cwd":&cwd}),
-        )?;
-        let authority = {
-            let reader = self.store.independent_reader()?;
-            let connection = reader.lock()?;
-            selected_check_authority(
-                &connection,
-                attempt,
-                check_id,
-                revision,
-                &command_hash,
-                &scope_hash,
-                &kind,
-                executable.as_deref(),
-                &cwd,
-            )?
-            .ok_or_else(|| {
-                anyhow!("selected check is denied or awaiting a service-check permission decision")
-            })?
-        };
-        let schedule_limit = self.capture_schedule_limit(attempt, timeout as u64)?;
-        let (spec, inputs_hash) = selected_check_spec(&SelectedCommand {
-            workspace: &workspace,
-            kind: &kind,
-            executable,
-            arguments: arguments.as_deref(),
-            shell,
-            cwd: &cwd,
-            timeout_seconds: timeout,
-            revision,
-            relevant_inputs: &relevant,
-        })?;
-        self.run(
-            attempt,
-            check_id,
-            &spec,
-            Some(SelectedCheckBinding {
-                schedule_limit,
-                check_id: check_id.to_owned(),
-                selected_revision: revision,
-                inputs_hash,
-                acceptance_coverage: acceptance,
-                authority,
-                exact_command_hash: command_hash,
-                scope_hash,
-            }),
-            background,
-            browser_receipt,
-        )
-    }
-
-    /// Runs one selected check of a Single agent run against its frozen
-    /// candidate under the run's own exact human authorization.
     pub fn run_single_agent_check(
         &self,
         attempt: &str,
         check_id: &str,
     ) -> Result<serde_json::Value> {
+        self.run_selected_inner(attempt, check_id, false, None, None)
+            .and_then(browser_check_run_result)
+    }
+
+    pub(crate) fn run_observed(
+        &self,
+        attempt: &str,
+        check_id: &str,
+        expected: &CheckObservation,
+    ) -> Result<serde_json::Value> {
+        #[cfg(test)]
+        if let Some(change) = BEFORE_CHECK_RELOAD.take() {
+            change();
+        }
+        if let Some(message) = expected.unavailable_message() {
+            return Err(anyhow::Error::new(CheckFilesUnavailable).context(message.to_owned()));
+        }
+        if let Some(Err(reason)) = &expected.inputs {
+            return Err(anyhow!(reason.clone()).context(CheckFilesUnavailable));
+        }
+        self.run_selected_inner(
+            attempt,
+            check_id,
+            expected.workspace.trip,
+            Some(expected),
+            None,
+        )
+        .and_then(browser_check_run_result)
+    }
+
+    fn run_selected_inner(
+        &self,
+        attempt: &str,
+        check_id: &str,
+        trip: bool,
+        expected: Option<&CheckObservation>,
+        browser_receipt: Option<CheckLaunchReceipt<'_>>,
+    ) -> Result<BrowserCheckRun> {
         self.store
             .require_execution_unheld("selected check execution")?;
-        crate::delivery::round::live(&self.store, attempt)?;
-        let (identity, authorization) = {
+        let (identity, authority, observed, rerun) = {
             let reader = self.store.independent_reader()?;
-            let connection = reader.lock()?;
-            let identity = single_agent_check_identity(&connection, attempt, check_id)?
-                .ok_or_else(|| {
-                    anyhow!("the selected check is not current for this run's frozen candidate")
-                })?;
-            let authorization =
-                single_agent_check_authorization(&connection, attempt, check_id, &identity)?;
-            (identity, authorization)
-        };
-        let authority = match authorization {
-            SingleAgentCheckAuthorization::Authorized(id) => {
-                SelectedCheckAuthority::SingleAgent(id)
+            let mut connection = reader.lock()?;
+            let db = connection.transaction()?;
+            if let Some(receipt) = browser_receipt {
+                receipt.require_candidate(&db, attempt)?;
             }
-            SingleAgentCheckAuthorization::TaskAccess(grant_id) => {
-                SelectedCheckAuthority::TaskAccess {
-                    grant_id,
-                    single_agent: true,
+            if let Some(observed) = expected {
+                observed.require_current(&db, attempt)?;
+            }
+            let identity = selected_identity(&db, attempt, check_id, trip)?.context(if trip {
+                "selected check is unavailable for the current selection revision"
+            } else {
+                "the selected check is not current for this run's frozen candidate"
+            })?;
+            identity.executable_ready()?;
+            let authority = if trip {
+                crate::trip::require_attempt_ready(&db, attempt, None)
+                    .map_err(before_reservation)?;
+                identity.require_local()?;
+                selected_check_authority(
+                    &db, attempt, check_id, identity.selected_revision, &identity.command_hash,
+                    &identity.scope_hash, &identity.command_kind, identity.executable.as_deref(), &identity.cwd,
+                )?.ok_or_else(|| {
+                    if expected.is_some() {
+                        anyhow::Error::new(CheckChanged)
+                    } else {
+                        anyhow!("selected check is denied or awaiting a service-check permission decision")
+                    }
+                })?
+            } else {
+                match single_agent_check_authorization(&db, attempt, check_id, &identity)? {
+                    SingleAgentCheckAuthorization::Authorized(id) => {
+                        SelectedCheckAuthority::SingleAgent(id)
+                    }
+                    SingleAgentCheckAuthorization::TaskAccess(grant_id) => {
+                        SelectedCheckAuthority::TaskAccess {
+                            grant_id,
+                            single_agent: true,
+                        }
+                    }
+                    _ if expected.is_some() => return Err(CheckChanged.into()),
+                    _ => bail!(
+                        "the selected check is not authorized for this exact command and candidate"
+                    ),
                 }
-            }
-            SingleAgentCheckAuthorization::Missing | SingleAgentCheckAuthorization::Denied => {
-                bail!("the selected check is not authorized for this exact command and candidate")
-            }
+            };
+            let rerun = if browser_receipt.and_then(|r| r.rerun).is_some() {
+                Some(
+                    rerun_window(&db, attempt, &identity.candidate_hash, check_id)?.context(
+                        "The task or a check is on hold. Refresh before running this check again.",
+                    )?,
+                )
+            } else {
+                None
+            };
+            (
+                identity,
+                authority,
+                CheckObservation::read(&db, attempt, trip)?,
+                rerun,
+            )
         };
+        crate::delivery::round::live(&self.store, attempt).map_err(before_reservation)?;
         let schedule_limit =
             self.capture_schedule_limit(attempt, identity.timeout_seconds as u64)?;
-        let (spec, inputs_hash) = selected_check_spec(&SelectedCommand {
-            workspace: &identity.workspace,
-            kind: &identity.command_kind,
-            executable: identity.executable.clone(),
-            arguments: identity.arguments.as_deref(),
-            shell: identity.shell.clone(),
-            cwd: &identity.cwd,
-            timeout_seconds: identity.timeout_seconds,
-            revision: identity.selected_revision,
-            relevant_inputs: &identity.relevant_inputs,
-        })?;
+        let (spec, inputs_hash) = identity.spec().map_err(before_reservation)?;
+        if matches!(expected.and_then(|e| e.inputs.as_ref()), Some(Ok(hash)) if *hash != inputs_hash)
+        {
+            return Err(CheckChanged.into());
+        }
         self.run(
             attempt,
             check_id,
             &spec,
             Some(SelectedCheckBinding {
+                observed: Some(observed),
+                automatic: expected.is_some(),
+                rerun,
                 schedule_limit,
                 check_id: check_id.to_owned(),
                 selected_revision: identity.selected_revision,
@@ -935,12 +3357,10 @@ impl CheckService {
                 exact_command_hash: identity.command_hash,
                 scope_hash: identity.scope_hash,
             }),
-            false,
-            None,
+            browser_receipt.is_some(),
+            browser_receipt,
         )
-        .and_then(browser_check_run_result)
     }
-
     fn capture_schedule_limit(
         &self,
         attempt: &str,
@@ -1172,22 +3592,43 @@ impl CheckService {
             selected.as_ref(),
             browser_receipt,
         )?;
-        let (workspace, candidate, snapshot) = match reservation {
+        let (workspace, candidate, snapshot, verified) = match reservation {
             CheckReservation::Reserved {
                 workspace,
                 candidate,
                 snapshot,
-            } => (workspace, candidate, snapshot),
+                verified,
+            } => (workspace, candidate, snapshot, verified),
             CheckReservation::Existing(existing) => return Ok(BrowserCheckRun::Existing(existing)),
         };
-        if let Err(error) = self.verify_candidate(&snapshot, &workspace, &candidate) {
-            self.finish_unspawned(&id, "precondition_failed", &format!("{error:#}"))?;
-            return Err(error);
-        }
+        let refusal = |status: &str, error: anyhow::Error| -> Result<BrowserCheckRun> {
+            self.finish_unspawned(&id, status, &format!("{error:#}"))?;
+            if verified.trip && selected.is_some() {
+                let message = error.to_string();
+                return Err(error.context(CheckLaunchError(id.clone())).context(message));
+            }
+            if selected.is_some() {
+                return Err(error.context(CheckLaunchError(id.clone())));
+            }
+            Err(error)
+        };
+        let prepared = self
+            .candidate_for_launch(attempt, &snapshot, &workspace, &candidate)
+            .and_then(|files| {
+                let reader = self.store.independent_reader()?;
+                crate::delivery::round::require(&*reader.lock()?, attempt)?;
+                Ok(CheckHandoff {
+                    workspace: &verified,
+                    files,
+                })
+            });
+        let handoff = match prepared {
+            Ok(handoff) => handoff,
+            Err(error) => return refusal("precondition_failed", error),
+        };
         let check_root = self.root.join(&id);
         if let Err(error) = std::fs::create_dir_all(&check_root) {
-            self.finish_unspawned(&id, "launch_failed", &format!("{error:#}"))?;
-            return Err(error.into());
+            return refusal("launch_failed", error.into());
         }
         let execution_cwd = match crate::trip::contained_path(
             Path::new(&workspace),
@@ -1195,26 +3636,18 @@ impl CheckService {
             true,
         ) {
             Ok(path) => path,
-            Err(error) => {
-                self.finish_unspawned(&id, "precondition_failed", &format!("{error:#}"))?;
-                return Err(error);
-            }
+            Err(error) => return refusal("precondition_failed", error),
         };
         if !execution_cwd.is_dir() {
-            self.finish_unspawned(
-                &id,
+            return refusal(
                 "precondition_failed",
-                "selected check working directory is no longer a contained directory",
-            )?;
-            bail!("selected check working directory is no longer a contained directory")
+                anyhow!("selected check working directory is no longer a contained directory"),
+            );
         }
         let mut command =
             match self.check_command(attempt, &workspace, &spec.executable, &check_root) {
                 Ok(command) => command,
-                Err(error) => {
-                    self.finish_unspawned(&id, "precondition_failed", &error.to_string())?;
-                    return Err(error);
-                }
+                Err(error) => return refusal("precondition_failed", error),
             };
         command
             .args(&spec.arguments)
@@ -1222,7 +3655,8 @@ impl CheckService {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        let (mut child, pgid, boot_identity) = match self.spawn_reserved_check(
+        let (mut child, pgid, boot_identity) = match self.spawn_bound_check(
+            handoff,
             &id,
             suite,
             &mut command,
@@ -1230,10 +3664,7 @@ impl CheckService {
             selected.as_ref(),
         ) {
             Ok(spawned) => spawned,
-            Err(error) => {
-                self.finish_unspawned(&id, "launch_failed", &format!("{error:#}"))?;
-                return Err(error);
-            }
+            Err(error) => return refusal("launch_failed", error),
         };
         let root = child.id();
         let start = match self.start_marker(root, Instant::now() + PROCESS_INSPECTION_TIMEOUT) {
@@ -1376,12 +3807,20 @@ impl CheckService {
             let worker_start = start.clone();
             let cleanup_limit = schedule_limit.clone();
             let (transfer, owned_child) = std::sync::mpsc::channel();
+            #[cfg(test)]
+            let finished = BACKGROUND_FINISHED.take();
+            #[cfg(test)]
+            let resume = BEFORE_BACKGROUND_COMPLETION.take();
             let worker = std::thread::Builder::new()
                 .name(format!("check-{id}"))
                 .spawn(move || {
                     let Ok((child, stdout, stderr)) = owned_child.recv() else {
                         return;
                     };
+                    #[cfg(test)]
+                    if let Some(resume) = resume {
+                        let _ = resume.recv_timeout(Duration::from_secs(15));
+                    }
                     if let Err(error) = service.complete_running_check(
                         worker_id.clone(),
                         worker_attempt,
@@ -1401,6 +3840,10 @@ impl CheckService {
                         || service.process_inventory(),
                     ) {
                         tracing::error!(check_id = %worker_id, %error, "check completion failed");
+                    }
+                    #[cfg(test)]
+                    if let Some(sender) = finished {
+                        let _ = sender.send(());
                     }
                 });
             let failed = match worker {
@@ -1780,9 +4223,32 @@ impl CheckService {
         schedule_limit: Option<&ScheduledCheckLimit>,
     ) -> Result<Option<i32>> {
         let mut connection = self.store.admission_connection()?;
-        let tx = connection.transaction()?;
+        let read = connection.transaction()?;
+        let stopped = task_check_stopped(&read, attempt, id)?;
+        let grant = check_grant(&read, attempt, id)?;
+        let prepared = if grant.is_some() && !stopped {
+            let workspace = CheckWorkspace::binding(&read, attempt, false)?;
+            let inspection = CheckInspection::prepare(&read, attempt, &workspace, None, None)?;
+            Some((workspace, inspection))
+        } else {
+            None
+        };
+        read.commit()?;
+        let _gate = self.store.lock()?;
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut exit_code = if recovery_required { None } else { exit_code };
-        if task_check_stopped(&tx, attempt, id)? {
+        if stopped
+            || crate::workflow::end::blocks_attempt(&tx, attempt)?
+            || check_grant(&tx, attempt, id)? != grant
+            || grant
+                .as_deref()
+                .is_some_and(|g| task_access::recheck_grant_in(&tx, attempt, g).is_err())
+            || prepared.is_some_and(|(workspace, inspection)| {
+                workspace.revalidate(&tx, attempt).is_err()
+                    || inspection.grant != grant
+                    || inspection.verify().is_err()
+            })
+        {
             evidence["task_access_stop_reason"] = TASK_CHECK_STOP.into();
             exit_code = None;
         }
@@ -1802,8 +4268,10 @@ impl CheckService {
                 launch_state=CASE WHEN ?1 THEN 'cleanup_unknown' ELSE 'finished' END,
                 exit_code=?2,evidence_json=json_patch(evidence_json,?3),finished_at=CASE WHEN ?1 THEN NULL ELSE ?4 END,
                 elapsed_millis=?5,freshness_state=CASE WHEN ?2=0 THEN 'current' ELSE 'failed' END
-             WHERE id=?6 AND status='running'",
-            params![recovery_required, if recovery_required { None } else { exit_code }, evidence.to_string(), now, elapsed.as_millis() as i64, id],
+             WHERE id=?6 AND status='running' AND attempt_id=?7
+               AND json_extract(evidence_json,'$.task_access_grant_id') IS ?8",
+            params![recovery_required, if recovery_required { None } else { exit_code }, evidence.to_string(),
+                now, elapsed.as_millis() as i64, id, attempt, grant],
         )?;
         if changed != 1 {
             bail!("check completion lost its running reservation")
@@ -1835,7 +4303,74 @@ impl CheckService {
         browser_receipt: Option<CheckLaunchReceipt<'_>>,
     ) -> Result<CheckReservation> {
         let mut connection = self.store.admission_connection()?;
-        let tx = connection.transaction()?;
+        // Replay and reject stale selections before touching a workspace that
+        // may have since been retired. Repeat both checks under the writer.
+        if let Some(request) = browser_receipt {
+            let read = connection.transaction()?;
+            let receipt = request.launch;
+            if let Some(existing) = browser_launch_receipt_in(
+                &read,
+                receipt.operation_id,
+                receipt.operation_kind,
+                receipt.input_hash,
+            )? {
+                return Ok(CheckReservation::Existing(existing));
+            }
+            request.require_candidate(&read, attempt)?;
+        }
+        let single_agent = selected.is_some_and(|value| {
+            matches!(
+                value.authority,
+                SelectedCheckAuthority::SingleAgent(_)
+                    | SelectedCheckAuthority::TaskAccess {
+                        single_agent: true,
+                        ..
+                    }
+            )
+        });
+        let read = connection.transaction()?;
+        let observed = CheckObservation::read(&read, attempt, !single_agent)?;
+        if let Some(expected) = selected.and_then(|s| s.observed.as_ref()) {
+            expected.require_current(&read, attempt)?;
+        }
+        let verified = observed.workspace.clone();
+        let workspace: String = read.query_row(
+            "SELECT path FROM workspaces WHERE attempt_id=?1 AND state='ready'",
+            [attempt],
+            |r| r.get(0),
+        )?;
+        let identity = selected
+            .map(|s| s.marker_identity(&read, attempt))
+            .transpose()?;
+        let inspection =
+            CheckInspection::prepare(&read, attempt, &verified, identity.as_ref(), selected)
+                .map_err(before_reservation)?;
+        if let Some((identity, binding)) = identity.as_ref().zip(selected) {
+            if identity.spec().map_err(before_reservation)?.1 != binding.inputs_hash {
+                return Err(CheckChanged.into());
+            }
+        }
+        read.commit()?;
+        let cwd = crate::trip::contained_path(
+            Path::new(&workspace),
+            spec.cwd.to_string_lossy().as_ref(),
+            true,
+        )
+        .map_err(before_reservation)?;
+        if !cwd.is_dir() {
+            return Err(before_reservation(anyhow!(
+                "selected check working directory does not exist"
+            )));
+        }
+        #[cfg(test)]
+        if let Some(change) = BEFORE_CHECK_RESERVE.take() {
+            change();
+        }
+        if selected.is_some() {
+            executable_ready(&spec.executable)?;
+        }
+        let _gate = self.store.lock()?;
+        let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         if let Some(request) = browser_receipt {
             let receipt = request.launch;
             if let Some(existing) = browser_launch_receipt_in(
@@ -1847,6 +4382,19 @@ impl CheckService {
                 return Ok(CheckReservation::Existing(existing));
             }
             request.require_candidate(&tx, attempt)?;
+        }
+        self.store.cleanup.running()?;
+        observed.require_current(&tx, attempt)?;
+        if let Err(error) = inspection.verify() {
+            if let Some(io) = error.downcast_ref::<std::io::Error>() {
+                if io.kind() != std::io::ErrorKind::NotFound {
+                    return Err(error);
+                }
+            }
+            return Err(CheckChanged.into());
+        }
+        if crate::workflow::end::blocks_attempt(&tx, attempt)? {
+            bail!("End prevents reserving checks")
         }
         if checks_held(&tx, attempt)? {
             return Err(ChecksHeld.into());
@@ -1865,79 +4413,126 @@ impl CheckService {
                 bail!("Scheduled check has no captured original execution bound")
             }
         }
-        if !task_access::can_advance_in(&tx, attempt)? {
-            bail!(TASK_CHECK_STOP)
-        }
-        let single_agent = selected.is_some_and(|value| {
-            matches!(
-                value.authority,
-                SelectedCheckAuthority::SingleAgent(_)
-                    | SelectedCheckAuthority::TaskAccess {
-                        single_agent: true,
-                        ..
-                    }
-            )
-        });
         let phase = if single_agent {
             "awaiting_checks"
         } else {
             "checks"
         };
         let row:(String,String,String,bool,bool)=tx.query_row(
-            "SELECT w.path,a.candidate_hash,s.id,EXISTS(SELECT 1 FROM sessions x JOIN role_generations rg ON rg.id=x.role_generation_id WHERE rg.attempt_id=a.id AND rg.role!='manager' AND x.status NOT IN ('exited','launch_failed')),EXISTS(SELECT 1 FROM check_runs cr WHERE cr.attempt_id=a.id AND cr.status IN ('launch_reserved','running','recovery_required')) FROM attempts a JOIN workspaces w ON w.attempt_id=a.id JOIN snapshots s ON s.attempt_id=a.id AND s.kind='candidate' AND s.manifest_hash=a.candidate_hash WHERE a.id=?1 AND a.phase=?2 AND a.status='running' AND w.state='ready' ORDER BY s.created_at DESC LIMIT 1",
-            params![attempt,phase],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?))
+            "SELECT w.path,a.candidate_hash,s.id,
+                EXISTS(SELECT 1 FROM sessions x JOIN role_generations rg ON rg.id=x.role_generation_id
+                    WHERE rg.attempt_id=a.id AND rg.role!='manager' AND x.status NOT IN ('exited','launch_failed')),
+                EXISTS(SELECT 1 FROM check_runs cr WHERE cr.attempt_id=a.id
+                    AND cr.status IN ('launch_reserved','running','recovery_required','launch_ambiguous'))
+             FROM attempts a JOIN workspaces w ON w.attempt_id=a.id
+             JOIN snapshots s ON s.attempt_id=a.id AND s.kind='candidate' AND s.manifest_hash=a.candidate_hash
+             WHERE a.id=?1 AND a.phase=?2 AND a.status=?4 AND w.state='ready' AND s.complete=1
+               AND (?2!='awaiting_checks' OR EXISTS(SELECT 1 FROM workflow_result_bindings r
+                    WHERE r.attempt_id=a.id AND r.state='awaiting_checks' AND r.snapshot_id=s.id))
+               AND (NOT ?3 OR EXISTS(SELECT 1 FROM sealed_local_candidates seal
+                    WHERE seal.attempt_id=a.id AND seal.candidate_hash=a.candidate_hash AND seal.snapshot_id=s.id))
+             ORDER BY s.rowid DESC LIMIT 1",
+            params![attempt,phase,selected.and_then(|s| s.observed.as_ref()).is_some()
+                && crate::workspace::branch::managed(&tx, attempt)?,
+                selected.map_or("running", SelectedCheckBinding::launch_status)],
+            |row|Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?))
         ).optional()?.ok_or_else(||anyhow!("running checks phase, workspace, or exact frozen candidate is unavailable"))?;
         if row.3 || row.4 {
-            bail!("check ownership conflicts with an active role or check")
+            return Err(CheckChanged.into());
         }
         if !single_agent {
-            crate::trip::require_attempt_ready(&tx, attempt, None)?;
-        }
-        let cwd = crate::trip::contained_path(
-            Path::new(&row.0),
-            spec.cwd.to_string_lossy().as_ref(),
-            true,
-        )?;
-        if !cwd.is_dir() {
-            bail!("selected check working directory does not exist")
-        }
-        if let Some(selected) = selected.filter(|_| single_agent) {
-            let current = single_agent_check_identity(&tx, attempt, &selected.check_id)?
-                .ok_or_else(|| anyhow!("selected check changed before reservation"))?;
-            if current.selected_revision != selected.selected_revision
-                || current.command_hash != selected.exact_command_hash
-                || current.scope_hash != selected.scope_hash
-                || current.candidate_hash != row.1
-            {
-                bail!("selected check command, selection, configuration or candidate changed before reservation")
-            }
-        } else if let Some(selected) = selected {
-            let (revision,kind,executable,arguments,shell,current_cwd):(i64,String,Option<String>,Option<String>,Option<String>,String)=tx.query_row(
-                "SELECT a.selected_checks_revision,c.command_kind,c.executable,c.arguments_json,c.shell_command,c.cwd
-                 FROM attempts a JOIN trip_selected_checks s ON s.attempt_id=a.id AND s.revision=a.selected_checks_revision
-                 JOIN trip_verification_checks c ON c.id=s.check_id AND c.enabled=1
-                 WHERE a.id=?1 AND s.check_id=?2 AND s.required=1",
-                params![attempt,selected.check_id],|entry|Ok((entry.get(0)?,entry.get(1)?,entry.get(2)?,entry.get(3)?,entry.get(4)?,entry.get(5)?))
-            ).optional()?.ok_or_else(||anyhow!("selected check changed before reservation"))?;
-            let current_command = crate::store::json_hash(&serde_json::json!({
-                "kind":kind,"executable":executable,"arguments":arguments,"shell":shell,"cwd":current_cwd
-            }))?;
-            if revision != selected.selected_revision
-                || current_command != selected.exact_command_hash
-            {
-                bail!("selected check command or selection revision changed before reservation")
-            }
+            crate::trip::require_attempt_ready_state(&tx, attempt, None)?;
         }
         if let Some(binding) = selected {
-            if let SelectedCheckAuthority::TaskAccess {
-                grant_id,
-                single_agent,
-            } = &binding.authority
+            let current = binding.marker_identity(&tx, attempt)?;
+            if identity.as_ref() != Some(&current)
+                || current.candidate_hash != row.1
+                || row.0 != workspace
             {
-                binding.require_task_access(&tx, attempt, grant_id, *single_agent)?;
+                return Err(CheckChanged.into());
+            }
+            if single_agent {
+                if !single_agent_check_clear(&tx, attempt, None)?
+                    || single_agent_check_run(&tx, attempt, &binding.check_id, &current)?
+                        .is_some_and(|run| run.status != "not_started" && run.passed != Some(false))
+                {
+                    return Err(CheckChanged.into());
+                }
+                // Exact decisions need the run-bound retry audit. Task access
+                // was inspected before the gate and cannot authorize retries.
+                if let SelectedCheckAuthority::SingleAgent(id) = &binding.authority {
+                    if !matches!(single_agent_authorization(&tx, attempt, &binding.check_id, &current, false)?,
+                        SingleAgentCheckAuthorization::Authorized(actual) if actual == *id)
+                    {
+                        return Err(CheckChanged.into());
+                    }
+                }
+            } else {
+                let explicit_once = match &binding.authority {
+                    SelectedCheckAuthority::Exact(id) if !binding.automatic => tx.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM trip_check_authorizations WHERE id=?1
+                         AND decision='approved' AND lifetime='once' AND consumed_at IS NULL)",
+                        [id],
+                        |r| r.get::<_, bool>(0),
+                    )?,
+                    _ => false,
+                };
+                let prior = tx.query_row(&format!(
+                    "SELECT c.id,c.inputs_hash,({}),c.suite_name=c.check_id
+                       AND c.check_suite_version=?4 AND c.executable=?5 AND c.arguments_json=?6
+                       AND c.cwd=?7 AND c.acceptance_coverage_json=?8
+                     FROM check_runs c WHERE c.attempt_id=?1 AND c.candidate_hash=?2 AND c.check_id=?3
+                       AND c.selected_check_revision=?4 {}", trip_pass_sql(), effective_run_order()),
+                    params![attempt, row.1, binding.check_id, binding.selected_revision,
+                        spec.executable.to_str(), serde_json::to_string(&spec.arguments)?, cwd.to_str(),
+                        binding.acceptance_coverage],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, bool>(2)?, r.get::<_, bool>(3)?)),
+                ).optional()?;
+                let retry = match (browser_receipt.and_then(|r| r.rerun), prior) {
+                    (Some((reviewed, revision)), Some((previous, Some(inputs), true, true)))
+                        if previous == reviewed
+                            && inputs == binding.inputs_hash
+                            && revision == binding.selected_revision
+                            && !binding.automatic
+                            && binding.rerun.is_some()
+                            && crate::workflow::unsettled_effects(&tx, attempt)?.is_empty()
+                            && matches!(
+                                binding.authority,
+                                SelectedCheckAuthority::Exact(_)
+                                    | SelectedCheckAuthority::Family { .. }
+                            ) =>
+                    {
+                        None
+                    }
+                    (None, None) => None,
+                    (None, Some((_, _, false, _))) if explicit_once => {
+                        Some(binding.check_id.as_str())
+                    }
+                    _ => return Err(CheckChanged.into()),
+                };
+                if trip_blocker(&tx, attempt, &row.1, retry)?.is_some() {
+                    return Err(CheckChanged.into());
+                }
             }
         }
-        tx.execute("INSERT INTO check_runs(id,attempt_id,candidate_hash,executable,arguments_json,cwd,status,evidence_json,created_at,suite_name,check_suite_version,launch_state,check_id,selected_check_revision,inputs_hash,acceptance_coverage_json,freshness_state) VALUES(?1,?2,?3,?4,?5,?6,'launch_reserved',?7,?8,?9,?10,'reserved',?11,?12,?13,?14,'reserved')",params![id,attempt,row.1,spec.executable.to_string_lossy(),serde_json::to_string(&spec.arguments)?,cwd.to_string_lossy(),serde_json::json!({"suite":suite,"ownership":"reserved"}).to_string(),Utc::now().to_rfc3339(),suite,spec.suite_version,selected.map(|value|value.check_id.as_str()),selected.map(|value|value.selected_revision),selected.map(|value|value.inputs_hash.as_str()),selected.map(|value|value.acceptance_coverage.as_str()).unwrap_or("[]")])?;
+        let mut evidence = serde_json::json!({"suite":suite,"ownership":"reserved"});
+        if let Some(SelectedCheckAuthority::SingleAgent(authorization)) =
+            selected.map(|s| &s.authority)
+        {
+            // Acceptance can verify the permission actually used, even if
+            // the clock changed between the decision and this reservation.
+            evidence["check_authorization_id"] = serde_json::json!(authorization);
+        }
+        tx.execute(
+            "INSERT INTO check_runs(id,attempt_id,candidate_hash,executable,arguments_json,cwd,status,
+               evidence_json,created_at,suite_name,check_suite_version,launch_state,check_id,
+               selected_check_revision,inputs_hash,acceptance_coverage_json,freshness_state)
+             VALUES(?1,?2,?3,?4,?5,?6,'launch_reserved',?7,?8,?9,?10,'reserved',?11,?12,?13,?14,'reserved')",
+            params![id, attempt, row.1, spec.executable.to_string_lossy(), serde_json::to_string(&spec.arguments)?,
+                cwd.to_string_lossy(), evidence.to_string(), Utc::now().to_rfc3339(), suite, spec.suite_version,
+                selected.map(|s| s.check_id.as_str()), selected.map(|s| s.selected_revision),
+                selected.map(|s| s.inputs_hash.as_str()), selected.map(|s| s.acceptance_coverage.as_str()).unwrap_or("[]")],
+        )?;
         if let Some(selected) = selected {
             if !single_agent {
                 let current_scope = crate::store::json_hash(&serde_json::json!({
@@ -1973,7 +4568,7 @@ impl CheckService {
                            AND id=(SELECT latest.id FROM workflow_check_authorizations latest
                              WHERE latest.attempt_id=?3 AND latest.check_id=?4 AND latest.selected_revision=?5
                                AND latest.exact_command_hash=?6 AND latest.scope_hash=?7
-                             ORDER BY latest.created_at DESC,latest.rowid DESC LIMIT 1)",
+                             ORDER BY latest.rowid DESC LIMIT 1)",
                         params![Utc::now().to_rfc3339(),authorization_id,attempt,selected.check_id,
                             selected.selected_revision,selected.exact_command_hash,selected.scope_hash],
                     )?;
@@ -1993,7 +4588,7 @@ impl CheckService {
                                AND latest.selected_revision=trip_check_authorizations.selected_revision
                                AND latest.exact_command_hash=trip_check_authorizations.exact_command_hash
                                AND latest.scope_hash=trip_check_authorizations.scope_hash
-                             ORDER BY latest.created_at DESC,latest.rowid DESC LIMIT 1)",
+                             ORDER BY latest.rowid DESC LIMIT 1)",
                         params![Utc::now().to_rfc3339(),authorization_id,attempt,selected.check_id,
                             selected.selected_revision,selected.exact_command_hash,selected.scope_hash],
                     )?;
@@ -2020,7 +4615,7 @@ impl CheckService {
                                    AND latest.selected_revision=authorization.selected_revision
                                    AND latest.exact_command_hash=authorization.exact_command_hash
                                    AND latest.scope_hash=authorization.scope_hash
-                                 ORDER BY latest.created_at DESC,latest.rowid DESC LIMIT 1))",
+                                 ORDER BY latest.rowid DESC LIMIT 1))",
                             params![authorization_id,attempt,selected.check_id,selected.selected_revision,
                                 selected.exact_command_hash,selected.scope_hash,id],
                             |row| row.get(0),
@@ -2033,7 +4628,7 @@ impl CheckService {
                         "SELECT COALESCE((SELECT decision='denied' FROM trip_check_authorizations
                          WHERE attempt_id=?1 AND check_id=?2 AND selected_revision=?3
                            AND exact_command_hash=?4 AND scope_hash=?5
-                         ORDER BY created_at DESC,rowid DESC LIMIT 1),0)",
+                         ORDER BY rowid DESC LIMIT 1),0)",
                         params![
                             attempt,
                             selected.check_id,
@@ -2046,22 +4641,8 @@ impl CheckService {
                     if denied {
                         bail!("selected check was denied before reservation")
                     }
-                    let (kind,executable,cwd):(String,Option<String>,String)=tx.query_row(
-                        "SELECT c.command_kind,c.executable,c.cwd FROM trip_selected_checks s
-                         JOIN trip_verification_checks c ON c.id=s.check_id JOIN attempts a ON a.id=s.attempt_id
-                         WHERE s.attempt_id=?1 AND s.check_id=?2 AND s.revision=a.selected_checks_revision",
-                        params![attempt,selected.check_id],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?)))?;
-                    let family = crate::permissions::service_check_family(
-                        &tx,
-                        attempt,
-                        &kind,
-                        executable.as_deref(),
-                        &cwd,
-                    )?;
-                    if crate::permissions::matching_service_check_rule(&tx, attempt, &family)?
-                        != Some((id.clone(), *revision))
-                    {
-                        bail!("service-check permission rule changed before reservation")
+                    if !inspection.matches_rule(&tx, attempt, id, *revision)? {
+                        return Err(CheckChanged.into());
                     }
                     if tx.execute("UPDATE trip_check_permission_rules SET use_count=use_count+1,last_used_at=?1
                         WHERE id=?2 AND revision=?3 AND revoked_at IS NULL",params![Utc::now().to_rfc3339(),id,revision])? != 1 {
@@ -2094,9 +4675,10 @@ impl CheckService {
                     "origin_authorization_id":origin_authorization_id,
                 }),
             });
-            let authority = serde_json::json!({
+            let mut authority = serde_json::json!({
                 "attempt_id":attempt,
                 "check_run_id":id,
+                "prior_run_id":request.rerun.map(|r| r.0),
                 "check_id":selected.map(|selected| selected.check_id.as_str()),
                 "candidate_hash":&row.1,
                 "snapshot_id":&row.2,
@@ -2109,6 +4691,15 @@ impl CheckService {
                 "selected_authority":selected_authority,
                 "spec":spec,
             });
+            if matches!(
+                selected.and_then(|s| s.rerun),
+                Some(RerunWindow::PeerApproval)
+            ) {
+                let hold = crate::coordinator::current_attention_hold(&tx, attempt, "needs_input")?
+                    .filter(|hold| hold.reason == "check_needs_approval")
+                    .context(CheckChanged)?;
+                authority["peer_approval_hold_id"] = hold.event_id.into();
+            }
             match reserve_browser_launch_receipt_in(
                 &tx,
                 request.launch,
@@ -2126,12 +4717,46 @@ impl CheckService {
             workspace: row.0,
             candidate: row.1,
             snapshot: row.2,
+            verified,
         })
     }
 
+    fn candidate_for_launch(
+        &self,
+        attempt: &str,
+        snapshot: &str,
+        workspace: &str,
+        hash: &str,
+    ) -> Result<CandidateFiles> {
+        let reader = self.store.independent_reader()?;
+        let files = {
+            let mut connection = reader.lock()?;
+            let db = connection.transaction()?;
+            let raw: String = db.query_row(
+                "SELECT s.manifest_json FROM snapshots s JOIN attempts a ON a.id=s.attempt_id
+                 JOIN workspaces w ON w.attempt_id=a.id AND w.path=?3 AND w.state='ready'
+                 WHERE s.id=?1 AND a.id=?2 AND s.kind='candidate' AND s.complete=1
+                   AND s.manifest_hash=?4 AND a.candidate_hash=s.manifest_hash
+                   AND (s.workspace_id IS NULL OR s.workspace_id=w.id)
+                   AND (s.workspace_hash IS NULL OR s.workspace_hash=s.manifest_hash)",
+                params![snapshot, attempt, workspace, hash],
+                |r| r.get(0),
+            )?;
+            let expected: SnapshotManifest = serde_json::from_str(&raw)?;
+            if crate::store::json_hash(&expected)? != hash {
+                bail!("Frozen candidate manifest changed before launch")
+            }
+            CandidateFiles::capture(&db, attempt, Path::new(workspace), &expected)?
+        };
+        self.verify_candidate(snapshot, workspace, hash)?;
+        files.verify()?;
+        Ok(files)
+    }
+
     fn verify_candidate(&self, snapshot: &str, workspace: &str, hash: &str) -> Result<()> {
+        let reader = self.store.independent_reader()?;
         let (manifest, attempt) = {
-            let connection = self.store.lock()?;
+            let connection = reader.lock()?;
             connection.query_row(
                 "SELECT manifest_json,attempt_id FROM snapshots WHERE id=?1 AND manifest_hash=?2",
                 params![snapshot, hash],
@@ -2142,7 +4767,7 @@ impl CheckService {
         let temp = self.root.join(format!("verify-{}", uuid::Uuid::new_v4()));
         let (mut observed, _) =
             crate::snapshot::capture_task(&self.store, &attempt, Path::new(workspace), &temp)?;
-        let binding = crate::review::bind_checkout_delta(&self.store, &attempt, &mut observed);
+        let binding = crate::review::bind_checkout_delta(&reader, &attempt, &mut observed);
         std::fs::remove_dir_all(&temp)?;
         let observed_hash = binding?;
         if observed_hash != hash || serde_json::to_vec(&observed)? != serde_json::to_vec(&expected)?
@@ -2192,6 +4817,8 @@ impl CheckService {
         Ok(command)
     }
 
+    // The low-level process tests seed their own reserved row.
+    #[cfg(test)]
     fn spawn_reserved_check(
         &self,
         id: &str,
@@ -2200,38 +4827,153 @@ impl CheckService {
         schedule_limit: Option<&ScheduledCheckLimit>,
         selected: Option<&SelectedCheckBinding>,
     ) -> Result<(Child, i32, String)> {
+        let reader = self.store.admission_connection()?;
+        let attempt: String =
+            reader.query_row("SELECT attempt_id FROM check_runs WHERE id=?1", [id], |r| {
+                r.get(0)
+            })?;
+        let trip = selected.is_some_and(|binding| {
+            !matches!(
+                binding.authority,
+                SelectedCheckAuthority::SingleAgent(_)
+                    | SelectedCheckAuthority::TaskAccess {
+                        single_agent: true,
+                        ..
+                    }
+            )
+        });
+        let verified = CheckWorkspace::binding(&reader, &attempt, trip)?;
+        let handoff = CheckHandoff {
+            workspace: &verified,
+            files: CandidateFiles::default(),
+        };
+        self.spawn_bound_check(handoff, id, suite, command, schedule_limit, selected)
+    }
+
+    fn spawn_bound_check(
+        &self,
+        handoff: CheckHandoff<'_>,
+        id: &str,
+        suite: &str,
+        command: &mut Command,
+        schedule_limit: Option<&ScheduledCheckLimit>,
+        selected: Option<&SelectedCheckBinding>,
+    ) -> Result<(Child, i32, String)> {
+        let CheckHandoff {
+            workspace: verified,
+            files,
+        } = handoff;
         let boot_identity = crate::supervisor::system_boot_identity()?;
         let mut admission = self.store.admission_connection()?;
         if let Some(limit) = schedule_limit {
             limit.require_runtime()?;
         }
-        let tx = admission.transaction()?;
-        let attempt: String = tx.query_row(
-            "SELECT attempt_id FROM check_runs WHERE id=?1 AND (?2 IS NULL OR check_id=?2)",
+        let attempt: String = admission.query_row(
+            "SELECT attempt_id FROM check_runs WHERE id=?1 AND check_id IS ?2",
             params![id, selected.map(|binding| &binding.check_id)],
             |row| row.get(0),
         )?;
+        let read = admission.transaction()?;
+        verified.revalidate(&read, &attempt)?;
+        let selection = selected
+            .map(|binding| binding.marker_identity(&read, &attempt))
+            .transpose()?;
+        let inspection =
+            CheckInspection::prepare(&read, &attempt, verified, selection.as_ref(), selected)?;
+        let observed = CheckObservation::read(&read, &attempt, verified.trip)?;
+        if selected
+            .and_then(|s| s.observed.as_ref())
+            .is_some_and(|prior| !prior.same_obligation(&observed))
+        {
+            bail!("Selected check changed after reservation")
+        }
+        let reviewed = selected
+            .zip(selection)
+            .map(|(binding, row)| -> Result<_> {
+                let (spec, inputs) = row.spec()?;
+                let cwd = crate::trip::contained_path(Path::new(&row.workspace), &row.cwd, true)?;
+                if inputs != binding.inputs_hash || command.get_current_dir() != Some(cwd.as_path())
+                {
+                    bail!("check inputs or workspace changed before launch")
+                }
+                let arguments = serde_json::to_string(&spec.arguments)?;
+                Ok((row, spec.executable, arguments, spec.suite_version))
+            })
+            .transpose()?;
+        inspection.verify()?;
+        read.commit()?;
+        // Drop the inspection snapshot before taking the spawn gate.
+        #[cfg(test)]
+        if let Some(commit) = BEFORE_MARKER.take() {
+            commit();
+        }
+        if let Some((_, executable, _, _)) = &reviewed {
+            executable_ready(executable).map_err(|error| anyhow!(error.to_string()))?;
+        }
+        files.verify()?;
+        let connection = self.store.lock()?;
+        let tx = admission.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        self.store.cleanup.running()?;
+        if let Some(limit) = schedule_limit {
+            self.require_schedule_check_in(&tx, limit, true)?;
+        }
         if crate::workflow::end::blocks_attempt(&tx, &attempt)? {
             bail!("End prevents launching a check for this task")
         }
-        crate::workspace::setup::require_ready(&tx, &attempt)?;
+        // For a selection, observed.current below already compares the
+        // workspace, grant and policy together with the exact reservation.
+        if selected.is_none() {
+            verified.revalidate(&tx, &attempt)?;
+        }
+        if verified.trip {
+            crate::trip::require_attempt_ready_state(&tx, &attempt, None)?;
+        }
         if checks_held(&tx, &attempt)? {
             return Err(ChecksHeld.into());
         }
         if let Some(binding) = selected {
-            if !task_access::can_advance_in(&tx, &attempt)? {
-                bail!(TASK_CHECK_STOP)
+            if !observed.current(&tx, &attempt)? {
+                bail!("Selected check or workspace changed during preparation")
             }
-            if let SelectedCheckAuthority::TaskAccess {
-                grant_id,
-                single_agent,
-            } = &binding.authority
-            {
-                binding.require_task_access(&tx, &attempt, grant_id, *single_agent)?;
+            let current = binding.marker_identity(&tx, &attempt)?;
+            let (prepared, executable, arguments, suite_version) = reviewed
+                .as_ref()
+                .context("Missing selected command preparation")?;
+            let (grant, authorization) = match &binding.authority {
+                SelectedCheckAuthority::TaskAccess { grant_id, .. } => (Some(grant_id), None),
+                SelectedCheckAuthority::SingleAgent(id) => (None, Some(id)),
+                _ => (None, None),
+            };
+            if &current != prepared || !tx.query_row(
+                &format!("SELECT EXISTS(SELECT 1 FROM check_runs c JOIN attempts a ON a.id=c.attempt_id
+                 JOIN snapshots s ON s.attempt_id=a.id AND s.kind='candidate' AND s.manifest_hash=a.candidate_hash
+                 WHERE c.id=?1 AND c.check_id=?2 AND c.candidate_hash=a.candidate_hash AND a.status=?12
+                 AND s.complete=1 AND a.phase IN ('checks','awaiting_checks')
+                 AND c.selected_check_revision=?3 AND c.inputs_hash=?4
+                 AND c.cwd=?5 AND c.executable=?6 AND c.arguments_json=?7 AND c.check_suite_version=?8
+                 AND c.acceptance_coverage_json=?9 AND c.status='launch_reserved' AND ({})
+                 AND json_extract(c.evidence_json,'$.ownership')='reserved'
+                 AND json_extract(c.evidence_json,'$.task_access_grant_id') IS ?10
+                 AND json_extract(c.evidence_json,'$.check_authorization_id') IS ?11
+                 AND NOT EXISTS(SELECT 1 FROM check_runs rival WHERE rival.attempt_id=a.id
+                     AND rival.id!=c.id AND rival.status IN ('launch_reserved','running','recovery_required','launch_ambiguous'))
+                 AND c.id=(SELECT last.id FROM check_runs last WHERE last.attempt_id=a.id
+                    AND last.check_id=c.check_id AND last.candidate_hash=a.candidate_hash ORDER BY last.rowid DESC LIMIT 1)
+                 AND NOT EXISTS(SELECT 1 FROM sessions x JOIN role_generations g ON g.id=x.role_generation_id
+                   WHERE g.attempt_id=a.id AND g.role!='manager' AND x.status NOT IN ('exited','launch_failed')))",
+                    crate::recovery::CHECK_UNSPAWNED),
+                params![id, binding.check_id, binding.selected_revision, binding.inputs_hash,
+                    command.get_current_dir().and_then(Path::to_str), executable.to_str(), arguments,
+                    suite_version, binding.acceptance_coverage, grant, authorization, binding.launch_status()],
+                |r| r.get::<_, bool>(0),
+            )? {
+                bail!("check reservation changed before launch")
+            }
+            binding.require_marker_authority(&tx, &attempt, &inspection)?;
+            if !verified.trip && !single_agent_check_clear(&tx, &attempt, Some(id))? {
+                bail!("Single agent check ownership changed before launch")
             }
         }
-        // Keep the original spawn gate across the marker commit and process handoff.
-        let connection = self.store.lock()?;
         if let Some(binding) = selected.filter(|binding| {
             matches!(
                 &binding.authority,
@@ -2251,16 +4993,50 @@ impl CheckService {
                         params![binding.exact_command_hash,binding.scope_hash,Utc::now().to_rfc3339(),id],
                     )?;
         }
-        let changed = tx.execute(
-            "UPDATE check_runs SET launch_state='spawning',launch_boot_identity=?1,
+        files.verify()?;
+        inspection.verify()?;
+        // A changed reservation cannot be settled by the previous marker owner.
+        const MARKER_BINDING: &str = "json_array(rowid,candidate_hash,selected_check_revision,
+            inputs_hash,cwd,executable,arguments_json,check_suite_version,acceptance_coverage_json,
+            freshness_state,created_at)";
+        let (marker, marker_binding): (String, String) = tx
+            .query_row(
+                &format!(
+                    "UPDATE check_runs AS c SET launch_state='spawning',launch_boot_identity=?1,
                 evidence_json=json_set(evidence_json,'$.capture_incomplete',json('true'))
-             WHERE id=?2 AND status='launch_reserved' AND launch_state='reserved'",
-            params![boot_identity, id],
-        )?;
-        if changed != 1 {
-            bail!("check lost its pre-spawn reservation")
+             WHERE c.id=?2 AND c.status='launch_reserved' AND ({})
+               AND c.attempt_id=?3 AND c.suite_name=?4 AND c.check_id IS ?5
+             RETURNING evidence_json,{MARKER_BINDING}",
+                    crate::recovery::CHECK_UNSPAWNED
+                ),
+                params![
+                    boot_identity,
+                    id,
+                    attempt,
+                    suite,
+                    selected.map(|s| &s.check_id)
+                ],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?
+            .context("check lost its pre-spawn reservation")?;
+        let marked = CheckObservation::read(&tx, &attempt, verified.trip)?;
+        if !observed.same_obligation(&marked)
+            && !matches!(
+                selected.map(|b| &b.authority),
+                Some(SelectedCheckAuthority::TaskAccess {
+                    single_agent: true,
+                    ..
+                })
+            )
+        {
+            bail!("Selected check changed while marking launch")
         }
         tx.commit()?;
+        #[cfg(test)]
+        if let Some(change) = AFTER_MARKER.take() {
+            change();
+        }
         // A crash or write failure after spawn must leave output ownership
         // unresolved until positive EOF evidence has been saved.
         let check_schedule = |limit: &ScheduledCheckLimit| -> Result<()> {
@@ -2281,7 +5057,7 @@ impl CheckService {
                      WHERE latest.attempt_id=auth.attempt_id AND latest.check_id=auth.check_id
                        AND latest.selected_revision=auth.selected_revision
                        AND latest.exact_command_hash=auth.exact_command_hash AND latest.scope_hash=auth.scope_hash
-                     ORDER BY latest.created_at DESC,latest.rowid DESC LIMIT 1))",
+                     ORDER BY latest.rowid DESC LIMIT 1))",
                 params![authorization,limit.attempt,selected.check_id,selected.selected_revision,
                     selected.exact_command_hash,selected.scope_hash], |row| row.get(0),
             )?;
@@ -2298,52 +5074,117 @@ impl CheckService {
             }
             Ok(())
         };
-        if let Some(limit) = schedule_limit {
-            if let Err(error) = check_schedule(limit) {
-                // This caller still owns the marker and has not called spawn.
-                let message = format!("{error:#}");
-                connection.execute(
-                    "UPDATE check_runs SET status='launch_failed',launch_state='proven_nondelivery',
-                       launch_boot_identity=NULL,launch_error=?3,finished_at=?4,
-                       evidence_json=json_object('delivery','proven_nondelivery','error',?3)
-                     WHERE id=?1 AND status='launch_reserved' AND launch_state='spawning'
-                       AND launch_boot_identity=?2 AND recovery_root_pid IS NULL
-                       AND recovery_process_group_id IS NULL AND recovery_anchor_json IS NULL
-                       AND NOT EXISTS(SELECT 1 FROM check_processes WHERE check_id=?1)",
-                    params![id, boot_identity, message, Utc::now().to_rfc3339()],
-                )?;
-                return Err(error);
-            }
+        let record_refusal = |error: anyhow::Error| -> Result<anyhow::Error> {
+            let message = format!("{error:#}");
+            connection.execute(
+                &format!("UPDATE check_runs AS c SET status='launch_failed',launch_state='proven_nondelivery',
+                    launch_boot_identity=NULL,launch_error=?3,finished_at=?4,
+                    evidence_json=json_set(json_remove(c.evidence_json,'$.capture_incomplete'),
+                        '$.delivery','proven_nondelivery','$.error',?3)
+                  WHERE c.id=?1 AND c.launch_boot_identity=?2 AND c.evidence_json=?5
+                    AND c.attempt_id=?6 AND c.suite_name=?7 AND c.check_id IS ?8
+                    AND {MARKER_BINDING}=?9 AND {OWNED_SPAWN_MARKER}"),
+                params![id, boot_identity, message, Utc::now().to_rfc3339(), marker,
+                    attempt, suite, selected.map(|s| &s.check_id), marker_binding],
+            )?;
+            Ok(error)
+        };
+        if let Err(error) = self.store.cleanup.running()
+            .and_then(|_| schedule_limit.map_or(Ok(()), check_schedule))
+            .and_then(|_| {
+                if let Some(binding) = selected {
+                    let current = binding.marker_identity(&connection, &attempt)?;
+                    if !marked.current(&connection, &attempt)?
+                        || (!verified.trip && !single_agent_check_clear(&connection, &attempt, Some(id))?)
+                        || checks_held(&connection, &attempt)?
+                        || crate::workflow::end::blocks_attempt(&connection, &attempt)?
+                        || !connection.query_row(
+                            &format!("SELECT EXISTS(SELECT 1 FROM check_runs c JOIN attempts a ON a.id=c.attempt_id
+                             WHERE c.id=?1 AND c.attempt_id=?2 AND c.check_id=?3 AND c.candidate_hash=a.candidate_hash
+                               AND c.selected_check_revision=?4 AND c.launch_boot_identity=?5
+                               AND c.evidence_json=?6 AND a.status=?7 AND {OWNED_SPAWN_MARKER})"),
+                            params![id, attempt, binding.check_id, current.selected_revision, boot_identity, marker,
+                                binding.launch_status()],
+                            |r| r.get::<_, bool>(0),
+                        )?
+                    {
+                        bail!("Selected check ownership changed before launch")
+                    }
+                    binding.require_marker_authority(&connection, &attempt, &inspection)?;
+                }
+                Ok(())
+            })
+            .and_then(|_| {
+                #[cfg(test)]
+                if let Some(change) = BEFORE_FINAL_FILES.take() {
+                    change();
+                }
+                files.verify()
+            })
+            .and_then(|_| inspection.verify())
+            .and_then(|_| {
+                if let Some((_, executable, _, _)) = &reviewed {
+                    executable_ready(executable).map_err(|error| anyhow!(error.to_string()))?;
+                    marked.require_current(&connection, &attempt)?;
+                }
+                Ok(())
+            })
+        {
+            return Err(record_refusal(error)?);
         }
-        let spawned = spawn_check_process(command)
-            .with_context(|| format!("launch configured check {suite}"));
-        match spawned {
+        #[cfg(test)]
+        SPAWN_ATTEMPTS.set(SPAWN_ATTEMPTS.get() + 1);
+        match spawn_check_process(command) {
             Ok((child, pgid)) => Ok((child, pgid, boot_identity)),
-            Err(error) => {
-                let message = format!("{error:#}");
-                connection.execute(
-                    "UPDATE check_runs SET status='launch_failed',launch_state='failed',
-                        launch_error=?1,evidence_json=json_object('error',?1),finished_at=?2
-                     WHERE id=?3 AND status='launch_reserved' AND launch_state='spawning'
-                       AND launch_boot_identity=?4",
-                    params![message, Utc::now().to_rfc3339(), id, boot_identity],
-                )?;
+            Err(io) => {
+                // Unix exec reports ENOENT to the parent before the selected
+                // program can run. Keep the marker intact for uncertain errors.
+                let missing = io.raw_os_error() == Some(libc::ENOENT);
+                let error =
+                    anyhow::Error::new(io).context(format!("launch configured check {suite}"));
+                if missing {
+                    return Err(record_refusal(error)?);
+                }
                 Err(error)
             }
         }
     }
 
     fn finish_unspawned(&self, id: &str, status: &str, error: &str) -> Result<()> {
-        let connection = self.store.lock()?;
-        connection.execute(
+        let mut connection = self.store.lock()?;
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let now = Utc::now().to_rfc3339();
+        let changed = tx.execute(
             &format!(
                 "UPDATE check_runs AS c SET status=?1,launch_state='proven_nondelivery',
-                    launch_error=?2,evidence_json=json_object('error',?2,'delivery','proven_nondelivery'),
+                    launch_error=?2,evidence_json=json_set(evidence_json,'$.error',?2,'$.delivery','proven_nondelivery'),
                     finished_at=?3 WHERE c.id=?4 AND c.status='launch_reserved' AND ({})",
                 crate::recovery::CHECK_UNSPAWNED
             ),
-            params![status, error, Utc::now().to_rfc3339(), id],
+            params![status, error, now, id],
         )?;
+        if changed == 0 {
+            let attempt: Option<String> = tx.query_row(
+                "UPDATE check_runs SET status='recovery_required',launch_state='delivery_unknown'
+                 WHERE id=?1 AND status='launch_reserved' AND (launch_state='reserved'
+                    OR (launch_state='spawning' AND check_id IS NOT NULL
+                        AND NOT EXISTS(SELECT 1 FROM task_end_attempts WHERE attempt_id=check_runs.attempt_id)))
+                 RETURNING attempt_id",
+                [id], |r| r.get(0),
+            ).optional()?;
+            if let Some(attempt) = attempt {
+                record_check_recovery(
+                    &tx,
+                    &attempt,
+                    &now,
+                    serde_json::json!({
+                        "check_id":id, "observation":"conflicting_launch_evidence",
+                        "replacement_allowed":false,
+                    }),
+                )?;
+            }
+        }
+        tx.commit()?;
         Ok(())
     }
     fn fail_spawned(
@@ -2590,8 +5431,8 @@ impl CheckService {
                 true
             }
             "recovery_required" => true,
-            // Retry can supersede a capture-write failure before these readers
-            // are reaped. Terminal status never substitutes for observed EOF.
+            // Historical supersession and a terminal capture error both leave
+            // the reader owner responsible for observing EOF on each stream.
             "finished" | "retry_superseded" | "reconciled_interrupted" | "reconciled_cancelled" => {
                 if capture.unpersisted_processes.is_empty() {
                     return Ok(eof);
@@ -2894,7 +5735,7 @@ impl CheckService {
         let connection = self.store.lock()?;
         connection.execute(
             "UPDATE check_runs SET status='finished',launch_state='capture_failed',launch_error=?1,
-             evidence_json=json_patch(evidence_json,?2),exit_code=NULL,finished_at=?3 WHERE id=?4 AND status='running'",
+             evidence_json=json_patch(evidence_json,?2),exit_code=NULL,freshness_state='failed',finished_at=?3 WHERE id=?4 AND status='running'",
             params![
                 &detail,
                 serde_json::json!({"capture_failure":detail,"provider_output_in_database":false})
@@ -2979,7 +5820,16 @@ impl CheckService {
 
     pub fn active_status(&self) -> Result<Vec<serde_json::Value>> {
         self.reap_pending_children()?;
-        let running = {
+        // Take the reader snapshot before the Store lock, in settlement order.
+        // A terminal row can still have a retained pipe or process observation.
+        let mut running = self
+            .pending_captures
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .iter()
+            .map(|capture| capture.check_id.clone())
+            .collect::<BTreeSet<_>>();
+        {
             let connection = self.store.lock()?;
             let mut statement = connection.prepare(
                 "SELECT id FROM check_runs WHERE status IN ('launch_reserved','running','recovery_required')",
@@ -2987,7 +5837,7 @@ impl CheckService {
             let rows = statement
                 .query_map([], |row| row.get::<_, String>(0))?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
-            rows
+            running.extend(rows);
         };
         if running.is_empty() {
             return Ok(Vec::new());
@@ -3155,7 +6005,9 @@ pub(crate) fn assert_partial_drain_interrupt_progress() {
 }
 
 #[cfg(test)]
-pub(crate) use tests::{run_interruptible_drain_check, seeded_service as seeded_drain_service};
+pub(crate) use tests::{
+    run_interruptible_drain_check, sealed_check, seeded_service as seeded_drain_service, temp_root,
+};
 
 pub(crate) fn selected_authorized_on(
     connection: &rusqlite::Connection,
@@ -3235,7 +6087,7 @@ fn selected_check_authority(
             "SELECT id,decision,lifetime,consumed_at,matching_rule_id FROM trip_check_authorizations
              WHERE attempt_id=?1 AND check_id=?2 AND selected_revision=?3
                AND exact_command_hash=?4 AND scope_hash=?5
-             ORDER BY created_at DESC,rowid DESC LIMIT 1",
+             ORDER BY rowid DESC LIMIT 1",
             params![attempt, check_id, revision, command_hash, scope_hash],
             |row| {
                 Ok((
@@ -3732,21 +6584,32 @@ fn live_known(known: &HashMap<u32, String>, inventory: &[ProcessInfo]) -> Vec<Pr
         .cloned()
         .collect()
 }
-fn validate_spec(spec: &CheckSpec) -> Result<()> {
-    if !spec.executable.is_absolute() || !spec.executable.is_file() {
-        bail!("configured check executable must be an existing absolute file")
+fn executable_ready(path: &Path) -> Result<()> {
+    use nix::unistd::{access, AccessFlags};
+    if !path.is_absolute() {
+        bail!("configured check executable must be absolute")
     }
+    if !path.is_file() || access(path, AccessFlags::X_OK).is_err() {
+        return Err(anyhow::Error::new(CheckFilesUnavailable)
+            .context(MissingCheckExecutable(path.display().to_string())));
+    }
+    Ok(())
+}
+
+fn validate_spec(spec: &CheckSpec) -> Result<()> {
     if !(1..=3600).contains(&spec.timeout_seconds) {
         bail!("check timeout must be between 1 and 3600 seconds")
     }
-    crate::permissions::validate_check_command(spec.executable.to_str(), &spec.arguments, None)
+    crate::permissions::validate_check_command(spec.executable.to_str(), &spec.arguments, None)?;
+    executable_ready(&spec.executable)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::operations::Application;
 
-    struct Cleanup(PathBuf);
+    pub(crate) struct Cleanup(PathBuf);
 
     impl Drop for Cleanup {
         fn drop(&mut self) {
@@ -3754,7 +6617,7 @@ mod tests {
         }
     }
 
-    fn temp_root(name: &str) -> (PathBuf, Cleanup) {
+    pub(crate) fn temp_root(name: &str) -> (PathBuf, Cleanup) {
         let root =
             std::env::temp_dir().join(format!("agentpane-check-{name}-{}", uuid::Uuid::new_v4()));
         (root.clone(), Cleanup(root))
@@ -3942,7 +6805,7 @@ mod tests {
         Ok(())
     }
 
-    pub(crate) fn seeded_service(root: &Path, check_id: &str) -> (Store, CheckService) {
+    fn seeded_check_project(root: &Path) -> (Store, CheckService) {
         std::fs::create_dir_all(root).unwrap();
         let store = Store::open(&root.join("state.sqlite3")).unwrap();
         {
@@ -3960,24 +6823,40 @@ mod tests {
                  VALUES('t','p','Task','check recovery','[]','validation',?1,?1)",
                 params![now],
             ).unwrap();
-            connection.execute(
-                "INSERT INTO attempts(id,task_id,context_id,phase,base_revision,configuration_revision,status,scope_hash,configuration_hash,created_at,updated_at)
-                 VALUES('a','t','context','checks','base',1,'running','scope','configuration',?1,?1)",
-                params![now],
-            ).unwrap();
-            connection.execute(
-                "INSERT INTO claims(id,task_id,attempt_id,repository_identity,state,created_at,updated_at)
-                 VALUES('claim','t','a',?1,'running',?2,?2)",
-                params![identity_text, now],
-            ).unwrap();
-            connection.execute(
-                "INSERT INTO check_runs(id,attempt_id,candidate_hash,executable,arguments_json,cwd,status,evidence_json,created_at,suite_name,check_suite_version,launch_state,launch_boot_identity)
-                 VALUES(?1,'a','candidate','/bin/sh','[]',?2,'launch_reserved',json_object('capture_incomplete',json('true')),?3,'causal',1,'spawning','fixture-boot')",
-                params![check_id, root_text, now],
-            ).unwrap();
         }
         let supervisor = Supervisor::new(store.clone(), root.join("transcripts"));
         let service = CheckService::new(store.clone(), supervisor, root.join("artifacts"));
+        (store, service)
+    }
+
+    fn seed_check_attempt(connection: &rusqlite::Connection) -> Result<()> {
+        let now = "2026-01-01T00:00:00Z";
+        connection.execute(
+            "INSERT INTO attempts(id,task_id,context_id,phase,base_revision,configuration_revision,status,scope_hash,configuration_hash,created_at,updated_at)
+             SELECT 'a','t','context','checks',base_revision,1,'running','scope','configuration',?1,?1
+             FROM projects WHERE id='p'",
+            params![now],
+        )?;
+        connection.execute(
+            "INSERT INTO claims(id,task_id,attempt_id,repository_identity,state,created_at,updated_at)
+             SELECT 'claim','t','a',repository_identity,'running',?1,?1 FROM projects WHERE id='p'",
+            params![now],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn seeded_service(root: &Path, check_id: &str) -> (Store, CheckService) {
+        let (store, service) = seeded_check_project(root);
+        let connection = store.lock().unwrap();
+        seed_check_attempt(&connection).unwrap();
+        let now = "2026-01-01T00:00:00Z";
+        let root_text = root.to_string_lossy().into_owned();
+        connection.execute(
+            "INSERT INTO check_runs(id,attempt_id,candidate_hash,executable,arguments_json,cwd,status,evidence_json,created_at,suite_name,check_suite_version,launch_state,launch_boot_identity)
+             VALUES(?1,'a','candidate','/bin/sh','[]',?2,'launch_reserved',json_object('capture_incomplete',json('true')),?3,'causal',1,'spawning','fixture-boot')",
+            params![check_id, root_text, now],
+        ).unwrap();
+        drop(connection);
         (store, service)
     }
 
@@ -3991,10 +6870,13 @@ mod tests {
             .arg("30")
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        service.store.lock()?.execute(
-            "UPDATE check_runs SET launch_state='reserved' WHERE id='held-check'",
+        let reset = service.store.lock()?.execute(
+            "UPDATE check_runs SET launch_state='reserved',launch_boot_identity=NULL,
+                evidence_json=json_object('ownership','reserved'),freshness_state='reserved'
+             WHERE id='held-check' AND status='launch_reserved'",
             [],
         )?;
+        assert_eq!(reset, 1);
         let (mut child, pgid, _) =
             service.spawn_reserved_check("held-check", "causal", &mut command, None, None)?;
         let pid = child.id();
@@ -4121,6 +7003,929 @@ mod tests {
             .unwrap()
     }
 
+    fn missing_check_tool(name: &str) -> Result<(PathBuf, PathBuf, Cleanup)> {
+        let (root, cleanup) = temp_root(name);
+        std::fs::create_dir(&root)?;
+        let root = root.canonicalize()?;
+        // The managed child can use this path without changing the reviewed input files.
+        let program = root.join("instance/artifacts/worktrees/a/check-tool.tmp");
+        Ok((root, program, cleanup))
+    }
+
+    #[test]
+    fn configured_executable_wait_preserves_permission_and_other_work() -> Result<()> {
+        for (single, empty) in [(false, true), (false, false), (true, true), (true, false)] {
+            let (root, program, _cleanup) = missing_check_tool("missing-executable")?;
+            let inputs = if empty { "[]" } else { r#"["input"]"# };
+            let app = sealed_command(
+                &root,
+                single,
+                program.to_str().unwrap(),
+                "[]",
+                inputs,
+                "once",
+            )?;
+            let db = app.store.admission_connection()?;
+            let direct = if single {
+                app.checks.run_single_agent_check("a", "local")
+            } else {
+                app.checks.run_selected("a", "local")
+            };
+            assert!(direct.unwrap_err().is::<CheckFilesUnavailable>());
+            let restored = program.clone();
+            crate::coordinator::BEFORE_CHECK_HOLD.set(Some(Box::new(move || {
+                std::os::unix::fs::symlink("/usr/bin/false", restored).unwrap();
+            })));
+            let stale = crate::coordinator::tick(&app)?;
+            assert!(
+                crate::coordinator::BEFORE_CHECK_HOLD.take().is_none(),
+                "{stale}"
+            );
+            assert_eq!(check_counts(&db)?, (0, 0, 0, 0));
+            std::fs::remove_file(&program)?;
+            let held = crate::coordinator::tick(&app)?;
+            assert_eq!(held["action"], "held", "{held}");
+            let wait = || {
+                db.query_row(
+                    "SELECT e.id,t.version,coalesce(json_extract(e.detail_json,'$.message'),
+                    json_extract(e.detail_json,'$.reason')) FROM audit_events e
+                 JOIN attempts a ON a.id=e.entity_id JOIN tasks t ON t.id=a.task_id
+                 WHERE a.id='a' AND a.status='needs_input'
+                   AND e.event_code IN ('attempt.attention.changed','single_agent.attempt.held')
+                 ORDER BY e.rowid DESC LIMIT 1",
+                    [],
+                    |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, i64>(1)?,
+                            r.get::<_, String>(2)?,
+                        ))
+                    },
+                )
+            };
+            let original = wait()?;
+            assert!(original.2.contains("check-tool"), "{original:?}");
+            std::fs::write(&program, b"not executable")?;
+            for _ in 0..2 {
+                crate::coordinator::tick(&app)?;
+                assert_eq!(wait()?, original);
+            }
+            db.execute_batch(
+                "UPDATE tasks SET lifecycle='in_progress' WHERE id='b';
+                 INSERT INTO attempts(id,task_id,context_id,phase,base_revision,configuration_revision,status,created_at,updated_at)
+                 VALUES('peer','b','peer','planning','base',1,'held','now','now');
+                 INSERT INTO controls(id,attempt_id,kind,state,expected_version,payload_json,created_at,updated_at)
+                 VALUES('next','peer','run_next','requested',1,'{}','now','now');",
+            )?;
+            let peer = crate::coordinator::tick(&app)?;
+            assert_eq!(peer["action"], "one_step_enabled", "{peer}");
+            assert_eq!(peer["attempt_id"], "peer");
+            assert_eq!(wait()?, original);
+            assert_eq!(check_counts(&db)?, (0, 0, 0, 0));
+            assert_eq!(SPAWN_ATTEMPTS.get(), 0);
+            db.execute("UPDATE attempts SET status='held' WHERE id='peer'", [])?;
+            std::fs::remove_file(&program)?;
+            std::os::unix::fs::symlink("/usr/bin/false", &program)?;
+            if !single && !empty {
+                decide_selected(&app, false, "deny-before-release", false, "once")?;
+                let denied = crate::coordinator::tick(&app)?;
+                assert_eq!(denied["reason"], "check_needs_approval", "{denied}");
+                let permission = wait()?;
+                assert_ne!(permission.0, original.0);
+                assert_eq!(permission.1, original.1 + 1);
+                assert!(permission.2.contains("approval"));
+                assert!(!app.checks.selected_authorized("a", "local")?);
+                crate::coordinator::tick(&app)?;
+                assert_eq!(wait()?, permission);
+                assert_eq!(check_counts(&db)?, (0, 0, 0, 0));
+                decide_selected(&app, false, "approve-restored", true, "once")?;
+            }
+            let released = crate::coordinator::tick(&app)?;
+            assert_eq!(
+                released["action"], "check_approval_hold_released",
+                "{released}"
+            );
+            assert_eq!(check_counts(&db)?, (0, 0, 0, 0));
+            let result = crate::coordinator::tick(&app)?;
+            assert_eq!(result["result"]["exit_code"], 1, "{result}");
+            crate::coordinator::tick(&app)?;
+            assert_eq!(check_counts(&db)?, (1, 1, 0, 0));
+            assert_eq!(SPAWN_ATTEMPTS.get(), 1);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn restored_executable_revalidates_held_full_access_before_launch() -> Result<()> {
+        for change in ["unchanged", "scope", "denied", "revoked"] {
+            let (root, program, _cleanup) = missing_check_tool("restore-full-access")?;
+            let app = sealed_check(&root, false, program.to_str().unwrap(), "task")?;
+            let db = app.store.admission_connection()?;
+            let held = crate::coordinator::tick(&app)?;
+            assert_eq!(held["reason"], "check_files_unavailable", "{held}");
+            assert!(!app.checks.selected_authorized("a", "local")?);
+            let view = crate::workflow::state(&app.store)?;
+            let local = view
+                .trip_task_verification
+                .iter()
+                .find(|s| s["check_id"] == "local")
+                .unwrap();
+            assert_eq!(local["authorization"]["action_state"], "inactive");
+            assert_eq!(local["authorization"]["authorized"], false);
+            crate::coordinator::tick(&app)?;
+            assert_eq!(check_counts(&db)?, (0, 0, 0, 0));
+            std::os::unix::fs::symlink("/usr/bin/false", &program)?;
+            match change {
+                "scope" => {
+                    db.execute("UPDATE task_access_grants SET scope_hash='changed'", [])?;
+                }
+                "denied" => {
+                    decide_selected(&app, false, "deny-restored", false, "once")?;
+                }
+                "revoked" => {
+                    db.execute("UPDATE task_access_grants SET state='revoked'", [])?;
+                }
+                _ => {}
+            }
+            let restored = crate::coordinator::tick(&app)?;
+            if change == "unchanged" {
+                assert_eq!(
+                    restored["action"], "check_approval_hold_released",
+                    "{restored}"
+                );
+                assert_eq!(
+                    task_access::grant_id_in(&db, "a")?.as_deref(),
+                    Some("grant")
+                );
+                let workspace = crate::workflow::desktop_workspace(&app.store, "fixture", "boot")?;
+                assert!(!workspace["notification_waits"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|wait| wait["task_id"] == "t" && wait["kind"] == "review"));
+                assert_eq!(crate::coordinator::tick(&app)?["result"]["exit_code"], 1);
+                assert_eq!(
+                    db.query_row(
+                        "SELECT count(*) FROM audit_events WHERE entity_id='a'
+                     AND json_extract(detail_json,'$.reason')='check_needs_approval'",
+                        [],
+                        |r| r.get::<_, i64>(0)
+                    )?,
+                    0
+                );
+            } else {
+                assert_ne!(
+                    restored["action"], "check_approval_hold_released",
+                    "{restored}"
+                );
+            }
+            crate::coordinator::tick(&app)?;
+            let expected = i64::from(change == "unchanged");
+            assert_eq!(check_counts(&db)?, (expected, 0, 0, 0), "{change}");
+            assert_eq!(SPAWN_ATTEMPTS.get(), expected as usize);
+            assert_eq!(
+                db.query_row(
+                    "SELECT count(*) FROM audit_events e JOIN check_runs c ON c.id=e.operation_id
+                 WHERE e.event_code='task_access.check_reserved' AND e.entity_id='a'
+                   AND json_extract(e.detail_json,'$.grant_id')='grant'
+                   AND json_extract(e.detail_json,'$.check_run_id')=c.id
+                   AND json_extract(c.evidence_json,'$.task_access_grant_id')='grant'",
+                    [],
+                    |r| r.get::<_, i64>(0)
+                )?,
+                expected
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn restored_executable_waits_for_the_first_permission_without_repeating_the_alert() -> Result<()>
+    {
+        let (root, program, _cleanup) = missing_check_tool("restore-before-permission")?;
+        let app = sealed_check(&root, false, program.to_str().unwrap(), "missing")?;
+        let db = app.store.admission_connection()?;
+        let hold = || -> Result<(String, i64, serde_json::Value)> {
+            let event = crate::coordinator::current_attention_hold(&db, "a", "needs_input")?
+                .context("Missing current check hold")?;
+            let version =
+                db.query_row("SELECT version FROM tasks WHERE id='t'", [], |r| r.get(0))?;
+            let state = crate::workflow::desktop_workspace(&app.store, "fixture", "boot")?;
+            let waits: Vec<_> = state["notification_waits"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|w| w["task_id"] == "t")
+                .collect();
+            assert_eq!(waits.len(), 1, "{waits:?}");
+            Ok((event.event_id, version, (*waits[0]).clone()))
+        };
+        assert_eq!(
+            crate::coordinator::tick(&app)?["reason"],
+            "check_files_unavailable"
+        );
+        let missing = hold()?;
+        assert_eq!(missing.2["kind"], "blocker");
+        std::os::unix::fs::symlink("/usr/bin/false", &program)?;
+        assert_eq!(
+            crate::coordinator::tick(&app)?["reason"],
+            "check_needs_approval"
+        );
+        let restored = hold()?;
+        assert_ne!(missing.0, restored.0);
+        assert_eq!(restored.1, missing.1 + 1);
+        assert_eq!(restored.2["kind"], "review");
+        for _ in 0..2 {
+            crate::coordinator::tick(&app)?;
+            assert_eq!(hold()?, restored);
+            assert_eq!(check_counts(&db)?, (0, 0, 0, 0));
+            assert_eq!(SPAWN_ATTEMPTS.get(), 0);
+        }
+        decide_selected(&app, false, "approve-restored", true, "once")?;
+        assert_eq!(
+            crate::coordinator::tick(&app)?["action"],
+            "check_approval_hold_released"
+        );
+        assert_eq!(crate::coordinator::tick(&app)?["result"]["exit_code"], 1);
+        crate::coordinator::tick(&app)?;
+        assert_eq!(check_counts(&db)?, (1, 1, 0, 0));
+        assert_eq!(SPAWN_ATTEMPTS.get(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn loss_of_the_executable_keeps_the_reservation_boundary() -> Result<()> {
+        for single in [false, true] {
+            let (root, _cleanup) = temp_root("executable-loss");
+            std::fs::create_dir(&root)?;
+            let program = root.join("check-tool");
+            std::os::unix::fs::symlink("/usr/bin/true", &program)?;
+            let app = sealed_check(&root, single, program.to_str().unwrap(), "once")?;
+            let db = app.store.admission_connection()?;
+            let run = || {
+                if single {
+                    app.checks.run_single_agent_check("a", "local")
+                } else {
+                    app.checks.run_selected("a", "local")
+                }
+            };
+            let before = program.clone();
+            BEFORE_CHECK_RESERVE.set(Some(Box::new(move || {
+                std::fs::remove_file(before).unwrap()
+            })));
+            assert!(run().unwrap_err().is::<CheckFilesUnavailable>());
+            assert_eq!(check_counts(&db)?, (0, 0, 0, 0));
+            std::os::unix::fs::symlink("/usr/bin/true", &program)?;
+            BEFORE_MARKER.set(Some(Box::new(move || {
+                std::fs::remove_file(program).unwrap()
+            })));
+            let failure = run().unwrap_err();
+            let launch = failure
+                .downcast_ref::<CheckLaunchError>()
+                .context("Missing launch refusal")?;
+            assert!(db.query_row(
+                &format!(
+                    "SELECT ({TERMINAL_REFUSAL}) AND ({}) FROM check_runs c WHERE c.id=?1",
+                    crate::recovery::CHECK_UNSPAWNED
+                ),
+                [&launch.0],
+                |r| r.get::<_, bool>(0)
+            )?);
+            assert_eq!(check_counts(&db)?, (1, 1, 0, 0));
+            assert_eq!(SPAWN_ATTEMPTS.get(), 0);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn authorized_pass_before_tick_supersedes_a_failure_after_clock_rollback() -> Result<()> {
+        let (root, _cleanup) = temp_root("effective-receipt");
+        let app = sealed_checks(
+            &root,
+            false,
+            "/bin/sh",
+            r#"["-c","test -d check-ready"]"#,
+            r#"["input"]"#,
+            "once",
+            FixtureChecks::WithPeer {
+                id: "next",
+                selected: false,
+            },
+        )?;
+        let db = app.store.admission_connection()?;
+        let first = app.checks.run_selected("a", "local")?;
+        let failure = first["check_id"].as_str().unwrap();
+        let hash = first["candidate_hash"].as_str().unwrap();
+        assert_eq!(first["exit_code"], 1, "{first}");
+        assert_eq!(retry_run(&db, "a")?, Some((failure.to_owned(), false)));
+        db.execute(
+            "UPDATE check_runs SET created_at='2099-01-01T00:00:00Z',
+            finished_at='2099-01-01T00:00:01Z' WHERE id=?1",
+            [failure],
+        )?;
+        // The directory changes the outcome without changing candidate files.
+        let ready = app.paths.artifacts.join("worktrees/a/check-ready");
+        std::fs::create_dir(&ready)?;
+        decide_selected(&app, false, "approve-second", true, "once")?;
+        let pass = app.checks.run_selected("a", "local")?;
+        std::fs::remove_dir(ready)?;
+        assert_eq!(pass["passed"], true, "{pass}");
+        let app = reopen_check(app)?;
+        assert!(trip_checks_passed(&db, "a", hash)?);
+        assert!(retry_run(&db, "a")?.is_none());
+        let mut peer = app.store.admission_connection()?;
+        let state = crate::workflow::state(&app.store)?;
+        let current = state
+            .trip_task_verification
+            .iter()
+            .find(|row| row["check_id"] == "local")
+            .unwrap();
+        assert_eq!(current["latest_run"]["id"], pass["check_id"]);
+        assert_eq!(current["authorization"]["action_state"], "current_receipt");
+        let passed_id = pass["check_id"].as_str().unwrap();
+        let inputs: String = db.query_row(
+            "SELECT inputs_hash FROM check_runs WHERE id=?1",
+            [passed_id],
+            |r| r.get(0),
+        )?;
+        db.execute(
+            "UPDATE check_runs SET inputs_hash=NULL WHERE id=?1",
+            [passed_id],
+        )?;
+        assert!(settled_check(&db, "a", hash, passed_id)?);
+        assert!(!trip_checks_passed(&db, "a", hash)?);
+        assert_eq!(next_trip_check(&db, "a", hash)?.as_deref(), Some("local"));
+        assert_eq!(
+            crate::coordinator::selected_check_tick(&db, "a")?,
+            "incomplete"
+        );
+        assert_eq!(retry_run(&db, "a")?, Some((passed_id.into(), false)));
+        let incomplete = crate::workflow::state(&app.store)?;
+        let local = incomplete
+            .trip_task_verification
+            .iter()
+            .find(|r| r["check_id"] == "local")
+            .unwrap();
+        assert_eq!(local["latest_run"]["id"], passed_id);
+        assert_eq!(local["latest_run"]["settled"], true);
+        assert_eq!(local["latest_run"]["passed"], false);
+        assert_eq!(local["authorization"]["action_state"], "inactive");
+        let held = crate::coordinator::tick(&app)?;
+        assert_eq!(held["status"], "incomplete", "{held}");
+        crate::coordinator::tick(&app)?;
+        assert_eq!(
+            db.query_row(
+                "SELECT count(*) FROM audit_events WHERE event_code='attempt.attention.changed'
+               AND json_extract(detail_json,'$.reason')='check_evidence_incomplete'
+               AND json_extract(detail_json,'$.check_run_id')=?1",
+                [passed_id],
+                |row| row.get::<_, i64>(0)
+            )?,
+            1
+        );
+        assert!(retry_check(&app).is_err());
+        assert_eq!(check_counts(&db)?, (2, 2, 0, 0));
+        assert_eq!(SPAWN_ATTEMPTS.get(), 2);
+        db.execute(
+            "UPDATE check_runs SET inputs_hash=?1 WHERE id=?2",
+            params![inputs, passed_id],
+        )?;
+        assert!(!restored_trip_pass(&db, "a", hash, "local", failure)?);
+        let released = crate::coordinator::tick(&app)?;
+        assert_eq!(released["reason"], "check_inputs_restored", "{released}");
+        assert!(trip_checks_passed(&db, "a", hash)?);
+        let restored = crate::workflow::state(&app.store)?;
+        assert!(restored
+            .trip_task_verification
+            .iter()
+            .any(|r| r["latest_run"]["id"] == passed_id
+                && r["authorization"]["action_state"] == "current_receipt"));
+        let workspace = crate::workflow::desktop_workspace(&app.store, "fixture", "boot")?;
+        assert!(!workspace["notification_waits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|wait| wait["kind"] == "blocker"));
+        let tx = peer.transaction()?;
+        assert!(apply_retry(&tx, "a", Some(failure)).is_err());
+        tx.rollback()?;
+        db.execute("INSERT INTO trip_selected_checks(attempt_id,revision,check_id,selected_by_generation_id,created_at)
+                    VALUES('a',1,'next','manager','now')", [])?;
+        let tick = crate::coordinator::tick(&app)?;
+        assert_eq!(
+            tick["reason"], "selected_check_requires_service_permission",
+            "{tick}"
+        );
+        assert_eq!(tick["check_id"], "next");
+        assert_eq!(check_counts(&db)?, (2, 2, 0, 0));
+        assert_eq!(SPAWN_ATTEMPTS.get(), 2);
+        // A newer failing result wins even if the two wall times are equal.
+        db.execute("INSERT INTO check_runs(id,attempt_id,candidate_hash,check_id,selected_check_revision,
+               executable,arguments_json,cwd,status,launch_state,exit_code,freshness_state,created_at,finished_at)
+             SELECT 'later',attempt_id,candidate_hash,check_id,selected_check_revision,executable,arguments_json,
+               cwd,status,launch_state,1,freshness_state,created_at,finished_at FROM check_runs WHERE id=?1",
+            [pass["check_id"].as_str().unwrap()])?;
+        assert_eq!(retry_run(&db, "a")?, Some(("later".into(), false)));
+        assert_eq!(next_trip_check(&db, "a", hash)?.as_deref(), Some("local"));
+        Ok(())
+    }
+
+    #[test]
+    fn missing_inner_shell_tool_is_an_executed_failure() -> Result<()> {
+        let (root, _cleanup) = temp_root("inner-tool");
+        let app = sealed_checks(
+            &root,
+            false,
+            "/usr/bin/true",
+            "[]",
+            r#"["input"]"#,
+            "once",
+            FixtureChecks::ExactShell,
+        )?;
+        let db = app.store.admission_connection()?;
+        let result = app.checks.run_selected("a", "local")?;
+        assert_eq!(result["exit_code"], 127, "{result}");
+        assert_eq!(check_counts(&db)?, (1, 1, 0, 0));
+        assert_eq!(SPAWN_ATTEMPTS.get(), 1);
+        assert_eq!(
+            retry_run(&db, "a")?,
+            Some((result["check_id"].as_str().unwrap().into(), false))
+        );
+        Ok(())
+    }
+
+    fn with_peer_check(
+        root: &Path,
+        executable: &str,
+        arguments: &str,
+        lifetime: &str,
+    ) -> Result<Application> {
+        sealed_checks(
+            root,
+            false,
+            executable,
+            arguments,
+            r#"["input"]"#,
+            lifetime,
+            FixtureChecks::WithPeer {
+                id: "peer",
+                selected: true,
+            },
+        )
+    }
+
+    #[test]
+    fn desktop_rerun_requires_the_reviewed_pass_once_per_operation() -> Result<()> {
+        for lifetime in ["once", "reusable", "family"] {
+            let (root, _cleanup) = temp_root("bound-rerun");
+            let app = with_peer_check(&root, "/usr/bin/true", "[]", lifetime)?;
+            let db = app.store.admission_connection()?;
+            let first = app.checks.run_selected("a", "local")?;
+            assert_eq!(first["passed"], true, "{first}");
+            let prior = first["check_id"].as_str().unwrap();
+            let candidate = first["candidate_hash"].as_str().unwrap();
+            let tick = crate::coordinator::tick(&app)?;
+            assert_eq!(
+                tick["reason"], "selected_check_requires_service_permission",
+                "{tick}"
+            );
+            assert_eq!(tick["check_id"], "peer");
+            let hold_id = || -> Result<String> {
+                Ok(
+                    crate::coordinator::current_attention_hold(&db, "a", "needs_input")?
+                        .context("Missing peer approval wait")?
+                        .event_id,
+                )
+            };
+            let peer_hold = hold_id()?;
+            let refresh = |app: &Application| -> Result<serde_json::Value> {
+                Ok(crate::workflow::state(&app.store)?
+                    .trip_task_verification
+                    .into_iter()
+                    .find(|row| row["check_id"] == "local")
+                    .context("Missing local check")?)
+            };
+            let desktop = |app: &Application, op: &str| {
+                crate::server::desktop::dispatch(app, &[], crate::control::DesktopRequest {
+                    incarnation: app.service_boot_id().into(),
+                    method: "POST".into(),
+                    path: "/api/operation".into(),
+                    body: serde_json::json!({"kind":"check_run","operation_id":op,"attempt_id":"a",
+                        "check_id":"local","expected_candidate_hash":candidate,"prior_run_id":prior,
+                        "selected_revision":1}),
+                }).status()
+            };
+            let repeat = |app: &Application, op: &str, id: &str, revision: i64| {
+                app.checks.run_selected_request(
+                    op,
+                    "a",
+                    "local",
+                    Some(candidate),
+                    Some((id, revision)),
+                )
+            };
+            if lifetime == "once" {
+                assert!(!desktop(&app, "spent").is_success());
+                decide_selected(&app, false, "approve-again", true, "once")?;
+            }
+            crate::coordinator::tick(&app)?;
+            let selection = refresh(&app)?;
+            assert_eq!(selection["latest_run"]["id"], prior);
+            assert_eq!(selection["authorization"]["authorized"], true);
+            assert_eq!(selection["authorization"]["rerun_available"], true);
+            assert_eq!(selection["authorization"]["peer_approval_pending"], true);
+            assert_eq!(hold_id()?, peer_hold);
+            let writer = app.store.admission_connection()?;
+            BEFORE_CHECK_RESERVE.set(Some(Box::new(move || {
+                writer.execute("INSERT INTO recovery_records(id,attempt_id,state,detail_json,created_at,updated_at)
+                    VALUES('safety','a','attention_required','{}','now','now')", []).unwrap();
+            })));
+            assert!(!desktop(&app, "safety").is_success());
+            assert!(BEFORE_CHECK_RESERVE.take().is_none());
+            assert_eq!(refresh(&app)?["authorization"]["rerun_available"], false);
+            db.execute(
+                "UPDATE recovery_records SET state='resolved_retry' WHERE id='safety'",
+                [],
+            )?;
+            assert_eq!(hold_id()?, peer_hold);
+            assert!(app.checks.run_selected("a", "local").is_err());
+            assert!(repeat(&app, "stale", "old", 1).is_err());
+            assert!(repeat(&app, "revision", prior, 2).is_err());
+            let rejected = repeat(&app, "stale", "old", 1)?;
+            assert_eq!(rejected["proven_nondelivery"], true);
+            assert_eq!(rejected["prior_run_id"], "old");
+            assert_eq!(rejected["selected_check_id"], "local");
+            assert!(repeat(&app, "stale", prior, 1).is_err());
+            let mut automatic = CheckObservation::read(&db, "a", true)?;
+            automatic.bind_inputs(&db, "a", "local")?;
+            assert!(app.checks.run_observed("a", "local", &automatic).is_err());
+            assert_eq!(SPAWN_ATTEMPTS.get(), 1);
+            let (send, done) = std::sync::mpsc::channel();
+            BACKGROUND_FINISHED.set(Some(send));
+            assert!(desktop(&app, "again").is_success());
+            assert!(desktop(&app, "again").is_success());
+            let result = repeat(&app, "again", prior, 1)?;
+            assert_eq!(result["operation_id"], "again");
+            assert_eq!(result["prior_run_id"], prior);
+            assert_eq!(result["selected_revision"], 1);
+            assert_ne!(result["check_id"], prior);
+            assert_eq!(repeat(&app, "again", prior, 1)?, result);
+            assert!(repeat(&app, "competing", prior, 1).is_err());
+            done.recv_timeout(Duration::from_secs(15))?;
+            let app = reopen_check(app)?;
+            assert!(desktop(&app, "again").is_success());
+            assert_eq!(repeat(&app, "again", prior, 1)?, result);
+            assert!(repeat(&app, "again", "changed", 1).is_err());
+            assert!(repeat(&app, "stale-after-restart", prior, 1).is_err());
+            assert_eq!(SPAWN_ATTEMPTS.get(), 2);
+            assert_eq!(
+                check_counts(&db)?,
+                (
+                    2,
+                    if lifetime == "once" { 2 } else { 0 },
+                    if lifetime == "family" { 2 } else { 0 },
+                    0
+                )
+            );
+            assert_eq!(
+                next_trip_check(&db, "a", candidate)?.as_deref(),
+                Some("peer")
+            );
+            assert!(!app.checks.selected_authorized("a", "peer")?);
+            crate::coordinator::tick(&app)?;
+            assert_eq!(hold_id()?, peer_hold);
+            assert_eq!(refresh(&app)?["latest_run"]["id"], result["check_id"]);
+            assert!(retry_run(&db, "a")?.is_none());
+            let latest = result["check_id"].as_str().unwrap();
+            if lifetime == "family" {
+                db.execute(
+                    "UPDATE trip_check_permission_rules SET revoked_at='now',revision=revision+1",
+                    [],
+                )?;
+            } else if lifetime == "reusable" {
+                decide_selected(&app, false, "deny-again", false, "once")?;
+            }
+            assert!(repeat(&app, "no-authority", latest, 1).is_err());
+            assert_eq!(repeat(&app, "again", prior, 1)?, result);
+            assert_eq!(SPAWN_ATTEMPTS.get(), 2);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn desktop_rerun_failure_replaces_only_its_peer_permission_hold() -> Result<()> {
+        for approve_before_finish in [true, false] {
+            let (root, _cleanup) = temp_root("failed-peer-rerun");
+            let app = with_peer_check(
+                &root,
+                "/bin/sh",
+                r#"["-c","test -d check-ready"]"#,
+                "reusable",
+            )?;
+            let db = app.store.admission_connection()?;
+            // An empty directory changes the outcome without changing any
+            // tracked files, selected inputs or the exact approved command.
+            let ready = app.paths.artifacts.join("worktrees/a/check-ready");
+            std::fs::create_dir(&ready)?;
+            let first = app.checks.run_selected("a", "local")?;
+            std::fs::remove_dir(ready)?;
+            assert_eq!(first["passed"], true, "{first}");
+            let prior = first["check_id"].as_str().unwrap();
+            let candidate = first["candidate_hash"].as_str().unwrap();
+            assert_eq!(crate::coordinator::tick(&app)?["check_id"], "peer");
+            let hold = || -> Result<_> {
+                crate::coordinator::current_attention_hold(&db, "a", "needs_input")?
+                    .context("Missing check hold")
+            };
+            let peer = hold()?;
+            assert_eq!(peer.reason, "check_needs_approval");
+            let approve_peer = || -> Result<()> {
+                let identity = selected_identity(&db, "a", "peer", true)?.unwrap();
+                decide_trip_check(&app, "peer", identity, "approve-peer", true, "once")?;
+                Ok(())
+            };
+            let desktop = || {
+                crate::server::desktop::dispatch(&app, &[], crate::control::DesktopRequest {
+                incarnation: app.service_boot_id().into(),
+                method: "POST".into(),
+                path: "/api/operation".into(),
+                body: serde_json::json!({"kind":"check_run","operation_id":"again","attempt_id":"a",
+                    "check_id":"local","expected_candidate_hash":candidate,"prior_run_id":prior,
+                    "selected_revision":1}),
+            }).status()
+            };
+            let replay = || {
+                app.checks.run_selected_request(
+                    "again",
+                    "a",
+                    "local",
+                    Some(candidate),
+                    Some((prior, 1)),
+                )
+            };
+            let (resume, pause) = std::sync::mpsc::channel();
+            let (finish, done) = std::sync::mpsc::channel();
+            BEFORE_BACKGROUND_COMPLETION.set(Some(pause));
+            BACKGROUND_FINISHED.set(Some(finish));
+            assert!(desktop().is_success());
+            let operation = replay()?;
+            let run = operation["check_id"].as_str().unwrap();
+            assert_ne!(run, prior);
+            assert!(rerun_for_approval(&db, "a", &peer.event_id, run)?);
+            assert!(!rerun_for_approval(&db, "a", "another-hold", run)?);
+            if approve_before_finish {
+                approve_peer()?;
+                assert_eq!(
+                    trip_blocker(&db, "a", candidate, None)?.unwrap().1,
+                    "active"
+                );
+                crate::coordinator::tick(&app)?;
+                assert_eq!(hold()?.event_id, peer.event_id);
+            }
+            resume.send(())?;
+            done.recv_timeout(Duration::from_secs(15))?;
+            assert_eq!(
+                trip_blocker(&db, "a", candidate, None)?.unwrap().1,
+                "finished"
+            );
+            if !approve_before_finish {
+                approve_peer()?;
+            }
+            let tick = crate::coordinator::tick(&app)?;
+            assert_eq!(tick["suite"], "local", "{tick}");
+            assert_eq!(tick["status"], "finished");
+            let failed = hold()?;
+            assert_eq!(failed.reason, "check_failed");
+            assert_ne!(failed.event_id, peer.event_id);
+            let detail: String = db.query_row(
+                "SELECT detail_json FROM audit_events WHERE id=?1",
+                [&failed.event_id],
+                |r| r.get(0),
+            )?;
+            let detail: serde_json::Value = serde_json::from_str(&detail)?;
+            assert_eq!(detail["check_id"], "local");
+            assert_eq!(detail["check_run_id"], run);
+            assert!(detail["message"]
+                .as_str()
+                .unwrap()
+                .contains("Local fixture"));
+            crate::coordinator::tick(&app)?;
+            assert_eq!(hold()?.event_id, failed.event_id);
+            let state = crate::workflow::state(&app.store)?;
+            let selection = |id: &str| {
+                state
+                    .trip_task_verification
+                    .iter()
+                    .find(|s| s["check_id"] == id)
+                    .unwrap()
+            };
+            assert_eq!(selection("local")["latest_run"]["id"], run);
+            assert_eq!(selection("local")["latest_run"]["exit_code"], 1);
+            assert_eq!(
+                selection("local")["authorization"]["action_state"],
+                "inactive"
+            );
+            assert_eq!(selection("peer")["authorization"]["once_available"], true);
+            assert!(
+                !crate::workflow::ordinary_control_policy(&db, "t", Some("a"))?
+                    .iter()
+                    .any(|action| action == "retry")
+            );
+            let expected = crate::workflow::desktop_episode_key(
+                "fixture",
+                &serde_json::json!(["p", "t", ["hold", "a", "check_failed", failed.event_id],]),
+            );
+            let workspace = crate::workflow::desktop_workspace(&app.store, "fixture", "boot")?;
+            let waits = workspace["notification_waits"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|wait| wait["task_id"] == "t")
+                .collect::<Vec<_>>();
+            assert_eq!(waits.len(), 1, "{waits:?}");
+            assert_eq!(waits[0]["id"], expected);
+            assert_eq!(waits[0]["kind"], "blocker");
+            assert!(retry_check(&app).is_err());
+            assert!(desktop().is_success());
+            assert_eq!(replay()?, operation);
+            assert_eq!(check_counts(&db)?, (2, 0, 0, 0));
+            assert_eq!(SPAWN_ATTEMPTS.get(), 2);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn desktop_rerun_respects_recovery_and_only_offers_retry_for_proven_nondelivery() -> Result<()>
+    {
+        for uncertain in [false, true] {
+            let (root, _cleanup) = temp_root("peer-launch");
+            let app = with_peer_check(&root, "/usr/bin/true", "[]", "reusable")?;
+            let db = app.store.admission_connection()?;
+            let first = app.checks.run_selected("a", "local")?;
+            assert_eq!(first["passed"], true);
+            assert_eq!(crate::coordinator::tick(&app)?["check_id"], "peer");
+            let prior = first["check_id"].as_str().unwrap();
+            let candidate = first["candidate_hash"].as_str().unwrap();
+            let request = || {
+                app.checks.run_selected_request(
+                    "repeat",
+                    "a",
+                    "local",
+                    Some(candidate),
+                    Some((prior, 1)),
+                )
+            };
+            let input = app.paths.artifacts.join("worktrees/a/input");
+            if uncertain {
+                let other = app.store.admission_connection()?;
+                AFTER_MARKER.set(Some(Box::new(move || {
+                    assert_eq!(other.execute(
+                        "UPDATE check_runs SET freshness_state='current' WHERE launch_state='spawning'", [],
+                    ).unwrap(), 1);
+                })));
+            } else {
+                let changed = input.clone();
+                BEFORE_MARKER.set(Some(Box::new(move || {
+                    std::fs::write(changed, "different").unwrap()
+                })));
+            }
+            assert_eq!(
+                request().unwrap_err().is::<CheckedOperationRefused>(),
+                !uncertain
+            );
+            let receipt = request()?;
+            if !uncertain {
+                std::fs::write(input, "synthetic")?;
+            }
+            let tick = crate::coordinator::tick(&app)?;
+            let (run, retryable) = retry_run(&db, "a")?.unwrap();
+            assert_ne!(run, prior);
+            assert_eq!(retryable, !uncertain);
+            let controls = crate::workflow::ordinary_control_policy(&db, "t", Some("a"))?;
+            assert_eq!(controls.iter().any(|action| action == "retry"), !uncertain);
+            if uncertain {
+                assert_eq!(receipt["state"], "reserved");
+                assert!(retry_check(&app).is_err());
+                assert_eq!(check_counts(&db)?, (2, 0, 0, 1));
+            } else {
+                assert_eq!(receipt["proven_nondelivery"], true);
+                assert_eq!(receipt["check_id"], run);
+                assert_eq!(tick["status"], "not_started", "{tick}");
+                assert_eq!(
+                    crate::coordinator::current_attention_hold(&db, "a", "needs_input")?
+                        .unwrap()
+                        .reason,
+                    "check_not_started"
+                );
+                assert_eq!(check_counts(&db)?, (2, 0, 0, 0));
+            }
+            crate::coordinator::tick(&app)?;
+            assert_eq!(request()?, receipt);
+            assert_eq!(SPAWN_ATTEMPTS.get(), 1);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn unavailable_single_agent_input_holds_only_its_own_attempt() -> Result<()> {
+        for oversized in [false, true] {
+            let (root, _cleanup) = temp_root("check-input");
+            let app = sealed_check(&root, true, "/usr/bin/false", "once")?;
+            let db = app.store.admission_connection()?;
+            let input = app.paths.artifacts.join("worktrees/a/input");
+            if oversized {
+                std::fs::File::create(&input)?.set_len(10 * 1024 * 1024 + 1)?;
+            } else {
+                std::fs::remove_file(&input)?;
+            }
+            if !oversized {
+                let repaired = input.clone();
+                crate::coordinator::BEFORE_CHECK_HOLD.set(Some(Box::new(move || {
+                    std::fs::write(repaired, "synthetic").unwrap();
+                })));
+                let stale = crate::coordinator::tick(&app)?;
+                assert!(
+                    crate::coordinator::BEFORE_CHECK_HOLD.take().is_none(),
+                    "{stale}"
+                );
+                assert_eq!(check_counts(&db)?, (0, 0, 0, 0));
+                assert!(crate::workflow::current_single_agent_hold(&db, "a")?.is_none());
+                std::fs::remove_file(&input)?;
+            }
+            let held = crate::coordinator::tick(&app)?;
+            assert_eq!(held["action"], "held", "{held}");
+            let check_hold = || {
+                db.query_row(
+                "SELECT id FROM audit_events WHERE event_code='single_agent.attempt.held' AND entity_id='a'
+                   AND json_extract(detail_json,'$.check_id')='local'
+                   AND json_extract(detail_json,'$.check_run_id') IS NULL ORDER BY rowid DESC LIMIT 1",
+                [], |r| r.get::<_, String>(0),
+            )
+            };
+            let hold = check_hold()?;
+            let version: i64 =
+                db.query_row("SELECT version FROM tasks WHERE id='t'", [], |r| r.get(0))?;
+            crate::coordinator::tick(&app)?;
+            let saved = crate::workflow::execute(
+                &app.store,
+                &crate::domain::HumanCommand::Archive {
+                    operation_id: "archive-peer".into(),
+                    task_id: "b".into(),
+                    expected_version: 1,
+                },
+            )?;
+            assert_eq!(saved.version, Some(2));
+            crate::workflow::execute(
+                &app.store,
+                &crate::domain::HumanCommand::Restore {
+                    operation_id: "restore-peer".into(),
+                    task_id: "b".into(),
+                    expected_version: 2,
+                },
+            )?;
+            db.execute_batch(
+                "UPDATE tasks SET lifecycle='in_progress' WHERE id='b';
+                 INSERT INTO attempts(id,task_id,context_id,phase,base_revision,configuration_revision,status,created_at,updated_at)
+                 VALUES('peer','b','peer','planning','base',1,'held','now','now');
+                 INSERT INTO controls(id,attempt_id,kind,state,expected_version,payload_json,created_at,updated_at)
+                 VALUES('next','peer','run_next','requested',3,'{}','now','now');",
+            )?;
+            let next = crate::coordinator::tick(&app)?;
+            assert_eq!(next["action"], "one_step_enabled", "{next}");
+            assert_eq!(next["attempt_id"], "peer");
+            assert_eq!(
+                db.query_row("SELECT version FROM tasks WHERE id='t'", [], |r| r
+                    .get::<_, i64>(0))?,
+                version
+            );
+            assert_eq!(check_hold()?, hold);
+            assert!(crate::workflow::current_single_agent_hold(&db, "a")?.is_some());
+            assert_eq!(check_counts(&db)?, (0, 0, 0, 0));
+            assert_eq!(SPAWN_ATTEMPTS.get(), 0);
+            std::fs::write(&input, "synthetic")?;
+            let released = crate::coordinator::tick(&app)?;
+            assert_eq!(released["reason"], "check_files_restored", "{released}");
+            assert_eq!(check_counts(&db)?, (0, 0, 0, 0));
+            assert_eq!(
+                db.query_row(
+                    "SELECT count(*) FROM workflow_check_authorizations",
+                    [],
+                    |r| r.get::<_, i64>(0)
+                )?,
+                1
+            );
+            let finished = crate::coordinator::tick(&app)?;
+            assert_eq!(
+                finished["action"], "single_agent_check_finished",
+                "{finished}"
+            );
+            assert_eq!(finished["result"]["exit_code"], 1);
+            assert_eq!(check_counts(&db)?, (1, 1, 0, 0));
+            assert_eq!(SPAWN_ATTEMPTS.get(), 1);
+        }
+        Ok(())
+    }
+
     #[test]
     fn scheduled_check_missing_or_contended_clock_never_recreates_deadline() {
         let (root, _cleanup) = temp_root("original-check-clock");
@@ -4148,6 +7953,1526 @@ mod tests {
             store.original_schedule_deadline("occurrence").unwrap(),
             origin + Duration::from_secs(30)
         );
+    }
+
+    fn delay_managed_inspection(
+        store: Store,
+        phase: &'static str,
+        authority: &SelectedCheckAuthority,
+    ) {
+        let barrier = match authority {
+            SelectedCheckAuthority::Family { .. } => &DURING_FAMILY,
+            SelectedCheckAuthority::TaskAccess { .. } => &DURING_GRANT,
+            _ => &DURING_BRANCH,
+        };
+        barrier.set(Some(Box::new(move || save_while_inspecting(store, phase))));
+    }
+
+    fn save_while_inspecting(store: Store, phase: &str) {
+        use crate::domain::HumanCommand;
+        let start = Instant::now();
+        assert!(store.connection.try_lock().is_ok());
+        let decision = if phase == "reservation" {
+            HumanCommand::Archive {
+                operation_id: uuid::Uuid::new_v4().to_string(),
+                task_id: "b".into(),
+                expected_version: 1,
+            }
+        } else {
+            HumanCommand::Restore {
+                operation_id: uuid::Uuid::new_v4().to_string(),
+                task_id: "b".into(),
+                expected_version: 2,
+            }
+        };
+        let saved = crate::workflow::execute(&store, &decision).unwrap();
+        assert_eq!(
+            saved.version,
+            Some(if phase == "reservation" { 2 } else { 3 })
+        );
+        let result = crate::workflow::execute(
+            &store,
+            &HumanCommand::AddTaskComment {
+                operation_id: uuid::Uuid::new_v4().to_string(),
+                task_id: "b".into(),
+                body: phase.into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(result.state, "comment_added");
+        assert!(start.elapsed() < Duration::from_secs(5));
+        std::thread::sleep(Duration::from_millis(5100).saturating_sub(start.elapsed()));
+    }
+
+    fn check_test_repository(
+        store: &Store,
+        db: &mut rusqlite::Connection,
+        root: &Path,
+        change: &str,
+    ) -> Result<crate::workspace::RepositoryInfo> {
+        use crate::workspace::{self, branch, reservation};
+        use std::os::unix::fs::PermissionsExt;
+
+        let repo = crate::server::web_operation_tests::server_test_repository(root, 1);
+        // Workspace review requires the declared check input in the starting
+        // commit. The private copy is reviewed separately and never staged.
+        std::fs::write(repo.root.join("input"), "synthetic")?;
+        std::fs::create_dir(repo.root.join("tools"))?;
+        std::fs::write(repo.root.join("tools/check.sh"),
+            "printf x >> launches\nfor f in cases/*.txt; do [ ! -f \"$f\" ] || cat \"$f\"; done\nexit 1\n")?;
+        std::fs::write(
+            repo.root.join(".gitignore"),
+            "local.properties\n*.tmp\nbuild/\n",
+        )?;
+        let git = |args: &[&str]| -> Result<String> {
+            let output = workspace::workspace_git_command(&repo.root)?
+                .args(args)
+                .output()?;
+            anyhow::ensure!(
+                output.status.success(),
+                "Cannot prepare the check workspace fixture"
+            );
+            Ok(String::from_utf8(output.stdout)?)
+        };
+        git(&["add", "--", "input", "tools/check.sh", ".gitignore"])?;
+        let message = "Track the check input and ignore local settings";
+        git(&[
+            "-c",
+            "user.useConfigOnly=true",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-qm",
+            message,
+        ])?;
+        assert_eq!(git(&["log", "-1", "--format=%B"])?.trim(), message);
+        if change.starts_with("external-") {
+            let excludes = root.join("external ignore");
+            if change != "external-create" {
+                std::fs::write(&excludes, "cases/\n")?;
+            }
+            if change == "external-include" {
+                let config = root.join("extra.config");
+                git(&[
+                    "config",
+                    "--file",
+                    config.to_str().unwrap(),
+                    "core.excludesFile",
+                    excludes.to_str().unwrap(),
+                ])?;
+                git(&[
+                    "config",
+                    "--local",
+                    "include.path",
+                    config.to_str().unwrap(),
+                ])?;
+            } else {
+                git(&[
+                    "config",
+                    "--local",
+                    "core.excludesFile",
+                    excludes.to_str().unwrap(),
+                ])?;
+            }
+        }
+        let private = change == "private-file";
+        if private {
+            let input = repo.root.join("local.properties");
+            std::fs::write(&input, "private01")?;
+            std::fs::set_permissions(input, std::fs::Permissions::from_mode(0o600))?;
+        }
+        let repo = workspace::inspect(&repo.root)?;
+        db.execute(
+            "UPDATE projects SET repository_identity=?1,repository_path=?2,base_revision=?3
+            WHERE id='p'",
+            params![repo.identity, repo.root.to_str(), repo.head],
+        )?;
+        branch::register(db, "p", branch::registration_input(&repo)?)?;
+        branch::record(db, "t", "main", &repo.head)?;
+        if private {
+            db.execute("UPDATE tasks SET lifecycle='backlog' WHERE id='t'", [])?;
+            let files = vec!["local.properties".to_owned()];
+            let review = workspace::preview_setup(
+                store,
+                workspace::SetupRequest {
+                    task_id: "t".into(),
+                    starting_branch: Some("main".into()),
+                    expected_version: 1,
+                    files: files.clone(),
+                    commands: vec![],
+                    edits: vec![],
+                },
+            )?;
+            assert_eq!(review["eligible"], true, "{}", review["reason"]);
+            let tx = db.transaction()?;
+            reservation::approve(
+                &tx,
+                "t",
+                1,
+                review["review_key"].as_str().unwrap(),
+                &[],
+                &files,
+                &[],
+                Some("main"),
+                false,
+            )?;
+            tx.execute("UPDATE tasks SET lifecycle='validation' WHERE id='t'", [])?;
+            tx.commit()?;
+        }
+        Ok(repo)
+    }
+
+    fn end_before_check_marker(store: &Store, possible_launch: bool) -> Result<()> {
+        use crate::domain::{EndChoice, HumanCommand};
+        let review = crate::workflow::state(store)?
+            .task_end
+            .into_iter()
+            .find(|task| task.task_id == "t")
+            .context("Missing End review")?;
+        let boot = crate::supervisor::system_boot_identity()?;
+        if possible_launch {
+            // Compare with a writer that won the marker first. There is no
+            // child in this fixture, but End cannot infer that from the row.
+            assert_eq!(
+                store.lock()?.execute(
+                    "UPDATE check_runs SET launch_state='spawning',launch_boot_identity=?1,
+                    evidence_json=json_set(evidence_json,'$.capture_incomplete',json('true'))
+                 WHERE id='prepared' AND launch_state='reserved'",
+                    [&boot],
+                )?,
+                1
+            );
+        }
+        let command = HumanCommand::EndTask {
+            operation_id: uuid::Uuid::new_v4().to_string(),
+            task_id: review.task_id,
+            expected_version: review.version,
+            review_key: review.review_key,
+            choice: EndChoice::Keep,
+        };
+        let path = PathBuf::from(store.lock()?.path().context("Missing test database")?);
+        let receipt = crate::workflow::execute(store, &command)?;
+        assert_eq!(receipt.state, "end_requested");
+
+        // No launch error handler has run. A new Store must already have
+        // everything it needs to decide whether a check could have started.
+        let reopened = Store::open(&path)?;
+        let births = {
+            let db = reopened.lock()?;
+            assert!(db.query_row(
+                "SELECT json_extract(evidence_json,'$.suite')='local'
+                    AND json_extract(evidence_json,'$.ownership')='reserved'
+                    AND NOT EXISTS(SELECT 1 FROM check_processes WHERE check_id=c.id)
+                    AND CASE WHEN ?1 THEN launch_state='spawning' AND status='launch_reserved'
+                        AND json_type(evidence_json,'$.delivery') IS NULL
+                        AND json_extract(evidence_json,'$.capture_incomplete')=1
+                    ELSE launch_state='proven_nondelivery' AND status='launch_failed'
+                        AND json_extract(evidence_json,'$.delivery')='proven_nondelivery'
+                        AND launch_boot_identity IS NULL AND finished_at IS NOT NULL END
+                 FROM check_runs c WHERE id='prepared'",
+                [possible_launch],
+                |r| r.get::<_, bool>(0),
+            )?);
+            crate::service::shutdown::verify_check_births(&db, &boot)
+        };
+        let quiet = crate::recovery::verify_installed_root_quiescent(&reopened);
+        if possible_launch {
+            assert!(births.is_err() && quiet.is_err());
+        } else {
+            births?;
+            quiet?;
+        }
+        assert_eq!(
+            crate::workflow::execute(&reopened, &command)?.version,
+            receipt.version
+        );
+        Ok(())
+    }
+
+    fn decide_selected(
+        app: &Application,
+        single: bool,
+        operation: &str,
+        approved: bool,
+        lifetime: &str,
+    ) -> Result<crate::domain::OperationResult> {
+        let db = app.store.admission_connection()?;
+        let identity =
+            selected_identity(&db, "a", "local", !single)?.context("Missing selection")?;
+        if single {
+            let run = single_agent_check_run(&db, "a", "local", &identity)?;
+            let scope = single_agent_decision_scope(&db, "a", "local", &identity, run.as_ref())?;
+            let command = serde_json::from_value(serde_json::json!({
+                "kind":"authorize_check","operation_id":operation,"task_id":"t","attempt_id":"a",
+                "check_id":"local","exact_command_hash":identity.command_hash,"scope_hash":scope,
+                "decision":if approved {"authorized"} else {"denied"},"lifetime":lifetime,
+            }))?;
+            crate::workflow::execute_workflow_command(&app.store, &command)
+        } else {
+            decide_trip_check(app, "local", identity, operation, approved, lifetime)
+        }
+    }
+
+    fn decide_trip_check(
+        app: &Application,
+        check: &str,
+        identity: SingleAgentCheckIdentity,
+        operation: &str,
+        approved: bool,
+        lifetime: &str,
+    ) -> Result<crate::domain::OperationResult> {
+        crate::trip::execute_human(
+            &app.store,
+            &app.paths,
+            operation,
+            &crate::domain::TripHumanAction::AuthorizeCheck {
+                attempt_id: "a".into(),
+                check_id: check.into(),
+                selected_revision: identity.selected_revision,
+                exact_command_hash: identity.command_hash,
+                scope_hash: identity.scope_hash,
+                decision: (if approved { "approved" } else { "denied" }).into(),
+                lifetime: lifetime.into(),
+            },
+        )
+    }
+
+    // Workspace review pins the selected inputs and, with Full access, the
+    // approved agents. Seed both before reservation in either workflow.
+    fn seed_check_writer(db: &rusqlite::Connection, single: bool) -> Result<()> {
+        db.execute_batch(r#"
+            INSERT INTO role_generations(id,attempt_id,role,provider,generation,config_revision,status,
+                authority_generation,created_at,updated_at)
+            VALUES('writer','a','implementer','codex',1,1,'exited','writer','now','now');
+            INSERT INTO sessions(id,role_generation_id,provider,status,launch_state,launch_config_json,
+                executable_version,transcript_epoch,exit_json,created_at,updated_at)
+            VALUES('session','writer','codex','exited','finished','{}','fixture','epoch',
+                '{"process_group_quiescent":true}','now','now');
+            INSERT INTO role_results(id,operation_id,session_id,role_generation_id,outcome,
+                summary,evidence_json,metadata_json,created_at)
+            VALUES('result','result','session','writer','candidate_ready','Review task files','[]',
+                '{"lane_yield":{"plan_hash":"plan"}}','now');"#)?;
+        if single {
+            db.execute_batch(r#"
+                UPDATE role_generations SET role='single_agent' WHERE id='writer';
+                UPDATE role_results SET outcome='result_ready',metadata_json='{}' WHERE id='result';
+                UPDATE attempts SET phase='result_submitted' WHERE id='a';
+                DELETE FROM trip_selected_checks WHERE attempt_id='a';
+                INSERT INTO workflow_definitions(id,family,version,content_hash,definition_text,evaluator_id,
+                    evaluator_revision,result_schema_revision,check_requirement,provenance,created_at)
+                  VALUES('definition','single_agent','test','hash','{}','single_agent',1,1,'selected','fixture','now');
+                INSERT INTO execution_config_revisions(id,project_id,revision,config_json,content_hash,approved_at,created_at)
+                  VALUES('config','p',1,'{}','config-hash','now','now');
+                INSERT INTO execution_verification_checks(id,execution_config_revision_id,check_key,command_kind,
+                    executable,arguments_json,cwd,timeout_seconds,acceptance_rows_json,relevant_inputs_json,invalidation_json,original_text)
+                  SELECT id,'config',check_key,'exact_argv',executable,arguments_json,cwd,timeout_seconds,
+                    acceptance_rows_json,relevant_inputs_json,invalidation_json,original_text
+                  FROM trip_verification_checks WHERE id='local';
+                INSERT INTO task_workflow_selections(task_id,family,definition_id,execution_config_revision_id,
+                    check_ids_json,selection_revision,selection_hash,admission_state,created_at,updated_at)
+                  VALUES('t','single_agent','definition','config','["local"]',1,'selection','draft','now','now');
+                INSERT INTO workflow_run_bindings(attempt_id,family,definition_id,definition_hash,definition_state,
+                    evaluator_revision,execution_config_revision_id,execution_config_hash,selection_hash,scope_hash,created_at)
+                  VALUES('a','single_agent','definition','hash','available',1,'config','config-hash','selection','scope','now');
+                INSERT INTO workflow_check_selections(attempt_id,revision,check_id,selected_by,created_at)
+                  VALUES('a',1,'local','human','now');
+                INSERT INTO workflow_result_bindings(id,attempt_id,role_result_id,role_generation_id,session_id,transcript_epoch,
+                    criteria_hash,evidence_hash,profile_binding_hash,selected_check_revision,state,created_at,updated_at)
+                  VALUES('binding','a','result','writer','session','epoch','criteria','evidence','profile',1,'pending_quiescence','now','now');"#)?;
+        } else {
+            db.execute_batch(r#"
+                UPDATE attempts SET phase='implementation',plan_hash='plan',plan_approved_at='now' WHERE id='a';
+                INSERT INTO role_settings(id,task_id,role,revision,config_json,created_at,effective_generation_id)
+                  VALUES('writer','t','implementer',1,'{"provider":"codex"}','now','writer');"#)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn sealed_check(
+        root: &Path,
+        single: bool,
+        executable: &str,
+        lifetime: &str,
+    ) -> Result<Application> {
+        sealed_command(root, single, executable, "[]", r#"["input"]"#, lifetime)
+    }
+
+    #[derive(Clone, Copy)]
+    enum FixtureChecks {
+        Ordinary,
+        WithPeer { id: &'static str, selected: bool },
+        ExactShell,
+    }
+
+    fn sealed_command(
+        root: &Path,
+        single: bool,
+        executable: &str,
+        arguments: &str,
+        inputs: &str,
+        lifetime: &str,
+    ) -> Result<Application> {
+        sealed_checks(
+            root,
+            single,
+            executable,
+            arguments,
+            inputs,
+            lifetime,
+            FixtureChecks::Ordinary,
+        )
+    }
+
+    fn sealed_checks(
+        root: &Path,
+        single: bool,
+        executable: &str,
+        arguments: &str,
+        inputs: &str,
+        lifetime: &str,
+        scenario: FixtureChecks,
+    ) -> Result<Application> {
+        let (store, _) = seeded_check_project(&root.join("instance/state"));
+        let root = root.canonicalize()?;
+        let paths = crate::config::InstancePaths::resolve(Some(root.join("instance")))?;
+        paths.create()?;
+        let (checkout, _) = check_workspace(
+            &store,
+            &root,
+            if single { "sealed-single" } else { "sealed" },
+            true,
+            executable,
+            arguments,
+            inputs,
+            scenario,
+        )?;
+        let app = Application::new(paths, store.clone(), std::env::current_exe()?)?;
+        let db = store.admission_connection()?;
+        std::fs::write(checkout.join("answer.txt"), "candidate\n")?;
+        if single {
+            app.reviews.freeze_single_agent_result("a")?;
+        } else {
+            app.reviews.freeze("a", "candidate")?;
+            db.execute("UPDATE attempts SET phase='checks' WHERE id='a'", [])?;
+        }
+        crate::delivery::round::require(&db, "a")?;
+        assert!(db.query_row(
+            "SELECT count(*)=1 FROM sealed_local_candidates WHERE attempt_id='a'",
+            [],
+            |r| r.get::<_, bool>(0),
+        )?);
+        if lifetime == "task" {
+            let scope = task_access::check_fixture_scope(&db, "t", 1)?;
+            db.execute(
+                "INSERT INTO task_access_grants(id,task_id,ready_version,reserved_attempt,
+                attempt_id,folder,scope_hash,state,created_at)
+                VALUES('grant','t',1,'a','a',?1,?2,'active','now')",
+                params![checkout.to_str(), scope],
+            )?;
+            assert_eq!(
+                task_access::grant_id_in(&db, "a")?.as_deref(),
+                Some("grant")
+            );
+        } else if lifetime != "missing" {
+            decide_selected(&app, single, "approve", true, lifetime)?;
+        }
+        SPAWN_ATTEMPTS.set(0);
+        Ok(app)
+    }
+
+    fn reopen_check(app: Application) -> Result<Application> {
+        let db = PathBuf::from(
+            app.store
+                .lock()?
+                .path()
+                .context("Missing fixture database")?,
+        );
+        let paths = app.paths.clone();
+        drop(app);
+        let store = Store::open(&db)?;
+        crate::recovery::reconcile_prior_boot(&store)?;
+        Application::new(paths, store, std::env::current_exe()?)
+    }
+
+    fn retry_check(app: &Application) -> Result<crate::domain::OperationResult> {
+        let expected_version =
+            app.store
+                .lock()?
+                .query_row("SELECT version FROM tasks WHERE id='t'", [], |row| {
+                    row.get(0)
+                })?;
+        app.execute_human_command(&crate::domain::HumanCommand::Control {
+            operation_id: uuid::Uuid::new_v4().to_string(),
+            task_id: "t".into(),
+            expected_version,
+            action: "retry".into(),
+            payload: serde_json::json!({}),
+        })
+    }
+
+    fn race_trip_check_selection(store: &Store, root: &Path) -> Result<()> {
+        let paths = crate::config::InstancePaths::resolve(Some(root.join("instance")))?;
+        paths.create()?;
+        let app =
+            crate::operations::Application::new(paths, store.clone(), std::env::current_exe()?)?;
+        let db = store.admission_connection()?;
+        let effects = || -> Result<String> {
+            Ok(db.query_row(
+                "SELECT json_array(t.version,t.updated_at,t.attention,a.status,a.updated_at,a.last_coordinator_at,
+                    a.step_budget,(SELECT count(*) FROM check_runs WHERE id!='winner'),
+                    (SELECT count(*) FROM recovery_records),
+                    (SELECT count(*) FROM audit_events WHERE entity_id IN ('a','t')),
+                    (SELECT count(*) FROM automatic_task_starts WHERE outcome IS NOT NULL),
+                    (SELECT count(*) FROM trip_check_authorizations WHERE consumed_at IS NOT NULL))
+                 FROM attempts a JOIN tasks t ON t.id=a.task_id WHERE a.id='a'",
+                [], |row| row.get(0),
+            )?)
+        };
+        for barrier in [&BEFORE_CHECK_RELOAD, &BEFORE_CHECK_RESERVE] {
+            for race in ["denied", "approved", "reselected", "reserved", "finished"] {
+                let writer = store.admission_connection()?;
+                let before = effects()?;
+                SPAWN_ATTEMPTS.set(0);
+                barrier.set(Some(Box::new(move || {
+                    match race {
+                        "reselected" => writer.execute_batch(
+                            "INSERT INTO trip_selected_checks(attempt_id,revision,check_id,selected_by_generation_id,created_at)
+                             VALUES('a',2,'local','manager','now');
+                             UPDATE attempts SET selected_checks_revision=2 WHERE id='a';",
+                        ).unwrap(),
+                        "reserved" | "finished" => {
+                            writer.execute(
+                                "INSERT INTO check_runs(id,attempt_id,candidate_hash,check_id,selected_check_revision,
+                                  executable,arguments_json,cwd,status,launch_state,exit_code,freshness_state,created_at)
+                                 SELECT 'winner',id,candidate_hash,'local',1,'/usr/bin/false','[]','.',
+                                   CASE WHEN ?1 THEN 'finished' ELSE 'launch_reserved' END,
+                                   CASE WHEN ?1 THEN 'finished' ELSE 'reserved' END,
+                                   CASE WHEN ?1 THEN 0 END,CASE WHEN ?1 THEN 'current' ELSE 'reserved' END,'now'
+                                 FROM attempts WHERE id='a'",
+                                [race == "finished"],
+                            ).unwrap();
+                        }
+                        _ => {
+                            writer.execute(
+                                "INSERT INTO trip_check_authorizations(id,attempt_id,check_id,selected_revision,
+                                   exact_command_hash,scope_hash,decision,lifetime,created_at)
+                                 SELECT 'winner',attempt_id,check_id,selected_revision,exact_command_hash,
+                                   scope_hash,?1,'once',created_at FROM trip_check_authorizations WHERE id='decision'",
+                                [race],
+                            ).unwrap();
+                        }
+                    }
+                })));
+                let result = crate::coordinator::tick(&app)?;
+                assert!(barrier.take().is_none(), "{race}: {result}");
+                assert_eq!(effects()?, before, "{race}: {result}");
+                assert_eq!(SPAWN_ATTEMPTS.get(), 0);
+                if race == "denied" {
+                    assert!(!selected_authorized_on(&db, "a", "local")?);
+                    let approver = store.admission_connection()?;
+                    crate::coordinator::BEFORE_CHECK_HOLD.set(Some(Box::new(move || {
+                        approver.execute(
+                            "INSERT INTO trip_check_authorizations(id,attempt_id,check_id,selected_revision,
+                                exact_command_hash,scope_hash,decision,lifetime,created_at)
+                             SELECT 'restored',attempt_id,check_id,selected_revision,exact_command_hash,
+                                scope_hash,'approved','once',created_at FROM trip_check_authorizations WHERE id='winner'",
+                            [],
+                        ).unwrap();
+                    })));
+                    let refreshed = crate::coordinator::tick(&app)?;
+                    assert!(
+                        crate::coordinator::BEFORE_CHECK_HOLD.take().is_none(),
+                        "{refreshed}"
+                    );
+                    assert_eq!(before, effects()?);
+                    assert!(selected_authorized_on(&db, "a", "local")?);
+                    db.execute(
+                        "DELETE FROM trip_check_authorizations WHERE id='restored'",
+                        [],
+                    )?;
+                }
+                db.execute_batch(
+                    "DELETE FROM trip_check_authorizations WHERE id='winner';
+                     DELETE FROM check_runs WHERE id='winner';
+                     UPDATE attempts SET selected_checks_revision=1 WHERE id='a' AND selected_checks_revision=2;
+                     DELETE FROM trip_selected_checks WHERE revision=2;",
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    fn check_workspace(
+        store: &Store,
+        root: &Path,
+        change: &str,
+        managed: bool,
+        executable: &str,
+        arguments: &str,
+        inputs: &str,
+        scenario: FixtureChecks,
+    ) -> Result<(PathBuf, serde_json::Value)> {
+        use crate::trip::{overlay_hash, source_hash, PACKAGE_VERSION, WORKFLOW_ID};
+        use crate::workflow_resources::workflow_hash;
+        use serde_json::json;
+        let mut other = store.admission_connection()?;
+        other.execute_batch(
+            "INSERT INTO projects(id,display_name,repository_path,repository_identity,base_revision,created_at,updated_at)
+               VALUES('other','Other','other','other','base','now','now');
+             INSERT INTO tasks(id,project_id,title,lifecycle,created_at,updated_at)
+               VALUES('b','other','Task B','backlog','now','now');
+             INSERT INTO trip_config_revisions(id,project_id,revision,state,config_json,adapters_json,
+               preflight_json,verification_json,source_hash,overlay_hash,configuration_hash,created_at)
+               VALUES('config','p',1,'active','{}','{}','{}','{}','source','overlay','configuration','now');
+             INSERT INTO trip_verification_checks(id,project_id,config_revision_id,check_key,category,command_kind,
+               executable,arguments_json,cwd,timeout_seconds,acceptance_rows_json,relevant_inputs_json,invalidation_json,original_text)
+               VALUES('local','p','config','local','test','structured_argv','/usr/bin/false','[]','.',10,'[]','[\"input\"]','{}','Local fixture');"
+        )?;
+        other.execute("INSERT INTO trip_project_state(project_id,readiness,reason,detected_installation,
+            active_config_revision_id,workflow_id,package_version,upstream_source_hash,overlay_hash,updated_at)
+            VALUES('p','ready','','application','config',?1,?2,?3,?4,'now')",
+            params![WORKFLOW_ID,PACKAGE_VERSION,source_hash(),overlay_hash()])?;
+        other.execute(
+            "UPDATE trip_verification_checks SET executable=?1,arguments_json=?2,
+            relevant_inputs_json=?3 WHERE id='local'",
+            params![executable, arguments, inputs],
+        )?;
+        match scenario {
+            FixtureChecks::WithPeer { id, .. } => {
+                other.execute("INSERT INTO trip_verification_checks(id,project_id,config_revision_id,check_key,category,
+                    command_kind,executable,arguments_json,cwd,timeout_seconds,acceptance_rows_json,
+                    relevant_inputs_json,invalidation_json,original_text)
+                 VALUES(?1,'p','config',?1,'test','structured_argv','/usr/bin/false','[]','.',10,
+                    '[]','[]','{}','Outstanding check')", [id])?;
+            }
+            FixtureChecks::ExactShell => {
+                other.execute("UPDATE trip_verification_checks SET command_kind='exact_shell',
+                    executable=NULL,arguments_json=NULL,shell_command='./missing-inner-check' WHERE id='local'", [])?;
+            }
+            FixtureChecks::Ordinary => {}
+        }
+        let repo = check_test_repository(store, &mut other, root, change)?;
+        seed_check_attempt(&other)?;
+        if matches!(change, "end" | "end-spawning" | "sealed" | "sealed-single") {
+            other.execute("UPDATE tasks SET lifecycle='in_progress' WHERE id='t'", [])?;
+        }
+        other.execute_batch(
+            "INSERT INTO role_generations(id,attempt_id,role,provider,generation,config_revision,status,
+               authority_generation,created_at,updated_at)
+               VALUES('manager','a','manager','codex',1,1,'exited','generation','now','now');
+             INSERT INTO trip_selected_checks(attempt_id,revision,check_id,selected_by_generation_id,created_at)
+               VALUES('a',1,'local','manager','now');"
+        )?;
+        other.execute(
+            "UPDATE attempts SET workflow_version=?1,workflow_hash=?2,legacy_migration_required=0,
+            selected_checks_revision=1 WHERE id='a'",
+            params![WORKFLOW_ID, workflow_hash()],
+        )?;
+        if let FixtureChecks::WithPeer { id, selected: true } = scenario {
+            other.execute("INSERT INTO trip_selected_checks(attempt_id,revision,check_id,selected_by_generation_id,created_at)
+                           VALUES('a',1,?1,'manager','now')", [id])?;
+        }
+        if matches!(change, "sealed" | "sealed-single") {
+            seed_check_writer(&other, change == "sealed-single")?;
+        }
+        let mut policy = json!({"workflow_id":WORKFLOW_ID,"upstream_source_hash":source_hash(),
+            "overlay_hash":overlay_hash(),"kind":"setup_fixture","target_files_copied":false,
+            "files":{"policy/guide":hex::encode(sha2::Sha256::digest(b"synthetic"))}});
+        let checkout = root.join("instance/artifacts/worktrees/a");
+        let workspace = checkout.to_str().unwrap();
+        if managed {
+            use crate::workspace::{self, branch, reservation};
+            policy["workspace_mode"] = json!("isolated_worktree");
+            policy["workspace_ownership"] = json!("owned_worktree");
+            let tx = other.transaction()?;
+            reservation::queue(&tx, "t")?.context("Missing test workspace plan")?;
+            let base = reservation::reserve(&tx, "t", &repo.head)?;
+            tx.execute(
+                "UPDATE attempts SET base_revision=?1,status='workspace_reserved' WHERE id='a'",
+                [&base],
+            )?;
+            tx.execute(
+                "UPDATE claims SET repository_identity=?1,state='reserved' WHERE id='claim'",
+                [&repo.identity],
+            )?;
+            tx.execute("INSERT INTO workspaces(id,attempt_id,repository_identity,path,base_revision,worktree_head,
+                policy_json,state,created_at,updated_at) VALUES('w','a',?1,?2,?3,?3,?4,'reserved','now','now')",
+                params![repo.identity,workspace,base,policy.to_string()])?;
+            branch::reserve(&tx, "a", None)?;
+            tx.commit()?;
+            workspace::create_detached_worktree(&repo, &checkout, &base)?;
+            branch::stage(store, "a", true)?;
+            workspace::setup::prepare(store, "a")?;
+            other.execute_batch(
+                "UPDATE claims SET state='running' WHERE id='claim';
+                UPDATE attempts SET status='running' WHERE id='a';
+                UPDATE workspaces SET state='ready' WHERE id='w';",
+            )?;
+        } else {
+            other.execute("INSERT INTO workspaces(id,attempt_id,repository_identity,path,base_revision,worktree_head,
+                policy_json,state,created_at,updated_at) SELECT 'w','a',repository_identity,?1,base_revision,base_revision,?2,'ready','now','now'
+                FROM projects WHERE id='p'",params![workspace,policy.to_string()])?;
+            crate::workspace::create_detached_worktree(&repo, &checkout, &repo.head)?;
+        }
+        std::fs::create_dir(checkout.join("policy"))?;
+        std::fs::write(checkout.join("policy/guide"), "synthetic")?;
+        Ok((checkout, policy))
+    }
+
+    #[test]
+    fn unrelated_commit_before_marker_does_not_repeat_check() -> Result<()> {
+        use crate::coordinator::selected_check_tick;
+        use serde_json::json;
+
+        for (lifetime, outcome, change) in [
+            ("once", "exit", "comment"),
+            ("reusable", "exit", "comment"),
+            ("once", "refused", "selection"),
+            ("reusable", "refused", "selection"),
+            ("once", "ambiguous", "comment"),
+            ("reusable", "ambiguous", "comment"),
+            ("once", "refused", "replace"),
+            ("reusable", "refused", "edit"),
+            ("once", "exit", "managed"),
+            ("reusable", "refused", "policy"),
+            ("family", "refused", "rule-revoked"),
+            ("task", "refused", "grant-revoked"),
+            ("once", "refused", "policy-file"),
+            ("reusable", "refused", "private-file"),
+            ("once", "refused", "script"),
+            ("reusable", "exit", "script-comment"),
+            ("reusable", "refused", "attachment"),
+            ("once", "refused", "empty"),
+            ("reusable", "refused", "handoff"),
+            ("once", "refused", "nested"),
+            ("once", "refused", "ignored-child"),
+            ("once", "refused", "directory"),
+            ("once", "refused", "symlink"),
+            ("once", "refused", "inaccessible"),
+            ("once", "refused", "ignore-rules"),
+            ("once", "refused", "external-edit"),
+            ("reusable", "refused", "external-handoff"),
+            ("once", "refused", "external-replace"),
+            ("once", "refused", "external-create"),
+            ("once", "refused", "external-include"),
+            ("once", "exit", "external-clean"),
+            ("once", "refused", "root"),
+            ("once", "exit", "ignored-build"),
+            ("once", "refused", "wrong-cwd"),
+            ("once", "ended", "end"),
+            ("reusable", "ended", "end-spawning"),
+        ] {
+            let (root, _cleanup) = temp_root("concurrent-save");
+            let (store, service) = seeded_check_project(&root.join("instance/state"));
+            let root = root.canonicalize()?;
+            let delayed = matches!(
+                change,
+                "managed" | "policy" | "rule-revoked" | "grant-revoked"
+            );
+            let external = change.starts_with("external-");
+            let after_marker = matches!(change, "handoff" | "external-handoff");
+            let membership = external
+                || matches!(
+                    change,
+                    "empty"
+                        | "handoff"
+                        | "nested"
+                        | "ignored-child"
+                        | "directory"
+                        | "symlink"
+                        | "inaccessible"
+                        | "ignore-rules"
+                        | "root"
+                        | "ignored-build"
+                );
+            let managed = delayed
+                || matches!(
+                    change,
+                    "private-file" | "attachment" | "script" | "script-comment"
+                );
+            let file_only = membership
+                || change == "wrong-cwd"
+                || matches!(
+                    change,
+                    "replace" | "edit" | "policy-file" | "private-file" | "script" | "attachment"
+                );
+            let ending = outcome == "ended";
+            let script =
+                ending || membership || matches!(change, "script" | "script-comment" | "wrong-cwd");
+            let (executable, arguments, inputs) = if script {
+                ("/bin/sh", r#"["tools/check.sh"]"#, "[]")
+            } else {
+                ("/usr/bin/false", "[]", r#"["input"]"#)
+            };
+            let (checkout, policy) = check_workspace(
+                &store,
+                &root,
+                change,
+                managed,
+                executable,
+                arguments,
+                inputs,
+                FixtureChecks::Ordinary,
+            )?;
+            let workspace = checkout.to_str().unwrap();
+            let mut other = store.admission_connection()?;
+            let cases = checkout.join("cases");
+            if membership {
+                std::fs::create_dir(&cases)?;
+                match change {
+                    "nested" => std::fs::create_dir(cases.join("inner"))?,
+                    "ignored-child" => std::fs::write(cases.join("old.tmp"), "ignored")?,
+                    "ignored-build" => std::fs::create_dir(checkout.join("build"))?,
+                    _ => {}
+                }
+            }
+            if change == "private-file" {
+                let private = crate::workspace::setup::exclusions(&other, "a")?;
+                assert!(private.paths.contains("local.properties"));
+            }
+            let (mut manifest, _) =
+                crate::snapshot::capture_task(&store, "a", &checkout, &root.join("frozen"))?;
+            let candidate = crate::review::bind_checkout_delta(&store, "a", &mut manifest)?;
+            assert!(manifest
+                .entries
+                .iter()
+                .any(|entry| entry.path == "tools/check.sh" && !entry.deleted));
+            assert!(!manifest
+                .entries
+                .iter()
+                .any(|entry| entry.path.starts_with("cases/")));
+            assert!(policy["files"].get("tools/check.sh").is_none());
+            other.execute("INSERT INTO snapshots(id,attempt_id,kind,snapshot_base,manifest_hash,manifest_json,
+                complete,workspace_id,workspace_hash,original_base,candidate_head,created_at)
+                VALUES('frozen','a','candidate',?1,?2,?3,1,'w',?2,?4,?5,'now')",
+                params![manifest.snapshot_base, candidate, serde_json::to_string(&manifest)?,
+                    manifest.original_base, manifest.candidate_head])?;
+            other.execute(
+                "UPDATE attempts SET candidate_hash=?1 WHERE id='a'",
+                [&candidate],
+            )?;
+            let (spec, inputs_hash) = selected_check_spec(&SelectedCommand {
+                workspace,
+                kind: "structured_argv",
+                executable: Some(executable.into()),
+                arguments: Some(arguments.into()),
+                shell: None,
+                cwd: ".",
+                timeout_seconds: 10,
+                revision: 1,
+                relevant_inputs: inputs,
+            })?;
+            let mut binding = SelectedCheckBinding {
+                observed: None,
+                automatic: false,
+                rerun: None,
+                schedule_limit: None,
+                check_id: "local".into(),
+                selected_revision: 1,
+                inputs_hash,
+                acceptance_coverage: "[]".into(),
+                authority: SelectedCheckAuthority::Exact("decision".into()),
+                exact_command_hash: crate::store::json_hash(&json!({"kind":"structured_argv",
+                    "executable":executable,"arguments":arguments,"shell":null,"cwd":"."}))?,
+                scope_hash: crate::store::json_hash(
+                    &json!({"attempt_id":"a","candidate_hash":candidate,
+                    "check_id":"local","selected_revision":1,"cwd":"."}),
+                )?,
+            };
+            other.execute(
+                "INSERT INTO trip_check_authorizations(id,attempt_id,check_id,selected_revision,
+                exact_command_hash,scope_hash,decision,lifetime,created_at)
+                VALUES('decision','a','local',1,?1,?2,'approved',?3,'now')",
+                params![binding.exact_command_hash, binding.scope_hash, lifetime],
+            )?;
+            if lifetime == "family" {
+                let family = crate::permissions::service_check_family(
+                    &other,
+                    "a",
+                    "structured_argv",
+                    Some(executable),
+                    ".",
+                )?;
+                other.execute("INSERT INTO trip_check_permission_rules(id,project_id,registered_root,
+                    repository_identity,executable_kind,executable_value,display_family,created_by,created_at)
+                    VALUES('rule','p',?1,?2,?3,?4,?5,'human','now')",
+                    params![family.registered_root,family.repository_identity,family.executable_kind,
+                        family.executable_value,family.display_family])?;
+                other.execute(
+                    "UPDATE trip_check_authorizations SET matching_rule_id='rule'",
+                    [],
+                )?;
+                binding.authority = SelectedCheckAuthority::Family {
+                    id: "rule".into(),
+                    revision: 1,
+                    origin_authorization_id: Some("decision".into()),
+                };
+            } else if lifetime == "task" {
+                other.execute(
+                    "DELETE FROM trip_check_authorizations WHERE id='decision'",
+                    [],
+                )?;
+                let scope = task_access::check_fixture_scope(&other, "t", 1)?;
+                other.execute(
+                    "INSERT INTO task_access_grants(id,task_id,ready_version,reserved_attempt,
+                    attempt_id,folder,scope_hash,state,created_at)
+                    VALUES('grant','t',1,'a','a',?1,?2,'active','now')",
+                    params![workspace, scope],
+                )?;
+                binding.authority = SelectedCheckAuthority::TaskAccess {
+                    grant_id: "grant".into(),
+                    single_agent: false,
+                };
+            }
+            // The pinned worktree exercises preparation directly. It has no
+            // sealed local review round, so the coordinator must refuse it.
+            if managed {
+                assert!(selected_check_tick(&other, "a")
+                    .unwrap_err()
+                    .to_string()
+                    .contains("Finish the local review commit"));
+            } else {
+                assert_eq!(selected_check_tick(&other, "a")?, "run local");
+            }
+            assert!(selected_authorized_on(&other, "a", "local")?);
+            if lifetime == "once" && outcome == "exit" && change == "comment" {
+                race_trip_check_selection(&store, &root)?;
+            }
+            if delayed {
+                delay_managed_inspection(store.clone(), "reservation", &binding.authority);
+            }
+            let CheckReservation::Reserved { verified, .. } =
+                service.reserve("a", "local", &spec, "prepared", Some(&binding), None)?
+            else {
+                bail!("Missing check reservation")
+            };
+            let files = service.candidate_for_launch("a", "frozen", workspace, &candidate)?;
+            if delayed {
+                delay_managed_inspection(store.clone(), "marker", &binding.authority);
+            }
+            let excludes = root.join("external ignore");
+            let config = root.join("extra.config");
+            if external {
+                assert!(files.ignore_sources.contains_key(&excludes));
+                assert_eq!(
+                    files.ignore_sources[&excludes].is_none(),
+                    change == "external-create"
+                );
+                // Only the external rule prunes cases/. No manifest leaf
+                // or retained checkout stamp can detect a new child there.
+                assert_eq!(
+                    files.checkout.contains_key(&cases),
+                    change == "external-create"
+                );
+            }
+            let handoff = CheckHandoff {
+                workspace: &verified,
+                files,
+            };
+            let writer = store.admission_connection()?;
+            let changed_file = match change {
+                "policy-file" => checkout.join("policy/guide"),
+                "private-file" => checkout.join("local.properties"),
+                "script" => checkout.join("tools/check.sh"),
+                "attachment" => {
+                    let pointer = std::fs::read_to_string(checkout.join(".git"))?;
+                    let admin = pointer
+                        .trim_end()
+                        .strip_prefix("gitdir: ")
+                        .context("Missing test worktree registration")?;
+                    checkout.join(admin).join("agentpane-attached")
+                }
+                _ => checkout.join("input"),
+            };
+            let mut edited = std::fs::read(&changed_file)?;
+            let original = edited.clone();
+            if change == "script" {
+                edited[b"printf ".len()] = b'y';
+            } else if change == "attachment" {
+                edited[0] = b'!';
+            } else {
+                edited = b"different".to_vec();
+            }
+            let replacement_bytes = edited.clone();
+            let input = changed_file.clone();
+            let end_store = store.clone();
+            let directory = cases.clone();
+            let tree = checkout.clone();
+            let mutate = move || {
+                if ending {
+                    end_before_check_marker(&end_store, change == "end-spawning").unwrap();
+                    return;
+                }
+                if membership || change == "wrong-cwd" {
+                    use std::os::unix::fs::{symlink, PermissionsExt};
+                    match change {
+                        "external-clean" | "wrong-cwd" => {}
+                        "external-create" => std::fs::write(&excludes, "cases/\n").unwrap(),
+                        "external-edit" | "external-handoff" | "external-replace"
+                        | "external-include" => {
+                            if change == "external-include" {
+                                // Keep host defaults out of this replacement rule.
+                                std::fs::write(&config, "[core]\n\texcludesFile = .gitignore\n")
+                                    .unwrap();
+                            } else if change == "external-replace" {
+                                let replacement = excludes.with_extension("new");
+                                std::fs::write(&replacement, "other/\n").unwrap();
+                                std::fs::rename(replacement, &excludes).unwrap();
+                            } else {
+                                let before = CheckPath::read(&excludes, false).unwrap();
+                                std::fs::write(&excludes, "other/\n").unwrap();
+                                let after = CheckPath::read(&excludes, false).unwrap();
+                                assert_eq!(
+                                    (before.inode, before.length),
+                                    (after.inode, after.length)
+                                );
+                            }
+                            std::fs::write(directory.join("new.txt"), "late").unwrap();
+                        }
+                        "nested" => {
+                            std::fs::write(directory.join("inner/new.txt"), "late").unwrap()
+                        }
+                        "directory" => {
+                            std::fs::remove_dir(&directory).unwrap();
+                            std::fs::create_dir(&directory).unwrap();
+                        }
+                        "symlink" => {
+                            std::fs::remove_dir(&directory).unwrap();
+                            symlink(tree.join("tools"), &directory).unwrap();
+                        }
+                        "inaccessible" => {
+                            std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0))
+                                .unwrap()
+                        }
+                        "ignore-rules" => {
+                            std::fs::write(tree.join(".gitignore"), "*.txt\n").unwrap()
+                        }
+                        "ignored-build" => {
+                            std::fs::write(tree.join("build/new.txt"), "ignored").unwrap()
+                        }
+                        "root" => std::fs::write(tree.join("new.txt"), "late").unwrap(),
+                        _ => std::fs::write(directory.join("new.txt"), "late").unwrap(),
+                    }
+                    return;
+                }
+                if file_only {
+                    if change == "replace" {
+                        let replacement = input.with_extension("new");
+                        std::fs::write(&replacement, "different").unwrap();
+                        std::fs::rename(replacement, &input).unwrap();
+                    } else {
+                        // Keep the same inode and length. A directory stamp
+                        // alone cannot distinguish this edit.
+                        let before = CheckPath::read(&input, false).unwrap();
+                        std::fs::write(&input, &replacement_bytes).unwrap();
+                        let after = CheckPath::read(&input, false).unwrap();
+                        assert_eq!(
+                            (before.device, before.inode, before.length),
+                            (after.device, after.inode, after.length),
+                        );
+                    }
+                    return;
+                }
+                writer
+                    .execute(
+                        "INSERT INTO task_comments(id,task_id,body,actor_kind,created_at)
+                    VALUES('saved','b','concurrent save','human','now')",
+                        [],
+                    )
+                    .unwrap();
+                if change == "rule-revoked" {
+                    writer
+                        .execute(
+                            "UPDATE trip_check_permission_rules SET revoked_at='now',revision=2",
+                            [],
+                        )
+                        .unwrap();
+                } else if change == "grant-revoked" {
+                    writer
+                        .execute("UPDATE task_access_grants SET state='revoked'", [])
+                        .unwrap();
+                } else if managed && outcome == "refused" {
+                    writer
+                        .execute(
+                            "UPDATE workspaces SET policy_json=json_set(policy_json,'$.changed',1)
+                        WHERE id='w'",
+                            [],
+                        )
+                        .unwrap();
+                } else if outcome == "refused" {
+                    writer
+                        .execute(
+                            "UPDATE attempts SET selected_checks_revision=2 WHERE id='a'",
+                            [],
+                        )
+                        .unwrap();
+                }
+            };
+            if after_marker {
+                BEFORE_MARKER.set(Some(Box::new(|| {})));
+                AFTER_MARKER.set(Some(Box::new(mutate)));
+            } else {
+                BEFORE_MARKER.set(Some(Box::new(mutate)));
+            }
+            let mut command = if change == "private-file" && cfg!(target_os = "macos") {
+                service.check_command("a", workspace, &spec.executable, &root)?
+            } else {
+                Command::new(&spec.executable)
+            };
+            command
+                .args(&spec.arguments)
+                .current_dir(crate::trip::contained_path(
+                    &checkout,
+                    spec.cwd.to_string_lossy().as_ref(),
+                    true,
+                )?)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            if change == "wrong-cwd" {
+                command.current_dir(&checkout);
+            }
+            SPAWN_ATTEMPTS.set(0);
+            let spawned = service.spawn_bound_check(
+                handoff,
+                "prepared",
+                "local",
+                &mut command,
+                None,
+                Some(&binding),
+            );
+            assert!(BEFORE_MARKER.take().is_none(), "{change}");
+            assert!(AFTER_MARKER.take().is_none(), "{change}");
+            assert_eq!(
+                SPAWN_ATTEMPTS.get(),
+                usize::from(spawned.is_ok()),
+                "{change}"
+            );
+            if change == "inaccessible" {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&cases, std::fs::Permissions::from_mode(0o700))?;
+            }
+            if ending {
+                let error = spawned.unwrap_err();
+                assert!(
+                    error.to_string().contains("End prevents launching"),
+                    "{error:#}"
+                );
+                service.finish_unspawned("prepared", "launch_failed", &error.to_string())?;
+                assert!(!checkout.join("launches").try_exists()?);
+                assert!(other.query_row(
+                    "SELECT count(*)=1 AND count(CASE WHEN launch_state=?1
+                        AND json_extract(evidence_json,'$.ownership')='reserved' THEN 1 END)=1
+                        AND NOT EXISTS(SELECT 1 FROM check_processes) FROM check_runs",
+                    [if change == "end" {
+                        "proven_nondelivery"
+                    } else {
+                        "spawning"
+                    }],
+                    |row| row.get::<_, bool>(0),
+                )?);
+                continue;
+            }
+            assert_eq!(
+                other.query_row(
+                    "SELECT count(*) FROM task_comments WHERE task_id='b'",
+                    [],
+                    |r| r.get::<_, i64>(0)
+                )?,
+                if delayed { 3 } else { i64::from(!file_only) }
+            );
+            let launched = spawned.is_ok();
+            if outcome == "refused" {
+                let error = spawned.unwrap_err();
+                assert!(other.query_row(
+                    "SELECT launch_state=?1 AND launch_boot_identity IS NULL
+                     FROM check_runs WHERE id='prepared'",
+                    [if after_marker {
+                        "proven_nondelivery"
+                    } else {
+                        "reserved"
+                    }],
+                    |row| row.get::<_, bool>(0),
+                )?);
+                if membership || change == "wrong-cwd" {
+                    assert!(
+                        error.to_string().contains("changed before launch"),
+                        "{change}: {error:#}"
+                    );
+                    assert!(!checkout.join("launches").try_exists()?);
+                    if external {
+                        assert_eq!(
+                            error.to_string(),
+                            "Git ignore settings changed before launch"
+                        );
+                        assert_eq!(SPAWN_ATTEMPTS.get(), 0);
+                        if change != "external-create" {
+                            assert!(ignored_directories(
+                                &checkout,
+                                &[PathBuf::from("cases")],
+                                Instant::now() + Duration::from_secs(30),
+                            )?
+                            .is_empty());
+                            assert!(service
+                                .verify_candidate("frozen", workspace, &candidate)
+                                .is_err());
+                        }
+                    }
+                } else if file_only {
+                    assert!(
+                        error.to_string().contains("changed before launch"),
+                        "{error:#}"
+                    );
+                    assert_eq!(std::fs::read(&changed_file)?, edited);
+                    if change == "script" {
+                        assert!(service
+                            .verify_candidate("frozen", workspace, &candidate)
+                            .is_err());
+                        assert!(!checkout.join("launches").try_exists()?);
+                    } else if change == "attachment" {
+                        assert!(verified.inspect(&other, "a").is_err());
+                        std::fs::write(&changed_file, original)?;
+                    }
+                    if matches!(change, "policy-file" | "private-file") {
+                        assert_eq!(
+                            std::fs::read(checkout.join("input"))?.as_slice(),
+                            b"synthetic"
+                        );
+                        assert!(verified.inspect(&other, "a").is_err());
+                    }
+                }
+                if change == "policy" {
+                    assert!(error.to_string().contains("changed during preparation"));
+                    other.execute(
+                        "UPDATE workspaces SET policy_json=?1 WHERE id='w'",
+                        [policy.to_string()],
+                    )?;
+                }
+                service.finish_unspawned("prepared", "launch_failed", &error.to_string())?;
+                assert!(other.query_row(&format!(
+                    "SELECT c.status='launch_failed' AND ({}) FROM check_runs c WHERE c.id='prepared'",
+                    crate::recovery::CHECK_UNSPAWNED), [], |r| r.get::<_,bool>(0))?);
+                assert!(other.query_row(
+                    "SELECT launch_state='proven_nondelivery' AND launch_boot_identity IS NULL
+                       AND json_extract(evidence_json,'$.delivery')='proven_nondelivery'
+                       AND NOT EXISTS(SELECT 1 FROM check_processes WHERE check_id='prepared')
+                     FROM check_runs WHERE id='prepared'",
+                    [],
+                    |row| row.get::<_, bool>(0),
+                )?);
+                if change == "selection" {
+                    other.execute(
+                        "UPDATE attempts SET selected_checks_revision=1 WHERE id='a'",
+                        [],
+                    )?;
+                }
+            } else {
+                let (mut child, pgid, _) = spawned?;
+                if outcome == "ambiguous" {
+                    let pid = child.id();
+                    let _ = service.fail_spawned(
+                        "prepared",
+                        "a",
+                        child,
+                        pid,
+                        pgid,
+                        None,
+                        anyhow!("Synthetic handoff interrupted"),
+                        None,
+                    );
+                } else {
+                    assert_eq!(child.wait()?.code(), Some(1));
+                    assert_eq!(
+                        other.execute(
+                            "UPDATE check_runs SET status='running',launch_state='started'
+                        WHERE id='prepared' AND launch_state='spawning'",
+                            []
+                        )?,
+                        1
+                    );
+                    let mut evidence = json!({"capture_incomplete":false});
+                    assert_eq!(
+                        service.persist_completion(
+                            "prepared",
+                            "a",
+                            Some(1),
+                            false,
+                            &mut evidence,
+                            Duration::from_millis(1),
+                            None
+                        )?,
+                        Some(1)
+                    );
+                }
+            }
+            assert_eq!(launched, outcome != "refused");
+            assert_eq!(
+                other.query_row(
+                    "SELECT count(*) FROM task_comments WHERE id='saved'",
+                    [],
+                    |r| r.get::<_, i64>(0)
+                )?,
+                i64::from(!file_only)
+            );
+            drop(service);
+            for restart in [false, true] {
+                if restart {
+                    crate::recovery::reconcile_prior_boot(&store)?;
+                }
+                for _ in 0..2 {
+                    if managed {
+                        assert!(selected_check_tick(&other, "a").is_err());
+                    } else {
+                        let tick = selected_check_tick(&other, "a")?;
+                        assert_ne!(tick, "run local");
+                        if !restart {
+                            assert_eq!(
+                                tick,
+                                match outcome {
+                                    "refused" => "not_started",
+                                    "exit" => "finished",
+                                    _ => "uncertain",
+                                }
+                            );
+                        }
+                    }
+                    let tx = other.transaction()?;
+                    assert!(apply_retry(&tx, "a", Some("stale")).is_err());
+                    let retry = apply_retry(&tx, "a", Some("prepared"));
+                    if outcome == "refused" {
+                        retry?;
+                        assert!(retry_run(&tx, "a")?.is_none());
+                        assert_eq!(
+                            selected_authorized_on(&tx, "a", "local")?,
+                            lifetime == "reusable"
+                        );
+                        assert!(apply_retry(&tx, "a", Some("prepared")).is_err());
+                    } else {
+                        assert!(retry.is_err());
+                    }
+                    // Keep the original evidence for the next automatic tick.
+                    tx.rollback()?;
+                }
+            }
+            if script {
+                let marker = checkout.join("launches");
+                if outcome == "refused" {
+                    assert!(!marker.try_exists()?);
+                } else {
+                    assert_eq!(std::fs::read(marker)?.as_slice(), b"x");
+                }
+            }
+            assert_eq!(
+                other.query_row("SELECT count(DISTINCT id) FROM check_runs", [], |r| r
+                    .get::<_, i64>(0))?,
+                1
+            );
+            assert_eq!(
+                other.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM trip_check_authorizations
+                WHERE id='decision' AND consumed_at IS NOT NULL)",
+                    [],
+                    |r| r.get::<_, bool>(0)
+                )?,
+                lifetime == "once"
+            );
+            if lifetime == "family" {
+                assert_eq!(
+                    other.query_row(
+                        "SELECT use_count FROM trip_check_permission_rules
+                    WHERE id='rule'",
+                        [],
+                        |r| r.get::<_, i64>(0)
+                    )?,
+                    1
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn reselect(db: &rusqlite::Connection, single: bool) -> Result<()> {
+        db.execute_batch(if single {
+            "BEGIN IMMEDIATE;
+             INSERT INTO workflow_check_selections(attempt_id,revision,check_id,selected_by,created_at)
+             VALUES('a',2,'local','human','now');
+             UPDATE workflow_result_bindings SET selected_check_revision=2 WHERE attempt_id='a';
+             COMMIT;"
+        } else {
+            "BEGIN IMMEDIATE;
+             INSERT INTO trip_selected_checks(attempt_id,revision,check_id,selected_by_generation_id,created_at)
+             VALUES('a',2,'local','manager','now');
+             UPDATE attempts SET selected_checks_revision=2 WHERE id='a';
+             COMMIT;"
+        })?;
+        Ok(())
+    }
+
+    fn check_counts(db: &rusqlite::Connection) -> Result<(i64, i64, i64, i64)> {
+        Ok(db.query_row(
+            "SELECT (SELECT count(*) FROM check_runs),
+              (SELECT count(*) FROM trip_check_authorizations WHERE consumed_at IS NOT NULL)
+              + (SELECT count(*) FROM workflow_check_authorizations WHERE consumed_at IS NOT NULL),
+              (SELECT coalesce(sum(use_count),0) FROM trip_check_permission_rules),
+              (SELECT count(*) FROM recovery_records WHERE state='attention_required')",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )?)
+    }
+
+    #[test]
+    fn observed_check_loses_to_exact_competing_work_at_each_window() -> Result<()> {
+        for single in [false, true] {
+            for window in [&BEFORE_CHECK_RELOAD, &BEFORE_CHECK_RESERVE] {
+                for race in [
+                    "grant",
+                    "reselect",
+                    "direct",
+                    "completion",
+                    "delete",
+                    "edit",
+                ] {
+                    let (root, _cleanup) = temp_root("check-observation");
+                    let lifetime = if race == "grant" { "task" } else { "once" };
+                    let app = sealed_check(&root, single, "/usr/bin/false", lifetime)?;
+                    let db = app.store.admission_connection()?;
+                    let writer = app.store.admission_connection()?;
+                    let input = app.paths.artifacts.join("worktrees/a/input");
+                    let checks = app.checks.clone();
+                    let task = || {
+                        db.query_row(
+                            "SELECT json_array(t.version,t.attention,a.status,a.step_budget,
+                          (SELECT count(*) FROM operation_receipts),
+                          (SELECT count(*) FROM audit_events WHERE event_code IN
+                            ('attempt.attention.changed','single_agent.attempt.held')))
+                         FROM tasks t JOIN attempts a ON a.task_id=t.id WHERE a.id='a'",
+                            [],
+                            |r| r.get::<_, String>(0),
+                        )
+                    };
+                    let before = task()?;
+                    window.set(Some(Box::new(move || {
+                        match race {
+                            "grant" => assert_eq!(writer.execute(
+                                "UPDATE task_access_grants SET id='replacement' WHERE id='grant'", [],
+                            ).unwrap(), 1),
+                            "reselect" => reselect(&writer, single).unwrap(),
+                            "direct" => {
+                                let result = if single {
+                                    checks.run_single_agent_check("a", "local")
+                                } else {
+                                    checks.run_selected("a", "local")
+                                }.unwrap();
+                                assert_eq!(result["exit_code"], 1, "{result}");
+                                let winner: String = writer.query_row(
+                                    "SELECT id FROM check_runs WHERE status='finished'", [], |r| r.get(0),
+                                ).unwrap();
+                                assert_eq!(result["check_id"], winner);
+                            }
+                            "completion" => writer.execute_batch(
+                                "INSERT INTO check_runs(id,attempt_id,candidate_hash,check_id,
+                                   selected_check_revision,executable,arguments_json,cwd,status,launch_state,
+                                   exit_code,freshness_state,inputs_hash,created_at,finished_at)
+                                 SELECT 'competing',id,candidate_hash,'local',1,'/usr/bin/false','[]','.',
+                                   'finished','finished',1,'failed','input','now','now' FROM attempts WHERE id='a';",
+                            ).unwrap(),
+                            "delete" => std::fs::remove_file(input).unwrap(),
+                            "edit" => std::fs::write(input, "different").unwrap(),
+                            _ => unreachable!(),
+                        }
+                    })));
+                    let result = crate::coordinator::tick(&app)?;
+                    assert!(window.take().is_none(), "{single} {race}: {result}");
+                    let won = matches!(race, "direct" | "completion");
+                    assert_eq!(SPAWN_ATTEMPTS.get(), usize::from(race == "direct"));
+                    assert_eq!(
+                        check_counts(&db)?,
+                        (i64::from(won), i64::from(race == "direct"), 0, 0)
+                    );
+                    if !matches!(race, "delete" | "edit") {
+                        assert_eq!(task()?, before, "{single} {race}: {result}");
+                    }
+                    match race {
+                        "grant" => assert_eq!(
+                            task_access::grant_id_in(&db, "a")?.as_deref(),
+                            Some("replacement")
+                        ),
+                        "reselect" => assert_eq!(
+                            selected_identity(&db, "a", "local", !single)?
+                                .unwrap()
+                                .selected_revision,
+                            2
+                        ),
+                        "completion" => assert_eq!(
+                            db.query_row("SELECT id FROM check_runs", [], |r| r
+                                .get::<_, String>(0))?,
+                            "competing"
+                        ),
+                        _ => {}
+                    }
+                    let app = reopen_check(app)?;
+                    for _ in 0..2 {
+                        crate::coordinator::tick(&app)?;
+                    }
+                    let runs = i64::from(won || race == "grant");
+                    assert_eq!(
+                        check_counts(&db)?,
+                        (
+                            runs,
+                            i64::from(race == "direct" || (single && race == "grant")),
+                            0,
+                            0
+                        )
+                    );
+                    assert_eq!(
+                        SPAWN_ATTEMPTS.get(),
+                        usize::from(matches!(race, "direct" | "grant"))
+                    );
+                    assert_eq!(db.query_row(
+                        "SELECT count(*) FROM audit_events WHERE entity_id='a' AND event_code IN
+                          ('attempt.attention.changed','single_agent.attempt.held')",
+                        [], |r| r.get::<_, i64>(0),
+                    )?, 1, "{single} {race}");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn sealed_check_inspection_leaves_other_projects_writable() -> Result<()> {
+        for single in [false, true] {
+            let (root, _cleanup) = temp_root("delayed-seal");
+            let app = sealed_check(&root, single, "/usr/bin/false", "once")?;
+            let db = app.store.admission_connection()?;
+            let store = app.store.clone();
+            DURING_SEALED_INSPECTION.set(Some(Box::new(move || {
+                save_while_inspecting(store.clone(), "reservation");
+                DURING_SEALED_INSPECTION.set(Some(Box::new(move || {
+                    save_while_inspecting(store, "marker");
+                })));
+            })));
+            let result = crate::coordinator::tick(&app)?;
+            assert!(DURING_SEALED_INSPECTION.take().is_none(), "{result}");
+            assert_eq!(result["result"]["exit_code"], 1, "{result}");
+            assert_eq!(
+                db.query_row(
+                    "SELECT count(*) FROM task_comments WHERE task_id='b'",
+                    [],
+                    |r| r.get::<_, i64>(0)
+                )?,
+                2
+            );
+            assert_eq!(
+                db.query_row("SELECT version FROM tasks WHERE id='b'", [], |r| r
+                    .get::<_, i64>(0))?,
+                3
+            );
+            let app = reopen_check(app)?;
+            crate::coordinator::tick(&app)?;
+            assert_eq!(check_counts(&db)?, (1, 1, 0, 0));
+            assert_eq!(SPAWN_ATTEMPTS.get(), 1);
+        }
+        Ok(())
     }
 
     #[test]
@@ -4187,6 +9512,9 @@ mod tests {
         command.args(["-c", "touch \"$1\"", "check"]).arg(&marker);
         for single_agent in [false, true] {
             let binding = SelectedCheckBinding {
+                observed: None,
+                automatic: false,
+                rerun: None,
                 schedule_limit: None,
                 check_id: "removed".into(),
                 selected_revision: 1,
@@ -4247,6 +9575,189 @@ mod tests {
             )
             .unwrap();
         assert!(!current);
+    }
+
+    #[test]
+    fn desktop_receipt_cannot_convert_a_conflicting_marker_to_refusal() -> Result<()> {
+        let (root, _cleanup) = temp_root("desktop-unknown");
+        let app = sealed_check(&root, false, "/usr/bin/false", "once")?;
+        let db = app.store.admission_connection()?;
+        let writer = app.store.admission_connection()?;
+        let candidate: String = db.query_row(
+            "SELECT candidate_hash FROM attempts WHERE id='a'",
+            [],
+            |r| r.get(0),
+        )?;
+        let request = |app: &Application| {
+            app.checks.run_selected_with_receipt(
+                "desktop-uncertain",
+                "a",
+                "local",
+                Some(&candidate),
+            )
+        };
+        AFTER_MARKER.set(Some(Box::new(move || {
+            assert_eq!(writer.execute(
+                "UPDATE check_runs SET freshness_state='current' WHERE launch_state='spawning'", [],
+            ).unwrap(), 1);
+        })));
+        let error = request(&app).unwrap_err();
+        assert!(AFTER_MARKER.take().is_none());
+        assert!(!error.is::<CheckedOperationRefused>());
+        let pending = request(&app)?;
+        assert_eq!(pending["state"], "reserved");
+        assert!(pending.get("proven_nondelivery").is_none());
+        assert_eq!(check_counts(&db)?, (1, 1, 0, 1));
+        let app = reopen_check(app)?;
+        crate::coordinator::tick(&app)?;
+        assert_eq!(request(&app)?, pending);
+        assert!(retry_check(&app).is_err());
+        assert!(db.query_row(
+            "SELECT c.status='recovery_required' AND c.freshness_state='current'
+                AND json_extract(c.evidence_json,'$.capture_incomplete')=1
+                AND c.launch_boot_identity IS NOT NULL AND c.finished_at IS NULL
+                AND json_extract(r.detail_json,'$.replacement_allowed')=0
+                AND (SELECT state FROM claims WHERE attempt_id='a')='unknown'
+             FROM check_runs c JOIN recovery_records r ON r.attempt_id=c.attempt_id
+               AND json_extract(r.detail_json,'$.check_id')=c.id",
+            [],
+            |r| r.get::<_, bool>(0),
+        )?);
+        assert_eq!(check_counts(&db)?, (1, 1, 0, 1));
+        assert_eq!(SPAWN_ATTEMPTS.get(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn desktop_refusal_and_committed_retry_survive_clock_rollback() -> Result<()> {
+        for lifetime in ["once", "reusable"] {
+            let (root, _cleanup) = temp_root("desktop-refusal");
+            let app = sealed_check(&root, false, "/usr/bin/false", lifetime)?;
+            let db = app.store.admission_connection()?;
+            let candidate: String = db.query_row(
+                "SELECT candidate_hash FROM attempts WHERE id='a'",
+                [],
+                |r| r.get(0),
+            )?;
+            let request = |app: &Application| {
+                app.checks.run_selected_with_receipt(
+                    "desktop-check",
+                    "a",
+                    "local",
+                    Some(&candidate),
+                )
+            };
+            let input = app.paths.artifacts.join("worktrees/a/input");
+            let changed = input.clone();
+            BEFORE_MARKER.set(Some(Box::new(move || {
+                std::fs::write(changed, "different").unwrap()
+            })));
+            assert!(request(&app).unwrap_err().is::<CheckedOperationRefused>());
+            assert!(BEFORE_MARKER.take().is_none());
+            assert_eq!(SPAWN_ATTEMPTS.get(), 0);
+            let rejected = request(&app)?;
+            assert_eq!(rejected["state"], "rejected");
+            assert_eq!(rejected["proven_nondelivery"], true);
+            let (run, proven) = retry_run(&db, "a")?.unwrap();
+            assert!(proven);
+            assert_eq!(rejected["check_id"], run);
+            std::fs::write(input, "synthetic")?;
+            let held = crate::coordinator::tick(&app)?;
+            assert_eq!(held["status"], "not_started", "{held}");
+            db.execute_batch(
+                "UPDATE check_runs SET created_at='2099',finished_at='2099';
+                 UPDATE audit_events SET created_at='2099' WHERE event_code='attempt.attention.changed';",
+            )?;
+            retry_check(&app)?;
+            let retry = crate::coordinator::tick(&app)?;
+            assert_eq!(retry["action"], "retry_enabled", "{retry}");
+            let app = reopen_check(app)?;
+            assert_eq!(request(&app)?, rejected);
+            assert_eq!(
+                db.query_row("SELECT status FROM check_runs WHERE id=?1", [&run], |r| {
+                    r.get::<_, String>(0)
+                },)?,
+                "retry_superseded"
+            );
+            assert_eq!(
+                app.checks.selected_authorized("a", "local")?,
+                lifetime == "reusable"
+            );
+            if lifetime == "once" {
+                assert!(app.checks.run_selected("a", "local").is_err());
+                assert_eq!(check_counts(&db)?, (1, 1, 0, 0));
+                decide_selected(&app, false, "replacement", true, "once")?;
+            }
+            let result = crate::coordinator::tick(&app)?;
+            assert_eq!(result["result"]["exit_code"], 1, "{result}");
+            let current =
+                crate::coordinator::current_attention_hold(&db, "a", "needs_input")?.unwrap();
+            assert_eq!(current.reason, "check_failed");
+            let state = crate::workflow::state(&app.store)?;
+            let row = state
+                .trip_task_verification
+                .iter()
+                .find(|row| row["check_id"] == "local")
+                .unwrap();
+            assert_eq!(row["latest_run"]["id"], result["result"]["check_id"]);
+            assert_eq!(row["latest_run"]["exit_code"], 1);
+            let expected = crate::workflow::desktop_episode_key(
+                "fixture",
+                &serde_json::json!(["p", "t", ["hold", "a", "check_failed", current.event_id],]),
+            );
+            let workspace = crate::workflow::desktop_workspace(&app.store, "fixture", "boot")?;
+            assert_eq!(
+                workspace["notification_waits"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|wait| wait["id"] == expected && wait["kind"] == "blocker")
+                    .count(),
+                1
+            );
+            assert!(retry_check(&app).is_err());
+            assert_eq!(request(&app)?, rejected);
+            crate::coordinator::tick(&app)?;
+            assert_eq!(SPAWN_ATTEMPTS.get(), 1);
+            assert_eq!(
+                check_counts(&db)?,
+                (2, if lifetime == "once" { 2 } else { 0 }, 0, 0)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn sealed_single_agent_decisions_name_the_refusal_then_the_exit() -> Result<()> {
+        let (root, _cleanup) = temp_root("single-refusal");
+        let app = sealed_check(&root, true, "/usr/bin/false", "once")?;
+        let db = app.store.admission_connection()?;
+        let input = app.paths.artifacts.join("worktrees/a/input");
+        let changed = input.clone();
+        AFTER_MARKER.set(Some(Box::new(move || {
+            std::fs::remove_file(changed).unwrap()
+        })));
+        let held = crate::coordinator::tick(&app)?;
+        assert!(AFTER_MARKER.take().is_none());
+        assert_eq!(held["action"], "held", "{held}");
+        assert_eq!(SPAWN_ATTEMPTS.get(), 0);
+        let refusal: String = db.query_row(
+            "SELECT id FROM check_runs WHERE launch_state='proven_nondelivery'",
+            [],
+            |r| r.get(0),
+        )?;
+        std::fs::write(input, "synthetic")?;
+        let app = reopen_check(app)?;
+        let allowed = decide_selected(&app, true, "after-refusal", true, "once")?;
+        assert_eq!(allowed.detail["refused_run_id"], refusal);
+        let result = crate::coordinator::tick(&app)?;
+        assert_eq!(result["result"]["exit_code"], 1, "{result}");
+        crate::coordinator::tick(&app)?;
+        let rerun = decide_selected(&app, true, "after-failure", true, "once")?;
+        assert_eq!(rerun.detail["failed_run_id"], result["result"]["check_id"]);
+        assert_eq!(SPAWN_ATTEMPTS.get(), 1);
+        assert_eq!(check_counts(&db)?, (2, 2, 0, 0));
+        Ok(())
     }
 
     #[test]
@@ -4413,6 +9924,371 @@ mod tests {
     }
 
     #[test]
+    fn reservation_conflicts_survive_finish_and_inventory() -> Result<()> {
+        for (mode, change) in [
+            "evidence_json=json_object('stdout','partial')",
+            "evidence_json=json_object('stderr','partial')",
+            "evidence_json=json_object('observed_stop',1)",
+            "evidence_json=json_object('capture_settlement',json_object('stdout_eof',1))",
+            "evidence_json=json_object('capture_incomplete',0)",
+            "evidence_json=json_object('delivery','unknown')",
+            "evidence_json=json_object('other',1)",
+            "elapsed_millis=0",
+            "finished_at='then'",
+            "exit_code=1",
+            "launch_boot_identity='boot'",
+            "recovery_root_pid=42",
+            "recovery_process_group_id=42",
+            "recovery_anchor_json='{}'",
+            "freshness_state='current'",
+            "freshness_state='failed'",
+            "evidence_json='invalid'",
+        ]
+        .into_iter()
+        .flat_map(|change| ["finish", "restart", "inventory"].map(|mode| (mode, change)))
+        {
+            let (root, _cleanup) = temp_root("conflicting-reservation");
+            let (store, service) = seeded_service(&root, "reserved");
+            let db = store.admission_connection()?;
+            db.execute_batch(
+                "UPDATE attempts SET candidate_hash='candidate',selected_checks_revision=1;
+                 UPDATE check_runs SET launch_state='reserved',launch_boot_identity=NULL,
+                    selected_check_revision=1,evidence_json=json_object('ownership','reserved');",
+            )?;
+            let edit = format!("UPDATE check_runs SET {change}");
+            let evidence = "SELECT json_array(freshness_state,evidence_json,elapsed_millis,finished_at,exit_code,
+                launch_boot_identity,recovery_root_pid,recovery_process_group_id,recovery_anchor_json)
+                FROM check_runs";
+            db.execute(&edit, [])?;
+            let expected: String = db.query_row(evidence, [], |r| r.get(0))?;
+            if mode == "finish" {
+                service.finish_unspawned("reserved", "launch_failed", "refused")?;
+            } else if mode == "restart" {
+                crate::recovery::reconcile_prior_boot(&store)?;
+            } else {
+                db.execute_batch("UPDATE check_runs SET evidence_json=json_object('ownership','reserved'),finished_at=NULL,
+                    freshness_state='unknown',elapsed_millis=NULL,exit_code=NULL,launch_boot_identity=NULL,recovery_root_pid=NULL,
+                    recovery_process_group_id=NULL,recovery_anchor_json=NULL")?;
+                let writer = store.admission_connection()?;
+                crate::recovery::AFTER_CHECK_INVENTORY.set(Some(Box::new(move || {
+                    writer.execute(&edit, []).unwrap();
+                })));
+                crate::recovery::reconcile_prior_boot(&store)?;
+            }
+            let reopened = Store::open(Path::new(db.path().unwrap()))?;
+            assert!(crate::recovery::reconcile_prior_boot(&reopened)?.is_empty());
+            assert_eq!(
+                db.query_row(evidence, [], |r| r.get::<_, String>(0))?,
+                expected
+            );
+            assert_eq!(retry_run(&db, "a")?, Some(("reserved".into(), false)));
+            assert!(db.query_row(
+                "SELECT status='recovery_required' AND (SELECT state FROM claims)='unknown'
+                    AND (SELECT count(*) FROM recovery_records WHERE state='attention_required'
+                        AND json_extract(detail_json,'$.replacement_allowed')=0)=1 FROM check_runs",
+                [],
+                |r| r.get::<_, bool>(0),
+            )?);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn conflicting_process_publication_rolls_back_and_recovers_once() -> Result<()> {
+        let (root, _cleanup) = temp_root("reservation-process");
+        let (store, _service) = seeded_service(&root, "reserved");
+        let writer = store.admission_connection()?;
+        writer.execute_batch(
+            "UPDATE check_runs SET launch_state='reserved',launch_boot_identity=NULL,evidence_json='{}';
+             INSERT INTO check_processes(check_id,pid,native_start_marker,process_group_id,last_seen_at)
+               VALUES('reserved',42,'fixture-start',42,'now');
+             CREATE TRIGGER refuse_recovery BEFORE INSERT ON recovery_records
+               BEGIN SELECT RAISE(ABORT,'cannot publish hold'); END;",
+        )?;
+        let initial = durable_recovery_state(&store, "reserved");
+        let error = crate::recovery::reconcile_prior_boot(&store).unwrap_err();
+        assert!(format!("{error:#}").contains("cannot publish hold"));
+        assert_eq!(durable_recovery_state(&store, "reserved"), initial);
+        writer.execute_batch("DROP TRIGGER refuse_recovery;")?;
+        let recovered = crate::recovery::reconcile_prior_boot(&store)?;
+        assert_eq!(recovered.len(), 1);
+        assert_eq!(recovered[0]["replacement_allowed"], false);
+        assert!(crate::recovery::reconcile_prior_boot(&store)?.is_empty());
+        let state = durable_recovery_state(&store, "reserved");
+        assert_eq!(state.0, "recovery_required");
+        assert_eq!(state.2, "needs_recovery");
+        assert_eq!(state.3, "needs_recovery");
+        assert_eq!(state.4, "unknown");
+        assert_eq!(state.5, 1);
+        assert!(writer.query_row(
+            "SELECT EXISTS(SELECT 1 FROM check_processes WHERE check_id='reserved'
+                AND pid=42 AND native_start_marker='fixture-start')",
+            [],
+            |r| r.get::<_, bool>(0),
+        )?);
+        Ok(())
+    }
+
+    #[test]
+    fn exact_denial_wins_after_rollback_with_other_authority_available() -> Result<()> {
+        for lifetime in ["once", "reusable", "family", "task"] {
+            let (root, _cleanup) = temp_root("decision-order");
+            let app = sealed_check(&root, false, "/usr/bin/false", lifetime)?;
+            let db = app.store.admission_connection()?;
+            if lifetime == "family" {
+                decide_selected(&app, false, "spent", true, "once")?;
+                db.execute(
+                    "UPDATE trip_check_authorizations SET consumed_at='2099' WHERE lifetime='once'",
+                    [],
+                )?;
+                assert!(app.checks.selected_authorized("a", "local")?);
+            }
+            db.execute("UPDATE trip_check_authorizations SET created_at='2099'", [])?;
+            let peer = app.store.clone();
+            crate::trip::BEFORE_CHECK_DECISION.set(Some(Box::new(move || {
+                let result = crate::workflow::execute(
+                    &peer,
+                    &crate::domain::HumanCommand::AddTaskComment {
+                        operation_id: "peer-comment".into(),
+                        task_id: "b".into(),
+                        body: "Independent save".into(),
+                    },
+                )
+                .unwrap();
+                assert_eq!(result.state, "comment_added");
+            })));
+            decide_selected(&app, false, "deny", false, "once")?;
+            assert!(crate::trip::BEFORE_CHECK_DECISION.take().is_none());
+            let app = reopen_check(app)?;
+            decide_selected(&app, false, "deny", false, "once")?;
+            assert!(db.query_row(
+                "SELECT (SELECT count(*) FROM operation_receipts WHERE operation_id='deny')=1
+                  AND (SELECT count(*) FROM trip_check_authorizations WHERE decision='denied')=1
+                  AND (SELECT count(*) FROM task_comments WHERE task_id='b')=1",
+                [],
+                |r| r.get::<_, bool>(0),
+            )?);
+            db.execute_batch(
+                "INSERT INTO trip_check_authorizations(id,attempt_id,check_id,selected_revision,
+                    exact_command_hash,scope_hash,decision,lifetime,created_at)
+                 SELECT 'other-scope',attempt_id,check_id,selected_revision,exact_command_hash,
+                    'another-folder','approved','reusable','2101' FROM trip_check_authorizations WHERE decision='denied';",
+            )?;
+            for _ in 0..2 {
+                crate::coordinator::tick(&app)?;
+                assert!(!app.checks.selected_authorized("a", "local")?);
+                assert!(app.checks.run_selected("a", "local").is_err());
+                assert_eq!(
+                    check_counts(&db)?,
+                    (0, i64::from(lifetime == "family"), 0, 0)
+                );
+                assert_eq!(SPAWN_ATTEMPTS.get(), 0);
+            }
+            db.execute(
+                "UPDATE trip_check_authorizations SET created_at='2100' WHERE decision='denied'",
+                [],
+            )?;
+            decide_selected(&app, false, "new-choice", true, "once")?;
+            let released = crate::coordinator::tick(&app)?;
+            assert_eq!(
+                released["action"], "check_approval_hold_released",
+                "{released}"
+            );
+            let result = crate::coordinator::tick(&app)?;
+            assert_eq!(result["result"]["exit_code"], 1, "{result}");
+            assert_eq!(SPAWN_ATTEMPTS.get(), 1);
+            assert_eq!(
+                check_counts(&db)?,
+                (1, 1 + i64::from(lifetime == "family"), 0, 0)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn decision_admission_serializes_with_a_winning_launch() -> Result<()> {
+        for single in [false, true] {
+            let (root, _cleanup) = temp_root("decision-admission");
+            let app = sealed_check(&root, single, "/usr/bin/false", "once")?;
+            let db = app.store.admission_connection()?;
+            let peer = app.clone();
+            if single {
+                // The existing deferred Single agent command cannot replace
+                // the approval for a check that is already reserved.
+                BEFORE_MARKER.set(Some(Box::new(move || {
+                    let error = decide_selected(&peer, true, "late", false, "once").unwrap_err();
+                    assert!(
+                        format!("{error:#}").contains("Check ownership or recovery changed"),
+                        "{error:#}"
+                    );
+                })));
+                assert_eq!(
+                    app.checks.run_single_agent_check("a", "local")?["exit_code"],
+                    1
+                );
+                assert!(BEFORE_MARKER.take().is_none());
+            } else {
+                // Open the authorization connection first. Its read snapshot
+                // must end before the independent launch can win the gate.
+                crate::trip::BEFORE_CHECK_DECISION.set(Some(Box::new(move || {
+                    let result = peer.checks.run_selected("a", "local").unwrap();
+                    assert_eq!(result["exit_code"], 1);
+                })));
+                decide_selected(&app, false, "late", false, "once")?;
+                assert!(crate::trip::BEFORE_CHECK_DECISION.take().is_none());
+                assert!(!app.checks.selected_authorized("a", "local")?);
+            }
+            let expected = i64::from(!single);
+            assert_eq!(
+                db.query_row(
+                    "SELECT count(*) FROM operation_receipts WHERE operation_id='late'",
+                    [],
+                    |r| r.get::<_, i64>(0)
+                )?,
+                expected
+            );
+            assert_eq!(
+                db.query_row(
+                    "SELECT count(*) FROM audit_events WHERE operation_id='late'
+                AND event_code IN ('trip.command.applied','workflow.command.applied')",
+                    [],
+                    |r| r.get::<_, i64>(0)
+                )?,
+                expected
+            );
+            assert_eq!(SPAWN_ATTEMPTS.get(), 1);
+            assert_eq!(check_counts(&db)?, (1, 1, 0, 0));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn marker_and_final_handoff_recheck_selected_authority() -> Result<()> {
+        for single in [false, true] {
+            for window in [&BEFORE_MARKER, &AFTER_MARKER, &BEFORE_FINAL_FILES] {
+                for change in [
+                    "deny",
+                    "rule",
+                    "grant",
+                    "selection",
+                    "end",
+                    "delete",
+                    "edit",
+                ] {
+                    if (single && change == "rule")
+                        || (std::ptr::eq(window, &BEFORE_FINAL_FILES) && change != "deny")
+                    {
+                        continue;
+                    }
+                    let lifetime = match change {
+                        "grant" => "task",
+                        "rule" => "family",
+                        _ => "once",
+                    };
+                    let (root, _cleanup) = temp_root("marker-race");
+                    let app = sealed_check(&root, single, "/usr/bin/false", lifetime)?;
+                    let db = app.store.admission_connection()?;
+                    let writer = app.store.admission_connection()?;
+                    let input = app.paths.artifacts.join("worktrees/a/input");
+                    let store = app.store.clone();
+                    let last = std::ptr::eq(window, &BEFORE_FINAL_FILES);
+                    let public_deny =
+                        change == "deny" && !single && std::ptr::eq(window, &BEFORE_MARKER);
+                    let peer = app.clone();
+                    window.set(Some(Box::new(move || {
+                        if last {
+                            assert!(store.connection.try_lock().is_err());
+                        }
+                        match change {
+                            "deny" if public_deny => {
+                                decide_selected(&peer, false, "deny-reserved", false, "once").unwrap();
+                            }
+                            "deny" => {
+                                let table = if single { "workflow_check_authorizations" } else { "trip_check_authorizations" };
+                                assert_eq!(writer.execute(&format!(
+                                    "INSERT INTO {table}(id,attempt_id,check_id,selected_revision,
+                                       exact_command_hash,scope_hash,decision,lifetime,created_at)
+                                     SELECT 'later',attempt_id,check_id,selected_revision,exact_command_hash,
+                                        scope_hash,'denied','once','1999' FROM {table} WHERE attempt_id='a'"
+                                ), []).unwrap(), 1);
+                            }
+                            "rule" => assert_eq!(writer.execute(
+                                "UPDATE trip_check_permission_rules SET revoked_at='now',revision=revision+1", [],
+                            ).unwrap(), 1),
+                            "grant" => assert_eq!(writer.execute(
+                                "UPDATE task_access_grants SET id='another' WHERE id='grant'", [],
+                            ).unwrap(), 1),
+                            "selection" => reselect(&writer, single).unwrap(),
+                            "end" => writer.execute_batch(
+                                "INSERT INTO task_ends(task_id,end_id,version,choice,phase,reason,scope_hash,review_key,updated_at)
+                                 VALUES('t','stop',1,'keep','held','End','scope','key','now');",
+                            ).unwrap(),
+                            "delete" => std::fs::remove_file(input).unwrap(),
+                            "edit" => std::fs::write(input, "different").unwrap(),
+                            _ => unreachable!(),
+                        }
+                    })));
+                    let result = crate::coordinator::tick(&app)?;
+                    assert!(window.take().is_none(), "{single} {change} {result}");
+                    assert_eq!(SPAWN_ATTEMPTS.get(), 0, "{change}");
+                    assert_eq!(db.query_row(
+                        "SELECT count(*) FROM operation_receipts WHERE operation_id='deny-reserved'",
+                        [], |r| r.get::<_, i64>(0),
+                    )?, i64::from(public_deny));
+                    let uses = i64::from(
+                        lifetime == "once"
+                            || (single && change == "grant" && std::ptr::eq(window, &AFTER_MARKER)),
+                    );
+                    assert_eq!(
+                        check_counts(&db)?,
+                        (1, uses, i64::from(change == "rule"), 0),
+                        "{change}: {result}"
+                    );
+                    assert!(db.query_row(
+                        &format!(
+                            "SELECT ({}) FROM check_runs c",
+                            crate::recovery::CHECK_UNSPAWNED
+                        ),
+                        [],
+                        |r| r.get::<_, bool>(0),
+                    )?);
+                    if change == "deny" {
+                        let app = reopen_check(app)?;
+                        for _ in 0..2 {
+                            crate::coordinator::tick(&app)?;
+                        }
+                        assert_eq!(check_counts(&db)?, (1, 1, 0, 0));
+                        assert_eq!(SPAWN_ATTEMPTS.get(), 0);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn restart_respects_a_competing_check_finish() -> Result<()> {
+        let (root, _cleanup) = temp_root("competing-finish");
+        let (store, _service) = seeded_service(&root, "reserved");
+        let writer = store.admission_connection()?;
+        writer.execute_batch(
+            "UPDATE check_runs SET launch_state='reserved',launch_boot_identity=NULL,
+            evidence_json='{}'",
+        )?;
+        crate::recovery::AFTER_CHECK_INVENTORY.set(Some(Box::new(move || {
+            writer
+                .execute_batch(
+                    "UPDATE check_runs SET status='finished',launch_state='finished',
+                exit_code=1,finished_at='now'",
+                )
+                .unwrap();
+        })));
+        assert!(crate::recovery::reconcile_prior_boot(&store)?.is_empty());
+        assert_eq!(durable_recovery_state(&store, "reserved").0, "finished");
+        Ok(())
+    }
+
+    #[test]
     fn capture_marker_write_failure_prevents_spawn_and_restart_proves_nondelivery() {
         let (root, _cleanup) = temp_root("capture-before-spawn");
         let (store, service) = seeded_service(&root, "unspawned-check");
@@ -4465,6 +10341,18 @@ mod tests {
             "SELECT json_extract(evidence_json,'$.capture_incomplete') FROM check_runs WHERE id='refused-check'",
             [], |row| row.get(0),
         ).unwrap();
+        assert!(store
+            .lock()
+            .unwrap()
+            .query_row(
+                &format!(
+                    "SELECT ({}) FROM check_runs c WHERE id='refused-check'",
+                    crate::recovery::CHECK_UNSPAWNED
+                ),
+                [],
+                |r| r.get::<_, bool>(0),
+            )
+            .unwrap());
         assert_ne!(capture, Some(true));
         drop(service);
         crate::recovery::reconcile_prior_boot(&store).unwrap();
@@ -4543,7 +10431,8 @@ mod tests {
                 .unwrap();
             let (stdout, writer) = UnixStream::pair().unwrap();
             let (stderr, stderr_writer) = UnixStream::pair().unwrap();
-            drop(stderr_writer);
+            // Signal EOF even if a concurrent fork briefly inherits a writer.
+            stderr_writer.shutdown(std::net::Shutdown::Write).unwrap();
             let mut observations = 0;
             let error = service
                 .complete_running_check(
@@ -4592,7 +10481,7 @@ mod tests {
             assert!(crate::workflow::execute(&store, &command).is_err());
             service.reap_pending_children().unwrap();
             assert_eq!(service.pending_captures.lock().unwrap().len(), 1);
-            drop(writer);
+            writer.shutdown(std::net::Shutdown::Write).unwrap();
             service.reap_pending_children().unwrap();
             assert!(service.pending_captures.lock().unwrap().is_empty());
             let verified = crate::recovery::verify_check_quiescent(&store, "early-check").unwrap();
@@ -4784,7 +10673,8 @@ mod tests {
         stdout_writer
             .write_all(b"output before the retained pipe")
             .unwrap();
-        drop(stderr_writer);
+        // Concurrent subprocesses can briefly inherit the writer. Signal EOF explicitly.
+        stderr_writer.shutdown(std::net::Shutdown::Write).unwrap();
         store
             .lock()
             .unwrap()
@@ -4854,6 +10744,7 @@ mod tests {
             "a",
             "retained-check",
             result,
+            None,
         )
         .unwrap();
         assert_eq!(coordinator_result["result"]["recovery_required"], true);
@@ -4878,7 +10769,7 @@ mod tests {
         clone.settle_pending_captures().unwrap();
         assert_eq!(service.pending_captures.lock().unwrap().len(), 1);
         assert!(crate::recovery::verify_check_quiescent(&store, "retained-check").is_err());
-        drop(stdout_writer);
+        stdout_writer.shutdown(std::net::Shutdown::Write).unwrap();
         store.lock().unwrap().execute_batch(
             "CREATE TRIGGER reject_capture_settlement BEFORE UPDATE OF detail_json ON recovery_records
              BEGIN SELECT RAISE(ABORT, 'injected settlement failure'); END;",
@@ -4916,129 +10807,93 @@ mod tests {
             "running"
         );
         assert_eq!(durable_recovery_state(&store, "retained-check").5, 0);
+        let db = store.lock().unwrap();
+        assert!(settled_check(&db, "a", "candidate", "retained-check").unwrap());
+        assert!(!trip_checks_passed(&db, "a", "candidate").unwrap());
     }
 
     #[test]
-    fn capture_write_failure_reaps_after_human_retry_supersedes_the_check() {
-        use std::io::Write;
-
+    fn capture_write_failure_reaps_after_human_retry_supersedes_the_check() -> Result<()> {
+        // Keep the regression name. A launched check cannot be superseded by Retry.
         let (root, _cleanup) = temp_root("capture-retry");
-        let (store, service) = seeded_service(&root, "retry-check");
-        let mut command = Command::new("/bin/sh");
-        command
-            .args(["-c", "read -r release; printf completed"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let (mut child, pgid) = spawn_check_process(&mut command).unwrap();
-        let pid = child.id();
-        let start = service
-            .start_marker(pid, Instant::now() + PROCESS_INSPECTION_TIMEOUT)
-            .unwrap();
-        record_current_anchor(&store, "retry-check", pid, pgid, &start);
-        service
-            .record_process("retry-check", pid, &start, pgid, std::process::id())
-            .unwrap();
-        store.lock().unwrap().execute_batch(
-            "UPDATE check_runs SET status='running',launch_state='started' WHERE id='retry-check';
-             UPDATE attempts SET candidate_hash='candidate' WHERE id='a';",
-        ).unwrap();
-        let mut input = child.stdin.take().unwrap();
-        writeln!(input, "finish").unwrap();
-        drop(input);
-        assert!(child.wait().unwrap().success());
-        let stdout = child.stdout.take().unwrap();
-        let stderr = child.stderr.take().unwrap();
-        let check_root = root.join("capture");
-        // Publishing a log over a directory fails without making SQLite unwritable.
-        std::fs::create_dir_all(check_root.join("stdout.log")).unwrap();
-        let error = service
-            .complete_running_check(
-                "retry-check".into(),
-                "a".into(),
-                "causal".into(),
-                CheckSpec {
-                    executable: "/bin/sh".into(),
-                    arguments: vec![],
-                    timeout_seconds: 1,
-                    suite_version: 1,
-                    cwd: ".".into(),
-                },
-                None,
-                root.to_string_lossy().into_owned(),
-                "candidate".into(),
-                "unused-snapshot".into(),
-                check_root,
-                pid,
-                start,
-                pgid,
-                child,
-                stdout,
-                stderr,
-                || service.process_inventory(),
-            )
-            .unwrap_err();
-        assert!(error
-            .to_string()
-            .contains("check process ended but output capture failed"));
-        let state = durable_recovery_state(&store, "retry-check");
-        assert_eq!(state.0, "finished");
-        assert_eq!(state.1, "capture_failed");
-        assert_eq!(service.pending_captures.lock().unwrap().len(), 1);
-
-        let paths = crate::config::InstancePaths::resolve(Some(root.join("app"))).unwrap();
-        paths.create().unwrap();
-        let mut app = crate::operations::Application::new(
-            paths,
-            store.clone(),
-            std::env::current_exe().unwrap(),
-        )
-        .unwrap();
-        app.checks = service.clone();
-        // Seed the failure attention normally recorded by check classification;
-        // the Retry command and its supersession run through their public paths.
-        store
-            .lock()
-            .unwrap()
-            .execute_batch(
-                "UPDATE tasks SET attention='needs_input' WHERE id='t';
-             UPDATE attempts SET status='needs_input' WHERE id='a';",
-            )
-            .unwrap();
-        let expected_version = store
-            .lock()
-            .unwrap()
-            .query_row("SELECT version FROM tasks WHERE id='t'", [], |row| {
-                row.get(0)
-            })
-            .unwrap();
-        app.execute_human_command(&crate::domain::HumanCommand::Control {
-            operation_id: uuid::Uuid::new_v4().to_string(),
-            task_id: "t".into(),
-            expected_version,
-            action: "retry".into(),
-            payload: serde_json::json!({}),
-        })
-        .unwrap();
-        assert_eq!(app.coordinator_tick().unwrap()["action"], "retry_enabled");
-        assert_eq!(
-            durable_recovery_state(&store, "retry-check").0,
-            "retry_superseded"
+        let app = sealed_check(&root, false, "/usr/bin/true", "once")?;
+        let db = app.store.admission_connection()?;
+        let writer = app.store.admission_connection()?;
+        let artifacts = app.checks.root.clone();
+        BEFORE_MARKER.set(Some(Box::new(move || {
+            let run: String = writer
+                .query_row(
+                    "SELECT id FROM check_runs WHERE status='launch_reserved'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            std::fs::create_dir(artifacts.join(run).join("stdout.log")).unwrap();
+        })));
+        let error = app.checks.run_selected("a", "local").unwrap_err();
+        assert!(BEFORE_MARKER.take().is_none());
+        assert!(
+            error
+                .to_string()
+                .contains("check process ended but output capture failed"),
+            "{error:#}"
         );
-        assert_eq!(service.pending_captures.lock().unwrap().len(), 1);
-
-        service.reap_pending_children().unwrap();
-        assert!(service.pending_captures.lock().unwrap().is_empty());
-        assert!(app.checks.active_status().unwrap().is_empty());
-        assert_eq!(app.drain_status().unwrap()["quiescent"], true);
+        let proof = |db: &rusqlite::Connection| -> Result<(String, String, String)> {
+            Ok(db.query_row(
+                "SELECT c.id,c.launch_error,c.recovery_anchor_json FROM check_runs c
+                 JOIN attempts a ON a.id=c.attempt_id AND a.phase='checks'
+                    AND a.candidate_hash=c.candidate_hash AND a.selected_checks_revision=c.selected_check_revision
+                 WHERE c.check_id='local' AND c.status='finished' AND c.launch_state='capture_failed'
+                   AND c.exit_code IS NULL AND c.freshness_state='failed' AND c.finished_at IS NOT NULL
+                   AND json_extract(c.evidence_json,'$.capture_failure')=c.launch_error
+                   AND c.launch_boot_identity IS NOT NULL
+                   AND EXISTS(SELECT 1 FROM check_processes p WHERE p.check_id=c.id AND p.pid=c.recovery_root_pid)
+                   AND (SELECT count(*) FROM trip_check_authorizations WHERE consumed_at IS NOT NULL)=1",
+                [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?)
+        };
+        let saved = proof(&db)?;
+        assert!(format!("{error:#}").contains(saved.1.as_str()));
+        assert_eq!(retry_run(&db, "a")?, Some((saved.0.clone(), false)));
+        {
+            let captures = app.checks.pending_captures.lock().unwrap();
+            assert_eq!(captures.len(), 1);
+            assert_eq!(captures[0].check_id, saved.0);
+            assert!(captures[0].stdout.as_ref().unwrap().eof);
+            assert!(captures[0].stderr.as_ref().unwrap().eof);
+        }
+        let held = crate::coordinator::tick(&app)?;
+        assert_eq!(held["status"], "uncertain", "{held}");
+        assert!(retry_check(&app).is_err());
+        let mut writer = app.store.admission_connection()?;
+        let tx = writer.transaction()?;
+        assert!(apply_retry(&tx, "a", Some(&saved.0)).is_err());
+        tx.rollback()?;
+        app.checks.reap_pending_children()?;
+        assert!(app.checks.pending_captures.lock().unwrap().is_empty());
+        assert_eq!(app.drain_status()?["quiescent"], true);
+        let app = reopen_check(app)?;
+        crate::coordinator::tick(&app)?;
+        assert_eq!(proof(&*app.store.lock()?)?, saved);
+        assert_eq!(SPAWN_ATTEMPTS.get(), 1);
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM check_runs", [], |r| r
+                .get::<_, i64>(0))?,
+            1
+        );
+        Ok(())
     }
 
     #[test]
-    fn superseded_check_retains_output_until_both_readers_observe_eof() {
+    fn superseded_check_retains_output_until_both_readers_observe_eof() -> Result<()> {
         use std::os::{fd::OwnedFd, unix::net::UnixStream};
 
         let (root, _cleanup) = temp_root("superseded-open-output");
-        let (store, service) = seeded_service(&root, "superseded-check");
+        let paths = crate::config::InstancePaths::resolve(Some(root.join("instance")))?;
+        paths.create()?;
+        let (store, service) = seeded_service(&root.join("instance/state"), "superseded-check");
+        let mut app = Application::new(paths, store.clone(), std::env::current_exe()?)?;
+        app.checks = service.clone();
         store
             .lock()
             .unwrap()
@@ -5062,14 +10917,18 @@ mod tests {
             completion_error: None,
             unpersisted_processes: Vec::new(),
         });
-        service.reap_pending_children().unwrap();
+        assert_eq!(app.drain_status()?["quiescent"], false);
+        service.reap_pending_children()?;
         assert_eq!(service.pending_captures.lock().unwrap().len(), 1);
-        stdout_writer.shutdown(std::net::Shutdown::Write).unwrap();
-        service.reap_pending_children().unwrap();
+        stdout_writer.shutdown(std::net::Shutdown::Write)?;
+        service.reap_pending_children()?;
         assert_eq!(service.pending_captures.lock().unwrap().len(), 1);
-        stderr_writer.shutdown(std::net::Shutdown::Write).unwrap();
-        service.reap_pending_children().unwrap();
+        assert_eq!(app.drain_status()?["quiescent"], false);
+        stderr_writer.shutdown(std::net::Shutdown::Write)?;
+        service.reap_pending_children()?;
         assert!(service.pending_captures.lock().unwrap().is_empty());
+        assert_eq!(app.drain_status()?["quiescent"], true);
+        Ok(())
     }
 
     #[test]
@@ -5468,6 +11327,7 @@ mod tests {
         let (root, _cleanup) = temp_root("desktop-check-candidate");
         let (store, service) = seeded_service(&root, "seed-check");
         let request = CheckLaunchReceipt {
+            rerun: None,
             launch: BrowserLaunchReceipt {
                 operation_id: "reviewed-check",
                 operation_kind: "check_run",
@@ -5518,6 +11378,7 @@ mod tests {
                 "attempt_id":"a","check_id":selected,"expected_candidate_hash":"candidate"
             }))?;
             let request = CheckLaunchReceipt {
+                rerun: None,
                 launch: BrowserLaunchReceipt {
                     operation_id: operation,
                     operation_kind: "check_run",

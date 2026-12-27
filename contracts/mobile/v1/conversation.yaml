@@ -12,20 +12,27 @@ examples:
   readInput: |
     {"mode":"read","project":"project","target":{"kind":"project"},"body":{"feature":"chat","payload":{"kind":"read"}}}
   emptyProjection: |
-    {"project":"project","target":{"kind":"project"},"feature":"chat","projectVersion":1,"version":1,"value":{"availability":"ready","epoch":"00000000-0000-0000-0000-000000000000","revision":0,"turns":[],"interrupted":false}}
+    {"project":"project","target":{"kind":"project"},"feature":"chat","projectVersion":1,"version":1,"value":{"availability":"ready","profile":{"id":"print-v1/claude-opus-5-6/high","model":"claude-opus-5-6","effort":"high"},"epoch":"00000000-0000-0000-0000-000000000000","revision":0,"turns":[],"interrupted":false}}
   firstInput: |
-    {"mode":"write","key":{"operation":"b5ae9b17-6a40-4db7-ad58-b617cd39a64e","project":"project","target":{"kind":"project"},"feature":"chat"},"projectVersion":1,"version":1,"body":{"feature":"chat","payload":{"kind":"send","epoch":"00000000-0000-0000-0000-000000000000","revision":0,"mode":"new","message":"one","consent":true}}}
+    {"mode":"write","key":{"operation":"b5ae9b17-6a40-4db7-ad58-b617cd39a64e","project":"project","target":{"kind":"project"},"feature":"chat"},"projectVersion":1,"version":1,"body":{"feature":"chat","payload":{"kind":"send","epoch":"00000000-0000-0000-0000-000000000000","revision":0,"mode":"new","message":"one","consent":true,"profile":"print-v1/claude-opus-5-6/high"}}}
   pendingReceipt: |
     {"key":{"operation":"b5ae9b17-6a40-4db7-ad58-b617cd39a64e","project":"project","target":{"kind":"project"},"feature":"chat"},"state":"PENDING"}
   statusInput: |
     {"mode":"status","key":{"operation":"b5ae9b17-6a40-4db7-ad58-b617cd39a64e","project":"project","target":{"kind":"project"},"feature":"chat"}}
   afterApplied: |
-    {"project":"project","target":{"kind":"project"},"feature":"chat","projectVersion":1,"version":1,"value":{"availability":"ready","epoch":"43ed91db-59a6-429f-805e-60660d35bcfe","revision":2,"turns":[{"message":"one","reply":"two"}],"interrupted":false}}
+    {"project":"project","target":{"kind":"project"},"feature":"chat","projectVersion":1,"version":1,"value":{"availability":"ready","profile":{"id":"print-v1/claude-opus-5-6/high","model":"claude-opus-5-6","effort":"high"},"epoch":"43ed91db-59a6-429f-805e-60660d35bcfe","revision":2,"turns":[{"message":"one","reply":"two"}],"interrupted":false}}
   continuationPayload: |
-    {"kind":"send","epoch":"43ed91db-59a6-429f-805e-60660d35bcfe","revision":2,"mode":"continue","message":"three","consent":true}
+    {"kind":"send","epoch":"43ed91db-59a6-429f-805e-60660d35bcfe","revision":2,"mode":"continue","message":"three","consent":true,"profile":"print-v1/claude-opus-5-6/high"}
   interruptedValue: |
-    {"availability":"ready","epoch":"43ed91db-59a6-429f-805e-60660d35bcfe","revision":3,"turns":[{"message":"one","reply":"two"}],"interrupted":true}
+    {"availability":"recoverable","recovery":"b5ae9b17-6a40-4db7-ad58-b617cd39a64e","profile":{"id":"print-v1/claude-opus-5-6/high","model":"claude-opus-5-6","effort":"high"},"epoch":"43ed91db-59a6-429f-805e-60660d35bcfe","revision":3,"turns":[{"message":"one","reply":"two"}],"interrupted":true}
+  recoveryPayload: |
+    {"kind":"send","epoch":"43ed91db-59a6-429f-805e-60660d35bcfe","revision":3,"mode":"new","message":"A fresh question","consent":true,"profile":"print-v1/claude-opus-5-6/high","acknowledge":"b5ae9b17-6a40-4db7-ad58-b617cd39a64e"}
 rules: |
+  Read returns the effective print profile with model, effort and id.
+  Show both values with the reviewed text before consent. Send must echo
+  the reviewed id in profile. Hash it with the request and recheck before
+  launch. No caller settings or desktop selection apply. Missing or changed
+  profile requires a new review on compatible peers. Never downgrade a send.
   The nil epoch denotes no conversation. New replaces the reviewed conversation
   with a fresh host UUID and sends only the new message. Continue sends all
   complete pairs in order and the message. Stdin is a JSON object with previous
@@ -34,7 +41,17 @@ rules: |
   interruption only new is permitted. Message and reply limits are 2048 and
   8192 UTF-8 bytes. Reject blank text, control characters other than tab, CR
   and LF, and bidi embedding, override and isolate controls.
-  Availability ready covers preliminary installation and capacity checks only.
+  Availability ready requires preliminary installation, capacity and no
+  outstanding reservation. A running job is busy. Without positive proof of
+  worker and process group exit or nonlaunch, an orphan requires recovery
+  on the Mac. Neither timeout nor receipt loss establishes exit.
+  With proof, recovery identifies the original operation UUID. Availability
+  recoverable permits only a new message after checking that operation's
+  UNCERTAIN status and explicitly acknowledging possible prior delivery.
+  Clear the draft, review and confirm separately. Include acknowledge with
+  that UUID, mode new and a fresh operation key. Atomically preserve the old
+  uncertainty with chatAcknowledged true and reserve the new turn. Any
+  competing reservation or failed write must leave the old key protected.
   Busy means recovery or capacity. Unavailable means service, platform, home,
   sandbox executable, pin or withdrawal check failed. The worker checks actual
   protections at launch. No CLI call on read. Status only after a lost response.

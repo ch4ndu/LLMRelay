@@ -1,5 +1,164 @@
 use super::*;
 
+// A bridge may never wake again after exit or revocation. These transitions
+// can settle a queued answer, but can never claim it or change a handoff.
+enum Retired<'a> {
+    Session(&'a str),
+    Grant(&'a str),
+    PriorBoot(&'a str),
+}
+
+fn cancel_unclaimed(tx: &Transaction<'_>, id: &str) -> Result<()> {
+    use crate::mobile::actions;
+    tx.execute(
+        "UPDATE guidance_messages AS m SET state='cancelled',
+           reason=CASE WHEN EXISTS(
+             SELECT 1 FROM switch_intents sw WHERE sw.attempt_id=m.attempt_id
+               AND sw.role='manager' AND sw.old_generation_id=m.role_generation_id
+               AND sw.new_generation_id IS NULL
+               AND sw.state IN ('stopping_old','ready_for_dispatch','validation_reserved')
+           ) THEN ?3 ELSE ?2 END
+         WHERE id=?1 AND state='queued' AND reason='mobile_manager_reply' AND message_revision=1
+           AND delivery_session_id IS NULL AND delivery_transcript_epoch IS NULL
+           AND delivery_resume_invocation_id IS NULL AND written_at IS NULL
+           AND submitted_text IS NULL AND submitted_digest IS NULL
+           AND submitted_at IS NULL AND acknowledged_at IS NULL",
+        params![id, actions::MAC_REPLY, actions::MANAGER_REPLACED],
+    )?;
+    Ok(())
+}
+
+// The canonical action hash verifies the original opaque binding even after
+// credential rotation. The audit and receipt must also agree on the author,
+// operation, exact task, authored revision and message. Never infer ownership
+// from a generation or the message text alone.
+fn retire_replies(tx: &Transaction<'_>, retired: Retired<'_>) -> Result<()> {
+    use crate::mobile::actions;
+    use crate::mobile::transport::{Action, Change, Kind, Operation, Recipient};
+    let (session, actor, boot) = match retired {
+        Retired::Session(session) => {
+            // Most session transitions have no mobile work. Use the generation index.
+            if !tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM guidance_messages WHERE role_generation_id=
+                   (SELECT role_generation_id FROM sessions WHERE id=?1)
+                   AND state='queued' AND reason='mobile_manager_reply')",
+                [session],
+                |row| row.get::<_, bool>(0),
+            )? {
+                return Ok(());
+            }
+            (Some(session), None, None)
+        }
+        Retired::Grant(grant) => (None, Some(format!("mobile:{grant}")), None),
+        Retired::PriorBoot(boot) => (None, None, Some(boot)),
+    };
+    let mut query = tx.prepare(
+        "SELECT m.id,m.body,m.attempt_id,g.generation,rr.session_id,t.project_id,t.id,
+                r.operation_id,r.actor_key,r.request_hash,r.result_json,e.actor_id
+         FROM guidance_messages m
+         JOIN role_generations g ON g.id=m.role_generation_id AND g.attempt_id=m.attempt_id
+         JOIN attempts a ON a.id=m.attempt_id JOIN tasks t ON t.id=a.task_id
+         JOIN audit_events e ON e.entity_kind='task' AND e.entity_id=t.id
+           AND e.event_code='human.command.applied' AND e.actor_kind='human'
+           AND e.actor_id GLOB 'mobile:*' AND (?2 IS NULL OR e.actor_id=?2)
+         JOIN operation_receipts r ON r.operation_id=e.operation_id AND r.result_json=e.detail_json
+           AND r.operation_kind='human_command' AND json_extract(r.result_json,'$.detail.guidance')=m.id
+           AND json_extract(r.result_json,'$.state')='guidance_queued'
+           AND json_extract(r.result_json,'$.detail.message_revision')=1
+           AND json_type(r.result_json,'$.detail.reply_boot')='text'
+           AND (?3 IS NULL OR json_extract(r.result_json,'$.detail.reply_boot')!=?3)
+         JOIN role_results rr ON rr.id=json_extract(r.result_json,'$.detail.question')
+           AND rr.role_generation_id=g.id AND rr.outcome='needs_input'
+         JOIN sessions s ON s.id=rr.session_id AND s.role_generation_id=g.id
+         WHERE m.state='queued' AND m.reason='mobile_manager_reply' AND m.message_revision=1
+           AND g.role='manager' AND g.provider='codex' AND (?1 IS NULL OR s.id=?1)",
+    )?;
+    let mut rows = query.query(params![session, actor, boot])?;
+    let mut ids = Vec::new();
+    while let Some(row) = rows.next()? {
+        let Ok(result) =
+            serde_json::from_str::<crate::domain::OperationResult>(&row.get::<_, String>(10)?)
+        else {
+            continue;
+        };
+        let detail = &result.detail;
+        let (Some(question), Some(binding), Some(version)) = (
+            detail["question"].as_str(),
+            detail["reply_binding"].as_str(),
+            result.version.filter(|v| *v > 0),
+        ) else {
+            continue;
+        };
+        let Ok(operation) = uuid::Uuid::parse_str(&row.get::<_, String>(7)?) else {
+            continue;
+        };
+        let project: String = row.get(5)?;
+        let task: String = row.get(6)?;
+        let body: String = row.get(1)?;
+        let author: String = row.get(11)?;
+        let Some(grant) = author.strip_prefix("mobile:") else {
+            continue;
+        };
+        if result.operation_id != operation.to_string()
+            || result.entity_id != task
+            || result.entity_kind != "task"
+            || detail["reply_digest"] != json_hash(&body)?
+            || actions::grant_actor(grant, &project, Kind::Reply)? != row.get::<_, String>(8)?
+        {
+            continue;
+        }
+        let action = Action {
+            key: Operation {
+                operation,
+                project,
+                task,
+                kind: Kind::Reply,
+            },
+            change: Change::Reply {
+                recipient: Recipient {
+                    attempt: row.get(2)?,
+                    generation: row.get(3)?,
+                    session: row.get(4)?,
+                    task_version: version - 1,
+                    binding: Some(binding.into()),
+                },
+                question: question.into(),
+                text: body,
+            },
+        };
+        if json_hash(&action)? == row.get::<_, String>(9)? {
+            ids.push(row.get::<_, String>(0)?);
+        }
+    }
+    drop(rows);
+    for id in ids {
+        cancel_unclaimed(tx, &id)?;
+    }
+    Ok(())
+}
+
+pub(super) fn retire_session(tx: &Transaction<'_>, session: &str) -> Result<()> {
+    retire_replies(tx, Retired::Session(session))
+}
+
+impl Store {
+    fn retire_mobile_replies(&self, retired: Retired<'_>) -> Result<()> {
+        let mut db = self.lock()?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        retire_replies(&tx, retired)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(crate) fn retire_phone_grant(&self, grant: &str) -> Result<()> {
+        self.retire_mobile_replies(Retired::Grant(grant))
+    }
+
+    pub(crate) fn retire_prior_phone_boots(&self, current: &str) -> Result<()> {
+        self.retire_mobile_replies(Retired::PriorBoot(current))
+    }
+}
+
 impl Store {
     /// The bridge pulls an engine notice between turns. Never replay an uncertain
     /// delivery. Only a matching native UserPromptSubmit confirms the new turn.
@@ -24,6 +183,10 @@ impl Store {
 }
 
 fn ready(db: &Connection, context: &RoleContext) -> Result<bool> {
+    safe_boundary(db, context, false)
+}
+
+fn safe_boundary(db: &Connection, context: &RoleContext, phone: bool) -> Result<bool> {
     use crate::workflow::SETTLED_FAILED_MAIN_VERIFICATION_SQL;
     if context.role != RoleKind::Manager
         || context.provider != Provider::Codex
@@ -66,7 +229,12 @@ fn ready(db: &Connection, context: &RoleContext) -> Result<bool> {
                  AND ri.capability_key=s.capability_key))
                AND s.setup_permit_id IS NULL AND a.setup_operation_id IS NULL AND p.internal_purpose IS NULL
                AND t.archived_at IS NULL AND t.lifecycle IN ('in_progress','validation')
-               AND t.attention='none' AND a.status='running' AND a.legacy_migration_required=0
+               AND ((NOT ?11 AND t.attention='none' AND a.status='running')
+                 OR (?11 AND t.attention='needs_input' AND a.status='needs_input'
+                     AND EXISTS(SELECT 1 FROM json_each(rc.permissions_json) WHERE value='report_hook')
+                     AND EXISTS(SELECT 1 FROM json_each(rc.permissions_json) WHERE value='report_result')
+                     AND t.lifecycle='in_progress' AND s.interrupt_requested_at IS NULL))
+               AND a.legacy_migration_required=0
                AND a.id=(SELECT id FROM attempts WHERE task_id=t.id ORDER BY created_at DESC,rowid DESC LIMIT 1)
                AND NOT EXISTS(SELECT 1 FROM workflow_run_bindings run
                  WHERE run.attempt_id=a.id AND run.family!='trip')
@@ -104,10 +272,251 @@ fn ready(db: &Connection, context: &RoleContext) -> Result<bool> {
             context.project_id,
             context.configuration_revision,
             accepted,
-            stopped
+            stopped,
+            phone
         ],
         |row| row.get(0),
     )?)
+}
+
+impl Store {
+    pub(crate) fn phone_reply_binding(
+        db: &Connection,
+        session: &str,
+        question: &str,
+    ) -> Result<Option<String>> {
+        let Some((context, binding)) = Self::reported_question(db, session, question)? else {
+            return Ok(None);
+        };
+        Ok(safe_boundary(db, &context, true)?.then_some(binding))
+    }
+
+    // The report must have been recorded between this invocation's submit
+    // and safe Stop. An earlier question on a resumed thread is insufficient.
+    fn reported_question(
+        db: &Connection,
+        session: &str,
+        question: &str,
+    ) -> Result<Option<(RoleContext, String)>> {
+        let Some((submit, stop)) = crate::workflow::report_reminder_turn(db, session)? else {
+            return Ok(None);
+        };
+        let row = db.query_row(
+            "SELECT t.project_id,t.id,a.id,g.id,c.id,s.transcript_epoch,a.configuration_revision,
+                json_array(s.native_session_id,s.process_identity_json,s.resume_count,ri.id,
+                           s.launch_config_json,rr.summary,reported.id)
+             FROM sessions s JOIN role_generations g ON g.id=s.role_generation_id
+             JOIN attempts a ON a.id=g.attempt_id JOIN tasks t ON t.id=a.task_id
+             JOIN role_credentials c ON c.role_generation_id=g.id AND c.revoked_at IS NULL
+             LEFT JOIN resume_invocations ri ON ri.session_id=s.id AND ri.transcript_epoch=s.transcript_epoch
+             JOIN role_results rr ON rr.session_id=s.id AND rr.role_generation_id=g.id
+             JOIN audit_events reported ON reported.operation_id=rr.operation_id
+                AND reported.entity_id=s.id AND reported.event_code='role.result.recorded'
+                AND reported.actor_kind='role' AND reported.actor_id=g.id
+                AND json_extract(reported.detail_json,'$.result_id')=rr.id
+             JOIN audit_events started ON started.entity_id=s.id AND started.event_code='provider.hook.received'
+                AND json_extract(started.detail_json,'$.hook_event_id')=?3
+             JOIN audit_events ended ON ended.entity_id=s.id AND ended.event_code='provider.hook.received'
+                AND json_extract(ended.detail_json,'$.hook_event_id')=?4
+             WHERE s.id=?1 AND rr.id=?2 AND rr.outcome='needs_input'
+               AND json_type(rr.metadata_json,'$.implementation_capsule') IS NULL
+               AND reported.rowid>started.rowid AND reported.rowid<ended.rowid
+               AND NOT EXISTS(SELECT 1 FROM role_result_supersessions WHERE role_result_id=rr.id)",
+            params![session, question, submit, stop],
+            |r| Ok((RoleContext {
+                project_id: r.get(0)?, task_id: r.get(1)?, attempt_id: r.get(2)?,
+                role_generation_id: r.get(3)?, session_id: session.into(), credential_id: r.get(4)?,
+                transcript_epoch: r.get(5)?, configuration_revision: r.get(6)?,
+                role: RoleKind::Manager, provider: Provider::Codex, lane_id: "default".into(),
+                permissions: Vec::new(),
+            }, r.get::<_,String>(7)?)),
+        ).optional()?;
+        let Some((context, identity)) = row else {
+            return Ok(None);
+        };
+        let binding = json_hash(&(&context, identity, question, submit, stop))?;
+        Ok(Some((context, binding)))
+    }
+
+    pub(crate) fn claim_phone_reply(
+        &self,
+        context: &RoleContext,
+        scope: &crate::mobile::access::Scope,
+        boot: &str,
+        live: &crate::supervisor::ProcessSnapshot,
+    ) -> Result<Option<serde_json::Value>> {
+        use crate::mobile::{access::Feature, actions, transport::Kind};
+        use serde_json::{json, Value};
+        let mut db = self.lock()?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // Revocation can win between the wake and the claim. Leave the
+        // Manager waiting for ordinary input in that case.
+        let Ok(_grant) = scope.authorize() else {
+            return Ok(None);
+        };
+        if !scope.allows(&context.project_id, Feature::Guidance)
+            || context.role != RoleKind::Manager
+            || context.provider != Provider::Codex
+            || context.lane_id != "default"
+        {
+            return Ok(None);
+        }
+        let actor = actions::actor(scope, &context.project_id, Kind::Reply)?;
+        let row = tx.query_row(
+            "SELECT m.id,m.body,r.operation_id,r.result_json,s.native_session_id,
+                    json_extract(stop.payload_json,'$.turn_id')
+             FROM guidance_messages m JOIN operation_receipts r
+               ON r.actor_key=?1 AND r.operation_kind='human_command'
+               AND json_extract(r.result_json,'$.detail.guidance')=m.id
+             JOIN audit_events e ON e.operation_id=r.operation_id AND e.detail_json=r.result_json
+               AND e.entity_id=?2 AND e.event_code='human.command.applied'
+               AND e.actor_kind='human' AND e.actor_id=?6
+             JOIN sessions s ON s.role_generation_id=m.role_generation_id
+             JOIN hook_events stop ON stop.session_id=s.id AND stop.id=?5
+             WHERE m.role_generation_id=?3 AND s.id=?4 AND m.state='queued'
+               AND m.reason='mobile_manager_reply' AND m.message_revision=1
+               AND m.attempt_id=?7 AND s.transcript_epoch=?8
+               AND s.native_session_id IS NOT NULL AND json_type(stop.payload_json,'$.turn_id')='text'
+               AND m.delivery_session_id IS NULL AND m.delivery_transcript_epoch IS NULL
+               AND m.delivery_resume_invocation_id IS NULL AND m.written_at IS NULL
+               AND m.submitted_text IS NULL AND m.submitted_digest IS NULL
+               AND m.submitted_at IS NULL AND m.acknowledged_at IS NULL",
+            params![actor,context.task_id,context.role_generation_id,context.session_id,
+                crate::workflow::report_reminder_turn(&tx, &context.session_id)?.map(|p|p.1),
+                format!("mobile:{}",scope.grant),context.attempt_id,context.transcript_epoch],
+            |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,
+                    r.get::<_,String>(3)?,r.get::<_,String>(4)?,r.get::<_,String>(5)?)),
+        ).optional()?;
+        let Some((id, body, operation, raw, thread, prior)) = row else {
+            return Ok(None);
+        };
+        if !crate::mobile::summary::text(&body)
+            || body.trim_start().starts_with('/')
+            || [&id, &thread, &prior]
+                .iter()
+                .any(|s| s.is_empty() || s.len() > 256)
+        {
+            return Ok(None);
+        }
+        let result: Value = serde_json::from_str(&raw)?;
+        let detail = &result["detail"];
+        let digest = json_hash(&body)?;
+        if detail["message_revision"] != 1
+            || detail["reply_boot"] != boot
+            || detail["reply_digest"] != digest
+        {
+            return Ok(None);
+        }
+        let target = if safe_boundary(&tx, context, true)? {
+            actions::manager_for_reply(
+                &tx,
+                &context.project_id,
+                &context.task_id,
+                live,
+                Some((&operation, &id)),
+            )?
+        } else {
+            None
+        };
+        if !target.is_some_and(|target| {
+            target.generation_id == context.role_generation_id
+                && target.recipient.session == context.session_id
+                && result["version"] == target.recipient.task_version
+                && target.recipient.binding.is_some()
+                && detail["reply_binding"] == json!(target.recipient.binding)
+                && target.question.is_some_and(|q| detail["question"] == q.0)
+        }) {
+            // This invocation consumed the only wake. A competing wait or
+            // unavailable process table cannot authorize a turn. Retire only
+            // the untouched answer proven to belong to this exact report.
+            let Some(question) = detail["question"].as_str() else {
+                return Ok(None);
+            };
+            let Some((owner, binding)) =
+                Self::reported_question(&tx, &context.session_id, question)?
+            else {
+                return Ok(None);
+            };
+            if owner.credential_id != context.credential_id
+                || owner.configuration_revision != context.configuration_revision
+                || owner.project_id != context.project_id
+                || owner.task_id != context.task_id
+                || owner.attempt_id != context.attempt_id
+                || detail["reply_binding"] != binding
+            {
+                return Ok(None);
+            }
+            cancel_unclaimed(&tx, &id)?;
+            tx.commit()?;
+            return Ok(None);
+        }
+        // This is the irreversible handoff. A lost bridge response must never
+        // allow another claim, even if the next user message is identical.
+        let nonce = uuid::Uuid::new_v4().to_string();
+        let reason = format!(
+            "phone_claim:{}",
+            json_hash(&(&nonce, &thread, &prior, &digest))?
+        );
+        if tx.execute(
+            "UPDATE guidance_messages SET state='delivery_unknown',reason=?1,written_at=?2,
+               delivery_session_id=?3,delivery_transcript_epoch=?4,
+               delivery_resume_invocation_id=(SELECT id FROM resume_invocations
+                 WHERE session_id=?3 AND transcript_epoch=?4 ORDER BY resume_ordinal DESC LIMIT 1),
+               submitted_text=body,submitted_digest=?5 WHERE id=?6 AND state='queued'",
+            params![
+                reason,
+                Utc::now().to_rfc3339(),
+                context.session_id,
+                context.transcript_epoch,
+                digest,
+                id
+            ],
+        )? != 1
+        {
+            return Ok(None);
+        }
+        tx.commit()?;
+        Ok(Some(
+            json!({"id":id,"nonce":nonce,"thread":thread,"prior":prior,"text":body}),
+        ))
+    }
+}
+
+pub(super) fn confirm_reply(
+    tx: &Transaction<'_>,
+    context: &crate::domain::HookInvocation,
+    proof: &serde_json::Value,
+    event: &serde_json::Value,
+    now: &str,
+) -> Result<()> {
+    let id = proof["id"].as_str().context("Missing phone reply")?;
+    let nonce = proof["nonce"].as_str().context("Missing claim")?;
+    let prior = proof["prior"].as_str().context("Missing previous turn")?;
+    let digest = proof["digest"].as_str().context("Missing submitted form")?;
+    let thread = event["session_id"].as_str().context("Missing thread")?;
+    let turn = event["turn_id"].as_str().context("Missing turn")?;
+    let reason = format!(
+        "phone_claim:{}",
+        json_hash(&(nonce, thread, prior, digest))?
+    );
+    let body: String = tx.query_row(
+        "SELECT body FROM guidance_messages WHERE id=?1 AND body=submitted_text",
+        [id],
+        |r| r.get(0),
+    )?;
+    if turn.is_empty() || turn == prior || json_hash(&body)? != digest || tx.execute(
+        &format!("UPDATE guidance_messages SET state='submitted',reason='matched_phone_turn',submitted_at=?3
+           WHERE role_generation_id=?1 AND {CURRENT_GUIDANCE_DELIVERY} AND id=?4
+             AND delivery_transcript_epoch=?5 AND submitted_digest=?6 AND message_revision=1
+             AND state='delivery_unknown' AND reason=?7
+             AND EXISTS(SELECT 1 FROM sessions WHERE id=?2 AND status='running'
+               AND native_session_id=?8 AND interrupt_requested_at IS NULL)"),
+        params![context.role_generation_id,context.session_id,now,id,context.transcript_epoch,
+                digest,reason,thread],
+    )? != 1 {
+        bail!("The Manager reply does not match the claimed turn")
+    }
+    Ok(())
 }
 
 fn bind_notice(tx: &Transaction<'_>, context: &RoleContext, body: &str) -> Result<bool> {

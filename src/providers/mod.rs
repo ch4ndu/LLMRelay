@@ -283,6 +283,15 @@ pub(crate) fn require_installed_trip_selection(
     model: &str,
     effort: &str,
 ) -> Result<()> {
+    if provider == Provider::Codex && effort == "ultra" {
+        if !codex::is_structured_version(profile)
+            || model != codex::structured_writer::MODEL
+            || !codex::structured_writer::trip_effort(installed, effort)
+        {
+            bail!("Ultra requires Astra 6.3 with Codex CLI 0.180.0 in a separate TRIP workspace.")
+        }
+        return Ok(());
+    }
     if provider != Provider::Claude {
         return require_trip_selection(provider, profile, model, effort);
     }

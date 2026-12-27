@@ -7,8 +7,10 @@ import app.agentpane.delivery.DeliveryReview
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertNull
+import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.TestTimeSource
 import kotlinx.serialization.json.Json
@@ -79,6 +81,40 @@ class DeliveryTest {
         publish.accept(result(publish, DeliveryResult.Ready(publish.id, 1000, review(DeliveryAction.MERGE))),
             binding, clock.markNow())
         assertNull(publish.ready)
+    }
+
+    @Test
+    fun firstSendStartsThePreparationClockAndPollsCannotExtendIt() {
+        val read = DeliveryRead(CompanionFeature.PUBLISH, task, clock)
+        clock += 2.seconds
+        read.accept(result(read, DeliveryResult.Pending(read.id)), binding, read.markSent())
+        clock += 89.seconds
+        read.accept(result(read, DeliveryResult.Pending(read.id)), binding, read.markSent())
+        assertFalse(read.expired)
+        clock += 1.seconds
+        assertTrue(read.expired)
+        read.accept(result(read, DeliveryResult.Ready(read.id, 10000, review())), binding, read.markSent())
+        assertEquals(DeliveryHold.REVIEW_ON_MAC, read.hold)
+        assertNull(read.ready)
+    }
+
+    @Test
+    fun slowReviewHandsOffBeforeAnyEffectIsOffered() {
+        for (action in DeliveryAction.entries) {
+            val read = DeliveryRead(action.feature, task, clock)
+            val sent = clock.markNow()
+            read.accept(result(read, DeliveryResult.Pending(read.id)), binding, sent)
+            clock += 90.seconds
+            read.accept(result(read, DeliveryResult.Pending(read.id)), binding, sent)
+            assertEquals(DeliveryHold.REVIEW_ON_MAC, read.hold)
+            clock += 40.seconds
+            read.accept(result(read, DeliveryResult.Ready(read.id, 180000, review(action))), binding, clock.markNow())
+            assertNull(read.ready)
+            assertEquals(DeliveryHold.REVIEW_ON_MAC, read.hold)
+            val key = CompanionKey(read.id, task.project, target, action.feature)
+            assertEquals("The Mac refused this delivery request. Finish on the Mac.",
+                SavedOperation(binding.host, binding.grant, key, Outcome.REFUSED).label())
+        }
     }
 
     @Test

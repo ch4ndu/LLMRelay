@@ -399,6 +399,26 @@ private struct ServiceDiagnostics: View {
         Text("Search events").font(.headline)
         TextField("Component, outcome or code", text: $search).desktopFind()
         DiagnosticRead(model: model, path: "/api/diagnostics") { reply in
+            let backup = reply["scheduled_backup"]
+            if !backup.isNull {
+                Text("Scheduled backup").font(.headline)
+                Text("Last successful backup: " + (backup["last_success"].isNull ? "Unknown" : backup["last_success"].localTime))
+                if backup["retention_warning"].flag || backup["outcome"] == "retention_incomplete" {
+                    Text("A backup was saved, but older copies could not be removed. Check storage and permissions.")
+                }
+                if backup["durability_warning"].flag || backup["outcome"] == "publication_durability_unconfirmed" {
+                    Text("Keep the latest copy. AgentPane could not confirm that it was saved safely.")
+                }
+                switch backup["outcome"].text {
+                case "chat_deferred":
+                    Text("Close all chats to let AgentPane retry the delayed backup automatically.")
+                case "unpublished":
+                    Text("Backup failed. Check the destination. AgentPane will try again at the next interval.")
+                case "unknown":
+                    Text("AgentPane could not verify the backup history.")
+                default: EmptyView()
+                }
+            }
             let events = reply["events"].items.filter { event in
                 search.isEmpty || ["event_code", "component", "outcome", "severity", "operation_id"].contains {
                     event[$0].text.localizedCaseInsensitiveContains(search)

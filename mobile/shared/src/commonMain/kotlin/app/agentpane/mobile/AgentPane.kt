@@ -12,6 +12,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
@@ -296,6 +298,9 @@ private fun CompanionContent(state: MobileState) {
         return
     }
     val project = binding.route.project
+    if (state.online) {
+        state.snapshot?.page?.projects?.singleOrNull { it.project == project }?.setupNotice?.let { Caption(it) }
+    }
     val projectTitle = state.snapshot?.page?.projects?.singleOrNull { it.project == project }?.title
         ?: "Offline project · ${project.value}"
     val task = binding.route.target as? CompanionTarget.Task
@@ -311,7 +316,7 @@ private fun CompanionContent(state: MobileState) {
         val session = remember(binding) { CompanionState(state, binding) }
         Box(Modifier.fillMaxSize()) {
             when (binding.route.destination) {
-                Destination.INBOX -> InboxScreen(session)
+                Destination.INBOX -> CurrentInbox(session)
                 Destination.EVIDENCE -> EvidenceScreen(session)
                 Destination.CONVERSATION -> ConversationScreen(session)
                 Destination.DELEGATION -> DelegationScreen(session)
@@ -319,6 +324,38 @@ private fun CompanionContent(state: MobileState) {
             }
         }
     }
+}
+
+@Composable
+private fun CurrentInbox(session: CompanionState) {
+    val facts = session.inboxFacts
+    val change = facts.change
+    if (change == null) {
+        InboxScreen(session)
+        return
+    }
+    // Removing InboxScreen discards its remembered pages and review dialog.
+    // Close and Refresh both return to an empty feed and a new Tasks read.
+    LaunchedEffect(session, session.busy, facts.opening) {
+        if (!session.busy && session.online) facts.opening?.let(session::task)
+    }
+    AlertDialog(
+        onDismissRequest = facts::dismiss,
+        title = { Text("Task status changed") },
+        text = { Text(change.message) },
+        confirmButton = {
+            if (change.result.visible) {
+                Button(enabled = session.online && !session.busy, onClick = {
+                    if (facts.change === change) {
+                        session.read<InboxQuery, InboxCheck>(CompanionFeature.HISTORY, InboxQuery.Check(change.task)) {}
+                    }
+                }) { Text("Open current task") }
+            } else {
+                Button(onClick = facts::dismiss) { Text("Refresh inbox") }
+            }
+        },
+        dismissButton = { TextButton(onClick = facts::dismiss) { Text("Close") } },
+    )
 }
 
 @Composable

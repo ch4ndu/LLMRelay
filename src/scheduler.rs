@@ -33,6 +33,14 @@ pub struct Scheduler {
     store: Store,
     worktrees: PathBuf,
     runtime: Option<RuntimeAdmission>,
+    pending_adds: std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<PendingAdd>>>,
+    pub(crate) folders: std::sync::Arc<crate::chat::FolderChecks>,
+}
+
+struct PendingAdd {
+    plan: DispatchPlan,
+    binding: String,
+    recovery_only: bool,
 }
 
 #[derive(Clone)]
@@ -92,7 +100,9 @@ pub(crate) struct SchedulerClaimOutcome {
 pub(crate) fn read_only_decisions(
     connection: &Connection,
     bundles: &crate::provider_compatibility::BundleSet,
+    cleanup: &crate::workspace::cleanup::Runtime,
 ) -> Result<(Vec<DecisionExplanation>, Vec<StartRequestDto>)> {
+    let generation = cleanup.generation()?;
     let (global_active, active_claims) = scheduler_capacity(connection)?;
     let mut decisions = Vec::new();
     let mut starts = Vec::new();
@@ -102,6 +112,7 @@ pub(crate) fn read_only_decisions(
         } = evaluate_ready_task(
             connection,
             bundles,
+            cleanup,
             None,
             global_active,
             &active_claims,
@@ -130,6 +141,9 @@ pub(crate) fn read_only_decisions(
         }
         decisions.push(decision);
     }
+    if generation != cleanup.generation()? {
+        bail!("Cleanup changed. Refresh the task queue.")
+    }
     Ok((decisions, starts))
 }
 
@@ -145,7 +159,7 @@ fn recorded_admission_hold(
             "SELECT e.detail_json,t.version FROM audit_events e JOIN tasks t ON t.id=e.entity_id
              WHERE e.event_code='decision.explanation.changed' AND e.entity_kind='task'
                AND e.entity_id=?1 AND t.attention NOT IN ('none','run_next_requested')
-             ORDER BY e.created_at DESC,e.rowid DESC LIMIT 1",
+             ORDER BY e.rowid DESC LIMIT 1",
             params![task_id],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
@@ -277,14 +291,33 @@ fn original_queue_predecessor(
     Ok((first.0 != task.task_id).then_some(first))
 }
 
+fn cleanup_wait(task: &ReadyTask) -> SchedulerEvaluation {
+    blocked_scheduler_evaluation(
+        task,
+        "scheduler.cleanup_in_progress",
+        DecisionEvidenceState::Pending,
+        DecisionOwner::Service,
+        serde_json::json!({"task_id":task.task_id}),
+        Some(crate::workspace::cleanup::WAIT.into()),
+        Vec::new(),
+        SchedulerMutation::None,
+        None,
+        Vec::new(),
+    )
+}
+
 fn evaluate_ready_task(
     connection: &Connection,
     bundles: &crate::provider_compatibility::BundleSet,
+    cleanup: &crate::workspace::cleanup::Runtime,
     runtime: Option<&RuntimeAdmission>,
     global_active: i64,
     active_claims: &[serde_json::Value],
     mut task: ReadyTask,
 ) -> Result<SchedulerEvaluation> {
+    if cleanup.removing(&task.repository_identity)? {
+        return Ok(cleanup_wait(&task));
+    }
     let task_runtime = runtime.map(|runtime| crate::trip::CapabilityRuntime {
         hooks: runtime.hooks.clone(),
         role_socket: runtime.role_socket.clone(),
@@ -1222,6 +1255,20 @@ fn blocked_scheduler_evaluation(
     allowed_controls: Vec<String>,
 ) -> SchedulerEvaluation {
     let message = message.or_else(|| crate::workflow::plain_scheduler_reason(reason_code));
+    let mut evidence = evidence;
+    if matches!(
+        mutation,
+        SchedulerMutation::NeedsInput | SchedulerMutation::Blocked
+    ) {
+        if let (Some(details), Some(cause)) = (evidence.as_object_mut(), message.as_deref()) {
+            details.insert(
+                "cause_hash".into(),
+                serde_json::json!(hex::encode(<sha2::Sha256 as sha2::Digest>::digest(
+                    cause.as_bytes()
+                ))),
+            );
+        }
+    }
     let blocker = scheduler_prerequisite(reason_code, state, owner, evidence, message);
     let disposition = if matches!(
         reason_code,
@@ -1382,7 +1429,7 @@ fn audit_scheduler_decision(
             "SELECT detail_json FROM audit_events
              WHERE event_code='decision.explanation.changed'
                AND entity_kind='task' AND entity_id=?1
-             ORDER BY created_at DESC,rowid DESC LIMIT 1",
+             ORDER BY rowid DESC LIMIT 1",
             params![task_id],
             |row| row.get(0),
         )
@@ -1489,6 +1536,8 @@ impl Scheduler {
             store,
             worktrees: artifacts.join("worktrees"),
             runtime: None,
+            pending_adds: Default::default(),
+            folders: Default::default(),
         }
     }
 
@@ -1513,16 +1562,39 @@ impl Scheduler {
 
     pub(crate) fn claim_next_with_decision(&self) -> Result<SchedulerClaimOutcome> {
         self.store.require_execution_unheld("scheduler claims")?;
-        crate::chat::check_folders(&self.store)?;
+        let holds = self.folders.holds(&self.store)?;
+        if let Some(folder) = holds.first() {
+            let db = self.store.lock()?;
+            let decision = load_ready_tasks(&db)?.first().map(|task| {
+                blocked_scheduler_evaluation(
+                    task, "scheduler.chat_folder_unverified", DecisionEvidenceState::Pending,
+                    DecisionOwner::Human, serde_json::json!({"chat_id":folder.id}),
+                    Some("AgentPane cannot verify a Chat folder. Open Inbox to recheck or close the chat.".into()),
+                    Vec::new(), SchedulerMutation::None, None, Vec::new(),
+                ).decision
+            });
+            return Ok(SchedulerClaimOutcome {
+                decision,
+                plan: None,
+            });
+        }
         let runtime = self.runtime.as_ref().ok_or_else(|| {
             anyhow!("scheduler admission requires the effective runtime capability policy")
         })?;
+        if let Some(plan) = self.resume_add()? {
+            return Ok(SchedulerClaimOutcome {
+                plan: Some(plan),
+                decision: None,
+            });
+        }
         let mut connection = self.store.admission_connection()?;
         // Parking may write. Release that writer before inspecting any candidate.
         Self::admission_step(&mut connection, |tx| run_controls::settle_places(tx))?;
         let mut selected = None;
+        let mut access = None;
         let mut outcome = Self::admission_step(&mut connection, |tx| {
-            self.reserve_next(tx, runtime, &mut selected)
+            access.take();
+            self.reserve_next(tx, runtime, &mut selected, &mut access)
         })
         .or_else(|error| {
             let Some((task, start)) = selected.filter(|_| reservation_contention(&error)) else {
@@ -1541,7 +1613,7 @@ impl Scheduler {
         })?;
         drop(connection);
         if let Some(plan) = outcome.plan.take() {
-            outcome.plan = self.create_workspace(plan)?;
+            outcome.plan = self.create_workspace(plan, None, &mut false)?;
         }
         Ok(outcome)
     }
@@ -1591,6 +1663,7 @@ impl Scheduler {
         transaction: &Transaction<'_>,
         runtime: &RuntimeAdmission,
         selected: &mut Option<(String, String)>,
+        access: &mut Option<crate::workspace::cleanup::RepositoryGuard>,
     ) -> Result<SchedulerClaimOutcome> {
         // Another scheduler owns this exact Start and its workspace publication.
         if let Some((task, start)) = selected.take() {
@@ -1614,18 +1687,26 @@ impl Scheduler {
         let mut candidate = None;
         let mut blocked = Vec::new();
         for task in tasks {
-            let evaluation = evaluate_ready_task(
+            let mut evaluation = evaluate_ready_task(
                 transaction,
                 &runtime.compatibility_bundles,
+                &self.store.cleanup,
                 Some(runtime),
                 global_active,
                 &active_claims,
                 task,
             )?;
             if evaluation.eligible {
-                *selected = evaluation.task.explicit_start();
-                candidate = Some(evaluation.task);
-                break;
+                *access = self
+                    .store
+                    .cleanup
+                    .prepare(&evaluation.task.repository_identity)?;
+                if access.is_some() {
+                    *selected = evaluation.task.explicit_start();
+                    candidate = Some(evaluation.task);
+                    break;
+                }
+                evaluation = cleanup_wait(&evaluation.task);
             }
             if first_decision.is_none() {
                 first_decision = Some(evaluation.decision.clone());
@@ -1672,11 +1753,15 @@ impl Scheduler {
         };
         for evaluation in blocked {
             let task_id = &evaluation.task.task_id;
+            if evaluation.decision.reason_code == "scheduler.cleanup_in_progress" {
+                continue;
+            }
             match evaluation.mutation {
                 SchedulerMutation::None => {}
                 SchedulerMutation::NeedsInput => {
                     transaction.execute(
-                        "UPDATE tasks SET attention='needs_input',updated_at=?1 WHERE id=?2",
+                        "UPDATE tasks SET attention='needs_input',updated_at=?1
+                         WHERE id=?2 AND attention NOT IN ('needs_input','run_next_requested')",
                         params![now, task_id],
                     )?;
                 }
@@ -1711,7 +1796,8 @@ impl Scheduler {
                 }
                 SchedulerMutation::Blocked => {
                     transaction.execute(
-                        "UPDATE tasks SET attention='blocked',updated_at=?1 WHERE id=?2",
+                        "UPDATE tasks SET attention='blocked',updated_at=?1
+                         WHERE id=?2 AND attention NOT IN ('blocked','run_next_requested')",
                         params![now, task_id],
                     )?;
                 }
@@ -1952,7 +2038,120 @@ impl Scheduler {
         Ok(())
     }
 
-    fn create_workspace(&self, mut plan: DispatchPlan) -> Result<Option<DispatchPlan>> {
+    fn add_binding(
+        &self,
+        plan: &DispatchPlan,
+        repo: &crate::workspace::RepositoryInfo,
+    ) -> Result<String> {
+        let db = self.store.admission_connection()?;
+        let tx = db.unchecked_transaction()?;
+        self.store.cleanup.running()?;
+        crate::workflow::require_supported_attempt_execution(&tx, &plan.attempt_id)?;
+        if start::workspace_held(&tx, &plan.attempt_id, &plan.workspace_id)?
+            || !task_access::dispatch_allowed_in(&tx, &plan.attempt_id)?
+        {
+            bail!("Workspace preparation is on hold.")
+        }
+        let schedule = self
+            .store
+            .require_schedule_preparation_in(&tx, &plan.attempt_id)?;
+        let row: String = tx.query_row(
+            "SELECT json_array(c.id,w.policy_json,t.version,p.version,o.generation,
+                     a.scope_hash,a.configuration_hash,c.created_at,w.created_at)
+             FROM workspaces w JOIN claims c ON c.attempt_id=w.attempt_id
+             JOIN attempts a ON a.id=c.attempt_id AND a.task_id=c.task_id
+             JOIN tasks t ON t.id=a.task_id JOIN projects p ON p.id=t.project_id
+             JOIN task_branch_owners o ON o.attempt_id=a.id AND o.workspace_id=w.id AND o.task_id=t.id
+             WHERE w.id=?1 AND w.path=?2 AND w.base_revision=?3 AND w.worktree_head=?3
+               AND a.id=?4 AND a.base_revision=?3 AND t.id=?5 AND p.id=?6 AND p.repository_path=?7
+               AND p.repository_identity=?8 AND w.repository_identity=?8 AND c.repository_identity=?8
+               AND t.lifecycle='in_progress' AND t.archived_at IS NULL AND t.attention='none'
+               AND w.state='reserved' AND a.status='workspace_reserved' AND c.state='reserved'
+               AND o.state='reserved' AND o.head=?3
+               AND NOT EXISTS(SELECT 1 FROM delivery_workspaces WHERE workspace_id=w.id)
+               AND NOT EXISTS(SELECT 1 FROM role_generations WHERE attempt_id=a.id)
+               AND NOT EXISTS(SELECT 1 FROM controls WHERE attempt_id=a.id
+                   AND state IN ('requested','draining'))
+               AND NOT EXISTS(SELECT 1 FROM recovery_records WHERE attempt_id=a.id
+                   AND state='attention_required')",
+            params![plan.workspace_id,plan.workspace_path.to_str(),plan.base_revision,
+                plan.attempt_id,plan.task_id,plan.project_id,repo.root.to_str(),repo.identity],
+            |row| row.get(0),
+        )?;
+        crate::store::json_hash(&(
+            plan,
+            row,
+            schedule,
+            crate::workspace::checkout_identity(repo)?,
+        ))
+    }
+
+    fn resume_add(&self) -> Result<Option<DispatchPlan>> {
+        let queue = || {
+            self.pending_adds
+                .lock()
+                .map_err(|_| anyhow!("Workspace wait is unavailable"))
+        };
+        let Some(mut pending) = queue()?.pop_front() else {
+            return Ok(None);
+        };
+        // Only the thread holding this entry may continue. Keep the proof
+        // through fallible reads, but revoke permission before any Git effect.
+        let result = (|| {
+            let plan = &pending.plan;
+            {
+                let db = self.store.lock()?;
+                if crate::workflow::end::blocks_attempt(&db, &plan.attempt_id)?
+                    || !db.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM workspaces w
+                        JOIN attempts a ON a.id=w.attempt_id JOIN claims c ON c.attempt_id=a.id
+                        WHERE a.id=?1 AND w.id=?2 AND a.status='workspace_reserved'
+                        AND w.state='reserved' AND c.state='reserved')",
+                        params![plan.attempt_id, plan.workspace_id],
+                        |r| r.get::<_, bool>(0),
+                    )?
+                {
+                    return Ok(Some(None));
+                }
+            }
+            if pending.recovery_only {
+                record_workspace_reservation_recovery(
+                    &self.store,
+                    &plan.attempt_id,
+                    &plan.workspace_id,
+                    "Workspace creation could not be confirmed. Check recovery.",
+                    serde_json::json!({"stage":"worktree_create"}),
+                )?;
+                return Ok(Some(None));
+            }
+            let _guard = match self.store.cleanup.prepare(&plan.repository_identity) {
+                Ok(Some(guard)) => guard,
+                Ok(None) => return Ok(None),
+                Err(error) => return self.fail_claim(plan, "Check the reserved project folder.",
+                    serde_json::json!({"stage":"repository_identity","error":error.to_string()})).map(Some),
+            };
+            self.create_workspace(
+                plan.clone(),
+                Some(&pending.binding),
+                &mut pending.recovery_only,
+            )
+            .map(Some)
+        })();
+        match result {
+            Ok(Some(plan)) => Ok(plan),
+            retry => {
+                queue()?.push_back(pending);
+                retry.map(|_| None)
+            }
+        }
+    }
+
+    fn create_workspace(
+        &self,
+        mut plan: DispatchPlan,
+        resume: Option<&str>,
+        effect: &mut bool,
+    ) -> Result<Option<DispatchPlan>> {
         let _preparation = self.store.root_preparation_guard()?;
         let policy: serde_json::Value = {
             let connection = self.store.lock()?;
@@ -2026,7 +2225,14 @@ impl Scheduler {
             let connection = reader.lock()?;
             crate::workspace::branch::before_materialization(&connection, &plan.attempt_id)
                 .and_then(|_| {
-                    crate::workspace::reservation::materialize_input(&connection, &plan.attempt_id)
+                    if resume.is_some() {
+                        Ok(())
+                    } else {
+                        crate::workspace::reservation::materialize_input(
+                            &connection,
+                            &plan.attempt_id,
+                        )
+                    }
                 })
                 .and_then(|_| crate::workspace::reservation::pinned(&connection, &plan.attempt_id))
         };
@@ -2076,6 +2282,32 @@ impl Scheduler {
                 &format!("dependency integration became stale: {error:#}"),
             );
         }
+        if resume.is_some() && !separate {
+            return self.fail_claim(
+                &plan,
+                "The workspace reservation changed. Check recovery.",
+                serde_json::json!({"stage":"worktree_create"}),
+            );
+        }
+        let binding = if separate {
+            let current = self.add_binding(&plan, &repository).ok();
+            if resume.is_some()
+                && (current.as_deref() != resume
+                    || crate::workspace::branch::unregistered(&repository, &plan.workspace_path)
+                        .is_err()
+                    || self.store.cleanup.running().is_err())
+            {
+                return self.fail_claim(
+                    &plan,
+                    "The reserved workspace changed. Check recovery.",
+                    serde_json::json!({"stage":"worktree_create"}),
+                );
+            }
+            current
+        } else {
+            None
+        };
+        *effect = true;
         let prepared = if separate {
             crate::workspace::create_worktree(
                 &repository,
@@ -2091,6 +2323,27 @@ impl Scheduler {
                 &policy,
             )
         };
+        if prepared
+            .as_ref()
+            .is_err_and(|error| error.is::<crate::workspace::BeforeAddBusy>())
+        {
+            if let Some(binding) = binding.filter(|saved| {
+                crate::workspace::branch::unregistered(&repository, &plan.workspace_path).is_ok()
+                    && self
+                        .add_binding(&plan, &repository)
+                        .is_ok_and(|current| &current == saved)
+            }) {
+                self.pending_adds
+                    .lock()
+                    .map_err(|_| anyhow!("Workspace wait is unavailable"))?
+                    .push_back(PendingAdd {
+                        plan,
+                        binding,
+                        recovery_only: false,
+                    });
+                return Ok(None);
+            }
+        }
         if let Err(error) = prepared
             .and_then(|_| crate::workspace::branch::stage(&self.store, &plan.attempt_id, true))
         {
@@ -2712,6 +2965,16 @@ impl Scheduler {
                 }
             }
         }
+        let identity: String = self.store.lock()?.query_row(
+            "SELECT repository_identity FROM workspaces WHERE id=?1 AND attempt_id=?2",
+            params![workspace_id, attempt_id],
+            |row| row.get(0),
+        )?;
+        let _access = self
+            .store
+            .cleanup
+            .prepare(&identity)?
+            .context(crate::workspace::cleanup::WAIT)?;
         let Some(tuple) = reserve_workspace_recovery_operation(
             &self.store,
             operation_id,
