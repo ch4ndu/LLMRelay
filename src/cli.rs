@@ -144,15 +144,34 @@ enum ServiceAction {
         pending_sha256: Option<String>,
         #[arg(long, requires = "pending_sha256", value_parser = journal_digest)]
         forms_sha256: Option<String>,
-        #[arg(long, value_parser = switch_digest)]
+        #[arg(long, value_parser = sha256_digest)]
         confirm: Option<String>,
     },
     #[command(hide = true)]
     Quit,
     /// Install the background service for this user.
     Install,
+    #[command(hide = true)]
+    Installation {
+        #[arg(long)]
+        missing_endpoint: bool,
+    },
     /// Start the background service.
-    Start,
+    Start {
+        #[arg(long, hide = true, requires = "expected_sha256")]
+        expected_generation: Option<uuid::Uuid>,
+        #[arg(long, hide = true, requires = "expected_generation", value_parser = start_digest)]
+        expected_sha256: Option<String>,
+        #[arg(
+            long,
+            hide = true,
+            value_parser = ["enabled", "disabled"],
+            requires_all = ["expected_workspace", "expected_generation", "expected_sha256"]
+        )]
+        expected_login: Option<String>,
+        #[arg(long, hide = true, requires = "expected_login", value_parser = ["present", "absent"])]
+        expected_workspace: Option<String>,
+    },
     /// Stop the background service.
     Stop,
     /// Show the background service status.
@@ -1231,7 +1250,7 @@ struct UnixConnectProbeArgs {
     path: PathBuf,
 }
 
-fn switch_digest(value: &str) -> Result<String, String> {
+fn sha256_digest(value: &str) -> Result<String, String> {
     if value.len() == 64
         && value
             .bytes()
@@ -1243,18 +1262,24 @@ fn switch_digest(value: &str) -> Result<String, String> {
     }
 }
 
+fn start_digest(value: &str) -> Result<String, String> {
+    sha256_digest(&value.to_ascii_lowercase())
+}
+
 fn journal_digest(value: &str) -> Result<String, String> {
     if value == "absent" {
         Ok(value.to_owned())
     } else {
-        switch_digest(value)
+        sha256_digest(value)
     }
 }
 
 async fn run_service(args: ServiceArgs) -> Result<()> {
     if matches!(
         args.action,
-        ServiceAction::SwitchWorkspace { .. } | ServiceAction::Quit
+        ServiceAction::SwitchWorkspace { .. }
+            | ServiceAction::Installation { .. }
+            | ServiceAction::Quit
     ) && (args.data_dir.is_none() || args.expected_instance_key.is_none())
     {
         bail!("This action requires --data-dir and --expected-instance-key")
@@ -1324,6 +1349,14 @@ async fn run_service(args: ServiceArgs) -> Result<()> {
         ServiceAction::Resolve => {
             serde_json::json!({"instance_key":paths.root_key(),"data_dir":paths.root,"diagnostics":paths.logs,"bundled_executable_sha256":bundled_hash})
         }
+        ServiceAction::Installation { missing_endpoint } => {
+            let installation = tokio::task::spawn_blocking(move || {
+                crate::service::inspect_installation(&paths, missing_endpoint)
+            })
+            .await
+            .context("inspect service installation")??;
+            serde_json::to_value(installation)?
+        }
         ServiceAction::Status => {
             let status = crate::service::status(&paths).await?;
             if args.expected_instance_key.is_some() && status.observed == "offline_or_unavailable" {
@@ -1338,7 +1371,35 @@ async fn run_service(args: ServiceArgs) -> Result<()> {
             crate::service::uninstall(&paths).await?;
             serde_json::json!({"instance_key":paths.root_key(),"uninstalled":true})
         }
-        ServiceAction::Start => serde_json::to_value(crate::service::start(&paths).await?)?,
+        ServiceAction::Start {
+            expected_generation,
+            expected_sha256,
+            expected_login,
+            expected_workspace,
+        } => {
+            let status = match (
+                expected_generation,
+                expected_sha256,
+                expected_login,
+                expected_workspace,
+            ) {
+                (None, None, None, None) => crate::service::start(&paths).await?,
+                (Some(generation), Some(digest), None, None) => {
+                    crate::service::start_bound(&paths, Some((generation.to_string(), digest)))
+                        .await?
+                }
+                (Some(generation), Some(digest), Some(login), Some(workspace)) => {
+                    let review = crate::service::ReviewedStart {
+                        login_enabled: login == "enabled",
+                        has_workspace_data: workspace == "present",
+                    };
+                    crate::service::start_reviewed(&paths, (generation.to_string(), digest), review)
+                        .await?
+                }
+                _ => bail!("The service start arguments are incomplete."),
+            };
+            serde_json::to_value(status)?
+        }
         action @ (ServiceAction::Install | ServiceAction::Login { .. }) => {
             let owned = paths.clone();
             tokio::task::spawn_blocking(move || match action {
@@ -3698,6 +3759,7 @@ mod attach_input_tests {
             &["internal-agy-hook"],
             &["unix-connect-probe"],
             &["service", "switch-workspace"],
+            &["service", "installation"],
             &["service", "quit"],
             &["role", "mcp"],
         ] {
@@ -3827,6 +3889,80 @@ mod attach_input_tests {
     }
 
     #[test]
+    fn service_start_accepts_only_a_complete_installation_binding() {
+        let generation = uuid::Uuid::new_v4();
+        let id = generation.to_string();
+        let digest = "A".repeat(64);
+        let parse = |flags: &[&str]| {
+            Cli::try_parse_from(
+                ["agentpane", "service", "start"]
+                    .into_iter()
+                    .chain(flags.iter().copied()),
+            )
+        };
+        assert!(parse(&[]).is_ok());
+        assert!(parse(&["--expected-generation", &id]).is_err());
+        assert!(parse(&["--expected-sha256", &digest]).is_err());
+        let bound = |id: &str, hash: &str, extra: &[&str]| {
+            let mut flags = vec!["--expected-generation", id, "--expected-sha256", hash];
+            flags.extend_from_slice(extra);
+            parse(&flags)
+        };
+        assert!(bound("invalid", &digest, &[]).is_err());
+        assert!(bound(&id, "invalid", &[]).is_err());
+        let parsed = bound(&id, &digest, &[]).unwrap();
+        assert!(matches!(
+            parsed.command,
+            Command::Service(super::ServiceArgs {
+                action: super::ServiceAction::Start {
+                    expected_generation: Some(value),
+                    expected_sha256: Some(hash),
+                    expected_login: None,
+                    expected_workspace: None,
+                },
+                ..
+            }) if value == generation && hash == digest.to_ascii_lowercase()
+        ));
+        let reviewed = [
+            "--expected-login",
+            "disabled",
+            "--expected-workspace",
+            "absent",
+        ];
+        assert!(parse(&reviewed).is_err());
+        assert!(bound(&id, &digest, &reviewed[..2]).is_err());
+        assert!(bound(&id, &digest, &reviewed[2..]).is_err());
+        assert!(bound(&id, &digest, &reviewed).is_ok());
+        for (login, workspace, valid) in [
+            ("enabled", "present", true),
+            ("enable", "present", false),
+            ("enabled", "unknown", false),
+        ] {
+            let flags = ["--expected-login", login, "--expected-workspace", workspace];
+            assert_eq!(bound(&id, &digest, &flags).is_ok(), valid);
+        }
+    }
+
+    #[tokio::test]
+    async fn installation_requires_a_selected_instance() -> anyhow::Result<()> {
+        for flags in [
+            ["--data-dir", "/selected"],
+            ["--expected-instance-key", "selected"],
+        ] {
+            let cli = Cli::try_parse_from(
+                ["agentpane", "service"]
+                    .into_iter()
+                    .chain(flags)
+                    .chain(["installation", "--missing-endpoint"]),
+            )?;
+            let error = super::run(cli).await.unwrap_err();
+            let message = error.to_string();
+            assert!(message.contains("--data-dir and --expected-instance-key"));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn desktop_workspace_accepts_the_bundled_service_arguments() {
         let cli = Cli::try_parse_from([
             "agentpane",
@@ -3860,18 +3996,20 @@ mod attach_input_tests {
         })
         .await??;
         let key = selected.root_key();
-        let cli = Cli::try_parse_from([
-            "agentpane",
-            "service",
-            "--data-dir",
-            selected.root.to_str().unwrap(),
-            "--expected-instance-key",
-            &key,
-            "workspace",
-        ])?;
-        let error = super::run(cli).await.unwrap_err();
+        for action in ["workspace", "installation"] {
+            let cli = Cli::try_parse_from([
+                "agentpane",
+                "service",
+                "--data-dir",
+                selected.root.to_str().unwrap(),
+                "--expected-instance-key",
+                &key,
+                action,
+            ])?;
+            let error = super::run(cli).await.unwrap_err();
+            assert!(error.to_string().contains("The selected instance changed"));
+        }
         tokio::fs::remove_dir_all(root).await?;
-        assert!(error.to_string().contains("The selected instance changed"));
         Ok(())
     }
 

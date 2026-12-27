@@ -16,6 +16,7 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+mod installation;
 mod inventory;
 pub(crate) mod ownership;
 mod removal;
@@ -24,6 +25,8 @@ mod reset_state;
 #[cfg(test)]
 pub(crate) mod reset_tests;
 pub(crate) mod shutdown;
+
+pub(crate) use installation::inspect_installation;
 
 const RECORD_LIMIT: u64 = 64 * 1024;
 const EXECUTABLE_LIMIT: u64 = 256 * 1024 * 1024;
@@ -422,6 +425,18 @@ impl Layout {
         Ok(())
     }
 
+    // Older manifests can omit login_pending while publication is staged.
+    fn login_publication_pending(&self) -> Result<bool> {
+        match fs::symlink_metadata(publish_path(&self.login)?) {
+            Ok(metadata) => {
+                verify_metadata(&metadata, false, true)?;
+                Ok(true)
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error.into()),
+        }
+    }
+
     fn login_state(&self, manifest: &Manifest) -> Result<(bool, Option<LoginOperation>)> {
         let bytes = self.read_login()?;
         if let Some(bytes) = &bytes {
@@ -599,14 +614,8 @@ impl Layout {
                 operation.command()
             )
         }
-        // Older manifests can omit login_pending while publication is staged.
-        match fs::symlink_metadata(publish_path(&self.login)?) {
-            Ok(metadata) => {
-                verify_metadata(&metadata, false, true)?;
-                bail!("Login publication is unfinished; repeat its original service login command before uninstalling")
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
+        if self.login_publication_pending()? {
+            bail!("Login publication is unfinished; repeat its original service login command before uninstalling")
         }
         self.validate_installation_entries(&[manifest], false)
     }
@@ -892,18 +901,11 @@ pub(crate) fn install(paths: &InstancePaths) -> Result<()> {
     layout.reconcile_pending(&bytes)
 }
 
-fn request_start(
-    paths: &InstancePaths,
-    expected: Option<(String, String)>,
-) -> Result<(String, u64)> {
-    require_macos()?;
-    shutdown::preflight(paths)?;
-    let layout = Layout::new(paths)?;
-    let _lifecycle = layout.lock()?;
+fn start_manifest(layout: &Layout, expected: Option<(String, String)>) -> Result<Manifest> {
     if layout.pending.try_exists()? {
         bail!("Installation is pending; repeat service install before Start")
     }
-    let mut manifest = layout
+    let manifest = layout
         .read_manifest()?
         .context("Install this instance before Start")?;
     if let Some((generation, digest)) = expected {
@@ -912,13 +914,57 @@ fn request_start(
         }
     }
     layout.validate_files(&manifest, false)?;
+    Ok(manifest)
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct ReviewedStart {
+    pub login_enabled: bool,
+    pub has_workspace_data: bool,
+}
+
+fn publish_start_intent(
+    layout: &Layout,
+    manifest: &mut Manifest,
+    review: Option<ReviewedStart>,
+) -> Result<()> {
+    if let Some(review) = review {
+        if manifest.desired_running {
+            bail!("A start was already requested. Refresh service status before retrying.")
+        }
+        layout.validate_login(manifest)?;
+        if layout.login_publication_pending()? {
+            bail!("Login publication is unfinished. Finish the login change before starting.")
+        }
+        if manifest.login_enabled != review.login_enabled {
+            bail!("Start at login changed. Refresh service status before starting.")
+        }
+        let database = reset_state::stamp(&layout.paths.database)
+            .context("Cannot verify workspace data. Refresh service status before starting.")?;
+        if database.is_some() != review.has_workspace_data {
+            bail!("Workspace data changed. Refresh service status before starting.")
+        }
+    }
+    // Preflight before publishing intent, including when starting an older installation.
+    crate::config::create_private_socket_directory(&layout.paths.socket_dir)?;
+    layout.set_desired_running(manifest, true)
+}
+
+fn request_start(
+    paths: &InstancePaths,
+    expected: Option<(String, String)>,
+    review: Option<ReviewedStart>,
+) -> Result<(String, u64)> {
+    require_macos()?;
+    shutdown::preflight(paths)?;
+    let layout = Layout::new(paths)?;
+    let _lifecycle = layout.lock()?;
+    let mut manifest = start_manifest(&layout, expected)?;
     // Also refuse a foreground owner: Start never replaces an active instance.
     let _instance = InstanceLock::acquire(paths)?;
     shutdown::preflight(paths)?;
     let loaded = layout.loaded(&manifest)?;
-    // Preflight before publishing intent, including when starting an older installation.
-    crate::config::create_private_socket_directory(&paths.socket_dir)?;
-    layout.set_desired_running(&mut manifest, true)?;
+    publish_start_intent(&layout, &mut manifest, review)?;
     if !loaded {
         checked_launchctl(&[
             "bootstrap",
@@ -956,13 +1002,29 @@ pub(crate) async fn start(paths: &InstancePaths) -> Result<ServiceStatus> {
     start_bound(paths, None).await
 }
 
-async fn start_bound(
+pub(crate) async fn start_bound(
     paths: &InstancePaths,
     expected: Option<(String, String)>,
 ) -> Result<ServiceStatus> {
+    start_checked(paths, expected, None).await
+}
+
+pub(crate) async fn start_reviewed(
+    paths: &InstancePaths,
+    installation: (String, String),
+    review: ReviewedStart,
+) -> Result<ServiceStatus> {
+    start_checked(paths, Some(installation), Some(review)).await
+}
+
+async fn start_checked(
+    paths: &InstancePaths,
+    expected: Option<(String, String)>,
+    review: Option<ReviewedStart>,
+) -> Result<ServiceStatus> {
     let owned = paths.clone();
     let (generation, revision) =
-        tokio::task::spawn_blocking(move || request_start(&owned, expected)).await??;
+        tokio::task::spawn_blocking(move || request_start(&owned, expected, review)).await??;
     // The child needs both locks held by request_start. Observe it only after they drop.
     let wait = async {
         let requested = Instant::now();
@@ -1319,31 +1381,7 @@ async fn observe_service(
     let owned = paths.clone();
     let (mut status, layout, manifest) = tokio::task::spawn_blocking(move || -> Result<_> {
         let layout = Layout::new(&owned)?;
-        let manifest = layout.read_manifest()?;
-        let pending = layout.pending.try_exists()?;
-        let mut login = (false, None);
-        if let Some(manifest) = &manifest {
-            layout.validate_files(manifest, false)?;
-            login = layout.login_state(manifest)?;
-        }
-        let status = ServiceStatus {
-            instance_key: owned.root_key(),
-            data_dir: owned.root.clone(),
-            diagnostics: owned.logs,
-            installed: manifest.is_some(),
-            has_workspace_data: owned.database.try_exists().unwrap_or(true),
-            login_enabled: login.0,
-            login_pending: login.1,
-            desired_running: manifest.as_ref().is_some_and(|m| m.desired_running),
-            generation: manifest.as_ref().map(|m| m.generation.clone()),
-            pending_installation: pending,
-            observed: "offline_or_unavailable".into(),
-            incarnation: None,
-            installed_executable_sha256: manifest.as_ref().map(|m| m.files[0].hash.clone()),
-            startup_state: None,
-            revision: manifest.as_ref().map(|m| m.revision),
-            pid: None,
-        };
+        let (status, manifest) = layout.local_status()?;
         Ok((status, layout, manifest))
     })
     .await??;
@@ -1366,18 +1404,9 @@ async fn observe_service(
             Err(_) => {}
         }
     }
-    if let Some(manifest) =
-        manifest.filter(|m| !quitting && m.desired_running && !status.pending_installation)
-    {
-        status.startup_state = Some(
-            tokio::task::spawn_blocking(move || match layout.loaded_job(&manifest) {
-                Ok(Some(LaunchJob::Active(_))) => StartupState::Starting,
-                Ok(Some(LaunchJob::Inactive)) => StartupState::Exited,
-                Ok(None) => StartupState::NotLoaded,
-                Err(_) => StartupState::Unavailable,
-            })
-            .await?,
-        );
+    if let Some(manifest) = manifest.filter(|_| !quitting && status.startup_requested()) {
+        status.startup_state =
+            Some(tokio::task::spawn_blocking(move || layout.startup_state(&manifest)).await?);
     }
     Ok((status, None))
 }
@@ -2047,6 +2076,206 @@ mod tests {
         Ok(())
     }
 
+    fn uninstalled_layout() -> Result<Layout> {
+        let home = std::env::temp_dir().join(format!("agentpane-service-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&home)?;
+        let home = fs::canonicalize(home)?;
+        let paths = InstancePaths::resolve(Some(home.join("instance")))?;
+        let uid = fs::metadata(&home)?.uid();
+        Ok(Layout::in_home(&paths, home, uid))
+    }
+
+    fn publish_fixture(layout: &Layout) -> Result<Manifest> {
+        let manifest = layout.dormant_manifest(b"fixture executable")?;
+        create_owned_directories(&layout.home, &layout.generation_dir(&manifest.generation))?;
+        synced_write(&layout.executable(&manifest), b"fixture executable", 0o700)?;
+        synced_write(
+            &layout.start_plist(&manifest),
+            &layout.plist(&manifest, false)?,
+            0o600,
+        )?;
+        layout.publish(&manifest)?;
+        Ok(manifest)
+    }
+
+    #[test]
+    fn local_installation_tracks_files_without_claiming_liveness() -> Result<()> {
+        use serde_json::json;
+
+        let layout = uninstalled_layout()?;
+        assert_eq!(
+            serde_json::to_value(layout.installation(true)?)?,
+            json!({
+                "instance_key": layout.paths.root_key(), "data_dir": layout.paths.root,
+                "installed": false, "has_workspace_data": false, "login_enabled": false,
+                "login_pending": null, "desired_running": false, "generation": null,
+                "pending_installation": false, "installed_executable_sha256": null,
+                "paths": {
+                    "database": layout.paths.database,
+                    "directories": [layout.directory, layout.login.parent().unwrap()],
+                    "files": [layout.manifest, layout.pending, layout.login],
+                },
+            })
+        );
+        assert!(!layout.paths.root.exists() && !layout.lifecycle.exists());
+
+        let mut manifest = publish_fixture(&layout)?;
+        create_owned_directories(&layout.home, &layout.paths.state)?;
+        fs::write(&layout.paths.database, b"fixture")?;
+        layout.set_desired_running(&mut manifest, true)?;
+        let installed = serde_json::to_value(layout.installation(false)?)?;
+        assert_eq!(installed["generation"], manifest.generation);
+        assert_eq!(
+            installed["installed_executable_sha256"],
+            manifest.files[0].hash
+        );
+        assert_eq!(installed["has_workspace_data"], true);
+        assert_eq!(installed["desired_running"], true);
+        assert!(installed.get("startup_state").is_none());
+        assert_eq!(
+            installed["paths"]["directories"][2],
+            json!(layout.generation_dir(&manifest.generation))
+        );
+        assert_eq!(
+            installed["paths"]["files"][3],
+            json!(layout.executable(&manifest))
+        );
+        assert_eq!(
+            installed["paths"]["files"][4],
+            json!(layout.start_plist(&manifest))
+        );
+        synced_write(&layout.pending, b"interrupted", 0o600)?;
+        let interrupted = serde_json::to_value(layout.installation(true)?)?;
+        assert_eq!(interrupted["pending_installation"], true);
+        assert!(interrupted.get("startup_state").is_none());
+        assert_eq!(fs::read(&layout.pending)?, b"interrupted");
+        fs::remove_dir_all(layout.home)?;
+        Ok(())
+    }
+
+    #[test]
+    fn local_installation_distinguishes_interrupted_login_from_changed_files() -> Result<()> {
+        let layout = uninstalled_layout()?;
+        let mut manifest = publish_fixture(&layout)?;
+        layout.prepare_login(&mut manifest, LoginOperation::Enable)?;
+        let pending = serde_json::to_value(layout.installation(false)?)?;
+        assert_eq!(pending["login_pending"], "enable");
+        assert_eq!(pending["login_enabled"], false);
+        layout.finish_login(&mut manifest, LoginOperation::Enable)?;
+        let enabled = serde_json::to_value(layout.installation(false)?)?;
+        assert_eq!(enabled["login_enabled"], true);
+        assert_eq!(enabled["login_pending"], serde_json::Value::Null);
+        synced_write(&layout.login, b"foreign", 0o600)?;
+        let error = layout.installation(false).unwrap_err();
+        assert!(error.to_string().contains("Login file is not owned"));
+        assert_eq!(fs::read(&layout.login)?, b"foreign");
+        fs::remove_file(&layout.login)?;
+        let missing = serde_json::to_value(layout.installation(false)?)?;
+        assert_eq!(missing["login_pending"], "disable");
+        assert_eq!(missing["login_enabled"], false);
+        synced_write(&layout.manifest, b"malformed", 0o600)?;
+        let error = layout.installation(false).unwrap_err();
+        assert!(error.to_string().contains("manifest is malformed"));
+        fs::remove_dir_all(layout.home)?;
+        Ok(())
+    }
+
+    #[test]
+    fn bound_start_refuses_changed_generation_digest_or_file_before_intent() -> Result<()> {
+        let layout = uninstalled_layout()?;
+        let _lifecycle = layout.lock()?;
+        let manifest = publish_fixture(&layout)?;
+        let generation = manifest.generation.clone();
+        let digest = manifest.files[0].hash.clone();
+        let expected = (generation.clone(), digest.clone());
+        assert_eq!(start_manifest(&layout, Some(expected.clone()))?, manifest);
+        for stale in [
+            (uuid::Uuid::new_v4().to_string(), digest),
+            (generation, hash(b"other")),
+        ] {
+            let error = start_manifest(&layout, Some(stale)).unwrap_err();
+            assert!(error.to_string().contains("reviewed installation changed"));
+        }
+        synced_write(&layout.executable(&manifest), b"changed", 0o700)?;
+        for error in [
+            layout.installation(false).unwrap_err(),
+            start_manifest(&layout, Some(expected)).unwrap_err(),
+        ] {
+            assert!(error.to_string().contains("missing or changed"));
+        }
+        assert_eq!(layout.read_manifest()?, Some(manifest));
+        assert!(!layout.paths.root.exists() && !layout.paths.socket_dir.exists());
+        fs::remove_dir_all(layout.home)?;
+        Ok(())
+    }
+
+    #[test]
+    fn reviewed_start_binds_login_workspace_and_stopped_intent() -> Result<()> {
+        let mut layout = uninstalled_layout()?;
+        layout.paths.socket_dir = layout.home.join("sockets");
+        let _lifecycle = layout.lock()?;
+        let installed = publish_fixture(&layout)?;
+        let expected = (installed.generation, installed.files[0].hash.clone());
+        layout.paths.create()?;
+        let _instance = InstanceLock::acquire(&layout.paths)?;
+        let publish = |review| -> Result<Manifest> {
+            let mut current = start_manifest(&layout, Some(expected.clone()))?;
+            publish_start_intent(&layout, &mut current, review)?;
+            Ok(current)
+        };
+        let refused = |review, reason: &str| -> Result<()> {
+            let before = layout.read_manifest()?;
+            let error = publish(Some(review)).unwrap_err();
+            assert!(error.to_string().contains(reason), "{error:#}");
+            assert_eq!(layout.read_manifest()?, before);
+            Ok(())
+        };
+        let setup = ReviewedStart {
+            login_enabled: false,
+            has_workspace_data: false,
+        };
+        let enabled = ReviewedStart {
+            login_enabled: true,
+            ..setup
+        };
+        let retained = ReviewedStart {
+            has_workspace_data: true,
+            ..enabled
+        };
+
+        let mut manifest = publish(Some(setup))?;
+        assert!(manifest.desired_running);
+        refused(setup, "already requested")?;
+        layout.set_desired_running(&mut manifest, false)?;
+        let stage = publish_path(&layout.login)?;
+        create_owned_directories(&layout.home, layout.login.parent().unwrap())?;
+        let plist = layout.plist(&manifest, true)?;
+        synced_write(&stage, &plist, 0o600)?;
+        refused(setup, "Login publication is unfinished")?;
+        assert_eq!(fs::read(&stage)?, plist);
+        layout.prepare_login(&mut manifest, LoginOperation::Enable)?;
+        refused(setup, "Login change is unfinished")?;
+        layout.finish_login(&mut manifest, LoginOperation::Enable)?;
+        refused(setup, "Start at login changed")?;
+        fs::remove_file(&layout.login)?;
+        refused(enabled, "Login change is unfinished")?;
+        synced_write(&layout.login, b"foreign", 0o600)?;
+        refused(enabled, "Login file is not owned")?;
+        synced_write(&layout.login, &plist, 0o600)?;
+
+        refused(retained, "Workspace data changed")?;
+        std::os::unix::fs::symlink("missing", &layout.paths.database)?;
+        refused(enabled, "Cannot verify workspace data")?;
+        fs::remove_file(&layout.paths.database)?;
+        synced_write(&layout.paths.database, b"fixture", 0o600)?;
+        refused(enabled, "Workspace data changed")?;
+        let started = publish(Some(retained))?;
+        assert!(started.desired_running && started.login_enabled);
+        assert_eq!(publish(None)?.revision, started.revision + 1);
+        fs::remove_dir_all(layout.home)?;
+        Ok(())
+    }
+
     #[test]
     fn service_lifecycle_intent_and_prior_boot_unknown_refuse_cleanup() {
         let root = std::env::temp_dir().join(format!("agentpane-service-{}", uuid::Uuid::new_v4()));
@@ -2071,16 +2300,7 @@ mod tests {
         let instance = InstanceLock::acquire(&paths).unwrap();
         assert!(layout.stopped_owner().is_err());
         drop(instance);
-        let mut manifest = layout.dormant_manifest(b"fixture executable").unwrap();
-        create_owned_directories(&root, &layout.generation_dir(&manifest.generation)).unwrap();
-        synced_write(&manifest.files[0].path, b"fixture executable", 0o700).unwrap();
-        synced_write(
-            &manifest.files[1].path,
-            &layout.plist(&manifest, false).unwrap(),
-            0o600,
-        )
-        .unwrap();
-        layout.publish(&manifest).unwrap();
+        let mut manifest = publish_fixture(&layout).unwrap();
         assert!(!layout.read_manifest().unwrap().unwrap().desired_running);
         layout.set_desired_running(&mut manifest, true).unwrap();
         assert!(layout.read_manifest().unwrap().unwrap().desired_running);

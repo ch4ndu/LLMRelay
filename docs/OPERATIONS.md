@@ -239,9 +239,34 @@ to refresh. Wait for the local save indicator before leaving a draft.
 If a draft belongs to an older project or service, review and copy any text
 you need before discarding it. Closing the
 window with **⌘W** leaves the menu bar available. Choose **Show workspace**
-(**⌘1**) or click the Dock icon to reopen it. The app checks status every
-five seconds after a successful check and backs off after failures. Background
-checks keep unchanged workspace controls in place.
+(**⌘1**) or click the Dock icon to reopen it.
+
+Five seconds after a healthy check finishes, the app checks the service
+again. It backs off after connection failures.
+While running, the service supplies fresh attention data even if the task list
+has the same revision. The app reads the workspace when the window or a
+Slack alert needs it. A deliberate stop still allows discovery at the normal
+interval.
+
+Choose **Refresh status** to verify the installation and login setting now.
+The Mac checks for file changes on each cycle. It repeats full verification
+at launch, on wake, before an installation decision and on the first
+healthy poll after 60 seconds. A missed change can take up to a minute plus
+one polling interval and verification time to appear. A failed installation
+check can hold Start while the live service still reports requests.
+
+AgentPane checks an unfinished installation, a pending login change or
+a start request with no responding service on every poll. While the
+folder and installation evidence remain current, ordinary checks leave
+unchanged recovery controls in place. You can keep **Startup error**
+expanded while checking the same failure.
+
+If setup discovers existing data, review the provider-credit warning
+before choosing **Start service**. Use **Stop service** to check for
+active work and confirm a stop. A lost connection alone cannot confirm
+that work ended. If another copy changes the usual data folder, check
+which folder is selected before trying again. **Quit app only** leaves
+running services alone.
 
 Choose **Set up and start** on first use. Installation
 copies the executable into an owned per-user installation and does not launch
@@ -436,7 +461,12 @@ for the corresponding project controls.
 
 ## Startup and native access
 
-The app uses the matching bundled CLI and private local sockets. It never opens a browser. A different service incarnation invalidates the previous connection. Refresh and reconcile any uncertain operation before retrying it.
+The Mac reuses one private connection for service status, attention and
+workspace snapshots. It may retry a lost read once after checking the
+service identity again. A restart invalidates the old connection. While
+the service drains, the app checks status only. It uses the bundled CLI
+to verify the installation and handle service actions. Refresh and
+reconcile any uncertain action before deciding whether to submit it again.
 
 Open a card on the board to review its task, attempt and recovery options.
 Choose **Watch → Needs you** for permission requests. When the

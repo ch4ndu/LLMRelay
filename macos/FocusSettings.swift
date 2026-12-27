@@ -124,8 +124,7 @@ struct FocusSettings: View {
             Text("Closing this window keeps work running. Quit stops AgentPane and its service.")
             Text(verbatim: workspace.serviceLabel).fontWeight(.semibold)
             Text(verbatim: workspace.path).textSelection(.enabled).foregroundColor(studio.muted)
-            if let status = workspace.status, status.installed && !status.pending_installation,
-               !workspace.installationHeld || status.login_enabled || status.login_pending != nil {
+            if let status = workspace.status, workspace.canChangeLogin {
                 Text(status.login_pending != nil ? "A login change needs attention." :
                      status.login_enabled ? "The service starts at login." : "The service starts manually.")
                 Button(status.loginActionTitle) { send(.login) }

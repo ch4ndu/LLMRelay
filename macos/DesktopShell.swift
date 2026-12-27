@@ -249,7 +249,7 @@ private struct StudioWorkspace: View {
     @AppStorage("workspaceAppearance") private var appearance = "system"
     @AppStorage("workspaceIcon") private var appIcon: AppIcon = .flare
 
-    private var offline: Bool { model.readOnly || model.state.isNull || workspace.status?.observed != .running }
+    private var offline: Bool { model.readOnly || model.state.isNull || workspace.observed != .running }
     private var visiblePage: DesktopPage { offline ? offlinePage ?? model.page : model.page }
 
     var body: some View {
@@ -613,7 +613,7 @@ private struct StudioWorkspace: View {
     }
 
     private var statusColor: Color {
-        switch workspace.status?.observed {
+        switch workspace.observed {
         case .running: return .green
         case .draining: return .orange
         default: return .secondary

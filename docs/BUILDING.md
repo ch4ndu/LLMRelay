@@ -37,6 +37,25 @@ Quick and full verification both run `python3 -B scripts/test_provider_compatibi
 release compilation, live service installation and the full Rust suite.
 It cannot issue a release receipt.
 
+### Mac background reads and alerts
+
+Run the offline checks separately. Each supplies its own entry point. The
+tests use a disposable local connection and simulated delivery.
+
+```sh
+mkdir -p .local
+/usr/bin/xcrun swiftc -swift-version 5 -parse-as-library -DAGENTPANE_SLACK_FIXTURE \
+    -target "$(uname -m)-apple-macosx12.0" macos/*.swift \
+    scripts/check-macos-background.swift scripts/check-macos-installation.swift \
+    -o .local/check-macos-background
+/usr/bin/xcrun swiftc -swift-version 5 -parse-as-library -DAGENTPANE_SLACK_FIXTURE \
+    -target "$(uname -m)-apple-macosx12.0" macos/*.swift \
+    scripts/check-macos-slack.swift -o .local/check-macos-slack
+.local/check-macos-background
+.local/check-macos-slack tests/support/slack_waits.json
+cargo test --locked --lib -- desktop_workspace_admits_only_an_unattached_human
+```
+
 ### Checking the bundled TRIP policy
 
 The 0.19.0 directory pins the upstream commit in `source-manifest.json`.

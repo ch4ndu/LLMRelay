@@ -8,9 +8,9 @@ struct MobileSettings: View {
     let offline: Bool
 
     private var client: NativeClient? {
-        guard !offline, let current = model.mobileClient, let service = workspace.status,
-              service.observed == .running, service.data_dir == workspace.path,
-              service.instance_key == current.identity.instanceKey,
+        guard !offline, let current = model.mobileClient, let service = workspace.live,
+              !service.draining, service.dataDir == workspace.path,
+              service.instanceKey == current.identity.instanceKey,
               service.incarnation == current.identity.incarnation,
               workspace.shutdown == nil, workspace.folderReview == nil,
               workspace.pendingDeletionReview == nil else { return nil }

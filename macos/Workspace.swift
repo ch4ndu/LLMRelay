@@ -38,19 +38,42 @@ struct ServiceStatus: Decodable, Equatable {
     }
     var needsUpdate: Bool {
         guard installed, let bundledSHA256, let installed_executable_sha256 else { return false }
-        return bundledSHA256 != installed_executable_sha256
+        return bundledSHA256.lowercased() != installed_executable_sha256.lowercased()
     }
+    var startArguments: [String]? {
+        guard let generation, UUID(uuidString: generation) != nil, let has_workspace_data,
+              let digest = installed_executable_sha256?.lowercased(),
+              digest == bundledSHA256?.lowercased(), digest.utf8.count == 64,
+              digest.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else { return nil }
+        return ["start", "--expected-generation", generation, "--expected-sha256", digest,
+                "--expected-login", login_enabled ? "enabled" : "disabled",
+                "--expected-workspace", has_workspace_data ? "present" : "absent"]
+    }
+
+    static func startRecoveryMessage(_ detail: String) -> String? {
+        let refusal = "Login publication is unfinished. Finish the login change before starting."
+        let line = detail.last?.isNewline == true ? String(detail.dropLast()) : detail
+        guard line == refusal || line == "agentpane: " + refusal else { return nil }
+        return "Your Start at login change is unfinished. Repeat the original change in the AgentPane menu bar, then choose Start service again."
+    }
+
     var installTitle: String {
         guard installed && !pending_installation else { return "Install service" }
         return needsUpdate ? "Update service" : "Reinstall service"
     }
     var canInstall: Bool { !online && !desired_running && (pending_installation || login_pending == nil) }
     var canStart: Bool {
-        !online && installed && !desired_running && login_pending == nil && !pending_installation && !needsUpdate && startup_state != .starting
+        !online && installed && !desired_running && login_pending == nil && !pending_installation &&
+            startArguments != nil && startup_state != .starting
     }
     var canStop: Bool { observed == .running || (observed == .offline && desired_running) }
     var canSetUpAndStart: Bool {
-        canInstall && !installed && !pending_installation && !login_enabled && login_pending == nil
+        canInstall && !installed && !pending_installation && !login_enabled && login_pending == nil &&
+            has_workspace_data != nil
+    }
+    func canContinueSetup(from original: ServiceStatus) -> Bool {
+        canStart && !login_enabled && !original.login_enabled && has_workspace_data == original.has_workspace_data &&
+            instance_key == original.instance_key && data_dir == original.data_dir
     }
     var nextLoginOperation: LoginOperation { login_pending ?? (login_enabled ? .disable : .enable) }
     var loginActionTitle: String {
@@ -131,7 +154,7 @@ struct InstallationFailure: LocalizedError {
 }
 
 enum WorkspaceProblem: LocalizedError {
-    case configuration(String), incompatible, protocolRefused, tooLarge, invalid, changed, failed
+    case configuration(String), incompatible, protocolRefused, tooLarge, invalid, changed, usualFolderChanged, failed
 
     var invalidatesStatus: Bool {
         switch self {
@@ -148,6 +171,7 @@ enum WorkspaceProblem: LocalizedError {
         case .tooLarge: return "Too much data to display"
         case .invalid: return "Couldn’t read the service response"
         case .changed: return "The service changed"
+        case .usualFolderChanged: return "Couldn’t verify the usual data folder"
         case .failed: return "Couldn’t refresh the workspace"
         }
     }
@@ -160,6 +184,8 @@ enum WorkspaceProblem: LocalizedError {
         case .tooLarge: return "This workspace exceeds the 8 MiB limit. Open Diagnostics for help."
         case .invalid: return "AgentPane couldn’t verify this workspace. Refresh or check the service in the menu bar."
         case .changed: return "Check the data folder and refresh. Open Recovery steps to switch folders."
+        case .usualFolderChanged:
+            return "The usual data folder changed or can’t be verified. Restore the selection and refresh. Or press ⌘Q, choose Quit app only, then reopen AgentPane."
         case .failed: return "Check the service status and refresh. AgentPane will also try again automatically."
         }
     }
@@ -302,8 +328,20 @@ struct CopyRecoveryDetails: View {
 @MainActor
 final class WorkspaceModel: ObservableObject {
     let slack = SlackAlerts()
-    @Published var path = ""
+    @Published var path = "" {
+        didSet {
+            if startupErrorExpanded && !path.utf8.elementsEqual(oldValue.utf8) { startupErrorExpanded = false }
+        }
+    }
+    // A verified endpoint can serve reads before installation checks finish.
+    // Only a missing/refused endpoint with local proof can display offline.
+    @Published var live: BackgroundControl.Status?
+    @Published var installationIssue: String?
     @Published var status: ServiceStatus?
+    var observed: ServiceStatus.Observation? {
+        if let live { return live.draining ? .draining : .running }
+        return status?.observed
+    }
     @Published var busy = false
     @Published var notice = ""
     @Published var notificationsDenied = false
@@ -320,24 +358,47 @@ final class WorkspaceModel: ObservableObject {
     @Published var justInstalled = false
     @Published var shutdown: ShutdownStep?
     @Published var stopUnconfirmed = false
-    @Published var startFailure: (generation: String?, message: String)?
+    @Published var startupErrorExpanded = false
+    @Published var startFailure: (generation: String?, message: String, loginRecovery: Bool)? {
+        didSet {
+            guard startupErrorExpanded else { return }
+            if let oldValue, let startFailure, oldValue == startFailure { return }
+            startupErrorExpanded = false
+        }
+    }
+    var loginRecovery: String? {
+        guard let failure = startFailure, failure.loginRecovery else { return nil }
+        return failure.message
+    }
     var needsStopVerification: Bool {
-        stopUnconfirmed && status?.observed == .offline && status?.desired_running == false
+        stopUnconfirmed && live == nil && status?.online != true && status?.desired_running != true
     }
     var stopTitle: String { needsStopVerification ? "Verify stop…" : "Stop service…" }
-    var canStop: Bool { needsStopVerification || status?.canStop == true }
+    var canStop: Bool {
+        if case .usualFolderChanged? = problem { return false }
+        return stopUnconfirmed || live != nil || status?.canStop == true ||
+            (!path.isEmpty && status == nil && problem != nil)
+    }
     var incompatibleDatabase: Bool { installFailure?.incompatibleVersion != nil }
     var installationHeld: Bool { incompatibleDatabase || installFailure?.recoveryDiagnostic != nil }
     var canSetUpAndStart: Bool { !stopUnconfirmed && !installationHeld && status?.canSetUpAndStart == true }
     var canInstall: Bool { !stopUnconfirmed && !incompatibleDatabase && status?.canInstall == true }
     var canStart: Bool { !stopUnconfirmed && !installationHeld && status?.canStart == true }
+    var canChangeLogin: Bool {
+        guard let status, status.installed, !status.pending_installation else { return false }
+        return !installationHeld || status.login_enabled || status.login_pending != nil
+    }
     var serviceLabel: String {
         if shutdown == .checking { return "Checking active work…" }
         if shutdown == .stopping { return "Stopping service…" }
         if settingUp { return "Setting up and starting…" }
-        if stopUnconfirmed && status?.online != true { return "Stop unconfirmed" }
+        if stopUnconfirmed && live == nil && status?.online != true { return "Stop unconfirmed" }
         if installing { return "Installing service…" }
         if starting { return "Starting service…" }
+        if live?.draining == true { return "Stopping service…" }
+        if let installationIssue {
+            return live == nil ? installationIssue : "Service running · " + installationIssue
+        }
         if incompatibleDatabase { return "Incompatible workspace" }
         if justInstalled && status?.canStart == true && status?.desired_running == false { return "Installed · Ready to start" }
         return status?.label ?? (problem == nil ? "Connecting" : "Unavailable")
@@ -345,13 +406,31 @@ final class WorkspaceModel: ObservableObject {
     @Published private(set) var snapshot: WorkspaceSnapshot?
     @Published private(set) var problem: WorkspaceProblem?
 
-    func apply(_ value: WorkspaceSnapshot) {
+    struct AttentionSources: Equatable {
+        let ids: Set<String>
+        let count: Int
+        let state: String
+
+        init(_ attention: BackgroundControl.Attention) {
+            ids = Set(attention.entries.map { $0.episode_key ?? $0.attention_id })
+            count = attention.count
+            state = attention.state
+        }
+    }
+
+    // Timed waits can change at a fixed revision. Only a displayed reply
+    // acknowledges the sources that prompted the read.
+    private(set) var displayedSources: AttentionSources?
+
+    func apply(_ value: WorkspaceSnapshot, sources: AttentionSources) {
         problem = nil
+        displayedSources = sources
         snapshot = value
     }
 
     func clear(_ problem: WorkspaceProblem? = nil) {
         if problem?.invalidatesStatus == true { status = nil }
+        displayedSources = nil
         snapshot = nil
         self.problem = problem
     }
@@ -376,7 +455,7 @@ struct WorkspaceHeader: View {
         HStack(spacing: 14) {
             HStack(spacing: 6) {
                 Circle().fill(serviceColor).frame(width: 8, height: 8).accessibilityHidden(true)
-                Text(verbatim: model.canSetUpAndStart ? "Local workspace" : model.serviceLabel)
+                Text(verbatim: model.canSetUpAndStart && !model.busy ? "Local workspace" : model.serviceLabel)
                     .font(.headline)
             }
             Divider().frame(height: 18)
@@ -390,7 +469,7 @@ struct WorkspaceHeader: View {
     }
 
     private var serviceColor: Color {
-        switch model.status?.observed {
+        switch model.observed {
         case .running: return .green
         case .draining: return .orange
         default: return .secondary
@@ -462,7 +541,7 @@ struct WorkspaceRecovery: View {
                     recoveryHold(diagnostic)
                 } else if desktop.workspaceIndex.restoreHeld {
                     Text("Work is on hold after a restore. Resolve each affected record in Diagnostics. Only the offline database tools can release the hold. Paused tasks stay paused.")
-                } else if model.status?.online != true {
+                } else if model.live == nil && model.status?.online != true {
                     DisclosureGroup("If work is on hold") {
                         Text("Restarting does not clear a hold. Check the logs while offline. When connected, open Diagnostics to review affected tasks, checks and recovery steps. A database restore hold also needs the offline database tools.")
                             .fixedSize(horizontal: false, vertical: true)
@@ -474,17 +553,19 @@ struct WorkspaceRecovery: View {
                     if status.online {
                         Text("Before stopping, review active tasks and saved requests. A restart can resume work and use credits. Check Diagnostics → Restart.")
                     } else if !model.stopUnconfirmed && model.installFailure == nil {
-                        Text(verbatim: status.recovery)
-                    }
-                    if model.stopUnconfirmed {
-                        Text("The last stop is unconfirmed. Checking status alone can’t confirm a stop. Stopping again may interrupt work.")
+                        Text(verbatim: model.loginRecovery ?? status.recovery)
                     }
                     if let warning = status.startWarning, model.canStart || model.canSetUpAndStart {
                         Text(warning).foregroundColor(studio.colors.warning)
                     }
                     serviceActions(status)
+                } else if model.canStop {
+                    Button(model.stopTitle) { send(.stop) }
                 }
                 Group {
+                    if model.stopUnconfirmed {
+                        Text("The last stop is unconfirmed. Checking status alone can’t confirm a stop. Stopping again may interrupt work.")
+                    }
                     HStack {
                         if desktop.pending == nil { Button("Check connection") { send(.refresh) } }
                         Button("Show diagnostics folder") { send(.diagnostics) }.disabled(model.path.isEmpty)
@@ -495,7 +576,7 @@ struct WorkspaceRecovery: View {
                     WorkspaceFolderControls(workspace: model, desktop: desktop, send: send)
                 }
             }
-            .disabled(model.busy || model.settingUp || desktop.busy)
+            .disabled(model.busy || model.settingUp || desktop.busy || desktop.confirmation != nil)
             .lineLimit(nil)
             .fixedSize(horizontal: false, vertical: true)
             .studioCard().frame(maxWidth: 660, alignment: .leading).padding(24)
@@ -529,8 +610,7 @@ struct WorkspaceRecovery: View {
                 Button("Start service") { send(.start) }.desktopAction(.primary)
             }
             if model.canStop { Button(model.stopTitle) { send(.stop) } }
-            if status.installed && !status.pending_installation &&
-                (!model.installationHeld || status.login_enabled || status.login_pending != nil) {
+            if model.canChangeLogin {
                 Button(status.loginActionTitle) { send(.login) }
             }
         }
@@ -551,7 +631,7 @@ struct WorkspaceView: View {
 
     var body: some View {
         Group {
-            if let snapshot = model.snapshot, model.status?.observed == .running {
+            if let snapshot = model.snapshot, model.observed == .running {
                 service(snapshot)
             } else {
                 ScrollView {
@@ -563,13 +643,21 @@ struct WorkspaceView: View {
     }
 
     @ViewBuilder private var connection: some View {
-        if model.shutdown != nil || model.settingUp || model.installing || model.starting || model.status?.observed == .draining {
+        if model.shutdown != nil || model.settingUp || model.installing || model.starting {
             ProgressView(model.serviceLabel)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-        } else if let problem = model.problem {
+        } else if model.problem != nil || model.installationIssue != nil || model.observed == .draining ||
+                    (model.stopUnconfirmed && model.status == nil) {
             VStack(spacing: 16) {
-                placeholder("exclamationmark.triangle", problem.title, problem.localizedDescription)
+                if let problem = model.problem {
+                    placeholder("exclamationmark.triangle", problem.title, problem.localizedDescription)
+                } else {
+                    Text(verbatim: model.serviceLabel).font(.headline)
+                }
                 startupDetails
+                if model.canStop {
+                    Button(model.stopTitle) { send(.stop) }.disabled(model.busy || desktop.busy || desktop.confirmation != nil)
+                }
                 Button("Check connection") { send(.refresh) }.desktopAction(.primary).disabled(model.busy)
                 Button("Recovery steps") {
                     if let showRecovery { showRecovery() } else { desktop.navigate(.diagnostics) }
@@ -589,7 +677,7 @@ struct WorkspaceView: View {
                     Text("The last stop is unconfirmed. Stopping again may interrupt work.")
                     if desktop.pending == nil { Button("Check connection") { send(.refresh) }.disabled(model.busy) }
                 } else {
-                    Text(verbatim: model.installFailure?.detail ?? (failedBeforeLaunch
+                    Text(verbatim: model.installFailure?.detail ?? model.loginRecovery ?? (failedBeforeLaunch
                         ? "Review the startup error and refresh status before retrying." : status.recovery))
                         .multilineTextAlignment(.center).frame(maxWidth: 480).textSelection(.enabled)
                 }
@@ -620,6 +708,7 @@ struct WorkspaceView: View {
                     if let showRecovery { showRecovery() } else { desktop.navigate(.diagnostics) }
                 }.desktopAction(model.installationHeld ? .primary : .navigation)
             }
+            .disabled(desktop.busy || desktop.confirmation != nil)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
             ProgressView("Opening your projects…").frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -627,8 +716,8 @@ struct WorkspaceView: View {
     }
 
     @ViewBuilder private var startupDetails: some View {
-        if let failure = model.startFailure {
-            StudioDisclosure("Startup error") {
+        if let failure = model.startFailure, !failure.loginRecovery {
+            StudioDisclosure("Startup error", isExpanded: $model.startupErrorExpanded) {
                 ScrollView {
                     Text(verbatim: failure.message).font(.callout).textSelection(.enabled)
                 }.frame(maxHeight: 112)
@@ -662,10 +751,10 @@ struct WorkspaceView: View {
                     StudioBadge("Service running", .success)
                     Text(verbatim: model.path).textSelection(.enabled).foregroundColor(studio.muted)
                     Text("Closing this window keeps the queue running. Quitting AgentPane stops the service.")
-                    if let status = model.status, status.installed && !status.pending_installation,
-                       !model.installationHeld || status.login_enabled || status.login_pending != nil {
+                    if let issue = model.installationIssue { Text(verbatim: issue).foregroundColor(studio.colors.warning) }
+                    if let status = model.status, model.canChangeLogin {
                         Button(status.loginActionTitle) { send(.login) }
-                            .disabled(model.busy || model.settingUp || desktop.confirmation != nil)
+                            .disabled(model.busy || model.settingUp || desktop.busy || desktop.confirmation != nil)
                     }
                     if !connected {
                         Text("The service is running, but AgentPane hasn’t loaded this workspace. Check the connection or open Recovery steps.")
@@ -700,7 +789,9 @@ struct WorkspaceView: View {
                     }
                     Button("Diagnostics") { desktop.navigate(.diagnostics) }.disabled(!connected)
                     Spacer()
-                    if model.canStop { Button(model.stopTitle) { send(.stop) }.disabled(model.busy) }
+                    if model.canStop {
+                        Button(model.stopTitle) { send(.stop) }.disabled(model.busy || desktop.busy || desktop.confirmation != nil)
+                    }
                 }
                 Button("Show diagnostics folder") { send(.diagnostics) }.disabled(model.path.isEmpty)
             }.padding(26).frame(maxWidth: 760)

@@ -54,6 +54,26 @@ Use the [PRD regression cases](../PRD.md#hands-on-regression-checklist) for
 expected results. Keep existing navigation available until its replacements
 cover the same actions in the installed app.
 
+### Desktop background checks
+
+- [ ] **Measure process starts.** Use one desktop and an isolated instance on
+  the same Mac for each build. Compare service only, deliberately stopped with
+  the app open, online idle and active work. Start with 30–60 minutes per case.
+  Separate builds and hook bursts. Attribute helper and inspection starts to
+  their parent and operation. Record verification time and bytes read, CPU,
+  wakeups, memory, descriptors, sockets and available port counts. Investigate
+  persistent growth or another restart before proceeding.
+- [ ] **Reconnect.** Drop an idle connection, then add a request on the same
+  service. Check for one alert. Repeat across a new boot, wake, missed
+  snapshots and delayed Slack delivery. Verify prompt clicks, login changes,
+  interrupted setup and independent shutdown confirmation. No pending action
+  should run again.
+- [ ] **Unattended work.** After focused checks pass, repeat approved 8–12 hour
+  runs on the exact installed build with idle and active periods. Compare
+  alerts, delays, unrelated progress and **While away** to actual outcomes.
+  Record observed hours, build and workload. These checks cannot identify the
+  cause of a kernel panic.
+
 ### Queue, actions and sessions
 
 - [ ] **Shell.** Add, relink, archive and switch projects. Test Help, Back,

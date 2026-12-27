@@ -3078,16 +3078,33 @@ mod tests {
             let accepted = async {
                 let stream = accept_control_stream(&listener).await?;
                 let (shutdown, _) = watch::channel(false);
-                let instance = serde_json::json!({"instance_id":"test"});
+                let instance = serde_json::json!({
+                    "instance_id": uuid::Uuid::new_v4().to_string(),
+                    "boot_id": app.service_boot_id(),
+                    "data_dir": app.paths.root,
+                });
                 handle(stream, app.clone(), shutdown, instance).await
             };
             let client = async {
                 let mut client =
                     ControlConnection::connect_for_kind(&app.paths.control_socket, kind).await?;
                 let expected = if kind == ClientKind::HumanCli {
-                    let workspace = client.request(&ControlRequest::DesktopWorkspace).await?;
-                    assert_eq!(workspace.result["instance_key"], app.paths.root_key());
-                    assert_eq!(workspace.result["sessions"][0]["id"], binding.session_id);
+                    for _ in 0..2 {
+                        let status = client.request(&ControlRequest::Status).await?.result;
+                        let instance = &status["instance"];
+                        assert_eq!(instance["instance_id"], client.instance_id());
+                        assert_eq!(instance["boot_id"], app.service_boot_id());
+                        assert_eq!(instance["data_dir"], serde_json::json!(app.paths.root));
+                        assert_eq!(status["coordinator"]["draining"], false);
+                        let attention = client.request(&ControlRequest::AttentionSnapshot).await?;
+                        let workspace = client.request(&ControlRequest::DesktopWorkspace).await?;
+                        for reply in [&attention.result, &workspace.result] {
+                            assert_eq!(reply["instance_key"], app.paths.root_key());
+                            assert_eq!(reply["incarnation"], instance["boot_id"]);
+                        }
+                        assert!(attention.result["entries"].is_array());
+                        assert_eq!(workspace.result["sessions"][0]["id"], binding.session_id);
+                    }
                     client
                         .request(&ControlRequest::Attach {
                             session_id: binding.session_id.clone(),

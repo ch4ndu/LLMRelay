@@ -254,18 +254,31 @@ for the display and pagination limits.
 
 ## Native companion authority
 
-The macOS app invokes its bundled CLI with fixed arguments and
-an explicit canonical instance directory. Workspace reads, desktop attention
+For background reads, the Mac app checks the selected directory, its
+instance key, the private Unix socket and the same-user peer. A dedicated
+connection negotiates generation 6 as a human client. The initial handshake
+does not establish the boot. Status must identify the canonical folder, a
+valid boot ID and the drain state. Attention and workspace snapshots must
+match the selected key and boot. The app rechecks the selection on each
+poll and discards stale replies. Only these three reads can use this path.
+
+Workspace snapshots, desktop attention
 and cmux pairing require the `native_companion_v1` control capability and a
 same-user human peer whose retained macOS audit-token generation is revalidated
 at dispatch. Managed agent processes and their descendants cannot use that
 bridge. Pairing captures a separate exact cmux process generation; it does not
 weaken foreground ancestry checks or grant access through cmux's endpoint policy.
 
-After resolving the selected directory, the app passes its expected instance
-key with each bundled command. The CLI compares that key with the resolved
-path before dispatch, so a path redirected to a different instance between
-commands cannot silently switch the target.
+The Mac still invokes its bundled CLI with fixed arguments for installation
+checks, service actions and recovery. The CLI compares the expected key to
+the resolved directory before dispatch. File metadata can request a fresh
+check. It cannot authorize a change. Before Start, the Mac supplies the
+reviewed service generation, executable digest, login preference and
+whether the workspace already has data. Rust checks them under the
+lifecycle lock before recording launch intent. For the usual folder, the
+app verifies the selection before showing a stop preview and again before
+sending the stop request. A changed selection cannot redirect a stop to a
+different folder.
 
 The service rejects workspace reads from attachment clients and from human
 connections already attached to a terminal. It checks the human peer again
