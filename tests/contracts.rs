@@ -25659,6 +25659,60 @@ fn t05_unknown_claim_cannot_be_replaced_or_cleared_by_human_text() {
         workflow::state(&restore.store).unwrap().instance_settings["auto_resume_eligible"],
         false
     );
+    let restore_paths = instance_paths(&restore);
+    let restore_app = Application::new(
+        restore_paths.clone(),
+        restore.store.clone(),
+        std::env::current_exe().unwrap(),
+    )
+    .unwrap();
+    restore.execute("UPDATE instance_settings SET auto_resume_eligible=1", []);
+    let mut interrupted: serde_json::Value = serde_json::from_str(&restore.scalar::<String>(
+        "SELECT result_json FROM restart_candidates WHERE session_id='restore-session'",
+    ))
+    .unwrap();
+    interrupted["agentpane_restart_v1"]["admission"] = serde_json::json!({
+        "id":"restore-admission","attempt_id":"a","role_generation_id":"restore-generation",
+        "expected_task_version":1,"prior_candidate_state":"parked","prior_transcript_epoch":"e",
+        "expected_resume_ordinal":1,"requested_by":"auto"
+    });
+    for (version, state, status, attention) in [
+        (1, "failed", "needs_input", "resume_failed"),
+        (2, "blocked", "restart_parked", "restart_parked"),
+    ] {
+        restore.execute("UPDATE attempts SET status='running' WHERE id='a'", []);
+        restore.execute(
+            "UPDATE tasks SET attention='none',version=?1 WHERE id='t'",
+            params![version],
+        );
+        restore.execute(
+            "UPDATE restart_candidates SET state='admitting',requested_by='auto',result_json=?1
+             WHERE session_id='restore-session'",
+            params![interrupted.to_string()],
+        );
+        let reconciled = recovery::reconcile_prior_boot(&restore.store).unwrap();
+        assert_eq!(reconciled[0]["state"], state);
+        assert_eq!(reconciled[0]["delivery"], "proven_nondelivery_or_preflight");
+        let reason = restore.scalar::<String>(
+            "SELECT reason FROM restart_candidates WHERE session_id='restore-session'",
+        );
+        assert_eq!(
+            recovery::prepare_restart_candidates(&restore.store).unwrap()[0]["state"],
+            state
+        );
+        assert_ne!(
+            restore_app.coordinator_tick().unwrap()["action"],
+            "auto_resume"
+        );
+        restore.assert_scalar::<String>(
+            "SELECT r.state||':'||a.status||':'||t.attention||':'||r.reason
+             FROM restart_candidates r JOIN attempts a ON a.id=r.attempt_id
+             JOIN tasks t ON t.id=r.task_id JOIN sessions s ON s.id=r.session_id
+             WHERE r.session_id='restore-session' AND s.desired_running=1 AND s.resume_count=0",
+            format!("{state}:{status}:{attention}:{reason}"),
+        );
+    }
+    restore.execute("UPDATE instance_settings SET auto_resume_eligible=0", []);
     restore.execute(
         "UPDATE restart_candidates SET state='queued_capacity',reason='fixture capacity',requested_by='human',result_json=?1
          WHERE session_id='restore-session'",
@@ -25683,13 +25737,6 @@ fn t05_unknown_claim_cannot_be_replaced_or_cleared_by_human_text() {
         "UPDATE role_generations SET status='replaced' WHERE id='restore-generation'",
         [],
     );
-    let restore_paths = instance_paths(&restore);
-    let restore_app = Application::new(
-        restore_paths.clone(),
-        restore.store.clone(),
-        std::env::current_exe().unwrap(),
-    )
-    .unwrap();
     assert_eq!(restore_app.coordinator_tick().unwrap()["action"], "idle");
     let rejected = restore_app
         .resume_restart_sessions("stale-restart-admission", Some(&["restore-session".into()]))
@@ -32045,6 +32092,8 @@ fn t07_input_lease_excludes_guidance_and_rejects_stale_authority() {
         .store
         .verify_input_lease("s", &lease, &live_process, "g")
         .is_err());
+    assert!(fixture.store.release_input_lease("s", &lease).is_err());
+    assert!(fixture.store.release_input_lease("absent", &lease).is_err());
     fixture
         .store
         .verify_input_lease("s", "taken-over", &live_process, "g")
@@ -32057,6 +32106,13 @@ fn t07_input_lease_excludes_guidance_and_rejects_stale_authority() {
         .store
         .release_input_lease("s", "taken-over")
         .unwrap();
+    let timestamps = "SELECT revoked_at||'|'||updated_at FROM input_leases WHERE session_id='s'";
+    let released = fixture.scalar::<String>(timestamps);
+    fixture
+        .store
+        .release_input_lease("s", "taken-over")
+        .unwrap();
+    fixture.assert_scalar(timestamps, released);
     assert!(fixture
         .store
         .verify_input_lease("s", "taken-over", &live_process, "g")
@@ -72168,6 +72224,10 @@ fn exercise_ended_cleanup(contend: bool) -> anyhow::Result<()> {
     assert_eq!(app.coordinator_tick()?["action"], "task.ended");
     let ended = task_end_record(&fixture, &task);
     let version = ended.version;
+    let registration_extra = admin.join("glab-cli");
+    if !contend {
+        fs::create_dir(&registration_extra)?;
+    }
     let first = review(version)?;
     assert_eq!(first["actions"], serde_json::json!(["delete"]), "{first}");
     assert!(first["workspaces"][0]["unexpected"]
@@ -72182,14 +72242,29 @@ fn exercise_ended_cleanup(contend: bool) -> anyhow::Result<()> {
         action: "delete".into(),
         review_key: view["review_key"].as_str().unwrap().into(),
     };
-    fs::write(&extra, "changed example")?;
+    let child = registration_extra.join("unexpected");
+    let changed = if contend {
+        &extra
+    } else {
+        assert!(first["workspaces"][0]["unexpected"]
+            .as_array()
+            .unwrap()
+            .contains(&serde_json::json!("Git registration: glab-cli/")));
+        &child
+    };
+    fs::write(changed, "changed example")?;
     let stale = command("stale-copy", &first);
     assert_eq!(app.execute_human_command(&stale)?.state, "cleanup_held");
     fixture.assert_scalar::<i64>(
         "SELECT count(*) FROM workspace_cleanup WHERE intent IS NOT NULL",
         0,
     );
-    assert_eq!(fs::read_to_string(&extra)?, "changed example");
+    assert_eq!(fs::read_to_string(changed)?, "changed example");
+    if !contend {
+        assert!(review(version)?["review_key"].is_null());
+        fs::rename(&registration_extra, fixture.root.join("saved-extra"))?;
+        fs::create_dir(&registration_extra)?;
+    }
     let open = fs::File::open(&extra)?;
     assert!(review(version)?["review_key"].is_null());
     drop(open);
@@ -72259,6 +72334,10 @@ fn exercise_ended_cleanup(contend: bool) -> anyhow::Result<()> {
         return Ok(());
     }
     drop(app);
+    assert_eq!(
+        fs::read_to_string(fixture.root.join("saved-extra/unexpected"))?,
+        "changed example"
+    );
     let offline = fixture.root.join("offline-project");
     fs::rename(&repository, &offline)?;
     let reopened = single_agent_application(&fixture);

@@ -856,6 +856,15 @@ fn inspect_copy(
                 .strip_prefix(&owner.admin)?
                 .to_str()
                 .context(HOLD)?;
+            if name == "glab-cli" && entry.directory {
+                ensure!(
+                    item.mode & 0o7000 == 0 && fs::read_dir(&entry.path)?.next().is_none(),
+                    "Unexpected Git registration content. Keep this task copy."
+                );
+                // Even a matching baseline must not authorize automatic removal.
+                unexpected.push("Git registration: glab-cli/".to_owned());
+                continue;
+            }
             let (dir, leaf) = name.split_once('/').unwrap_or((name, ""));
             let round = dir
                 .strip_prefix("agentpane-review-")

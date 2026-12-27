@@ -10,7 +10,7 @@ pub(crate) struct Inspected {
     owner: Option<branch::Owner>,
 }
 
-fn binding(db: &Connection, attempt: &str) -> Result<String> {
+fn task_facts(db: &Connection, attempt: &str) -> Result<String> {
     let facts: String = db.query_row(
         "SELECT json_array(a.task_id,a.status,a.phase,a.base_revision,a.parent_attempt_id,
             a.configuration_revision,a.configuration_hash,a.plan_hash,a.candidate_hash,
@@ -37,6 +37,11 @@ fn binding(db: &Connection, attempt: &str) -> Result<String> {
         [attempt],
         |r| r.get(0),
     )?;
+    Ok(facts)
+}
+
+fn binding(db: &Connection, attempt: &str) -> Result<String> {
+    let facts = task_facts(db, attempt)?;
     crate::store::json_hash(&(facts, reservation::setup_binding(db, attempt)?))
 }
 
@@ -51,16 +56,63 @@ impl Inspected {
 
     pub(crate) fn recheck(&self, tx: &Transaction<'_>) -> Result<()> {
         ensure!(
-            self.binding == binding(tx, &self.attempt)?,
+            self.still_current(tx)?,
             "The task or its workspace changed during verification. Refresh the task."
         );
-        branch::recheck_active(tx, &self.attempt, self.owner.as_ref())
+        Ok(())
+    }
+
+    fn still_current(&self, tx: &Transaction<'_>) -> Result<bool> {
+        if self.binding != binding(tx, &self.attempt)? {
+            return Ok(false);
+        }
+        branch::recheck_active(tx, &self.attempt, self.owner.as_ref())?;
+        Ok(true)
     }
 
     pub(crate) fn write(self, db: &mut Connection) -> Result<Transaction<'_>> {
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         self.recheck(&tx)?;
         Ok(tx)
+    }
+}
+
+pub(crate) enum KeyboardWorkspace {
+    Managed(Box<Inspected>),
+    Unmanaged { attempt: String, facts: String },
+}
+
+impl KeyboardWorkspace {
+    pub(crate) fn read(tx: &Transaction<'_>, attempt: String) -> Result<Self> {
+        if branch::managed(tx, &attempt)? {
+            let inspected = Inspected::read(tx, &attempt)?;
+            ensure!(
+                inspected.owner.is_some(),
+                "The task branch is no longer active."
+            );
+            Ok(Self::Managed(Box::new(inspected)))
+        } else {
+            // Original folders have no isolated-worktree pin to validate.
+            let facts = task_facts(tx, &attempt)?;
+            Ok(Self::Unmanaged { attempt, facts })
+        }
+    }
+
+    pub(crate) fn recheck(self, tx: &Transaction<'_>) -> Result<()> {
+        ensure!(
+            self.still_current(tx)?,
+            "The task or its workspace changed during verification. Refresh the task."
+        );
+        Ok(())
+    }
+
+    pub(crate) fn still_current(self, tx: &Transaction<'_>) -> Result<bool> {
+        match self {
+            Self::Managed(inspected) => inspected.still_current(tx),
+            Self::Unmanaged { attempt, facts } => {
+                Ok(!branch::managed(tx, &attempt)? && facts == task_facts(tx, &attempt)?)
+            }
+        }
     }
 }
 
@@ -90,10 +142,6 @@ fn session_binding(db: &Connection, session: &str) -> Result<Option<(String, Str
 }
 
 impl Session {
-    pub(crate) fn has_verified_owner(&self) -> bool {
-        self.inspected.owner.is_some()
-    }
-
     pub(crate) fn read(tx: &Transaction<'_>, session: &str) -> Result<Option<Self>> {
         let Some((attempt, key)) = session_binding(tx, session)? else {
             return Ok(None);

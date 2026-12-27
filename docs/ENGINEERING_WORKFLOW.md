@@ -20,6 +20,13 @@ plan and review. If a proposed change removes an existing choice, makes it
 unreachable or changes its default, surface that tradeoff for an explicit
 product decision. Keep an unmet requirement visible as a gap.
 
+For [Rust host changes](RUST_HOST.md), identify the user action and the
+failure that matters. For concurrent or persistent work, trace admission,
+when the action can take effect, cancellation, durable evidence and recovery.
+Verify the supported path and the relevant refusal or interruption. Confirm
+the selected tests exercise the changed path. Report compilation, behavior
+checks, fixture evidence, live observations and open acceptance gaps separately.
+
 For a provider or workflow change, compare the old and new supported
 combinations of agent, role, version and folder. Trace creation, editing,
 queueing, actual launch, interruption and recovery for the affected paths.

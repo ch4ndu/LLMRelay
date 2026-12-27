@@ -16,6 +16,9 @@ use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 
 mod failure_containment;
+mod stale_access;
+
+use stale_access::pause_one_stale_task;
 
 #[cfg(test)]
 use failure_containment::record_coordinator_failure;
@@ -1192,59 +1195,6 @@ fn evaluate_attempt(connection: &Connection, attempt: &Attempt) -> Result<Attemp
         }
     }
     Ok(decision)
-}
-
-fn pause_one_stale_task(store: &crate::store::Store) -> Result<Option<serde_json::Value>> {
-    let mut connection = store.admission_connection()?;
-    let tx = connection.transaction()?;
-    let active = {
-        let mut query = tx.prepare(
-            "SELECT g.id,a.id,t.id FROM task_access_grants g
-             JOIN attempts a ON a.id=g.attempt_id JOIN tasks t ON t.id=a.task_id
-             WHERE g.state='active' AND a.status='running'
-               AND t.attention NOT IN ('paused','pause_requested','needs_recovery','restart_parked','resume_failed')
-               AND NOT EXISTS(SELECT 1 FROM controls c WHERE c.attempt_id=a.id
-                 AND c.kind IN ('pause_now','cancel') AND c.state IN ('requested','draining'))"
-        )?;
-        let rows = query
-            .query_map([], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                ))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        rows
-    };
-    for (grant, attempt, task) in active {
-        match task_access::can_advance_in(&tx, &attempt) {
-            Ok(true) => continue,
-            Ok(false) => {}
-            // A promoted ref may still be waiting for its recorded head.
-            Err(_) if crate::delivery::round::unfinished(&tx, &attempt)? => continue,
-            Err(error) => return Err(error),
-        }
-        let op = uuid::Uuid::new_v4().to_string();
-        let now = Utc::now().to_rfc3339();
-        if !task_access::request_pause_in(&tx, &attempt, &op, &now)? {
-            continue;
-        }
-        tx.execute(
-            "UPDATE tasks SET version=version+1,updated_at=?1 WHERE id=?2",
-            params![now, task],
-        )?;
-        tx.execute(
-            "INSERT INTO audit_events(id,operation_id,actor_kind,event_code,entity_kind,entity_id,detail_json,created_at)
-             VALUES(?1,?2,'service','task_access.scope_changed','attempt',?3,?4,?5)",
-            params![uuid::Uuid::new_v4().to_string(),op,attempt,serde_json::json!({"grant_id":grant,"task_id":task}).to_string(),now],
-        )?;
-        tx.commit()?;
-        return Ok(Some(
-            serde_json::json!({"action":"task_access_pause_requested","attempt_id":attempt}),
-        ));
-    }
-    Ok(None)
 }
 
 fn evaluate_attempt_owner(connection: &Connection, attempt: &Attempt) -> Result<AttemptDecision> {

@@ -2546,10 +2546,217 @@ impl ProviderFailureHoldRelease {
 }
 
 /// A provider failure hold refuses automated guidance input; a person keeps keyboard control.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum InputLeasePurpose {
+#[derive(Clone, Copy)]
+pub(crate) enum InputLeasePurpose<'a> {
     HumanControl,
+    Persistent(CmuxControl<'a>),
     AutomatedGuidance,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct CmuxControl<'a> {
+    pub surface: &'a str,
+    pub boot: &'a str,
+    pub owner: &'a str,
+    pub binding: &'a AttachmentBinding,
+    pub revision: i64,
+    pub directive: &'a CmuxAttachmentControlDirective,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("The cmux keyboard request changed. Check the current terminal.")]
+pub(crate) struct CmuxControlChanged;
+
+fn cmux_lease_owner(db: &Connection, binding: &AttachmentBinding, owner: &str) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM input_leases WHERE session_id=?1
+           AND owner_kind='human' AND owner_id=?2 AND role_generation_id=?3
+           AND process_identity_json=?4)",
+        params![
+            binding.session_id,
+            owner,
+            binding.role_generation_id,
+            serde_json::to_string(&binding.process)?,
+        ],
+        |row| row.get(0),
+    )?)
+}
+
+fn active_keyboard_token(db: &Connection, session: &str, lease: &str) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM input_leases WHERE session_id=?1 AND lease_id_hash=?2
+           AND revoked_at IS NULL AND expires_at>?3)",
+        params![session, auth::hash_secret(lease), Utc::now().to_rfc3339()],
+        |row| row.get(0),
+    )?)
+}
+
+impl CmuxControl<'_> {
+    pub(crate) fn require_control(&self) -> Result<()> {
+        let d = self.directive;
+        if d.disposition != CmuxAttachmentControlDisposition::Apply
+            || d.desired_revision != d.applied_revision
+            || d.desired_input_state != "control"
+            || d.actual_input_state != "control"
+        {
+            return Err(CmuxControlChanged.into());
+        }
+        Ok(())
+    }
+
+    fn require_owner(&self, tx: &Transaction<'_>) -> Result<()> {
+        if !cmux_lease_owner(tx, self.binding, self.owner)? {
+            return Err(InputLeaseLost.into());
+        }
+        Ok(())
+    }
+
+    fn recheck_input(&self, tx: &Transaction<'_>, session: &str, epoch: &str) -> Result<()> {
+        self.require_control()?;
+        self.require_pending_state(tx)?;
+        if self.binding.session_id != session || self.binding.transcript_epoch != epoch {
+            return Err(CmuxControlChanged.into());
+        }
+        self.require_owner(tx)?;
+        require_input_epoch(tx, session, epoch)
+    }
+
+    // Linearize the control decision with its lease mutation. A Hold can
+    // preserve both revision numbers, so revisions alone are insufficient.
+    fn current(&self, tx: &Transaction<'_>) -> Result<CmuxSessionSurface> {
+        let surface = cmux_session_surface_for_connection(tx, self.surface)?;
+        let d = self.directive;
+        if !matches!(d.disposition, CmuxAttachmentControlDisposition::Apply)
+            || surface.service_boot_id != self.boot
+            || surface.binding != *self.binding
+            || surface.binding_revision != self.revision
+            || surface.surface_state != "open"
+            || surface.attachment_state != "live"
+            || surface.control_revision != d.desired_revision
+            || surface.desired_input_state != d.desired_input_state
+        {
+            return Err(CmuxControlChanged.into());
+        }
+        Ok(surface)
+    }
+
+    fn require_pending_state(&self, tx: &Transaction<'_>) -> Result<()> {
+        let surface = self.current(tx)?;
+        if surface.applied_revision != self.directive.applied_revision
+            || surface.actual_input_state != self.directive.actual_input_state
+        {
+            return Err(CmuxControlChanged.into());
+        }
+        Ok(())
+    }
+
+    fn apply(&self, tx: &Transaction<'_>, actual: &str, error: Option<&str>) -> Result<()> {
+        self.require_pending_state(tx)?;
+        let changed = tx.execute(
+            "UPDATE cmux_session_surfaces SET actual_input_state=?1,applied_revision=?2,
+                 last_error=?3,updated_at=?4
+             WHERE id=?5 AND control_revision=?2",
+            params![
+                actual,
+                self.directive.desired_revision,
+                error.map(bounded_cmux_error),
+                Utc::now().to_rfc3339(),
+                self.surface,
+            ],
+        )?;
+        if changed != 1 {
+            return Err(CmuxControlChanged.into());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn acknowledge(
+        &self,
+        store: &Store,
+        actual: &str,
+        error: Option<&str>,
+    ) -> Result<()> {
+        let mut db = store.lock()?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        self.apply(&tx, actual, error)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(crate) fn retire(&self, store: &Store) -> Result<()> {
+        let mut db = store.lock()?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        self.require_pending_state(&tx)?;
+        tx.execute(
+            "UPDATE cmux_session_surfaces SET surface_state='retired',attachment_state='ended',
+               desired_input_state='view_only',actual_input_state='view_only',updated_at=?1
+             WHERE id=?2",
+            params![Utc::now().to_rfc3339(), self.surface],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn verify_lease(&self, tx: &Transaction<'_>, lease: &str) -> Result<()> {
+        let b = self.binding;
+        self.require_owner(tx)?;
+        if !active_keyboard_token(tx, &b.session_id, lease)? {
+            return Err(InputLeaseLost.into());
+        }
+        require_input_epoch(tx, &b.session_id, &b.transcript_epoch)?;
+        verify_current_input_lease(
+            tx,
+            &b.session_id,
+            lease,
+            &serde_json::to_string(&b.process)?,
+            &b.role_generation_id,
+        )
+    }
+
+    pub(crate) fn retain(&self, store: &Store, lease: &str) -> Result<()> {
+        if self.directive.applied_revision == self.directive.desired_revision {
+            let mut db = store.lock()?;
+            let tx = db.transaction()?;
+            self.require_pending_state(&tx)?;
+            require_interactive_terminal(&tx, &self.binding.session_id)?;
+            return self.verify_lease(&tx, lease);
+        }
+        let mut db = store.admission_connection()?;
+        let tx = input_lease_transaction(&mut db, &self.binding.session_id)?;
+        self.verify_lease(&tx, lease)?;
+        self.apply(&tx, "control", None)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(crate) fn record_failed_handback(
+        &self,
+        store: &Store,
+        lease: Option<&str>,
+    ) -> Result<bool> {
+        let mut db = store.lock()?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(lease) = lease {
+            if active_keyboard_token(&tx, &self.binding.session_id, lease)? {
+                return Ok(false);
+            }
+        }
+        // A helper or PTY error can occur after the release committed.
+        let surface = self.current(&tx)?;
+        let reason = "Keyboard handback could not be confirmed. Check Watch.";
+        if surface.applied_revision == self.directive.desired_revision
+            && surface.actual_input_state == "view_only"
+        {
+            tx.execute(
+                "UPDATE cmux_session_surfaces SET last_error=?1,updated_at=?2 WHERE id=?3",
+                params![reason, Utc::now().to_rfc3339(), self.surface],
+            )?;
+        } else {
+            self.apply(&tx, "view_only", Some(reason))?;
+        }
+        tx.commit()?;
+        Ok(true)
+    }
 }
 
 const REPORT_REMINDER_ACTOR: &str = "service:role_report_reminders";
@@ -2707,13 +2914,37 @@ pub(crate) fn require_current_report_reminder(
     connection: &Connection,
     guidance_id: &str,
 ) -> Result<bool> {
+    Ok(check_report_reminder(
+        connection,
+        guidance_id,
+        crate::workflow::ReminderReadiness::Full,
+    )?
+    .is_some())
+}
+
+// The final input check inspects the workspace under the session I/O boundary.
+pub(crate) fn preflight_report_reminder(connection: &Connection, guidance_id: &str) -> Result<()> {
+    check_report_reminder(
+        connection,
+        guidance_id,
+        crate::workflow::ReminderReadiness::StateOnly,
+    )?;
+    Ok(())
+}
+
+fn check_report_reminder(
+    connection: &Connection,
+    guidance_id: &str,
+    readiness: crate::workflow::ReminderReadiness,
+) -> Result<Option<ReportReminderReservation>> {
     let Some(reservation) = report_reminder_for_guidance(connection, guidance_id)? else {
-        return Ok(false);
+        return Ok(None);
     };
-    let current = crate::workflow::report_reminder_binding(
+    let current = crate::workflow::report_reminder_binding_with(
         connection,
         &reservation.binding.session_id,
         Some(guidance_id),
+        readiness,
     )?;
     let intact: bool = connection.query_row(
         "SELECT body=?2 AND attempt_id=?3 AND role_generation_id=?4
@@ -2748,7 +2979,57 @@ pub(crate) fn require_current_report_reminder(
             "The reminder was cancelled because its settings, report, turn or input authority changed.".into(),
         ).into());
     }
-    Ok(true)
+    Ok(Some(reservation))
+}
+
+struct InspectedReminder {
+    reservation: ReportReminderReservation,
+    input: InspectedInput,
+}
+
+impl InspectedReminder {
+    fn read(db: &mut Connection, guidance: &str, session: &str) -> Result<Option<Self>> {
+        let tx = db.transaction()?;
+        let reservation =
+            check_report_reminder(&tx, guidance, crate::workflow::ReminderReadiness::StateOnly)?;
+        let Some(reservation) = reservation else {
+            return Ok(None);
+        };
+        if reservation.binding.session_id != session {
+            return Err(ReportReminderRefused("The reminder session changed.".into()).into());
+        }
+        let input = Self::inspect(&tx, &reservation.binding)?
+            .context("The terminal is no longer current. Check Watch before trying again.")?;
+        tx.commit()?;
+        Ok(Some(Self { reservation, input }))
+    }
+
+    fn inspect(
+        tx: &Transaction<'_>,
+        binding: &crate::workflow::ReportReminderBinding,
+    ) -> Result<Option<InspectedInput>> {
+        let Some((attempt, identity)) = InspectedInput::current_identity(tx, &binding.session_id)?
+        else {
+            return Ok(None);
+        };
+        anyhow::ensure!(attempt == binding.attempt_id, "Reminder attempt changed");
+        let input = InspectedInput::inspect(tx, attempt, identity)?;
+        crate::trip::verify_policy_files(tx, &binding.attempt_id)?;
+        Ok(Some(input))
+    }
+
+    fn recheck(self, tx: &Transaction<'_>) -> Result<()> {
+        let expected = &self.reservation;
+        let current = check_report_reminder(
+            tx,
+            &expected.guidance_id,
+            crate::workflow::ReminderReadiness::StateOnly,
+        )?;
+        if current.as_ref() != Some(expected) {
+            return Err(ReportReminderRefused("The reminder reservation changed.".into()).into());
+        }
+        self.input.recheck(tx, &expected.binding.session_id)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -5905,10 +6186,16 @@ impl Store {
         let submitted_digest = json_hash(&submitted_text)?;
         let lease_hash = lease.map(auth::hash_secret);
         let mut connection = self.admission_connection()?;
+        let inspected = InspectedReminder::read(&mut connection, guidance_id, session_id)?;
         let transaction =
             connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let now = Utc::now().to_rfc3339();
-        let report_reminder = require_current_report_reminder(&transaction, guidance_id)?;
+        let report_reminder = inspected.is_some();
+        if let Some(reminder) = inspected {
+            reminder.recheck(&transaction)?;
+        } else if is_report_reminder(&transaction, guidance_id)? {
+            return Err(ReportReminderRefused("The guidance reservation changed.".into()).into());
+        }
         require_no_session_provider_failure_hold(&transaction, session_id)?;
         require_session_failure_stop_released(&transaction, session_id)?;
         let reserved = transaction.execute(
@@ -6016,19 +6303,28 @@ impl Store {
     ) -> Result<Option<serde_json::Value>> {
         let mut connection = self.admission_connection()?;
         let transaction = connection.transaction()?;
-        let version: i64 = transaction.query_row("PRAGMA data_version", [], |row| row.get(0))?;
-        if binding.role == RoleKind::FinalReviewer
-            || crate::workflow::report_reminder_binding(&transaction, &binding.session_id, None)?
-                .as_ref()
-                != Some(binding)
-        {
+        let current = |db: &Connection| -> Result<bool> {
+            Ok(crate::workflow::report_reminder_binding_with(
+                db,
+                &binding.session_id,
+                None,
+                crate::workflow::ReminderReadiness::StateOnly,
+            )?
+            .as_ref()
+                == Some(binding))
+        };
+        if binding.role == RoleKind::FinalReviewer || !current(&transaction)? {
             return Ok(None);
         }
-        // Readiness can inspect Git. Take the writer only after that check, and
-        // defer this turn if another connection changed the validated snapshot.
+        let Some(inspected) = InspectedReminder::inspect(&transaction, binding)? else {
+            return Ok(None);
+        };
         transaction.commit()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if transaction.query_row("PRAGMA data_version", [], |row| row.get::<_, i64>(0))? != version
+        if !current(&transaction)?
+            || !InspectedInput::current_identity(&transaction, &binding.session_id)?
+                .is_some_and(|(_, identity)| identity == inspected.identity)
+            || !inspected.workspace.still_current(&transaction)?
         {
             return Ok(None);
         }
@@ -6108,7 +6404,17 @@ impl Store {
         if !queued {
             return Ok(None);
         }
-        let refusal = match require_current_report_reminder(&transaction, guidance_id) {
+        match require_current_report_reminder(&transaction, guidance_id) {
+            Ok(_) => return Ok(None),
+            Err(error) if error.is::<ReportReminderRefused>() => {}
+            Err(error) => return Err(error),
+        }
+        #[cfg(test)]
+        after_input_inspection();
+        transaction.commit()?;
+        // Only a fresh refusal can cancel a queued message. Delivery owns all later states.
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let refusal = match preflight_report_reminder(&transaction, guidance_id) {
             Ok(_) => return Ok(None),
             Err(error) if error.is::<ReportReminderRefused>() => error.to_string(),
             Err(error) => return Err(error),
@@ -11294,7 +11600,8 @@ impl Store {
         actual_input_state: &str,
         error: Option<&str>,
     ) -> Result<bool> {
-        self.update_cmux_attachment_control(
+        Self::update_cmux_attachment_control(
+            &*self.lock()?,
             surface_route_id,
             service_boot_id,
             binding,
@@ -11320,7 +11627,8 @@ impl Store {
         actual_input_state: &str,
         error: Option<&str>,
     ) -> Result<bool> {
-        self.update_cmux_attachment_control(
+        Self::update_cmux_attachment_control(
+            &*self.lock()?,
             surface_route_id,
             service_boot_id,
             binding,
@@ -11333,7 +11641,7 @@ impl Store {
     }
 
     fn update_cmux_attachment_control(
-        &self,
+        connection: &Connection,
         surface_route_id: &str,
         service_boot_id: &str,
         binding: &AttachmentBinding,
@@ -11355,7 +11663,6 @@ impl Store {
             bail!("invalid cmux actual input state")
         }
         let process_json = serde_json::to_string(&binding.process)?;
-        let connection = self.lock()?;
         let changed = connection.execute(
             "UPDATE cmux_session_surfaces
                 SET actual_input_state=?1,applied_revision=?2,
@@ -11367,7 +11674,9 @@ impl Store {
               WHERE id=?6 AND service_boot_id=?7 AND session_id=?8
                 AND role_generation_id=?9 AND transcript_epoch=?10 AND process_identity_json=?11
                 AND binding_revision=?12 AND control_revision=?2
-                AND attachment_state='live'",
+                AND attachment_state='live'
+                AND ((?3=0 AND surface_state='open') OR
+                     (?3!=0 AND surface_state IN ('open','unknown') AND applied_revision=?2))",
             params![
                 actual_input_state,
                 desired_revision,
@@ -14834,7 +15143,7 @@ impl Store {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn acquire_input_lease_for(
         &self,
-        purpose: InputLeasePurpose,
+        purpose: InputLeasePurpose<'_>,
         session_id: &str,
         lease_secret: &str,
         owner_id: &str,
@@ -14845,16 +15154,21 @@ impl Store {
         let mut connection = self.admission_connection()?;
         let transaction = input_lease_transaction(&mut connection, session_id)?;
         let now = Utc::now().to_rfc3339();
-        refuse_validation_session_in(&transaction, session_id, "keyboard input")?;
-        let status: String = transaction.query_row(
-            "SELECT status FROM sessions WHERE id = ?1",
-            params![session_id],
-            |row| row.get(0),
-        )?;
-        if status != "running" {
-            bail!("input lease requires a running session")
+        require_input_process(&transaction, session_id, process_json, role_generation_id)?;
+        if let InputLeasePurpose::Persistent(control) = purpose {
+            let d = control.directive;
+            if d.desired_input_state != "control"
+                || d.applied_revision >= d.desired_revision
+                || control.binding.session_id != session_id
+                || control.binding.role_generation_id != role_generation_id
+                || serde_json::to_string(&control.binding.process)? != process_json
+            {
+                return Err(CmuxControlChanged.into());
+            }
+            require_input_epoch(&transaction, session_id, &control.binding.transcript_epoch)?;
+            control.apply(&transaction, "control", None)?;
         }
-        if purpose == InputLeasePurpose::AutomatedGuidance {
+        if matches!(purpose, InputLeasePurpose::AutomatedGuidance) {
             let bridge: bool = transaction.query_row(
                 "SELECT json_extract(launch_config_json, '$.argv[0]') IS ?2 FROM sessions WHERE id=?1",
                 params![session_id, crate::providers::CODEX_TRIP_BRIDGE],
@@ -14886,7 +15200,7 @@ impl Store {
                expires_at=excluded.expires_at, revoked_at=NULL, updated_at=excluded.updated_at",
             params![session_id, auth::hash_secret(lease_secret), owner_id, role_generation_id, process_json, expires_at, now],
         )?;
-        if purpose == InputLeasePurpose::HumanControl {
+        if !matches!(purpose, InputLeasePurpose::AutomatedGuidance) {
             // A keyboard lease can consume the bridge's only wake. Settle an
             // unclaimed answer atomically with the lease, even if nobody types.
             // require_terminal_input already fences an outstanding claim.
@@ -14914,8 +15228,31 @@ impl Store {
         role_generation_id: &str,
         expires_at: &str,
     ) -> Result<()> {
+        self.renew_bound_input_lease(
+            session_id,
+            lease_secret,
+            process_json,
+            role_generation_id,
+            expires_at,
+            None,
+        )
+    }
+
+    pub(crate) fn renew_bound_input_lease(
+        &self,
+        session_id: &str,
+        lease_secret: &str,
+        process_json: &str,
+        role_generation_id: &str,
+        expires_at: &str,
+        control: Option<CmuxControl<'_>>,
+    ) -> Result<()> {
         let mut connection = self.admission_connection()?;
         let transaction = input_lease_transaction(&mut connection, session_id)?;
+        if let Some(control) = control {
+            control.recheck_input(&transaction, session_id, &control.binding.transcript_epoch)?;
+        }
+        require_input_process(&transaction, session_id, process_json, role_generation_id)?;
         let now = Utc::now().to_rfc3339();
         let row: Option<(String, String, String, String, Option<String>, String)> = transaction
             .query_row(
@@ -15000,16 +15337,7 @@ impl Store {
         else {
             bail!("input takeover requires an existing lease")
         };
-        let session_current: bool = transaction.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sessions s JOIN role_generations rg ON rg.id=s.role_generation_id
-               WHERE s.id=?1 AND s.status='running' AND rg.status='running'
-                 AND s.role_generation_id=?2 AND s.process_identity_json=?3)",
-            params![session_id, role_generation_id, process_json],
-            |row| row.get(0),
-        )?;
-        if !session_current {
-            bail!("input takeover does not match the live generation/process")
-        }
+        require_input_process(&transaction, session_id, process_json, role_generation_id)?;
         if prior_revoked.is_some()
             || prior_expiry <= now
             || prior_generation != role_generation_id
@@ -15074,34 +15402,70 @@ impl Store {
         process_json: &str,
         role_generation_id: &str,
     ) -> Result<()> {
-        let reader = self.independent_reader()?;
-        let mut connection = reader.lock()?;
-        if let Some(inspected) = InspectedInput::read(&mut connection, session_id)? {
-            let fresh = connection.transaction()?;
-            inspected.recheck(&fresh, session_id)?;
-            return verify_current_input_lease(
-                &fresh,
-                session_id,
-                lease_secret,
-                process_json,
-                role_generation_id,
-            );
-        }
-        let version =
-            || connection.query_row("PRAGMA data_version", [], |row| row.get::<_, i64>(0));
-        let before = version()?;
-        verify_input_lease_in(
-            &connection,
+        self.verify_input_lease_at(
             session_id,
             lease_secret,
             process_json,
             role_generation_id,
-        )?;
-        anyhow::ensure!(
-            before == version()?,
-            "State changed while verifying input authority."
-        );
-        Ok(())
+            None,
+            None,
+        )
+    }
+
+    pub(crate) fn verify_attachment_input(
+        &self,
+        binding: &AttachmentBinding,
+        lease: &str,
+    ) -> Result<()> {
+        self.verify_bound_input(binding, lease, None)
+    }
+
+    pub(crate) fn verify_bound_input(
+        &self,
+        binding: &AttachmentBinding,
+        lease: &str,
+        control: Option<CmuxControl<'_>>,
+    ) -> Result<()> {
+        self.verify_input_lease_at(
+            &binding.session_id,
+            lease,
+            &serde_json::to_string(&binding.process)?,
+            &binding.role_generation_id,
+            Some(&binding.transcript_epoch),
+            control,
+        )
+    }
+
+    fn verify_input_lease_at(
+        &self,
+        session_id: &str,
+        lease_secret: &str,
+        process_json: &str,
+        role_generation_id: &str,
+        epoch: Option<&str>,
+        control: Option<CmuxControl<'_>>,
+    ) -> Result<()> {
+        let reader = self.independent_reader()?;
+        let mut connection = reader.lock()?;
+        let inspected = InspectedInput::read(&mut connection, session_id)?;
+        let fresh = connection.transaction()?;
+        inspected.recheck(&fresh, session_id)?;
+        if let Some(control) = control {
+            control.recheck_input(
+                &fresh,
+                session_id,
+                epoch.context("Missing attachment epoch")?,
+            )?;
+        } else if let Some(epoch) = epoch {
+            require_input_epoch(&fresh, session_id, epoch)?;
+        }
+        verify_current_input_lease(
+            &fresh,
+            session_id,
+            lease_secret,
+            process_json,
+            role_generation_id,
+        )
     }
 
     pub(crate) fn write_keyboard_submission(
@@ -15110,10 +15474,25 @@ impl Store {
         lease_secret: &str,
         write: impl FnOnce() -> Result<()>,
     ) -> Result<()> {
+        self.write_bound_submission(binding, lease_secret, None, write)
+    }
+
+    pub(crate) fn write_bound_submission(
+        &self,
+        binding: &AttachmentBinding,
+        lease_secret: &str,
+        control: Option<CmuxControl<'_>>,
+        write: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
         let process_json = serde_json::to_string(&binding.process)?;
         let operation = uuid::Uuid::new_v4().to_string();
         let mut connection = self.admission_connection()?;
         let tx = input_lease_transaction(&mut connection, &binding.session_id)?;
+        if let Some(control) = control {
+            control.recheck_input(&tx, &binding.session_id, &binding.transcript_epoch)?;
+        } else {
+            require_input_epoch(&tx, &binding.session_id, &binding.transcript_epoch)?;
+        }
         verify_current_input_lease(
             &tx,
             &binding.session_id,
@@ -15207,16 +15586,114 @@ impl Store {
 
     pub fn release_input_lease(&self, session_id: &str, lease_secret: &str) -> Result<()> {
         let connection = self.lock()?;
-        let hash: String = connection.query_row(
-            "SELECT lease_id_hash FROM input_leases WHERE session_id = ?1",
-            params![session_id],
-            |row| row.get(0),
+        Self::release_input_lease_in(&connection, session_id, lease_secret)
+    }
+
+    // A pending browser decision owns the live lease until the next sync.
+    pub(crate) fn release_rejected_cmux_input(
+        &self,
+        binding: &AttachmentBinding,
+        owner: &str,
+        lease: &str,
+        surface: &str,
+        boot: &str,
+        revision: i64,
+        reason: &str,
+    ) -> Result<bool> {
+        let mut db = self.lock()?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let current = cmux_session_surface_for_connection(&tx, surface)?;
+        if current.binding != *binding
+            || current.service_boot_id != boot
+            || current.binding_revision != revision
+        {
+            return Err(CmuxControlChanged.into());
+        }
+        if !cmux_lease_owner(&tx, binding, owner)? {
+            return Ok(true);
+        }
+        if current.surface_state == "open"
+            && current.attachment_state == "live"
+            && current.applied_revision < current.control_revision
+            && current.actual_input_state == "control"
+            && active_keyboard_token(&tx, &binding.session_id, lease)?
+        {
+            return Ok(false);
+        }
+        match Self::release_input_lease_in(&tx, &binding.session_id, lease) {
+            Ok(()) => (),
+            Err(error) if error.is::<InputLeaseLost>() => return Ok(true),
+            Err(error) => return Err(error),
+        }
+        Self::update_cmux_attachment_control(
+            &tx,
+            surface,
+            boot,
+            binding,
+            revision,
+            current.applied_revision,
+            "view_only",
+            Some(reason),
+            true,
         )?;
-        auth::verify_secret(lease_secret, &hash)?;
-        connection.execute(
-            "UPDATE input_leases SET revoked_at = ?1, updated_at = ?1 WHERE session_id = ?2",
-            params![Utc::now().to_rfc3339(), session_id],
+        tx.commit()?;
+        Ok(true)
+    }
+
+    pub(crate) fn return_helper_input(
+        &self,
+        binding: &AttachmentBinding,
+        lease: &str,
+        control: Option<CmuxControl<'_>>,
+    ) -> Result<()> {
+        let mut connection = self.admission_connection()?;
+        let tx = input_lease_transaction(&mut connection, &binding.session_id)?;
+        require_input_epoch(&tx, &binding.session_id, &binding.transcript_epoch)?;
+        verify_current_input_lease(
+            &tx,
+            &binding.session_id,
+            lease,
+            &serde_json::to_string(&binding.process)?,
+            &binding.role_generation_id,
         )?;
+        if let Some(control) = control {
+            let d = control.directive;
+            let pending =
+                d.desired_input_state == "view_only" && d.desired_revision > d.applied_revision;
+            let detach =
+                d.desired_input_state == "control" && d.desired_revision == d.applied_revision;
+            if control.binding != binding
+                || d.actual_input_state != "control"
+                || !(pending || detach)
+            {
+                return Err(CmuxControlChanged.into());
+            }
+            control.require_owner(&tx)?;
+            control.apply(&tx, "view_only", None)?;
+        }
+        Self::release_input_lease_in(&tx, &binding.session_id, lease)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn release_input_lease_in(
+        connection: &Connection,
+        session_id: &str,
+        lease_secret: &str,
+    ) -> Result<()> {
+        let matched = connection.execute(
+            "UPDATE input_leases SET revoked_at=COALESCE(revoked_at,?1),
+                    updated_at=CASE WHEN revoked_at IS NULL THEN ?1 ELSE updated_at END
+             WHERE session_id=?2 AND lease_id_hash=?3",
+            params![
+                Utc::now().to_rfc3339(),
+                session_id,
+                auth::hash_secret(lease_secret)
+            ],
+        )?;
+        if matched != 1 {
+            return Err(InputLeaseLost.into());
+        }
         Ok(())
     }
 
@@ -15562,42 +16039,85 @@ pub(crate) fn interactive_codex_manager(connection: &Connection, session_id: &st
     Ok(structured && terminal_input_supported(connection, session_id)?)
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("Keyboard control changed. Check Watch before trying again.")]
+pub(crate) struct InputLeaseLost;
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static AFTER_INPUT_INSPECTION: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+fn after_input_inspection() {
+    if let Some(change) = AFTER_INPUT_INSPECTION.take() {
+        change();
+    }
+}
+
 // Snapshot only this terminal's authority across the slow worktree inspection.
 // Progress on unrelated tasks must not cancel a verified keyboard operation.
 struct InspectedInput {
-    session: crate::workspace::admission::Session,
+    workspace: crate::workspace::admission::KeyboardWorkspace,
     identity: String,
 }
 
 impl InspectedInput {
-    fn identity(db: &Connection, session_id: &str) -> Result<String> {
-        Ok(db.query_row(
-            "SELECT json_array(s.process_identity_json,l.lease_id_hash,l.owner_kind,l.owner_id,
-                 l.role_generation_id,l.process_identity_json,l.expires_at,l.revoked_at)
-             FROM sessions s LEFT JOIN input_leases l ON l.session_id=s.id WHERE s.id=?1",
-            [session_id],
-            |row| row.get::<_, String>(0),
-        )?)
+    fn identity(db: &Connection, session_id: &str) -> Result<(String, String)> {
+        Self::current_identity(db, session_id)?
+            .context("The terminal is no longer current. Check Watch before trying again.")
     }
 
-    fn read(db: &mut Connection, session_id: &str) -> Result<Option<Self>> {
+    fn current_identity(db: &Connection, session_id: &str) -> Result<Option<(String, String)>> {
+        db.query_row(
+            "SELECT g.attempt_id,json_array(g.attempt_id,s.role_generation_id,s.transcript_epoch,
+                 s.process_identity_json,s.launch_state,s.capability_key,s.launch_config_json,
+                 s.capability_identity_json,s.setup_permit_id,s.native_session_id,s.executable_version,
+                 s.validation_cell,s.first_use_id,s.provider,g.provider,g.role,g.generation,
+                 g.authority_generation,g.config_revision,g.lane_id,a.scope_hash,
+                 q.branch,q.reviewed_base,q.reserved_base,q.review_json,
+                 f.family,f.workspace_mode,f.selection_hash,f.selection_revision,
+                 l.lease_id_hash,l.owner_kind,l.owner_id,l.role_generation_id,
+                 l.process_identity_json,l.expires_at,l.revoked_at)
+             FROM sessions s JOIN role_generations g ON g.id=s.role_generation_id
+             JOIN attempts a ON a.id=g.attempt_id
+             LEFT JOIN task_workspace_plans q ON q.task_id=a.task_id
+             LEFT JOIN task_workflow_selections f ON f.task_id=a.task_id
+             LEFT JOIN input_leases l ON l.session_id=s.id
+             WHERE s.id=?1 AND s.status='running' AND g.status='running'
+               AND s.provider_validation_invocation_id IS NULL
+               AND NOT EXISTS(SELECT 1 FROM task_end_attempts e WHERE e.attempt_id=g.attempt_id)",
+            [session_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    fn read(db: &mut Connection, session_id: &str) -> Result<Self> {
         let tx = db.transaction()?;
-        let session = crate::workspace::admission::Session::read(&tx, session_id)?;
-        let Some(session) = session.filter(|s| s.has_verified_owner()) else {
-            tx.commit()?;
-            return Ok(None);
-        };
-        let identity = Self::identity(&tx, session_id)?;
+        let (attempt, identity) = Self::identity(&tx, session_id)?;
+        let inspected = Self::inspect(&tx, attempt, identity)?;
         tx.commit()?;
-        Ok(Some(Self { session, identity }))
+        Ok(inspected)
+    }
+
+    fn inspect(tx: &Transaction<'_>, attempt: String, identity: String) -> Result<Self> {
+        let workspace = crate::workspace::admission::KeyboardWorkspace::read(tx, attempt)?;
+        #[cfg(test)]
+        after_input_inspection();
+        Ok(Self {
+            workspace,
+            identity,
+        })
     }
 
     fn recheck(self, tx: &Transaction<'_>, session_id: &str) -> Result<()> {
-        self.session.recheck(tx, session_id)?;
         anyhow::ensure!(
-            Self::identity(tx, session_id)? == self.identity,
+            Self::identity(tx, session_id)?.1 == self.identity,
             "The session or keyboard owner changed. Check Watch before trying again."
         );
+        self.workspace.recheck(tx)?;
         require_interactive_terminal(tx, session_id)
     }
 }
@@ -15606,15 +16126,40 @@ fn input_lease_transaction<'a>(
     db: &'a mut Connection,
     session_id: &str,
 ) -> Result<Transaction<'a>> {
-    if let Some(inspected) = InspectedInput::read(db, session_id)? {
-        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        inspected.recheck(&tx, session_id)?;
-        Ok(tx)
-    } else {
-        let tx = db.transaction()?;
-        require_terminal_input(&tx, session_id)?;
-        Ok(tx)
-    }
+    let inspected = InspectedInput::read(db, session_id)?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    inspected.recheck(&tx, session_id)?;
+    Ok(tx)
+}
+
+fn require_input_process(
+    db: &Connection,
+    session_id: &str,
+    process_json: &str,
+    role_generation_id: &str,
+) -> Result<()> {
+    anyhow::ensure!(
+        db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?1
+             AND role_generation_id=?2 AND process_identity_json=?3)",
+            params![session_id, role_generation_id, process_json],
+            |row| row.get::<_, bool>(0),
+        )?,
+        "input lease does not match the live generation/process"
+    );
+    Ok(())
+}
+
+fn require_input_epoch(db: &Connection, session_id: &str, epoch: &str) -> Result<()> {
+    anyhow::ensure!(
+        db.query_row(
+            "SELECT transcript_epoch=?2 FROM sessions WHERE id=?1",
+            params![session_id, epoch],
+            |row| row.get::<_, bool>(0),
+        )?,
+        "The terminal session changed. Reopen Watch."
+    );
+    Ok(())
 }
 
 fn require_interactive_terminal(connection: &Connection, session_id: &str) -> Result<()> {
@@ -15644,21 +16189,38 @@ fn require_terminal_input(connection: &Connection, session_id: &str) -> Result<(
     Ok(())
 }
 
-pub(crate) fn verify_input_lease_in(
-    connection: &Connection,
-    session_id: &str,
+pub(crate) fn verify_reminder_input(
+    connection: &mut Connection,
+    binding: &AttachmentBinding,
     lease_secret: &str,
-    process_json: &str,
-    role_generation_id: &str,
+    guidance: &str,
 ) -> Result<()> {
-    require_terminal_input(connection, session_id)?;
+    let session_id = &binding.session_id;
+    let inspected = InspectedReminder::read(connection, guidance, session_id)?
+        .ok_or_else(|| ReportReminderRefused("The reminder reservation is missing.".into()))?;
+    let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let exact_lease: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM input_leases WHERE session_id=?1 AND lease_id_hash=?2)",
+        params![session_id, auth::hash_secret(lease_secret)],
+        |row| row.get(0),
+    )?;
+    if !exact_lease {
+        return Err(ReportReminderRefused(
+            "The reminder was cancelled because its input lease was replaced.".into(),
+        )
+        .into());
+    }
+    inspected.recheck(&tx)?;
+    require_input_epoch(&tx, session_id, &binding.transcript_epoch)?;
     verify_current_input_lease(
-        connection,
+        &tx,
         session_id,
         lease_secret,
-        process_json,
-        role_generation_id,
-    )
+        &serde_json::to_string(&binding.process)?,
+        &binding.role_generation_id,
+    )?;
+    tx.commit()?;
+    Ok(())
 }
 
 // The caller has validated the terminal on the same connection and snapshot.
@@ -15669,6 +16231,7 @@ fn verify_current_input_lease(
     process_json: &str,
     role_generation_id: &str,
 ) -> Result<()> {
+    require_input_process(connection, session_id, process_json, role_generation_id)?;
     let row: Option<(String, String, String, String, Option<String>, String)> = connection.query_row(
         "SELECT lease_id_hash, role_generation_id, process_identity_json, expires_at, revoked_at,
                     (SELECT status FROM sessions WHERE id = input_leases.session_id)

@@ -6947,6 +6947,32 @@ fn insert_restart_receipt_in(
     Ok(())
 }
 
+pub(crate) fn settle_interrupted_restart_receipt(
+    tx: &Transaction<'_>,
+    session: &str,
+    admission: &str,
+    outcome: serde_json::Value,
+) -> Result<()> {
+    // A direct retry can belong to an older batch. Only its own pending
+    // receipt carries the admission ID. Queued batch receipts stay unchanged.
+    let request_hash = json_hash(&serde_json::json!({"mode":"selected","selected":[session]}))?;
+    let changed = tx.execute(
+        "UPDATE operation_receipts SET result_json=json_set(result_json,
+            '$.state','completed','$.omitted_ids',json_array(?1),'$.omitted_count',1,
+            '$.outcomes',json_array(json(?2)))
+         WHERE actor_key='human_control' AND operation_kind='restart_resume' AND request_hash=?3
+           AND json_extract(result_json,'$.operation_id')=operation_id
+           AND json_extract(result_json,'$.state')='admitting'
+           AND json_extract(result_json,'$.outcomes[0].session_id')=?1
+           AND json_extract(result_json,'$.outcomes[0].admission_id')=?4",
+        rusqlite::params![session, outcome.to_string(), request_hash, admission],
+    )?;
+    if changed > 1 {
+        bail!("multiple restart receipts claim the same admission")
+    }
+    Ok(())
+}
+
 fn update_restart_receipt_in(
     tx: &Transaction<'_>,
     ticket: &RestartAdmissionTicket,

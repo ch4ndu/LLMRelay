@@ -59,7 +59,7 @@ impl CmuxCommandError {
             Self::Unavailable(detail) => format!("cmux is unavailable: {detail}"),
             Self::AccessDenied(detail) => format!("cmux access was denied: {detail}"),
             Self::TimedOut => "cmux did not respond before the bounded timeout".to_owned(),
-            Self::Failed(detail) => format!("cmux did not accept the attachment request: {detail}"),
+            Self::Failed(detail) => format!("Could not confirm the cmux result: {detail}"),
         }
     }
 }
@@ -222,7 +222,14 @@ fn open_attachment_with_binding(
                 CmuxCommandError::Unavailable(_) | CmuxCommandError::AccessDenied(_) => "failed",
                 CmuxCommandError::TimedOut | CmuxCommandError::Failed(_) => "unknown",
             };
-            let message = unavailable_message(&error, &fallback_command);
+            let message = if surface_state == "unknown" {
+                format!(
+                    "{}. Check cmux for an existing pane before attaching manually. Manual attachment command: {fallback_command}",
+                    error.message()
+                )
+            } else {
+                unavailable_message(&error, &fallback_command)
+            };
             let route = app.store.fail_cmux_attachment_route(
                 &route.id,
                 service_boot_id,
@@ -2276,30 +2283,23 @@ fn run_cmux(app: &Application, args: Vec<String>) -> std::result::Result<String,
     })?;
     let (status, stdout, stderr) =
         run_cmux_process(Command::new(executable).args(&args), CMUX_COMMAND_TIMEOUT)?;
+    decode_cmux_response(status, stdout, stderr)
+}
+
+fn decode_cmux_response(
+    status: std::process::ExitStatus,
+    stdout: LimitedRead,
+    stderr: LimitedRead,
+) -> std::result::Result<String, CmuxCommandError> {
     reject_limited_reader("stdout", &stdout)?;
     reject_limited_reader("stderr", &stderr)?;
-    if status.success() {
-        return decode_cmux_stdout(stdout);
+    if !status.success() {
+        // A socket read can fail after creation. Stderr cannot prove non-delivery.
+        return Err(CmuxCommandError::Failed(format!(
+            "cmux exited with {status}"
+        )));
     }
-    let detail = strict_cmux_detail(stderr.bytes);
-    let normalized = detail.to_ascii_lowercase();
-    if normalized.contains("permission denied")
-        || normalized.contains("access denied")
-        || normalized.contains("operation not permitted")
-    {
-        Err(CmuxCommandError::AccessDenied(detail))
-    } else if normalized.contains("socket")
-        || normalized.contains("connection refused")
-        || normalized.contains("not running")
-    {
-        Err(CmuxCommandError::Unavailable(detail))
-    } else {
-        Err(CmuxCommandError::Failed(if detail.is_empty() {
-            "cmux exited without a structured response".to_owned()
-        } else {
-            detail
-        }))
-    }
+    decode_cmux_stdout(stdout)
 }
 
 fn run_cmux_process(
@@ -2461,13 +2461,6 @@ fn decode_cmux_stdout(read: LimitedRead) -> std::result::Result<String, CmuxComm
                 "cmux stdout was not valid UTF-8 structured JSON output".to_owned(),
             )
         })
-}
-
-fn strict_cmux_detail(bytes: Vec<u8>) -> String {
-    match String::from_utf8(bytes) {
-        Ok(detail) => detail.trim().chars().take(1024).collect(),
-        Err(_) => "cmux stderr was not valid UTF-8".to_owned(),
-    }
 }
 
 #[cfg(test)]
@@ -2688,6 +2681,42 @@ mod g14_tests {
             .unwrap();
         assert!(created);
         assert_ne!(replacement.id, workspace.id);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn cmux_socket_read_failure_keeps_create_unknown_and_stderr_private() {
+        use std::os::unix::process::ExitStatusExt;
+
+        let (root, app) = cmux_test_application();
+        let binding = seed_attachment(&app, "lost-reply");
+        let boot = uuid::Uuid::new_v4().to_string();
+        let reserve = || {
+            app.store
+                .reserve_cmux_task_workspace(&boot, "task")
+                .unwrap()
+        };
+        let (workspace, _) = reserve();
+        let (surface, _) = app
+            .store
+            .reserve_cmux_session_surface(&boot, &workspace.id, &binding)
+            .unwrap();
+        clear_test_cmux_rpc_results();
+        clear_test_cmux_command_results();
+        push_test_cmux_command_result(decode_cmux_response(
+            std::process::ExitStatus::from_raw(1 << 8),
+            drain_limited(std::io::empty()),
+            drain_limited(&b"Socket read error: private fixture text"[..]),
+        ));
+        let outcome = create_reserved_surface(&app, &boot, workspace, surface, "create").unwrap();
+        assert_eq!(test_cmux_command_result_count(), 0);
+        assert_eq!(outcome.state, "unknown");
+        assert!(!outcome.retry_available);
+        assert_eq!(outcome.surface.unwrap().surface_state, "unknown");
+        let (saved, created) = reserve();
+        assert!(!created);
+        assert_eq!(saved.state, "unknown");
+        assert!(!saved.last_error.unwrap().contains("private fixture text"));
         std::fs::remove_dir_all(root).unwrap();
     }
 

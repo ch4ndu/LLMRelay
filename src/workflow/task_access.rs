@@ -528,6 +528,15 @@ pub(crate) fn check_access_binding(db: &Connection, attempt: &str) -> Result<Opt
     if scope.hash != hash || scope.unsupported().is_some() {
         return Ok(None);
     }
+    access_binding(db, attempt, (id, task, version, hash), scope.folder).map(Some)
+}
+
+fn access_binding(
+    db: &Connection,
+    attempt: &str,
+    (id, task, version, hash): GrantRow,
+    folder: String,
+) -> Result<String> {
     let dependencies: String = db.query_row(
         "SELECT json_group_array(json_array(d.depends_on_task_id,d.integration_commit,
              d.integration_ref,d.verification_json,t.lifecycle,t.archived_at,
@@ -555,15 +564,15 @@ pub(crate) fn check_access_binding(db: &Connection, attempt: &str) -> Result<Opt
          LEFT JOIN workspace_cleanup x ON x.task_id=t.id WHERE d.task_id=?1",
         [&task], |r| r.get(0),
     )?;
-    Ok(Some(json_hash(&(
+    json_hash(&(
         id,
         hash,
         version,
-        scope.folder,
+        folder,
         dependencies,
         crate::delivery::dependencies::required(db, &task)?,
         grant_row(db, attempt, true)?.is_some(),
-    ))?))
+    ))
 }
 
 pub(crate) fn authorized_in(db: &Connection, attempt: &str) -> Result<bool> {
@@ -711,6 +720,33 @@ pub(crate) fn dispatch_allowed_in(db: &Connection, attempt: &str) -> Result<bool
 
 pub(crate) fn can_advance_in(db: &Connection, attempt: &str) -> Result<bool> {
     Ok(!blocked_in(db, attempt, false)?)
+}
+
+#[derive(PartialEq)]
+pub(crate) enum PauseEvidence {
+    MissingBinding,
+    InvalidScope { scope: String, workspace: String },
+    RequiresInspection { access: String, workspace: String },
+}
+
+// Only grant_row guarantees a saved reservation. Without one, building a
+// draft scope can inspect Git, even with PendingStart.
+pub(crate) fn pause_evidence(db: &Connection, attempt: &str) -> Result<PauseEvidence> {
+    let Some((id, task, version, hash)) = grant_row(db, attempt, false)? else {
+        return Ok(PauseEvidence::MissingBinding);
+    };
+    let Some(workspace) = crate::workspace::reservation::check_binding(db, attempt)? else {
+        return Ok(PauseEvidence::MissingBinding);
+    };
+    let scope = Scope::build(db, &task, version, false, WorkspaceSource::PendingStart)?;
+    if scope.hash != hash || scope.unsupported().is_some() {
+        return Ok(PauseEvidence::InvalidScope {
+            scope: scope.hash,
+            workspace,
+        });
+    }
+    let access = access_binding(db, attempt, (id, task, version, hash), scope.folder)?;
+    Ok(PauseEvidence::RequiresInspection { access, workspace })
 }
 
 pub(crate) fn request_pause_in(

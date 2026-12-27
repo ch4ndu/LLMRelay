@@ -747,6 +747,8 @@ pub(crate) async fn serve_locked(
     let (failure_tx, mut failure_rx) = watch::channel(None::<String>);
     let control_app = app.clone();
     let control_instance = serde_json::to_value(&record)?;
+    // No listener has started yet, so all shared worker permits are available.
+    let worker_capacity = u32::try_from(app.blocking_operations.available_permits())?;
     app.mobile.start();
     let control_tx = shutdown_tx.clone();
     let control_failure = failure_tx.clone();
@@ -949,11 +951,13 @@ pub(crate) async fn serve_locked(
         .await
         .err()
         .map(|error| format!("role listener task failed: {error}"));
-    let control_error = match tokio::time::timeout(Duration::from_secs(6), control_task).await {
-        Ok(Ok(())) => None,
-        Ok(Err(error)) => Some(format!("control listener task failed: {error}")),
-        Err(_) => Some("Control connections did not close before the deadline.".into()),
-    };
+    let control_error = finish_request_workers(
+        control_task,
+        Duration::from_secs(6),
+        &app.blocking_operations,
+        worker_capacity,
+    )
+    .await;
 
     // A failed listener can bypass the ordinary drain observation.
     let cleanup = Arc::clone(&app.store.cleanup);
@@ -998,6 +1002,32 @@ pub(crate) async fn serve_locked(
         Err(anyhow!(error))
     } else {
         Ok(())
+    }
+}
+
+async fn finish_request_workers(
+    mut control: tokio::task::JoinHandle<()>,
+    deadline: Duration,
+    workers: &tokio::sync::Semaphore,
+    capacity: u32,
+) -> Option<String> {
+    // Missing the deadline makes the shutdown unhealthy, but does not transfer
+    // ownership of accepted requests to a detached listener.
+    let (joined, late) = match tokio::time::timeout(deadline, &mut control).await {
+        Ok(result) => (result, false),
+        Err(_) => {
+            tracing::warn!("Control connections are still closing; retaining instance ownership");
+            (control.await, true)
+        }
+    };
+    // A cancelled role connection can leave its blocking operation running.
+    if workers.acquire_many(capacity).await.is_err() {
+        return Some("Blocking operation admission closed before workers drained.".into());
+    }
+    match joined {
+        Err(error) => Some(format!("control listener task failed: {error}")),
+        Ok(()) if late => Some("Control connections did not close before the deadline.".into()),
+        Ok(()) => None,
     }
 }
 
@@ -2296,6 +2326,27 @@ pub(crate) mod web_operation_tests {
         assert!(!backup.destination.exists());
         drop(app);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn shutdown_retains_late_control_listener_and_cancelled_workers() {
+        let workers = Semaphore::new(1);
+        let (release, waiting) = tokio::sync::oneshot::channel();
+        let control = tokio::spawn(async move { waiting.await.unwrap() });
+        let finish = finish_request_workers(control, Duration::ZERO, &workers, 1);
+        tokio::pin!(finish);
+        let guard = Duration::from_millis(50);
+        assert!(tokio::time::timeout(guard, &mut finish).await.is_err());
+
+        let running = workers.try_acquire().unwrap();
+        release.send(()).unwrap();
+        assert!(tokio::time::timeout(guard, &mut finish).await.is_err());
+        drop(running);
+        let error = tokio::time::timeout(Duration::from_secs(2), finish)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(error.contains("deadline"));
     }
 
     #[tokio::test]

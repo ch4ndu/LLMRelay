@@ -1023,9 +1023,10 @@ pub(crate) fn reserve_lesson_response(
         return Ok(None);
     }
     let tx = connection.transaction()?;
-    // Other context inputs, including explicit citations, can change independently of lessons.
+    // A check reservation can advance the ledger on another connection
+    // without changing this connection's total_changes counter.
     if tx.total_changes() != changes
-        || (changed && memory_stamp(&tx, &invocation.project_id)? != stamp)
+        || memory_stamp(&tx, &invocation.project_id)? != stamp
         || !still_visible(&tx, context, selection, deadline)?
     {
         lesson_event("reserve", "visibility_changed");

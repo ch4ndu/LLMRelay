@@ -273,8 +273,16 @@ fn redact_text(value: &str) -> String {
                 break;
             };
             let marker_end = search + relative + marker.len();
-            let remaining = &result[marker_end..];
-            let start = marker_end + remaining.len() - remaining.trim_start().len();
+            let mut remaining = lower[marker_end..].trim_start();
+            if marker == "authorization=" {
+                if let Some(value) = remaining
+                    .strip_prefix("bearer")
+                    .filter(|value| value.starts_with(char::is_whitespace))
+                {
+                    remaining = value.trim_start();
+                }
+            }
+            let start = result.len() - remaining.len();
             let quote = result[start..]
                 .chars()
                 .next()
@@ -323,6 +331,14 @@ mod tests {
             (
                 "Bearer   private-value; token=x",
                 "Bearer   [REDACTED]; token=[REDACTED]",
+            ),
+            (
+                "Authorization=  BeArEr   sample-value; authorization=other",
+                "Authorization=  BeArEr   [REDACTED]; authorization=[REDACTED]",
+            ),
+            (
+                "authorization=Bearer\t'example value' next",
+                "authorization=Bearer\t'[REDACTED]' next",
             ),
             ("前 token=; 後 token=値", "前 token=; 後 token=[REDACTED]"),
             (

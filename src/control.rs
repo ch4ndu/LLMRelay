@@ -625,8 +625,8 @@ fn release_attachment_lease(app: &Application, binding: &AttachmentBinding, leas
         .release_attachment_input(binding, lease)
         .is_err()
     {
-        // The secret remains in this connection only. The fallback is scoped
-        // to that exact session/secret pair and cannot release another owner.
+        // Disconnect may outlive the handle. The conditional release ignores
+        // a replacement lease without treating cleanup as operator handback.
         let _ = app.store.release_input_lease(&binding.session_id, lease);
     }
 }
@@ -757,36 +757,30 @@ fn clear_connection_lease(app: &Application, connection: &mut ConnectionState) {
     }
 }
 
-/// A rejected persistent input operation must not leave a stale secret in the
-/// authenticated socket. The durable row remains the source of truth: when it
-/// is still a live open/unknown route, record that this connection reconciled
-/// to view-only at the current desired revision. Lost and retired rows retain
-/// their stronger historical evidence instead.
 fn clear_and_reconcile_persistent_lease(
     app: &Application,
     connection: &mut ConnectionState,
     reason: &str,
 ) {
-    let parts = persistent_attachment_parts(connection).ok();
-    clear_connection_lease(app, connection);
-    let Some((binding, _, surface_route_id, binding_revision)) = parts else {
+    let Ok((binding, owner, surface, revision)) = persistent_attachment_parts(connection) else {
         return;
     };
-    let Ok(surface) = current_persistent_surface(app, &surface_route_id) else {
+    let Some(attachment) = connection.attachment.as_mut() else {
         return;
     };
-    if surface.attachment_state == "live"
-        && matches!(surface.surface_state.as_str(), "open" | "unknown")
-    {
-        let _ = reconcile_persistent_control(
-            app,
-            &surface_route_id,
-            &binding,
-            binding_revision,
-            surface.control_revision,
-            "view_only",
-            reason,
-        );
+    let Some(lease) = attachment.lease.as_deref() else {
+        return;
+    };
+    if let Ok(true) = app.supervisor.release_rejected_cmux_input(
+        &binding,
+        &owner,
+        lease,
+        &surface,
+        app.service_boot_id(),
+        revision,
+        reason,
+    ) {
+        attachment.lease = None;
     }
 }
 
@@ -800,6 +794,8 @@ fn persistent_sync_payload(
         "unknown_live"
     } else if surface.surface_state != "open" || surface.attachment_state != "live" {
         "retired"
+    } else if surface.applied_revision != surface.control_revision {
+        "view_only"
     } else if surface.actual_input_state == "control" {
         "control"
     } else if surface.actual_input_state == "blocked" {
@@ -826,70 +822,155 @@ fn current_persistent_surface(
     app.store.cmux_session_surface(surface_route_id)
 }
 
-fn acknowledge_persistent_control(
+fn return_persistent_input(
     app: &Application,
-    surface_route_id: &str,
-    binding: &AttachmentBinding,
-    binding_revision: i64,
-    desired_revision: i64,
-    actual_input_state: &str,
-    error: Option<&str>,
+    connection: &mut ConnectionState,
+    control: crate::store::CmuxControl<'_>,
 ) -> Result<()> {
-    let _ = app.store.acknowledge_cmux_attachment_control(
-        surface_route_id,
-        app.service_boot_id(),
-        binding,
-        binding_revision,
-        desired_revision,
-        actual_input_state,
-        error,
-    )?;
-    Ok(())
-}
-
-/// Cleanup follows a rejected operation rather than a new control decision.
-/// It must reconcile the applied state while retaining the causal observation
-/// recorded when a live route became unknown or lost.
-fn reconcile_persistent_control(
-    app: &Application,
-    surface_route_id: &str,
-    binding: &AttachmentBinding,
-    binding_revision: i64,
-    desired_revision: i64,
-    actual_input_state: &str,
-    reason: &str,
-) -> Result<()> {
-    let _ = app.store.reconcile_cmux_attachment_control(
-        surface_route_id,
-        app.service_boot_id(),
-        binding,
-        binding_revision,
-        desired_revision,
-        actual_input_state,
-        Some(reason),
-    )?;
-    Ok(())
-}
-
-fn require_persistent_actual_control(
-    app: &Application,
-    connection: &ConnectionState,
-) -> Result<()> {
-    let (binding, _, surface_route_id, binding_revision) = persistent_attachment_parts(connection)?;
-    let current = app.supervisor.establish_attachment(&binding.session_id)?;
-    if current != binding {
-        bail!("persistent cmux attachment binding is stale")
-    }
-    let surface = app.store.cmux_session_surface(&surface_route_id)?;
-    if surface.binding != binding
-        || surface.binding_revision != binding_revision
-        || surface.surface_state != "open"
-        || surface.attachment_state != "live"
-        || surface.actual_input_state != "control"
+    let d = control.directive;
+    // A missing lease can fail before the store checks the directive. Failure
+    // recording must never settle a pending Take request.
+    if d.actual_input_state != "control"
+        || (d.desired_input_state == "control" && d.desired_revision != d.applied_revision)
     {
-        bail!("persistent cmux attachment is no longer the exact current keyboard-control surface")
+        return Err(crate::store::CmuxControlChanged.into());
     }
-    Ok(())
+    let attachment = connection
+        .attachment
+        .as_mut()
+        .context("Missing attachment")?;
+    let returned = app.supervisor.return_bound_input(
+        &attachment.binding,
+        &mut attachment.lease,
+        Some(control),
+    );
+    if let Err(error) = &returned {
+        if !error.is::<crate::store::CmuxControlChanged>()
+            && control.record_failed_handback(&app.store, attachment.lease.as_deref())?
+        {
+            attachment.lease = None;
+        }
+    }
+    returned
+}
+
+fn apply_persistent_input(
+    app: &Application,
+    connection: &mut ConnectionState,
+    control: crate::store::CmuxControl<'_>,
+) -> Result<&'static str> {
+    let d = control.directive;
+    if d.applied_revision == d.desired_revision {
+        if d.actual_input_state != "control" {
+            return Ok("The current keyboard-control revision was already applied.");
+        }
+        if d.desired_input_state != "control" {
+            return Err(crate::store::CmuxControlChanged.into());
+        }
+        if connection.attachment()?.lease.is_none() {
+            control.acknowledge(&app.store, "view_only", Some("Keyboard lease is missing."))?;
+            return Err(crate::store::InputLeaseLost.into());
+        }
+    }
+    if d.desired_input_state == "view_only" {
+        if d.actual_input_state != "control" {
+            control.acknowledge(&app.store, "view_only", None)?;
+        } else {
+            return_persistent_input(app, connection, control)?;
+        }
+        return Ok("Keyboard control is released on this authenticated attachment; the terminal remains view-only.");
+    }
+    if let Some(lease) = connection.attachment()?.lease.as_deref() {
+        if let Err(error) = control.retain(&app.store, lease) {
+            if error.is::<crate::store::InputLeaseLost>() {
+                if let Some(attachment) = connection.attachment.as_mut() {
+                    attachment.lease = None;
+                }
+                if d.applied_revision == d.desired_revision {
+                    control.acknowledge(&app.store, "view_only", Some("Keyboard lease ended."))?;
+                }
+            }
+            return Err(error);
+        }
+        return Ok("Keyboard control is active on this authenticated attachment.");
+    }
+    match app.supervisor.acquire_input_for(
+        crate::store::InputLeasePurpose::Persistent(control),
+        &control.binding.session_id,
+        control.owner,
+        30,
+    ) {
+        Ok((lease, _)) => {
+            if let Some(attachment) = connection.attachment.as_mut() {
+                attachment.lease = Some(lease);
+            }
+            Ok("Keyboard control is active on this authenticated attachment.")
+        }
+        Err(error) if error.is::<crate::store::CmuxControlChanged>() => Err(error),
+        Err(error) => {
+            let blocked = app
+                .store
+                .active_input_lease_owner(&control.binding.session_id)?
+                .is_some();
+            control.acknowledge(
+                &app.store,
+                if blocked { "blocked" } else { "view_only" },
+                Some(&format!(
+                    "keyboard-control acquire was not applied: {error:#}"
+                )),
+            )?;
+            Ok(if blocked {
+                "Another terminal has keyboard control. Release control there, detach that terminal, or wait for the lease to expire before choosing Take keyboard control again. No takeover was attempted."
+            } else {
+                "Keyboard control could not be acquired. This revision is applied view-only and will not retry automatically; submit a new explicit Take request after resolving the condition."
+            })
+        }
+    }
+}
+
+fn with_attachment_input<T>(
+    app: &Application,
+    connection: &mut ConnectionState,
+    operation: impl FnOnce(&AttachmentBinding, &str, Option<crate::store::CmuxControl<'_>>) -> Result<T>,
+) -> Result<T> {
+    let attachment = connection.attachment()?;
+    let Some(surface) = attachment.cmux_surface_route_id.as_deref() else {
+        let (binding, lease) = connection.lease()?;
+        return operation(binding, lease, None);
+    };
+    let result = (|| {
+        let binding = &attachment.binding;
+        let revision = attachment
+            .cmux_binding_revision
+            .context("Missing cmux binding revision")?;
+        let boot = app.service_boot_id();
+        let directive = app
+            .store
+            .cmux_attachment_control_directive(surface, boot, binding, revision)?;
+        let control = crate::store::CmuxControl {
+            surface,
+            boot,
+            owner: &attachment.owner_id,
+            binding,
+            revision,
+            directive: &directive,
+        };
+        control.require_control()?;
+        if app.supervisor.establish_attachment(&binding.session_id)? != *binding {
+            bail!("persistent cmux attachment binding is stale")
+        }
+        operation(binding, connection.lease()?.1, Some(control))
+    })();
+    if let Err(error) = &result {
+        let reason = match error.downcast_ref::<crate::supervisor::TerminalEffectUncertain>() {
+            Some(uncertain) => uncertain.to_string(),
+            None => {
+                "Keyboard operation refused. Check Watch before requesting control again.".into()
+            }
+        };
+        clear_and_reconcile_persistent_lease(app, connection, &reason);
+    }
+    result
 }
 
 pub fn bind(app: &Application) -> Result<UnixListener> {
@@ -1839,218 +1920,91 @@ fn dispatch(
                 }
                 CmuxAttachmentControlDisposition::Apply => {}
             }
+            let control = crate::store::CmuxControl {
+                surface: &surface_route_id,
+                boot: app.service_boot_id(),
+                owner: &owner_id,
+                binding: &binding,
+                revision: binding_revision,
+                directive: &directive,
+            };
             let current_binding = app.supervisor.establish_attachment(&binding.session_id);
-            if current_binding.as_ref().ok() != Some(&binding) {
-                clear_connection_lease(app, connection);
-                let _ = app.store.mark_cmux_session_surface_ended(
-                    &surface_route_id,
-                    app.service_boot_id(),
-                    &binding,
-                    binding_revision,
-                );
-                let surface = current_persistent_surface(app, &surface_route_id)?;
-                return ControlResponse::success(persistent_sync_payload(
-                    &surface,
-                    "The exact provider binding is no longer current. This historical terminal will not be reused; the connection released any in-memory lease.",
-                ));
-            }
-            if directive.desired_input_state == "view_only" {
-                if directive.applied_revision != directive.desired_revision
-                    && directive.actual_input_state == "control"
-                {
-                    if let Ok((binding, lease)) = connection.lease() {
-                        if app.supervisor.return_operator_input(binding, lease).is_ok() {
-                            if let Some(attachment) = connection.attachment.as_mut() {
-                                attachment.lease = None;
-                            }
-                        }
-                    }
-                }
-                clear_connection_lease(app, connection);
-                if directive.applied_revision != directive.desired_revision
-                    || directive.actual_input_state != "view_only"
-                {
-                    acknowledge_persistent_control(
-                        app,
-                        &surface_route_id,
-                        &binding,
-                        binding_revision,
-                        directive.desired_revision,
-                        "view_only",
-                        None,
-                    )?;
-                }
-                let surface = current_persistent_surface(app, &surface_route_id)?;
-                return ControlResponse::success(persistent_sync_payload(
-                            &surface,
-                            "Keyboard control is released on this authenticated attachment; the terminal remains view-only.",
-                        ));
-            }
-            if directive.applied_revision == directive.desired_revision {
-                let surface = current_persistent_surface(app, &surface_route_id)?;
-                return ControlResponse::success(persistent_sync_payload(
-                            &surface,
-                            "The current keyboard-control revision was already applied; no automatic reacquire or takeover was attempted.",
-                        ));
-            }
-            let already_has_lease = connection
-                .attachment
-                .as_ref()
-                .and_then(|attachment| attachment.lease.as_ref())
-                .is_some();
-            if already_has_lease {
-                acknowledge_persistent_control(
-                    app,
-                    &surface_route_id,
-                    &binding,
-                    binding_revision,
-                    directive.desired_revision,
-                    "control",
-                    None,
-                )?;
-                let surface = current_persistent_surface(app, &surface_route_id)?;
-                return ControlResponse::success(persistent_sync_payload(
-                    &surface,
-                    "Keyboard control is active on this authenticated attachment.",
-                ));
-            }
-            match app
-                .supervisor
-                .acquire_input(&binding.session_id, &owner_id, 30)
+            let outcome = if current_binding.as_ref().ok() == Some(&binding) {
+                apply_persistent_input(app, connection, control)
+            } else {
+                control.retire(&app.store).map(|()| {
+                    clear_connection_lease(app, connection);
+                    "The exact provider binding is no longer current. This historical terminal will not be reused; the connection released any in-memory lease."
+                })
+            };
+            let surface = current_persistent_surface(app, &surface_route_id)?;
+            if matches!(surface.surface_state.as_str(), "unknown" | "opening")
+                && surface.attachment_state == "live"
             {
-                Ok((lease, _)) => {
-                    if let Some(attachment) = connection.attachment.as_mut() {
-                        attachment.lease = Some(lease);
-                    }
-                    acknowledge_persistent_control(
-                        app,
-                        &surface_route_id,
-                        &binding,
-                        binding_revision,
-                        directive.desired_revision,
-                        "control",
-                        None,
-                    )?;
-                    let surface = current_persistent_surface(app, &surface_route_id)?;
-                    ControlResponse::success(persistent_sync_payload(
-                                &surface,
-                                "Keyboard control is active on this authenticated attachment. No secret was returned outside this connection.",
-                            ))
-                }
-                Err(error) => {
-                    let active = app.store.active_input_lease_owner(&binding.session_id)?;
-                    let actual = if active.is_some() {
-                        "blocked"
-                    } else {
-                        "view_only"
-                    };
-                    acknowledge_persistent_control(
-                        app,
-                        &surface_route_id,
-                        &binding,
-                        binding_revision,
-                        directive.desired_revision,
-                        actual,
-                        Some(&format!(
-                            "keyboard-control acquire was not applied: {error:#}"
-                        )),
-                    )?;
-                    let surface = current_persistent_surface(app, &surface_route_id)?;
-                    let message = if actual == "blocked" {
-                        "Another terminal has keyboard control. Release control there, detach that terminal, or wait for the lease to expire before choosing Take keyboard control again. No takeover was attempted."
-                    } else {
-                        "Keyboard control could not be acquired. This revision is applied view-only and will not retry automatically; submit a new explicit Take request after resolving the condition."
-                    };
-                    ControlResponse::success(persistent_sync_payload(&surface, message))
-                }
+                return ControlResponse::success(persistent_sync_payload(
+                    &surface,
+                    "cmux presentation is uncertain. Input is on hold.",
+                ));
             }
+            ControlResponse::success(persistent_sync_payload(&surface, outcome?))
         }
         ControlRequest::AttachmentRenew { seconds } => {
-            let persistent = connection
-                .attachment
-                .as_ref()
-                .is_some_and(|attachment| attachment.cmux_surface_route_id.is_some());
-            if persistent {
-                if let Err(error) = require_persistent_actual_control(app, connection) {
-                    clear_and_reconcile_persistent_lease(
-                        app,
-                        connection,
-                        "persistent renewal was rejected because this connection no longer has exact keyboard authority",
-                    );
-                    return Err(error);
-                }
-            }
-            let binding = connection.attachment()?.binding.clone();
-            let lease = connection
-                .attachment()?
-                .lease
-                .clone()
-                .ok_or_else(|| anyhow!("this attachment is view-only; reconnect with --takeover to request input ownership"))?;
-            match app.supervisor.renew_input(&binding, &lease, seconds) {
-                Ok(expires_at) => ControlResponse::success(
-                    serde_json::json!({"mode":"owner","expires_at":expires_at}),
-                ),
-                Err(error) => {
-                    if persistent {
-                        clear_and_reconcile_persistent_lease(
-                            app,
-                            connection,
-                            "the keyboard control lease could not be renewed",
-                        );
-                    } else if let Some(attachment) = connection.attachment.as_mut() {
+            let result = with_attachment_input(app, connection, |binding, lease, control| {
+                app.supervisor
+                    .renew_bound_input(binding, lease, seconds, control)
+            });
+            if result.is_err() {
+                if let Some(attachment) = connection.attachment.as_mut() {
+                    if attachment.cmux_surface_route_id.is_none() {
                         attachment.lease = None;
                     }
-                    return Err(error);
                 }
             }
+            let expires_at = result?;
+            ControlResponse::success(serde_json::json!({"mode":"owner","expires_at":expires_at}))
         }
         ControlRequest::AttachmentSendInput { data_base64 } => {
-            if connection
-                .attachment
-                .as_ref()
-                .is_some_and(|attachment| attachment.cmux_surface_route_id.is_some())
-            {
-                if let Err(error) = require_persistent_actual_control(app, connection) {
-                    clear_and_reconcile_persistent_lease(
-                        app,
-                        connection,
-                        "persistent input was rejected because this connection no longer has exact keyboard authority",
-                    );
-                    return Err(error);
-                }
-            }
-            let (binding, lease) = connection.lease()?;
             let bytes = base64::engine::general_purpose::STANDARD.decode(data_base64)?;
-            app.supervisor
-                .write_attachment_input(binding, lease, &bytes)?;
+            with_attachment_input(app, connection, |binding, lease, control| {
+                app.supervisor
+                    .write_bound_input(binding, lease, &bytes, None, control)
+            })?;
             ControlResponse::success(serde_json::json!({"written":bytes.len()}))
         }
         ControlRequest::AttachmentResize { rows, cols } => {
-            if connection
-                .attachment
-                .as_ref()
-                .is_some_and(|attachment| attachment.cmux_surface_route_id.is_some())
-            {
-                if let Err(error) = require_persistent_actual_control(app, connection) {
-                    clear_and_reconcile_persistent_lease(
-                        app,
-                        connection,
-                        "persistent resize was rejected because this connection no longer has exact keyboard authority",
-                    );
-                    return Err(error);
-                }
-            }
-            let (binding, lease) = connection.lease()?;
-            app.supervisor
-                .resize_attachment(binding, lease, rows, cols)?;
+            with_attachment_input(app, connection, |binding, lease, control| {
+                app.supervisor
+                    .resize_bound_attachment(binding, lease, rows, cols, control)
+            })?;
             ControlResponse::success(
                 serde_json::json!({"rows":rows,"cols":cols,"authority":"authenticated_human_control"}),
             )
         }
         ControlRequest::AttachmentDetach { return_keyboard } => {
             if return_keyboard {
-                let (binding, lease) = connection.lease()?;
-                app.supervisor.return_operator_input(binding, lease)?;
+                if connection.attachment()?.cmux_surface_route_id.is_some() {
+                    let (binding, owner, surface, revision) =
+                        persistent_attachment_parts(connection)?;
+                    let boot = app.service_boot_id();
+                    let directive = app
+                        .store
+                        .cmux_attachment_control_directive(&surface, boot, &binding, revision)?;
+                    return_persistent_input(
+                        app,
+                        connection,
+                        crate::store::CmuxControl {
+                            surface: &surface,
+                            boot,
+                            owner: &owner,
+                            binding: &binding,
+                            revision,
+                            directive: &directive,
+                        },
+                    )?;
+                } else {
+                    let (binding, lease) = connection.lease()?;
+                    app.supervisor.return_operator_input(binding, lease)?;
+                }
                 if let Some(attachment) = connection.attachment.as_mut() {
                     attachment.lease = None;
                 }
@@ -3681,12 +3635,25 @@ mod tests {
         assert!(store.active_input_lease_owner(session)?.is_none());
         app.supervisor
             .install_synthetic_attachment_for_tests(binding.clone())?;
+        let (shutdown, _) = watch::channel(false);
+        let mut stale = persistent_connection(binding.clone(), &surface, lease);
+        assert!(dispatch(
+            ControlRequest::AttachmentControlSync,
+            &app,
+            &shutdown,
+            &serde_json::json!({}),
+            &mut stale,
+        )
+        .is_err());
+        assert!(stale.attachment()?.lease.is_none());
+        let reconciled = store.cmux_session_surface(&surface.id)?;
+        assert_eq!(reconciled.actual_input_state, "view_only");
+        assert!(reconciled.last_error.is_some());
         let mut viewer = ConnectionState {
             admission: None,
             peer_identity: PeerProcessIdentity::new(1, "viewer".into()).unwrap(),
             attachment: None,
         };
-        let (shutdown, _) = watch::channel(false);
         let attached = dispatch(
             ControlRequest::Attach {
                 session_id: session.clone(),
@@ -3775,6 +3742,339 @@ mod tests {
         }
     }
 
+    #[test]
+    fn persistent_keyboard_rechecks_the_directive_at_lease_commit() -> Result<()> {
+        use CmuxKeyboardControlAction::{Acquire, Release};
+
+        fn request(
+            store: &Store,
+            surface: &crate::domain::CmuxSessionSurface,
+            action: CmuxKeyboardControlAction,
+        ) -> Result<crate::domain::CmuxSessionSurface> {
+            Ok(store
+                .set_cmux_keyboard_control(
+                    &uuid::Uuid::new_v4().to_string(),
+                    &surface.service_boot_id,
+                    &surface.binding.session_id,
+                    &surface.id,
+                    surface.binding_revision,
+                    surface.control_revision,
+                    action,
+                )?
+                .surface)
+        }
+
+        for case in [
+            "hold_acquire",
+            "hold_release",
+            "superseded",
+            "post_commit",
+            "newer_release",
+            "explicit_failure",
+            "missing",
+            "renewal",
+            "input",
+            "resize",
+            "detach",
+            "disconnect",
+            "released",
+            "helper",
+            "plain",
+        ] {
+            let (root, app, mut binding) = control_test_application();
+            let output = root.join("keyboard-output");
+            let finish = |app: Application| -> Result<()> {
+                assert!(std::fs::read(&output)?.is_empty());
+                std::fs::remove_dir(&app.paths.socket_dir)?;
+                drop(app);
+                std::fs::remove_dir_all(&root)?;
+                Ok(())
+            };
+            let listed = case != "plain" && case != "superseded";
+            app.supervisor.attach_keyboard_fixture(
+                &mut binding,
+                std::fs::File::create(&output)?,
+                listed.then_some(true),
+            )?;
+            let boot = app.service_boot_id();
+            let surface = open_persistent_surface(&app, boot, &binding);
+            let mut connection = persistent_connection(binding.clone(), &surface, String::new());
+            connection.attachment.as_mut().unwrap().lease = None;
+            let (shutdown, _) = watch::channel(false);
+            let sync = |connection: &mut ConnectionState| {
+                dispatch(
+                    ControlRequest::AttachmentControlSync,
+                    &app,
+                    &shutdown,
+                    &serde_json::json!({}),
+                    connection,
+                )
+            };
+            let acquire = request(&app.store, &surface, Acquire)?;
+            if case == "explicit_failure" {
+                let detach = |connection: &mut ConnectionState| {
+                    dispatch(
+                        ControlRequest::AttachmentDetach {
+                            return_keyboard: true,
+                        },
+                        &app,
+                        &shutdown,
+                        &serde_json::json!({}),
+                        connection,
+                    )
+                };
+                assert!(detach(&mut connection).is_err());
+                let pending = app.store.cmux_session_surface(&surface.id)?;
+                assert_eq!(pending.applied_revision, surface.applied_revision);
+                assert_eq!(pending.control_revision, acquire.control_revision);
+                assert!(pending.last_error.is_none());
+                assert_eq!(sync(&mut connection)?.result["state"], "control");
+
+                crate::supervisor::AFTER_KEYBOARD_RELEASE.set(Some(Box::new(|| {
+                    bail!("fixture helper disconnected after release")
+                })));
+                assert!(detach(&mut connection).is_err());
+                assert!(crate::supervisor::AFTER_KEYBOARD_RELEASE.take().is_none());
+                assert!(connection.attachment()?.lease.is_none());
+                let failed = app.store.cmux_session_surface(&surface.id)?;
+                assert_eq!(failed.actual_input_state, "view_only");
+                assert_eq!(failed.applied_revision, acquire.control_revision);
+                assert_eq!(
+                    failed.last_error.as_deref(),
+                    Some("Keyboard handback could not be confirmed. Check Watch.")
+                );
+                connection.release_attachment(&app);
+                let ended = app.store.cmux_session_surface(&surface.id)?;
+                assert_eq!(ended.surface_state, "retired");
+                assert_eq!(ended.attachment_state, "ended");
+                assert_eq!(ended.last_error, failed.last_error);
+                assert_eq!(
+                    app.supervisor
+                        .fixture_keyboard_returned(&binding.session_id),
+                    Some(false)
+                );
+                finish(app)?;
+                continue;
+            }
+            let taking = case == "hold_acquire";
+            let pending = if taking {
+                acquire
+            } else {
+                assert_eq!(sync(&mut connection)?.result["state"], "control");
+                if matches!(case, "renewal" | "input" | "resize") {
+                    let store = app.store.clone();
+                    let before = store.active_input_lease_owner(&binding.session_id)?;
+                    crate::store::AFTER_INPUT_INSPECTION.set(Some(Box::new(move || {
+                        request(&store, &acquire, Release).unwrap();
+                    })));
+                    let result = dispatch(
+                        late_persistent_request(case),
+                        &app,
+                        &shutdown,
+                        &serde_json::json!({}),
+                        &mut connection,
+                    );
+                    assert!(result
+                        .err()
+                        .unwrap()
+                        .is::<crate::store::CmuxControlChanged>());
+                    assert!(crate::store::AFTER_INPUT_INSPECTION.take().is_none());
+                    assert_eq!(
+                        before,
+                        app.store.active_input_lease_owner(&binding.session_id)?
+                    );
+                    app.store.cmux_session_surface(&surface.id)?
+                } else {
+                    request(&app.store, &acquire, Release)?
+                }
+            };
+            let prior = connection.attachment()?.lease.clone();
+            if case == "missing" {
+                app.store
+                    .revoke_input_lease_for_session(&binding.session_id)?;
+                connection.attachment.as_mut().unwrap().lease = None;
+                assert!(sync(&mut connection).is_err());
+                let failed = app.store.cmux_session_surface(&surface.id)?;
+                assert_eq!(failed.actual_input_state, "view_only");
+                assert!(failed.last_error.is_some());
+                assert_eq!(
+                    app.supervisor
+                        .fixture_keyboard_returned(&binding.session_id),
+                    Some(false)
+                );
+                request(&app.store, &failed, Acquire)?;
+                assert_eq!(sync(&mut connection)?.result["state"], "control");
+                assert!(connection.attachment()?.lease != prior);
+                finish(app)?;
+                continue;
+            }
+            if matches!(case, "renewal" | "input" | "resize") {
+                assert!(pending.control_revision > pending.applied_revision);
+                assert_eq!(connection.attachment()?.lease, prior);
+                app.store
+                    .verify_attachment_input(&binding, prior.as_deref().unwrap())?;
+                let current = app.store.cmux_session_surface(&surface.id)?;
+                assert_eq!(current.applied_revision, pending.applied_revision);
+                assert_eq!(current.actual_input_state, "control");
+                assert_eq!(persistent_sync_payload(&current, "")["state"], "view_only");
+                assert_eq!(
+                    app.supervisor
+                        .fixture_keyboard_returned(&binding.session_id),
+                    Some(false)
+                );
+            }
+            if matches!(case, "detach" | "disconnect") {
+                if case == "detach" {
+                    dispatch(
+                        ControlRequest::AttachmentDetach {
+                            return_keyboard: false,
+                        },
+                        &app,
+                        &shutdown,
+                        &serde_json::json!({}),
+                        &mut connection,
+                    )?;
+                } else {
+                    connection.release_attachment(&app);
+                }
+                let ended = app.store.cmux_session_surface(&surface.id)?;
+                assert_eq!(ended.attachment_state, "ended");
+                assert_eq!(ended.applied_revision, pending.applied_revision);
+                assert_eq!(ended.control_revision, pending.control_revision);
+                assert!(app
+                    .store
+                    .active_input_lease_owner(&binding.session_id)?
+                    .is_none());
+                assert_eq!(
+                    app.supervisor
+                        .fixture_keyboard_returned(&binding.session_id),
+                    Some(false)
+                );
+                finish(app)?;
+                continue;
+            }
+            let store = app.store.clone();
+            let target = pending.clone();
+            crate::store::AFTER_INPUT_INSPECTION.set(Some(Box::new(move || match case {
+                "hold_acquire" | "hold_release" => {
+                    store
+                        .mark_cmux_session_surface_observation_unknown(
+                            &target.id,
+                            &target.service_boot_id,
+                            "uncertain observation",
+                        )
+                        .unwrap();
+                }
+                "superseded" | "post_commit" | "newer_release" => {
+                    let action = if case == "newer_release" {
+                        Release
+                    } else {
+                        Acquire
+                    };
+                    let supersede = move || request(&store, &target, action);
+                    if case != "superseded" {
+                        crate::supervisor::AFTER_KEYBOARD_RELEASE.set(Some(Box::new(move || {
+                            supersede()?;
+                            bail!("fixture helper disconnected after release")
+                        })));
+                    } else {
+                        supersede().unwrap();
+                    }
+                }
+                "released" => store
+                    .revoke_input_lease_for_session(&target.binding.session_id)
+                    .unwrap(),
+                _ => (),
+            })));
+            let result = sync(&mut connection);
+            assert!(crate::store::AFTER_INPUT_INSPECTION.take().is_none());
+            let current = app.store.cmux_session_surface(&surface.id)?;
+            let preserved = case.starts_with("hold") || case == "superseded";
+            if matches!(case, "post_commit" | "newer_release") {
+                assert!(result.is_err());
+                assert!(connection.attachment()?.lease.is_none());
+                assert_eq!(current.applied_revision, pending.control_revision);
+                assert_eq!(current.control_revision, pending.control_revision + 1);
+                assert_eq!(current.actual_input_state, "view_only");
+                assert!(current.last_error.is_none());
+                assert!(app
+                    .store
+                    .active_input_lease_owner(&binding.session_id)?
+                    .is_none());
+                let next = sync(&mut connection)?.result;
+                assert_eq!(next["applied_revision"], current.control_revision);
+                if case == "newer_release" {
+                    assert_eq!(current.desired_input_state, "view_only");
+                    assert_eq!(next["state"], "view_only");
+                    assert!(connection.attachment()?.lease.is_none());
+                } else {
+                    assert_eq!(current.desired_input_state, "control");
+                    assert_eq!(next["state"], "control");
+                    assert!(connection.attachment()?.lease != prior);
+                    app.store
+                        .verify_attachment_input(&binding, connection.lease()?.1)?;
+                }
+            } else if preserved {
+                if case.starts_with("hold") {
+                    assert_eq!(result?.result["state"], "unknown_live");
+                    assert_eq!(current.control_revision, pending.control_revision);
+                    assert!(!app.store.acknowledge_cmux_attachment_control(
+                        &surface.id,
+                        boot,
+                        &binding,
+                        surface.binding_revision,
+                        pending.control_revision,
+                        "view_only",
+                        None,
+                    )?);
+                    assert!(!app.store.reconcile_cmux_attachment_control(
+                        &surface.id,
+                        boot,
+                        &binding,
+                        surface.binding_revision,
+                        pending.control_revision,
+                        "view_only",
+                        None,
+                    )?);
+                } else {
+                    assert!(result.is_err());
+                    assert_eq!(current.control_revision, pending.control_revision + 1);
+                    assert_eq!(current.desired_input_state, "control");
+                }
+                assert_eq!(current.applied_revision, pending.applied_revision);
+                assert_eq!(current.actual_input_state, pending.actual_input_state);
+                if case == "superseded" {
+                    let next = sync(&mut connection)?.result;
+                    assert_eq!(next["state"], "control");
+                    assert_eq!(next["applied_revision"], current.control_revision);
+                }
+                assert_eq!(connection.attachment()?.lease, prior);
+                if let Some(token) = prior {
+                    app.store.verify_attachment_input(&binding, &token)?;
+                }
+            } else {
+                assert_eq!(result.is_err(), case == "released");
+                assert_eq!(current.applied_revision, pending.control_revision);
+                assert_eq!(current.actual_input_state, "view_only");
+                assert!(connection.attachment()?.lease.is_none());
+            }
+            assert_eq!(
+                app.store
+                    .active_input_lease_owner(&binding.session_id)?
+                    .is_some(),
+                (preserved && !taking) || case == "post_commit"
+            );
+            assert_eq!(
+                app.supervisor
+                    .fixture_keyboard_returned(&binding.session_id),
+                listed
+                    .then_some(taking || matches!(case, "helper" | "renewal" | "input" | "resize"))
+            );
+            finish(app)?;
+        }
+        Ok(())
+    }
+
     fn close_on_exec(fd: RawFd) -> bool {
         unsafe { libc::fcntl(fd, libc::F_GETFD) & libc::FD_CLOEXEC != 0 }
     }
@@ -3785,9 +4085,149 @@ mod tests {
             "input" => ControlRequest::AttachmentSendInput {
                 data_base64: "eA==".to_owned(),
             },
+            "return" | "paste" => ControlRequest::AttachmentSendInput {
+                data_base64: base64::engine::general_purpose::STANDARD.encode(
+                    if operation == "return" {
+                        "\r"
+                    } else {
+                        "\x1b[200~a\rb\x1b[201~"
+                    },
+                ),
+            },
             "resize" => ControlRequest::AttachmentResize { rows: 24, cols: 80 },
             _ => unreachable!("unknown late persistent operation {operation}"),
         }
+    }
+
+    #[test]
+    fn persistent_operations_recheck_surface_and_reconcile_late_failures() -> Result<()> {
+        for (change, operation) in [
+            ("unknown", "input"),
+            ("unknown", "return"),
+            ("unknown", "paste"),
+            ("unknown", "renewal"),
+            ("unknown", "resize"),
+            ("workspace", "input"),
+            ("workspace", "resize"),
+            ("replacement", "input"),
+            ("partial", "paste"),
+            ("valid", "input"),
+        ] {
+            let (root, app, mut binding) = control_test_application();
+            let output = root.join("keyboard-output");
+            let file = std::fs::File::create(&output)?;
+            if change == "partial" {
+                // The fixed buffer accepts one byte and then reports WriteZero.
+                let sink = std::io::Cursor::new(vec![0u8; 1].into_boxed_slice());
+                app.supervisor
+                    .attach_keyboard_fixture(&mut binding, sink, Some(false))?;
+            } else {
+                app.supervisor
+                    .attach_keyboard_fixture(&mut binding, file, Some(false))?;
+            }
+            let boot = app.service_boot_id();
+            let surface = open_persistent_surface(&app, boot, &binding);
+            let (surface, lease) = grant_persistent_controller(&app, boot, &binding, &surface);
+            let mut connection = persistent_connection(binding.clone(), &surface, lease.clone());
+            let (shutdown, _) = watch::channel(false);
+            let mut send = |request| {
+                dispatch(
+                    request,
+                    &app,
+                    &shutdown,
+                    &serde_json::json!({}),
+                    &mut connection,
+                )
+            };
+            let store = app.store.clone();
+            let target = surface.clone();
+            crate::store::AFTER_INPUT_INSPECTION.set(Some(Box::new(move || match change {
+                "unknown" => {
+                    store.mark_cmux_session_surface_observation_unknown(
+                        &target.id, &target.service_boot_id, "fixture unknown",
+                    ).unwrap();
+                }
+                "workspace" => {
+                    store.lock().unwrap().execute(
+                        "UPDATE tasks SET version=version+1 WHERE id='task'", [],
+                    ).unwrap();
+                }
+                "replacement" => {
+                    store.lock().unwrap().execute(
+                        "UPDATE input_leases SET owner_id='other',lease_id_hash=?1 WHERE session_id=?2",
+                        params![crate::auth::hash_secret("replacement"), target.binding.session_id],
+                    ).unwrap();
+                }
+                _ => (),
+            })));
+            let result = send(late_persistent_request(operation));
+            assert!(crate::store::AFTER_INPUT_INSPECTION.take().is_none());
+            if change == "valid" {
+                result?;
+                for operation in ["paste", "return", "renewal"] {
+                    send(late_persistent_request(operation))?;
+                }
+                assert_eq!(std::fs::read(&output)?, b"x\x1b[200~a\rb\x1b[201~\r");
+                app.store.verify_attachment_input(&binding, &lease)?;
+            } else {
+                let error = result.err().unwrap();
+                assert_eq!(
+                    error.is::<crate::store::CmuxControlChanged>(),
+                    change == "unknown"
+                );
+                assert_eq!(
+                    error.is::<crate::supervisor::TerminalEffectUncertain>(),
+                    change == "partial"
+                );
+                if change == "replacement" {
+                    app.store.verify_attachment_input(&binding, "replacement")?;
+                    assert!(send(ControlRequest::AttachmentControlSync).is_err());
+                }
+                let current = app.store.cmux_session_surface(&surface.id)?;
+                assert_eq!(current.actual_input_state, "view_only");
+                if change == "unknown" {
+                    assert_eq!(current.last_error.as_deref(), Some("fixture unknown"));
+                }
+                if operation == "renewal" {
+                    let expiry: String = app.store.lock()?.query_row(
+                        "SELECT expires_at FROM input_leases WHERE session_id=?1",
+                        [&binding.session_id],
+                        |row| row.get(0),
+                    )?;
+                    assert_eq!(expiry, "2999-01-01T00:00:00Z");
+                }
+                if operation == "return" {
+                    let receipts: i64 = app.store.lock()?.query_row(
+                        "SELECT COUNT(*) FROM audit_events WHERE entity_id=?1
+                         AND event_code IN ('first_use.keyboard_reserved','first_use.keyboard_submitted')",
+                        [&binding.session_id],
+                        |row| row.get(0),
+                    )?;
+                    assert_eq!(receipts, 0);
+                }
+                let sync = send(ControlRequest::AttachmentControlSync)?;
+                assert_eq!(
+                    sync.result["state"],
+                    if change == "unknown" {
+                        "unknown_live"
+                    } else {
+                        "view_only"
+                    }
+                );
+                assert!(connection.attachment()?.lease.is_none());
+                assert!(app.store.verify_attachment_input(&binding, &lease).is_err());
+                assert!(std::fs::read(&output)?.is_empty());
+                assert_eq!(
+                    app.supervisor
+                        .fixture_keyboard_returned(&binding.session_id),
+                    Some(false)
+                );
+            }
+            std::fs::remove_dir(&app.paths.socket_dir)?;
+            drop(app);
+            std::fs::remove_dir_all(root)?;
+        }
+        Ok(())
     }
 
     fn assert_late_persistent_cleanup(lifecycle: &str, operation: &str) {

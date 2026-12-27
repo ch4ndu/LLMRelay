@@ -639,6 +639,17 @@ fn frozen_lesson_rechecks_bytes_and_correction_before_reservation() -> Result<()
     );
     assert!(reserve(&response)?.is_none());
     response.projection_changes = store.lock()?.total_changes();
+    // Model a peer commit: the connection counter matches but the stamp predates the correction.
+    assert!(reserve_lesson_response(
+        &store,
+        &context,
+        &response,
+        &frame,
+        deadline,
+        stamp,
+        |_| panic!("unchanged connection counter must not trigger a rebuild")
+    )?
+    .is_none());
     assert!(reserve(&response)?.is_some());
     {
         let mut db = store.lock()?;

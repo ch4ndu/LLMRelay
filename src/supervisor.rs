@@ -4,7 +4,7 @@ use crate::domain::{
     Provider, RolePeerProvenance, SessionOwner,
 };
 use crate::providers::{PreparedLaunch, ProviderProcess};
-use crate::store::{InputLeasePurpose, Store};
+use crate::store::{CmuxControl, InputLeasePurpose, Store};
 use crate::transcript::{self, TranscriptSink};
 use anyhow::{anyhow, bail, Context, Result};
 use chrono::{Duration, Utc};
@@ -20,6 +20,16 @@ use std::time::{Duration as StdDuration, Instant};
 
 const SERVICE_STOP_SETTLING_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
 pub(crate) const GRACEFUL_STOP_SECONDS: i64 = 30;
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static AFTER_KEYBOARD_RELEASE: std::cell::Cell<Option<Box<dyn FnOnce() -> Result<()>>>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("The terminal operation may have taken effect. Check Watch before trying again.")]
+pub(crate) struct TerminalEffectUncertain;
 
 #[derive(Clone)]
 pub struct Supervisor {
@@ -2291,7 +2301,7 @@ impl Supervisor {
 
     pub(crate) fn acquire_input_for(
         &self,
-        purpose: InputLeasePurpose,
+        purpose: InputLeasePurpose<'_>,
         session_id: &str,
         owner_id: &str,
         seconds: i64,
@@ -2305,6 +2315,11 @@ impl Supervisor {
             .lock()
             .map_err(|_| anyhow!("session I/O boundary poisoned"))?;
         let binding = self.live_attachment_binding_locked(&handle, None)?;
+        if let InputLeasePurpose::Persistent(control) = purpose {
+            if control.binding != &binding {
+                return Err(crate::store::CmuxControlChanged.into());
+            }
+        }
         let secret = crate::auth::issue_secret();
         let process_json = serde_json::to_string(&binding.process)?;
         let expires_at = (Utc::now() + Duration::seconds(seconds)).to_rfc3339();
@@ -2319,7 +2334,7 @@ impl Supervisor {
         )?;
         // Automated guidance uses a lease too, but does not take the keyboard
         // back from a helper the operator already returned.
-        if purpose == crate::store::InputLeasePurpose::HumanControl {
+        if !matches!(purpose, InputLeasePurpose::AutomatedGuidance) {
             if let Some(helper) = handle
                 .role_mcp_helper
                 .lock()
@@ -2367,6 +2382,16 @@ impl Supervisor {
         lease_secret: &str,
         seconds: i64,
     ) -> Result<String> {
+        self.renew_bound_input(binding, lease_secret, seconds, None)
+    }
+
+    pub(crate) fn renew_bound_input(
+        &self,
+        binding: &AttachmentBinding,
+        lease_secret: &str,
+        seconds: i64,
+        control: Option<CmuxControl<'_>>,
+    ) -> Result<String> {
         if !(1..=300).contains(&seconds) {
             bail!("input lease duration must be between 1 and 300 seconds")
         }
@@ -2377,12 +2402,13 @@ impl Supervisor {
             .map_err(|_| anyhow!("session I/O boundary poisoned"))?;
         self.verify_attachment_binding_locked(&handle, binding, None)?;
         let expires_at = (Utc::now() + Duration::seconds(seconds)).to_rfc3339();
-        self.store.renew_input_lease(
+        self.store.renew_bound_input_lease(
             &binding.session_id,
             lease_secret,
             &serde_json::to_string(&binding.process)?,
             &binding.role_generation_id,
             &expires_at,
+            control,
         )?;
         Ok(expires_at)
     }
@@ -2520,10 +2546,10 @@ impl Supervisor {
     ) -> Result<()> {
         {
             let connection = self.store.lock()?;
-            crate::store::require_current_report_reminder(&connection, guidance_id)?;
+            crate::store::preflight_report_reminder(&connection, guidance_id)?;
         }
         let binding = self.establish_attachment_for_guidance(session_id, Some(guidance_id))?;
-        self.write_attachment_input_for_guidance(&binding, lease_secret, bytes, Some(guidance_id))
+        self.write_bound_input(&binding, lease_secret, bytes, Some(guidance_id), None)
     }
 
     pub fn write_attachment_input(
@@ -2532,15 +2558,16 @@ impl Supervisor {
         lease_secret: &str,
         bytes: &[u8],
     ) -> Result<()> {
-        self.write_attachment_input_for_guidance(binding, lease_secret, bytes, None)
+        self.write_bound_input(binding, lease_secret, bytes, None, None)
     }
 
-    fn write_attachment_input_for_guidance(
+    pub(crate) fn write_bound_input(
         &self,
         binding: &AttachmentBinding,
         lease_secret: &str,
         bytes: &[u8],
         guidance_id: Option<&str>,
+        control: Option<CmuxControl<'_>>,
     ) -> Result<()> {
         if bytes.len() > 64 * 1024 {
             bail!("one input write is limited to 64 KiB")
@@ -2554,6 +2581,9 @@ impl Supervisor {
                 _ => Store::reminder_guidance_for_lease(&connection, &binding.session_id)?,
             }
         };
+        if control.is_some() && (reminder.is_some() || guidance_id.is_some()) {
+            return Err(crate::store::InputLeaseLost.into());
+        }
         let handle = self.attachment_handle(binding, reminder.as_deref())?;
         let mut boundary = handle
             .io_boundary
@@ -2563,11 +2593,13 @@ impl Supervisor {
         let human = reminder.is_none() && guidance_id.is_none();
         let mut next = *boundary;
         let submitted = human && next.has_submission(bytes);
+        let mut attempted = false;
         let mut write = || -> Result<()> {
             let mut input = handle
                 .input
                 .lock()
                 .map_err(|_| anyhow!("PTY input lock poisoned"))?;
+            attempted = true;
             let result = input.write_all(bytes).and_then(|_| input.flush());
             if human {
                 // A partial write leaves the PTY's paste state unknown.
@@ -2578,11 +2610,20 @@ impl Supervisor {
             Ok(())
         };
         if submitted {
-            return self
+            if control.is_none() {
+                return self
+                    .store
+                    .write_keyboard_submission(binding, lease_secret, write);
+            }
+            let result = self
                 .store
-                .write_keyboard_submission(binding, lease_secret, write);
+                .write_bound_submission(binding, lease_secret, control, write);
+            return if attempted {
+                result.context(TerminalEffectUncertain)
+            } else {
+                result
+            };
         }
-        let process_json = serde_json::to_string(&binding.process)?;
         if let Some(guidance) = reminder {
             if !self.native_idle_ready(&binding.session_id)? {
                 return Err(crate::store::ReportReminderRefused(
@@ -2590,41 +2631,24 @@ impl Supervisor {
                 )
                 .into());
             }
-            let mut connection = self.store.lock()?;
-            // Serialize the final lease and reminder checks, then keep only the
-            // session I/O boundary while writing to the PTY.
-            let transaction =
-                connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            crate::store::require_current_report_reminder(&transaction, &guidance)?;
-            let exact_lease: bool = transaction.query_row(
-                "SELECT EXISTS(SELECT 1 FROM input_leases WHERE session_id=?1 AND lease_id_hash=?2)",
-                rusqlite::params![binding.session_id, crate::auth::hash_secret(lease_secret)],
-                |row| row.get(0),
-            )?;
-            if !exact_lease {
-                return Err(crate::store::ReportReminderRefused(
-                    "The reminder was cancelled because its input lease was replaced.".into(),
-                )
-                .into());
-            }
-            crate::store::verify_input_lease_in(
-                &transaction,
-                &binding.session_id,
+            crate::store::verify_reminder_input(
+                &mut self.store.admission_connection()?,
+                binding,
                 lease_secret,
-                &process_json,
-                &binding.role_generation_id,
+                &guidance,
             )?;
-            transaction.commit()?;
-            drop(connection);
-            return write();
+        } else if control.is_some() {
+            self.store
+                .verify_bound_input(binding, lease_secret, control)?;
+        } else {
+            self.store.verify_attachment_input(binding, lease_secret)?;
         }
-        self.store.verify_input_lease(
-            &binding.session_id,
-            lease_secret,
-            &process_json,
-            &binding.role_generation_id,
-        )?;
-        write()
+        let result = write();
+        if attempted && control.is_some() {
+            result.context(TerminalEffectUncertain)
+        } else {
+            result
+        }
     }
 
     pub fn release_input(&self, session_id: &str, lease_secret: &str) -> Result<()> {
@@ -2647,6 +2671,26 @@ impl Supervisor {
             .release_input_lease(&binding.session_id, lease_secret)
     }
 
+    pub(crate) fn release_rejected_cmux_input(
+        &self,
+        binding: &AttachmentBinding,
+        owner: &str,
+        lease: &str,
+        surface: &str,
+        boot: &str,
+        revision: i64,
+        reason: &str,
+    ) -> Result<bool> {
+        let handle = self.attached_handle(&binding.session_id)?;
+        let _io = handle
+            .as_ref()
+            .map(|handle| handle.io_boundary.lock())
+            .transpose()
+            .map_err(|_| anyhow!("session I/O boundary poisoned"))?;
+        self.store
+            .release_rejected_cmux_input(binding, owner, lease, surface, boot, revision, reason)
+    }
+
     pub fn resize(&self, session_id: &str, lease_secret: &str, rows: u16, cols: u16) -> Result<()> {
         let binding = self.establish_attachment(session_id)?;
         self.resize_attachment(&binding, lease_secret, rows, cols)
@@ -2659,6 +2703,17 @@ impl Supervisor {
         rows: u16,
         cols: u16,
     ) -> Result<()> {
+        self.resize_bound_attachment(binding, lease_secret, rows, cols, None)
+    }
+
+    pub(crate) fn resize_bound_attachment(
+        &self,
+        binding: &AttachmentBinding,
+        lease_secret: &str,
+        rows: u16,
+        cols: u16,
+        control: Option<CmuxControl<'_>>,
+    ) -> Result<()> {
         if !(10..=300).contains(&rows) || !(20..=500).contains(&cols) {
             bail!("terminal size must be 10..300 rows and 20..500 columns")
         }
@@ -2668,13 +2723,9 @@ impl Supervisor {
             .lock()
             .map_err(|_| anyhow!("session I/O boundary poisoned"))?;
         self.verify_attachment_binding_locked(&handle, binding, None)?;
-        self.store.verify_input_lease(
-            &binding.session_id,
-            lease_secret,
-            &serde_json::to_string(&binding.process)?,
-            &binding.role_generation_id,
-        )?;
-        handle
+        self.store
+            .verify_bound_input(binding, lease_secret, control)?;
+        let result = handle
             ._master
             .lock()
             .map_err(|_| anyhow!("PTY master lock poisoned"))?
@@ -2685,8 +2736,12 @@ impl Supervisor {
                 cols,
                 pixel_width: 0,
                 pixel_height: 0,
-            })?;
-        Ok(())
+            });
+        if control.is_some() {
+            result.context(TerminalEffectUncertain)
+        } else {
+            result
+        }
     }
 
     pub fn native_idle_ready(&self, session_id: &str) -> Result<bool> {
@@ -3843,6 +3898,18 @@ impl Supervisor {
         binding: &AttachmentBinding,
         lease: &str,
     ) -> Result<()> {
+        self.return_bound_input(binding, &mut Some(lease.to_owned()), None)
+    }
+
+    pub(crate) fn return_bound_input(
+        &self,
+        binding: &AttachmentBinding,
+        local_lease: &mut Option<String>,
+        control: Option<crate::store::CmuxControl<'_>>,
+    ) -> Result<()> {
+        let lease = local_lease
+            .as_deref()
+            .context("This attachment has no keyboard lease.")?;
         let handle = self.attachment_handle(binding, None)?;
         let _io = handle
             .io_boundary
@@ -3853,16 +3920,19 @@ impl Supervisor {
             .role_mcp_helper
             .lock()
             .map_err(|_| anyhow!("role helper state poisoned"))?;
-        let Some(helper) = listed.as_mut() else {
+        if listed.is_none() && control.is_none() {
             return self.store.release_input_lease(&binding.session_id, lease);
+        }
+        self.store.return_helper_input(binding, lease, control)?;
+        // The release committed even if helper validation or the PTY write fails.
+        *local_lease = None;
+        #[cfg(test)]
+        if let Some(after_release) = AFTER_KEYBOARD_RELEASE.take() {
+            after_release()?;
+        }
+        let Some(helper) = listed.as_mut() else {
+            return Ok(());
         };
-        self.store.verify_input_lease(
-            &binding.session_id,
-            lease,
-            &serde_json::to_string(&binding.process)?,
-            &binding.role_generation_id,
-        )?;
-        self.store.release_input_lease(&binding.session_id, lease)?;
         if !native_start_marker(helper.identity.pid)
             .is_ok_and(|start| same_process_start(&start, &helper.identity.native_start_marker))
         {
@@ -5092,6 +5162,46 @@ exit 23
     }
 
     impl Supervisor {
+        pub(crate) fn attach_keyboard_fixture(
+            &self,
+            binding: &mut AttachmentBinding,
+            output: impl Write + Send + 'static,
+            returned: Option<bool>,
+        ) -> Result<()> {
+            let pid = std::process::id();
+            binding.process.pid = pid;
+            // SAFETY: getpgrp takes no arguments and only reads the test process group.
+            binding.process.process_group_id = unsafe { libc::getpgrp() };
+            binding.process.native_start_marker = native_start_marker(pid)?;
+            self.store.lock()?.execute(
+                "UPDATE sessions SET process_identity_json=?1 WHERE id=?2",
+                rusqlite::params![serde_json::to_string(&binding.process)?, binding.session_id],
+            )?;
+            self.attach_manager_notice_fixture(binding);
+            let handle = self.handle(&binding.session_id)?;
+            *handle.input.lock().unwrap() = Box::new(output);
+            *handle.role_mcp_helper.lock().unwrap() =
+                returned.map(|keyboard_returned| RoleMcpHelper {
+                    image: image("/package/agentpane"),
+                    identity: NativeHelperIdentity {
+                        pid,
+                        native_start_marker: binding.process.native_start_marker.clone(),
+                    },
+                    keyboard_returned,
+                });
+            Ok(())
+        }
+
+        pub(crate) fn fixture_keyboard_returned(&self, session: &str) -> Option<bool> {
+            self.handle(session)
+                .unwrap()
+                .role_mcp_helper
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|helper| helper.keyboard_returned)
+        }
+
         pub(crate) fn attach_manager_notice_fixture(&self, binding: &AttachmentBinding) {
             let mut handle = make_handle(
                 &binding.session_id,
@@ -7930,11 +8040,12 @@ exit 23
                             .unwrap_err()
                     } else {
                         supervisor
-                            .write_attachment_input_for_guidance(
+                            .write_bound_input(
                                 &binding,
                                 &lease,
                                 paste.as_bytes(),
                                 Some(first_id),
+                                None,
                             )
                             .unwrap_err()
                     };
@@ -8558,7 +8669,42 @@ exit 23
         );
         assert_eq!(facts(), "queued:none|0|0|active");
         assert!(std::fs::read(&terminal_input).unwrap().is_empty());
-        supervisor.acquire_input(session, "human", 30).unwrap();
+        let (lease, _) = supervisor.acquire_input(session, "human", 30).unwrap();
+        let binding = supervisor.establish_attachment(session).unwrap();
+        let handle = supervisor.handle(session).unwrap();
+        // Force a zero-row release even after the helper's lease check passed.
+        store
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER refuse_release BEFORE UPDATE OF revoked_at ON input_leases
+                 BEGIN SELECT RAISE(IGNORE); END;",
+            )
+            .unwrap();
+        for listed in [false, true] {
+            *handle.role_mcp_helper.lock().unwrap() = listed.then(|| RoleMcpHelper {
+                image: image("/package/agentpane"),
+                identity: NativeHelperIdentity {
+                    pid,
+                    native_start_marker: process.native_start_marker.clone(),
+                },
+                keyboard_returned: false,
+            });
+            let error = supervisor
+                .return_operator_input(&binding, &lease)
+                .unwrap_err();
+            assert!(error.is::<crate::store::InputLeaseLost>(), "{error:#}");
+            assert_eq!(
+                handle
+                    .role_mcp_helper
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .map(|helper| helper.keyboard_returned),
+                listed.then_some(false)
+            );
+            assert!(std::fs::read(&terminal_input).unwrap().is_empty());
+        }
         assert_eq!(
             store
                 .lock()

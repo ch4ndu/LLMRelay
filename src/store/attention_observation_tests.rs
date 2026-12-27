@@ -375,6 +375,136 @@ impl Drop for ObservedSession {
     }
 }
 
+fn original_folder_keyboard() -> Result<(ObservedSession, AttachmentBinding)> {
+    let session = ObservedSession::new("keyboard");
+    session.execute(
+        "INSERT INTO workspaces(id,attempt_id,repository_identity,path,base_revision,
+            worktree_head,policy_json,state,created_at,updated_at)
+         VALUES('w','a','attention-fixture','/tmp/agentpane-attention','base','base',
+            json_object('workspace_mode','main_checkout'),'ready','now','now');
+         INSERT INTO tasks(id,project_id,title,lifecycle,created_at,updated_at)
+         VALUES('b','p','other','in_progress','now','now');",
+    );
+    session.store.acquire_input_lease(
+        "s",
+        "lease",
+        "viewer",
+        PROCESS,
+        "g",
+        "9999-01-01T00:00:00Z",
+    )?;
+    let binding = AttachmentBinding {
+        session_id: "s".into(),
+        role_generation_id: "g".into(),
+        transcript_epoch: "e".into(),
+        process: serde_json::from_str(PROCESS)?,
+    };
+    Ok((session, binding))
+}
+
+fn advance_other_task(store: &Store) {
+    let other = store.clone();
+    AFTER_INPUT_INSPECTION.set(Some(Box::new(move || {
+        let changed = other
+            .lock()
+            .unwrap()
+            .execute("UPDATE tasks SET version=version+1 WHERE id='b'", [])
+            .unwrap();
+        assert_eq!(changed, 1);
+    })));
+}
+
+#[test]
+fn original_folder_keyboard_read_allows_unrelated_progress() -> Result<()> {
+    let (session, _) = original_folder_keyboard()?;
+    advance_other_task(&session.store);
+    session
+        .store
+        .verify_input_lease("s", "lease", PROCESS, "g")?;
+    assert!(AFTER_INPUT_INSPECTION.take().is_none());
+    Ok(())
+}
+
+#[test]
+fn original_folder_keyboard_return_allows_unrelated_progress() -> Result<()> {
+    let (session, binding) = original_folder_keyboard()?;
+    advance_other_task(&session.store);
+    let mut sent = 0;
+    session
+        .store
+        .write_keyboard_submission(&binding, "lease", || {
+            sent += 1;
+            Ok(())
+        })?;
+    assert!(AFTER_INPUT_INSPECTION.take().is_none());
+    assert_eq!(sent, 1);
+    Ok(())
+}
+
+#[test]
+fn original_folder_keyboard_refuses_exit_during_inspection() -> Result<()> {
+    for submit in [false, true] {
+        let (session, binding) = original_folder_keyboard()?;
+        let other = session.store.clone();
+        AFTER_INPUT_INSPECTION.set(Some(Box::new(move || {
+            assert!(other.update_session_exit("s", "e", PROCESS, "{}").unwrap());
+        })));
+        let result = if submit {
+            session
+                .store
+                .write_keyboard_submission(&binding, "lease", || {
+                    panic!("sent input after session exit")
+                })
+        } else {
+            session.store.verify_input_lease("s", "lease", PROCESS, "g")
+        };
+        assert!(AFTER_INPUT_INSPECTION.take().is_none());
+        let error = result.unwrap_err();
+        assert!(error.to_string().contains("no longer current"), "{error:#}");
+        assert!(session.store.active_input_lease_owner("s")?.is_none());
+    }
+    Ok(())
+}
+
+#[test]
+fn original_folder_keyboard_rechecks_grant_and_helper_lease() -> Result<()> {
+    let (session, binding) = original_folder_keyboard()?;
+    session.execute(
+        "INSERT INTO task_access_grants(id,task_id,ready_version,reserved_attempt,attempt_id,
+           folder,scope_hash,state,created_at)
+         VALUES('grant','t',1,'a','a','main_checkout','scope','active','now');",
+    );
+    let other = session.store.clone();
+    AFTER_INPUT_INSPECTION.set(Some(Box::new(move || {
+        let changed = other
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE task_access_grants SET state='revoked' WHERE id='grant'",
+                [],
+            )
+            .unwrap();
+        assert_eq!(changed, 1);
+    })));
+    let error = session
+        .store
+        .verify_attachment_input(&binding, "lease")
+        .unwrap_err();
+    assert!(error.to_string().contains("workspace changed"), "{error:#}");
+
+    let other = session.store.clone();
+    AFTER_INPUT_INSPECTION.set(Some(Box::new(move || {
+        other.revoke_input_lease_for_session("s").unwrap();
+    })));
+    let error = session
+        .store
+        .return_helper_input(&binding, "lease", None)
+        .unwrap_err();
+    assert!(error.to_string().contains("owner changed"), "{error:#}");
+    session.store.release_input_lease("s", "lease")?;
+    Ok(())
+}
+
 fn agy_turn(
     fixture: &ObservedSession,
 ) -> Result<(crate::domain::HookInvocation, RolePeerProvenance)> {
@@ -1739,6 +1869,124 @@ fn report_reminder_selection_rechecks_policy_report_turn_and_permission() {
         .reserve_report_reminder(&selected)
         .unwrap()
         .is_none());
+}
+
+#[test]
+fn report_reminder_queue_rechecks_authority_after_concurrent_commits() -> Result<()> {
+    let session = ObservedSession::codex_capacity();
+    session.enable_report_reminders();
+    session.execute(
+        "INSERT INTO tasks(id,project_id,title,lifecycle,created_at,updated_at)
+         VALUES('b','p','other','in_progress','now','now');
+         INSERT INTO task_access_grants(id,task_id,ready_version,reserved_attempt,attempt_id,
+            folder,scope_hash,state,created_at)
+         VALUES('grant','t',1,'a','a','main_checkout','scope','active','now')",
+    );
+    let store = &session.store;
+    let selected = crate::workflow::report_reminder_binding(&*store.lock()?, "s", None)?.unwrap();
+    let disable = "UPDATE projects SET settings_json=json_set(settings_json,'$.role_report_reminders',json('false'))";
+    let enable = "UPDATE projects SET settings_json=json_set(settings_json,'$.role_report_reminders',json('true'))";
+    let during_inspection = |sql: &'static str| {
+        let other = store.clone();
+        AFTER_INPUT_INSPECTION.set(Some(Box::new(move || {
+            assert_eq!(other.lock().unwrap().execute(sql, []).unwrap(), 1);
+        })));
+    };
+    during_inspection("UPDATE task_access_grants SET state='revoked' WHERE id='grant'");
+    assert!(store.reserve_report_reminder(&selected)?.is_none());
+    assert!(AFTER_INPUT_INSPECTION.take().is_none());
+    session.execute("UPDATE task_access_grants SET state='active' WHERE id='grant'");
+    during_inspection(disable);
+    assert!(store.reserve_report_reminder(&selected)?.is_none());
+    assert!(AFTER_INPUT_INSPECTION.take().is_none());
+    session.execute(enable);
+    advance_other_task(store);
+    let reminder = store.reserve_report_reminder(&selected)?.unwrap();
+    assert!(AFTER_INPUT_INSPECTION.take().is_none());
+    assert_eq!(reminder["ordinal"], 1);
+    let id = reminder["guidance_id"].as_str().unwrap();
+
+    session.execute(disable);
+    during_inspection(enable);
+    assert!(store.cancel_stale_report_reminder(id)?.is_none());
+    assert!(AFTER_INPUT_INSPECTION.take().is_none());
+    assert_eq!(
+        session.scalar::<String>("SELECT state FROM guidance_messages"),
+        "queued"
+    );
+    session.execute(disable);
+    advance_other_task(store);
+    assert!(store.cancel_stale_report_reminder(id)?.is_some());
+    assert!(AFTER_INPUT_INSPECTION.take().is_none());
+    assert!(store.cancel_stale_report_reminder(id)?.is_none());
+    assert_eq!(
+        session.scalar::<i64>(
+            "SELECT COUNT(*) FROM audit_events WHERE event_code='role.report_reminder.cancelled'"
+        ),
+        1
+    );
+    Ok(())
+}
+
+#[test]
+fn report_reminder_admission_allows_other_tasks_and_rechecks_settings() -> Result<()> {
+    let session = ObservedSession::codex_capacity();
+    session.enable_report_reminders();
+    session.execute(
+        "INSERT INTO tasks(id,project_id,title,lifecycle,created_at,updated_at)
+         VALUES('b','p','other','in_progress','now','now')",
+    );
+    let store = &session.store;
+    let selected = crate::workflow::report_reminder_binding(&*store.lock()?, "s", None)?.unwrap();
+    let reminder = store.reserve_report_reminder(&selected)?.unwrap();
+    let id = reminder["guidance_id"].as_str().unwrap();
+    store.acquire_input_lease_for(
+        InputLeasePurpose::AutomatedGuidance,
+        "s",
+        "fixture",
+        &format!("guidance:{id}"),
+        PROCESS,
+        "g",
+        "9999-01-01T00:00:00Z",
+    )?;
+    advance_other_task(store);
+    assert!(
+        store.reserve_leased_guidance(
+            id,
+            "s",
+            "e",
+            None,
+            REPORT_REMINDER_PROMPT,
+            1,
+            Some("fixture"),
+        )? == GuidanceReservation::Reserved
+    );
+    assert!(AFTER_INPUT_INSPECTION.take().is_none());
+
+    let binding = AttachmentBinding {
+        session_id: "s".into(),
+        role_generation_id: "g".into(),
+        transcript_epoch: "e".into(),
+        process: serde_json::from_str(PROCESS)?,
+    };
+    let mut db = store.admission_connection()?;
+    advance_other_task(store);
+    verify_reminder_input(&mut db, &binding, "fixture", id)?;
+    assert!(AFTER_INPUT_INSPECTION.take().is_none());
+    let other = store.clone();
+    AFTER_INPUT_INSPECTION.set(Some(Box::new(move || {
+        other.lock().unwrap().execute(
+            "UPDATE projects SET settings_json=json_set(settings_json,'$.role_report_reminders',json('false'))",
+            [],
+        ).unwrap();
+    })));
+    let error = verify_reminder_input(&mut db, &binding, "fixture", id).unwrap_err();
+    assert!(error.is::<ReportReminderRefused>(), "{error:#}");
+    assert_eq!(
+        session.scalar::<String>("SELECT state FROM guidance_messages"),
+        "delivery_reserved"
+    );
+    Ok(())
 }
 
 #[test]

@@ -10,7 +10,8 @@ Read the current implementation and only the guides relevant to the task.
 | --- | --- |
 | Product promises, user journeys and regression checks | [Product requirements](PRD.md) |
 | Scope, completion verification, Git identity/authority, completion-driven waits | [Engineering workflow](docs/ENGINEERING_WORKFLOW.md) |
-| Rust implementation/tests, general code quality, Swift client rules, deslop | [Coding standards](docs/CODING_STANDARDS.md) |
+| General code quality, external references, Swift client rules, deslop | [Coding standards](docs/CODING_STANDARDS.md) |
+| Rust implementation, tests and review | [Rust host](docs/RUST_HOST.md) |
 | Product architecture and design decisions | [Research and plan](RESEARCH_AND_PLAN.md) |
 | Application TRIP workflow, roles and review gates | [Workflows](docs/WORKFLOWS.md) |
 | Project initialization and configuration | [Project setup](docs/PROJECT_SETUP.md) |
@@ -28,6 +29,10 @@ and the applicable [Coding standards](docs/CODING_STANDARDS.md).
 Check affected [product requirements](PRD.md) before changing behavior and
 verify the corresponding user journeys before reporting completion.
 Completion requires verifying the actual requested behavior, separately from build success.
+
+For Rust implementation, tests and review, also follow the relevant
+[Rust host rules](docs/RUST_HOST.md). If work can outlive a request, identify
+who owns completion and how to determine the outcome after interruption.
 
 Keep test coverage moderate. Run failures and related cases during repairs.
 Use `./scripts/verify.sh --quick` for routine cross-cutting checks. Reserve

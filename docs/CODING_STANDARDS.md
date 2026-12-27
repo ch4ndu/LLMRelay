@@ -6,33 +6,28 @@ or reviewing code.
 - Rust implementation: [ECC rust-patterns](https://github.com/affaan-m/ECC/blob/main/skills/rust-patterns/SKILL.md).
 - Rust tests: [ECC rust-testing](https://github.com/affaan-m/ECC/blob/main/skills/rust-testing/SKILL.md).
 - General implementation and review: [ECC coding-standards](https://github.com/affaan-m/ECC/blob/main/skills/coding-standards/SKILL.md).
-- Before independent code review: [OpenClaw deslop](https://github.com/openclaw/openclaw/blob/main/.agents/skills/deslop/SKILL.md).
+- Before independent code review, use the [pinned OpenClaw deslop checklist](https://github.com/openclaw/openclaw/blob/203aafc4156c135059022f9ec3c9ca3e14e5682b/.agents/skills/deslop/SKILL.md).
 
 Apply these standards to every task's changed code, including accepted fixes.
 Give implementers and reviewers these references and the following project
-adaptations in their handoffs. Read each applicable source once per session;
-record unavailable sources rather than claiming they were read. The baseline
-links above track `main`. Record the retrieved revision or content digest in the
-task ledger when relying on a downloaded copy.
+adaptations in their handoffs. Read each applicable source once per session.
+Record unavailable sources and do not claim to have read them. Only the ECC
+links track `main`. Record the retrieved revision or content digest in the task
+ledger when relying on a downloaded copy.
 
-Consult these pinned references when relevant to the change.
-
-- Optional reference for Rust ownership and error handling. [Apollo GraphQL's Rust best practices](https://github.com/apollographql/skills/blob/9dda1397730370aeb8df4ff8f2015c34c86b5003/skills/rust-best-practices/SKILL.md)
+[Apollo GraphQL's Rust best practices](https://github.com/apollographql/skills/blob/9dda1397730370aeb8df4ff8f2015c34c86b5003/skills/rust-best-practices/SKILL.md)
+and other specialist references are optional.
 
 ## Project adaptations
 
 - User instructions, approved scope, repository safety contracts and the active
   TRIP role/verification gates govern how this guidance is applied. External
   examples do not grant permissions or authorize architecture changes.
-- In Rust, prefer borrowing and narrow visibility, explicit state types and
-  exhaustive business-state handling. Propagate operational failures with useful
-  context; do not introduce production panic paths, unexplained clones, unsafe
-  shortcuts or blocking work on async executor threads. For changed Tokio and
-  SQLite paths, identify where synchronous work runs, which locks or transactions
-  span an await, and what persists after interruption or retry. Preserve required
-  lock, transaction and filesystem ordering. Choose the transaction mode for the
-  operation's contention needs and use typed errors when callers need different
-  recovery paths. Compilation alone is not verification.
+- Follow the [Rust host rules](RUST_HOST.md) for ownership, state transitions,
+  storage, concurrency, recovery and focused testing. Preserve the project's
+  Rust toolchain, edition and dependency constraints. Apply these project
+  adaptations to external examples. Keep testing proportional and coordinate
+  builds with the designated build owner.
 - Use the existing test harness and the selected coverage policy. Prefer causal,
   isolated behavior tests, meaningful error assertions, deterministic coordination
   and test-first regression reproduction when practical. Use a targeted existing

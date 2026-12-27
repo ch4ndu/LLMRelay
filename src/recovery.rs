@@ -231,6 +231,10 @@ impl RestartSessionFacts {
     }
 
     fn preparation_gate(&self) -> Option<RestartGate> {
+        let manual_retry = self.candidate_state.as_deref() == Some("failed")
+            && self.session_status == "exited"
+            && self.attention == "resume_failed"
+            && self.attempt_status == "needs_input";
         if self.validation_cell.is_some() && self.attempt_status == "capability_validation" {
             Some(RestartGate::IsolatedValidation)
         } else if self.role == "final_verifier" || self.role == "final_reviewer" {
@@ -243,9 +247,11 @@ impl RestartSessionFacts {
             Some(RestartGate::CurrentAttemptMissing)
         } else if self.terminal() {
             Some(RestartGate::TerminalTask)
-        } else if !matches!(self.attention.as_str(), "none" | "restart_parked") {
+        } else if !manual_retry && !matches!(self.attention.as_str(), "none" | "restart_parked") {
             Some(RestartGate::AttentionHeld)
-        } else if !matches!(self.attempt_status.as_str(), "running" | "restart_parked") {
+        } else if !manual_retry
+            && !matches!(self.attempt_status.as_str(), "running" | "restart_parked")
+        {
             Some(RestartGate::AttemptNotRunning)
         } else if !matches!(
             self.generation_status.as_str(),
@@ -694,12 +700,13 @@ pub fn prepare_restart_candidates(store: &Store) -> Result<Vec<serde_json::Value
         } else {
             "pending_reconciliation"
         };
+        // Preparation follows prior-boot reconciliation. An exited session
+        // cannot acquire fresh restart authority from that second pass.
         let state = match (facts.candidate_state.as_deref(), state) {
-            (Some("failed"), "parked") => "failed",
-            (Some("queued_capacity"), "parked") => "queued_capacity",
+            (Some(saved @ ("failed" | "blocked" | "queued_capacity")), "parked") => saved,
             (_, state) => state,
         };
-        let persisted_reason = if matches!(state, "failed" | "queued_capacity") {
+        let persisted_reason = if matches!(state, "failed" | "blocked" | "queued_capacity") {
             facts.candidate_reason.clone().ok_or_else(|| {
                 anyhow::anyhow!("restart candidate state {state} has no persisted reason")
             })?
@@ -1223,10 +1230,15 @@ pub fn reconcile_prior_boot(store: &Store) -> Result<Vec<serde_json::Value>> {
         } else {
             static_authority
         };
+        let delivery = if proven_failure {
+            "proven_nondelivery_or_preflight"
+        } else {
+            "uncertain_or_delivered"
+        };
         candidate_result.set(
             "startup_admission_reconciliation",
             serde_json::json!({
-                "delivery":if proven_failure{"proven_nondelivery_or_preflight"}else{"uncertain_or_delivered"},
+                "delivery":delivery,
                 "authority":if authority_current {"current"}else{"stale"},
                 "invocation_state":original_launch_state.as_deref().or_else(|| prior_launch_states.get(&session).map(String::as_str)).unwrap_or(&session_launch_state),
                 "expected_resume_ordinal":admission.expected_resume_ordinal,
@@ -1271,21 +1283,34 @@ pub fn reconcile_prior_boot(store: &Store) -> Result<Vec<serde_json::Value>> {
             tx.rollback()?;
             continue;
         }
+        if admission.requested_by == "human" {
+            crate::operations::settle_interrupted_restart_receipt(
+                &tx,
+                &session,
+                &admission.id,
+                serde_json::json!({
+                    "session_id":session,"state":state,"reason":reason,"delivery":delivery,
+                    "replacement_failures":replacement_failures,"admission_id":admission.id,
+                }),
+            )?;
+        }
         let active_restored: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM restart_candidates rc JOIN sessions s ON s.id=rc.session_id
              WHERE rc.attempt_id=?1 AND rc.session_id!=?2 AND rc.state='resumed' AND s.status='running')",
             params![attempt, session],
             |row| row.get(0),
         )?;
-        let retryable_failure = proven_failure && admission_authority && !capped;
-        tx.execute(
-            "UPDATE attempts SET status=CASE WHEN ?1 THEN 'running' WHEN ?2 THEN 'needs_input' WHEN ?3 THEN 'restart_parked' ELSE 'needs_recovery' END,updated_at=?4 WHERE id=?5",
-            params![active_restored,retryable_failure,proven_failure,now,attempt],
-        )?;
-        tx.execute(
-            "UPDATE tasks SET attention=CASE WHEN ?1 THEN 'none' WHEN ?2 THEN 'resume_failed' WHEN ?3 THEN 'restart_parked' ELSE 'needs_recovery' END,updated_at=?4 WHERE id=?5",
-            params![active_restored,retryable_failure,proven_failure,now,task],
-        )?;
+        if !proven_failure || (attempt_status == "running" && task_attention == "none") {
+            let retryable_failure = proven_failure && admission_authority && !capped;
+            tx.execute(
+                "UPDATE attempts SET status=CASE WHEN ?1 THEN 'running' WHEN ?2 THEN 'needs_input' WHEN ?3 THEN 'restart_parked' ELSE 'needs_recovery' END,updated_at=?4 WHERE id=?5",
+                params![active_restored,retryable_failure,proven_failure,now,attempt],
+            )?;
+            tx.execute(
+                "UPDATE tasks SET attention=CASE WHEN ?1 THEN 'none' WHEN ?2 THEN 'resume_failed' WHEN ?3 THEN 'restart_parked' ELSE 'needs_recovery' END,updated_at=?4 WHERE id=?5",
+                params![active_restored,retryable_failure,proven_failure,now,task],
+            )?;
+        }
         if !proven_failure && !active_restored {
             tx.execute(
                 "UPDATE claims SET state='unknown',updated_at=?1 WHERE attempt_id=?2",
@@ -1295,7 +1320,7 @@ pub fn reconcile_prior_boot(store: &Store) -> Result<Vec<serde_json::Value>> {
         tx.commit()?;
         results.push(serde_json::json!({
             "session_id":session,"attempt_id":attempt,"state":state,
-            "delivery":if proven_failure{"proven_nondelivery_or_preflight"}else{"uncertain_or_delivered"},
+            "delivery":delivery,
             "replacement_failures":replacement_failures,
         }));
     }

@@ -18,7 +18,7 @@ fn commit_setup(source: &std::path::Path) -> Result<()> {
     Ok(())
 }
 
-fn confirm_watch_ownership(store: &Store) -> Result<()> {
+fn confirm_watch_ownership(store: &Store, role: &str) -> Result<()> {
     use crate::domain::{AttachmentBinding, ProcessIdentity};
     let binding = AttachmentBinding {
         session_id: "watch".into(),
@@ -32,9 +32,10 @@ fn confirm_watch_ownership(store: &Store) -> Result<()> {
         },
     };
     let process = serde_json::to_string(&binding.process)?;
-    store.lock()?.execute_batch(
+    store.lock()?.execute(
         "INSERT INTO role_generations(id,attempt_id,role,provider,generation,config_revision,status,authority_generation,created_at,updated_at)
-         VALUES('generation','attempt','manager','codex',1,1,'running','fixture','now','now');"
+         VALUES('generation','attempt',?1,'codex',1,1,'running','fixture','now','now')",
+        [role],
     )?;
     store.lock()?.execute(
         "INSERT INTO sessions(id,role_generation_id,provider,status,launch_config_json,executable_version,transcript_epoch,created_at,updated_at,process_identity_json)
@@ -63,15 +64,26 @@ fn confirm_watch_ownership(store: &Store) -> Result<()> {
             Ok(())
         })
     };
-    after_inspection("UPDATE tasks SET updated_at='progress' WHERE id='task'");
+    after_inspection("UPDATE tasks SET version=version+1 WHERE id='watch-other'");
     submit()?;
     assert!(super::branch::AFTER_OWNER_CHECK.take().is_none());
     assert_eq!(sent.get(), 1);
-    after_inspection("UPDATE tasks SET updated_at='progress-again' WHERE id='task'");
+    after_inspection("UPDATE tasks SET version=version+1 WHERE id='watch-other'");
     store.verify_input_lease("watch", "fixture", &process, "generation")?;
     assert!(super::branch::AFTER_OWNER_CHECK.take().is_none());
-    after_inspection("UPDATE input_leases SET owner_id='terminal-b',lease_id_hash='other' WHERE session_id='watch'");
-    let error = submit().unwrap_err();
+    let error = if role == "single_agent" {
+        let other = store.clone();
+        super::branch::AFTER_OWNER_CHECK.set(Some(Box::new(move || {
+            other.revoke_input_lease_for_session("watch").unwrap();
+        })));
+        store
+            .verify_input_lease("watch", "fixture", &process, "generation")
+            .unwrap_err()
+    } else {
+        after_inspection("UPDATE input_leases SET owner_id='terminal-b',lease_id_hash='other' WHERE session_id='watch'");
+        submit().unwrap_err()
+    };
+    assert!(super::branch::AFTER_OWNER_CHECK.take().is_none());
     assert!(error.to_string().contains("owner changed"), "{error:#}");
     assert_eq!(sent.get(), 1);
     store.lock()?.execute_batch(
@@ -400,7 +412,15 @@ fn workspace_setup_reviews_exact_inputs_and_blocks_private_snapshot_bytes() -> R
     setup::prepare(&store, "attempt")?;
     assert_eq!(fs::read(worktree.join("setup.local"))?, fs::read(&local)?);
     assert!(!worktree.join("global.local").exists());
-    confirm_watch_ownership(&store)?;
+    store.lock()?.execute_batch(
+        "INSERT INTO tasks(id,project_id,title,lifecycle,created_at,updated_at)
+         SELECT 'watch-other',project_id,'Other','in_progress','now','now' FROM tasks WHERE id='task';",
+    )?;
+    confirm_watch_ownership(&store, "manager")?;
+    confirm_watch_ownership(&store, "single_agent")?;
+    store
+        .lock()?
+        .execute("DELETE FROM tasks WHERE id='watch-other'", [])?;
     // A concurrent commit unrelated to admission must not break the first write.
     {
         let mut connection = store.admission_connection()?;

@@ -2426,6 +2426,23 @@ async fn attachment_request(
     connection.request_with_timeout(request, timeout).await
 }
 
+// A rejected late operation can race a pending Release. Keep the authenticated
+// socket for the next scheduled sync, without replaying input.
+async fn attachment_input_request(
+    connection: &mut control::ControlConnection,
+    request: &ControlRequest,
+    persistent: bool,
+) -> Result<bool> {
+    match attachment_request(connection, request).await {
+        Ok(_) => Ok(true),
+        Err(error) if persistent && !connection.is_poisoned() => {
+            attachment_notice(&format!("Terminal operation failed ({error:#}). Input is paused until the next control sync."));
+            Ok(false)
+        }
+        Err(error) => Err(error),
+    }
+}
+
 async fn catch_up_attachment(
     connection: &mut control::ControlConnection,
     cursor: &mut (Option<String>, u64),
@@ -2619,9 +2636,10 @@ async fn run_attach(args: AttachArgs) -> Result<()> {
     let mut output = std::io::stdout().lock();
     if owns_input {
         if let Some((rows, cols)) = terminal_size() {
-            attachment_request(
+            owns_input = attachment_input_request(
                 &mut connection,
                 &ControlRequest::AttachmentResize { rows, cols },
+                persistent_cmux_surface,
             )
             .await?;
         }
@@ -2648,11 +2666,12 @@ async fn run_attach(args: AttachArgs) -> Result<()> {
                         return Ok(());
                     }
                     AttachmentInputAction::Forward => {
-                        attachment_request(
+                        owns_input = attachment_input_request(
                             &mut connection,
                             &ControlRequest::AttachmentSendInput {
                                 data_base64: base64::engine::general_purpose::STANDARD.encode(&input_bytes[..count]),
                             },
+                            persistent_cmux_surface,
                         )
                         .await?;
                     }
@@ -2661,9 +2680,10 @@ async fn run_attach(args: AttachArgs) -> Result<()> {
             }
             _ = window_changed.recv(), if owns_input && persistent_authority != PersistentCmuxInputAuthority::Hold => {
                 if let Some((rows, cols)) = terminal_size() {
-                    attachment_request(
+                    owns_input = attachment_input_request(
                         &mut connection,
                         &ControlRequest::AttachmentResize { rows, cols },
+                        persistent_cmux_surface,
                     )
                     .await?;
                 }
@@ -2708,7 +2728,7 @@ async fn run_attach(args: AttachArgs) -> Result<()> {
                             return Ok(());
                         }
                         let next_authority = persistent_cmux_input_authority(&response.result);
-                        let next_owns_input =
+                        let mut next_owns_input =
                             next_authority == PersistentCmuxInputAuthority::Control;
                         if next_authority == PersistentCmuxInputAuthority::Hold {
                             if persistent_authority != PersistentCmuxInputAuthority::Hold {
@@ -2716,12 +2736,15 @@ async fn run_attach(args: AttachArgs) -> Result<()> {
                                     "cmux presentation is uncertain; this attachment remains connected for output but holds all input authority until a later authenticated sync resolves the exact surface",
                                 ));
                             }
-                        } else if next_owns_input && !owns_input {
+                        } else if next_owns_input
+                            && persistent_authority != PersistentCmuxInputAuthority::Control
+                        {
                             attachment_notice("AgentPane keyboard-control intent is active on this authenticated attachment; Ctrl-] detaches and releases it without stopping the provider");
                             if let Some((rows, cols)) = terminal_size() {
-                                attachment_request(
+                                next_owns_input = attachment_input_request(
                                     &mut connection,
                                     &ControlRequest::AttachmentResize { rows, cols },
+                                    true,
                                 )
                                 .await?;
                             }

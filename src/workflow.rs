@@ -9466,6 +9466,21 @@ pub(crate) fn report_reminder_binding(
     session_id: &str,
     guidance_id: Option<&str>,
 ) -> Result<Option<ReportReminderBinding>> {
+    report_reminder_binding_with(connection, session_id, guidance_id, ReminderReadiness::Full)
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum ReminderReadiness {
+    Full,
+    StateOnly,
+}
+
+pub(crate) fn report_reminder_binding_with(
+    connection: &Connection,
+    session_id: &str,
+    guidance_id: Option<&str>,
+    readiness: ReminderReadiness,
+) -> Result<Option<ReportReminderBinding>> {
     // A quiet interactive Manager may be waiting for the operator. Only a
     // current workflow obligation can prompt this bridge automatically.
     if crate::store::interactive_codex_manager(connection, session_id)? {
@@ -9557,7 +9572,12 @@ pub(crate) fn report_reminder_binding(
     {
         return Ok(None);
     }
-    crate::trip::require_attempt_ready(connection, &attempt, None)?;
+    match readiness {
+        ReminderReadiness::Full => crate::trip::require_attempt_ready(connection, &attempt, None)?,
+        ReminderReadiness::StateOnly => {
+            crate::trip::require_attempt_ready_state(connection, &attempt, None)?
+        }
+    }
     let Some((accepted, stop)) = report_reminder_turn(connection, session_id)? else {
         return Ok(None);
     };

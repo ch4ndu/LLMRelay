@@ -1,9 +1,8 @@
 use super::*;
 
-#[test]
-fn interrupted_drain_preserves_capture_without_signalling_or_relaunching() {
+fn drain_fixture() -> (InstancePaths, Store) {
     let root = std::env::temp_dir().join(format!("agentpane-drain-{}", uuid::Uuid::new_v4()));
-    let paths = InstancePaths::resolve(Some(root.clone())).unwrap();
+    let paths = InstancePaths::resolve(Some(root)).unwrap();
     paths.create().unwrap();
     let store = Store::open(&paths.database).unwrap();
     store.lock().unwrap().execute_batch(
@@ -20,6 +19,85 @@ fn interrupted_drain_preserves_capture_without_signalling_or_relaunching() {
              INSERT INTO sessions(id,role_generation_id,provider,status,launch_config_json,executable_version,transcript_epoch,desired_running,created_at,updated_at)
                VALUES('s','g','codex','running','{}','fixture','epoch',0,'2026-01-01T00:00:00Z','2026-01-01T00:00:00Z');"
         ).unwrap();
+    (paths, store)
+}
+
+#[test]
+fn interrupted_restart_settles_only_its_receipt_and_preserves_a_newer_pause() -> Result<()> {
+    let (paths, store) = drain_fixture();
+    let hash = json_hash(&serde_json::json!({"mode":"selected","selected":["s"]}))?;
+    {
+        let mut db = store.lock()?;
+        let tx = db.transaction()?;
+        tx.execute_batch(
+            "UPDATE sessions SET status='exited',launch_state='finished',desired_running=1;
+             UPDATE role_generations SET status='exited';
+             UPDATE tasks SET attention='pause_requested',version=2;",
+        )?;
+        let mut candidate = RestartCandidateResult::parse("{}")?;
+        candidate.restart.admission = Some(RestartAdmissionV1 {
+            id: "current".into(),
+            attempt_id: "a".into(),
+            role_generation_id: "g".into(),
+            expected_task_version: 1,
+            prior_candidate_state: "parked".into(),
+            prior_transcript_epoch: "epoch".into(),
+            expected_resume_ordinal: 1,
+            requested_by: "human".into(),
+        });
+        tx.execute(
+            "INSERT INTO restart_candidates(session_id,attempt_id,task_id,source,state,reason,
+                requested_by,result_json,created_at,updated_at)
+             VALUES('s','a','t','planned_shutdown','admitting','fixture','human',?1,'now','now')",
+            [candidate.encode()?],
+        )?;
+        for (operation, admission) in [("retry", "current"), ("other", "previous")] {
+            let pending = restart_operation_result(
+                Some(operation),
+                "selected",
+                &["s".into()],
+                &[],
+                &[],
+                vec![serde_json::json!({
+                    "session_id":"s","state":"admitting","admission_id":admission
+                })],
+            );
+            insert_restart_receipt_in(&tx, operation, &hash, &pending, "now")?;
+        }
+        tx.commit()?;
+    }
+    drop(store);
+    let store = Store::open_current_writable(&paths.database)?;
+    crate::recovery::reconcile_prior_boot(&store)?;
+    assert!(crate::recovery::reconcile_prior_boot(&store)?.is_empty());
+    let app = Application::new(paths.clone(), store, std::env::current_exe()?)?;
+    let replay = app.resume_restart_sessions("retry", Some(&["s".into()]))?;
+    assert_eq!(replay["state"], "completed");
+    assert_eq!(replay["omitted_ids"], serde_json::json!(["s"]));
+    assert_eq!(replay["outcomes"][0]["state"], "blocked");
+    assert_eq!(
+        replay["outcomes"][0]["delivery"],
+        "proven_nondelivery_or_preflight"
+    );
+    assert_eq!(replay["outcomes"][0]["replacement_failures"], 1);
+    let other = app.resume_restart_sessions("other", Some(&["s".into()]))?;
+    assert_eq!(other["state"], "admitting");
+    assert!(app.store.lock()?.query_row(
+        "SELECT t.attention='pause_requested' AND a.status='running' AND r.state='blocked'
+         FROM tasks t JOIN attempts a ON a.task_id=t.id JOIN restart_candidates r ON r.attempt_id=a.id
+         WHERE r.session_id='s'",
+        [],
+        |row| row.get::<_, bool>(0),
+    )?);
+    drop(app);
+    std::fs::remove_dir_all(paths.root)?;
+    Ok(())
+}
+
+#[test]
+fn interrupted_drain_preserves_capture_without_signalling_or_relaunching() {
+    let (paths, store) = drain_fixture();
+    let root = paths.root.clone();
     let app = Application::new(paths.clone(), store, std::env::current_exe().unwrap()).unwrap();
     TEST_INTERRUPT_DRAIN_AFTER_CAPTURE.with(|armed| armed.set(true));
     let error = app.begin_drain().unwrap_err();
