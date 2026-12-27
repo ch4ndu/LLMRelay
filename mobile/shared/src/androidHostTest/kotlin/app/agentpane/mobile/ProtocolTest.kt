@@ -10,6 +10,9 @@ import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.TestTimeSource
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.JsonArray
@@ -212,6 +215,48 @@ class ProtocolTest {
     }
 
     @Test
+    fun cancellationDuringReservationReconcilesAnAlreadyLoadedSuccessor() = runBlocking {
+        val example = requestJson.decodeFromJsonElement<Request<CompanionInput>>(examples.getValue("companionStatus"))
+        val item = SavedOperation(example.host, checkNotNull(example.grant), checkNotNull(example.input.key))
+        val grant = Grant(item.grant, Secret("b".repeat(64)), listOf("monitor", "chat"))
+        var disk = PhoneState(Pairing(Endpoint("10.0.0.1", 8443, "a".repeat(64)), item.host, grant))
+        val release = CompletableDeferred<Unit>()
+        val platform = object : MobilePlatform() {
+            override val storage = object : SecureStorage {
+                override suspend fun load() = disk
+                override suspend fun save(state: PhoneState) {
+                    release.await()
+                    disk = state
+                    if (state.requests.single().state == Outcome.REFUSED) throw CancellationException()
+                }
+            }
+        }
+        platform.setForeground(true)
+        val first = MobileState(platform).also { it.restore(disk) }
+        val successor = MobileState(platform).also { it.restore(disk) }
+        val writing = launch(start = CoroutineStart.UNDISPATCHED) {
+            first.dispatchCompanion(item, { true }, { false }) { error("Cancelled before transport") }
+        }
+        writing.cancel()
+        val refreshing = launch(start = CoroutineStart.UNDISPATCHED) { successor.refreshStorage() }
+        release.complete(Unit)
+        writing.join()
+        refreshing.join()
+        assertTrue(writing.isCancelled)
+        assertEquals(item, disk.requests.single())
+        assertEquals(item, successor.requests.single())
+        assertFailsWith<IllegalArgumentException> {
+            successor.dispatchCompanion(item, { true }, { false }) { error("Replayed reservation") }
+        }
+        assertFailsWith<CancellationException> {
+            successor.recordCompanion(item, CompanionReceipt(item.key, Outcome.REFUSED))
+        }
+        assertTrue(successor.canRetryStorage)
+        successor.refreshStorage()
+        assertEquals(Outcome.REFUSED, successor.requests.single().state)
+    }
+
+    @Test
     fun stalePhoneOwnerCannotOverwriteAnotherOwnersReceipt() = runBlocking {
         var saved = PhoneState()
         val storage = object : SecureStorage {
@@ -297,6 +342,61 @@ class ProtocolTest {
         assertNull(review.revalidate(snapshot.copy(detail = detail.copy(question = QuestionId("next")))))
         assertNull(review.revalidate(snapshot.copy(detail = detail.copy(questionText = "Another question?"))))
         assertNull(Review(1, snapshot, Kind.GUIDE, "Continue").revalidate(snapshot))
+    }
+
+    @Test
+    fun taskAdmissionUsesTheLiveSessionAndRetiresAThrownPreflight() = runBlocking {
+        val reply = replyJson.decodeFromJsonElement<Reply<Detail>>(examples.getValue("detail"))
+        val detail = checkNotNull(reply.data)
+        val page = checkNotNull(replyJson.decodeFromJsonElement<Reply<Page>>(examples.getValue("success")).data)
+        val features = listOf("monitor", "guidance")
+        val pair = Pairing(Endpoint("10.0.0.1", 8443, "a".repeat(64)), reply.host,
+            Grant(checkNotNull(reply.grant), Secret("b".repeat(64)), features))
+        val opened = CompletableDeferred<Unit>()
+        var attempts = 0
+        val platform = object : MobilePlatform() {
+            override val storage = object : SecureStorage {
+                override suspend fun load() = PhoneState(pair)
+                override suspend fun save(state: PhoneState) = error("Preflight must precede reservation")
+            }
+            override val transport = PinnedTransport {
+                attempts++
+                opened.complete(Unit)
+                throw Rejected(Failure.BLOCKED)
+            }
+        }
+        platform.setForeground(true)
+        val state = MobileState(platform)
+        val observer = launch { state.observe() }
+        try {
+            opened.await()
+            val task = TaskInput(detail.summary.project, detail.summary.task)
+            state.show(Screen.GUIDE, task)
+            val snapshot = Snapshot(Selection(task = task), page, detail, Feature.supported(features))
+            state.acceptRead(state.beginRead(), snapshot)
+            val review = Review(state.epoch, snapshot, Kind.REPLY, "Continue")
+            val before = attempts
+            assertFalse(state.submit(review) { false })
+            assertEquals(before, attempts)
+            assertTrue(state.submit(review) { true })
+            assertEquals(before + 1, attempts)
+            assertTrue(state.epoch != review.epoch)
+            assertTrue(state.unresolved.isEmpty())
+            assertFalse(state.submit(review) { true })
+
+            // Both activation changes can precede the observer replacing its session.
+            platform.setForeground(false)
+            platform.setForeground(true)
+            state.restore(PhoneState(pair))
+            state.acceptRead(state.beginRead(), snapshot)
+            assertTrue(state.canAct)
+            val resumed = Review(state.epoch, snapshot, Kind.REPLY, "Continue")
+            assertFalse(state.submit(resumed) { true })
+            assertEquals(before + 1, attempts)
+        } finally {
+            observer.cancel()
+            observer.join()
+        }
     }
 
     @Test

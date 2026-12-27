@@ -67,6 +67,9 @@ internal val DeliveryAction.feature get() =
 
 internal const val PREPARATION_SECONDS = 90
 
+internal typealias WriteDelivery =
+    (Projection<DeliveryReview>, DeliveryRequest.Approve, () -> Boolean, () -> Boolean) -> Boolean
+
 internal class DeliveryRead(
     val feature: CompanionFeature,
     val task: Task,
@@ -146,12 +149,11 @@ internal class DeliveryRead(
         return DeliveryRequest.Approve(id, shown.value.action, shown.value.proof)
     }
 
-    fun submit(state: CompanionState, shown: Projection<DeliveryReview>, current: () -> Boolean): Boolean {
+    fun submit(shown: Projection<DeliveryReview>, write: WriteDelivery, current: () -> Boolean): Boolean {
         val approval = approval(shown) ?: return false
-        fun valid() = current() && state.matchesDelivery(shown)
-        if (!valid() || !state.canWrite) return false
+        if (!current()) return false
         sending = true
-        val started = state.write(shown, companionBody<DeliveryRequest>(feature, approval), ::valid, expired = { expired })
+        val started = write(shown, approval, current) { expired }
         if (!started) sending = false
         return started
     }

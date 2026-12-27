@@ -10,6 +10,9 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.decodeFromJsonElement
 
+internal fun List<SavedOperation>.terminalOperation(key: CompanionKey) =
+    singleOrNull { it.key == key }?.takeUnless { it.unresolved }
+
 internal fun SavedOperation.label(): String = when (state) {
     Outcome.PENDING -> "Request pending. Check request status for updates."
     Outcome.APPLIED -> "The Mac recorded the change. Refresh to see the latest state."
@@ -83,8 +86,9 @@ internal class CompanionState(private val owner: MobileState, val binding: Compa
             it.key.target == route.target && allows(it.key.feature)
     }
     val online get() = current && owner.online
-    val canWrite get() = online && !busy && owner.requests.size < 128 &&
+    val hasWriteCapacity get() = owner.requests.size < 128 &&
         owner.requests.none { it.host == binding.host && it.grant == binding.grant && it.unresolved }
+    val canWrite get() = online && !busy && hasWriteCapacity
 
     fun canSendChat(acknowledged: String?): Boolean {
         if (acknowledged == null) return canWrite
@@ -100,6 +104,7 @@ internal class CompanionState(private val owner: MobileState, val binding: Compa
         val key = CompanionKey(operation, route.project, route.target, CompanionFeature.CHAT)
         owner.perform(binding) { client, received ->
             val status = client.status(key)
+            currentCoroutineContext().ensureActive()
             if (!online || status.state != Outcome.UNCERTAIN || status.chatAcknowledged == true) return@perform
             val saved = operations.singleOrNull { it.key == key }
             if (saved == null && owner.requests.size < 128) {
@@ -113,8 +118,12 @@ internal class CompanionState(private val owner: MobileState, val binding: Compa
         }
     }
 
-    fun sendChat(review: Projection<ConversationData>, send: ConversationRequest.Send): Boolean =
-        write(review, companionBody<ConversationRequest>(CompanionFeature.CHAT, send), acknowledged = send.acknowledge)
+    fun sendChat(
+        review: Projection<ConversationData>,
+        send: ConversationRequest.Send,
+        valid: () -> Boolean,
+    ): Boolean = admit(review, companionBody<ConversationRequest>(CompanionFeature.CHAT, send),
+        valid, acknowledged = send.acknowledge) != null
 
     fun allows(feature: CompanionFeature) = current && feature in binding.features
     fun back() { if (current) owner.closeCompanion() }
@@ -150,7 +159,10 @@ internal class CompanionState(private val owner: MobileState, val binding: Compa
     }
 
     inline fun <reified I> submit(review: Projection<*>, payload: I): Boolean =
-        write(review, companionBody(review.feature, payload))
+        submitKey(review, payload) != null
+
+    inline fun <reified I> submitKey(review: Projection<*>, payload: I): CompanionKey? =
+        admit(review, companionBody(review.feature, payload))
 
     val deliveryTask get() = owner.snapshot?.detail?.summary?.takeIf {
         it.project == route.project && it.task == (route.target as? CompanionTarget.Task)?.task
@@ -180,18 +192,25 @@ internal class CompanionState(private val owner: MobileState, val binding: Compa
     fun write(
         review: Projection<*>,
         body: CompanionBody,
+        valid: () -> Boolean,
+        expired: () -> Boolean,
+    ): Boolean = admit(review, body, valid, expired) != null
+
+    fun admit(
+        review: Projection<*>,
+        body: CompanionBody,
         valid: () -> Boolean = { true },
         expired: () -> Boolean = { false },
         acknowledged: String? = null,
-    ): Boolean {
+    ): CompanionKey? {
         if ((acknowledged != null && body.feature != CompanionFeature.CHAT) || !canSendChat(acknowledged) ||
             review.submitted || review.binding != binding || !allows(body.feature) || review.feature != body.feature ||
-            review.project != route.project || review.target != route.target) return false
+            review.project != route.project || review.target != route.target) return null
         val key = CompanionKey(Uuid.random().toString(), route.project, route.target, body.feature)
         val item = SavedOperation(binding.host, binding.grant, key)
         val input = CompanionInput(Mode.WRITE, body = body, key = key,
             projectVersion = review.projectVersion, version = review.version)
-        return owner.perform(binding) { client, received ->
+        val admitted = owner.perform(binding) { client, received ->
             if (!valid()) return@perform
             if (expired()) {
                 owner.noteUnsent(item)
@@ -199,15 +218,21 @@ internal class CompanionState(private val owner: MobileState, val binding: Compa
             }
             client.checkWrite(input)
             fun inScope() = online && valid()
-            val receipt = owner.dispatchCompanion(item, ::inScope, expired, acknowledged) {
-                review.submitted = true
-                client.send(input, ::inScope)
+            val receipt = try {
+                owner.dispatchCompanion(item, ::inScope, expired, acknowledged) {
+                    review.submitted = true
+                    client.send(input, ::inScope)
+                }
+            } finally {
+                // Cancellation can follow durable reservation but precede transport.
+                if (item in owner.requests) review.submitted = true
             }
             if (current && receipt != null) {
                 if (receipt.state == Outcome.APPLIED || receipt.state == Outcome.PENDING) received()
                 owner.recordCompanion(item, receipt)
             }
         }
+        return key.takeIf { admitted }
     }
 
     fun record(kind: RecordKind, includeEarlierBaseline: Boolean = false): String? {

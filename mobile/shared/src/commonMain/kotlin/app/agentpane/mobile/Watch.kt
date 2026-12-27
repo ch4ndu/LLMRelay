@@ -6,45 +6,35 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
-import kotlinx.coroutines.delay
 
 @Composable
-internal fun Watch(screen: EvidenceState, query: EvidenceQuery, page: EvidencePage) {
-    if (query is EvidenceQuery.Watch && screen.follows(query.role, page.after)) {
-        LaunchedEffect(screen, query.role, page.after) {
-            followWatch(
-                active = { screen.follows(query.role, page.after) },
-                ready = { screen.ready && !screen.updating },
-                wait = { delay(it) },
-            ) {
-                screen.load(query.copy(after = page.after, recent = false), follow = true)
-            }
-        }
-    }
+internal fun Watch(
+    query: EvidenceQuery, page: EvidencePage, ready: Boolean, paused: Boolean, updating: Boolean,
+    now: Long, load: (EvidenceQuery) -> Unit, pause: () -> Unit,
+) {
     LazyColumn(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         item {
             Section("Confirmed task progress")
             Text(page.progress?.replace('_', ' ')?.replace('.', ' ') ?: "No confirmed progress available")
-            page.at?.let { Caption(age(it, nowMillis())) }
-            page.activity.forEach { Caption("${it.label} · ${it.count} · ${age(it.at, nowMillis())}") }
+            page.at?.let { Caption(age(it, now)) }
+            page.activity.forEach { Caption("${it.label} · ${it.count} · ${age(it.at, now)}") }
         }
         if (query is EvidenceQuery.Watch) {
             item {
-                EvidenceButton("Choose another role", screen.ready) { screen.load(EvidenceQuery.Roles) }
+                EvidenceButton("Choose another role", ready) { load(EvidenceQuery.Roles) }
                 Section(page.name.replace('_', ' '))
-                EvidenceButton(if (screen.paused) "Resume display" else "Pause display") { screen.pause() }
+                EvidenceButton(if (paused) "Resume display" else "Pause display") { pause() }
                 Caption("Pausing stops display updates only. The task continues on the Mac.")
-                if (screen.updating && screen.ready) Text("Updates stopped. Refresh or select the role again.")
-                EvidenceButton("Earliest retained excerpt", screen.ready && !screen.paused) {
-                    screen.load(EvidenceQuery.Watch(query.role, recent = false))
+                if (updating && ready) Text("Updates stopped. Refresh or select the role again.")
+                EvidenceButton("Earliest retained excerpt", ready && !paused) {
+                    load(EvidenceQuery.Watch(query.role, recent = false))
                 }
-                EvidenceButton("Recent output", screen.ready && !screen.paused) { screen.load(EvidenceQuery.Watch(query.role)) }
+                EvidenceButton("Recent output", ready && !paused) { load(EvidenceQuery.Watch(query.role)) }
                 EvidenceNotice(page)
                 if (page.more) {
-                    EvidenceButton("Next excerpt", screen.ready && !screen.paused) { screen.load(query.copy(after = page.after, recent = false)) }
+                    EvidenceButton("Next excerpt", ready && !paused) { load(query.copy(after = page.after, recent = false)) }
                 }
                 if (page.gap) Text("Some output is missing or hidden.")
                 if (page.notice == null) {
@@ -55,12 +45,13 @@ internal fun Watch(screen: EvidenceState, query: EvidenceQuery, page: EvidencePa
         } else {
             item {
                 Section("Active roles")
-                if (page.items.isEmpty()) Text("No active roles available to watch.")
+                EvidenceNotice(page)
+                if (page.notice == null && page.items.isEmpty()) Text("No active roles available to watch.")
             }
-            itemsIndexed(page.items, key = { index, role -> role.id ?: index.toString() }) { index, role ->
+            itemsIndexed(page.items, key = { index, role -> role.id ?: index }) { index, role ->
                 val id = role.id
-                EvidenceButton("${index + 1} · ${role.label.replace('_', ' ')} · ${role.status}", screen.ready && id != null) {
-                    if (id != null) screen.load(EvidenceQuery.Watch(id))
+                EvidenceButton("${index + 1} · ${role.label.replace('_', ' ')} · ${role.status}", ready && id != null) {
+                    if (id != null) load(EvidenceQuery.Watch(id))
                 }
             }
         }

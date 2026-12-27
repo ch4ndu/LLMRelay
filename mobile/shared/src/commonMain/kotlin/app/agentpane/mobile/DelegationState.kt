@@ -1,8 +1,5 @@
 package app.agentpane.mobile
 
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.setValue
 import kotlin.time.Instant
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
@@ -222,113 +219,137 @@ internal enum class WorkPage(val permission: CompanionFeature, val label: String
     CONTROLS(CompanionFeature.CONTROL, "Supervise task", true),
 }
 
-internal class WorkConfirmation(val review: Projection<*>, val request: WorkRequest, val label: String, val effect: String)
-
-internal class ScheduleForm {
-    var name by mutableStateOf("")
-    var time by mutableStateOf("")
-    var cadence by mutableStateOf(DraftCadence.DAILY)
+internal data class ScheduleForm(
+    val name: String = "",
+    val time: String = "",
+    val cadence: DraftCadence = DraftCadence.DAILY,
+) {
+    val anchor = scheduleAnchor(time)
 }
 
-internal class DraftForm(preview: WorkPreview) {
-    var title by mutableStateOf(preview.title)
-    var description by mutableStateOf(preview.description.orEmpty())
+internal data class DraftForm(val title: String, val description: String) {
+    fun changed(data: WorkPreview) = title.isNotBlank() &&
+        (title.trim() != data.title || description != data.description)
 }
 
-internal class DelegationState(val state: CompanionState) {
-    var page by mutableStateOf<WorkPage?>(null)
-        private set
-    var offset by mutableStateOf(0)
-        private set
-    var review by mutableStateOf<Projection<*>?>(null)
-        private set
-    var confirmation by mutableStateOf<WorkConfirmation?>(null)
-        private set
-    var idea: String
-        get() = state.idea
-        set(value) { state.idea = value }
-    val savedIdea get() = state.record(RecordKind.IDEA).orEmpty()
-    private var previousOperations: Set<String>? = null
-    private val schedules = mutableMapOf<SavedRecipe, ScheduleForm>()
-    var draft: DraftForm? = null
-        private set
+internal sealed interface WorkIntent {
+    sealed interface Command : WorkIntent
+    class Load(val page: WorkPage) : Command
+    data object Previous : Command
+    data object Next : Command
+    data object Project : Command
+    class Manage(val member: QueueMember) : Command
+    class OpenDraft(val item: SavedOperation) : Command
+    class Dismiss(val item: SavedOperation) : WorkIntent
+    class Idea(val text: String) : WorkIntent
+    data object SaveIdea : WorkIntent
+    class Title(val text: String) : WorkIntent
+    class Description(val text: String) : WorkIntent
+    data object ReplaceDescription : WorkIntent
+    class Name(val recipe: SavedRecipe, val text: String) : WorkIntent
+    class Time(val recipe: SavedRecipe, val text: String) : WorkIntent
+    class Repeat(val recipe: SavedRecipe, val cadence: DraftCadence) : WorkIntent
+    data object Cancel : WorkIntent
+    data object Confirm : WorkIntent
+}
 
-    fun schedule(recipe: SavedRecipe) = schedules[recipe]
+internal sealed interface WorkDecision : WorkIntent.Command {
+    class Create(val recipe: SavedRecipe) : WorkDecision
+    class Schedule(val recipe: SavedRecipe) : WorkDecision
+    class SetSchedule(val schedule: DraftSchedule) : WorkDecision
+    data object Update : WorkDecision
+    data object Start : WorkDecision
+    data object SetQueue : WorkDecision
+    data object Pause : WorkDecision
+    data object Resume : WorkDecision
+    class Resolve(val role: InterruptedRole) : WorkDecision
+}
 
-    fun saveIdea() {
-        val text = idea
-        state.store(RecordKind.IDEA, text.ifEmpty { null })
-    }
+internal class WorkConfirmation(val request: WorkRequest, val label: String, val effect: String)
 
-    fun load(next: WorkPage, start: Int = 0) {
-        if (!state.online || state.busy || !state.allows(next.permission) ||
-            next.task != (state.route.target is CompanionTarget.Task)) return
-        page = next
-        offset = start
-        review = null
-        confirmation = null
-        fun accept(result: Projection<*>) {
-            if (!state.current || page != next || offset != start) return
-            schedules.clear()
-            draft = null
-            when (val value = result.value) {
-                is RecipePage -> if (next == WorkPage.NEW_SCHEDULE) {
-                    for (recipe in value.recipes) schedules[recipe] = ScheduleForm()
+internal fun WorkPreview.source() = "Starting branch  $startingBranch\nCommit  $startingCommit\nTask branch  $taskBranch"
+
+internal const val startEffect = "Queue this task once, even in Manual. The Mac checks the starting commit when you confirm. " +
+    "If the branch advances while queued, the Mac may use a newer commit when it reserves the separate workspace. " +
+    "The Mac leaves out local edits and records review commits on the task branch. " +
+    "It checks setup, agents, dependencies and capacity. Work may wait. " +
+    "Provider charges may apply. Existing approvals still apply. This grants no new tool access."
+
+internal fun QueueImpact.action() = if (capacity.paused) "Resume automatic queue" else "Pause automatic queue"
+
+internal fun QueueImpact.effect() = if (capacity.paused) {
+    "Eligible queued tasks can start automatically and incur charges, including previously authorized original-folder work. Future queued tasks follow this setting."
+} else {
+    "Hold automatic starts for this project. Active work, explicit starts, Run next and task-specific grants can continue."
+}
+
+internal fun TaskControls.folder() = if (isolated) "Separate workspace" else "Original project folder"
+
+internal fun InterruptedRole.subject() = "${role.replace('_', ' ')} · generation $generation"
+
+internal fun DraftSchedule.action() = if (paused) "Resume schedule" else "Pause schedule"
+
+internal fun WorkView.propose(decision: WorkDecision): WorkConfirmation? {
+    val data = details
+    when (decision) {
+        is WorkDecision.Create -> {
+            val recipe = decision.recipe
+            if (page != WorkPage.TEMPLATES || data !is RecipePage || recipe !in data.recipes) return null
+            return WorkConfirmation(WorkRequest.Create(recipe.template), "Create draft",
+                "${recipe.label()}\n${recipe.title}\nSave a backlog draft on the Mac. Your phone idea stays here. No agent starts.")
+        }
+        is WorkDecision.Schedule -> {
+            val recipe = decision.recipe
+            val form = schedules[recipe] ?: return null
+            val anchor = form.anchor ?: return null
+            if (form.name.isBlank()) return null
+            val name = form.name.trim()
+            return WorkConfirmation(WorkRequest.Schedule(recipe.template, name, form.cadence, anchor), "Create paused schedule",
+                "$name · ${form.cadence.name.lowercase()} from ${form.time}\n${recipe.label()}\nResume separately under Draft schedules. Each occurrence creates a draft that needs a separate start.")
+        }
+        is WorkDecision.SetSchedule -> {
+            val row = decision.schedule
+            if (data !is SchedulePage || row !in data.schedules) return null
+            val effect = if (row.paused) "Create drafts from the next future occurrence. Each needs a separate start."
+                else "Stop future drafts. Existing tasks stay unchanged."
+            return WorkConfirmation(WorkRequest.SetSchedule(row.schedule, row.version, !row.paused), row.action(),
+                "${row.name} · ${row.timing()}\n${row.recipe} · revision ${row.number}\n$effect")
+        }
+        WorkDecision.Update -> {
+            val form = draft ?: return null
+            if (data !is WorkPreview || !form.changed(data)) return null
+            val title = form.title.trim()
+            return WorkConfirmation(WorkRequest.Update(title, form.description), "Save draft on Mac",
+                "Replace the title and description of ${data.title}. The team and queue order stay unchanged. No agent starts.\n\n$title\n${form.description}")
+        }
+        WorkDecision.Start -> {
+            if (page != WorkPage.START || data !is WorkPreview || data.scope == null) return null
+            return WorkConfirmation(WorkRequest.Start(data.scope), "Queue task",
+                "${data.title} · ${data.family.label} · configuration ${data.configuration}\n${data.team.joinToString("\n") { it.label() }}\n${data.source()}\n$startEffect")
+        }
+        WorkDecision.SetQueue -> {
+            if (data !is QueueImpact || data.impact == null) return null
+            val affected = data.tasks.joinToString("\n") { "${it.title} · ${it.task.value}" }
+            return WorkConfirmation(WorkRequest.SetQueue(!data.capacity.paused, data.impact), data.action(),
+                "${data.capacity.project} · ${data.tasks.size} affected now\n${data.effect()}\n$affected")
+        }
+        WorkDecision.Pause, WorkDecision.Resume, is WorkDecision.Resolve -> {
+            if (data !is TaskControls || data.attempt == null) return null
+            val attempt = data.attempt
+            return when {
+                decision == WorkDecision.Pause && data.canPause ->
+                    WorkConfirmation(WorkRequest.Pause(attempt), "Pause after role",
+                        "${data.title} · ${attempt.value}\nRequest a pause at the next role boundary. Current work can continue until then.")
+                decision == WorkDecision.Resume && data.canResume ->
+                    WorkConfirmation(WorkRequest.Resume(attempt), "Resume task",
+                        "${data.title} · ${attempt.value}\n${data.folder()}\nRelease this pause under current approvals. Work can resume and incur charges.")
+                decision is WorkDecision.Resolve && decision.role in data.recoveries -> {
+                    val item = decision.role
+                    WorkConfirmation(WorkRequest.Resolve(attempt, item.recovery, item.session), "Verify and resolve session",
+                        "${data.title} · ${item.subject()}\n${data.folder()}\nAttempt ${attempt.value}\nSession ${item.session.value}\nRecovery ${item.recovery}\nIf verified, mark this session exited and retire its access. Pending review delivery may be abandoned. Work may continue when the last hold clears and incur charges.")
                 }
-                is WorkPreview -> if (value.editable) draft = DraftForm(value)
+                else -> null
             }
-            review = result
         }
-        when (next) {
-            WorkPage.CONFIGURATIONS ->
-                state.read<WorkRequest, WorkProfiles>(next.permission, WorkRequest.Configurations(start), ::accept)
-            WorkPage.TEMPLATES, WorkPage.NEW_SCHEDULE ->
-                state.read<WorkRequest, RecipePage>(next.permission, WorkRequest.Recipes(start), ::accept)
-            WorkPage.SCHEDULES ->
-                state.read<WorkRequest, SchedulePage>(next.permission, WorkRequest.Schedules(start), ::accept)
-            WorkPage.EDIT, WorkPage.START ->
-                state.read<WorkRequest, WorkPreview>(next.permission, WorkRequest.Inspect, ::accept)
-            WorkPage.QUEUE ->
-                state.read<WorkRequest, QueueImpact>(next.permission, WorkRequest.Inspect, ::accept)
-            WorkPage.CONTROLS ->
-                state.read<WorkRequest, TaskControls>(next.permission, WorkRequest.Inspect, ::accept)
-        }
-    }
-
-    fun propose(subject: Any, request: WorkRequest, label: String, effect: String) {
-        val current = review ?: return
-        val matches = when (val value = current.value) {
-            is RecipePage -> value.recipes.any { it === subject }
-            is SchedulePage -> value.schedules.any { it === subject }
-            else -> value === subject
-        }
-        if (matches && state.canWrite) confirmation = WorkConfirmation(current, request, label, effect)
-    }
-
-    fun dismiss() { confirmation = null }
-
-    fun confirm(choice: WorkConfirmation) {
-        if (choice !== confirmation || choice.review !== review || !state.canWrite) return
-        confirmation = null
-        val previous = state.operations.map { it.key.operation }.toSet()
-        if (state.submit<WorkRequest>(choice.review, choice.request)) {
-            previousOperations = previous
-            review = null
-        }
-    }
-
-    fun refreshApplied() {
-        val prior = previousOperations ?: return
-        val current = page ?: return
-        val latest = state.operations.firstOrNull {
-            it.key.operation !in prior && it.key.feature == current.permission
-        } ?: return
-        if (latest.unresolved) return
-        previousOperations = null
-        if (latest.state == Outcome.APPLIED) load(current, offset)
-    }
-
-    fun open(target: CompanionTarget) {
-        state.open(CompanionRoute(Destination.DELEGATION, state.route.project, target))
     }
 }

@@ -75,6 +75,8 @@ internal class CompanionClient(private val client: MobileClient) {
 // Native background work and recreated activities can own different storage
 // objects. Compare the persisted generation before replacing the entire record.
 private val phoneLock = Mutex()
+private val writes = MutableStateFlow<String?>(null)
+internal val phoneWrites = writes.asStateFlow()
 private val revokedGrants = MutableStateFlow(emptySet<GrantIdentity>())
 private val revocations = MutableStateFlow(0L)
 internal val backgroundRevocations = revocations.asStateFlow()
@@ -135,6 +137,8 @@ internal suspend fun SecureStorage.replace(previous: PhoneState, next: PhoneStat
             check(stored.pairing?.revoked != true && next.pairing?.revoked != true)
             check(stored.stamp == previous.stamp && stored.pairing.sameBinding(previous.pairing))
             val updated = next.copy(stamp = Uuid.random().toString())
+            // Signal under the lock so a successor waits even if save commits after cancellation.
+            writes.value = updated.stamp
             save(updated)
             updated
         }
@@ -178,20 +182,18 @@ internal class BackgroundReader(private val storage: SecureStorage, private val 
         val pair = checkNotNull(before.pairing)
         require(subscription in before.subscriptions())
         val project = subscription.project
-        val client = MobileClient(transport, pair.endpoint, pair.host, pair.grant)
-        try {
-            val result = CompanionClient(client).read(project, CompanionTarget.Project, CompanionBody(CompanionFeature.HISTORY, payload))
-            currentCoroutineContext().ensureActive()
-            val latest = storage.snapshot()
-            check(before.stamp == latest.stamp && pair.sameBinding(latest.pairing))
-            return result
-        } catch (failure: Rejected) {
-            if (failure.failure == Failure.REVOKED) {
-                storage.revoke(pair)
+        val result = try {
+            MobileClient(transport, pair.endpoint, pair.host, pair.grant).use { client ->
+                val body = CompanionBody(CompanionFeature.HISTORY, payload)
+                CompanionClient(client).read(project, CompanionTarget.Project, body)
             }
+        } catch (failure: Rejected) {
+            if (failure.failure == Failure.REVOKED) storage.revoke(pair)
             throw failure
-        } finally {
-            client.close()
         }
+        currentCoroutineContext().ensureActive()
+        val latest = storage.snapshot()
+        check(before.stamp == latest.stamp && pair.sameBinding(latest.pairing))
+        return result
     }
 }

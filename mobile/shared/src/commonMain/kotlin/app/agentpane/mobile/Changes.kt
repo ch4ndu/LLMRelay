@@ -17,10 +17,6 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
@@ -28,15 +24,18 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 
 @Composable
-internal fun Changes(screen: EvidenceState, query: EvidenceQuery, page: EvidencePage) {
+internal fun Changes(
+    screen: EvidenceView, live: EvidenceAccess, query: EvidenceQuery, page: EvidencePage,
+    accept: (EvidenceIntent) -> Unit,
+) {
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val wide = maxWidth >= 720.dp
         Row(Modifier.fillMaxSize(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             if (wide || query is EvidenceQuery.Files) {
-                screen.files?.let { FileBrowser(screen, it, Modifier.weight(1f)) }
+                screen.files?.let { FileBrowser(screen, it, live.ready, accept, Modifier.weight(1f)) }
             }
             if (query is EvidenceQuery.Lines) {
-                ChangeDetail(screen, query, page, Modifier.weight(2f))
+                ChangeDetail(screen, live, query, page, accept, Modifier.weight(2f))
             } else if (wide) {
                 Text("Choose a file to inspect its saved changes.", Modifier.weight(2f))
             }
@@ -45,32 +44,34 @@ internal fun Changes(screen: EvidenceState, query: EvidenceQuery, page: Evidence
 }
 
 @Composable
-private fun FileBrowser(screen: EvidenceState, page: EvidencePage, modifier: Modifier) {
+private fun FileBrowser(
+    screen: EvidenceView, page: EvidencePage, ready: Boolean, accept: (EvidenceIntent) -> Unit, modifier: Modifier,
+) {
+    fun load(query: EvidenceQuery) = accept(EvidenceIntent.Load(query))
     val query = screen.listQuery
-    var search by remember(query) { mutableStateOf(query.search) }
     LazyColumn(modifier, verticalArrangement = Arrangement.spacedBy(6.dp)) {
         item {
             Section("Saved changes")
             Caption(if (page.prior.isEmpty()) "Compared with the baseline" else "Compared with the previous review")
             EvidenceNotice(page)
             if (page.previous != null || query.prior.isNotEmpty()) {
-                EvidenceButton(if (query.prior.isEmpty()) "Compare with previous review" else "Compare with baseline", screen.ready) {
-                    screen.load(EvidenceQuery.Files(prior = page.previous.orEmpty(), search = query.search))
+                EvidenceButton(if (query.prior.isEmpty()) "Compare with previous review" else "Compare with baseline", ready) {
+                    load(EvidenceQuery.Files(prior = if (query.prior.isEmpty()) page.previous.orEmpty() else "", search = query.search))
                 }
             }
-            OutlinedTextField(search, { if (it.encodeToByteArray().size <= 256) search = it },
+            OutlinedTextField(screen.search, { accept(EvidenceIntent.Search(it)) },
                 Modifier.fillMaxWidth(), singleLine = true, label = { Text("Find a file") })
-            EvidenceButton("Search files", screen.ready && page.notice == null) {
-                screen.load(query.copy(search = search, offset = 0))
+            EvidenceButton("Search files", ready && page.notice == null) {
+                load(query.copy(search = screen.search, offset = 0))
             }
             if (page.hidden) Caption("Some names or links are hidden.")
             if (page.items.isEmpty() && page.notice == null) Text("No matching changes.")
         }
-        itemsIndexed(page.items, key = { index, item -> item.file?.id ?: index.toString() }) { _, item ->
+        itemsIndexed(page.items, key = { index, item -> item.file?.id ?: index }) { _, item ->
             val file = item.file
-            val selected = (screen.query as? EvidenceQuery.Lines)?.file == file
-            Column(Modifier.fillMaxWidth().selectable(selected, enabled = file != null && screen.ready) {
-                if (file != null) screen.load(EvidenceQuery.Lines(file))
+            val selected = file != null && (screen.query as? EvidenceQuery.Lines)?.file == file
+            Column(Modifier.fillMaxWidth().selectable(selected, enabled = file != null && ready) {
+                if (file != null) load(EvidenceQuery.Lines(file))
             }.background(if (selected) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surface)
                 .heightIn(min = 48.dp).padding(8.dp)) {
                 Text(item.name.orEmpty(), style = MaterialTheme.typography.titleSmall)
@@ -80,7 +81,7 @@ private fun FileBrowser(screen: EvidenceState, page: EvidencePage, modifier: Mod
                 PreviewNotice(item.preview)
             }
         }
-        item { EvidencePaging(page, screen.ready) { screen.load(query.copy(offset = it)) } }
+        item { EvidencePaging(page, ready) { load(query.copy(offset = it)) } }
     }
 }
 
@@ -95,11 +96,16 @@ private fun PreviewNotice(preview: String?) {
 }
 
 @Composable
-private fun ChangeDetail(screen: EvidenceState, query: EvidenceQuery.Lines, page: EvidencePage, modifier: Modifier) {
-    val editable = screen.feedback && !page.stale && page.preview == "text"
+private fun ChangeDetail(
+    screen: EvidenceView, live: EvidenceAccess, query: EvidenceQuery.Lines, page: EvidencePage,
+    accept: (EvidenceIntent) -> Unit, modifier: Modifier,
+) {
+    fun load(query: EvidenceQuery) = accept(EvidenceIntent.Load(query))
+    val ready = live.ready
+    val editable = live.feedback && screen.editable
     LazyColumn(modifier, verticalArrangement = Arrangement.spacedBy(4.dp)) {
         item {
-            EvidenceButton("All files", screen.ready) { screen.load(screen.listQuery) }
+            EvidenceButton("All files", ready) { load(screen.listQuery) }
             Section(page.name)
             Caption("Review ${query.file.revision.take(12)}")
             Caption(if (query.file.prior.isEmpty()) "Old · Baseline   New · Saved result" else "Old · Previous review   New · Saved result")
@@ -108,52 +114,52 @@ private fun ChangeDetail(screen: EvidenceState, query: EvidenceQuery.Lines, page
             if (page.preview == "text") {
                 if (page.lines.isEmpty()) Text("No text to display. Check file size and permissions on the Mac.")
                 Row {
-                    TextButton({ screen.split = false }, Modifier.weight(1f).semantics { selected = !screen.split }) {
+                    TextButton({ accept(EvidenceIntent.Split(false)) }, Modifier.weight(1f).semantics { selected = !screen.split }) {
                         Text(if (!screen.split) "✓ Unified" else "Unified")
                     }
-                    TextButton({ screen.split = true }, Modifier.weight(1f).semantics { selected = screen.split }) {
+                    TextButton({ accept(EvidenceIntent.Split(true)) }, Modifier.weight(1f).semantics { selected = screen.split }) {
                         Text(if (screen.split) "✓ Split" else "Split")
                     }
                 }
                 if (editable) {
                     Caption("Select an old or new line to comment. Select another line on that side in the same hunk to extend the range.")
                     screen.selected?.let { Caption("${it.label()} selected. Write your comment below the lines.") }
-                    EvidenceButton("Comments on this file", screen.ready) { screen.load(EvidenceQuery.Comments(query.file)) }
+                    EvidenceButton("Comments on this file", ready) { load(EvidenceQuery.Comments(query.file)) }
                 }
                 if (page.total > 0) Caption("Rows ${page.offset + 1}–${page.offset + page.lines.size} of ${page.total}")
-                page.previousChange?.let { TextButton({ screen.load(query.copy(offset = (it - 3).coerceAtLeast(0))) }, enabled = screen.ready) { Text("Earlier change") } }
+                page.previousChange?.let { TextButton({ load(query.copy(offset = (it - 3).coerceAtLeast(0))) }, enabled = ready) { Text("Earlier change") } }
             }
         }
         itemsIndexed(page.lines, key = { index, _ -> index + page.offset }) { index, line ->
             if (index == 0 || page.lines[index - 1].hunk != line.hunk) Section("Hunk ${line.hunk}")
             if (screen.split) {
                 Row(Modifier.fillMaxWidth()) {
-                    LineCell(screen, line, EvidenceSide.OLD, editable, Modifier.weight(1f))
-                    LineCell(screen, line, EvidenceSide.NEW, editable, Modifier.weight(1f))
+                    LineCell(screen.selected, line, EvidenceSide.OLD, editable && ready, accept, Modifier.weight(1f))
+                    LineCell(screen.selected, line, EvidenceSide.NEW, editable && ready, accept, Modifier.weight(1f))
                 }
             } else if (!line.changed) {
-                LineCell(screen, line, EvidenceSide.NEW, editable, Modifier.fillMaxWidth(), context = true)
+                LineCell(screen.selected, line, EvidenceSide.NEW, editable && ready, accept, Modifier.fillMaxWidth(), context = true)
             } else {
-                if (line.old != null) LineCell(screen, line, EvidenceSide.OLD, editable, Modifier.fillMaxWidth())
-                if (line.new != null) LineCell(screen, line, EvidenceSide.NEW, editable, Modifier.fillMaxWidth())
+                if (line.old != null) LineCell(screen.selected, line, EvidenceSide.OLD, editable && ready, accept, Modifier.fillMaxWidth())
+                if (line.new != null) LineCell(screen.selected, line, EvidenceSide.NEW, editable && ready, accept, Modifier.fillMaxWidth())
             }
         }
         item {
-            page.nextChange?.let { TextButton({ screen.load(query.copy(offset = (it - 3).coerceAtLeast(page.offset + 1))) }, enabled = screen.ready) { Text("Next change") } }
-            EvidencePaging(page, screen.ready) { screen.load(query.copy(offset = it)) }
-            if (editable && screen.selected != null) CommentEditor(screen, page.name)
+            page.nextChange?.let { TextButton({ load(query.copy(offset = (it - 3).coerceAtLeast(page.offset + 1))) }, enabled = ready) { Text("Next change") } }
+            EvidencePaging(page, ready) { load(query.copy(offset = it)) }
+            if (editable && screen.selected != null) CommentEditor(screen, query.file, page.name, live.canWrite, accept)
         }
     }
 }
 
 @Composable
 private fun LineCell(
-    screen: EvidenceState, line: EvidenceLine, side: EvidenceSide, editable: Boolean, modifier: Modifier, context: Boolean = false,
+    range: EvidenceRange?, line: EvidenceLine, side: EvidenceSide, editable: Boolean,
+    accept: (EvidenceIntent) -> Unit, modifier: Modifier, context: Boolean = false,
 ) {
     val old = side == EvidenceSide.OLD
     val number = if (old) line.old else line.new
     val content = if (old) line.left else line.right
-    val range = screen.selected
     val selected = number != null && range?.side == side && range.hunk == line.hunk && number in range.first..range.last
     val colors = MaterialTheme.colorScheme
     val background = when {
@@ -169,11 +175,9 @@ private fun LineCell(
         old -> "− Old $number"
         else -> "+ New $number"
     }
-    val canSelect = editable && number != null && content != "[Content hidden]" && screen.ready
-    val target = if (canSelect && number != null) modifier.selectable(selected) {
-        screen.selected = if (range?.side == side && range.hunk == line.hunk &&
-            maxOf(range.last, number) - minOf(range.first, number) < 100) range.extend(number)
-        else EvidenceRange(line.hunk, side, number, number)
+    val canSelect = editable && number != null && content != null && content != "[Content hidden]"
+    val target = if (canSelect) modifier.selectable(selected) {
+        accept(EvidenceIntent.Select(line, side))
     }.heightIn(min = 48.dp) else modifier
     Column(target.background(background).padding(5.dp)) {
         if (number != null) {

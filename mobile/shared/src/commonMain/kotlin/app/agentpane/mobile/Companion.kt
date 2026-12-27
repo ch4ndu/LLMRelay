@@ -4,10 +4,6 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonObject
@@ -228,7 +224,11 @@ internal interface NotificationBridge {
 }
 
 @Composable
-internal fun CompanionReminders(state: MobileState) {
+internal fun CompanionReminders(
+    state: MobileState,
+    reviewing: Set<MacConfirmation>,
+    accept: (MacIntent) -> Unit,
+) {
     for (item in state.requests.sortedByDescending { it.unresolved }) {
         val same = item.belongsTo(state.stored.pairing)
         Panel(if (same) "Phone request · ${item.key.feature.label}" else "Earlier pairing") {
@@ -237,23 +237,23 @@ internal fun CompanionReminders(state: MobileState) {
             if (same) Caption("Project ${item.key.project.value}")
             if (!same) Caption("Check the original request on the Mac. Removing this reminder does not change it.")
             if (same && item.unresolved) {
-                OutlinedButton(enabled = !state.busy, onClick = { state.check(item) }) {
+                OutlinedButton(enabled = !state.busy, onClick = { accept(MacIntent.CheckRequest(item)) }) {
                     Text("Check request status")
                 }
                 if (item.state == Outcome.UNCERTAIN) {
-                    var confirm by remember(item, state.epoch) { mutableStateOf(false) }
-                    if (confirm) {
+                    val action = MacConfirmation.Resolve(item)
+                    if (action in reviewing) {
                         Caption("Check the outcome on the Mac first. Removing this reminder stops checks on this phone.")
-                        TextButton(enabled = !state.busy, onClick = { state.reconciledOnMac(item) }) {
+                        TextButton(enabled = !state.busy, onClick = { accept(MacIntent.Confirm(action)) }) {
                             Text("I checked on the Mac. Remove reminder")
                         }
-                        TextButton(onClick = { confirm = false }) { Text("Keep reminder") }
+                        TextButton(onClick = { accept(MacIntent.Cancel(action)) }) { Text("Keep reminder") }
                     } else {
-                        TextButton(onClick = { confirm = true }) { Text("Resolve on Mac") }
+                        TextButton(onClick = { accept(MacIntent.Review(action)) }) { Text("Resolve on Mac") }
                     }
                 }
             } else {
-                TextButton(enabled = !state.busy, onClick = { state.acknowledge(item) }) {
+                TextButton(enabled = !state.busy, onClick = { accept(MacIntent.Dismiss(item)) }) {
                     Text(if (same) "Dismiss" else "Remove reminder")
                 }
             }

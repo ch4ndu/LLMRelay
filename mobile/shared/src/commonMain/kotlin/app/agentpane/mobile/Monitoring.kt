@@ -13,6 +13,8 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.key
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 
@@ -76,44 +78,62 @@ private fun Activity(task: Task, now: Long) {
 
 @Composable
 internal fun Queue(state: MobileState, snapshot: Snapshot) {
-    val page = snapshot.page
-    val needs = snapshot.selection.needs
-    if (state.online) for (project in page.projects) {
-        project.setupNotice?.let { Panel(project.title) { Text(it) } }
+    QueueContent(
+        page = snapshot.page,
+        needs = snapshot.selection.needs,
+        online = state.online,
+        busy = state.busy,
+        now = state.now,
+        onTask = { state.show(Screen.TEAM, it) },
+        onPage = { state.show(state.listScreen, offset = it) },
+    )
+}
+
+@Composable
+private fun QueueContent(
+    page: Page,
+    needs: Boolean,
+    online: Boolean,
+    busy: Boolean,
+    now: Long,
+    onTask: (TaskInput) -> Unit,
+    onPage: (Int) -> Unit,
+) {
+    if (online) for (project in page.projects) {
+        project.setupNotice?.let { notice ->
+            key(project.project) { Panel(project.title) { Text(notice) } }
+        }
     }
     Section(if (needs) "${page.needsCount} waiting" else "${page.total} tasks · ${page.needsCount} need you")
     if (page.tasks.isEmpty()) {
         Panel(when {
             page.offset > 0 -> "The queue changed"
-            !state.online -> "Last confirmed list was empty"
+            !online -> "Last confirmed list was empty"
             needs -> "No tasks need you"
             else -> "No tasks in these projects"
         }) {
             Caption(if (page.offset > 0) "Go back to the first page." else "Only projects shared by your Mac appear here.")
         }
-    }
-    for (task in page.tasks) {
-        Card(
-            onClick = { state.show(Screen.TEAM, TaskInput(task.project, task.task)) },
-            enabled = !state.busy,
-            modifier = Modifier.fillMaxWidth(),
-        ) {
-            Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Caption(snapshot.project(task))
-                Text(task.title, style = MaterialTheme.typography.titleMedium)
-                Activity(task, state.now)
+    } else {
+        val projects = remember(page.projects) { page.projects.groupBy { it.project } }
+        for (task in page.tasks) {
+            val input = TaskInput(task.project, task.task)
+            key(input) {
+                QueueTask(task, projects.getValue(task.project).single().title, now, enabled = !busy) {
+                    onTask(input)
+                }
             }
         }
     }
     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         if (page.offset > 0) {
-            TextButton(enabled = !state.busy, onClick = {
-                state.show(state.listScreen, offset = (page.offset - 25).coerceAtLeast(0))
+            TextButton(enabled = !busy, onClick = {
+                onPage((page.offset - 25).coerceAtLeast(0))
             }) { Text("Previous") }
         }
         val end = page.offset + page.tasks.size
         if (page.tasks.isNotEmpty() && end < page.total) {
-            OutlinedButton(enabled = !state.busy, onClick = { state.show(state.listScreen, offset = end) }) {
+            OutlinedButton(enabled = !busy, onClick = { onPage(end) }) {
                 Text("Next · ${end + 1} of ${page.total}")
             }
         }
@@ -121,16 +141,46 @@ internal fun Queue(state: MobileState, snapshot: Snapshot) {
 }
 
 @Composable
+private fun QueueTask(task: Task, projectTitle: String, now: Long, enabled: Boolean, onClick: () -> Unit) {
+    Card(onClick = onClick, enabled = enabled, modifier = Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Caption(projectTitle)
+            Text(task.title, style = MaterialTheme.typography.titleMedium)
+            Activity(task, now)
+        }
+    }
+}
+
+@Composable
 internal fun Team(state: MobileState, snapshot: Snapshot, detail: Detail) {
+    TeamContent(
+        snapshot = snapshot,
+        detail = detail,
+        busy = state.busy,
+        now = state.now,
+        onGuidance = { state.show(Screen.GUIDE) },
+        onPermissions = { state.show(Screen.TOOLS) },
+    )
+}
+
+@Composable
+private fun TeamContent(
+    snapshot: Snapshot,
+    detail: Detail,
+    busy: Boolean,
+    now: Long,
+    onGuidance: () -> Unit,
+    onPermissions: () -> Unit,
+) {
     TaskHeading(snapshot, detail.summary)
-    Activity(detail.summary, state.now)
+    Activity(detail.summary, now)
     detail.questionText?.let { Panel("Manager asks") { Text(it) } }
     if (detail.summary.wait == Wait.QUESTION && detail.question == null) {
         Text("Check Watch on the Mac. If you already sent an answer, check its status before replying again.")
     }
     Button(
-        enabled = !state.busy,
-        onClick = { state.show(Screen.GUIDE) },
+        enabled = !busy,
+        onClick = onGuidance,
         modifier = Modifier.fillMaxWidth(),
     ) { Text(when {
         detail.question != null -> "Reply to Manager"
@@ -138,15 +188,15 @@ internal fun Team(state: MobileState, snapshot: Snapshot, detail: Detail) {
         else -> "Manager guidance"
     }) }
     OutlinedButton(
-        enabled = !state.busy,
-        onClick = { state.show(Screen.TOOLS) },
+        enabled = !busy,
+        onClick = onPermissions,
         modifier = Modifier.fillMaxWidth(),
     ) { Text("Task permissions · ${detail.permissions.size}") }
     Section("Team · ${detail.team.size}")
     if (detail.team.isEmpty()) Caption("No team activity reported for this attempt.")
     for (member in detail.team) {
         Panel("${member.role} · ${member.provider}") {
-            Caption("${member.phase} · Updated ${age(member.updatedAt, state.now)}")
+            Caption("${member.phase} · Updated ${age(member.updatedAt, now)}")
         }
     }
 }

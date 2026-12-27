@@ -17,64 +17,70 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 
 @Composable
-internal fun CommentEditor(screen: EvidenceState, name: String) {
+internal fun CommentEditor(
+    screen: EvidenceView, file: EvidenceFile, name: String, canWrite: Boolean, accept: (EvidenceIntent) -> Unit,
+) {
     val range = screen.selected ?: return
     Panel(range.label()) {
-        OutlinedTextField(screen.draft, { if (it.encodeToByteArray().size <= 2048) screen.draft = it },
+        OutlinedTextField(screen.draft, { accept(EvidenceIntent.Edit(it)) },
             Modifier.fillMaxWidth(), label = { Text("Task comment") }, minLines = 2, maxLines = 6)
         Caption("Keep credentials and private paths out of comments. Only visible lines can be selected.")
-        EvidenceButton("Review comment", screen.owner.canWrite && screen.draft.isNotBlank()) { screen.confirming = true }
-        TextButton({ screen.clearDraft() }) { Text("Clear selection and draft") }
+        EvidenceButton("Review comment", canWrite && screen.draft.isNotBlank()) { accept(EvidenceIntent.Review) }
+        TextButton({ accept(EvidenceIntent.Clear) }) { Text("Clear selection and draft") }
     }
     if (screen.confirming) {
         AlertDialog(
-            onDismissRequest = { screen.confirming = false },
+            onDismissRequest = { accept(EvidenceIntent.Cancel) },
             title = { Text("Save this task comment?") },
             text = {
                 Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(name)
-                    screen.lineQuery?.let { Caption("Review ${it.file.revision.take(12)}") }
+                    Caption("Review ${file.revision.take(12)}")
                     Text(range.label())
-                    Caption(if (screen.lineQuery?.file?.prior.isNullOrEmpty()) "Compared with baseline" else "Compared with previous review")
+                    Caption(if (file.prior.isEmpty()) "Compared with baseline" else "Compared with previous review")
                     Text(screen.draft)
                     Text("The Mac will save this comment with this review. It will not send instructions or change task progress.")
                 }
             },
             confirmButton = {
-                TextButton({ screen.send() }, enabled = screen.owner.canWrite) { Text("Save comment") }
+                TextButton({ accept(EvidenceIntent.Save) }, enabled = canWrite) { Text("Save comment") }
             },
-            dismissButton = { TextButton({ screen.confirming = false }) { Text("Edit") } },
+            dismissButton = { TextButton({ accept(EvidenceIntent.Cancel) }) { Text("Edit") } },
         )
     }
 }
 
 @Composable
-internal fun FeedbackHistory(screen: EvidenceState, query: EvidenceQuery.Comments, page: EvidencePage) {
+internal fun FeedbackHistory(
+    lines: EvidenceQuery.Lines?, query: EvidenceQuery.Comments, page: EvidencePage,
+    ready: Boolean, now: Long, load: (EvidenceQuery) -> Unit,
+) {
     LazyColumn(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         item {
-            EvidenceButton("Back to changes", screen.ready) { screen.load(screen.lineQuery ?: EvidenceQuery.Lines(query.file)) }
+            EvidenceButton("Back to changes", ready) { load(lines ?: EvidenceQuery.Lines(query.file)) }
             Section(page.name)
             Caption("Review ${query.file.revision.take(12)}")
             Caption("Comments on this comparison only")
-            if (page.items.isEmpty()) Text("No comments on this file.")
+            EvidenceNotice(page)
+            if (page.notice == null && page.items.isEmpty()) Text("No comments on this file.")
         }
         itemsIndexed(page.items, key = { index, _ -> index + page.offset }) { _, comment ->
             Panel(comment.range?.label() ?: "Comment") {
                 Text(comment.text)
-                comment.at?.let { Caption(age(it, nowMillis())) }
+                comment.at?.let { Caption(age(it, now)) }
             }
         }
-        item { EvidencePaging(page, screen.ready) { screen.load(query.copy(offset = it)) } }
+        item { EvidencePaging(page, ready) { load(query.copy(offset = it)) } }
     }
 }
 
 @Composable
-internal fun FeedbackReceipt(state: CompanionState, item: SavedOperation) {
+internal fun FeedbackReceipt(item: SavedOperation, enabled: Boolean, accept: (EvidenceIntent) -> Unit) {
     Column {
         Text(item.label())
         Caption("Comment request ${item.key.operation}")
         if (!item.unresolved) {
-            TextButton({ state.acknowledge(item) }, enabled = !state.busy) { Text("Dismiss result") }
+            TextButton({ accept(EvidenceIntent.Dismiss(item)) }, enabled = enabled) { Text("Dismiss result") }
         }
     }
 }

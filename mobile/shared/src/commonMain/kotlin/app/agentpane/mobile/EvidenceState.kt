@@ -1,8 +1,5 @@
 package app.agentpane.mobile
 
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.setValue
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
 import kotlinx.serialization.SerialName
@@ -89,119 +86,56 @@ internal inline fun followWatch(
     }
 }
 
-internal class EvidenceState(val owner: CompanionState) {
-    val review get() = owner.allows(CompanionFeature.REVIEW)
-    val feedback get() = review && owner.allows(CompanionFeature.FEEDBACK)
-    val output get() = owner.allows(CompanionFeature.OUTPUT)
-    val ready get() = owner.online && !owner.busy
-    var query by mutableStateOf<EvidenceQuery?>(null)
-        private set
-    var result by mutableStateOf<Projection<EvidencePage>?>(null)
-        private set
-    var files by mutableStateOf<EvidencePage?>(null)
-        private set
-    var listQuery by mutableStateOf(EvidenceQuery.Files())
-        private set
-    var reports = EvidenceQuery.Reports()
-    var lineQuery: EvidenceQuery.Lines? = null
-    var waiting by mutableStateOf(false)
-    var priorOperations = emptySet<String>()
-    var paused by mutableStateOf(false)
-        private set
-    var updating by mutableStateOf(false)
-        private set
-    var split by mutableStateOf(false)
-    var selected by mutableStateOf<EvidenceRange?>(null)
-    var draft by mutableStateOf("")
-    var confirming by mutableStateOf(false)
-    private var serial = 0L
+internal sealed interface EvidenceIntent {
+    data class Load(val query: EvidenceQuery) : EvidenceIntent
+    data object Close : EvidenceIntent
+    data object Pause : EvidenceIntent
+    data class Search(val text: String) : EvidenceIntent
+    data class Split(val enabled: Boolean) : EvidenceIntent
+    data class Select(val line: EvidenceLine, val side: EvidenceSide) : EvidenceIntent
+    data class Edit(val text: String) : EvidenceIntent
+    data object Clear : EvidenceIntent
+    data object Review : EvidenceIntent
+    data object Cancel : EvidenceIntent
+    data object Save : EvidenceIntent
+    data class Dismiss(val item: SavedOperation) : EvidenceIntent
+}
 
-    fun follows(role: String, after: Long): Boolean {
-        val watch = query as? EvidenceQuery.Watch ?: return false
-        val page = result?.value ?: return false
-        return output && !paused && watch.role == role && page.after == after &&
-            !page.more && page.notice == null
-    }
+internal data class EvidenceAccess(
+    val current: Boolean,
+    val online: Boolean,
+    val busy: Boolean,
+    val canWrite: Boolean,
+    val review: Boolean,
+    val feedback: Boolean,
+    val output: Boolean,
+    val operations: List<SavedOperation>,
+) {
+    val ready get() = current && online && !busy
+}
 
-    fun pause() {
-        paused = !paused
-        updating = false
-        serial++
-    }
+internal data class EvidenceView(
+    val query: EvidenceQuery? = null,
+    val page: EvidencePage? = null,
+    val files: EvidencePage? = null,
+    val listQuery: EvidenceQuery.Files = EvidenceQuery.Files(),
+    val search: String = "",
+    val reports: EvidenceQuery.Reports = EvidenceQuery.Reports(),
+    val lineQuery: EvidenceQuery.Lines? = null,
+    val paused: Boolean = false,
+    val updating: Boolean = false,
+    val split: Boolean = false,
+    val selected: EvidenceRange? = null,
+    val draft: String = "",
+    val confirming: Boolean = false,
+    val pendingKey: CompanionKey? = null,
+    val receiptKey: CompanionKey? = null,
+) {
+    val editable get() = query is EvidenceQuery.Lines && page?.preview == "text" &&
+        !page.stale && page.notice == null && pendingKey == null
 
-    fun close() {
-        serial++
-        updating = false
-        waiting = false
-        query = null
-        files = null
-        result = null
-        paused = false
-        clearDraft()
-    }
+    val followCursor get() = if (query is EvidenceQuery.Watch && !paused &&
+        page != null && !page.more && page.notice == null) page.after else null
 
-    fun clearDraft() {
-        selected = null
-        draft = ""
-        confirming = false
-    }
-
-    fun load(next: EvidenceQuery, follow: Boolean = false) {
-        if (!ready || next is EvidenceQuery.Comment) return
-        waiting = false
-        val feature = when (next) {
-            is EvidenceQuery.Watch, EvidenceQuery.Roles -> CompanionFeature.OUTPUT
-            is EvidenceQuery.Comments -> CompanionFeature.FEEDBACK
-            is EvidenceQuery.Lines -> if (feedback) CompanionFeature.FEEDBACK else CompanionFeature.REVIEW
-            else -> CompanionFeature.REVIEW
-        }
-        val previous = query
-        val request = ++serial
-        if (next !is EvidenceQuery.Lines || previous !is EvidenceQuery.Lines || previous.file != next.file) clearDraft()
-        if (next is EvidenceQuery.Files) {
-            listQuery = next
-            files = null
-        }
-        if (next is EvidenceQuery.Reports) reports = next
-        if (next is EvidenceQuery.Lines) lineQuery = next
-        if (previous !is EvidenceQuery.Watch || next !is EvidenceQuery.Watch) paused = false
-        query = next
-        updating = follow
-        if (!follow) result = null
-        val started = owner.read<EvidenceQuery, EvidencePage>(feature, next) { projection ->
-            if (serial != request || query != next) return@read
-            updating = false
-            val page = projection.value
-            if (next is EvidenceQuery.Files) {
-                listQuery = next.copy(revision = page.revision)
-                files = page
-            }
-            if (follow && page.text.isBlank() && !page.gap && page.notice == null && page.after == (next as? EvidenceQuery.Watch)?.after) {
-                val old = result?.value
-                if (old != null) {
-                    result = Projection(projection.project, projection.target, projection.feature, projection.projectVersion,
-                        projection.version, page.copy(text = old.text, gap = old.gap), projection.binding)
-                    return@read
-                }
-            }
-            result = projection
-        }
-        if (!started) {
-            result = null
-            updating = false
-        }
-    }
-
-    fun send() {
-        val lines = query as? EvidenceQuery.Lines ?: return
-        val projection = result ?: return
-        val range = selected ?: return
-        if (!confirming || !feedback || projection.value.stale || draft.isBlank()) return
-        priorOperations = owner.operations.map { it.key.operation }.toSet()
-        if (owner.submit<EvidenceQuery>(projection, EvidenceQuery.Comment(lines.file, range, draft))) {
-            waiting = true
-            clearDraft()
-            result = null
-        }
-    }
+    fun clearDraft() = copy(selected = null, draft = "", confirming = false)
 }

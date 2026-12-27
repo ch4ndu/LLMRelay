@@ -12,11 +12,9 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 
@@ -26,36 +24,32 @@ internal fun ConversationScreen(state: CompanionState) {
         Panel("Conversation unavailable") { Text("Reconnect and open a project with Claude conversation access.") }
         return
     }
-    val requests = state.operations.filter { it.key.feature == CompanionFeature.CHAT }
-    var draft by remember(state.binding) { mutableStateOf("") }
-    var projection by remember(state.binding, requests) { mutableStateOf<Projection<ConversationData>?>(null) }
-    var review by remember(state.binding, requests, projection) { mutableStateOf<ConversationMode?>(null) }
-    var checked by remember(state.binding) { mutableStateOf<String?>(null) }
-    var acknowledged by remember(state.binding, projection) { mutableStateOf<String?>(null) }
-    var needsRead by remember(state.binding, requests) { mutableStateOf(true) }
-    LaunchedEffect(state.binding, requests, needsRead, state.busy) {
-        if (needsRead && state.online && !state.busy) {
-            needsRead = false
-            state.read<ConversationRequest, ConversationData>(CompanionFeature.CHAT, ConversationRequest.Read) {
-                projection = it
-            }
-        }
-    }
-    val current = projection
-    val mode = review
+    val editor = remember(state) { conversationEditor(state) }
+    DisposableEffect(editor) { onDispose(editor::close) }
+    val access = editor.access()
+    val view = editor.view
+    LaunchedEffect(editor, access, view.read, view.sending) { editor.reconcile() }
+    ConversationContent(view, access, editor.writable) { editor.accept(view, it) }
+}
+
+@Composable
+private fun ConversationContent(
+    view: ConversationView,
+    access: ConversationAccess,
+    canSend: Boolean,
+    accept: (ConversationIntent) -> Unit,
+) {
+    val mode = view.mode
+    val ready = access.online && !access.busy && !view.sending
     LazyColumn(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         item("privacy") {
             Panel("Claude · Text only") {
                 Text("Private to this pairing and project. AgentPane keeps up to six turns in memory. Earlier conversations cannot be recovered.")
                 Caption("No task actions or task history. The Mac restricts file access but does not hide all your files. Leave out secrets.")
-                OutlinedButton(enabled = state.online && !state.busy, onClick = {
-                    review = null
-                    projection = null
-                    needsRead = true
-                }) { Text("Refresh conversation") }
+                OutlinedButton(enabled = ready, onClick = { accept(ConversationIntent.Refresh) }) { Text("Refresh conversation") }
             }
         }
-        items(requests.asReversed(), key = { it.key.operation }) { request ->
+        items(access.requests.asReversed(), key = { it.key.operation }) { request ->
             Panel("Message request") {
                 Text(request.label())
                 Caption(request.key.operation)
@@ -68,18 +62,17 @@ internal fun ConversationScreen(state: CompanionState) {
                     Outcome.APPLIED -> Caption("Claude replied. Only the current conversation is available.")
                 }
                 if (!request.unresolved) {
-                    TextButton(enabled = !state.busy, onClick = { state.acknowledge(request) }) { Text("Dismiss") }
+                    TextButton(enabled = !access.busy, onClick = { accept(ConversationIntent.Dismiss(request)) }) { Text("Dismiss") }
                 }
             }
         }
-        if (current == null) {
-            item { Text(if (state.busy || needsRead) "Checking the Mac…" else "Conversation unavailable. Refresh to check the Mac.") }
+        val data = view.history
+        if (data == null) {
+            item { Text(if (access.busy || view.loading) "Checking the Mac…" else "Conversation unavailable. Refresh to check the Mac.") }
             return@LazyColumn
         }
-        val data = current.value
         val profile = data.profile
         val recovery = data.recovery
-        val canSend = state.canSendChat(acknowledged)
         item("history") {
             when {
                 mode == ConversationMode.NEW -> Section("New conversation · No earlier messages will be sent")
@@ -107,31 +100,27 @@ internal fun ConversationScreen(state: CompanionState) {
                 ConversationAvailability.UNAVAILABLE -> Text("Chat needs an Apple silicon Mac with sandbox protection. On the Mac, check that Chat supports your Claude Code build and the current signed policy allows it. Then tap Refresh conversation.")
                 ConversationAvailability.BUSY -> Text("Chat is full or the Mac is recovering. Check Chat on the Mac and refresh.")
                 ConversationAvailability.RECOVERY -> Text("The Mac cannot verify that the previous turn ended. Check Chat on the Mac. Do not repeat the message.")
-                ConversationAvailability.RECOVERABLE, ConversationAvailability.READY -> if (recovery != null && acknowledged != recovery) {
+                ConversationAvailability.RECOVERABLE, ConversationAvailability.READY -> if (recovery != null && view.acknowledged != recovery) {
                     Panel("Earlier message") {
                         Caption(recovery)
                         Text("Claude may have received and charged for this message. Starting over sends no earlier messages.")
-                        if (checked != recovery) {
-                            OutlinedButton(enabled = !state.busy && state.online, onClick = {
-                                state.checkConversation(recovery) { checked = recovery }
-                            }) { Text("Check request status") }
+                        if (view.checked != recovery) {
+                            OutlinedButton(enabled = ready, onClick = { accept(ConversationIntent.Check) }) {
+                                Text("Check request status")
+                            }
                         } else {
-                            Button(enabled = state.canSendChat(recovery), onClick = {
-                                if (projection === current && state.canSendChat(recovery)) {
-                                    draft = ""
-                                    review = null
-                                    acknowledged = recovery
-                                }
-                            }) { Text("I understand. Prepare a new conversation") }
+                            Button(enabled = canSend, onClick = { accept(ConversationIntent.Prepare) }) {
+                                Text("I understand. Prepare a new conversation")
+                            }
                         }
                     }
                 } else if (mode == null) {
-                    MessageDraft(draft, data.canContinue, canSend, { draft = it }, { review = it })
+                    MessageDraft(view, data.canContinue, canSend, accept)
                 } else {
                     Panel("Review your message") {
                         Text("Model ${profile.model} · ${profile.effort} effort")
                         if (recovery != null) Text("You are acknowledging the uncertain earlier message. It will not be sent again.")
-                        Text(draft)
+                        Text(view.draft)
                         if (mode == ConversationMode.NEW) {
                             Text("Starting over replaces this conversation. Only this message goes to Claude.")
                         } else {
@@ -139,17 +128,10 @@ internal fun ConversationScreen(state: CompanionState) {
                         }
                         Text("The Mac uses a fresh Claude session. Its current account can change and cannot be verified. Provider charges and retention rules may apply.")
                         Caption("Use Close chat on the Mac to stop a running turn. Claude may already have received it.")
-                        Button(enabled = canSend, onClick = {
-                            val send = data.confirmed(mode, draft, acknowledged)
-                            if (send != null && review == mode && projection === current &&
-                                state.sendChat(current, send)) {
-                                draft = ""
-                                review = null
-                                projection = null
-                                needsRead = true
-                            }
-                        }) { Text(if (mode == ConversationMode.NEW) "Start new and send" else "Send all to Claude") }
-                        TextButton(onClick = { review = null }) { Text("Back to draft") }
+                        Button(enabled = canSend, onClick = { accept(ConversationIntent.Confirm) }) {
+                            Text(if (mode == ConversationMode.NEW) "Start new and send" else "Send all to Claude")
+                        }
+                        TextButton(enabled = !view.sending, onClick = { accept(ConversationIntent.Back) }) { Text("Back to draft") }
                     }
                 }
             }
@@ -159,35 +141,31 @@ internal fun ConversationScreen(state: CompanionState) {
 
 @Composable
 private fun MessageDraft(
-    draft: String,
+    view: ConversationView,
     canContinue: Boolean,
     canWrite: Boolean,
-    edit: (String) -> Unit,
-    review: (ConversationMode) -> Unit,
+    accept: (ConversationIntent) -> Unit,
 ) {
-    var rejected by remember { mutableStateOf(false) }
+    val draft = view.draft
     Panel("Message") {
         OutlinedTextField(
             value = draft,
-            onValueChange = {
-                rejected = it.length > 4096
-                if (!rejected) edit(it)
-            },
+            onValueChange = { accept(ConversationIntent.Edit(it)) },
             modifier = Modifier.fillMaxWidth(),
             label = { Text("Ask Claude") },
             maxLines = 8,
         )
-        val valid = !rejected && draft.validConversationText()
+        val valid = view.valid
         Caption("${draft.encodeToByteArray().size} / 2048 bytes")
-        if (rejected) Caption("That edit was too long. Enter a shorter message.")
+        if (view.rejected) Caption("That edit was too long. Enter a shorter message.")
         else if (!valid && draft.isNotEmpty()) Caption("Enter plain text within the limit. Remove hidden controls.")
         if (!canWrite) Caption("Wait for the Mac or check outstanding requests under Mac.")
         if (canContinue) {
-            Button(enabled = valid && canWrite, onClick = { review(ConversationMode.CONTINUE) }) {
+            Button(enabled = valid && canWrite, onClick = { accept(ConversationIntent.Review(ConversationMode.CONTINUE)) }) {
                 Text("Review conversation and message")
             }
         }
-        OutlinedButton(enabled = valid && canWrite, onClick = { review(ConversationMode.NEW) }) {
+        OutlinedButton(enabled = valid && canWrite, onClick = { accept(ConversationIntent.Review(ConversationMode.NEW)) }) {
             Text("Review new conversation")
         }
     }

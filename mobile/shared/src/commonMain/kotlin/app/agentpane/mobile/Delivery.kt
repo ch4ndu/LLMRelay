@@ -7,6 +7,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
@@ -16,19 +17,12 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
-import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import app.agentpane.delivery.DeliveryAction
 import app.agentpane.delivery.DeliveryChange
 import app.agentpane.delivery.DeliveryReview
-import kotlinx.coroutines.delay
 
 private val DeliveryAction.label get() = when (this) {
     DeliveryAction.PUSH -> "Push commits"
@@ -52,91 +46,40 @@ private val DeliveryHold.message get() = when (this) {
 }
 
 @Composable
-internal fun DeliveryScreen(state: CompanionState) {
-    val features = Destination.DELIVERY.features.filter(state::allows)
-    val task = state.deliveryTask
-    if (task == null || features.isEmpty() || !state.allows(CompanionFeature.REVIEW)) {
-        Panel("Delivery unavailable") {
-            Text("Open an accepted task with access to saved changes and permission to publish or merge.")
-        }
-        return
+internal fun DeliveryUnavailable() {
+    Panel("Delivery unavailable") {
+        Text("Open an accepted task with access to saved changes and permission to publish or merge.")
     }
-    val requests = state.operations.filter { it.key.feature in features }
-    val blocked = requests.filter { it.state == Outcome.REFUSED || it.unresolved }.map { it.key.feature }.toSet()
-    var selected by remember(state.binding) { mutableStateOf<DeliveryRead?>(null) }
-    val read = selected
-    var confirm by remember(read) { mutableStateOf(false) }
-    DisposableEffect(read) {
-        onDispose {
-            if (selected === read) selected = null
-            read?.stop()
-        }
-    }
-    var elapsed by remember(read) { mutableStateOf(0L) }
-    LaunchedEffect(read, read?.ready, read?.sending, blocked) {
-        if (read == null) return@LaunchedEffect
-        if (read.feature in blocked && (!read.sending || requests.any {
-                it.key.feature == read.feature && it.state == Outcome.REFUSED
-            })) {
-            confirm = false
-            selected = null
-            return@LaunchedEffect
-        }
-        fun active() = selected === read && state.online && state.deliveryTask == read.task
-        while (active() && !read.expired && read.hold == null) {
-            elapsed = read.elapsedSeconds
-            if (read.sending) {
-                if (!state.busy && read.ready?.submitted == true) {
-                    selected = null
-                    return@LaunchedEffect
-                }
-                if (!state.busy) break
-            } else if (read.pending && !state.busy) {
-                if (!state.readDelivery(read, ::active)) break
-            } else if (read.ready?.let { !state.matchesDelivery(it) } == true) break
-            delay(read.nextWakeMs())
-        }
-        confirm = false
-        if (read.sending && read.ready?.submitted == true) {
-            selected = null
-        } else {
-            read.stop(read.hold ?: if ((read.pending || read.sending) && read.expired)
-                DeliveryHold.REVIEW_ON_MAC else DeliveryHold.STALE)
-        }
-    }
+}
 
-    val shown = read?.ready?.takeIf { read.feature !in blocked && read.task == task && !read.sending && !read.expired && state.matchesDelivery(it) }
+@Composable
+internal fun DeliveryContent(view: DeliveryView, dispatch: (DeliveryIntent) -> Unit) {
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        item {
+        item(key = "delivery") {
             Panel("GitHub delivery") {
                 Caption("The Mac checks the accepted task and GitHub destination. Each change needs your approval.")
-                features.forEach { choice ->
-                    if (choice in blocked || (read?.feature == choice && read.hold != null && read.hold != DeliveryHold.STALE)) return@forEach
+                view.choices.forEach { choice ->
                     OutlinedButton(
-                        enabled = state.online && !state.busy && read?.sending != true &&
-                            !(read?.pending == true && read.feature == choice),
+                        enabled = view.canCheck(choice),
                         modifier = Modifier.heightIn(min = 48.dp),
-                        onClick = {
-                            if (selected === read && state.online && !state.busy && read?.sending != true &&
-                                state.deliveryTask == task) selected = DeliveryRead(choice, task)
-                        },
+                        onClick = { dispatch(DeliveryIntent.Check(choice, view.id)) },
                     ) {
                         Text(if (choice == CompanionFeature.PUBLISH) "Check publication" else "Check merge")
                     }
                 }
                 when {
-                    !state.online -> Caption("Reconnect to the Mac and check again.")
-                    read?.hold != null -> read.hold?.let { Caption(it.message) }
-                    read?.sending == true -> Caption("Checking the request with the Mac…")
-                    read?.pending == true -> Caption("Preparing review on the Mac · $elapsed of $PREPARATION_SECONDS seconds")
+                    !view.access.online -> Caption("Reconnect to the Mac and check again.")
+                    view.hold != null -> Caption(view.hold.message)
+                    view.sending -> Caption("Checking the request with the Mac…")
+                    view.pending != null -> Caption("Preparing review on the Mac · ${view.elapsed} of $PREPARATION_SECONDS seconds")
                 }
             }
         }
-        items(requests, key = { "request/" + it.key.operation }) { request ->
+        items(view.access.requests, key = { "request/" + it.key.operation }, contentType = { "request" }) { request ->
             Panel(request.key.feature.label) {
                 Text(if (request.state == Outcome.APPLIED) "The Mac confirmed this change. Check again for the next step."
                     else request.label())
@@ -144,29 +87,30 @@ internal fun DeliveryScreen(state: CompanionState) {
                 if (request.unresolved) {
                     Caption("Use Check outcome in Mobile access on the Mac. Do not repeat this request.")
                 } else {
-                    TextButton(enabled = !state.busy, onClick = { state.acknowledge(request) }) { Text("Dismiss") }
+                    TextButton(enabled = !view.access.busy, onClick = { dispatch(DeliveryIntent.Dismiss(request)) }) {
+                        Text("Dismiss")
+                    }
                 }
             }
         }
-        if (read != null && shown != null) {
-            val value = shown.value
-            item { DeliverySummary(value) }
-            inventory(value)
-            item {
+        view.review?.let { value ->
+            item(key = "summary/${view.id}") { DeliverySummary(value) }
+            inventory(value, view.id)
+            item(key = "step/${view.id}") {
                 Panel("Next step") {
                     Text(value.action.effect)
-                    Button(enabled = state.canWrite, onClick = {
-                        if (selected === read && state.canWrite && state.matchesDelivery(shown) &&
-                            read.approval(shown) != null) confirm = true
-                    }) { Text(value.action.label) }
+                    Button(enabled = view.access.canWrite, onClick = { dispatch(DeliveryIntent.Review(value)) }) {
+                        Text(value.action.label)
+                    }
                 }
             }
         }
     }
-    if (confirm && read != null && shown != null) {
-        val value = shown.value
+    view.confirmation?.let { dialog ->
+        val value = dialog.value
+        val cancel = { dispatch(DeliveryIntent.Cancel(dialog)) }
         AlertDialog(
-            onDismissRequest = { confirm = false },
+            onDismissRequest = cancel,
             title = { Text("${value.action.label}?") },
             text = {
                 Text(buildString {
@@ -181,16 +125,11 @@ internal fun DeliveryScreen(state: CompanionState) {
                     }
                 }, modifier = Modifier.verticalScroll(rememberScrollState()))
             },
-            dismissButton = { TextButton(onClick = { confirm = false }) { Text("Cancel") } },
+            dismissButton = { TextButton(onClick = cancel) { Text("Cancel") } },
             confirmButton = {
-                Button(enabled = state.canWrite, onClick = {
-                    if (confirm && selected === read) {
-                        confirm = false
-                        read.submit(state, shown) {
-                            selected === read && state.deliveryTask == task && (read.ready === shown || read.expired)
-                        }
-                    }
-                }) { Text(value.action.label) }
+                Button(enabled = view.access.canWrite, onClick = { dispatch(DeliveryIntent.Confirm(dialog)) }) {
+                    Text(value.action.label)
+                }
             },
         )
     }
@@ -219,16 +158,16 @@ private fun DeliverySummary(value: DeliveryReview) {
     }
 }
 
-private fun LazyListScope.inventory(value: DeliveryReview) {
-    item { Section("Effective changes · ${value.changes.size} files") }
-    files("effective", value.changes, value.bodies)
+private fun LazyListScope.inventory(value: DeliveryReview, id: String?) {
+    item(key = "effective") { Section("Effective changes · ${value.changes.size} files") }
+    files("effective/$id", value.changes, value.bodies)
     val series = when (value.action) {
         DeliveryAction.OPEN, DeliveryAction.MERGE -> "Published commits"
         DeliveryAction.PUSH, DeliveryAction.UPDATE -> "Outgoing commits"
     }
-    item { Section("$series · oldest first") }
+    item(key = "series") { Section("$series · oldest first") }
     value.commits.forEachIndexed { index, entry ->
-        item(key = entry.commit) {
+        item(key = entry.commit, contentType = "commit") {
             Panel("Commit ${index + 1} of ${value.commits.size}") {
                 Text(entry.subject)
                 Caption(entry.commit)
@@ -240,7 +179,7 @@ private fun LazyListScope.inventory(value: DeliveryReview) {
 }
 
 private fun LazyListScope.files(group: String, changes: List<DeliveryChange>, bodies: List<String>) {
-    items(changes, key = { "$group/${it.path}" }) { change ->
+    itemsIndexed(changes, key = { index, _ -> "$group/$index" }, contentType = { _, _ -> "file" }) { _, change ->
         Panel(change.path) {
             FileText("Before", change.before?.let { bodies[it] })
             FileText("After", change.after?.let { bodies[it] })

@@ -143,6 +143,19 @@ class CompanionTest {
         val snapshot = Snapshot(Selection(), page, null, Feature.supported(features))
         owner.acceptRead(owner.beginRead(), snapshot)
         owner.open(CompanionRoute(Destination.CONVERSATION, project))
+        val original = checkNotNull(owner.binding)
+        assertFalse(owner.perform(original) { _, _ -> error("No foreground session") })
+        CoroutineScope(Dispatchers.Unconfined).async {
+            assertFailsWith<Rejected> {
+                owner.performWithRefresh(original, { throw Rejected(Failure.INVALID) }) {
+                    error("Failed preflight reached the request")
+                }
+            }
+        }.getCompleted()
+        assertNull(owner.destination)
+        assertEquals(listOf(pending), owner.requests)
+        owner.open(original.route)
+        assertFalse(CompanionState(owner, original).current)
         var reads = 0
         CoroutineScope(Dispatchers.Unconfined).async {
             owner.performWithRefresh(checkNotNull(owner.binding), {
@@ -452,5 +465,17 @@ class CompanionTest {
         assertFalse(saved.belongsTo(Pairing(pair.endpoint, host, Grant(GrantId("new"), pair.grant.credential, names))))
         assertFailsWith<IllegalArgumentException> { key.copy(feature = CompanionFeature.REVIEW) }
         assertFailsWith<IllegalArgumentException> { CompanionInput(Mode.STATUS, project, key = key) }
+    }
+
+    @Test
+    fun terminalResultsRequireTheAdmittedKeyEvenWhenAnotherWriteFinishesFirst() {
+        val requested = key.copy(feature = CompanionFeature.FEEDBACK, target = CompanionTarget.Task(TaskId("task")))
+        val pending = SavedOperation(host, pair.grant.grant, requested, Outcome.PENDING)
+        val other = pending.copy(key = requested.copy(operation = "b5ae9b17-6a40-4db7-ad58-b617cd39a64e"),
+            state = Outcome.APPLIED)
+        val wrongFeature = pending.copy(key = requested.copy(feature = CompanionFeature.CONTROL), state = Outcome.APPLIED)
+        assertNull(listOf(other, pending, wrongFeature).terminalOperation(requested))
+        val refused = pending.copy(state = Outcome.REFUSED)
+        assertEquals(refused, listOf(refused, other, wrongFeature).terminalOperation(requested))
     }
 }

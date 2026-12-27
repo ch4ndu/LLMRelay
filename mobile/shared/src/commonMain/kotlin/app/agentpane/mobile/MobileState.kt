@@ -18,6 +18,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -111,6 +112,8 @@ internal fun <T : Any> Reply<T>.value(): T = data ?: throw Rejected(error ?: Fai
 
 internal class MobileState(private val platform: MobilePlatform) {
     private var phone by mutableStateOf<PhoneState?>(null)
+    private var observedWrite = phoneWrites.value
+    private val storageCurrent get() = observedWrite == phoneWrites.value
     private var session: CoroutineScope? = null
     private var sessionWindow: AccessWindow? = null
     private var restoredWindow by mutableStateOf<AccessWindow?>(null)
@@ -202,11 +205,8 @@ internal class MobileState(private val platform: MobilePlatform) {
     }
 
     internal fun updateRecord(expected: CompanionBinding, kind: RecordKind, value: String?, saved: () -> Unit): Boolean {
-        val pair = phone?.pairing ?: return false
-        if (busy || session == null || !ready || kind.feature !in expected.features ||
-            expected.host != pair.host || expected.grant != pair.grant.grant || expected.endpoint != pair.endpoint ||
-            binding != expected) return false
-        runOnce {
+        if (kind.feature !in expected.features || binding != expected) return false
+        return tryRunOnce {
             val previous = stored
             val kept = previous.records.filterNot {
                 it.instance == expected.host.instance && it.project == expected.route.project && it.kind == kind
@@ -216,9 +216,8 @@ internal class MobileState(private val platform: MobilePlatform) {
             )
             require(records.size <= 192 && records.sumOf { it.value.encodeToByteArray().size } <= 256 * 1024)
             save(previous.copy(records = records))
-            if (ready && expected.epoch == revision) saved()
+            if (storageCurrent && binding == expected) saved()
         }
-        return true
     }
 
     fun chooseProject(destination: Destination) {
@@ -302,15 +301,14 @@ internal class MobileState(private val platform: MobilePlatform) {
         expected: CompanionBinding,
         block: suspend (CompanionClient, () -> Unit) -> Unit,
     ): Boolean {
-        if (!online || busy || session == null || binding != expected) return false
-        runOnce {
+        if (binding != expected) return false
+        return tryOnline {
             withMac { client, pair ->
                 performWithRefresh(expected, { read(client, pair) }) { received ->
                     block(CompanionClient(client), received)
                 }
             }
         }
-        return true
     }
 
     internal suspend fun performWithRefresh(
@@ -324,13 +322,13 @@ internal class MobileState(private val platform: MobilePlatform) {
         try {
             refreshQueue()
             currentCoroutineContext().ensureActive()
-            if (!online || binding != expected) return
+            if (!storageCurrent || !online || binding != expected) return
             request {
-                if (online && binding == expected) response = CompanionResponse(expected, timeSource.markNow())
+                if (storageCurrent && online && binding == expected) response = CompanionResponse(expected, timeSource.markNow())
             }
             requestReturned = true
             currentCoroutineContext().ensureActive()
-            if (ready && revision == expected.epoch) refreshQueue()
+            if (storageCurrent && ready && revision == expected.epoch) refreshQueue()
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: Exception) {
@@ -443,12 +441,17 @@ internal class MobileState(private val platform: MobilePlatform) {
 
     internal suspend fun save(next: PhoneState, previous: PhoneState = stored) {
         // A lifecycle cancellation must not split a secure write from the next foreground load.
+        val window = platform.window
         try {
             withContext(NonCancellable) {
-                install(checkNotNull(platform.storage).replace(previous, next))
+                val updated = checkNotNull(platform.storage).replace(previous, next)
+                install(updated)
+                observedWrite = updated.stamp
                 discardRevokedPairing()
             }
         } catch (cancelled: CancellationException) {
+            // Storage itself can cancel after committing, even in a live session.
+            if (currentCoroutineContext().isActive) storageFailed(window)
             throw cancelled
         } catch (_: Exception) {
             throw StorageFailure()
@@ -466,7 +469,13 @@ internal class MobileState(private val platform: MobilePlatform) {
         if (ready) update()
     }
 
+    // A recreated owner may have loaded before another owner's final protected save.
+    internal suspend fun refreshStorage() {
+        if (!storageCurrent) load(platform.window)
+    }
+
     private suspend fun load(window: AccessWindow) {
+        val writes = phoneWrites.value
         val stored = try {
             checkNotNull(platform.storage).snapshot()
         } catch (cancelled: CancellationException) {
@@ -476,6 +485,7 @@ internal class MobileState(private val platform: MobilePlatform) {
         }
         currentCoroutineContext().ensureActive()
         if (!restore(stored, window)) throw CancellationException("Storage load superseded")
+        observedWrite = writes
     }
 
     internal fun restore(stored: PhoneState, window: AccessWindow = platform.window): Boolean {
@@ -508,9 +518,22 @@ internal class MobileState(private val platform: MobilePlatform) {
     }
 
     private fun runOnce(loading: Boolean = false, block: suspend () -> Unit) {
-        val scope = session ?: return
-        val window = sessionWindow ?: return
-        if (busy || window != platform.window || (!loading && !ready)) return
+        tryRunOnce(loading, block)
+    }
+
+    private fun tryOnline(block: suspend () -> Unit): Boolean {
+        if (!online || busy) return false
+        if (!storageCurrent) {
+            refresh()
+            return false
+        }
+        return tryRunOnce(block = block)
+    }
+
+    private fun tryRunOnce(loading: Boolean = false, block: suspend () -> Unit): Boolean {
+        val scope = session ?: return false
+        val window = sessionWindow ?: return false
+        if (!scope.isActive || busy || window != platform.window || (!loading && !ready)) return false
         busy = true
         error = null
         scope.launch(start = CoroutineStart.UNDISPATCHED) {
@@ -533,22 +556,22 @@ internal class MobileState(private val platform: MobilePlatform) {
                 busy = false
             }
         }
+        return true
     }
 
     private suspend fun withMac(block: suspend (MobileClient, Pairing) -> Unit) {
         val pair = phone?.pairing ?: return
-        val client = MobileClient(checkNotNull(platform.transport), pair.endpoint, pair.host, pair.grant)
-        try {
-            block(client, pair)
-        } catch (failure: Rejected) {
-            if (failure.failure != Failure.REVOKED) throw failure
-            phone?.pairing?.takeIf { pair.sameGrant(it) }?.let { applyRevocation(it, failure.failure) }
-            withContext(NonCancellable) {
-                if (checkNotNull(platform.storage).revoke(pair)) alerts?.clear()
+        MobileClient(checkNotNull(platform.transport), pair.endpoint, pair.host, pair.grant).use { client ->
+            try {
+                block(client, pair)
+            } catch (failure: Rejected) {
+                if (failure.failure != Failure.REVOKED) throw failure
+                phone?.pairing?.takeIf { pair.sameGrant(it) }?.let { applyRevocation(it, failure.failure) }
+                withContext(NonCancellable) {
+                    if (checkNotNull(platform.storage).revoke(pair)) alerts?.clear()
+                }
+                throw failure
             }
-            throw failure
-        } finally {
-            client.close()
         }
     }
 
@@ -562,6 +585,7 @@ internal class MobileState(private val platform: MobilePlatform) {
     fun refresh() = runOnce { update() }
 
     private suspend fun update() {
+        refreshStorage()
         enrollment?.let { claim(it) }
         withMac { client, pair ->
             val keys = unresolved.filter { it.belongsTo(pair) }
@@ -571,6 +595,7 @@ internal class MobileState(private val platform: MobilePlatform) {
                 lookup(client, key)
             }
             read(client, pair)
+            if (!ready || !storageCurrent || pair !== stored.pairing) return@withMac
             val pending = requests.filter { it.unresolved && it.belongsTo(pair) &&
                 it.key.feature in companionFeatures && pageHasProject(it.key.project) }
             if (pending.isNotEmpty()) {
@@ -598,7 +623,8 @@ internal class MobileState(private val platform: MobilePlatform) {
         save(stored.copy(requests = requests + item))
         notice = "Result unknown. Check request status before trying again."
         currentCoroutineContext().ensureActive()
-        if (!ready || !current() || !item.belongsTo(stored.pairing) || requests.lastOrNull() !== item) return null
+        if (!ready || !storageCurrent || !current() ||
+            !item.belongsTo(stored.pairing) || requests.lastOrNull() !== item) return null
         if (!expired()) return send()
 
         // Only this reservation, before entering transport, is known to be unsent.
@@ -615,7 +641,7 @@ internal class MobileState(private val platform: MobilePlatform) {
 
     internal suspend fun recordCompanion(item: SavedOperation, receipt: CompanionReceipt) {
         currentCoroutineContext().ensureActive()
-        if (!ready || !item.belongsTo(stored.pairing) || !item.unresolved ||
+        if (!ready || !storageCurrent || !item.belongsTo(stored.pairing) || !item.unresolved ||
             item !in requests || receipt.key != item.key) return
         val next = item.copy(state = receipt.state, entity = receipt.entity, chatAcknowledged = receipt.chatAcknowledged == true)
         if (next != item) save(stored.copy(requests = requests.map { if (it == item) next else it }))
@@ -647,15 +673,18 @@ internal class MobileState(private val platform: MobilePlatform) {
     }
 
     private suspend fun read(client: MobileClient, pair: Pairing) {
-        if (!ready) return
+        if (!ready || !storageCurrent || pair !== stored.pairing) return
         val ticket = beginRead()
         val selection = ticket.selection
         val page = client.queue(QueueInput(selection.offset, 25, selection.needs)).value()
         currentCoroutineContext().ensureActive()
         if (pendingRead !== ticket || !ticket.accepts(selected, revision, ready) ||
-            pair !== stored.pairing) return
+            !storageCurrent || pair !== stored.pairing) return
         val next = stored.withDraftProjects(page)
-        if (next != stored) save(next)
+        if (next != stored) {
+            save(next)
+            if (!ready || !storageCurrent || pair !== stored.pairing) return
+        }
         for (project in ideaBuffers.keys - next.offlineProjects().toSet()) ideaBuffers.remove(project)
         val features = Feature.supported(page.features) intersect Feature.supported(pair.grant.features)
         if (last?.features?.any { it !in features } == true ||
@@ -672,7 +701,7 @@ internal class MobileState(private val platform: MobilePlatform) {
             }
         }
         currentCoroutineContext().ensureActive()
-        acceptRead(ticket, Snapshot(selection, page, detail, features))
+        if (storageCurrent) acceptRead(ticket, Snapshot(selection, page, detail, features))
     }
 
     internal fun acceptRead(ticket: ReadTicket, result: Snapshot) {
@@ -771,12 +800,15 @@ internal class MobileState(private val platform: MobilePlatform) {
             return@runOnce
         }
         val selectedEndpoint = offer.endpoint.copy(route = route)
-        val client = MobileClient(checkNotNull(platform.transport), selectedEndpoint, offer.host)
-        try {
-            enrollment = Enrollment(selectedEndpoint, offer.host, client.pair(offer, "AgentPane phone").value())
-        } finally {
-            client.close()
+        val exchange = MobileClient(checkNotNull(platform.transport), selectedEndpoint, offer.host).use { client ->
+            client.pair(offer, "AgentPane phone").value()
         }
+        currentCoroutineContext().ensureActive()
+        if (!storageCurrent) {
+            refreshStorage()
+            return@runOnce
+        }
+        if (ready) enrollment = Enrollment(selectedEndpoint, offer.host, exchange)
     }
 
     fun cancelPairing() {
@@ -793,8 +825,7 @@ internal class MobileState(private val platform: MobilePlatform) {
             enrollment = null
             throw Rejected(Failure.EXPIRED)
         }
-        val client = MobileClient(checkNotNull(platform.transport), offer.endpoint, offer.host)
-        try {
+        MobileClient(checkNotNull(platform.transport), offer.endpoint, offer.host).use { client ->
             // Only an explicit pending response permits another claim.
             val reply = try {
                 client.claim(exchange)
@@ -808,8 +839,6 @@ internal class MobileState(private val platform: MobilePlatform) {
             val pair = Pairing(offer.endpoint, offer.host, reply.value())
             notice = "If pairing did not finish, revoke this phone on the Mac and pair again."
             save(stored.copy(pairing = pair))
-        } finally {
-            client.close()
         }
     }
 
@@ -823,8 +852,11 @@ internal class MobileState(private val platform: MobilePlatform) {
     }
 
     private suspend fun lookup(client: MobileClient, item: Unresolved) {
-        if (!canCheck(item)) return
-        applyStatus(item, client.status(item.key))
+        if (!ready || !storageCurrent || !canCheck(item)) return
+        val result = client.status(item.key)
+        if (result.error == Failure.REVOKED) throw Rejected(Failure.REVOKED)
+        currentCoroutineContext().ensureActive()
+        if (ready && storageCurrent) applyStatus(item, result)
     }
 
     internal suspend fun applyStatus(item: Unresolved, result: Reply<Receipt>) {
@@ -835,13 +867,23 @@ internal class MobileState(private val platform: MobilePlatform) {
         } else record(item, result.value())
     }
 
+    internal fun taskSnapshot(target: Screen, epoch: Long): Snapshot? =
+        snapshot?.takeIf {
+            ready && online && screen == target && revision == epoch && route == null && choosing == null
+        }
+
     fun submit(review: Review) {
-        if (!canAct || review.epoch != revision) return
-        runOnce {
+        submit(review) { true }
+    }
+
+    internal fun submit(review: Review, current: () -> Boolean): Boolean {
+        val target = if (review.kind == Kind.DECIDE) Screen.TOOLS else Screen.GUIDE
+        fun active() = taskSnapshot(target, review.epoch)?.takeIf { current() }
+        if (!canAct || active()?.let(review::revalidate) == null) return false
+        return tryOnline {
             withMac { client, pair ->
                 read(client, pair)
-                val fresh = snapshot
-                val change = fresh?.takeIf { online && review.epoch == revision }?.let(review::revalidate)
+                val change = active()?.takeIf { storageCurrent }?.let(review::revalidate)
                 if (change == null) {
                     notice = "The task changed. Review it again on your Mac or phone."
                     return@withMac
@@ -854,15 +896,22 @@ internal class MobileState(private val platform: MobilePlatform) {
                 val item = Unresolved(pair.host, pair.grant.grant, action.key)
                 val result = dispatchOnce(
                     item,
-                    persist = { save(stored.copy(unresolved = unresolved + it)) },
-                    stillCurrent = { ready && online && review.epoch == revision },
+                    persist = {
+                        save(stored.copy(unresolved = unresolved + it))
+                        notice = "Result unknown. Check request status before trying again."
+                    },
+                    stillCurrent = { active() != null && storageCurrent && canCheck(item) },
                     send = {
                         invalidate()
-                        notice = "Result unknown. Check request status before trying again."
                         client.action(action)
                     },
                     lookup = { lookup(client, it) },
                 )
+                // Even an expired, unsent reservation retires the original editor.
+                if (revision == review.epoch) invalidate()
+                if (result?.error == Failure.REVOKED) throw Rejected(Failure.REVOKED)
+                currentCoroutineContext().ensureActive()
+                if (!ready || !storageCurrent || pair !== stored.pairing) return@withMac
                 when {
                     result == null -> Unit
                     result.error != null -> {

@@ -31,10 +31,10 @@ internal class MobileClient(
     private val endpoint: Endpoint,
     private val host: Identity,
     private val grant: Grant? = null,
-) {
+) : AutoCloseable {
     private val client = transport.open(endpoint)
 
-    fun close() = client.close()
+    override fun close() = client.close()
 
     suspend fun pair(offer: Offer, device: String): Reply<Pending> {
         require(grant == null && offer.host == host && offer.endpoint.copy(route = endpoint.route) == endpoint)

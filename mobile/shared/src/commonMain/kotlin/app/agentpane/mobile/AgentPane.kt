@@ -25,14 +25,13 @@ import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -43,7 +42,6 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.launch
 
 private val day = lightColorScheme(
     primary = Color(0xFF006B63), onPrimary = Color.White,
@@ -66,16 +64,27 @@ fun AgentPane(platform: MobilePlatform) {
     val activation by platform.activation.collectAsState()
     val revocation by platform.revocations.collectAsState()
     val window = AccessWindow(activation, revocation)
-    val scope = rememberCoroutineScope()
-    // Native scanners can temporarily background the app. Keep only their transient result here.
-    var scanning by remember(platform) { mutableStateOf(false) }
-    var scan by remember(platform) { mutableStateOf<ScanResult?>(null) }
+    val editor = if (state.endpoint == null && state.pending == null && !state.canRetryStorage) {
+        val scanner = platform.scanner
+        val pairing = remember(state, revocation) {
+            PairingEditor(
+                canScan = scanner != null,
+                window = { platform.window },
+                editable = { state.ready && !state.busy && state.endpoint == null && state.pending == null },
+                request = state::pair,
+            )
+        }
+        DisposableEffect(pairing) { onDispose(pairing::close) }
+        SideEffect { pairing.syncWindow() }
+        if (scanner != null) CameraRequest(pairing, scanner)
+        pairing
+    } else null
     LaunchedEffect(state) { state.observe() }
     MaterialTheme(colorScheme = if (isSystemInDarkTheme()) night else day) {
         Surface(Modifier.fillMaxSize()) {
             if (activation != null && window == platform.window) key(window) {
                 if (!state.ready) {
-                    Column(Modifier.safeDrawingPadding().padding(16.dp)) {
+                    Column(Modifier.safeDrawingPadding().verticalScroll(rememberScrollState()).padding(16.dp)) {
                         if (state.canRetryStorage) {
                             Text("Secure storage is unavailable. Unlock your phone and try again.")
                             Text("Check the Mac for pending requests.")
@@ -84,37 +93,46 @@ fun AgentPane(platform: MobilePlatform) {
                             Text("Opening secure storage…")
                         }
                     }
-                } else Shell(state) {
-                    val scanner = platform.scanner
-                    val start: (() -> Unit)? = if (scanner == null) null else {
-                        {
-                            if (!scanning && state.ready && window == platform.window) {
-                                scanning = true
-                                scan = null
-                                scope.launch {
-                                    try {
-                                        scan = scanner.scan()
-                                    } catch (cancelled: CancellationException) {
-                                        throw cancelled
-                                    } catch (_: Exception) {
-                                        scan = ScanResult.Unavailable
-                                    } finally {
-                                        scanning = false
-                                    }
-                                }
-                            }
+                } else Shell(state, { platform.window == window }) {
+                    val comparison = state.pending
+                    if (comparison != null) {
+                        val address = state.pendingAddress
+                        val epoch = state.epoch
+                        PairingComparison(comparison, address, state.busy) {
+                            if (platform.window == window && state.epoch == epoch &&
+                                state.pending == comparison && state.pendingAddress == address
+                            ) state.cancelPairing()
+                        }
+                    } else if (editor != null) {
+                        editor.visible(window)?.let { view ->
+                            PairingEntry(view, state.busy, editor.canScan) { editor.accept(window, view, it) }
                         }
                     }
-                    PairingEntry(state, scan, scanning, start) { scan = null }
                 }
             }
         }
     }
 }
 
+@Composable
+private fun CameraRequest(editor: PairingEditor, scanner: Scanner) {
+    val pending = editor.view
+    if (!pending.scanning) return
+    LaunchedEffect(editor, pending) {
+        val result = try {
+            scanner.scan()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            ScanResult.Unavailable
+        }
+        editor.scanned(pending, result)
+    }
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun Shell(state: MobileState, pairing: @Composable () -> Unit) {
+private fun Shell(state: MobileState, inWindow: () -> Boolean, pairing: @Composable () -> Unit) {
     val endpoint = state.endpoint
     val snapshot = state.snapshot
     val detail = snapshot?.detail
@@ -124,39 +142,9 @@ private fun Shell(state: MobileState, pairing: @Composable () -> Unit) {
     }
     val destination = state.destination
     val picker = state.choosing
+    val epoch = state.epoch
     Column(Modifier.fillMaxSize().safeDrawingPadding()) {
-        Row(
-            Modifier.fillMaxWidth().padding(horizontal = 12.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            if (state.hasTask || destination != null || picker != null) {
-                TextButton(enabled = !state.busy, onClick = state::back) { Text("Back") }
-            }
-            Text(
-                if (endpoint == null) "AgentPane" else destination?.title ?: picker?.title ?: state.screen.title,
-                modifier = Modifier.weight(1f).semantics { heading() },
-                style = MaterialTheme.typography.titleMedium,
-            )
-            if (destination == null || !state.online || state.busy) {
-                TextButton(enabled = !state.busy, onClick = state::refresh) {
-                    Text(if (state.busy) "Checking…" else if (destination != null) "Reconnect" else "Refresh")
-                }
-            }
-        }
-        if (endpoint != null) {
-            Text(
-                when {
-                    state.online -> "${endpoint.address}  ·  Connected"
-                    state.busy -> "Checking ${endpoint.address}…"
-                    snapshot == null -> "Offline · No confirmed data"
-                    else -> "Offline · Last confirmed activity only"
-                },
-                color = if (state.online) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.tertiary,
-                style = MaterialTheme.typography.labelMedium,
-                modifier = Modifier.padding(start = 16.dp, bottom = 8.dp),
-            )
-        }
-        HorizontalDivider()
+        Header(state.header(), state::back, state::refresh)
         if (destination != null && endpoint != null) {
             Column(Modifier.weight(1f).fillMaxWidth().padding(horizontal = 12.dp)) {
                 CompanionContent(state)
@@ -179,32 +167,29 @@ private fun Shell(state: MobileState, pairing: @Composable () -> Unit) {
                         }
                     }
                     when {
-                        endpoint == null -> {
-                            pairing()
-                            Reminders(state)
-                            CompanionReminders(state)
-                        }
-                        state.screen == Screen.MAC -> {
-                            Mac(state, endpoint)
-                            Renewal(state)
-                            if (state.companionFeatures.isNotEmpty()) {
-                                Panel("Additional permissions") {
-                                    for (feature in state.companionFeatures) Caption(feature.label)
-                                }
-                            }
-                            Reminders(state)
-                            CompanionReminders(state)
+                        endpoint == null || state.screen == Screen.MAC -> {
+                            if (endpoint == null) pairing()
+                            MacRoute(state, endpoint, inWindow)
                         }
                         snapshot == null -> {
                             Caption(if (state.busy) "Loading from the Mac…" else "Refresh to check access on the Mac.")
                             for (project in state.savedIdeas) {
                                 OutlinedButton(
                                     enabled = !state.busy,
-                                    onClick = { state.open(CompanionRoute(Destination.DELEGATION, project)) },
+                                    onClick = {
+                                        if (state.epoch == epoch) state.open(CompanionRoute(Destination.DELEGATION, project))
+                                    },
                                 ) { Text("Save an idea offline · ${project.value}") }
                             }
                         }
-                        picker != null -> ProjectChoice(state, snapshot, picker)
+                        picker != null -> {
+                            val available = picker.permissionsFor(
+                                CompanionTarget.Project, state.companionFeatures, state.online,
+                            ).isNotEmpty()
+                            ProjectChoice(snapshot.page.projects, available, state.busy) { project ->
+                                if (state.epoch == epoch) state.open(CompanionRoute(picker, project))
+                            }
+                        }
                         !state.hasTask -> {
                             if (state.screen == Screen.TEAM) Section("Select a task to see its team")
                             CompanionLinks(state, snapshot, null)
@@ -221,16 +206,21 @@ private fun Shell(state: MobileState, pairing: @Composable () -> Unit) {
                 }
             }
         }
-        if (endpoint != null) Navigation(state)
+        if (endpoint != null) {
+            Navigation(if (state.hasTask) Screen.TEAM else state.screen, state.busy) { tab ->
+                if (tab == Screen.TEAM) state.show(tab) else state.show(tab, offset = 0)
+            }
+        }
     }
 }
 
 @Composable
 private fun CompanionLinks(state: MobileState, snapshot: Snapshot, task: Task?) {
     val target = task?.let { CompanionTarget.Task(it.task) } ?: CompanionTarget.Project
-    val choices = Destination.entries.filter {
-        it.permissionsFor(target, state.companionFeatures, true).isNotEmpty()
-    }
+    val features = state.companionFeatures
+    val online = state.online
+    val choices = Destination.entries.filter { it.permissionsFor(target, features, true).isNotEmpty() }
+    val epoch = state.epoch
     if (snapshot.page.projects.isEmpty()) {
         Caption("No shared projects. Check Mobile access on the Mac.")
         return
@@ -240,10 +230,10 @@ private fun CompanionLinks(state: MobileState, snapshot: Snapshot, task: Task?) 
             else "For reports, agent output or task actions, choose permissions in Mobile access on the Mac.")
         return
     }
-    val epoch = state.epoch
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
         for (destination in choices) {
-            val available = destination.permissionsFor(target, state.companionFeatures, state.online).isNotEmpty()
+            val available = online || destination.permissionsFor(target, features, false).isNotEmpty()
+            val title = if (!online && available) "Save an idea offline" else destination.title
             OutlinedButton(
                 enabled = available && !state.busy,
                 modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
@@ -253,26 +243,20 @@ private fun CompanionLinks(state: MobileState, snapshot: Snapshot, task: Task?) 
                         else state.open(CompanionRoute(destination, task.project, target))
                     }
                 },
-            ) {
-                Text(if (!state.online && available) "Save an idea offline" else destination.title)
-            }
+            ) { Text(title) }
         }
     }
 }
 
 @Composable
-private fun ProjectChoice(state: MobileState, snapshot: Snapshot, destination: Destination) {
+private fun ProjectChoice(projects: List<Project>, available: Boolean, busy: Boolean, select: (ProjectId) -> Unit) {
     Section("Choose a project")
-    val epoch = state.epoch
-    val available = destination.permissionsFor(CompanionTarget.Project, state.companionFeatures, state.online).isNotEmpty()
     if (!available) Caption("Reconnect and check this permission in Mobile access on the Mac.")
-    for (project in snapshot.page.projects) {
+    for (project in projects) {
         OutlinedButton(
-            enabled = !state.busy && available,
+            enabled = !busy && available,
             modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
-            onClick = {
-                if (state.epoch == epoch) state.open(CompanionRoute(destination, project.project))
-            },
+            onClick = { select(project.project) },
         ) {
             Column {
                 Text(project.title)
@@ -359,30 +343,78 @@ private fun CurrentInbox(session: CompanionState) {
 }
 
 @Composable
-private fun Renewal(state: MobileState) {
-    if (state.stored.records.none { it.kind == RecordKind.BASELINE }) return
-    var confirm by remember(state.endpoint) { mutableStateOf(false) }
-    Panel("Pair again after a restart") {
-        Caption("Keep reviewed activity markers for the same Mac and project. This removes the current pairing, saved ideas and alert settings. Check earlier requests on the Mac.")
-        if (confirm) {
-            OutlinedButton(enabled = !state.busy, onClick = state::renewPairing) { Text("Remove pairing and keep markers") }
-            TextButton(onClick = { confirm = false }) { Text("Cancel") }
-        } else TextButton(enabled = !state.busy, onClick = { confirm = true }) { Text("Pair again") }
+private fun Header(header: ShellHeader, back: () -> Unit, refresh: () -> Unit) {
+    Row(
+        Modifier.fillMaxWidth().padding(horizontal = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        if (header.back) {
+            TextButton(enabled = !header.busy, onClick = back) { Text("Back") }
+        }
+        Text(
+            header.title,
+            modifier = Modifier.weight(1f).semantics { heading() },
+            style = MaterialTheme.typography.titleMedium,
+        )
+        if (header.refresh != null) {
+            TextButton(enabled = !header.busy, onClick = refresh) {
+                Text(header.refresh)
+            }
+        }
     }
+    if (header.connection != null) {
+        Text(
+            header.connection,
+            color = if (header.online) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.tertiary,
+            style = MaterialTheme.typography.labelMedium,
+            modifier = Modifier.padding(start = 16.dp, bottom = 8.dp),
+        )
+    }
+    HorizontalDivider()
 }
 
 @Composable
-private fun Navigation(state: MobileState) {
+private fun MacRoute(state: MobileState, endpoint: Endpoint?, inWindow: () -> Boolean) {
+    val binding = state.macBinding()
+    val controls = remember(state, binding) { macControls(state, binding, inWindow) }
+    SideEffect { controls.reconcile() }
+    DisposableEffect(controls) { onDispose(controls::close) }
+    val reviewing = controls.reviewing
+    val accept: (MacIntent) -> Unit = { controls.accept(reviewing, it) }
+    if (endpoint != null) {
+        val snapshot = state.snapshot
+        Mac(
+            endpoint, state.epoch, state.online, state.busy, snapshot?.features, snapshot?.page?.projects.orEmpty(),
+            MacConfirmation.Forget in reviewing, accept,
+        )
+        if (state.stored.records.any { it.kind == RecordKind.BASELINE }) {
+            Renewal(state.busy, MacConfirmation.Renew in reviewing, accept)
+        }
+        val features = state.companionFeatures
+        if (features.isNotEmpty()) {
+            Panel("Additional permissions") {
+                for (feature in features) Caption(feature.label)
+            }
+        }
+    }
+    for (item in state.unresolved) {
+        key(item) {
+            Reminder(item, state.canCheck(item), state.busy, MacConfirmation.Remove(item) in reviewing, accept)
+        }
+    }
+    CompanionReminders(state, reviewing.keys, accept)
+}
+
+@Composable
+private fun Navigation(current: Screen, busy: Boolean, select: (Screen) -> Unit) {
     HorizontalDivider()
     Row(Modifier.fillMaxWidth()) {
         for (tab in listOf(Screen.QUEUE, Screen.TEAM, Screen.NEEDS, Screen.MAC)) {
-            val selected = if (state.hasTask) tab == Screen.TEAM else tab == state.screen
+            val selected = tab == current
             Surface(
                 selected = selected,
-                enabled = !state.busy,
-                onClick = {
-                    if (tab == Screen.TEAM) state.show(tab) else state.show(tab, offset = 0)
-                },
+                enabled = !busy,
+                onClick = { select(tab) },
                 color = if (selected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surface,
                 modifier = Modifier.weight(1f).heightIn(min = 56.dp),
             ) {

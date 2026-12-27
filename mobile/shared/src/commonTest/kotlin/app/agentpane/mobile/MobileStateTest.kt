@@ -184,6 +184,70 @@ class MobileStateTest {
     }
 
     @Test
+    fun guidanceKeepsOnlyUnreservedInputAndRejectsDuplicateTaps() {
+        val platform = object : MobilePlatform() {}
+        platform.setForeground(true)
+        val owner = MobileState(platform)
+        owner.restore(PhoneState(Pairing(endpoint, host, grant)))
+        owner.show(Screen.GUIDE, selection.task)
+        owner.acceptRead(owner.beginRead(), snapshot)
+        val editor = taskActions(owner, Screen.GUIDE)
+        editor.accept(editor.view, snapshot, TaskIntent.Type("First draft"))
+        val first = editor.view
+        editor.accept(first, snapshot, TaskIntent.Type("Edited draft"))
+        editor.accept(first, snapshot, TaskIntent.Send)
+        assertTrue(owner.canAct)
+        editor.accept(editor.view, snapshot, TaskIntent.Send)
+        // A fresh snapshot alone cannot admit work without an observing foreground session.
+        assertFalse(editor.view.sending)
+        assertEquals("Edited draft", editor.view.draft)
+        assertTrue(owner.unresolved.isEmpty())
+
+        var calls = 0
+        var active: () -> Boolean = { false }
+        val pending = TaskActionState(owner.epoch, { snapshot }, { true }) { review, current ->
+            calls++
+            active = current
+            assertEquals("Edited draft", assertIs<Change.Guide>(review.revalidate(snapshot)).text)
+            true
+        }
+        pending.accept(pending.view, snapshot, TaskIntent.Type(editor.view.draft))
+        val shown = pending.view
+        pending.accept(shown, snapshot, TaskIntent.Send)
+        pending.accept(shown, snapshot, TaskIntent.Send)
+        pending.accept(shown, snapshot, TaskIntent.Type("Late edit"))
+        pending.reconcile(busy = true)
+        assertTrue(active())
+        assertEquals(1, calls)
+        assertEquals("Edited draft", pending.view.draft)
+        pending.close()
+        assertFalse(active())
+        assertEquals("", pending.view.draft)
+    }
+
+    @Test
+    fun changedPromptCannotRegainConsentWhenTheOriginalReturns() {
+        val tool = Tool(manager.attempt, 2, manager.session, RequestId("r"), "boot", 1)
+        val permission = Permission(tool, "provider", "worker", "check", "workspace", 100)
+        val original = snapshot.copy(detail = detail.copy(permissions = listOf(permission)))
+        var live = original
+        val editor = TaskActionState(1, { live }, { true }) { _, _ -> error("Stale approval") }
+        editor.accept(editor.view, original, TaskIntent.Decide(permission, Decision.ALLOW_ONCE))
+        val shown = editor.view
+        live = snapshot
+        editor.reconcile(busy = false)
+        assertTrue(editor.view.expired)
+        live = original
+        editor.accept(shown, original, TaskIntent.Confirm)
+        editor.accept(editor.view, original, TaskIntent.Confirm)
+        editor.accept(editor.view, original, TaskIntent.Back)
+        assertNull(editor.view.confirming)
+        editor.accept(editor.view, original, TaskIntent.Decide(permission, Decision.DENY))
+        editor.accept(shown, original, TaskIntent.Confirm)
+        assertEquals(Decision.DENY, editor.view.confirming?.decision)
+    }
+
+    @Test
     fun confirmationBindsBothTheToolAndDisplayedContext() {
         val tool = Tool(manager.attempt, 2, manager.session, RequestId("r"), "boot", 1)
         fun view(target: Tool = tool, command: String = "check", workspace: String = "Original checkout · .") = snapshot.copy(

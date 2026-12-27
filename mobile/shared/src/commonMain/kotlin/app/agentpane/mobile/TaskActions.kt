@@ -15,11 +15,9 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.ImeAction
@@ -58,95 +56,48 @@ internal fun Delivery.label(reason: Reason? = null): String {
     }
 }
 
-private fun Permission.matches(other: Permission) =
-    target == other.target && command == other.command && workspace == other.workspace &&
-        provider == other.provider && role == other.role && createdAt == other.createdAt
-
-private fun Detail.canGuide() = manager != null && when (summary.wait) {
-    Wait.QUESTION -> question != null
-    // A pending human approval can coexist with a running, eligible Manager.
-    null, Wait.PERMISSION, Wait.BLOCKED -> true
-    Wait.WATCH, Wait.UNKNOWN -> false
-}
-
-private fun Message.canEdit() = editable && state == Delivery.QUEUED && reason == null
-
-internal class Review(
-    val epoch: Long,
-    private val original: Snapshot,
-    val kind: Kind,
-    private val text: String = "",
-    private val message: Message? = null,
-    val permission: Permission? = null,
-    val decision: Decision? = null,
-) {
-    private val before = requireNotNull(original.detail)
-
-    fun revalidate(current: Snapshot): Change? {
-        val detail = current.detail ?: return null
-        val task = detail.summary
-        if (original.selection.task != current.selection.task ||
-            task.project != before.summary.project || task.task != before.summary.task ||
-            task.attempt != before.summary.attempt || task.title != before.summary.title ||
-            current.project(task) != original.project(before.summary) || task.wait == Wait.UNKNOWN ||
-            Feature.MONITOR !in current.features
-        ) return null
-        if (kind == Kind.DECIDE) {
-            if (Feature.PERMISSION !in current.features || permission == null || decision == null ||
-                before.permissions.none { permission.matches(it) } ||
-                detail.permissions.none { permission.matches(it) }
-            ) return null
-            return Change.Decide(permission.target, decision)
-        }
-        val manager = detail.manager ?: return null
-        if (Feature.GUIDANCE !in current.features || !detail.canGuide() || manager != before.manager ||
-            detail.question != before.question || detail.questionText != before.questionText
-        ) return null
-        if (kind != Kind.CANCEL && (text.isBlank() || text.encodeToByteArray().size > 8192)) return null
-        return when (kind) {
-            Kind.GUIDE -> if (detail.question == null) Change.Guide(manager, text) else null
-            Kind.REPLY -> detail.question?.let { Change.Reply(manager, it, text) }
-            Kind.EDIT, Kind.CANCEL -> {
-                if (message == null || !message.canEdit() || message !in detail.guidance) return null
-                if (kind == Kind.EDIT) Change.Edit(manager, message.guidance, message.revision, text)
-                else Change.Cancel(manager, message.guidance, message.revision)
-            }
-            Kind.DECIDE -> null
-        }
+@Composable
+internal fun Guidance(state: MobileState, snapshot: Snapshot, detail: Detail) {
+    val allowed = Feature.GUIDANCE in snapshot.features && detail.canGuide()
+    val editor = remember(state, state.epoch, snapshot.selection.task, allowed, detail.manager,
+        detail.question, detail.questionText) { taskActions(state, Screen.GUIDE) }
+    DisposableEffect(editor) { onDispose(editor::close) }
+    val busy = state.busy
+    SideEffect { editor.reconcile(busy) }
+    val view = editor.view
+    GuidanceContent(snapshot, detail, allowed, view, state.now, state.online, state.canAct) {
+        editor.accept(view, snapshot, it)
     }
-
-    fun action(change: Change, id: String) =
-        Action(Operation(id, before.summary.project, before.summary.task, kind), change)
 }
 
 @Composable
-internal fun Guidance(state: MobileState, snapshot: Snapshot, detail: Detail) {
+private fun GuidanceContent(
+    snapshot: Snapshot,
+    detail: Detail,
+    allowed: Boolean,
+    view: TaskActionView,
+    now: Long,
+    online: Boolean,
+    canAct: Boolean,
+    accept: (TaskIntent) -> Unit,
+) {
     val manager = detail.manager
-    val epoch = state.epoch
-    val allowed = Feature.GUIDANCE in snapshot.features && detail.canGuide()
-    var editing by remember(epoch) { mutableStateOf<Message?>(null) }
-    val message = editing
-    val available = message == null || (message in detail.guidance && message.canEdit())
+    val message = view.editing
+    val available = message == null || (!view.expired && message in detail.guidance && message.canEdit())
     TaskHeading(snapshot, detail.summary)
     detail.questionText?.let {
         Panel("Manager asks") { Text(it, style = MaterialTheme.typography.titleMedium) }
     }
     if (allowed && manager != null && available) {
-        val kind = when {
-            message != null -> Kind.EDIT
-            detail.question != null -> Kind.REPLY
-            else -> Kind.GUIDE
-        }
-        var draft by remember(message, manager, detail.question, detail.questionText, epoch) {
-            mutableStateOf(message?.text.orEmpty())
-        }
-        val valid = draft.isNotBlank() && draft.encodeToByteArray().size <= 8192
+        val kind = view.kind(detail)
+        val draft = view.draft
+        val valid = view.valid
         Panel("To Manager · generation ${manager.generation}") {
             Caption("Session ${manager.session.value} · Sending may use provider credits.")
             OutlinedTextField(
                 value = draft,
-                onValueChange = { draft = it },
-                enabled = state.online,
+                onValueChange = { accept(TaskIntent.Type(it)) },
+                enabled = online && !view.sending,
                 label = { Text(if (kind == Kind.REPLY) "Your answer" else "Guidance") },
                 minLines = 3,
                 maxLines = 8,
@@ -155,10 +106,8 @@ internal fun Guidance(state: MobileState, snapshot: Snapshot, detail: Detail) {
             )
             if (draft.isNotBlank() && !valid) Text("Shorten this message to 8,192 bytes.")
             Button(
-                enabled = state.canAct && valid && draft != message?.text,
-                onClick = {
-                    state.submit(Review(epoch, snapshot, kind, draft, message))
-                },
+                enabled = canAct && !view.sending && valid && draft != message?.text,
+                onClick = { accept(TaskIntent.Send) },
             ) {
                 Text(when (kind) {
                     Kind.EDIT -> "Save changes"
@@ -175,19 +124,24 @@ internal fun Guidance(state: MobileState, snapshot: Snapshot, detail: Detail) {
             else -> "Use Watch on the Mac. This Manager cannot receive guidance from your phone."
         })
     }
-    if (message != null) TextButton(onClick = { editing = null }) { Text("Stop editing") }
+    if (message != null) {
+        TextButton(enabled = !view.sending, onClick = { accept(TaskIntent.StopEditing) }) { Text("Stop editing") }
+    }
     Section("From this phone")
     if (detail.guidance.isEmpty()) Caption("No recent messages for this task.")
     for (entry in detail.guidance) {
         Panel(entry.state.label(entry.reason)) {
             Text(entry.text)
-            Caption("Revision ${entry.revision} · ${age(entry.updatedAt, state.now)}")
+            Caption("Revision ${entry.revision} · ${age(entry.updatedAt, now)}")
             if (allowed && entry.canEdit()) {
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedButton(enabled = state.canAct, onClick = { editing = entry }) { Text("Edit") }
+                    OutlinedButton(
+                        enabled = canAct && !view.sending,
+                        onClick = { accept(TaskIntent.Edit(entry)) },
+                    ) { Text("Edit") }
                     TextButton(
-                        enabled = state.canAct,
-                        onClick = { state.submit(Review(epoch, snapshot, Kind.CANCEL, message = entry)) },
+                        enabled = canAct && !view.sending,
+                        onClick = { accept(TaskIntent.Cancel(entry)) },
                     ) { Text("Cancel message") }
                 }
             }
@@ -211,8 +165,27 @@ private fun Command(permission: Permission, now: Long) {
 
 @Composable
 internal fun Permissions(state: MobileState, snapshot: Snapshot, detail: Detail) {
-    val epoch = state.epoch
-    var confirming by remember(epoch) { mutableStateOf<Review?>(null) }
+    val editor = remember(state, state.epoch, snapshot.selection.task) { taskActions(state, Screen.TOOLS) }
+    DisposableEffect(editor) { onDispose(editor::close) }
+    val busy = state.busy
+    SideEffect { editor.reconcile(busy) }
+    val view = editor.view
+    val valid = !view.expired && state.online && view.confirming?.revalidate(snapshot) != null
+    PermissionsContent(snapshot, detail, view, valid, state.now, state.canAct) {
+        editor.accept(view, snapshot, it)
+    }
+}
+
+@Composable
+private fun PermissionsContent(
+    snapshot: Snapshot,
+    detail: Detail,
+    view: TaskActionView,
+    valid: Boolean,
+    now: Long,
+    canAct: Boolean,
+    accept: (TaskIntent) -> Unit,
+) {
     TaskHeading(snapshot, detail.summary)
     if (Feature.PERMISSION !in snapshot.features) {
         Text("Tool decisions are off. Check Mobile access on the Mac.")
@@ -221,25 +194,20 @@ internal fun Permissions(state: MobileState, snapshot: Snapshot, detail: Detail)
     }
     for (permission in detail.permissions) {
         Panel("One tool request") {
-            Command(permission, state.now)
+            Command(permission, now)
             for (decision in Decision.entries) {
                 OutlinedButton(
-                    onClick = {
-                        confirming = Review(epoch, snapshot, Kind.DECIDE, permission = permission, decision = decision)
-                    },
-                    enabled = state.canAct && detail.summary.wait != Wait.UNKNOWN,
+                    onClick = { accept(TaskIntent.Decide(permission, decision)) },
+                    enabled = canAct && !view.sending && detail.summary.wait != Wait.UNKNOWN,
                     modifier = Modifier.fillMaxWidth(),
                 ) { Text(decision.title()) }
             }
         }
     }
-    val review = confirming ?: return
-    var expired by remember(review) { mutableStateOf(false) }
-    val valid = !expired && state.online && review.revalidate(snapshot) != null
-    LaunchedEffect(valid) { if (!valid) expired = true }
+    val review = view.confirming ?: return
     val title = requireNotNull(review.decision).title()
     AlertDialog(
-        onDismissRequest = { confirming = null },
+        onDismissRequest = { accept(TaskIntent.Back) },
         title = { Text(if (valid) "$title?" else "Review again") },
         text = {
             Column(
@@ -248,20 +216,17 @@ internal fun Permissions(state: MobileState, snapshot: Snapshot, detail: Detail)
             ) {
                 if (valid) {
                     TaskHeading(snapshot, detail.summary)
-                    Command(requireNotNull(review.permission), state.now)
+                    Command(requireNotNull(review.permission), now)
                     Text("This decision applies only to this request. No rule will be saved.")
                 } else Text("This request changed or the Mac is unavailable.")
             }
         },
         confirmButton = {
             Button(
-                enabled = valid && state.canAct,
-                onClick = {
-                    confirming = null
-                    state.submit(review)
-                },
+                enabled = valid && canAct,
+                onClick = { accept(TaskIntent.Confirm) },
             ) { Text(title) }
         },
-        dismissButton = { TextButton(onClick = { confirming = null }) { Text("Go back") } },
+        dismissButton = { TextButton(onClick = { accept(TaskIntent.Back) }) { Text("Go back") } },
     )
 }

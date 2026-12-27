@@ -62,6 +62,111 @@ class DeliveryTest {
         return Projection(task.project, target, read.feature, 1, version, json.encodeToJsonElement(value).jsonObject)
     }
 
+    private fun editor(
+        access: () -> DeliveryAccess? = { DeliveryAccess(true, false, true, emptyList()) },
+        write: WriteDelivery,
+    ) = DeliveryEditor(
+        task, Destination.DELIVERY.features.toList(), access,
+        read = { read, active ->
+            assertTrue(active())
+            read.accept(result(read, DeliveryResult.Ready(read.id, 3000, review())), binding, read.markSent())
+            true
+        },
+        matches = { it.binding == binding },
+        write = write,
+        dismiss = { error("Unexpected dismissal") },
+        clock = clock,
+    )
+
+    private fun DeliveryEditor.prepare(): DeliveryConfirmation {
+        dispatch(DeliveryIntent.Check(CompanionFeature.PUBLISH, view?.id))
+        advance()
+        dispatch(DeliveryIntent.Review(checkNotNull(view?.review)))
+        return checkNotNull(view?.confirmation)
+    }
+
+    @Test
+    fun onlyTheCurrentDialogCanSendAndTheHandoffLosesAuthorityOnClose() {
+        var writes = 0
+        var valid: (() -> Boolean)? = null
+        val editor = editor { shown, approval, current, _ ->
+            writes++
+            assertEquals(shown.value.proof, approval.proof)
+            valid = current
+            true
+        }
+        val first = editor.prepare()
+        editor.dispatch(DeliveryIntent.Cancel(first))
+        editor.dispatch(DeliveryIntent.Review(first.value))
+        val second = checkNotNull(editor.view?.confirmation)
+        editor.dispatch(DeliveryIntent.Confirm(first))
+        editor.dispatch(DeliveryIntent.Cancel(first))
+        assertEquals(0, writes)
+        assertEquals(second, editor.view?.confirmation)
+        editor.dispatch(DeliveryIntent.Confirm(second))
+        editor.dispatch(DeliveryIntent.Confirm(second))
+        assertEquals(1, writes)
+        val stillCurrent = checkNotNull(valid)
+        assertTrue(stillCurrent())
+        editor.close()
+        assertFalse(stillCurrent())
+        assertNull(editor.view)
+    }
+
+    @Test
+    fun localRejectionRequiresFreshConsentAndAdmissionAloneCannotRepeatTheWrite() {
+        var writes = 0
+        val editor = editor { _, _, _, _ -> ++writes == 2 }
+        val first = editor.prepare()
+        editor.dispatch(DeliveryIntent.Confirm(first))
+        editor.dispatch(DeliveryIntent.Confirm(first))
+        assertEquals(1, writes)
+        assertEquals(first.value, editor.view?.review)
+        editor.dispatch(DeliveryIntent.Review(first.value))
+        editor.dispatch(DeliveryIntent.Confirm(checkNotNull(editor.view?.confirmation)))
+        editor.advance()
+        assertEquals(DeliveryHold.STALE, editor.view?.hold)
+        assertNull(editor.view?.review)
+        assertEquals(2, writes)
+    }
+
+    @Test
+    fun replacementAndExpiryRejectOldConfirmationBeforeTheNextTick() {
+        val editor = editor { _, _, _, _ -> error("Unexpected write") }
+        val first = editor.prepare()
+        editor.dispatch(DeliveryIntent.Cancel(first))
+        val next = editor.prepare()
+        editor.dispatch(DeliveryIntent.Confirm(first))
+        assertEquals(next, editor.view?.confirmation)
+        clock += 3.seconds
+        editor.dispatch(DeliveryIntent.Confirm(next))
+        assertEquals(DeliveryHold.REVIEW_ON_MAC, editor.view?.hold)
+        assertNull(editor.view?.review)
+    }
+
+    @Test
+    fun recreatedEditorKeepsUnresolvedKeyBlockedBesideAnUnrelatedSuccess() {
+        val feature = CompanionFeature.PUBLISH
+        val key = CompanionKey("00000000-0000-4000-8000-000000000001", task.project, target, feature)
+        val pending = SavedOperation(binding.host, binding.grant, key)
+        val earlier = pending.copy(key = key.copy(operation = "00000000-0000-4000-8000-000000000002"),
+            state = Outcome.APPLIED)
+        var requests = listOf(pending, earlier)
+        val editor = editor(
+            access = { DeliveryAccess(true, false, requests.none { it.unresolved }, requests) },
+            write = { _, _, _, _ -> error("Unexpected replay") },
+        )
+        editor.dispatch(DeliveryIntent.Dismiss(pending))
+        editor.dispatch(DeliveryIntent.Check(feature, null))
+        assertNull(editor.view?.id)
+        assertEquals(pending, editor.view?.access?.requests?.single { it.key == key })
+        requests = listOf(earlier, pending.copy(state = Outcome.REFUSED))
+        assertFalse(checkNotNull(editor.view).canCheck(feature))
+        requests = listOf(earlier)
+        assertTrue(checkNotNull(editor.view).canCheck(feature))
+        assertNull(editor.view?.id)
+    }
+
     @Test
     fun onlyTheOfferedEffectCanBeApprovedOnceWithinTheRemainingLifetime() {
         for (action in DeliveryAction.entries) {

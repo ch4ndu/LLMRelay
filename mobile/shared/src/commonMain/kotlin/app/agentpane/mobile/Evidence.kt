@@ -14,73 +14,67 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.key
-import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 
 @Composable
-internal fun EvidenceScreen(state: CompanionState) {
-    val screen = remember(state.binding) { EvidenceState(state) }
-    if (state.route.target !is CompanionTarget.Task) {
-        Text("Open a task to inspect its work.")
-        return
-    }
-    if (!state.current) {
-        Text("Reconnect to the Mac to inspect work.")
-        return
-    }
+internal fun EvidenceContent(
+    screen: EvidenceView,
+    live: EvidenceAccess,
+    now: Long,
+    accept: (EvidenceIntent) -> Unit,
+) {
     val query = screen.query
-    val page = screen.result?.value
-    val operations = state.operations.filter { it.key.feature == CompanionFeature.FEEDBACK }
-    val receipt = operations.lastOrNull { !it.unresolved && it.key.operation !in screen.priorOperations }
-    LaunchedEffect(receipt, state.busy, query, screen.waiting) {
-        if (receipt != null && screen.ready && query is EvidenceQuery.Lines && screen.waiting) {
-            screen.waiting = false
-            if (receipt.state == Outcome.APPLIED) screen.load(EvidenceQuery.Comments(query.file))
-        }
-    }
+    val page = screen.page
+    val ready = live.ready && screen.pendingKey == null
+    val load: (EvidenceQuery) -> Unit = { accept(EvidenceIntent.Load(it)) }
     Column(Modifier.fillMaxSize().padding(horizontal = 12.dp)) {
         if (query == null) {
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                if (screen.review) {
-                    EvidenceButton("Reports", screen.ready) { screen.load(EvidenceQuery.Reports()) }
-                    EvidenceButton("Requirements and checks", screen.ready) { screen.load(EvidenceQuery.Checks()) }
-                    EvidenceButton("Saved changes", screen.ready) { screen.load(EvidenceQuery.Files()) }
-                    Caption(if (screen.feedback) "Open a text change to leave a line comment." else "Line comments require feedback access.")
+                if (live.review) {
+                    EvidenceButton("Reports", ready) { load(EvidenceQuery.Reports()) }
+                    EvidenceButton("Requirements and checks", ready) { load(EvidenceQuery.Checks()) }
+                    EvidenceButton("Saved changes", ready) { load(EvidenceQuery.Files()) }
+                    Caption(if (live.feedback) "Open a text change to leave a line comment." else "Line comments require feedback access.")
                 } else {
                     Caption("Reports, changes and comments require review access on the Mac.")
                 }
-                if (screen.output) EvidenceButton("Watch", screen.ready) { screen.load(EvidenceQuery.Roles) }
+                if (live.output) EvidenceButton("Watch", ready) { load(EvidenceQuery.Roles) }
                 else Caption("Watch requires agent output access on the Mac.")
-                operations.forEach { FeedbackReceipt(state, it) }
+                live.operations.forEach { FeedbackReceipt(it, !live.busy, accept) }
             }
             return@Column
         }
         Row(Modifier.fillMaxWidth()) {
-            TextButton(onClick = { screen.close() }, modifier = Modifier.weight(1f)) { Text("Inspect work") }
+            TextButton(onClick = { accept(EvidenceIntent.Close) }, modifier = Modifier.weight(1f)) { Text("Inspect work") }
             TextButton(onClick = {
-                screen.load(if (query is EvidenceQuery.Files) EvidenceQuery.Files(search = query.search) else query)
-            }, enabled = screen.ready && !screen.paused, modifier = Modifier.weight(1f)) { Text("Refresh") }
+                load(if (query is EvidenceQuery.Files) EvidenceQuery.Files(search = query.search) else query)
+            }, enabled = ready && !screen.paused, modifier = Modifier.weight(1f)) { Text("Refresh") }
         }
         if (query is EvidenceQuery.Lines || query is EvidenceQuery.Comments) {
-            operations.lastOrNull()?.let { FeedbackReceipt(state, it) }
+            val key = screen.pendingKey ?: screen.receiptKey
+            live.operations.singleOrNull { it.key == key }?.let {
+                FeedbackReceipt(it, !live.busy && screen.pendingKey == null, accept)
+            }
         }
-        if (page == null) {
+        if (page == null || screen.pendingKey != null) {
             Text(when {
-                state.busy -> "Waiting for the Mac…"
-                screen.waiting -> "Check request status before trying again."
+                live.busy -> "Waiting for the Mac…"
+                screen.pendingKey != null -> "Check request status before trying again."
                 else -> "This view could not be read. Refresh or reopen it from Inspect work."
             })
             return@Column
         }
         key(if (query is EvidenceQuery.Watch) query.role else query) {
             when (query) {
-                is EvidenceQuery.Files, is EvidenceQuery.Lines -> Changes(screen, query, page)
-                is EvidenceQuery.Watch, EvidenceQuery.Roles -> Watch(screen, query, page)
-                is EvidenceQuery.Comments -> FeedbackHistory(screen, query, page)
-                is EvidenceQuery.Reports, is EvidenceQuery.Document, is EvidenceQuery.Checks -> Reports(screen, query, page)
+                is EvidenceQuery.Files, is EvidenceQuery.Lines -> Changes(screen, live, query, page, accept)
+                is EvidenceQuery.Watch, EvidenceQuery.Roles -> Watch(query, page, ready, screen.paused, screen.updating, now, load) {
+                    accept(EvidenceIntent.Pause)
+                }
+                is EvidenceQuery.Comments -> FeedbackHistory(screen.lineQuery, query, page, ready, now, load)
+                is EvidenceQuery.Reports, is EvidenceQuery.Document, is EvidenceQuery.Checks ->
+                    Reports(screen.reports, query, page, ready, now, load)
                 is EvidenceQuery.Comment -> Unit
             }
         }
@@ -118,12 +112,15 @@ internal fun EvidencePaging(page: EvidencePage, ready: Boolean, move: (Int) -> U
 }
 
 @Composable
-private fun Reports(screen: EvidenceState, query: EvidenceQuery, page: EvidencePage) {
+private fun Reports(
+    reports: EvidenceQuery.Reports, query: EvidenceQuery, page: EvidencePage,
+    ready: Boolean, now: Long, load: (EvidenceQuery) -> Unit,
+) {
     LazyColumn(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         item {
             when (query) {
                 is EvidenceQuery.Document -> {
-                    EvidenceButton("Back to reports", screen.ready) { screen.load(screen.reports) }
+                    EvidenceButton("Back to reports", ready) { load(reports) }
                     Section(page.name)
                     Caption("Saved text only. Links and images are disabled.")
                 }
@@ -142,7 +139,7 @@ private fun Reports(screen: EvidenceState, query: EvidenceQuery, page: EvidenceP
             else Panel(item.label.replace('_', ' ')) {
                 Text(item.status.replace('_', ' '))
                 if (item.stale) Caption("Earlier evidence · May have been replaced")
-                item.at?.let { Caption(age(it, nowMillis())) }
+                item.at?.let { Caption(age(it, now)) }
                 item.selection?.let { Caption("Check selection $it") }
                 item.required?.let { Caption(if (it) "Required" else "Optional") }
                 item.code?.let { Caption("Exit code $it") }
@@ -157,17 +154,17 @@ private fun Reports(screen: EvidenceState, query: EvidenceQuery, page: EvidenceP
                     Caption(name)
                     item.bytes?.let { Caption("$it bytes") }
                     if (item.id != null && item.digest != null) {
-                        EvidenceButton("Open attachment", screen.ready) { screen.load(EvidenceQuery.Document(item.id, item.digest)) }
+                        EvidenceButton("Open attachment", ready) { load(EvidenceQuery.Document(item.id, item.digest)) }
                     }
                 }
             }
         }
         item {
-            EvidencePaging(page, screen.ready) { offset ->
+            EvidencePaging(page, ready) { offset ->
                 when (query) {
-                    is EvidenceQuery.Document -> screen.load(query.copy(offset = offset))
-                    is EvidenceQuery.Reports -> screen.load(query.copy(offset = offset))
-                    is EvidenceQuery.Checks -> screen.load(query.copy(offset = offset))
+                    is EvidenceQuery.Document -> load(query.copy(offset = offset))
+                    is EvidenceQuery.Reports -> load(query.copy(offset = offset))
+                    is EvidenceQuery.Checks -> load(query.copy(offset = offset))
                     else -> Unit
                 }
             }

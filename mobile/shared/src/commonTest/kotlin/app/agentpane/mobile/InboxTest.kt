@@ -7,6 +7,11 @@ import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.async
 import kotlinx.serialization.encodeToString
 
 class InboxTest {
@@ -120,7 +125,7 @@ class InboxTest {
         owner.acceptRead(owner.beginRead(), Snapshot(Selection(), page, null, Feature.supported(names)))
         owner.open(CompanionRoute(Destination.INBOX, project))
         val state = CompanionState(owner, checkNotNull(owner.binding))
-        assertNull(InboxState(state).baseline)
+        assertNull(inboxState(state).baseline)
         assertEquals("saved", state.record(RecordKind.BASELINE, includeEarlierBaseline = true))
         owner.invalidate()
         assertNull(state.record(RecordKind.BASELINE, includeEarlierBaseline = true))
@@ -137,6 +142,93 @@ class InboxTest {
         assertNotNull(InboxCheck(true, null).message(first))
         assertNotNull(InboxCheck(true, second).message(first))
         assertNotNull(InboxCheck(false, null).message(null))
+    }
+
+    private fun editor(
+        online: () -> Boolean = { true },
+        alerts: NotificationBridge? = null,
+        store: (RecordKind, String?, () -> Unit) -> Boolean = { _, _, _ -> error("Unexpected save") },
+        read: (InboxQuery.Tasks, (InboxPage<InboxFact>) -> Unit) -> Boolean = { _, _ -> error("Unexpected read") },
+    ) = InboxState(
+        online = online, busy = { false }, readTasks = read,
+        readJournal = { _, _ -> error("Unexpected history") },
+        check = { _, _ -> error("Unexpected check") },
+        open = { error("Unexpected navigation") },
+        record = { _, _ -> null }, store = store,
+        alerts = { alerts }, now = { 200L },
+    )
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun permissionAfterReplacementCannotSaveEditedQuietHours() {
+        var current = true
+        val permission = CompletableDeferred<Boolean>()
+        val bridge = object : NotificationBridge {
+            override suspend fun enable() = permission.await()
+            override suspend fun clear() = Unit
+        }
+        var writes = 0
+        val inbox = editor(online = { current }, alerts = bridge, store = { _, _, _ ->
+            writes++
+            true
+        })
+        fun send(intent: InboxIntent) = inbox.accept(inbox.view, intent)
+        send(InboxIntent.Select(InboxTab.ALERTS))
+        send(InboxIntent.Quiet)
+        send(InboxIntent.Start("07:00"))
+        send(InboxIntent.Enable)
+        assertNull(inbox.view.request)
+        send(InboxIntent.End("08:30"))
+        send(InboxIntent.Enable)
+        val request = assertNotNull(inbox.view.request)
+        assertEquals(InboxAlerts(quiet = true, start = 420, end = 510), request.settings)
+        val saving = CoroutineScope(Dispatchers.Unconfined).async { inbox.configure(request) }
+        assertFalse(saving.isCompleted)
+        current = false
+        permission.complete(true)
+        saving.getCompleted()
+        assertEquals(0, writes)
+        assertEquals(InboxPermission.UNKNOWN, inbox.view.permission)
+        assertNull(inbox.view.notice)
+        assertNull(inbox.view.request)
+        inbox.close()
+        assertNull(inbox.view.draft)
+    }
+
+    @Test
+    fun hiddenPageRetriesAtTheSameOffsetAndIgnoresTheFirstReply() {
+        val queries = mutableListOf<InboxQuery.Tasks>()
+        val replies = mutableListOf<(InboxPage<InboxFact>) -> Unit>()
+        val inbox = editor { query, reply ->
+            queries.add(query)
+            replies.add(reply)
+            true
+        }
+        val hidden = List(30) { fact.copy(task = TaskId("task-$it"), key = it.toString(16).padStart(64, '0')) }
+        inbox.reconcile()
+        replies.single()(InboxPage(first, 31, 0, false, hidden))
+        assertTrue(assertNotNull(inbox.view.tasks).requests.isEmpty())
+        inbox.accept(inbox.view, InboxIntent.More)
+        inbox.accept(inbox.view, InboxIntent.More)
+        inbox.reconcile()
+        assertNotNull(inbox.view.notice)
+        inbox.reconcile()
+        assertEquals(2, queries.size)
+        inbox.accept(inbox.view, InboxIntent.More)
+        val next = InboxQuery.Tasks(30, first)
+        assertEquals(listOf(InboxQuery.Tasks(), next, next), queries)
+        replies[1](InboxPage(first, 31, 30, false, listOf(fact)))
+        assertFalse(assertNotNull(inbox.view.tasks).feed.complete)
+        val held = fact.copy(wait = InboxWait.PLAN, episode = second)
+        replies[2](InboxPage(first, 31, 30, false, listOf(held)))
+        assertEquals(listOf(held), assertNotNull(inbox.view.tasks).requests)
+        inbox.accept(inbox.view, InboxIntent.More)
+        assertEquals(3, queries.size)
+        inbox.accept(inbox.view, InboxIntent.Refresh)
+        replies.last()(InboxPage(first, 0, 0, false, emptyList()))
+        assertTrue(assertNotNull(inbox.view.tasks).feed.complete)
+        inbox.accept(inbox.view, InboxIntent.More)
+        assertEquals(4, queries.size)
     }
 
     @Test
