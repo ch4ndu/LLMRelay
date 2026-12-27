@@ -90,25 +90,18 @@ struct BackgroundAttention {
         }
         guard inFlight == nil else { return .unchanged }
 
-        let active = Set(snapshot.entries.compactMap(\.episode_key))
-        let overflow = ledger.entries.count + active.filter({ ledger.entries[$0] == nil }).count > 512
-        if overflow {
-            let retained = ledger.entries.values.sorted { $0.updated > $1.updated }
-                .filter { !active.contains($0.episode) }.prefix(max(0, 512 - active.count))
-            ledger.entries = ledger.entries.filter { active.contains($0.key) }
-            for entry in retained { ledger.entries[entry.episode] = entry }
-        }
-        let quiet = overflow || ledger.needsBaseline || !enabled
-        var changed = overflow || ledger.needsBaseline
-        ledger.needsBaseline = overflow
+        let quiet = ledger.needsBaseline || !enabled
+        var changed = ledger.needsBaseline
+        ledger.needsBaseline = false
         for entry in snapshot.entries {
             guard let episode = entry.episode_key else { continue }
             let previous = ledger.entries[episode]
             if quiet {
                 if previous == nil {
                     let id = Self.requestID(instanceKey: snapshot.instance_key, episode: episode)
-                    ledger.entries[episode] = Delivery(attention: entry.attention_id, episode: episode, requestID: id,
-                                                      state: .baseline, attempts: 0, updated: now)
+                    let baseline = Delivery(attention: entry.attention_id, episode: episode, requestID: id,
+                                            state: .baseline, attempts: 0, updated: now)
+                    record(baseline, in: snapshot)
                     changed = true
                 }
                 continue
@@ -123,11 +116,26 @@ struct BackgroundAttention {
             let delivery = Delivery(attention: entry.attention_id, episode: episode, requestID: id,
                                     state: .attempted, attempts: (previous?.attempts ?? 0) + 1, updated: now,
                                     incarnation: snapshot.incarnation, targetHash: hash)
-            ledger.entries[episode] = delivery
+            record(delivery, in: snapshot)
             inFlight = delivery
             return .deliver(delivery)
         }
         return changed ? .save : .unchanged
+    }
+
+    private mutating func record(_ delivery: Delivery, in snapshot: BackgroundControl.Attention) {
+        if ledger.entries.count == 512, ledger.entries[delivery.episode] == nil {
+            // A complete snapshot has at most 100 entries, so a full ledger always has inactive history.
+            let active = Set(snapshot.entries.compactMap(\.episode_key))
+            let oldest = ledger.entries.lazy.filter { !active.contains($0.key) }.min { lhs, rhs in
+                let leftPending = lhs.value.state == .attempted
+                let rightPending = rhs.value.state == .attempted
+                if leftPending != rightPending { return !leftPending }
+                return (lhs.value.updated, lhs.key) < (rhs.value.updated, rhs.key)
+            }
+            if let oldest { ledger.entries.removeValue(forKey: oldest.key) }
+        }
+        ledger.entries[delivery.episode] = delivery
     }
 
     mutating func complete(_ delivery: Delivery, accepted: Bool, now: Date = Date()) -> Bool {

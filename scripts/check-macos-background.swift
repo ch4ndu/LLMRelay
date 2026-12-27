@@ -159,7 +159,7 @@ struct BackgroundFixture {
         drop()
         let changed = try read(workspace) { try freshStatus(next) }
         guard case .status(let new) = changed, new.incarnation == next, !new.draining else { preconditionFailure() }
-        verifyEpisodes(alerts, first: delivery, current: current, nextBoot: new.incarnation)
+        try verifyEpisodes(alerts, first: delivery, current: current, nextBoot: new.incarnation)
         drop()
         let stopping = try read(.attention(incarnation: next)) {
             try freshStatus(next, draining: true)
@@ -260,7 +260,7 @@ struct BackgroundFixture {
     }
 
     private static func verifyEpisodes(_ pending: BackgroundAttention, first: BackgroundAttention.Delivery,
-                                       current: BackgroundControl.Attention, nextBoot: String) {
+                                       current: BackgroundControl.Attention, nextBoot: String) throws {
         let secondKey = "v1:" + String(repeating: "b", count: 64)
         let second = BackgroundControl.Attention.Entry(attention_id: "second", category: "decision",
                                                        episode_key: secondKey, target: ["kind": "diagnostics"])
@@ -272,6 +272,7 @@ struct BackgroundFixture {
         precondition(active.ledger.entries[secondKey] == nil)
         precondition(active.complete(first, accepted: true))
         precondition(active.ledger.entries[first.episode]?.state == .accepted)
+        try verifyHistory(active, current: current)
         verifyGap(active, pair: pair, secondKey: secondKey)
 
         guard case .deliver(let attempt) = active.consume(pair, enabled: true),
@@ -299,6 +300,48 @@ struct BackgroundFixture {
         precondition(restored.ledger.entries[secondKey] == delayed)
         precondition(!restored.accept(boot: current.incarnation, revision: "9"))
         precondition(restored.accept(boot: nextBoot, revision: "1"))
+    }
+
+    private static func verifyHistory(_ afterFirst: BackgroundAttention, current: BackgroundControl.Attention) throws {
+        var alerts = afterFirst
+        let now = Date()
+        func episode(_ index: Int) -> String { String(format: "v1:%064x", UInt32(index)) }
+        func snapshot(_ index: Int) -> BackgroundControl.Attention {
+            let entry = BackgroundControl.Attention.Entry(attention_id: "item-\(index)", category: "decision",
+                                                          episode_key: episode(index), target: ["kind": "diagnostics"])
+            return BackgroundControl.Attention(instance_key: current.instance_key, incarnation: current.incarnation,
+                                                revision: current.revision, count: 2, state: "complete",
+                                                entries: [entry] + current.entries)
+        }
+
+        for index in 1...1024 {
+            let next = snapshot(index)
+            guard case .deliver(let attempt) = alerts.consume(next, enabled: true, now: now),
+                  attempt.episode == next.entries.first?.episode_key,
+                  attempt.attempts == 1 else { preconditionFailure() }
+            precondition(alerts.ledger.entries.count == min(512, index + 1))
+            if index == 511 {
+                // Restart with a full ledger before the last attempt's callback.
+                let data = try JSONEncoder().encode(alerts.ledger)
+                let saved = try JSONDecoder().decode(BackgroundAttention.Ledger.self, from: data)
+                alerts = BackgroundAttention(ledger: saved)
+                precondition(alerts.consume(next, enabled: true) == .save)
+                precondition(alerts.consume(snapshot(index + 1), enabled: true) == .unchanged)
+                precondition(alerts.ledger.entries.count == 512)
+                alerts.reconcile([])
+            } else {
+                precondition(alerts.complete(attempt, accepted: true, now: now))
+            }
+            if index == 512 { precondition(alerts.ledger.entries[episode(1)] == nil) }
+            precondition(alerts.consume(next, enabled: true) == .unchanged)
+        }
+        precondition(alerts.ledger.entries[episode(511)]?.state == .attempted)
+        precondition(alerts.gap())
+        let resumed = snapshot(1025)
+        precondition(alerts.consume(resumed, enabled: true) == .save)
+        precondition(alerts.ledger.entries[episode(1025)]?.state == .baseline)
+        precondition(alerts.ledger.entries.count == 512 && !alerts.ledger.needsBaseline)
+        precondition(alerts.consume(resumed, enabled: true) == .unchanged)
     }
 
     private static func verifyGap(_ afterFirst: BackgroundAttention, pair: BackgroundControl.Attention, secondKey: String) {

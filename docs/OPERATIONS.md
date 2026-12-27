@@ -259,7 +259,9 @@ AgentPane checks an unfinished installation, a pending login change or
 a start request with no responding service on every poll. While the
 folder and installation evidence remain current, ordinary checks leave
 unchanged recovery controls in place. You can keep **Startup error**
-expanded while checking the same failure.
+expanded while checking the same failure. If the service has an open start
+request but remains unreachable and macOS cannot confirm its registration,
+the next poll shows **Checking installation…** again.
 
 If setup discovers existing data, review the provider-credit warning
 before choosing **Start service**. Use **Stop service** to check for
@@ -287,7 +289,7 @@ If the service exits before it is ready, expand **Startup error** and use
 If a process is still starting, refresh status before retrying. A timeout
 does not stop the process or reset the data folder.
 
-**Enable start at login** affects future login only. It does not start
+**Start the service at login** affects future logins only. It does not start
 current work. **Stop service** records stopped intent before drain,
 so a deliberate Stop stays stopped at the next login until you explicitly Start
 again. Disabling login startup does not stop a currently running instance.
@@ -312,13 +314,12 @@ details** copies reference numbers and service status without request contents,
 paths or logs. If the service exited with a start request still open, check the
 diagnostics first. **Stop service** clears that request before another start.
 
-If a login change is interrupted, status shows the current effective startup
-setting and the unfinished Enable or Disable operation separately. Use **Finish
-enable start at login** or **Finish disable start at login** to complete the
-original choice. The equivalent terminal command repeats that same direction;
-an unfinished operation must be reconciled before changing it to the opposite
-choice or uninstalling. A staged login publication is retained until its original
-login command finishes; uninstall will not discard its ownership record.
+If a login change is interrupted, status shows the current startup setting
+and the unfinished operation separately. Choose **Finish enabling service at login**
+or **Finish disabling service at login** to complete the original choice.
+The equivalent terminal command repeats the same direction. Finish the pending
+operation before reversing it or uninstalling. Uninstall preserves the staged
+login record until the original login command finishes.
 
 Equivalent terminal controls use the same explicit instance directory:
 
@@ -364,12 +365,15 @@ Clicking a notification opens the native workspace and checks the instance,
 episode and current target. If that item has changed, review the current list.
 Opening a notification never approves, resumes or executes work.
 
-The companion persists notification attempts and checks pending/delivered macOS
-requests after restart. An uncertain delivery is suppressed; a confirmed failure
-gets at most one retry. Bounded history, missing status and truncated snapshots
-can establish another quiet baseline. This favors avoiding replay and historical
-notification floods; it does not promise exactly-once delivery or delivery of
-every episode. AgentPane remains the complete attention surface.
+The Mac saves notification attempts and checks pending and delivered requests
+after restart. It suppresses uncertain attempts and retries a confirmed failure
+at most once on the same service run. Missing status, incomplete snapshots
+and a service restart can establish a new quiet baseline.
+
+The Mac keeps up to 512 notification records. It makes room for new alerts
+by removing records for requests it can no longer identify in the current
+list. If a request returns after its record was removed, you may get another
+alert. Check the current list in AgentPane for any requests you missed.
 
 ### Slack alerts
 
