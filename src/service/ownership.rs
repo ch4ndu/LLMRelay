@@ -559,13 +559,51 @@ fn desktop_pending(file: &Value, key: &str, legacy: bool) -> bool {
         && (!branch_generation
             || !matches!(
                 operation["kind"].as_str(),
-                Some("create_task" | "convert_idea" | "approve_workspace_setup")
+                Some(
+                    "create_task"
+                        | "convert_idea"
+                        | "convert_chat_idea"
+                        | "approve_workspace_setup"
+                )
             )
             || !operation["starting_branch"]
                 .as_str()
                 .is_some_and(crate::workspace::branch::valid))
     {
         return false;
+    }
+    if matches!(
+        operation["kind"].as_str(),
+        Some("save_chat_plan" | "approve_chat_plan" | "create_chat_drafts" | "convert_chat_idea")
+    ) {
+        let Ok(command) =
+            serde_json::from_value::<crate::domain::WorkflowCommand>(operation.clone())
+        else {
+            return false;
+        };
+        let decision = matches!(
+            operation["kind"].as_str(),
+            Some("approve_chat_plan" | "create_chat_drafts")
+        );
+        if legacy
+            || file["journalGeneration"] != 6
+            || path != "/api/operation"
+            || kind != "workflow"
+            || body.as_object().is_none_or(|fields| fields.len() != 2)
+            || file["taskID"] != ""
+            || file.get("formID").is_some()
+            || !file["ticketReview"].as_str().is_some_and(|value| {
+                base64::engine::general_purpose::STANDARD
+                    .decode(value)
+                    .is_ok_and(|bytes| bytes.len() == 32 || (decision && bytes.len() == 64))
+            })
+            || command
+                .chat_plan_thread()
+                .is_none_or(|t| file["projectID"] != t.project_id)
+            || crate::workflow::chat_plans::validate(&command).is_err()
+        {
+            return false;
+        }
     }
     if matches!(
         operation["kind"].as_str(),

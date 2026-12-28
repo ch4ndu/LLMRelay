@@ -134,6 +134,50 @@ recommendation, evidence, risk and impact on credits. Routine reports summarize
 elapsed time, decisions, calls, known costs, checks and remaining work. Ask for
 timing details when diagnosing a delay. Unknown costs stay unknown.
 
+## Chat plans and linked Ideas
+
+[Create selected drafts](OPERATIONS.md#plan-tasks-in-a-project-chat) saves
+Ideas at Normal priority. In **Tasks → Ideas**, choose **Open and edit**
+or **Resume edits**. **Save for later** keeps the draft editable. Choose
+**Run with…** and review the location before **Create draft**. A dependent
+needs its prerequisite converted to an available task first. **Recheck
+draft** shows the current prerequisite. Conversion adds the dependency
+and leaves the new task in Backlog. Queue, access and Start decisions
+belong to that task. **Duplicate** makes an independent Idea without the
+source or prerequisite.
+
+### Local CLI
+
+Use the project Chat reference from **Plan tasks**. The example below
+uses a zsh or Bash array for its three arguments. Keep a distinct operation UUID
+for each change. Run each command separately after reviewing the previous
+result. Use the exact version and digest returned by the host.
+
+```bash
+ref=(--project "$project" --chat "$chat" --epoch "$epoch")
+agentpane workflow chat-plan-status "${ref[@]}"
+agentpane workflow --operation-id "$save" save-chat-plan "${ref[@]}" < plan.json
+agentpane workflow chat-plan-status "${ref[@]}" --version "$version"
+agentpane workflow --operation-id "$approval" approve-chat-plan "${ref[@]}" --version "$version" --digest "$digest"
+agentpane workflow --operation-id "$creation" create-chat-drafts "${ref[@]}" --version "$version" --digest "$digest"
+```
+
+Use up to 32 requests and 32 groups within 64 KiB including the reference
+and version. Supply `expected_head` (initially `null`, then the current
+`head`), `project_version` and `repository_digest` from status, plus two
+arrays. Each `requests` entry needs a unique UUID `id` and `text`. Each
+`items` entry needs its own UUID `id`, `request_ids`, `title`, `rationale`,
+`scope`, `exclusions`, `finish_line`, a Boolean `selected` and a
+`prerequisite_id` (another group UUID or `null`).
+
+Use `--idea ID` or `--task ID` instead of `--version` to find the original
+decision. To check a lost reply, use `agentpane workflow --operation-id
+"$creation" chat-plan-status "${ref[@]}" < command.json`. Supply the
+exact original command, including `kind` (such as `create_chat_drafts`),
+`operation_id`, `thread` (`project_id`, `chat_id`, `epoch`) and either
+`head` (`version`, `digest`) or, for `save_chat_plan`, `plan` containing
+the submitted plan. A null receipt leaves the outcome unconfirmed.
+
 ## Create and run tasks
 
 1. Choose **+** (⌘N) to add a task. Write the request. You can also paste a

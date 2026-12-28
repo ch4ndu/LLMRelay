@@ -7,6 +7,12 @@ extension DesktopForm.Scope {
     }
 }
 
+extension DesktopForm {
+    func containsIdea(_ id: String) -> Bool {
+        scope.kind == .idea && fields["rows"].items.contains { $0.id.caseInsensitiveCompare(id) == .orderedSame }
+    }
+}
+
 enum IdeaAction {
     case save, convert, queue, reviewAccess, start
 }
@@ -190,8 +196,14 @@ extension J {
 extension DesktopRequest {
     var ideaCommand: J? {
         guard path == "/api/operation", kind == "workflow", let command = body?["command"],
-              command["kind"].oneOf("save_ideas", "convert_idea", "delete_idea") else { return nil }
+              command["kind"].oneOf("save_ideas", "convert_idea", "convert_chat_idea", "delete_idea") else { return nil }
         return command
+    }
+
+    func linkedEditSource(in state: J) -> J? {
+        guard let command = ideaCommand, command["kind"].oneOf("save_ideas", "delete_idea") else { return nil }
+        let id = command["ideas"].items.first?.id ?? command["idea_id"].text
+        return state.planOrigin(idea: id).fields["source"]
     }
 
     var validIdeaCommand: Bool {
@@ -204,6 +216,12 @@ extension DesktopRequest {
         }
         guard let version = command["expected_version"].number else { return false }
         let branch = command.fields["starting_branch"]
+        if command["kind"] == "convert_chat_idea" {
+            return command.fields.count == (branch == nil ? 7 : 8) && (branch == nil || command["starting_branch"].validStartingBranch) &&
+                command["operation_id"].planUUID && command["idea_id"].planUUID && command["source"].validPlanSource &&
+                (command["project_version"].number ?? 0) > 0 && version > 0 && version < Int64.max &&
+                command.fields["prerequisite"] != nil && (command["prerequisite"].isNull || command["prerequisite"].validPlanPin)
+        }
         return (branch == nil || (command["kind"] == "convert_idea" && command["starting_branch"].validStartingBranch)) &&
             command.fields.count == (branch == nil ? 4 : 5) && UUID(uuidString: command["idea_id"].text) != nil &&
             version > 0 && version < Int64.max
@@ -216,14 +234,29 @@ extension DesktopRequest {
         var pins = [command]
         var projects = Set<String>()
         for entry in entries {
-            let saved = state.row("ideas", saving ? entry.id : entry["idea_id"].text)
+            let id = saving ? entry.id : entry["idea_id"].text
+            let saved = state.ideaRow(id), origin = state.planOrigin(idea: id)
             if saved.isNull {
                 guard saving, entry["expected_version"] == 0 else { return nil }
             } else {
                 guard saved.validIdea(input: false), entry["expected_version"] == saved["version"] else { return nil }
             }
             if !saving && saved["project_id"].text != projectID { return nil }
-            if command["kind"] == "convert_idea" {
+            if !saved.isNull && state.invalidPlanOrigins { return nil }
+            if !origin.isNull {
+                guard entries.count == 1, !saved.isNull, origin["task_id"].isNull,
+                      command["kind"] != "convert_idea", !saving || entry["project_id"] == saved["project_id"],
+                      !WorkspaceIndex(state).restoreHeld else { return nil }
+                pins.append(origin)
+            }
+            if command["kind"] == "convert_chat_idea" {
+                let pin = command["prerequisite"], task = state.row("tasks", pin["task_id"].text)
+                guard origin["source"] == command["source"], command["project_version"] == state.row("projects", projectID)["version"],
+                      pin.isNull || (task["version"] == pin["version"] && task["project_id"].text == projectID &&
+                        !task["archived"].flag && !state.endBlocksWork(task) && task["lifecycle"] != "cancelled")
+                else { return nil }
+            }
+            if command["kind"].oneOf("convert_idea", "convert_chat_idea") {
                 let isolated = saved["selection"].ideaSelection["workspace_mode"] == "isolated_worktree"
                 guard saved.ideaChoiceIssue(in: state) == nil,
                       isolated == (command.fields["starting_branch"] != nil) else { return nil }
@@ -244,9 +277,9 @@ extension DesktopRequest {
     func ideaOutcomeVisible(in state: J) -> Bool {
         guard let command = ideaCommand, case .array = state["ideas"] else { return false }
         if command["kind"] == "save_ideas" {
-            return command["ideas"].items.allSatisfy { state.row("ideas", $0.id).matchesSavedIdea($0) }
+            return command["ideas"].items.allSatisfy { state.ideaRow($0.id).matchesSavedIdea($0) }
         }
-        return state.row("ideas", command["idea_id"].text).isNull
+        return state.ideaRow(command["idea_id"].text).isNull
     }
 }
 
@@ -276,7 +309,7 @@ extension J {
     func unchangedIdea(in state: J) -> J? {
         guard self["rows"].items.count == 1, let row = self["rows"].items.first,
               row["expected_version"] != 0 else { return nil }
-        let saved = state.row("ideas", row.id)
+        let saved = state.ideaRow(row.id)
         var content = row.fields
         content["startingBranch"] = nil
         return !saved.isNull && J.object(content) == J.ideaEdit(saved) ? saved : nil
@@ -314,7 +347,8 @@ extension DesktopModel {
                        : ["rows": [.ideaEdit(projectID: owner)]], newRow: !paste)
     }
 
-    func saveIdeas(_ form: DesktopForm, action: IdeaAction, review: String, origin: DesktopBinding) {
+    func saveIdeas(_ form: DesktopForm, action: IdeaAction, review: String, origin: DesktopBinding,
+                   plan: PlanIdeaCheck? = nil) {
         let items = form.fields.selectedIdeas
         guard origin == binding, editingIdea == form, let first = items.first,
               items.allSatisfy({ $0.validIdea(input: true) }),
@@ -323,6 +357,23 @@ extension DesktopModel {
               action != .start || first["selection"]["workspace_mode"] == "isolated_worktree"
         else { showError(DesktopError.stale.localizedDescription); return }
         let project = first["project_id"].text
+        let link = state.planOrigin(idea: first.id)
+        var conversion: J = .null
+        if !link.isNull {
+            guard items.count == 1, first["project_id"] == link["source"]["thread"]["project_id"],
+                  visibleProjectID.isEmpty || visibleProjectID == project, planClient != nil, !workspaceIndex.restoreHeld,
+                  action == .save || action == .convert else { showError(DesktopError.stale.localizedDescription); return }
+            if action == .convert {
+                guard let checked = plan?.conversion(for: first, model: self) else {
+                    showError("Review the linked draft and its prerequisite again.")
+                    return
+                }
+                conversion = checked
+            }
+        } else if plan != nil || (first["expected_version"] != 0 && state.invalidPlanOrigins) {
+            showError(DesktopError.stale.localizedDescription)
+            return
+        }
         let isolated = action != .save && first["selection"]["workspace_mode"] == "isolated_worktree"
         let branch = isolated ? form.fields["rows"].items.first?["startingBranch"] : nil
         guard !isolated || branch?.validStartingBranch == true else {
@@ -333,7 +384,7 @@ extension DesktopModel {
         if action != .save, let saved = form.fields.unchangedIdea(in: state) {
             closeIdea(form.id, converting: true)
             guard editingIdeaID == nil else { return }
-            convertIdea(saved, action: action, review: review, pins: pins, branch: branch)
+            convertIdea(saved, action: action, review: review, pins: pins, branch: branch, conversion: conversion)
             return
         }
         let command: J = ["kind": "save_ideas", "ideas": .array(items)]
@@ -341,35 +392,55 @@ extension DesktopModel {
         let names = items.map { $0["title"].text }.joined(separator: "\n")
         submitIdea(command, title: title, detail: names + "\nSaving leaves work unstarted.", form: form) { [weak self] _ in
             guard let self else { return }
+            if !link.isNull {
+                guard self.page == .board, self.visibleProjectID.isEmpty || self.visibleProjectID == project,
+                      self.state.planOrigin(idea: first.id) == link else { return }
+            }
             self.ticketFilters.draftSearch = ""
             if !self.workspaceProjectID.isEmpty && self.workspaceProjectID != project {
                 self.filterWorkspace(project, section: .ideas)
             }
             guard action != .save else { return }
-            let saved = self.state.row("ideas", first.id)
+            let saved = self.state.ideaRow(first.id)
             guard saved.matchesSavedIdea(first), pins == self.state.ideaProjectReview(project),
+                  link == self.state.planOrigin(idea: first.id), link.isNull || action == .convert,
                   saved.ideaChoiceIssue(in: self.state) == nil, self.quickAddBlock == nil else {
                 self.showError("Idea saved. Review the current project and Run with choices before creating a task.")
                 return
             }
-            self.convertIdea(saved, action: action, review: review, pins: pins, branch: branch)
+            self.convertIdea(saved, action: action, review: review, pins: pins, branch: branch, conversion: conversion)
         }
     }
 
-    private func convertIdea(_ saved: J, action: IdeaAction, review: String, pins: J, branch: J?) {
+    private func convertIdea(_ saved: J, action: IdeaAction, review: String, pins: J, branch: J?, conversion: J) {
         let project = saved["project_id"].text
-        var convert: J = ["kind": "convert_idea", "idea_id": saved["id"], "expected_version": saved["version"]]
+        let link = state.planOrigin(idea: saved.id)
+        guard !state.invalidPlanOrigins, link.isNull == conversion.isNull,
+              link.isNull || (action == .convert && link["source"] == conversion["source"] &&
+                conversion["project_version"] == state.row("projects", project)["version"]) else {
+            showError(DesktopError.stale.localizedDescription)
+            return
+        }
+        var convert: J = conversion.isNull ? ["kind": "convert_idea"] : conversion
+        convert["idea_id"] = saved["id"]
+        convert["expected_version"] = saved["version"]
         if let branch { convert["starting_branch"] = branch }
         submitIdea(convert, title: "Create task draft", detail: saved["title"].text + "\n" + review) { [weak self] response in
             guard let self else { return }
             let result = response["result"]
             let created = self.state.row("tasks", result["entity_id"].text)
+            if !link.isNull {
+                guard action == .convert, self.page == .board, self.visibleProjectID.isEmpty || self.visibleProjectID == project,
+                      self.state.planOrigin(task: created.id)["source"] == link["source"] else { return }
+            }
             guard created["version"] == result["version"], created.matchesConvertedIdea(saved) else {
                 self.showError("Review the converted task in Drafts. Nothing else was requested.")
                 return
             }
-            self.openOverview(.inbox, revision: self.state["revision"].text, project: project, task: created.id)
-            guard action != .convert else { return }
+            self.openOverview(link.isNull ? .inbox : .tickets, revision: self.state["revision"].text,
+                              project: project, task: created.id)
+            guard link.isNull, conversion.isNull, action != .convert, !self.state.invalidPlanOrigins,
+                  self.state.planOrigin(task: created.id).isNull else { return }
             guard self.page == .inbox, self.task == created, self.projectID == project,
                   self.state.ideaProjectReview(project) == pins, self.quickAddBlock == nil else {
                 self.showError("Task saved in Drafts. Review the current settings before starting or queuing it.")
@@ -392,12 +463,12 @@ extension DesktopModel {
 
     // Saving the idea and converting it are separate requests. Only the second carries the branch.
     func keepConversionChoice(_ command: J) {
-        let saved = state.row("ideas", command["idea_id"].text)
-        guard command["kind"] == "convert_idea", command["starting_branch"].validStartingBranch,
+        let saved = state.ideaRow(command["idea_id"].text)
+        guard command["kind"].oneOf("convert_idea", "convert_chat_idea"), command["starting_branch"].validStartingBranch,
               saved["version"] == command["expected_version"], saved.validIdea(input: false),
               saved["selection"].ideaSelection["workspace_mode"] == "isolated_worktree",
               !busy, !readOnly, pending == nil, editingIdeaID == nil, formsAvailable, storageAvailable,
-              !ideaForms.contains(where: { $0.fields["rows"].items.contains { $0.id == saved.id } }) else { return }
+              !ideaForms.contains(where: { $0.containsIdea(saved.id) }) else { return }
         var row = J.ideaEdit(saved)
         row["startingBranch"] = command["starting_branch"]
         let fields: J = ["rows": [row]]
@@ -458,6 +529,7 @@ struct IdeaList: View {
             return form.fields["paste"].isNull ? form.fields["rows"].items.contains(where: matches) : matches(form.fields)
         }
         let ideas = model.state["ideas"].items.filter { (source == .all || source == .saved) && matches($0) }
+        let linkedIDs = Set(model.state["chat_plan_origins"].items.map { $0["idea_id"].text.lowercased() })
         let tickets = model.workspaceTickets.filter {
             (source == .all || source == .drafts) && $0.task["lifecycle"] == "backlog" && $0.matches(query)
         }
@@ -481,7 +553,8 @@ struct IdeaList: View {
             if !ideas.isEmpty {
                 heading(.saved, ideas.count)
                 ForEach(ideas, id: \.id) { idea in
-                    row(.saved(idea.id), idea["title"].text, projectName(idea) + " · " + idea.prioritySummary)
+                    let source = linkedIDs.contains(idea.id.lowercased()) ? " · Chat plan" : ""
+                    row(.saved(idea.id), idea["title"].text, projectName(idea) + " · " + idea.prioritySummary + source)
                 }
             }
             if !tickets.isEmpty {
@@ -622,11 +695,16 @@ struct IdeaList: View {
     }
 
     @ViewBuilder private func savedDetail(_ idea: J) -> some View {
-        let local = model.ideaForms.first { $0.fields["rows"].items.contains { $0.id == idea.id } }
+        let local = model.ideaForms.first { $0.containsIdea(idea.id) }
+        let link = model.state.planOrigin(idea: idea.id)
+        let supportsLinks = model.state.planSupported
+        let invalidLinks = model.state.invalidPlanOrigins
         let title = idea["title"].text
         let origin = model.binding
         let current = {
-            guard selected == .saved(idea.id), origin == model.binding, model.state.row("ideas", idea.id) == idea,
+            guard selected == .saved(idea.id), origin == model.binding, model.state.ideaRow(idea.id) == idea,
+                  model.ideaForms.first(where: { $0.containsIdea(idea.id) }) == local, model.state.planOrigin(idea: idea.id) == link,
+                  model.state.planSupported == supportsLinks, model.state.invalidPlanOrigins == invalidLinks,
                   model.quickAddBlock == nil else {
                 model.showError(model.quickAddBlock ?? DesktopError.stale.localizedDescription)
                 return false
@@ -634,6 +712,15 @@ struct IdeaList: View {
             return true
         }
         Text(verbatim: title).font(studio.title).accessibilityAddTraits(.isHeader).textSelection(.enabled)
+        if !link.isNull {
+            LinkedIdeaReview(model: model, link: link)
+            Text("Duplicate makes an independent idea without this source or prerequisite.").font(studio.secondary)
+        } else if invalidLinks {
+            Text("Couldn’t verify draft links. Refresh before copying or changing this idea.")
+        } else if !supportsLinks {
+            Text("This service doesn’t show draft links. Duplicate makes an independent idea and drops any Chat source or prerequisite.")
+                .font(studio.secondary)
+        }
         if local != nil { Text("Resume or discard your local edits before deleting this idea.") }
         HStack {
             Button(local == nil ? "Open and edit" : "Resume edits") {
@@ -641,14 +728,17 @@ struct IdeaList: View {
                 model.openIdea(local?.fields ?? ["rows": [.ideaEdit(idea)]], resuming: local)
             }.desktopAction(.primary).accessibilityLabel((local == nil ? "Edit " : "Resume edits to ") + title)
             Button("Duplicate") {
-                guard current() else { return }
+                guard current(), !invalidLinks else { return }
                 model.openIdea(["rows": [.ideaEdit(idea, copy: true)]])
-            }.accessibilityLabel("Duplicate \(title)")
-            Button("Delete…", role: .destructive) {
+            }.disabled(invalidLinks).accessibilityLabel("Duplicate \(title)")
+            Button(link.isNull ? "Delete…" : "Reject draft…", role: .destructive) {
                 guard current(), local == nil else { return }
                 model.submitIdea(["kind": "delete_idea", "idea_id": idea["id"], "expected_version": idea["version"]],
-                                 title: "Delete idea?", detail: "Permanently delete “\(title)” from Ideas?")
-            }.disabled(local != nil).accessibilityLabel("Delete \(title)")
+                                 title: link.isNull ? "Delete idea?" : "Reject draft?",
+                                 detail: link.isNull ? "Permanently delete “\(title)” from Ideas?" :
+                                    "Reject “\(title)” at version \(idea["version"].number ?? 0)? This removes the draft permanently. No task is created. Dependent drafts stay held and later versions cannot recreate this draft.")
+            }.disabled(local != nil || invalidLinks)
+                .accessibilityLabel((link.isNull ? "Delete " : "Reject draft ") + title)
         }.disabled(model.quickAddBlock != nil)
         request(idea)
     }
@@ -695,9 +785,12 @@ struct IdeaEditor: View {
     @State private var issue: String?
     @State private var accessIssue: String?
     @State private var retry = 0
+    @State private var planCheck: PlanIdeaCheck?
 
     private var rows: [J] { form.fields["rows"].items }
     private var first: J { rows.first ?? .null }
+    private var link: J { model.state.planOrigin(idea: first.id) }
+    private var linked: Bool { !link.isNull || (first["expected_version"] != 0 && model.state.invalidPlanOrigins) }
     private var selection: J { first["selection"].ideaSelection }
     private var owner: J { model.state.row("projects", first["project_id"].text) }
     private var execution: J { model.state.workflowForProject(owner.id) }
@@ -719,7 +812,11 @@ struct IdeaEditor: View {
             if !item.validIdea(input: true) {
                 return "Check the selection and request (up to 16 KB). Use up to 32 results of 2,000 bytes each, or the full description as the only result."
             }
-            let saved = model.state.row("ideas", item.id)
+            let saved = model.state.ideaRow(item.id)
+            if !saved.isNull && model.state.invalidPlanOrigins { return "Refresh to verify this draft’s source." }
+            if !link.isNull && item["project_id"] != link["source"]["thread"]["project_id"] {
+                return "A linked draft must stay in its original project."
+            }
             if saved.isNull ? item["expected_version"] != 0 : saved["version"] != item["expected_version"] {
                 return "This idea changed or was removed. Your edits are on this Mac. Copy them or save as a new idea."
             }
@@ -807,7 +904,7 @@ struct IdeaEditor: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }.background(studio.colors.canvas)
         .onAppear { writing = true }
-        .task(id: locked ? J.null : inspectionKey) { if !locked { await inspect() } }
+        .task(id: locked || linked ? J.null : inspectionKey) { if !locked && !linked { await inspect() } }
     }
 
     private var recoveryText: String {
@@ -890,12 +987,28 @@ struct IdeaEditor: View {
                 Text("This line was unchecked. Include it to save or create a task.")
                 Button("Include this idea") { update(0) { $0["selected"] = true } }.desktopAction(.primary)
             }
-            if first["expected_version"] != 0 && model.state.row("ideas", first.id)["version"] != first["expected_version"] {
-                Button("Keep edits as a new idea") {
-                    update(0) { item in
-                        item["id"] = .string(UUID().uuidString)
-                        item["expected_version"] = 0
-                    }
+            Group {
+                if !link.isNull {
+                    LinkedIdeaReview(model: model, link: link, checked: $planCheck)
+                }
+                if first["expected_version"] != 0 && model.state.ideaRow(first.id)["version"] != first["expected_version"] {
+                    let supportsLinks = model.state.planSupported
+                    let reviewedLink = link
+                    let invalidLinks = model.state.invalidPlanOrigins
+                    Text(invalidLinks ? "Couldn’t verify draft links. Refresh before making a copy." :
+                        "Keeping edits as a new idea makes an independent copy. Any Chat source and prerequisite are lost.")
+                    Button("Keep edits as a new idea") {
+                        guard origin == model.binding, model.editingIdea == form, !invalidLinks, !model.state.invalidPlanOrigins,
+                              supportsLinks == model.state.planSupported, reviewedLink == link else {
+                            model.showError(DesktopError.stale.localizedDescription)
+                            return
+                        }
+                        planCheck = nil
+                        update(0) { item in
+                            item["id"] = .string(UUID().uuidString)
+                            item["expected_version"] = 0
+                        }
+                    }.disabled(invalidLinks)
                 }
             }
             HStack {
@@ -951,7 +1064,7 @@ struct IdeaEditor: View {
     @ViewBuilder private func selectors(_ projects: [J], origin: DesktopBinding) -> some View {
         LazyVGrid(columns: [GridItem(.adaptive(minimum: 200), spacing: studio.gap)]) {
             Picker("Project", selection: Binding(get: { first["project_id"].text }, set: { id in
-                guard origin == model.binding, model.editingIdea == form, id != first["project_id"].text,
+                guard !linked, origin == model.binding, model.editingIdea == form, id != first["project_id"].text,
                       id.isEmpty || projects.contains(where: { $0.id == id }) else { return }
                 fullAccess = false
                 branches = LocalBranches()
@@ -968,7 +1081,7 @@ struct IdeaEditor: View {
                 if first["project_id"].present && !projects.contains(where: { $0.id == first["project_id"].text }) {
                     Text("Project unavailable").tag(first["project_id"].text)
                 }
-            }
+            }.disabled(linked)
             RunWithMenu(model: model, project: owner, current: selection, allowLater: true) { choice in
                 guard model.editingIdea == form else { model.showError(DesktopError.stale.localizedDescription); return }
                 fullAccess = false
@@ -981,7 +1094,10 @@ struct IdeaEditor: View {
                 update(0) { $0["selection"] = selected }
             }
         }
-        if selection.isNull {
+        if linked {
+            Text("Choose Run with to create a Backlog draft. Starting work is a separate decision on the task.")
+                .font(studio.secondary).foregroundColor(studio.muted)
+        } else if selection.isNull {
             Text(owner.isNull ? "Choose a project to select an agent or team, or save without one."
                  : "Choose an agent or team to queue or start this task.").foregroundColor(studio.muted)
         } else {
@@ -989,7 +1105,8 @@ struct IdeaEditor: View {
                 .font(studio.secondary).foregroundColor(studio.muted)
         }
         Text(verbatim: first.prioritySummary).font(studio.body.weight(.semibold))
-        Text("Queue task and Start keep this priority. To change it first, choose Create draft. In the task details, open Task settings → Edit task.")
+        Text(linked ? "To change priority later, open Task settings → Edit task." :
+            "Queue task and Start keep this priority. To change it first, choose Create draft. In the task details, open Task settings → Edit task.")
             .font(studio.secondary).foregroundColor(studio.muted).fixedSize(horizontal: false, vertical: true)
         if !model.workspaceProjectID.isEmpty && model.workspaceProjectID != first["project_id"].text {
             Text("After Finish later, find this draft in All projects → Ideas.").font(studio.secondary)
@@ -1067,14 +1184,18 @@ struct IdeaEditor: View {
         } else if !owner.isNull {
             Text(verbatim: "Project setup commit · " + owner["base_revision"].text)
             Text("The task uses the latest eligible local commit at reservation. Local edits stay in the original folder.")
-            Toggle("Full access for this task", isOn: $fullAccess)
-                .disabled(!fullAccess && (accessIssue != nil || inspected != inspectionKey || issue != nil))
-            if fullAccess {
-                Text(taskAccessNotice(usesClaude: profiles.contains { $0.1["provider"] == "claude" }))
+            if !linked {
+                Toggle("Full access for this task", isOn: $fullAccess)
+                    .disabled(!fullAccess && (accessIssue != nil || inspected != inspectionKey || issue != nil))
+                if fullAccess {
+                    Text(taskAccessNotice(usesClaude: profiles.contains { $0.1["provider"] == "claude" }))
+                }
+                if let accessIssue, inspected == inspectionKey { Text(verbatim: accessIssue).foregroundColor(studio.muted) }
             }
-            if let accessIssue, inspected == inspectionKey { Text(verbatim: accessIssue).foregroundColor(studio.muted) }
         }
-        if let warning = launchIssue {
+        if linked {
+            if let warning = first.ideaChoiceIssue(in: model.state) { Text(verbatim: warning) }
+        } else if let warning = launchIssue {
             Text(verbatim: warning).foregroundColor(inspected == inspectionKey ? studio.colors.warning : studio.muted)
             if inspected == inspectionKey && issue != nil { Button("Check again") { retry += 1 } }
         } else if owner.hasLocalTeamChecks && !single ||
@@ -1162,13 +1283,17 @@ struct IdeaEditor: View {
         let save = rows.count == 1 ? "Save for later" : (count == 1 ? "Save 1 idea" : "Save \(count) ideas")
         let problem = saveIssue
         let branchReady = main || branches.offers(first["startingBranch"].text, project: owner, model: model)
-        let available = rows.count == 1 && first.ideaChoiceIssue(in: model.state) == nil && branchReady
-        let ready = available && launchIssue == nil
+        let available = rows.count == 1 && first.ideaChoiceIssue(in: model.state) == nil && branchReady &&
+            (!linked || planCheck?.conversion(for: first, model: model) != nil)
+        let ready = !linked && available && launchIssue == nil
         let saving = HStack {
             Button(save) { model.saveIdeas(form, action: .save, review: "", origin: origin) }
                 .keyboardShortcut("s").desktopAction(ready ? .secondary : .primary)
             if available {
-                Button("Create draft") { model.saveIdeas(form, action: .convert, review: review, origin: origin) }
+                Button("Create draft") {
+                    model.saveIdeas(form, action: .convert, review: linked ? "Backlog only. No work starts." : review,
+                                    origin: origin, plan: linked ? planCheck : nil)
+                }
             }
         }
         let starting = HStack {

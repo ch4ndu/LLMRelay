@@ -880,6 +880,113 @@ pub struct IdeaDto {
     pub selection: Option<TaskWorkflowSelectionInput>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChatPlanThread {
+    pub project_id: String,
+    pub chat_id: String,
+    pub epoch: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChatPlanHead {
+    pub version: i64,
+    pub digest: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChatPlanRequest {
+    pub id: String,
+    pub text: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChatPlanItem {
+    pub id: String,
+    pub request_ids: Vec<String>,
+    pub title: String,
+    pub rationale: String,
+    pub scope: String,
+    pub exclusions: String,
+    pub finish_line: String,
+    pub selected: bool,
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub prerequisite_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChatPlanInput {
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub expected_head: Option<ChatPlanHead>,
+    pub project_version: i64,
+    pub repository_digest: String,
+    pub requests: Vec<ChatPlanRequest>,
+    pub items: Vec<ChatPlanItem>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChatPlanSource {
+    pub thread: ChatPlanThread,
+    pub head: ChatPlanHead,
+    pub item_id: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChatTaskPin {
+    pub task_id: String,
+    pub version: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChatPlanOrigin {
+    pub idea_id: String,
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub task_id: Option<String>,
+    pub source: ChatPlanSource,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChatPlanQuery {
+    pub thread: ChatPlanThread,
+    pub lookup: ChatPlanLookup,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ChatPlanLookup {
+    Review {
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "supplied_plan_field"
+        )]
+        version: Option<i64>,
+    },
+    Idea {
+        idea_id: String,
+    },
+    Task {
+        task_id: String,
+    },
+    Operation {
+        command: Box<WorkflowCommand>,
+    },
+}
+
+fn supplied_plan_field<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+    de: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(de).map(Some)
+}
+
 // Preserve omission for workflow-specific validation and reject explicit null.
 pub(crate) fn supplied_branch<'de, D: Deserializer<'de>>(
     de: D,
@@ -904,6 +1011,36 @@ fn supplied_criteria<'de, D: Deserializer<'de>>(
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum WorkflowCommand {
+    SaveChatPlan {
+        operation_id: String,
+        thread: ChatPlanThread,
+        plan: ChatPlanInput,
+    },
+    ApproveChatPlan {
+        operation_id: String,
+        thread: ChatPlanThread,
+        head: ChatPlanHead,
+    },
+    CreateChatDrafts {
+        operation_id: String,
+        thread: ChatPlanThread,
+        head: ChatPlanHead,
+    },
+    ConvertChatIdea {
+        operation_id: String,
+        idea_id: String,
+        expected_version: i64,
+        project_version: i64,
+        source: ChatPlanSource,
+        #[serde(deserialize_with = "Option::deserialize")]
+        prerequisite: Option<ChatTaskPin>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "supplied_branch"
+        )]
+        starting_branch: Option<String>,
+    },
     SaveIdeas {
         operation_id: String,
         ideas: Vec<IdeaInput>,
@@ -1082,6 +1219,16 @@ pub enum CheckAuthorizationLifetime {
 }
 
 impl WorkflowCommand {
+    pub(crate) fn chat_plan_thread(&self) -> Option<&ChatPlanThread> {
+        match self {
+            Self::SaveChatPlan { thread, .. }
+            | Self::ApproveChatPlan { thread, .. }
+            | Self::CreateChatDrafts { thread, .. } => Some(thread),
+            Self::ConvertChatIdea { source, .. } => Some(&source.thread),
+            _ => None,
+        }
+    }
+
     pub fn uses_single_agent_presets(&self) -> bool {
         match self {
             Self::SaveAgentProfile { profile, .. } => !profile.purpose.is_writer(),
@@ -1097,7 +1244,11 @@ impl WorkflowCommand {
 
     pub fn operation_id(&self) -> &str {
         match self {
-            Self::SaveIdeas { operation_id, .. }
+            Self::SaveChatPlan { operation_id, .. }
+            | Self::ApproveChatPlan { operation_id, .. }
+            | Self::CreateChatDrafts { operation_id, .. }
+            | Self::ConvertChatIdea { operation_id, .. }
+            | Self::SaveIdeas { operation_id, .. }
             | Self::DeleteIdea { operation_id, .. }
             | Self::ConvertIdea { operation_id, .. }
             | Self::SaveExecutionConfiguration { operation_id, .. }
@@ -4385,6 +4536,12 @@ pub struct WorkspacePlan {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AppStateDto {
     pub chat: serde_json::Value,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "supplied_plan_field"
+    )]
+    pub chat_plan_origins: Option<Vec<ChatPlanOrigin>>,
     pub schema: u8,
     pub generated_at: String,
     /// Committed state revision read under the same store guard as every

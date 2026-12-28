@@ -127,6 +127,23 @@ pub(crate) fn authenticated(
             StatusCode::INTERNAL_SERVER_ERROR,
         );
     }
+    if request.path == "/api/chat-plan/status" {
+        if request.method != "POST" || !request.body.is_object() {
+            return invalid_request();
+        }
+        for feature in [protocol::DESKTOP_FEATURE, protocol::MULTI_WORKFLOW_FEATURE] {
+            if let Err(response) = require_feature(features, feature) {
+                return response;
+            }
+        }
+        let Ok(query) = serde_json::from_value(request.body) else {
+            return invalid_request();
+        };
+        return read_result(
+            crate::workflow::chat_plans::read(app, &query),
+            StatusCode::CONFLICT,
+        );
+    }
     if request.path == "/api/history/evidence" {
         if request.method != "POST" || !request.body.is_object() {
             return invalid_request();

@@ -1647,6 +1647,10 @@ fn operation_features(
     if let Some(feature) = operation.required_feature() {
         require_operation_feature(features, feature, operation_id)?;
     }
+    if matches!(operation, WebOperation::Workflow { command } if command.chat_plan_thread().is_some())
+    {
+        require_operation_feature(features, protocol::DESKTOP_FEATURE, operation_id)?;
+    }
     if matches!(
         operation,
         WebOperation::Workflow {
@@ -1654,6 +1658,9 @@ fn operation_features(
                 starting_branch: Some(_),
                 ..
             } | WorkflowCommand::ConvertIdea {
+                starting_branch: Some(_),
+                ..
+            } | WorkflowCommand::ConvertChatIdea {
                 starting_branch: Some(_),
                 ..
             }
@@ -2041,6 +2048,9 @@ fn execute_operation(
             app.cancel_provider_validation(&batch_id)?,
         )?),
         WebOperation::Workflow { command } => {
+            if command.chat_plan_thread().is_some() && !matches!(source, OperationSource::Desktop) {
+                bail!("Chat plans require the paired desktop app.")
+            }
             let result = app.execute_workflow_command(&command).map_err(|error| {
                 if matches!(source, OperationSource::Desktop) {
                     app.desktop_workflow_error(&command, error)

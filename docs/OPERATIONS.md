@@ -201,6 +201,46 @@ until a later Mac restart confirms closure. A chat never restarts
 automatically. Unsent input can be lost. Check for active chats before switching data folders or restoring
 a backup. A backup can contain saved terminal output.
 
+### Plan tasks in a project chat
+
+1. Select an open or closed project chat. Disconnect the terminal, then
+   choose **Plan tasks → Enter requests**. Keep a copy of the project,
+   chat and epoch reference if you need CLI access later.
+2. Use **Add request** and **Add group**. Assign each request once.
+   For example, assign two related requests to the same group. Enter
+   the grouping reason, scope, exclusions and finish line. Choose a
+   prerequisite if needed and select **Include draft** for each group
+   to keep. A new dependent needs its prerequisite selected or linked.
+3. Choose **Save version**. Review the saved suggestions, selected groups,
+   prerequisites and digest. **Approve plan… → Confirm approval** records
+   only your decision. **Create selected drafts… → Confirm creation**
+   adds new Ideas to the project. Skipped groups create nothing.
+4. Open a draft or resume local edits from the plan. In **Tasks → Ideas**,
+   **Reject draft…** removes the Idea permanently. A later version cannot
+   recreate it. Rejecting a prerequisite leaves its dependents on hold.
+   You can reject those separately.
+   **Revise plan** keeps published groups and request assignments. A new
+   approval covers the new suggestions. Existing Ideas keep their own edits.
+
+Unsubmitted plan edits kept for this session are lost when you quit.
+Deleting a recording leaves saved versions, decisions and links in the
+workspace. Open **Original Chat plan** from a linked Idea or task. If no
+link remains, deleting the recording removes the last route in the app.
+Before deleting, choose **Technical details → Copy technical details**
+and keep the [read-only CLI command](WORKFLOWS.md#local-cli) for that
+workspace. Add `--version N` for an earlier version. For a custom workspace,
+insert `--data-dir /absolute/path` after `workflow`.
+
+If a reply is lost, close the plan and choose **Check request status**.
+Check the original operation and the current drafts separately. A missing
+receipt means delivery is still unconfirmed. After a service restart you
+can check the original request in the same workspace. Resend is available
+only in the original service session and requires your confirmation. Keep
+the original ID and content. Never repeat a Chat message to recover drafts.
+Resolve unconfirmed work before switching app versions.
+Older versions cannot convert a linked Idea. Reopen it in a version with
+Chat plans to check its source and prerequisite.
+
 ### Manage saved output
 
 **Settings → Chat and recordings** starts with three open chats, 64 MiB

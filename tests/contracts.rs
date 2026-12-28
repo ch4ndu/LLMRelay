@@ -60015,6 +60015,8 @@ fn state_revision_triggers_cover_exactly_the_projection_tables() {
         // The schedule tests exercise stop-target cursors and immutable identity.
         // The immutable project ledger has its own per-project sequence cursor.
         .chain(["recipe_schedule_stop_targets", "project_ledger"].iter())
+        // The Chat draft contract checks the permitted writes to these retained records.
+        .chain(["chat_plan_versions", "chat_plan_links"].iter())
         .map(|table| table.to_string())
         .collect::<Vec<_>>();
     classified.sort();
@@ -83263,6 +83265,158 @@ fn ideas_aggregate_limit_preserves_readable_editable_state() -> anyhow::Result<(
         .ideas
         .iter()
         .any(|i| i.id == *id && i.version == 2));
+    Ok(())
+}
+
+#[test]
+fn chat_plan_drafts_reopen_and_convert_once() -> anyhow::Result<()> {
+    use serde_json::{json, Value};
+    use uuid::Uuid;
+
+    let fixture = Fixture::new("chat-drafts");
+    let project = add_project(&fixture, fixture.repository("repo"), "chat-drafts");
+    seed_project_checks(&fixture, &project);
+    let tasks: i64 = fixture.scalar("SELECT count(*) FROM tasks");
+    let attempts: i64 = fixture.scalar("SELECT count(*) FROM attempts");
+    let thread = json!({"project_id":project,"chat_id":Uuid::new_v4(),"epoch":Uuid::new_v4()});
+    fixture.execute(
+        "INSERT INTO chats(id,epoch,title,project_id,folder,folder_key,repository_identity,boot,state,reason,keyboard_requested)
+         SELECT ?1,?2,'Chat',id,repository_path,'key',repository_identity,'boot','closed','Closed',1
+         FROM projects WHERE id=?3",
+        params![thread["chat_id"].as_str(), thread["epoch"].as_str(), project],
+    );
+    let read = |lookup: Value| -> anyhow::Result<Value> {
+        let query = serde_json::from_value(json!({"thread":thread,"lookup":lookup}))?;
+        let reopened = Store::open_current_readonly(&fixture.database)?;
+        Ok(serde_json::to_value(workflow::chat_plan_status(
+            &reopened, &query,
+        )?)?)
+    };
+    let initial = read(json!({"kind":"review"}))?;
+    let pin = &initial["project"];
+    let requests = [
+        "Mobile connection",
+        "Wake recovery",
+        "Health indicator",
+        "Mac diff navigation",
+    ]
+    .map(|text| json!({"id":Uuid::new_v4(),"text":text}));
+    let group = |title: &str, ids: Value, prerequisite: Value| {
+        json!({
+            "id":Uuid::new_v4(),"request_ids":ids,"title":title,"rationale":"One change",
+            "scope":"Update the view","exclusions":"No releases","finish_line":"Reviewed",
+            "selected":true,"prerequisite_id":prerequisite
+        })
+    };
+    let a = group(
+        "Connection",
+        json!([requests[0]["id"], requests[1]["id"]]),
+        Value::Null,
+    );
+    let b = group("Health", json!([requests[2]["id"]]), a["id"].clone());
+    let c = group("Navigation", json!([requests[3]["id"]]), Value::Null);
+    let mut plan = json!({"expected_head":null,"project_version":pin["project_version"],
+        "repository_digest":pin["repository_digest"],"requests":requests,"items":[a,b,c]});
+    let approve = |plan: &Value| -> anyhow::Result<Value> {
+        let saved = workflow_command(
+            &fixture,
+            json!({"kind":"save_chat_plan",
+            "operation_id":Uuid::new_v4(),"thread":thread,"plan":plan}),
+        )?;
+        let head = json!({"version":saved.version,"digest":saved.detail["digest"]});
+        let decision =
+            |kind| json!({"kind":kind,"operation_id":Uuid::new_v4(),"thread":thread,"head":head});
+        workflow_command(&fixture, decision("approve_chat_plan"))?;
+        Ok(decision("create_chat_drafts"))
+    };
+    let before = committed_state_revision(&fixture.connection());
+    let create = approve(&plan)?;
+    assert_eq!(committed_state_revision(&fixture.connection()), before + 4);
+    fixture.assert_scalar("SELECT count(*) FROM ideas", 0_i64);
+    fixture.assert_scalar("SELECT count(*) FROM tasks", tasks);
+    workflow_command(&fixture, create.clone())?;
+    assert_eq!(committed_state_revision(&fixture.connection()), before + 12);
+    let checked = read(json!({"kind":"operation","command":create}))?;
+    let detail = &checked["receipt"]["detail"];
+    assert_eq!(workflow_command(&fixture, create.clone())?.detail, *detail);
+    let drafts = &detail["drafts"];
+    assert_eq!(drafts.as_array().unwrap().len(), 3);
+    fixture.assert_scalar(
+        "SELECT count(*) FROM ideas WHERE version=1 AND snapshot_json IS NOT NULL",
+        3_i64,
+    );
+    let edit = |i: usize| {
+        json!({"id":drafts[i]["idea_id"],"expected_version":1,
+        "project_id":project,"title":"Edited","description":"","priority":0,
+        "acceptance_criteria":["Ready"],"selection":{"family":"trip","trip_team":{"roles":roles()}}})
+    };
+    workflow_command(
+        &fixture,
+        json!({"kind":"save_ideas","operation_id":Uuid::new_v4(),
+        "ideas":[edit(0),edit(1)]}),
+    )?;
+    workflow_command(
+        &fixture,
+        json!({"kind":"delete_idea","operation_id":Uuid::new_v4(),
+        "idea_id":drafts[2]["idea_id"],"expected_version":1}),
+    )?;
+    plan["expected_head"] = create["head"].clone();
+    plan["items"][0]["title"] = "Revised suggestion".into();
+    let next = approve(&plan)?;
+    assert_eq!(workflow_command(&fixture, next)?.detail["drafts"], *drafts);
+    let mut retry = create.clone();
+    retry["operation_id"] = json!(Uuid::new_v4());
+    assert_eq!(workflow_command(&fixture, retry)?.detail, *detail);
+    let original = read(json!({"kind":"review","version":1}))?;
+    assert_eq!(original["head"]["version"], 2);
+    assert_eq!(original["items"][2]["state"], "rejected");
+    assert_eq!(
+        original["review"]["plan"]["items"][0]["title"],
+        "Connection"
+    );
+    fixture.assert_scalar("SELECT count(*) FROM ideas", 3_i64);
+    fixture.assert_scalar("SELECT count(*) FROM tasks", tasks);
+    assert!(workflow_command(
+        &fixture,
+        json!({"kind":"convert_idea","operation_id":Uuid::new_v4(),
+        "idea_id":drafts[0]["idea_id"],"expected_version":2})
+    )
+    .is_err());
+    let convert = |i: usize, prerequisite: Value| {
+        workflow_command(
+            &fixture,
+            json!({
+                "kind":"convert_chat_idea","operation_id":Uuid::new_v4(),"idea_id":drafts[i]["idea_id"],
+                "expected_version":2,"project_version":pin["project_version"],"prerequisite":prerequisite,
+                "source":{"thread":thread,"head":create["head"],"item_id":drafts[i]["item_id"]}
+            }),
+        )
+    };
+    assert!(convert(1, Value::Null)
+        .unwrap_err()
+        .to_string()
+        .contains("prerequisite"));
+    let first = convert(0, Value::Null)?;
+    let second = convert(
+        1,
+        json!({"task_id":first.entity_id,"version":first.version}),
+    )?;
+    assert_eq!(second.version, Some(3));
+    assert!(convert(0, Value::Null).is_err());
+    fixture.assert_scalar("SELECT count(*) FROM tasks", tasks + 2);
+    fixture.assert_scalar(
+        "SELECT count(*) FROM tasks WHERE lifecycle='backlog' AND title='Edited'",
+        2_i64,
+    );
+    fixture.assert_scalar("SELECT count(*) FROM attempts", attempts);
+    fixture.assert_scalar("SELECT count(*) FROM task_access_grants", 0_i64);
+    fixture.assert_scalar("SELECT count(*) FROM automatic_task_starts", 0_i64);
+    let parent: String = fixture.connection().query_row(
+        "SELECT depends_on_task_id FROM task_dependencies WHERE task_id=?1",
+        [&second.entity_id],
+        |r| r.get(0),
+    )?;
+    assert_eq!(parent, first.entity_id);
     Ok(())
 }
 

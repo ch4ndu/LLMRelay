@@ -1,9 +1,9 @@
 use crate::config::InstancePaths;
 use crate::control::{self, ControlRequest};
 use crate::domain::{
-    AttachmentBinding, CapabilityProofInput, HookEnvelope, HumanCommand, LaunchHandshake,
-    ProcessGenerationAnchor, ProcessIdentity, Provider, RoleKind, RoleResultReport,
-    ValidationLaunchRequest,
+    AttachmentBinding, CapabilityProofInput, ChatPlanHead, ChatPlanLookup, ChatPlanQuery,
+    ChatPlanThread, HookEnvelope, HumanCommand, LaunchHandshake, ProcessGenerationAnchor,
+    ProcessIdentity, Provider, RoleKind, RoleResultReport, ValidationLaunchRequest,
 };
 use crate::task_cli::{self, RoleOperation, RoleRequest};
 use anyhow::{anyhow, bail, Context, Result};
@@ -589,15 +589,62 @@ impl ProgressionDecision {
 struct WorkflowArgs {
     #[arg(long)]
     data_dir: Option<PathBuf>,
-    /// Reuse an operation ID to retry safely; a new one is generated otherwise.
+    /// Required for Chat plan changes. Other changes generate one if omitted.
     #[arg(long)]
     operation_id: Option<String>,
     #[command(subcommand)]
     command: WorkflowCliCommand,
 }
 
+#[derive(Debug, Args)]
+struct PlanReference {
+    #[arg(long)]
+    project: String,
+    #[arg(long)]
+    chat: String,
+    #[arg(long)]
+    epoch: String,
+}
+
+impl From<PlanReference> for ChatPlanThread {
+    fn from(reference: PlanReference) -> Self {
+        Self {
+            project_id: reference.project,
+            chat_id: reference.chat,
+            epoch: reference.epoch,
+        }
+    }
+}
+
+#[derive(Debug, Args)]
+struct ReviewedPlan {
+    #[command(flatten)]
+    reference: PlanReference,
+    #[arg(long)]
+    version: i64,
+    #[arg(long)]
+    digest: String,
+}
+
 #[derive(Debug, Subcommand)]
 enum WorkflowCliCommand {
+    /// Save a proposed plan from JSON on stdin (64 KiB). Requires --operation-id before this command.
+    SaveChatPlan(PlanReference),
+    /// Review one plan or source. With --operation-id, check the exact submitted command from stdin.
+    ChatPlanStatus {
+        #[command(flatten)]
+        reference: PlanReference,
+        #[arg(long, conflicts_with_all = ["idea", "task"])]
+        version: Option<i64>,
+        #[arg(long, conflicts_with = "task")]
+        idea: Option<String>,
+        #[arg(long)]
+        task: Option<String>,
+    },
+    /// Approve the reviewed version without creating drafts. Requires --operation-id.
+    ApproveChatPlan(ReviewedPlan),
+    /// Save the approved selection in Ideas without starting work. Requires --operation-id.
+    CreateChatDrafts(ReviewedPlan),
     /// Saves a reviewed execution configuration revision from a JSON file.
     SaveConfiguration {
         #[arg(long)]
@@ -2951,12 +2998,96 @@ fn read_json_file<T: serde::de::DeserializeOwned>(path: &std::path::Path) -> Res
     serde_json::from_str(&text).with_context(|| format!("parse {}", path.display()))
 }
 
+async fn plan_input<T: serde::de::DeserializeOwned + Send + 'static>(limit: usize) -> Result<T> {
+    tokio::task::spawn_blocking(move || {
+        let mut bytes = Vec::new();
+        std::io::stdin()
+            .take(limit as u64 + 1)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() > limit {
+            bail!("The supplied Chat plan request is too large.")
+        }
+        serde_json::from_slice(&bytes).map_err(|_| anyhow!("Check the Chat plan JSON on stdin."))
+    })
+    .await?
+}
+
 async fn run_workflow(args: WorkflowArgs) -> Result<()> {
     use crate::domain::{CheckAuthorizationDecision, CheckAuthorizationLifetime, WorkflowCommand};
+    use crate::workflow::chat_plans;
+    let explicit = args.operation_id.is_some();
+    if !explicit
+        && matches!(
+            &args.command,
+            WorkflowCliCommand::SaveChatPlan(_)
+                | WorkflowCliCommand::ApproveChatPlan(_)
+                | WorkflowCliCommand::CreateChatDrafts(_)
+        )
+    {
+        bail!("Supply workflow --operation-id UUID before the Chat plan command.")
+    }
     let operation_id = args
         .operation_id
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     let command = match args.command {
+        WorkflowCliCommand::SaveChatPlan(reference) => WorkflowCommand::SaveChatPlan {
+            operation_id,
+            thread: reference.into(),
+            plan: plan_input(chat_plans::MAX_PLAN_BYTES).await?,
+        },
+        WorkflowCliCommand::ApproveChatPlan(plan) => WorkflowCommand::ApproveChatPlan {
+            operation_id,
+            thread: plan.reference.into(),
+            head: ChatPlanHead {
+                version: plan.version,
+                digest: plan.digest,
+            },
+        },
+        WorkflowCliCommand::CreateChatDrafts(plan) => WorkflowCommand::CreateChatDrafts {
+            operation_id,
+            thread: plan.reference.into(),
+            head: ChatPlanHead {
+                version: plan.version,
+                digest: plan.digest,
+            },
+        },
+        WorkflowCliCommand::ChatPlanStatus {
+            reference,
+            version,
+            idea,
+            task,
+        } => {
+            let thread = ChatPlanThread::from(reference);
+            let lookup = match (explicit, version, idea, task) {
+                (true, None, None, None) => {
+                    let command: WorkflowCommand =
+                        plan_input(chat_plans::MAX_PLAN_BYTES + 4096).await?;
+                    chat_plans::validate(&command)?;
+                    if command.operation_id() != operation_id
+                        || command.chat_plan_thread() != Some(&thread)
+                    {
+                        bail!("Supply the original operation ID and project Chat reference.")
+                    }
+                    ChatPlanLookup::Operation {
+                        command: Box::new(command),
+                    }
+                }
+                (false, version, None, None) => ChatPlanLookup::Review { version },
+                (false, None, Some(idea_id), None) => ChatPlanLookup::Idea { idea_id },
+                (false, None, None, Some(task_id)) => ChatPlanLookup::Task { task_id },
+                _ => bail!("Choose one version, idea, task or operation to check."),
+            };
+            let paths = InstancePaths::resolve(args.data_dir)?;
+            let request = ControlRequest::ChatPlanStatus {
+                query: ChatPlanQuery { thread, lookup },
+            };
+            let response = control::request(&paths.control_socket, &request).await?;
+            if explicit && response.result["receipt"].is_null() {
+                eprintln!("The request is still unconfirmed. Check again before retrying.");
+            }
+            println!("{}", serde_json::to_string_pretty(&response.result)?);
+            return Ok(());
+        }
         WorkflowCliCommand::SaveConfiguration {
             project,
             expected_revision,
@@ -3138,6 +3269,10 @@ async fn run_workflow(args: WorkflowArgs) -> Result<()> {
             feedback,
         },
     };
+    if command.chat_plan_thread().is_some() {
+        chat_plans::validate(&command)?;
+        eprintln!("Operation ID {}", command.operation_id());
+    }
     print_control(
         &InstancePaths::resolve(args.data_dir)?,
         ControlRequest::WorkflowCommand { command },

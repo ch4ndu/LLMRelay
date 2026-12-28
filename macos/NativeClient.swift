@@ -396,12 +396,57 @@ struct DesktopRequest: Codable, Equatable {
     }
 
     var kind: String { body?["kind"].text ?? "" }
+    var planCommand: J? {
+        guard path == "/api/operation", kind == "workflow", let command = body?["command"],
+              command["kind"].oneOf("save_chat_plan", "approve_chat_plan", "create_chat_drafts") else { return nil }
+        return command
+    }
+
+    fileprivate var decidesPlan: Bool {
+        planCommand?["kind"].oneOf("approve_chat_plan", "create_chat_drafts") == true
+    }
+
+    fileprivate func decisionPin(_ status: J) -> Data? {
+        let review = status["review"], plan = review["plan"]
+        guard decidesPlan, let command = planCommand, review["head"] == command["head"],
+              let version = command["head"]["version"].number,
+              status.matchesPlanRead(["thread": command["thread"], "lookup": ["kind": "review", "version": .int(version)]])
+        else { return nil }
+        if command["kind"] == "approve_chat_plan" { return Self.reviewDigest([command, plan]) }
+
+        // On receipt readback, links first created by this version were shown as new.
+        var mapping = [J]()
+        for item in plan.selectedPlanItems {
+            let link = status.planItem(item["id"])["link"]
+            var previous: J = .null
+            if !link.isNull {
+                guard let origin = link["origin_version"].number, origin <= version else { return nil }
+                if origin < version { previous = link["idea_id"] }
+            }
+            mapping.append(["item_id": item["id"], "idea_id": previous])
+        }
+        return Self.reviewDigest([command, plan, .array(mapping)])
+    }
+
+    static func samePlan(_ a: J, _ b: J) -> Bool {
+        guard let digest = reviewDigest([a]) else { return false }
+        return reviewDigest([b]) == digest
+    }
+
+    func matchesPlanReceipt(_ result: J) -> Bool {
+        guard let command = body?["command"], result.fields.count == 6, commandMatches(command, result) else { return false }
+        if command["kind"] == "delete_idea" { return result["detail"] == [:] }
+        if command["kind"] == "save_ideas" {
+            return result["detail"].fields.count == 1 && result["detail"]["ideas"].items.first?.fields.count == 2
+        }
+        return true
+    }
     fileprivate var setsRepository: Bool { path == "/api/command" && kind == "set_delivery_repository" }
     fileprivate var setsStartingBranch: Bool { path == "/api/command" && kind == "set_starting_branch" }
 
     fileprivate var creationCommand: J? {
         if let command = ticketCommand, command["kind"] == "create_task" { return command }
-        if let command = ideaCommand, command["kind"] == "convert_idea" { return command }
+        if let command = ideaCommand, command["kind"].oneOf("convert_idea", "convert_chat_idea") { return command }
         return nil
     }
 
@@ -494,6 +539,7 @@ struct DesktopRequest: Codable, Equatable {
                 && body["attempt_id"].boundedIdentifier
         }
         if path == "/api/chat/read" { return body.validChatRead }
+        if path == "/api/chat-plan/status" { return body.validPlanQuery }
         if path == Self.chatCloseReceiptPath { return kind == "close" && body.validChatCommand }
         if path == "/api/delivery/repositories" { return body.fields.count == 1 && body["project_id"].deliveryIdentifier }
         if path == "/api/delivery/preview" { return body.validDeliveryQuery }
@@ -598,6 +644,7 @@ struct DesktopRequest: Codable, Equatable {
                 return
             }
             guard !body["kind"].oneOf("authorize_recipe_schedule_execution", "save_ideas", "delete_idea", "convert_idea",
+                                      "save_chat_plan", "approve_chat_plan", "create_chat_drafts", "convert_chat_idea",
                                       "open", "close", "pause", "resume", "delete_recording", "limits",
                                       "attach", "input", "message", "resize", "detach")
             else { throw DesktopError.unsupported }
@@ -680,8 +727,11 @@ struct DesktopRequest: Codable, Equatable {
                                                 "authorize_recipe_schedule_execution", "resume_recipe_schedule",
                                                 "upsert_recipe_schedule", "create_draft_from_recipe")
             else { throw DesktopError.unsupported }
-            if body["command"]["kind"].oneOf("save_ideas", "convert_idea", "delete_idea") && !validIdeaCommand {
+            if body["command"]["kind"].oneOf("save_ideas", "convert_idea", "convert_chat_idea", "delete_idea") && !validIdeaCommand {
                 throw DesktopError.invalid
+            }
+            if body["command"]["kind"].oneOf("save_chat_plan", "approve_chat_plan", "create_chat_drafts") {
+                guard body.fields.count == 2, planCommand?.validPlanCommand == true else { throw DesktopError.invalid }
             }
             if let command = writerActivation {
                 guard body.fields.count == 2, command.fields.count == 6,
@@ -897,6 +947,60 @@ struct NativeClient: Sendable {
         return try await send(request)
     }
 
+    func readPlan(_ thread: J, lookup: J) async throws -> J {
+        try await read("/api/chat-plan/status", body: ["thread": thread, "lookup": lookup])
+    }
+
+    fileprivate func checkPlan(_ saved: SavedMutation, snapshot: J) async throws {
+        guard let thread = saved.planThread, let request = saved.request else { return }
+        guard identity == saved.identity, snapshot.planSupported, saved.ticketRetryBlock(in: snapshot) == nil,
+              !WorkspaceIndex(snapshot).restoreHeld else { throw DesktopError.stale }
+        if let command = request.planCommand {
+            let status = try await readPlan(thread, lookup: ["kind": "review"])
+            let saving = command["kind"] == "save_chat_plan", review = status["review"]
+            let plan = saving ? command["plan"] : review["plan"]
+            guard status.planLinksMatch(snapshot), status["project"]["eligible"].flag,
+                  plan.matches(status["project"], "project_version", "repository_digest"),
+                  status["head"] == (saving ? plan["expected_head"] : command["head"]),
+                  status.selectionIssue(plan) == nil, saving || (saved.matchesReviewedPlan(status) && review["creation_id"].isNull &&
+                    (command["kind"] == "approve_chat_plan") == review["approval_id"].isNull)
+            else { throw DesktopError.stale }
+        } else if let command = request.ideaCommand {
+            let id = command["ideas"].items.first?["id"] ?? command["idea_id"]
+            let origin = snapshot.planOrigin(idea: id.text)
+            let status = try await readPlan(thread, lookup: ["kind": "idea", "idea_id": id])
+            let row = status.planItem(saved.planSource["item_id"])
+            guard origin["source"] == saved.planSource, status.matchesOrigin(origin), status.planLinksMatch(snapshot),
+                  row["state"] == "editable",
+                  row["link"]["idea_version"] == snapshot.ideaRow(id.text)["version"] else { throw DesktopError.stale }
+            if command["kind"] == "convert_chat_idea" {
+                guard !row["blocked"].flag, row["prerequisite"] == command["prerequisite"],
+                      status["project"]["project_version"] == command["project_version"],
+                      status["project"]["repository_digest"] == status["review"]["plan"]["repository_digest"]
+                else { throw DesktopError.stale }
+            }
+        }
+    }
+
+    fileprivate func planReceipt(_ saved: SavedMutation, inspecting: Bool = false) async throws -> J? {
+        guard let thread = saved.planThread, identity.instanceKey == saved.identity.instanceKey,
+              inspecting || identity == saved.identity, let request = saved.request,
+              let command = request.body?["command"], command["operation_id"].text == saved.operationID
+        else { throw DesktopError.stale }
+        let outcome = try await readPlan(thread, lookup: ["kind": "operation", "command": command])
+        let receipt = outcome["receipt"]
+        if receipt.isNull { return nil }
+        let version = request.planCommand == nil ? saved.planSource["head"]["version"] : receipt["version"]
+        var status = try await readPlan(thread, lookup: ["kind": "review", "version": version])
+        // The receipt is immutable. Its ordered links must still agree, even if the Ideas have since been spent.
+        guard status["items"] == outcome["items"], status["head"] == outcome["head"], status["project"] == outcome["project"],
+              !saved.hasDecisionPin || saved.matchesReviewedPlan(status),
+              status.confirmsPlanReceipt(receipt, command: command, source: saved.planSource)
+        else { throw DesktopError.uncertain }
+        status["receipt"] = receipt
+        return status
+    }
+
     func recheckStartingBranch(_ request: DesktopRequest, projectID: String) async throws {
         guard let branch = request.branchChoice ?? (request.approvesWorkspace ? request.body?["starting_branch"] : nil)
         else { return }
@@ -992,8 +1096,10 @@ struct NativeClient: Sendable {
             guard body.fields["error"] == nil, !value.isNull, value.isArray || !value.fields.isEmpty,
                   request.readMatches(value) else { throw DesktopError.invalid }
             if request.path == "/api/state" {
-                let resolved = try body.resolvingVerification()
+                var resolved = try body.resolvingVerification()
                 try resolved.validateSnapshot(identity)
+                // Preserve ordinary Chat on a bad extension, but never interpret malformed links as an older host.
+                if !resolved.validPlanOrigins { resolved["chat_plan_origins"] = .null }
                 return resolved
             }
         } else {
@@ -1224,6 +1330,7 @@ private extension DesktopRequest {
         if path == "/api/workspace/cleanup-preview", let body { return isRead && value.matchesCleanupPreview(body) }
         if path == "/api/workspace/preview", let body { return value.matchesWorkspacePreview(body) }
         if path == "/api/chat/read", let body { return value.chatChunk(for: body) != nil }
+        if path == "/api/chat-plan/status", let body { return value.matchesPlanRead(body) }
         if path == Self.chatCloseReceiptPath { return matchesChatCloseLookup(value) }
         if path == "/api/chat/limits" { return value.validChatPreview }
         let route = String(path.prefix { $0 != "?" })
@@ -1352,7 +1459,7 @@ private extension DesktopRequest {
         }
         let result = path == "/api/knowledge/command" ? response : response["result"]
         guard !result["outcome_unknown"].flag, result["error"].isNull else { throw DesktopError.uncertain }
-        if startAction != nil || ideaCommand != nil || endsTask || redirectsDependency || chatCommand || approvesWorkspace ||
+        if startAction != nil || ideaCommand != nil || planCommand != nil || endsTask || redirectsDependency || chatCommand || approvesWorkspace ||
             setsCapacity || cleansWorkspace || resumesReviewCommit || branchChoice != nil ||
             (path == "/api/command" && kind == "decide_permission") {
             guard response.fields["outcome_unknown"] == nil || response["outcome_unknown"] == false,
@@ -1555,6 +1662,15 @@ private extension DesktopRequest {
             return redirectsDependency && command == body && task && entity.matchesIdentifier(command["task_id"]) &&
                 advanced && state == "dependency_redirected" && detail["from_task_id"].matchesIdentifier(command["from_task_id"]) &&
                 detail["to_task_id"].matchesIdentifier(command["to_task_id"])
+        case "save_chat_plan", "approve_chat_plan", "create_chat_drafts":
+            return planCommand == command && result.matchesPlanResult(command)
+        case "convert_chat_idea":
+            let pin = command["prerequisite"]
+            return validIdeaCommand && ideaCommand == command && result.fields.count == 6 &&
+                type == "task" && state == "converted" && entity.boundedIdentifier && version == (pin.isNull ? 2 : 3) &&
+                detail.fields.count == 3 + (pin.isNull ? 0 : 1) + (command["starting_branch"].present ? 1 : 0) &&
+                detail.matches(command, "idea_id", "source") && detail["idea_version"] == command["expected_version"] &&
+                detail.fields["prerequisite"] == (pin.isNull ? nil : pin) && detail.matchesStartingBranch(command)
         case "save_ideas":
             guard validIdeaCommand, ideaCommand == command, type == "ideas", state == "saved", version == 1,
                   entity.matchesIdentifier(command["operation_id"]), case .array(let rows) = detail["ideas"],
@@ -2233,7 +2349,8 @@ extension DesktopRequest {
                 return body["command"]["kind"].oneOf("set_project_workflow_default", "save_execution_configuration",
                     "save_agent_profile", "prepare_profile_admission", "probe_profile_admission", "activate_profile_admission", "activate_first_use",
                     "set_task_workflow", "accept_result", "request_rework", "create_task",
-                    "save_ideas", "convert_idea", "delete_idea") ? .resend : .inspect
+                    "save_ideas", "convert_idea", "delete_idea", "convert_chat_idea",
+                    "save_chat_plan", "approve_chat_plan", "create_chat_drafts") ? .resend : .inspect
             case "check_run": return body["expected_candidate_hash"].present ? .resend : .inspect
             case "trip_setup_dispatch", "runtime_probe_launch", "runtime_probe_resume",
                  "role_resume", "legacy_import", "history_pane_open": return .resend
@@ -2310,6 +2427,15 @@ private extension DesktopRequest {
     // Ticket versions do not pin automatic pickup, repository bindings or
     // writer configuration. Keep only a digest of the reviewed choices.
     func ticketReview(in snapshot: J, projectID: String, taskID: String) -> Data? {
+        if let command = planCommand {
+            let thread = command["thread"], chat = snapshot["chat"].row("rows", thread["chat_id"].text)
+            guard command.validPlanCommand, taskID.isEmpty, thread["project_id"].text == projectID,
+                  snapshot.planSupported, let project = snapshot.chatProject(projectID),
+                  chat.planThread == thread, chat["state"].oneOf("open", "closed"),
+                  !chat["folder_unverified"].flag, chat["folder"] == project["repository_path"],
+                  !WorkspaceIndex(snapshot).restoreHeld else { return nil }
+            return Self.reviewDigest([command, project.chatProjectReview])
+        }
         if setsStartingBranch || setsRepository, let body {
             let project = snapshot.row("projects", projectID)
             guard project["id"].matchesIdentifier(body["project_id"]),
@@ -2418,8 +2544,16 @@ private extension DesktopRequest {
             return Self.reviewDigest(pins + [recipe])
         }
         if ideaCommand != nil {
-            guard taskID.isEmpty, let pins = ideaReview(in: snapshot, projectID: projectID) else { return nil }
-            return Self.reviewDigest(pins)
+            guard taskID.isEmpty, let pins = ideaReview(in: snapshot, projectID: projectID),
+                  var digest = Self.reviewDigest(pins) else { return nil }
+            // SaveIdeas and DeleteIdea have no source on the wire. Keep it with their review after consumption.
+            if let source = linkedEditSource(in: snapshot) {
+                let encoder = JSONEncoder()
+                encoder.outputFormatting = [.sortedKeys]
+                guard let data = try? encoder.encode(source) else { return nil }
+                digest.append(data)
+            }
+            return digest
         }
         guard let command = ticketCommand else { return nil }
         let project = snapshot.row("projects", projectID)
@@ -2625,6 +2759,29 @@ struct SavedMutation: Codable, Equatable {
     private let paneGeneration: String?
     private let reviewerReplacement: J?
 
+    fileprivate var planSource: J {
+        guard let command = request?.ideaCommand else { return .null }
+        if command["kind"] == "convert_chat_idea" { return command["source"] }
+        guard command["kind"].oneOf("save_ideas", "delete_idea"), let ticketReview,
+              (33...1024).contains(ticketReview.count),
+              let source = try? JSONDecoder().decode(J.self, from: ticketReview.dropFirst(32)),
+              source.validPlanSource else { return .null }
+        return source
+    }
+
+    fileprivate var planThread: J? {
+        if let command = request?.planCommand { return command["thread"] }
+        let source = planSource
+        return source.isNull ? nil : source["thread"]
+    }
+
+    fileprivate var hasDecisionPin: Bool { request?.decidesPlan == true && ticketReview?.count == 64 }
+
+    fileprivate func matchesReviewedPlan(_ status: J) -> Bool {
+        guard hasDecisionPin, let ticketReview, let pin = request?.decisionPin(status) else { return false }
+        return pin == ticketReview.suffix(32)
+    }
+
     init(from decoder: Decoder) throws {
         try JournalHeader(from: decoder).requireCurrent(.pending)
         let fields = try decoder.container(keyedBy: CodingKeys.self)
@@ -2686,12 +2843,24 @@ struct SavedMutation: Codable, Equatable {
             guard request.body?["project_id"].text == projectID, !projectID.isEmpty, taskID.isEmpty,
                   formID == nil, ticketReview?.count == 32 else { throw DesktopError.storage }
         }
+        if let request, let command = request.planCommand {
+            guard command.validPlanCommand, command["thread"]["project_id"].text == projectID, taskID.isEmpty,
+                  request.operationID == operationID, formID == nil, ticketReview?.count == 32 || hasDecisionPin,
+                  draftVersion == nil, schedulePaused == nil, runtimeReview == nil, paneGeneration == nil
+            else { throw DesktopError.storage }
+        }
         if let request, let command = request.ideaCommand {
             let saving = command["kind"] == "save_ideas"
             guard request.validIdeaCommand, taskID.isEmpty, saving == (formID != nil),
-                  !saving || projectID.isEmpty, command["kind"] != "convert_idea" || !projectID.isEmpty,
-                  ticketReview?.count == 32, draftVersion == nil, schedulePaused == nil,
+                  !saving || projectID.isEmpty, request.creationCommand == nil || !projectID.isEmpty,
+                  ticketReview?.count == 32 || (request.creationCommand == nil && planSource.validPlanSource),
+                  draftVersion == nil, schedulePaused == nil,
                   runtimeReview == nil, paneGeneration == nil else { throw DesktopError.storage }
+            if let thread = planThread {
+                let owner = saving ? (command["ideas"].items.first?["project_id"].text ?? "") : projectID
+                guard thread["project_id"].text == owner,
+                      !saving || command["ideas"].items.count == 1 else { throw DesktopError.storage }
+            }
         }
         if let request, request.startAction != nil {
             guard !projectID.isEmpty, request.body?["task_id"].text == taskID, formID == nil,
@@ -2709,6 +2878,7 @@ struct SavedMutation: Codable, Equatable {
 
     var recovery: DesktopRecovery {
         guard let request else { return .inspect }
+        if request.decidesPlan && !hasDecisionPin { return .inspect }
         // Earlier separate drafts did not pin a branch. Resending could pick today's default.
         if let command = request.ticketCommand, command["kind"] == "create_task",
            command["selection"]["workspace_mode"] != "main_checkout", command.fields["starting_branch"] == nil {
@@ -2723,7 +2893,8 @@ struct SavedMutation: Codable, Equatable {
     }
 
     init(identity: DesktopIdentity, revision: String, projectID: String, taskID: String,
-         request: DesktopRequest, title: String, detail: String, snapshot: J = .null, paneGeneration: String? = nil) throws {
+         request: DesktopRequest, title: String, detail: String, snapshot: J = .null, paneGeneration: String? = nil,
+         reviewedStatus: J? = nil) throws {
         guard !request.isCompatibilityChange else { throw DesktopError.unsupported }
         try request.validateMutation()
         let payload = try request.encoded(for: identity)
@@ -2774,6 +2945,11 @@ struct SavedMutation: Codable, Equatable {
         } else { reviewerReplacement = nil }
         runtimeReview = request.preparesProjectRuntime ? try RuntimeReview(command: command, snapshot: snapshot) : nil
         var review = request.ticketReview(in: snapshot, projectID: projectID, taskID: taskID)
+        if request.decidesPlan {
+            // The wire command contains only the head. Pin the displayed content and ordered selection locally.
+            guard let reviewedStatus, let pin = request.decisionPin(reviewedStatus) else { throw DesktopError.stale }
+            review?.append(pin)
+        }
         if request.startAction == .withdraw {
             // The Start row disappears on success. Keep an independent receipt pin after the full review digest.
             guard let pin = DesktopRequest.reviewDigest([command, .string(projectID), snapshot.startRequest(for: taskID)["start_id"]])
@@ -2781,7 +2957,7 @@ struct SavedMutation: Codable, Equatable {
             review?.append(pin)
         }
         ticketReview = review
-        if (request.startAction != nil || request.queuesTask || request.ideaCommand != nil || request.draftIntake ||
+        if (request.startAction != nil || request.queuesTask || request.ideaCommand != nil || request.planCommand != nil || request.draftIntake ||
             request.endsTask || request.redirectsDependency || request.chatCommand || request.approvesWorkspace || request.isDelivery ||
             request.setsCapacity || request.cleansWorkspace || request.resumesReviewCommit || request.setsRepository || request.branchChoice != nil ||
             request.kind == "remove_dependency") && ticketReview == nil {
@@ -2846,13 +3022,16 @@ struct SavedMutation: Codable, Equatable {
     }
 
     fileprivate func ticketRetryBlock(in snapshot: J, replay: Bool = false) -> String? {
-        guard let request, request.ticketCommand != nil || request.ideaCommand != nil || request.draftIntake else { return nil }
+        guard let request, request.ticketCommand != nil || request.ideaCommand != nil || request.planCommand != nil || request.draftIntake else { return nil }
         guard let ticketReview else {
             return "We couldn’t verify the original task settings. Review the task before making a new request."
         }
         // A consumed version or tombstone permits only lookup by the original operation.
-        if replay && (request.ideaOutcomeVisible(in: snapshot) || withdrawnDraft(in: snapshot)) { return nil }
-        let expected = request.startAction == .withdraw ? ticketReview.prefix(32) : ticketReview
+        if replay && planThread == nil && (request.ideaOutcomeVisible(in: snapshot) || withdrawnDraft(in: snapshot)) { return nil }
+        if request.decidesPlan && !hasDecisionPin {
+            return "The saved request lacks the original plan review. Check request status. It cannot be resent."
+        }
+        let expected = request.startAction == .withdraw || hasDecisionPin ? ticketReview.prefix(32) : ticketReview
         guard request.ticketReview(in: snapshot, projectID: projectID, taskID: taskID) == expected else {
             return "Task, project or queue settings changed. Check the task before making a new request."
         }
@@ -3235,13 +3414,13 @@ struct DesktopJournal: Sendable {
         }
     }
 
-    func load(_ key: String, checkForms: Bool = false) async throws -> SavedMutation? {
+    func load(_ key: String, checkForms: Bool = false, finishTransitions: Bool = true) async throws -> SavedMutation? {
         try await access(key) { directory in
             let files = try self.journalFiles(in: directory)
             guard files.retainedGeneration == nil else { throw DesktopError.olderJournal }
             let record = try files.pending.map { try self.decodeRequest($0, key: key) }
             if checkForms, let forms = files.forms { _ = try self.decodeForms(forms, in: directory) }
-            if let record, record.formPhase != nil {
+            if finishTransitions, let record, record.formPhase != nil {
                 // A prior rename may have succeeded just before a failed sync.
                 try self.sync(directory)
                 try self.finishFormTransition(record, in: directory)
@@ -3256,6 +3435,11 @@ struct DesktopJournal: Sendable {
             guard try self.current(directory, key: record.identity.instanceKey) == nil else { throw DesktopError.pending }
             guard record.formID == form?.id, record.formPhase == nil else { throw DesktopError.storage }
             let forms = try self.forms(in: directory)
+            if record.planThread != nil, let command = record.request?.ideaCommand, command["idea_id"].present {
+                guard !forms.records.contains(where: { $0.containsIdea(command["idea_id"].text) }) else {
+                    throw DesktopError.stale
+                }
+            }
             // Inspection-only commands omit their payload. Check their reviewed version under the same lock as the forms.
             let queuesSaved = record.request?.kind == "make_ready" || record.request?.startAction == .start
             if let version = queuesSaved ? record.request?.body?["expected_version"].number : reviewedTaskVersion {
@@ -3763,15 +3947,15 @@ struct DesktopConfirmation: Identifiable {
         }
     }
     var requiresExplicitConfirmation: Bool {
-        if case .remove(let saved) = action, saved.request?.cleansWorkspace == true { return true }
+        if case .remove(let saved) = action, saved.request?.cleansWorkspace == true || saved.planThread != nil { return true }
         if authorizesReviewerReplacement || chatDestructive || forceStop || approvesWorkspace ||
             cleanupPreview != nil || commitPreview != nil || reviewsStartingBranch || reviewsDelivery || authorizesTaskAccess { return true }
         switch action {
-        case .send(let request, _, _, _, _):
-            return request.setsCapacity || request.setsRepository || (request.kind == "make_ready" && request.body?["checkout_authorization"].isNull == true) ||
+        case .send(let request, let saved, _, _, _):
+            return saved.planThread != nil || request.setsCapacity || request.setsRepository || (request.kind == "make_ready" && request.body?["checkout_authorization"].isNull == true) ||
                 request.kind == "set_queue_paused"
         case .recover(let saved):
-            return saved.request?.startAction == .start || saved.request?.queuesTask == true ||
+            return saved.planThread != nil || saved.request?.startAction == .start || saved.request?.queuesTask == true ||
                 saved.request?.kind == "set_queue_paused"
         default: return false
         }
@@ -3791,8 +3975,9 @@ struct DesktopConfirmation: Identifiable {
     var isDestructive: Bool {
         switch action {
         case .discardDraft, .remove: return true
-        case .send(let request, _, _, _, _):
-            return request.cleansWorkspace || request.endsTask || changesDependency || chatDestructive || request.ticketCommand?["kind"] == "delete_draft_task"
+        case .send(let request, let saved, _, _, _):
+            return (saved.planThread != nil && request.ideaCommand?["kind"] == "delete_idea") ||
+                request.cleansWorkspace || request.endsTask || changesDependency || chatDestructive || request.ticketCommand?["kind"] == "delete_draft_task"
                 || ["cmux_discard_unknown", "force_stop_exact_process"].contains(request.kind)
                 || (request.path == "/api/ledger/memory" && request.body?["change"]["action"] == "clear")
                 || request.isDelivery
@@ -3942,6 +4127,8 @@ final class DesktopModel: ObservableObject {
     }
     // Keep acknowledged turns pending across view switches, without retaining the message.
     var chatReplyCursors: [ChatTarget: Int64] = [:]
+    var chatPlanEdits: [String: J] = [:]
+    var planClient: NativeClient? { state.planSupported && !reconnecting && !readOnly ? client : nil }
     @Published var chatTarget: ChatTarget? {
         willSet { if newValue != chatTarget { chatKeyboard?.handBack() } }
     }
@@ -4194,6 +4381,13 @@ final class DesktopModel: ObservableObject {
     }
 
     var resendBlock: String? {
+        if let pending, let thread = pending.planThread {
+            guard planClient != nil, !workspaceIndex.restoreHeld, formsAvailable, terminalOwner.isEmpty,
+                  ChangesWindow.editing == nil, visibleProjectID.isEmpty || visibleProjectID == thread["project_id"].text else {
+                return "Return to the original project and finish open work before resending."
+            }
+            return pending.ticketRetryBlock(in: state)
+        }
         if let pending, pending.request?.ideaCommand != nil {
             if !formsAvailable || !terminalOwner.isEmpty || ChangesWindow.editing != nil {
                 return "Finish open work and check local storage before resending."
@@ -6111,11 +6305,24 @@ final class DesktopModel: ObservableObject {
         if !busy && confirmation == nil { run.block(message.isEmpty ? "Couldn’t save the request." : message) }
     }
 
+    func submitPlan(_ command: J, reviewedStatus: J?, title: String, detail: String, origin: DesktopBinding,
+                    success: @escaping (J) -> Void) {
+        let thread = command["thread"]
+        guard binding == origin, page == .chat, chatBlock() == nil, planClient != nil,
+              projectID.isEmpty || projectID == thread["project_id"].text,
+              chatTarget?.row(in: state).planThread == thread, command.validPlanCommand else {
+            showError(DesktopError.stale.localizedDescription)
+            return
+        }
+        stage("/api/operation", body: ["kind": "workflow", "command": command], confirm: title,
+              detail: detail + "\n" + thread.planReference, reviewedStatus: reviewedStatus, approvedStep: true, onSuccess: success)
+    }
+
     func submitIdea(_ command: J, title: String, detail: String, form: DesktopForm? = nil,
                     success: ((J) -> Void)? = nil) {
         guard page == .board, ticketFilters.taskList == .ideas, terminalOwner.isEmpty, formsAvailable,
               ChangesWindow.editing == nil, !busy, !readOnly, confirmation == nil, pending == nil,
-              editingIdeaID == form?.id, command["kind"].oneOf("save_ideas", "delete_idea", "convert_idea")
+              editingIdeaID == form?.id, command["kind"].oneOf("save_ideas", "delete_idea", "convert_idea", "convert_chat_idea")
         else { showError(DesktopError.stale.localizedDescription); return }
         var input = command
         input["operation_id"] = .string(UUID().uuidString)
@@ -6136,7 +6343,7 @@ final class DesktopModel: ObservableObject {
                        paneGeneration: String? = nil,
                        form: DesktopForm? = nil, validate: ((J) -> Bool)? = nil,
                        chatPreview: J? = nil, workspacePreview: J? = nil, commitPreview: J? = nil, delivery: DeliveryReview? = nil,
-                       cleanupPreview: J? = nil,
+                       cleanupPreview: J? = nil, reviewedStatus: J? = nil,
                        preparationRun: TaskPreparation? = nil, approvedStep: Bool = false, writerControl: WriterControl? = nil,
                        onSuccess: ((J) -> Void)?) {
         guard let identity, !state.isNull, !readOnly, !busy, confirmation == nil else { return }
@@ -6192,17 +6399,22 @@ final class DesktopModel: ObservableObject {
                 guard form == nil, !approvedStep, preparationRun == nil else { throw DesktopError.unsupported }
                 owner = body["project_id"].text
             }
+            if let plan = request.planCommand {
+                guard approvedStep, form == nil, preparationRun == nil, page == .chat, chatBlock() == nil,
+                      chatTarget?.row(in: state).planThread == plan["thread"] else { throw DesktopError.stale }
+                owner = plan["thread"]["project_id"].text
+            }
             if let idea = request.ideaCommand {
                 guard (idea["kind"] == "save_ideas") == (form?.scope.kind == .idea),
                       (idea["kind"] == "delete_idea") != approvedStep else { throw DesktopError.unsupported }
-                owner = state.row("ideas", idea["idea_id"].text)["project_id"].text
+                owner = state.ideaRow(idea["idea_id"].text)["project_id"].text
             }
             var saved = try SavedMutation(identity: identity, revision: binding.revision,
-                                          projectID: owner, taskID: request.ideaCommand == nil && !request.setsStartingBranch && !request.setsRepository && !request.setsCapacity
+                                          projectID: owner, taskID: request.ideaCommand == nil && request.planCommand == nil && !request.setsStartingBranch && !request.setsRepository && !request.setsCapacity
                                             ? (preparationRun?.taskID ?? taskID) : "",
                                           request: request, title: confirm,
                                           detail: recoveryDetail ?? detail, snapshot: state,
-                                          paneGeneration: paneGeneration)
+                                          paneGeneration: paneGeneration, reviewedStatus: reviewedStatus)
             saved.formID = form?.id
             var review = DesktopConfirmation(presentation: presentation, title: confirm, detail: detail, technicalDetail: technicalDetail, binding: binding,
                                              action: .send(request, saved, form, validate, onSuccess), writerControl: writerControl)
@@ -6218,7 +6430,7 @@ final class DesktopModel: ObservableObject {
             review.cleanupPreview = cleanupPreview
             review.delivery = delivery
             preparationRun?.requestID = review.id
-            if approvedStep && (form != nil || request.startAction != nil || request.ideaCommand != nil ||
+            if approvedStep && (form != nil || request.startAction != nil || request.ideaCommand != nil || request.planCommand != nil ||
                                 (preparationRun != nil && preparationRun === preparation)) {
                 performReview(review)
             } else {
@@ -6298,6 +6510,12 @@ final class DesktopModel: ObservableObject {
     }
 
     private func canRefreshAccessReview(_ review: DesktopConfirmation, in snapshot: J) -> Bool {
+        if case .send(let request, let saved, nil, _, _) = review.action, let command = request.planCommand {
+            guard let previous = Int64(binding.revision), let latest = Int64(snapshot["revision"].text),
+                  latest >= previous, binding == review.binding, identity == saved.identity, chatBlock() == nil,
+                  chatTarget?.row(in: snapshot).planThread == command["thread"] else { return false }
+            return saved.ticketRetryBlock(in: snapshot) == nil
+        }
         if case .send(let request, let saved, nil, _, _) = review.action, request.chatCommand {
             guard let previous = Int64(binding.revision), let latest = Int64(snapshot["revision"].text),
                   latest >= previous else { return false }
@@ -6548,6 +6766,15 @@ final class DesktopModel: ObservableObject {
             }
             do {
                 var closeResult: J?
+                var planResult: J?
+                if saved.planThread != nil {
+                    // A restart changes the authenticated reader, never the journaled command or its sender.
+                    guard state.planSupported, saved.identity.instanceKey == client.identity.instanceKey,
+                          try await journal.load(client.identity.instanceKey, checkForms: true, finishTransitions: false) == saved,
+                          binding == origin, pending == saved, self.client?.identity == client.identity, !Task.isCancelled
+                    else { throw DesktopError.stale }
+                    planResult = try await client.planReceipt(saved, inspecting: true)
+                }
                 if checkingClose {
                     guard try await journal.load(client.identity.instanceKey, checkForms: true) == saved,
                           binding == origin, pending == saved, !Task.isCancelled else { throw DesktopError.stale }
@@ -6602,9 +6829,29 @@ final class DesktopModel: ObservableObject {
                         deliveryPreview = try await client.read("/api/delivery/preview", body: target.localDeliveryQuery)
                     } catch DesktopError.refused(_) { deliveryPreview = nil }
                 }
-                guard try await journal.load(client.identity.instanceKey, checkForms: true) == saved,
+                guard try await journal.load(client.identity.instanceKey, checkForms: true,
+                                             finishTransitions: saved.planThread == nil) == saved,
                       binding == origin, pending == saved, !Task.isCancelled else { throw DesktopError.stale }
                 let closeStatus = closeResult.flatMap { saved.request?.chatOutcome($0, before: state, after: snapshot) }
+                if let thread = saved.planThread {
+                    guard snapshot.planSupported, self.client?.identity == client.identity,
+                          saved.identity.instanceKey == client.identity.instanceKey else { throw DesktopError.uncertain }
+                    if let planResult {
+                        guard planResult["project"]["project_version"] == snapshot.row("projects", thread["project_id"].text)["version"],
+                              planResult.planLinksMatch(snapshot) else { throw DesktopError.uncertain }
+                    }
+                    try apply(snapshot, selectInitial: false)
+                    if let planResult {
+                        try await finishPlan(saved, status: planResult, inspection: client.identity)
+                    } else {
+                        if saved.identity == client.identity {
+                            checkedRequest = saved.id
+                            checkedRevision = snapshot["revision"].text
+                        }
+                        message = "No matching receipt yet. " + thread.unconfirmedPlan
+                    }
+                    return
+                }
                 try apply(snapshot, selectInitial: false)
                 if let closeStatus {
                     let refreshed = binding
@@ -6649,6 +6896,12 @@ final class DesktopModel: ObservableObject {
             } catch {
                 guard generation == origin.generation, !Task.isCancelled else { return }
                 if case DesktopError.changed = error { readFailed(.changed) }
+                if let thread = saved.planThread {
+                    guard pending == saved, self.client?.identity == client.identity,
+                          saved.identity.instanceKey == client.identity.instanceKey else { return }
+                    showError("Couldn’t verify this request. Refresh and try again. " + thread.unconfirmedPlan)
+                    return
+                }
                 showError("Couldn’t check this request. Refresh and try again. Nothing was resent.")
             }
         }
@@ -6671,7 +6924,32 @@ final class DesktopModel: ObservableObject {
             }
         case .inspect: return
         }
-        confirmation = DesktopConfirmation(title: title, detail: effect + "\n\n" + pending.title + "\n" + pending.detail,
+        var detail = effect + "\n\n" + pending.title + "\n" + pending.detail
+        if let thread = pending.planThread, let command = pending.request?.body?["command"] {
+            if pending.request?.decidesPlan == true {
+                let action = command["kind"] == "approve_chat_plan" ? "Approve plan" : "Create selected drafts"
+                let version = command["head"]["version"].number ?? 0
+                detail = effect + "\n\n\(action) · Version \(version) · " + command["head"]["digest"].text +
+                    "\nInspect the original selection before resending\n\(thread.planStatusCommand) --version \(version)"
+            } else {
+                detail += "\n" + thread.planReference
+            }
+            detail += "\n\nOriginal operation · \(pending.operationID)"
+            if let source = pending.planSource.fields["head"] {
+                detail += "\nSource v\(source["version"].number ?? 0) · " + source["digest"].text
+            }
+            if command["kind"] == "save_chat_plan" {
+                for group in command["plan"]["items"].items {
+                    detail += "\n\n" + group.draftTitle + (group["selected"].flag ? " · Selected" : " · Skipped")
+                    for id in group["request_ids"].items { detail += "\n" + command["plan"].row("requests", id.text)["text"].text }
+                    detail += "\n" + group["rationale"].text + "\n" + group.planDescription + "\n" + group["finish_line"].text
+                    if group["prerequisite_id"].present {
+                        detail += "\nRequires · " + command["plan"].row("items", group["prerequisite_id"].text).draftTitle
+                    }
+                }
+            }
+        }
+        confirmation = DesktopConfirmation(title: title, detail: detail,
                                             binding: binding, action: .recover(pending))
     }
 
@@ -6872,6 +7150,13 @@ final class DesktopModel: ObservableObject {
                                   self.binding == review.binding, self.chatContextMatches(request) else { throw DesktopError.stale }
                         }
                     }
+                    if let thread = saved.planThread {
+                        try await client.checkPlan(saved, snapshot: current)
+                        guard self.binding == review.binding, self.identity == saved.identity, self.terminalOwner.isEmpty,
+                              self.visibleProjectID.isEmpty || self.visibleProjectID == thread["project_id"].text,
+                              request.planCommand == nil || (self.chatTarget?.row(in: current).planThread == thread &&
+                                self.chatBlock() == nil) else { throw DesktopError.stale }
+                    }
                     if request.endsTask || request.redirectsDependency {
                         guard self.endEditBlock == nil, saved.matchesTaskScope(request, in: current) else { throw DesktopError.stale }
                     }
@@ -7024,7 +7309,8 @@ final class DesktopModel: ObservableObject {
                                                        validate: validate, success: success)
                 case .recover(let saved):
                     guard self.canRecover, saved.identity == client.identity, self.pending == saved, let request = saved.request,
-                          try await self.journal.load(saved.identity.instanceKey, checkForms: true) == saved,
+                          try await self.journal.load(saved.identity.instanceKey, checkForms: true,
+                                                     finishTransitions: saved.planThread == nil) == saved,
                           self.binding == review.binding else { throw DesktopError.stale }
                     try Task.checkCancellation()
                     if saved.recovery == .resend {
@@ -7038,6 +7324,10 @@ final class DesktopModel: ObservableObject {
                             throw DesktopError.stale
                         }
                         try self.validateCancellation(request, in: current)
+                        if saved.planThread != nil {
+                            try await client.checkPlan(saved, snapshot: current)
+                            guard self.binding == review.binding, self.pending == saved, self.canRecover else { throw DesktopError.stale }
+                        }
                         if request.branchChoice != nil && !request.ideaOutcomeVisible(in: current) {
                             try await client.recheckStartingBranch(request, projectID: saved.projectID)
                             guard self.binding == review.binding, self.pending == saved, self.canRecover else { throw DesktopError.stale }
@@ -7067,6 +7357,9 @@ final class DesktopModel: ObservableObject {
                 }
             } catch {
                 guard !Task.isCancelled, self.generation == review.binding.generation else { return }
+                if case .recover(let saved) = review.action, saved.request?.decidesPlan == true {
+                    self.checkedRequest = nil
+                }
                 let problem = error as? DesktopError ?? .unavailable
                 switch problem {
                 case .storage, .olderJournal, .pending: self.storageAvailable = false
@@ -7182,6 +7475,35 @@ final class DesktopModel: ObservableObject {
         if let confirmed { confirmedForm = confirmed }
     }
 
+    private func finishPlan(_ saved: SavedMutation, status: J, inspection: DesktopIdentity? = nil) async throws {
+        let current = binding, result = status["receipt"], detail = result["detail"]
+        let connected = inspection ?? saved.identity
+        guard let thread = saved.planThread, status["thread"] == thread, client?.identity == connected,
+              connected.instanceKey == saved.identity.instanceKey, pending == saved, !Task.isCancelled
+        else { throw DesktopError.uncertain }
+        if let input = saved.request?.ideaCommand?["ideas"].items.first {
+            let idea = state.ideaRow(input.id)
+            if idea["version"].follows(input["expected_version"]), !idea.matchesSavedIdea(input) { throw DesktopError.uncertain }
+        }
+        try await release(saved, resolution: .confirmed)
+        guard current == binding, client?.identity == connected else { return }
+        let version = status["review"]["head"]["version"].number ?? 0
+        let original = detail["original_operation_id"].present ? detail["original_operation_id"].text : saved.operationID
+        var note = "Plan v\(version) · \(saved.title) confirmed · \(original)"
+        if connected == saved.identity, let command = saved.request?.planCommand, command["kind"] == "save_chat_plan" {
+            let key = saved.identity.planKey(command["thread"])
+            if let edits = chatPlanEdits[key], DesktopRequest.samePlan(edits, command["plan"]) { chatPlanEdits[key] = nil }
+        }
+        if result["entity_kind"] == "task" { note += "\nCreated in Backlog · " + result["entity_id"].text }
+        let states = status["items"].items.filter { !$0["link"].isNull }.map { $0["blocked"].flag ? "held" : $0["state"].text }
+        if !states.isEmpty { note += "\nCurrent drafts · " + states.joined(separator: ", ") }
+        if inspection != nil {
+            if original != saved.operationID { note += "\nChecked request · " + saved.operationID }
+            note += "\nInspect this version and its draft links read-only in this workspace\n\(thread.planStatusCommand) --version \(version)"
+        }
+        receipt(note)
+    }
+
     private func deliver(_ request: DesktopRequest, saved: SavedMutation, client: NativeClient,
                          review: DesktopConfirmation, validate: ((J) -> Bool)?, success: ((J) -> Void)?) async throws -> (() -> Void)? {
         defer {
@@ -7220,7 +7542,7 @@ final class DesktopModel: ObservableObject {
             switch error {
             case DesktopError.refused(let terminal), DesktopError.localCheckRefused(_, let terminal), DesktopError.ideaRefused(_, let terminal),
                  DesktopError.startRefused(_, let terminal), DesktopError.chatRefused(_, let terminal):
-                if terminal || recovery == nil {
+                if recovery == nil || (terminal && saved.planThread == nil) {
                     try await release(saved, resolution: .refused)
                     throw error
                 }
@@ -7234,6 +7556,26 @@ final class DesktopModel: ObservableObject {
         guard review.binding == binding, saved.matchesReviewedResult(result, snapshot: state, replay: recovery == .resend),
               recovery != nil || matchesSnapshot(request, result: result),
               validate?(response) != false else { throw DesktopError.uncertain }
+        if saved.planThread != nil {
+            guard let status = try await client.planReceipt(saved), status["receipt"] == result else { throw DesktopError.uncertain }
+            let latest = try await client.read("/api/state")
+            guard binding == review.binding, identity == saved.identity, pending == saved, !Task.isCancelled,
+                  status.planLinksMatch(latest) else { throw DesktopError.uncertain }
+            if recovery == nil, let command = request.ideaCommand, command["kind"] == "convert_chat_idea" {
+                let created = latest.row("tasks", result["entity_id"].text), pin = command["prerequisite"]
+                let dependencies = created["dependencies"].items.map { $0["task_id"] }
+                guard created["version"] == result["version"], created["project_id"].text == saved.projectID,
+                      created.matchesConvertedIdea(state.ideaRow(command["idea_id"].text)),
+                      dependencies == (pin.isNull ? [] : [pin["task_id"]]), latest.confirmsStartingBranch(command, task: created),
+                      latest.workspacePlan(for: created)["edits"].items.isEmpty, latest.startRequest(for: created.id).isNull,
+                      state.row("tasks", created.id).isNull else { throw DesktopError.uncertain }
+            }
+            try apply(latest, selectInitial: false)
+            let refreshed = binding
+            try await finishPlan(saved, status: status)
+            guard recovery == nil, refreshed == binding, identity == saved.identity, !Task.isCancelled, let success else { return nil }
+            return { success(request.planCommand == nil ? response : status) }
+        }
         if request.resumesReviewCommit {
             guard let preview = review.commitPreview, identity == saved.identity else { throw DesktopError.uncertain }
             let latest = try await client.read("/api/state")

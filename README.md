@@ -124,6 +124,10 @@ changes. Review the folder warning first. **Send** can use credits.
 See [Chat and recordings](docs/OPERATIONS.md#chats-and-recordings) for
 availability, limits and how to reconnect.
 
+In a project chat, disconnect the terminal and choose **Plan tasks** to
+group requests you enter. [Review and approve a plan](docs/OPERATIONS.md#plan-tasks-in-a-project-chat),
+then choose **Create selected drafts** to save editable Ideas. Nothing starts.
+
 ## After updating a provider CLI
 
 In **AI tools → Overview**, choose **Check locally** or **Check again** beside the tool. Open **Details** for the installed version. For project checks, open **Project settings → History**. AgentPane checks eligible newer versions on your Mac without using model credits. You can turn off **Test new tool versions on this Mac** under **Compatibility updates**. Keep the previous installation intact while tasks still use it.

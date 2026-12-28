@@ -323,6 +323,9 @@ pub enum ControlRequest {
     WorkflowCommand {
         command: WorkflowCommand,
     },
+    ChatPlanStatus {
+        query: crate::domain::ChatPlanQuery,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -662,6 +665,17 @@ impl ConnectionState {
     fn admit_request(&self, negotiated: &Declaration, request: &ControlRequest) -> Result<()> {
         if !control_request_allowed(negotiated.client_kind, request) {
             bail!("Attachment clients may only use attachment requests")
+        }
+        if (matches!(request, ControlRequest::ChatPlanStatus { .. })
+            || matches!(request, ControlRequest::WorkflowCommand { command } if command.chat_plan_thread().is_some()))
+            && (negotiated.client_kind != ClientKind::HumanCli
+                || self.attachment.is_some()
+                || !negotiated
+                    .required_features
+                    .iter()
+                    .any(|f| f == "control_requests_v1"))
+        {
+            bail!("Chat plans require an unattached human control connection.")
         }
         if matches!(
             request,
@@ -2321,8 +2335,22 @@ fn dispatch(
         ControlRequest::ProviderValidationCancel { batch_id } => {
             ControlResponse::success(app.cancel_provider_validation(&batch_id)?)
         }
+        ControlRequest::ChatPlanStatus { query } => {
+            connection.native_peer(app, Stage::DesktopPreInventory)?;
+            let status = crate::workflow::chat_plans::read(app, &query)?;
+            connection.native_peer(app, Stage::DesktopPostInventory)?;
+            ControlResponse::success(status)
+        }
         ControlRequest::WorkflowCommand { command } => {
-            ControlResponse::success(app.execute_workflow_command(&command)?)
+            let plan = command.chat_plan_thread().is_some();
+            if plan {
+                connection.native_peer(app, Stage::DesktopPreInventory)?;
+            }
+            let outcome = app.execute_workflow_command(&command)?;
+            if plan {
+                connection.native_peer(app, Stage::DesktopPostInventory)?;
+            }
+            ControlResponse::success(outcome)
         }
     }
 }
@@ -2401,7 +2429,8 @@ fn blocking_control_request(request: &ControlRequest) -> bool {
         | ControlRequest::ProviderValidationReconcile { .. }
         | ControlRequest::ProviderValidationInspect { .. }
         | ControlRequest::ProviderValidationCancel { .. }
-        | ControlRequest::WorkflowCommand { .. } => true,
+        | ControlRequest::WorkflowCommand { .. }
+        | ControlRequest::ChatPlanStatus { .. } => true,
     }
 }
 

@@ -1,4 +1,4 @@
-use super::{create_task_draft, project_setup, result, TaskDraft};
+use super::{chat_plans, create_task_draft, project_setup, result, TaskDraft};
 use crate::domain::{
     IdeaDto, IdeaInput, OperationResult, RoleKind, WorkflowCommand, WorkflowFamily,
 };
@@ -8,7 +8,7 @@ use serde_json::json;
 use std::collections::HashSet;
 use uuid::Uuid;
 
-fn identifier(value: &str) -> Result<Uuid> {
+pub(super) fn identifier(value: &str) -> Result<Uuid> {
     let id = Uuid::parse_str(value).context("Expected an idea or operation UUID.")?;
     ensure!(
         value.len() == 36 && !id.is_nil(),
@@ -148,6 +148,9 @@ pub(super) fn save(
             "The same idea appears twice in this list."
         );
         ensure!(idea.expected_version >= 0, "Invalid idea version.");
+        if idea.expected_version > 0 {
+            chat_plans::check_edit(tx, idea)?;
+        }
         validate_draft(tx, idea)?;
         let version = idea
             .expected_version
@@ -250,12 +253,28 @@ pub(super) fn delete(
 pub(super) fn convert(
     tx: &Transaction<'_>,
     bundles: &crate::provider_compatibility::BundleSet,
-    operation: &str,
-    id: &str,
-    version: i64,
-    starting_branch: Option<&str>,
+    command: &WorkflowCommand,
     now: &str,
 ) -> Result<OperationResult> {
+    let (id, version, starting_branch) = match command {
+        WorkflowCommand::ConvertIdea {
+            idea_id,
+            expected_version,
+            starting_branch,
+            ..
+        }
+        | WorkflowCommand::ConvertChatIdea {
+            idea_id,
+            expected_version,
+            starting_branch,
+            ..
+        } => (
+            idea_id.as_str(),
+            *expected_version,
+            starting_branch.as_deref(),
+        ),
+        _ => bail!("Choose an idea to convert."),
+    };
     identifier(id)?;
     let raw: String = tx.query_row(
         "SELECT snapshot_json FROM ideas WHERE id=?1 AND version=?2 AND snapshot_json IS NOT NULL",
@@ -267,6 +286,7 @@ pub(super) fn convert(
         .project_id
         .as_deref()
         .context("Choose a project for this idea.")?;
+    let source = chat_plans::check_conversion(tx, command, id, project_id)?;
     let choice = idea
         .selection
         .as_ref()
@@ -287,7 +307,7 @@ pub(super) fn convert(
     let mut created = create_task_draft(
         tx,
         bundles,
-        operation,
+        command.operation_id(),
         TaskDraft {
             project_id,
             starting_branch,
@@ -299,9 +319,12 @@ pub(super) fn convert(
         },
         now,
     )?;
+    created.detail = json!({"idea_id":id,"idea_version":version});
+    if let Some(source) = source {
+        chat_plans::bind_task(tx, id, source, &mut created, now)?;
+    }
     consume(tx, id, version, Some(&created.entity_id), now)?;
     created.state = "converted".into();
-    created.detail = json!({"idea_id":id,"idea_version":version});
     if let Some(branch) = starting_branch {
         created.detail["starting_branch"] = branch.into();
     }

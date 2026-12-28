@@ -441,6 +441,14 @@ deletion of a recording. Chat text stays out of task context and
 project memory.
 See [Chats and recordings](OPERATIONS.md#chats-and-recordings).
 
+**Plan tasks** uses only text you enter. A saved project plan and its
+decisions survive deletion of the recording and may appear in a backup.
+The local human CLI can read a plan using the project, chat and epoch
+reference. Keep sensitive information out of that text and any JSON
+files you save. Creating linked Ideas copies the title, scope, exclusions
+and finish line. No terminal output, tool access or execution permission
+comes with the plan. [Review the draft before conversion](WORKFLOWS.md#chat-plans-and-linked-ideas).
+
 ## Claude terminal permissions
 
 The original six-role profile uses Claude Code `2.1.289 (Claude

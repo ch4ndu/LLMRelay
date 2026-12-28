@@ -216,6 +216,14 @@ A brief failure to check running processes pauses input and leaves my
 chat open. If I lose the reply to Close, I can check whether AgentPane
 recorded my request. My folder stays reserved until exit is verified.
 
+In a project chat I can group requests I enter, choose prerequisites and
+save a plan for review. Approving one version records my decision.
+**Create selected drafts** puts editable Ideas in the same project. A
+later plan keeps my edits and the original links, even after rejection.
+I can return to the decision from an Idea or task. If a prerequisite is
+missing, I see why conversion is on hold. Only a separate **Create draft**
+action turns an Idea into a Backlog task.
+
 TRIP helps me decide. It should never trap me at a review limit. New tasks
 allow up to five plan reviews and five ordinary code reviews automatically,
 stopping on approval. If reviewers disagree or the allowance runs out, I
@@ -344,6 +352,7 @@ folder, expected result and what you observed. Mark untried cases openly.
 | 5–6. Control | Take and return the keyboard. Disconnect during a request, reopen the app and cancel. | No duplicate submission, guessed permission or second writer. Existing edits remain available. |
 | 5. End | End a task that has a dependent. Choose Start over and reopen the app. | I see both tasks before confirming. I can find the history, the blocked dependent and one new draft. Nothing applies. |
 | 5. Chat | Choose Opus 5.6 Medium. Send twice. Open a second chat with a different selection. Switch the CLI account. Reconnect, pause and resume recording. Cancel a lower limit. Disconnect during Send. | Each conversation keeps its model and effort. An account change alone never stops Chat. No automatic resend. Gaps are visible. Cancel preserves saved output. No task place is used. |
+| 5. Chat plans | Group four requests into three Ideas with one prerequisite. Approve, then create. Lose the reply, reopen and check it. Edit one Idea, reject another and revise the plan. | Approval creates no drafts. Rechecking or retrying returns the same three IDs. Edits and rejection survive. Converting the dependent waits for the prerequisite task. Nothing starts. |
 | 7. Starting branch | Select `release/2` in a project with staged and unstaged edits on `main`. Override it on a draft, then change the project default. Move the draft’s branch before and after reservation. | The draft remembers my choice. The task can use a newer commit with the same approved inputs until reservation. It keeps that commit through rework. My files, branch and index do not change. |
 | 7. Delivery | Inspect two review rounds, retry a round, accept the result and reopen. Review and approve the PR, request changes, review the update and approve merging separately. Interrupt one step. | Each changed round has one local commit. No push precedes my approval. A different revision invalidates the old approval. The app checks the actual PR after an interruption. Dependents wait for the merged change in their own starting commit. Reports and decisions remain readable. |
 | 7. Selected edits | Give one file different staged and working versions. Choose one and change it before starting. Review again, then edit it in the task. | I have to review the changed input. The agent diff starts at my selection. My index stays untouched. Publication needs the exact input on the remote target and my approval. |

@@ -22,6 +22,7 @@ use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
+pub(crate) mod chat_plans;
 pub(crate) mod delegation;
 pub(crate) mod end;
 mod history_reads;
@@ -33,6 +34,7 @@ pub(crate) mod project_setup;
 pub(crate) mod start;
 pub(crate) mod task_access;
 
+pub use chat_plans::{chat_plan_status, ChatPlanStatus};
 pub(crate) use history_reads::{
     comparison_observed_usage, evidence_page, history_cursor, history_read_position,
     usage_workflow_family, HistoryDateRange,
@@ -4019,28 +4021,7 @@ fn execute_human_once(
                 }
                 crate::workspace::cleanup::allow_version_change(&transaction, from_task_id)?;
             }
-            let same_project: bool = transaction.query_row(
-                "SELECT a.project_id=b.project_id AND b.archived_at IS NULL AND b.lifecycle!='cancelled'
-                    AND NOT EXISTS(SELECT 1 FROM task_ends WHERE task_id=b.id)
-                 FROM tasks a JOIN tasks b ON b.id=?2 WHERE a.id=?1",
-                params![task_id, depends_on_task_id], |row| row.get(0),
-            )?;
-            if !same_project {
-                bail!(
-                    "Choose a task in this project that has not been ended, cancelled or archived."
-                )
-            }
-            let cycle: bool = transaction.query_row(
-                "WITH RECURSIVE downstream(id) AS (SELECT task_id FROM task_dependencies WHERE depends_on_task_id=?1
-                 UNION SELECT d.task_id FROM task_dependencies d JOIN downstream x ON d.depends_on_task_id=x.id)
-                 SELECT EXISTS(SELECT 1 FROM downstream WHERE id=?2)",
-                params![task_id, depends_on_task_id], |row| row.get(0),
-            )?;
-            if cycle || task_id == depends_on_task_id {
-                bail!("dependency would create a cycle")
-            }
-            crate::workspace::cleanup::allow_version_change(&transaction, depends_on_task_id)?;
-            transaction.execute("INSERT INTO task_dependencies(task_id,depends_on_task_id,created_at) VALUES(?1,?2,?3)", params![task_id, depends_on_task_id, now])?;
+            insert_dependency(&transaction, task_id, depends_on_task_id, &now)?;
             let mut change = result(
                 operation_id,
                 "task",
@@ -8628,6 +8609,11 @@ fn project_state(
     let (profile_sets, task_recipes, recipe_schedules) = crate::recipes::projection(&connection)?;
     let provider_validation = crate::store::provider_validation_state_in(&connection)?;
     let state = AppStateDto {
+        chat_plan_origins: if chat.is_some() {
+            chat_plans::origins(&connection)?
+        } else {
+            None
+        },
         workspace_plans,
         workspace_cleanup: crate::workspace::cleanup::summaries(&connection)?,
         capacity: crate::scheduler::run_controls::capacity(&connection)?,
@@ -18252,6 +18238,7 @@ fn workflow_admission(command: &crate::domain::WorkflowCommand) -> bool {
         command,
         WorkflowCommand::CreateTask { .. }
             | WorkflowCommand::ConvertIdea { .. }
+            | WorkflowCommand::ConvertChatIdea { .. }
             | WorkflowCommand::AcceptResult { .. }
             | WorkflowCommand::RequestRework { .. }
             | WorkflowCommand::AuthorizeCheck { .. }
@@ -18277,6 +18264,9 @@ fn execute_workflow_once(
     ) {
         ideas::validate_request(command)?;
     }
+    if command.chat_plan_thread().is_some() {
+        chat_plans::validate(command)?;
+    }
     let request_hash = json_hash(command)?;
     if let Some(result) = store.operation_receipt(
         operation_id,
@@ -18297,6 +18287,14 @@ fn execute_workflow_once(
     ) {
         store.require_execution_unheld("Single agent decisions")?;
     }
+    let verified = match command {
+        WorkflowCommand::SaveChatPlan { thread, .. }
+        | WorkflowCommand::ApproveChatPlan { thread, .. }
+        | WorkflowCommand::CreateChatDrafts { thread, .. } => {
+            chat_plans::verified_folders(app, thread)?
+        }
+        _ => Vec::new(),
+    };
     let local_writer = match command {
         WorkflowCommand::ActivateFirstUse {
             project_id,
@@ -18364,6 +18362,7 @@ fn execute_workflow_once(
         return Ok(serde_json::from_value(result)?);
     }
     let now = Utc::now().to_rfc3339();
+    let mut plan_alias = false;
     let result = match command {
         WorkflowCommand::VerifyMainCheckout {
             task_id,
@@ -19071,6 +19070,17 @@ fn execute_workflow_once(
                 serde_json::json!({"parent_attempt_id": attempt_id, "child_attempt_id": child});
             staged
         }
+        WorkflowCommand::SaveChatPlan { .. }
+        | WorkflowCommand::ApproveChatPlan { .. }
+        | WorkflowCommand::CreateChatDrafts { .. } => {
+            match chat_plans::apply(&transaction, command, &verified, &now)? {
+                chat_plans::Decision::Applied(result) => result,
+                chat_plans::Decision::Alias(result) => {
+                    plan_alias = true;
+                    result
+                }
+            }
+        }
         WorkflowCommand::SaveIdeas { ideas, .. } => {
             ideas::save(&transaction, operation_id, ideas, &now)?
         }
@@ -19079,20 +19089,9 @@ fn execute_workflow_once(
             expected_version,
             ..
         } => ideas::delete(&transaction, operation_id, idea_id, *expected_version, &now)?,
-        WorkflowCommand::ConvertIdea {
-            idea_id,
-            expected_version,
-            starting_branch,
-            ..
-        } => ideas::convert(
-            &transaction,
-            &store.compatibility_bundles,
-            operation_id,
-            idea_id,
-            *expected_version,
-            starting_branch.as_deref(),
-            &now,
-        )?,
+        WorkflowCommand::ConvertIdea { .. } | WorkflowCommand::ConvertChatIdea { .. } => {
+            ideas::convert(&transaction, &store.compatibility_bundles, command, &now)?
+        }
         WorkflowCommand::CreateTask {
             starting_branch,
             project_id,
@@ -19144,19 +19143,22 @@ fn execute_workflow_once(
             &now,
         )?,
     };
-    transaction.execute(
-        "INSERT INTO audit_events(id,operation_id,actor_kind,event_code,entity_kind,entity_id,new_version,detail_json,created_at)
-         VALUES(?1,?2,'human','workflow.command.applied',?3,?4,?5,?6,?7)",
-        params![
-            uuid::Uuid::new_v4().to_string(),
-            operation_id,
-            result.entity_kind,
-            result.entity_id,
-            result.version,
-            serde_json::to_string(&result)?,
-            now
-        ],
-    )?;
+    let result_json = serde_json::to_string(&result)?;
+    if !plan_alias {
+        transaction.execute(
+            "INSERT INTO audit_events(id,operation_id,actor_kind,event_code,entity_kind,entity_id,new_version,detail_json,created_at)
+             VALUES(?1,?2,'human','workflow.command.applied',?3,?4,?5,?6,?7)",
+            params![
+                uuid::Uuid::new_v4().to_string(),
+                operation_id,
+                result.entity_kind,
+                result.entity_id,
+                result.version,
+                result_json,
+                now
+            ],
+        )?;
+    }
     transaction.execute(
         "INSERT INTO operation_receipts(operation_id,actor_key,operation_kind,request_hash,result_json,created_at)
          VALUES(?1,'human_control',?2,?3,?4,?5)",
@@ -19164,7 +19166,7 @@ fn execute_workflow_once(
             operation_id,
             WORKFLOW_COMMAND_RECEIPT,
             request_hash,
-            serde_json::to_string(&result)?,
+            result_json,
             now
         ],
     )?;
@@ -21498,6 +21500,40 @@ fn draft_deletion_blocker(connection: &Connection, task_id: &str) -> Result<Opti
     } else {
         None
     })
+}
+
+fn insert_dependency(
+    transaction: &Transaction<'_>,
+    task_id: &str,
+    depends_on_task_id: &str,
+    now: &str,
+) -> Result<()> {
+    let same_project: bool = transaction.query_row(
+        "SELECT a.project_id=b.project_id AND b.archived_at IS NULL AND b.lifecycle!='cancelled'
+            AND NOT EXISTS(SELECT 1 FROM task_ends WHERE task_id=b.id)
+         FROM tasks a JOIN tasks b ON b.id=?2 WHERE a.id=?1",
+        params![task_id, depends_on_task_id],
+        |row| row.get(0),
+    )?;
+    if !same_project {
+        bail!("Choose a task in this project that has not been ended, cancelled or archived.")
+    }
+    let cycle: bool = transaction.query_row(
+        "WITH RECURSIVE downstream(id) AS (SELECT task_id FROM task_dependencies WHERE depends_on_task_id=?1
+         UNION SELECT d.task_id FROM task_dependencies d JOIN downstream x ON d.depends_on_task_id=x.id)
+         SELECT EXISTS(SELECT 1 FROM downstream WHERE id=?2)",
+        params![task_id, depends_on_task_id],
+        |row| row.get(0),
+    )?;
+    if cycle || task_id == depends_on_task_id {
+        bail!("dependency would create a cycle")
+    }
+    crate::workspace::cleanup::allow_version_change(transaction, depends_on_task_id)?;
+    transaction.execute(
+        "INSERT INTO task_dependencies(task_id,depends_on_task_id,created_at) VALUES(?1,?2,?3)",
+        params![task_id, depends_on_task_id, now],
+    )?;
+    Ok(())
 }
 
 fn require_task_editable(transaction: &Transaction<'_>, task_id: &str, version: i64) -> Result<()> {

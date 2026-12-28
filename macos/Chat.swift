@@ -39,7 +39,8 @@ extension DesktopModel {
         chatTarget = target
     }
 
-    func submitChat(_ command: J, title: String, detail: String, preview: J? = nil, success: ((J) -> Void)? = nil) {
+    func submitChat(_ command: J, title: String, detail: String, technicalDetail: String = "",
+                    preview: J? = nil, success: ((J) -> Void)? = nil) {
         var body = command
         body["operation_id"] = .string(UUID().uuidString)
         let request = DesktopRequest(path: "/api/chat/command", body: body)
@@ -47,7 +48,8 @@ extension DesktopModel {
             showError(chatBlock() ?? DesktopError.stale.localizedDescription)
             return
         }
-        submit(request.path, body: body, confirm: title, detail: detail, chatPreview: preview, onSuccess: success)
+        submit(request.path, body: body, confirm: title, detail: detail, technicalDetail: technicalDetail,
+               chatPreview: preview, onSuccess: success)
     }
 
     func changeChat(_ kind: String, row: J) {
@@ -57,7 +59,8 @@ extension DesktopModel {
         var command = target.request(kind)
         command["expected_version"] = row["version"]
         let title: String
-        let effect: String
+        var effect: String
+        var lookup = ""
         switch kind {
         case "close":
             title = row["state"] == "held" ? "Retry close" : "Close chat"
@@ -72,9 +75,16 @@ extension DesktopModel {
             guard row["state"] == "closed", target.row(in: state) == row else { showError(DesktopError.stale.localizedDescription); return }
             title = "Delete recording"
             effect = "Permanently remove \(chatBytes(row["used_bytes"])) of saved output from AgentPane."
+            if row.planThread.validPlanThread {
+                lookup = row.planThread.planStatusCommand
+                effect += "\n\nSaved plans and decisions remain. Without a linked Idea or task, this removes the last link to them in the app." +
+                    "\nBefore deleting, open Technical details and choose Copy technical details. Keep the read-only command for this workspace." +
+                    " It shows the latest plan. Add --version N for version N. For a custom workspace, insert --data-dir PATH after workflow."
+            }
         default: return
         }
-        submitChat(command, title: title, detail: [row["title"].text, row["folder"].text, effect, "Chat · " + row.id].joined(separator: "\n\n"))
+        submitChat(command, title: title, detail: [row["title"].text, row["folder"].text, effect, "Chat · " + row.id].joined(separator: "\n\n"),
+                   technicalDetail: lookup)
     }
 }
 
@@ -317,6 +327,11 @@ private struct ChatDetail: View {
                 }
                 Text(verbatim: chatMode(row.chatProfile) + " · " + row["folder"].text)
                     .font(studio.secondary).textSelection(.enabled)
+                if model.state.planSupported, row.planThread.validPlanThread, row["state"].oneOf("open", "closed"),
+                   !row["folder_unverified"].flag, let project = model.state.chatProject(row["project_id"].text),
+                   project["repository_path"] == row["folder"] {
+                    ChatPlanButton(model: model, thread: row.planThread)
+                }
                 if row["folder_unverified"].flag {
                     ChatWarning("Task starts are waiting. Reconnect the original folder and recheck it, or close this chat. A replacement folder with the same name cannot take its place.")
                     Button("Recheck folder") { model.recheckFolder(row) }

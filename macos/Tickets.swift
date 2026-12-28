@@ -2582,6 +2582,10 @@ private struct TicketDetail: View {
         VStack(alignment: .leading, spacing: studio.gap) {
             Text(verbatim: task["title"].text).font(studio.title).textSelection(.enabled)
                 .lineLimit(3).help(Text(verbatim: task["title"].text))
+            let origin = model.state.planOrigin(task: task.id)
+            if !origin.isNull {
+                ChatPlanButton(model: model, thread: origin["source"]["thread"], link: origin)
+            }
             HStack {
                 StudioBadge(status + (task.single ? " · Single agent" : " · TRIP team"))
                 Spacer()

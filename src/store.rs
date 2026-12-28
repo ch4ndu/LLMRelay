@@ -18092,7 +18092,9 @@ pub(crate) fn require_schema_version(version: i64, application: i64) -> Result<(
 pub(crate) fn require_current_schema(connection: &Connection) -> Result<()> {
     let version = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
     let application = connection.query_row("PRAGMA application_id", [], |row| row.get(0))?;
-    require_schema_version(version, application)
+    require_schema_version(version, application)?;
+    chat_plan_extension(connection)?;
+    Ok(())
 }
 
 pub(crate) fn browser_launch_receipt_in(
@@ -18186,7 +18188,40 @@ pub(crate) fn reserve_browser_launch_receipt_in(
     Ok(BrowserLaunchReservation::Reserved)
 }
 
+const CHAT_PLAN_SCHEMA: &str = include_str!("workflow/chat_plans.sql");
+
+pub(crate) fn chat_plan_extension(db: &Connection) -> Result<bool> {
+    let mut query = db.prepare(
+        "SELECT sql FROM sqlite_schema WHERE lower(name) GLOB 'chat_plan_*'
+         OR (lower(tbl_name) GLOB 'chat_plan_*' AND sql IS NOT NULL)",
+    )?;
+    let mut rows = query.query([])?;
+    // SQLite retains the CREATE text without the final semicolon. Separate
+    // definitions by blank lines so trigger bodies can contain semicolons.
+    let mut expected: std::collections::HashSet<_> = CHAT_PLAN_SCHEMA
+        .trim()
+        .split("\n\n")
+        .map(|sql| sql.trim_end_matches(';'))
+        .collect();
+    let mut present = false;
+    while let Some(row) = rows.next()? {
+        present = true;
+        anyhow::ensure!(
+            expected.remove(row.get::<_, String>(0)?.as_str()),
+            "The saved Chat plan schema is incompatible."
+        );
+    }
+    anyhow::ensure!(
+        !present || expected.is_empty(),
+        "The saved Chat plan schema is incomplete."
+    );
+    Ok(present)
+}
+
 fn install_current_extensions(tx: &Transaction<'_>) -> Result<()> {
+    if !chat_plan_extension(tx)? {
+        tx.execute_batch(CHAT_PLAN_SCHEMA)?;
+    }
     tx.execute_batch(include_str!("workflow/progression.sql"))?;
     tx.execute_batch(task_reports::SCHEMA)?;
     tx.execute_batch(include_str!("scheduler/run_controls.sql"))?;
