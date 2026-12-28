@@ -305,15 +305,17 @@ private fun ProjectChoice(projects: List<Project>, available: Boolean, busy: Boo
 @Composable
 private fun CompanionContent(state: MobileState) {
     val binding = state.binding
-    val pending = state.requests.firstOrNull { it.belongsTo(state.stored.pairing) && it.unresolved }
+    val session = remember(state, binding) { binding?.let { CompanionState(state, it) } }
+    val chatNotice = session?.chatRecoveryNotice
+    val pending = state.pendingCompanionReminder()
     if (pending != null) {
         TextButton(onClick = { state.show(Screen.MAC) }, enabled = !state.busy) {
             Text(if (pending.state == Outcome.PENDING) "Pending · Check request status" else "Outcome unknown · Check request status")
         }
     }
     state.error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
-    if (pending == null) state.notice?.let { Caption(it) }
-    if (binding == null) {
+    if (chatNotice == null) state.companionNotice(pending)?.let { Caption(it) }
+    if (binding == null || session == null) {
         Caption(if (state.busy) "Checking access…" else "Reconnect or go back and select a shared project again.")
         return
     }
@@ -333,7 +335,7 @@ private fun CompanionContent(state: MobileState) {
         modifier = Modifier.padding(bottom = 8.dp),
     )
     key(binding) {
-        val session = remember(binding) { CompanionState(state, binding) }
+        chatNotice?.let { Caption(it) }
         Box(Modifier.fillMaxSize()) {
             when (binding.route.destination) {
                 Destination.INBOX -> CurrentInbox(session)

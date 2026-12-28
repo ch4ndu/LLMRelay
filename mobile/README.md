@@ -128,8 +128,10 @@ task-specific actions.
   can prevent sign-in or execution.
   Account changes, provider costs and loss of history are possible.
   If delivery is uncertain, choose **Check request status**. Claude may
-  have received the earlier message. When the Mac verifies that the worker
-  stopped, choose **I understand. Prepare a new conversation**. Enter a new
+  have received the earlier message. If the Mac cannot confirm the request,
+  reconnect and check again. Once the Mac verifies the worker stopped and
+  the check confirms the original outcome is still unknown, choose
+  **I understand. Prepare a new conversation**. Enter a new
   message, choose **Review new conversation**, then **Start new and send**.
   The old request stays uncertain. Never resend it to test the connection.
   If the Mac cannot verify exit, check Chat there.
@@ -216,10 +218,20 @@ Tailscale. Stop mobile access, keep a LAN interface selected and choose the
 Mac's tunnel address. Enter the phone's tunnel address. Enable access and
 verify both listeners before pairing. Choose Tailscale before requesting
 pairing or on the phone's **Mac** screen. There is no automatic fallback.
-For direct iPhone Wi-Fi, disconnect the IPv4 VPN. If a listener disappears,
+For direct iPhone Wi-Fi, disconnect the IPv4 VPN. If one listener stops,
+you can select the other active route. To restore a stopped listener,
 stop and enable access again and repeat pairing.
 
 ## Disconnect or recover
+
+If a reply goes missing, open **Mac** on the phone and choose **Check
+request status** for the original request. This checks the saved ID without
+sending the action again. If the Mac confirms a change but the task list
+cannot refresh, reconnect and refresh before acting on the task.
+
+If the Mac reports that access is busy just after **Stop mobile access**,
+wait for the listener to finish closing and choose **Refresh**. Check the
+current settings before enabling access again.
 
 If **Mobile access** says **BLOCKED**, choose **Refresh**. Check Local
 Network permission, the selected interface and address, port and shared
@@ -253,13 +265,17 @@ Start with monitoring and confirm actions are absent. Then test each
 grant separately and verify the result on the Mac.
 
 1. Send guidance, switch Managers and race a one-time decision from the
-   Mac. Check pending outcomes across loss of Wi-Fi and a service restart.
+   Mac. Interrupt Wi-Fi after sending. Reconnect and check the original ID.
+   Verify one action on the Mac and current task details on the phone.
+   Restart the service with a request unresolved. Verify that the phone
+   directs you to the Mac for the original outcome after pairing again.
 2. Mark activity reviewed, generate a new wait and check quiet hours,
    denied alerts, widget expiry and opening the correct project after unlock.
 3. Inspect a long diff on a narrow and wide display, comment on a line
    and check that replacing the result invalidates the old confirmation.
 4. With provider spending authorized, try a new conversation, continue
-   and interrupt it. Verify no task received the conversation.
+   and interrupt it. A failed status check must leave the reminder in place
+   and prevent preparing a new message. Verify no task received the conversation.
 5. Save an offline idea, reconnect and draft a task. Advance its starting
    branch before confirmation and check that a fresh review is required.
    Start and pause an eligible task. Confirm a schedule creates only a draft.
@@ -268,6 +284,9 @@ grant separately and verify the result on the Mac.
    separately. Check that a large change requires the Mac and that an
    unapproved pull request or changed head blocks merge.
 7. Switch to Tailscale while a receipt is pending. Verify that a wrong
-   peer fails, the request never repeats and revocation ends both routes.
+   peer fails and the request never repeats. Lose the LAN listener and check
+   the tunnel still works. Lose the final listener and check that the old
+   grant stops working. Pair again and verify revocation ends phone access
+   on both routes.
 
 See [mobile qualification](../docs/MOBILE_ARCHITECTURE.md#qualification) for the rollout order and trust checks.

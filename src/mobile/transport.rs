@@ -326,9 +326,10 @@ impl Peer {
 }
 
 pub(super) struct Listener {
-    links: Vec<Link>,
+    pub(super) links: Arc<[Link]>,
     stop: oneshot::Sender<()>,
-    task: JoinHandle<()>,
+    task: JoinHandle<anyhow::Result<()>>,
+    runtime: tokio::runtime::Handle,
 }
 
 impl Listener {
@@ -342,8 +343,30 @@ impl Listener {
 
     pub(super) fn stop(self) -> anyhow::Result<()> {
         let _ = self.stop.send(());
-        tokio::runtime::Handle::try_current()?.block_on(self.task)?;
-        Ok(())
+        self.runtime.block_on(self.task)?
+    }
+
+    #[cfg(test)]
+    pub(super) fn held_listener(
+        links: Arc<[Link]>,
+    ) -> (Self, oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (stop, stopped) = oneshot::channel();
+        let (draining, observed) = oneshot::channel();
+        let (release, resume) = oneshot::channel();
+        let runtime = tokio::runtime::Handle::current();
+        let task = runtime.spawn(async move {
+            stopped.await?;
+            let _ = draining.send(());
+            resume.await?;
+            Err(Failure::Blocked.into())
+        });
+        let listener = Self {
+            links,
+            stop,
+            task,
+            runtime,
+        };
+        (listener, observed, release)
     }
 }
 
@@ -356,7 +379,7 @@ pub(super) fn listen(app: &Application, config: &mut Config) -> anyhow::Result<(
             .iter()
             .any(|entry| entry.link.address() == route.address)
     });
-    let links = listeners
+    let links: Arc<[Link]> = listeners
         .iter()
         .map(|ingress| ingress.link.clone())
         .collect();
@@ -388,11 +411,20 @@ pub(super) fn listen(app: &Application, config: &mut Config) -> anyhow::Result<(
     let task = runtime.spawn(serve(
         app.clone(),
         listeners,
+        links.clone(),
         TlsAcceptor::from(Arc::new(tls)),
         expires,
         stopped,
     ));
-    Ok((Listener { links, stop, task }, fingerprint))
+    Ok((
+        Listener {
+            links,
+            stop,
+            task,
+            runtime,
+        },
+        fingerprint,
+    ))
 }
 
 const CONNECTIONS: usize = 8;
@@ -401,10 +433,11 @@ const WORKERS: u32 = 3;
 async fn serve(
     app: Application,
     mut listeners: Vec<Ingress>,
+    links: Arc<[Link]>,
     tls: TlsAcceptor,
     expires: chrono::NaiveDate,
     mut stopped: oneshot::Receiver<()>,
-) {
+) -> anyhow::Result<()> {
     let mut tasks = JoinSet::new();
     let workers = Arc::new(Semaphore::new(WORKERS as usize));
     let mut tick = tokio::time::interval(Duration::from_secs(2));
@@ -462,13 +495,18 @@ async fn serve(
         }
     };
     drop(listeners);
-    if failed {
+    let retired = if failed {
         let runtime = app.mobile.clone();
-        let _ = tokio::task::spawn_blocking(move || runtime.failed()).await;
-    }
+        tokio::task::spawn_blocking(move || runtime.failed(&links))
+            .await
+            .unwrap_or_else(|error| Err(error.into()))
+    } else {
+        Ok(())
+    };
     tasks.shutdown().await;
     // Timed out HTTP requests may still own a blocking SQLite job.
     let _drained = workers.acquire_many(WORKERS).await;
+    retired
 }
 
 async fn http(

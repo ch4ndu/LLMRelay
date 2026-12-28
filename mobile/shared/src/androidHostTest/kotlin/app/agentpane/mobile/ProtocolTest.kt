@@ -1,5 +1,7 @@
 package app.agentpane.mobile
 
+import io.ktor.client.HttpClient
+import io.ktor.client.engine.okhttp.OkHttp
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -12,8 +14,13 @@ import kotlin.time.TestTimeSource
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -22,6 +29,11 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.decodeFromJsonElement
 import kotlinx.serialization.json.encodeToJsonElement
 import kotlinx.serialization.json.jsonObject
+import okhttp3.Interceptor
+import okhttp3.Protocol
+import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
+import okio.Buffer
 
 class ProtocolTest {
     @Test
@@ -159,7 +171,20 @@ class ProtocolTest {
         }
         assertEquals(1, sent)
         assertFalse(state.canSendChat(key.operation))
+        fun visibleNotice(): String? {
+            val pending = owner.pendingCompanionReminder()
+            return owner.companionNotice(pending)
+        }
+        val failure = "The Mac did not confirm this request. Choose Check request status again."
+        owner.recordCompanion(fresh, null)
+        assertEquals(listOf(old, fresh), saved.requests)
+        assertTrue(owner.checkFailed(fresh.key))
+        assertEquals(failure, visibleNotice())
+        owner.recordCompanion(old, CompanionReceipt(key, Outcome.UNCERTAIN))
+        assertEquals(failure, visibleNotice())
         owner.recordCompanion(fresh, CompanionReceipt(fresh.key, Outcome.APPLIED))
+        assertFalse(owner.checkFailed(fresh.key))
+        assertNull(visibleNotice())
         assertFalse(state.canWrite)
         owner.recordCompanion(old, CompanionReceipt(key, Outcome.UNCERTAIN, chatAcknowledged = true))
         assertTrue(state.canWrite)
@@ -429,6 +454,251 @@ class ProtocolTest {
         } finally {
             observer.cancel()
             observer.join()
+        }
+    }
+
+    @Test
+    fun failedChatCheckCannotPrepareANewConversationUntilTheMacConfirmsUncertainty() {
+        val example = requestJson.decodeFromJsonElement<Request<CompanionInput>>(examples.getValue("companionStatus"))
+        val key = checkNotNull(example.input.key)
+        val draft = key.copy(operation = "9afd046d-e186-4968-b6fc-cd244e5743fe", feature = CompanionFeature.DRAFT)
+        val otherChat = "bb34e32d-a710-4d51-8114-643ebc5806a3"
+        val page = Page(listOf("monitor", "chat", "draft"), listOf(Project(key.project, "Shared")), 0, 0, 0, emptyList())
+        val profile = replyJson.decodeFromJsonElement<ConversationProfile>(examples.getValue("chatProfile"))
+        val read = CompanionInput(Mode.READ, key.project, key.target,
+            companionBody<ConversationRequest>(key.feature, ConversationRequest.Read))
+        fun chatReply(
+            availability: ConversationAvailability,
+            operation: String = key.operation,
+        ): Triple<String, JsonElement, JsonElement> {
+            val history = ConversationData(availability, "b5ae9b17-6a40-4db7-ad58-b617cd39a64e",
+                1, emptyList(), true, profile, operation)
+            val projection = Projection(key.project, key.target, key.feature, 1, 1, history)
+            return Triple("companion", requestJson.encodeToJsonElement(read), requestJson.encodeToJsonElement(projection))
+        }
+        val chat = chatReply(ConversationAvailability.RECOVERABLE)
+        val queue = queueReply(page)
+        val replies = listOf(
+            queue, chat, queue,
+            queue, statusReply(key, null), queue,
+            queue, chat, queue,
+            queue, statusReply(key, Outcome.UNCERTAIN), queue,
+            queue, chat, queue,
+            queue, chatReply(ConversationAvailability.BUSY), queue,
+            queue, chat, queue,
+            queue, statusReply(key, null), queue,
+            queue, statusReply(draft, Outcome.PENDING),
+            queue, chatReply(ConversationAvailability.RECOVERABLE, otherChat), queue,
+            queue, chat, queue,
+            queue, statusReply(key, null), queue,
+            queue, statusReply(key, Outcome.APPLIED), queue,
+        )
+        withPendingRequest(key, page, replies) { owner, awaitClient ->
+            fun openChat(): CompanionState {
+                owner.chooseProject(Destination.CONVERSATION)
+                return CompanionState(owner, checkNotNull(owner.binding))
+            }
+            val original = openChat()
+            val editor = conversationEditor(original)
+            editor.reconcile()
+            val pending = awaitClient()
+            assertEquals(key.operation, editor.view.history?.recovery)
+            editor.accept(editor.view, ConversationIntent.Check)
+            awaitClient()
+            assertNull(editor.view.checked)
+            assertEquals(pending, editor.access().requests.single())
+            val failure = "The Mac did not confirm this request. Choose Check request status again."
+            assertEquals(failure, owner.companionNotice(pending))
+            assertNull(original.chatRecoveryNotice)
+            assertNull(owner.companionNotice(pending.copy(key = key.copy(project = ProjectId("other")))))
+            editor.accept(editor.view, ConversationIntent.Prepare)
+            assertNull(editor.view.acknowledged)
+
+            editor.accept(editor.view, ConversationIntent.Refresh)
+            assertEquals(pending, awaitClient())
+            assertEquals(failure, owner.companionNotice(pending))
+            editor.accept(editor.view, ConversationIntent.Check)
+            assertEquals(pending.copy(state = Outcome.UNCERTAIN), awaitClient())
+            assertNull(owner.companionNotice(editor.access().requests.single()))
+            editor.reconcile()
+            awaitClient()
+            assertEquals(key.operation, editor.view.checked)
+            assertTrue(editor.writable)
+            assertNull(editor.view.acknowledged)
+            editor.accept(editor.view, ConversationIntent.Prepare)
+            assertEquals(key.operation, editor.view.acknowledged)
+            assertTrue(editor.access().requests.single().unresolved)
+
+            editor.accept(editor.view, ConversationIntent.Refresh)
+            awaitClient()
+            assertEquals(key.operation, editor.view.history?.recovery)
+            assertFalse(editor.writable)
+            editor.accept(editor.view, ConversationIntent.Prepare)
+            assertNull(editor.view.acknowledged)
+
+            owner.show(Screen.MAC)
+            val controls = macControls(owner, owner.macBinding()) { true }
+            val resolve = MacConfirmation.Resolve(owner.requests.single())
+            controls.accept(controls.reviewing, MacIntent.Review(resolve))
+            controls.accept(controls.reviewing, MacIntent.Confirm(resolve))
+            assertTrue(owner.requests.isEmpty())
+            owner.show(Screen.QUEUE)
+            owner.dispatchCompanion(pending.copy(key = draft, state = Outcome.UNCERTAIN), { owner.online }, { false }) { null }
+
+            suspend fun checkRemovedChat(session: CompanionState): ConversationEditor {
+                val chatEditor = conversationEditor(session)
+                chatEditor.reconcile()
+                val other = awaitClient()
+                assertEquals(draft, other.key)
+                assertEquals(key.operation, chatEditor.view.history?.recovery)
+                assertNull(session.chatRecoveryNotice)
+                assertNull(owner.companionNotice(other))
+                chatEditor.accept(chatEditor.view, ConversationIntent.Check)
+                assertEquals(other, awaitClient())
+                assertEquals(other, owner.pendingCompanionReminder())
+                assertTrue(owner.checkFailed(key))
+                assertNull(chatEditor.view.checked)
+                chatEditor.accept(chatEditor.view, ConversationIntent.Prepare)
+                assertNull(chatEditor.view.acknowledged)
+                assertEquals(failure, session.chatRecoveryNotice)
+                return chatEditor
+            }
+            val session = openChat()
+            val removed = checkRemovedChat(session)
+            owner.refresh()
+            assertEquals(pending.copy(key = draft), awaitClient())
+            assertEquals(failure, session.chatRecoveryNotice)
+            removed.accept(removed.view, ConversationIntent.Refresh)
+            awaitClient()
+            assertEquals(otherChat, removed.view.history?.recovery)
+            assertTrue(owner.checkFailed(key))
+            assertNull(session.chatRecoveryNotice)
+            owner.closeCompanion()
+            assertFalse(owner.checkFailed(key))
+            val next = openChat()
+            val reopened = checkRemovedChat(next)
+            reopened.accept(reopened.view, ConversationIntent.Check)
+            assertEquals(pending.copy(key = draft), awaitClient())
+            assertFalse(owner.checkFailed(key))
+            assertNull(next.chatRecoveryNotice)
+            assertNull(owner.companionNotice(owner.pendingCompanionReminder()))
+        }
+    }
+
+    @Test
+    fun appliedStatusRefreshesTheBoundTaskAndKeepsTheReceiptIfManualRefreshFails() {
+        val old = Task(ProjectId("project"), TaskId("task"), "Original", "backlog", 1, 0)
+        val updated = old.copy(title = "Revised", updatedAt = 2)
+        val target = CompanionTarget.Task(old.task)
+        val key = CompanionKey("9afd046d-e186-4968-b6fc-cd244e5743fe", old.project, target, CompanionFeature.DRAFT)
+        val page = Page(listOf("monitor", "draft"), listOf(Project(old.project, "Shared")), 1, 0, 0, listOf(old))
+        val selected = TaskInput(old.project, old.task)
+        fun detail(task: Task) = Triple("task", requestJson.encodeToJsonElement(selected),
+            requestJson.encodeToJsonElement(Detail(task, emptyList(), emptyList(), emptyList())))
+        val queue = queueReply(page)
+        val applied = statusReply(key, Outcome.APPLIED)
+        val replies = listOf(
+            queue, detail(old), statusReply(key, Outcome.PENDING),
+            queue, detail(old), applied,
+            queueReply(page.copy(tasks = listOf(updated))), detail(updated),
+        )
+        withPendingRequest(key, page, replies) { owner, awaitClient ->
+            owner.show(Screen.TEAM, selected)
+            val pending = awaitClient()
+            owner.open(CompanionRoute(Destination.DELEGATION, old.project, target))
+            val editor = workEditor(CompanionState(owner, checkNotNull(owner.binding)))
+            assertEquals(old, editor.access().task)
+            owner.refresh()
+            val saved = awaitClient()
+            assertEquals(pending.copy(state = Outcome.APPLIED), saved)
+            assertEquals(updated, owner.snapshot?.page?.tasks?.single())
+            val live = editor.access()
+            assertTrue(live.current && live.online && !live.busy)
+            assertEquals(updated, live.task)
+            assertEquals(saved, live.records.terminalOperation(key))
+        }
+        withPendingRequest(key, page, listOf(applied, queueReply(null))) { owner, awaitClient ->
+            owner.show(Screen.MAC)
+            val controls = macControls(owner, owner.macBinding()) { true }
+            val pending = owner.requests.single()
+            controls.accept(controls.reviewing, MacIntent.CheckRequest(pending))
+            assertEquals(pending.copy(state = Outcome.APPLIED), awaitClient())
+            assertTrue(owner.ready)
+            assertFalse(owner.online)
+            assertFalse(owner.canAct)
+        }
+    }
+
+    private fun queueReply(page: Page?) = Triple("queue", requestJson.encodeToJsonElement(QueueInput(0, 25, false)),
+        page?.let { requestJson.encodeToJsonElement(it) })
+
+    private fun statusReply(key: CompanionKey, outcome: Outcome?) = Triple("companion",
+        requestJson.encodeToJsonElement(CompanionInput(Mode.STATUS, key = key)),
+        outcome?.let { requestJson.encodeToJsonElement(CompanionReceipt(key, it)) })
+
+    private fun withPendingRequest(
+        key: CompanionKey,
+        page: Page,
+        replies: List<Triple<String, JsonElement, JsonElement?>>,
+        exercise: suspend (MobileState, suspend () -> SavedOperation) -> Unit,
+    ) = runBlocking {
+        val item = SavedOperation(Identity("mac", "boot-1"), GrantId("reconnect-phone"), key, Outcome.PENDING)
+        val pair = Pairing(Endpoint("10.0.0.1", 8443, "a".repeat(64)), item.host,
+            Grant(item.grant, Secret("b".repeat(64)), page.features))
+        var disk = PhoneState(pair, requests = listOf(item))
+        val expected = (listOf(queueReply(page), statusReply(key, item.state)) + replies).iterator()
+        val unexpected = CompletableDeferred<Exception>()
+        val interceptor = Interceptor { chain ->
+            val request = chain.request()
+            val data = try {
+                val (path, input, response) = expected.next()
+                check(request.method == "POST" && request.url.toString() == "https://10.0.0.1:8443/mobile/v1/$path")
+                val buffer = Buffer()
+                checkNotNull(request.body).writeTo(buffer)
+                check(requestJson.parseToJsonElement(buffer.readUtf8()).jsonObject["input"] == input)
+                response
+            } catch (failure: Exception) {
+                unexpected.complete(failure)
+                throw java.io.IOException("Unexpected mobile request")
+            }
+            val reply = Reply(1, item.host, item.grant, data, errorName = if (data == null) "UNKNOWN" else null)
+            Response.Builder().request(request).protocol(Protocol.HTTP_1_1).code(if (data == null) 500 else 200)
+                .message("Local response").header("Content-Type", "application/json")
+                .body(requestJson.encodeToString(reply).toResponseBody()).build()
+        }
+        val clients = Channel<Job>(1)
+        val platform = object : MobilePlatform() {
+            override val storage = object : SecureStorage {
+                override suspend fun load() = disk
+                override suspend fun save(state: PhoneState) { disk = state }
+            }
+            override val transport = PinnedTransport {
+                HttpClient(OkHttp) { engine { config { addInterceptor(interceptor) } } }
+                    .also { clients.trySend(it.coroutineContext.job).getOrThrow() }
+            }
+        }
+        platform.setForeground(true)
+        val owner = MobileState(platform)
+        val observer = launch { owner.observe() }
+        suspend fun awaitClient(): SavedOperation {
+            clients.receive().join()
+            if (unexpected.isCompleted) throw unexpected.await()
+            assertFalse(owner.busy)
+            assertEquals(disk.requests, owner.requests)
+            return disk.requests.single()
+        }
+        try {
+            // Finish before the foreground owner's first periodic poll.
+            withTimeout(4_000) {
+                assertEquals(item, awaitClient())
+                assertTrue(owner.online)
+                exercise(owner, ::awaitClient)
+                assertFalse(owner.busy)
+                assertTrue(clients.tryReceive().isFailure)
+                assertFalse(expected.hasNext())
+            }
+        } finally {
+            observer.cancelAndJoin()
         }
     }
 

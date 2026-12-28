@@ -38,6 +38,9 @@ private fun TimeMark.recent() = elapsedNow().inWholeSeconds < 10
 
 private data class CompanionResponse(val binding: CompanionBinding, val received: TimeMark)
 
+private const val UNCONFIRMED_REQUEST = "The Mac did not confirm this request. Choose Check request status again."
+private const val REFRESH_FAILED = "Could not refresh the task list. Refresh to check the latest activity."
+
 internal data class Snapshot(
     val selection: Selection,
     val page: Page,
@@ -114,7 +117,7 @@ internal fun <T : Any> Reply<T>.value(): T = data ?: throw Rejected(error ?: Fai
 internal class MobileState(private val platform: MobilePlatform) {
     private var phone by mutableStateOf<PhoneState?>(null)
     private var observedWrite = phoneWrites.value
-    private val storageCurrent get() = observedWrite == phoneWrites.value
+    internal val storageCurrent get() = observedWrite == phoneWrites.value
     private var session: CoroutineScope? = null
     private var sessionWindow: AccessWindow? = null
     private var restoredWindow by mutableStateOf<AccessWindow?>(null)
@@ -132,6 +135,8 @@ internal class MobileState(private val platform: MobilePlatform) {
     private var route by mutableStateOf<CompanionRoute?>(null)
     private var companionIndex = 0
     private var response by mutableStateOf<CompanionResponse?>(null)
+    // After starting a fresh conversation, the earlier reminder can still await acknowledgement.
+    private val failedChecks = mutableStateMapOf<CompanionKey, CompanionBinding>()
     internal val inboxTap get() = platform.inboxTap
     var choosing by mutableStateOf<Destination?>(null)
         private set
@@ -250,6 +255,7 @@ internal class MobileState(private val platform: MobilePlatform) {
         }
         parent = route?.takeUnless { it == next }
         choosing = null
+        failedChecks.clear()
         route = next
         revision++
         notice = null
@@ -258,6 +264,7 @@ internal class MobileState(private val platform: MobilePlatform) {
 
     fun closeCompanion() {
         if (!ready || busy || (route == null && choosing == null)) return
+        failedChecks.clear()
         route = parent
         parent = null
         choosing = null
@@ -342,7 +349,7 @@ internal class MobileState(private val platform: MobilePlatform) {
             // A failed follow-up read says nothing about the operation's recorded outcome.
             invalidate()
             last = null
-            error = "Could not refresh the task list. Refresh to check the latest activity."
+            error = REFRESH_FAILED
         } finally {
             response = null
         }
@@ -411,6 +418,7 @@ internal class MobileState(private val platform: MobilePlatform) {
     internal fun invalidate() {
         pendingRead = null
         response = null
+        failedChecks.clear()
         connected = false
         revision++
     }
@@ -602,7 +610,7 @@ internal class MobileState(private val platform: MobilePlatform) {
             if (pending.isNotEmpty()) {
                 val item = pending[companionIndex % pending.size]
                 companionIndex = (companionIndex + 1) % pending.size
-                recordCompanion(item, CompanionClient(client).status(item.key))
+                recoverCompanion(client, pair, item)
             }
         }
     }
@@ -640,24 +648,119 @@ internal class MobileState(private val platform: MobilePlatform) {
             else "The review expired before this phone sent the request. Check again for a new review."
     }
 
-    internal suspend fun recordCompanion(item: SavedOperation, receipt: CompanionReceipt) {
+    private fun bindingFor(key: CompanionKey) = binding?.takeIf {
+        it.route.project == key.project && it.route.target == key.target && key.feature in it.features
+    }
+
+    private fun chatWithoutReminder(key: CompanionKey) = key.feature == CompanionFeature.CHAT &&
+        requests.none { it.key == key && it.belongsTo(stored.pairing) }
+
+    internal fun noteUnconfirmed(key: CompanionKey) {
+        if (!ready || !storageCurrent) return
+        if (route != null) {
+            failedChecks[key] = bindingFor(key) ?: return
+            // After local removal only the projected Chat can identify the failed request.
+            if (chatWithoutReminder(key)) return
+        }
+        notice = UNCONFIRMED_REQUEST
+    }
+
+    internal fun checkFailed(key: CompanionKey) = failedChecks[key]?.let { it == binding && storageCurrent } == true
+
+    internal fun pendingCompanionReminder(): SavedOperation? {
+        val pair = phone?.pairing ?: return null
+        var first: SavedOperation? = null
+        for (item in requests) {
+            if (!item.belongsTo(pair) || !item.unresolved) continue
+            if (checkFailed(item.key)) return item
+            if (first == null) first = item
+        }
+        return first
+    }
+
+    internal fun chatRecoveryNotice(key: CompanionKey) = UNCONFIRMED_REQUEST.takeIf {
+        checkFailed(key) && chatWithoutReminder(key)
+    }
+
+    internal fun companionNotice(pending: SavedOperation?): String? {
+        if (pending == null) return notice
+        return UNCONFIRMED_REQUEST.takeIf {
+            checkFailed(pending.key) && pending.unresolved && pending.belongsTo(stored.pairing) && pending in requests
+        }
+    }
+
+    internal fun noteConfirmed(item: SavedOperation) {
+        failedChecks.remove(item.key)
+        notice = item.label()
+    }
+
+    internal suspend fun recordCompanion(item: SavedOperation, receipt: CompanionReceipt?): SavedOperation? {
         currentCoroutineContext().ensureActive()
         if (!ready || !storageCurrent || !item.belongsTo(stored.pairing) || !item.unresolved ||
-            item !in requests || receipt.key != item.key) return
+            item !in requests) return null
+        if (receipt == null) {
+            noteUnconfirmed(item.key)
+            return null
+        }
+        if (receipt.key != item.key) return null
         val next = item.copy(state = receipt.state, entity = receipt.entity, chatAcknowledged = receipt.chatAcknowledged == true)
         if (next != item) save(stored.copy(requests = requests.map { if (it == item) next else it }))
-        notice = next.label()
+        if (!ready || !storageCurrent || !next.belongsTo(stored.pairing) || next !in requests) return null
+        noteConfirmed(next)
+        return next
     }
 
     fun check(item: SavedOperation) = runOnce {
-        if (item in requests && item.unresolved && item.belongsTo(stored.pairing)) {
-            withMac { client, _ -> recordCompanion(item, CompanionClient(client).status(item.key)) }
+        if (storageCurrent && item in requests && item.unresolved && item.belongsTo(stored.pairing)) {
+            withMac { client, pair -> recoverCompanion(client, pair, item) }
+        }
+    }
+
+    private suspend fun recoverCompanion(client: MobileClient, pair: Pairing, item: SavedOperation) {
+        val window = platform.window
+        val view = last
+        val ticket = ReadTicket(selected, revision)
+        fun ownsView() = last === view && platform.window == window &&
+            ticket.accepts(selected, revision, ready) && stored.pairing === pair
+
+        val receipt = CompanionClient(client).status(item.key)
+        currentCoroutineContext().ensureActive()
+        if (!ownsView()) return
+        if (receipt?.state != Outcome.APPLIED) {
+            recordCompanion(item, receipt)
+            return
+        }
+
+        // The first Queue read can predate the commit. Stay busy until the replacement arrives.
+        try {
+            if (recordCompanion(item, receipt) != null && ownsView()) {
+                val active = bindingFor(item.key)
+                if (active != null && online) response = CompanionResponse(active, TimeSource.Monotonic.markNow())
+                read(client, pair)
+            }
+        } catch (cancelled: CancellationException) {
+            if (ownsView()) invalidate()
+            throw cancelled
+        } catch (failure: Exception) {
+            if (failure is StorageFailure || (failure is Rejected && failure.failure == Failure.REVOKED)) throw failure
+            currentCoroutineContext().ensureActive()
+            if (!ownsView()) return
+            // UNKNOWN here refers to the read, not the saved outcome.
+            if (failure !is Rejected || failure.failure != Failure.UNKNOWN) throw failure
+        } finally {
+            response = null
+        }
+        // A superseded storage read can return without publishing a snapshot.
+        if (ownsView()) {
+            invalidate()
+            error = REFRESH_FAILED
         }
     }
 
     fun reconciledOnMac(item: SavedOperation) = runOnce {
         if (item in requests && item.state == Outcome.UNCERTAIN && item.belongsTo(stored.pairing)) {
             save(stored.copy(requests = requests - item))
+            failedChecks.remove(item.key)
             notice = "Removed the local reminder. No request was sent."
         }
     }
@@ -714,6 +817,7 @@ internal class MobileState(private val platform: MobilePlatform) {
         readWindow = pendingWindow
         last = result
         connected = true
+        if (failedChecks.values.any { it != binding }) failedChecks.clear()
         now = nowMillis()
     }
 

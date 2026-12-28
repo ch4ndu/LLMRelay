@@ -26,16 +26,7 @@ fn peer_must_be_a_distinct_host_on_the_selected_link() {
 
 #[test]
 fn loss_of_lan_does_not_restore_a_removed_listener_or_drop_a_valid_tunnel() {
-    let lan = Link {
-        interface: Interface {
-            interface: "en0".into(),
-            address: Ipv4Addr::new(192, 168, 1, 10),
-            mask: 0xffffff00,
-            index: 1,
-        },
-        phone: None,
-        active: Arc::new(AtomicBool::new(true)),
-    };
+    let lan = Link::fixture();
     let tunnel = Link {
         interface: Interface {
             interface: "utun1".into(),
@@ -54,6 +45,9 @@ fn loss_of_lan_does_not_restore_a_removed_listener_or_drop_a_valid_tunnel() {
     let permitted = |link: &Link, inventory: &Inventory| {
         link.active() && link.permits(inventory, None, |_| Ok(tunnel.address().into()))
     };
+    let mut device = crate::mobile::tests::scope();
+    device.links = Arc::new([lan.clone(), tunnel.clone()]);
+    let retained = device.clone();
     assert!(permitted(&lan, &links) && permitted(&tunnel, &links));
     links.lan.clear();
     assert!(!permitted(&lan, &links));
@@ -63,8 +57,17 @@ fn loss_of_lan_does_not_restore_a_removed_listener_or_drop_a_valid_tunnel() {
     links.lan.push(lan.interface.clone());
     assert!(!permitted(&lan, &links));
     assert!(permitted(&tunnel, &links));
+    drop(retained.authorize().unwrap());
+
     tunnel.active.store(false, Ordering::Release);
     assert!(!permitted(&tunnel, &links));
+    // The last ingress has dropped, but the failure callback has yet to retire the grant.
+    let error = retained.authorize().unwrap_err();
+    assert_eq!(error.downcast_ref::<Failure>(), Some(&Failure::Blocked));
+
+    *device.active.write().unwrap() = false;
+    let error = retained.authorize().unwrap_err();
+    assert_eq!(error.downcast_ref::<Failure>(), Some(&Failure::Revoked));
 }
 
 #[test]

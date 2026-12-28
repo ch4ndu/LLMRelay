@@ -73,6 +73,10 @@ internal class InboxFacts {
 }
 
 internal class CompanionState(private val owner: MobileState, val binding: CompanionBinding) {
+    private var chatAvailability: ConversationAvailability? = null
+    private var chatRecovery: String? = null
+    private var displayedRecovery by mutableStateOf<CompanionKey?>(null)
+    val chatRecoveryNotice get() = displayedRecovery?.takeIf { current }?.let(owner::chatRecoveryNotice)
     val inboxFacts = InboxFacts()
     val route get() = binding.route
     var idea: String
@@ -90,28 +94,44 @@ internal class CompanionState(private val owner: MobileState, val binding: Compa
         owner.requests.none { it.host == binding.host && it.grant == binding.grant && it.unresolved }
     val canWrite get() = online && !busy && hasWriteCapacity
 
+    private fun recoverable(operation: String) =
+        chatAvailability == ConversationAvailability.RECOVERABLE && chatRecovery == operation
+
     fun canSendChat(acknowledged: String?): Boolean {
         if (acknowledged == null) return canWrite
-        if (!online || busy || owner.requests.size >= 128 || !allows(CompanionFeature.CHAT) ||
+        if (!online || busy || !owner.storageCurrent || owner.requests.size >= 128 || !allows(CompanionFeature.CHAT) ||
             route.destination != Destination.CONVERSATION || route.target != CompanionTarget.Project) return false
+        if (chatAvailability != null && !recoverable(acknowledged)) return false
         val old = owner.requests.singleOrNull { it.host == binding.host && it.grant == binding.grant && it.unresolved }
         return old != null && old.state == Outcome.UNCERTAIN && old.key.operation == acknowledged &&
-            old.key.feature == CompanionFeature.CHAT && old.key.project == route.project && old.key.target == route.target
+            old.key.feature == CompanionFeature.CHAT && old.key.project == route.project &&
+            old.key.target == route.target && !owner.checkFailed(old.key)
     }
 
     fun checkConversation(operation: String, checked: () -> Unit) {
-        if (!allows(CompanionFeature.CHAT) || route.destination != Destination.CONVERSATION) return
+        if (!allows(CompanionFeature.CHAT) || route.destination != Destination.CONVERSATION || !recoverable(operation)) return
         val key = CompanionKey(operation, route.project, route.target, CompanionFeature.CHAT)
         owner.perform(binding) { client, received ->
             val status = client.status(key)
             currentCoroutineContext().ensureActive()
-            if (!online || status.state != Outcome.UNCERTAIN || status.chatAcknowledged == true) return@perform
-            val saved = operations.singleOrNull { it.key == key }
-            if (saved == null && owner.requests.size < 128) {
-                val item = SavedOperation(binding.host, binding.grant, key)
-                owner.save(owner.stored.copy(requests = owner.requests + item))
-            } else if (saved != null) owner.recordCompanion(saved, status)
-            if (online) {
+            if (!online || !owner.storageCurrent || !recoverable(operation)) return@perform
+            if (status == null) {
+                owner.noteUnconfirmed(key)
+                return@perform
+            }
+            val saved = operations.singleOrNull { it.key == key } ?: run {
+                val restored = SavedOperation(binding.host, binding.grant, key, status.state,
+                    status.entity, status.chatAcknowledged == true)
+                if (!restored.unresolved || restored.state != Outcome.UNCERTAIN || owner.requests.size >= 128) {
+                    owner.noteConfirmed(restored)
+                    return@perform
+                }
+                owner.save(owner.stored.copy(requests = owner.requests + restored))
+                restored
+            }
+            val result = owner.recordCompanion(saved, status) ?: return@perform
+            if (online && owner.storageCurrent && recoverable(operation) && result.unresolved &&
+                result.state == Outcome.UNCERTAIN && result in operations) {
                 received()
                 checked()
             }
@@ -142,12 +162,20 @@ internal class CompanionState(private val owner: MobileState, val binding: Compa
         if (payload is InboxQuery.Check && value is InboxCheck && !inboxFacts.check(payload.task, value)) {
             return@load
         }
+        if (feature == CompanionFeature.CHAT && value is ConversationData) {
+            if (!owner.storageCurrent) return@load
+            chatAvailability = value.availability
+            chatRecovery = value.recovery
+            displayedRecovery = value.recovery?.takeIf { recoverable(it) && value.profile?.supported == true }
+                ?.let { CompanionKey(it, result.project, result.target, feature) }
+        }
         accept(Projection(result.project, result.target, result.feature, result.projectVersion, result.version, value, binding))
         if (payload is InboxQuery.Tasks && value is InboxPage<*>) inboxFacts.page(value)
     }
 
     fun load(body: CompanionBody, accept: (Projection<kotlinx.serialization.json.JsonObject>) -> Unit): Boolean {
         if (!allows(body.feature)) return false
+        if (body.feature == CompanionFeature.CHAT) displayedRecovery = null
         return owner.perform(binding) { client, received ->
             val result = client.read(route.project, route.target, body)
             currentCoroutineContext().ensureActive()
@@ -203,7 +231,8 @@ internal class CompanionState(private val owner: MobileState, val binding: Compa
         expired: () -> Boolean = { false },
         acknowledged: String? = null,
     ): CompanionKey? {
-        if ((acknowledged != null && body.feature != CompanionFeature.CHAT) || !canSendChat(acknowledged) ||
+        if (acknowledged != null && (body.feature != CompanionFeature.CHAT || !recoverable(acknowledged))) return null
+        if (!canSendChat(acknowledged) ||
             review.submitted || review.binding != binding || !allows(body.feature) || review.feature != body.feature ||
             review.project != route.project || review.target != route.target) return null
         val key = CompanionKey(Uuid.random().toString(), route.project, route.target, body.feature)
@@ -227,8 +256,8 @@ internal class CompanionState(private val owner: MobileState, val binding: Compa
                 // Cancellation can follow durable reservation but precede transport.
                 if (item in owner.requests) review.submitted = true
             }
-            if (current && receipt != null) {
-                if (receipt.state == Outcome.APPLIED || receipt.state == Outcome.PENDING) received()
+            if (current) {
+                if (receipt?.state == Outcome.APPLIED || receipt?.state == Outcome.PENDING) received()
                 owner.recordCompanion(item, receipt)
             }
         }

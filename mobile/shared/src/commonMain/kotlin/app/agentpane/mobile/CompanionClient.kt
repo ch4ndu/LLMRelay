@@ -33,10 +33,10 @@ internal class CompanionClient(private val client: MobileClient) {
         return projection
     }
 
-    suspend fun status(key: CompanionKey): CompanionReceipt {
+    suspend fun status(key: CompanionKey): CompanionReceipt? {
         val response = client.companion(CompanionInput(Mode.STATUS, key = key))
         if (response.error in setOf(Failure.UNKNOWN, Failure.REPLACED, Failure.BLOCKED, Failure.EXPIRED)) {
-            return CompanionReceipt(key, Outcome.UNCERTAIN)
+            return null
         }
         return receipt(response.value(), key)
     }

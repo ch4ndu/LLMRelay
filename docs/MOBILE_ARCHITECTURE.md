@@ -21,6 +21,14 @@ claim a credential with its exchange secret. The grant lasts at most for
 the service boot. Revoke to remove the device or disable to stop listening.
 A network interruption alone does not grant a new identity.
 
+LAN and Tailscale share a grant for one listener generation. Once the
+listener marks its last route inactive, even a retained grant cannot
+authorize a new claim. Disable revokes the grant before joining the
+listener outside the control lock. During that wait,
+status shows access off and competing changes return `BUSY`. A confirmed
+stop cancels a pending restart. Shutdown waits for the listener and its
+outstanding work. An old failure callback cannot revoke a new pairing.
+
 Android checks the connected socket and local route. iPhone checks the
 route before the request and again during TLS authentication. The Darwin
 client cannot bind the underlying URLSession socket to that interface.
@@ -93,6 +101,11 @@ read or action to a project, feature and target. The Mac owns permission
 checks and current versions. Compose discards bindings on route or pairing
 changes. Background callbacks request navigation after a fresh Queue read.
 
+Automatic and manual checks use the saved request ID. On an `APPLIED`
+result the phone saves the receipt, then refreshes Queue and the selected
+task before enabling actions. A failed refresh leaves the recorded outcome
+intact and the stale view unavailable for actions.
+
 | Contract | State and limits |
 | --- | --- |
 | [Inbox](../contracts/mobile/v1/inbox.yaml) | Review markers cover up to 150 tasks per Mac instance and project. Renewed grants require explicit comparison. A partial comparison leaves gaps visible. |
@@ -108,6 +121,9 @@ Recovery requires separate in-memory evidence of the worker finishing and
 the child being reaped with its process group gone, or proof of nonlaunch.
 Only explicit acknowledgement and separate confirmation of a new message
 can retire that reservation atomically. Status lookup never sends a turn.
+Preparing a new conversation requires both a current `RECOVERABLE` view
+and a matching, unacknowledged `UNCERTAIN` receipt. A failed check leaves
+the reminder in place.
 
 Watch reuses only an empty follow result and its gap flag at an unchanged
 positive cursor. The writer generation, epoch, sequence, retention revision

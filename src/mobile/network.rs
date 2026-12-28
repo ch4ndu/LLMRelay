@@ -169,6 +169,20 @@ pub(super) struct Link {
 }
 
 impl Link {
+    #[cfg(test)]
+    pub(super) fn fixture() -> Self {
+        Self {
+            interface: Interface {
+                interface: "en0".into(),
+                address: Ipv4Addr::new(192, 168, 1, 10),
+                mask: 0xffffff00,
+                index: 1,
+            },
+            phone: None,
+            active: Arc::new(AtomicBool::new(true)),
+        }
+    }
+
     pub fn address(&self) -> Ipv4Addr {
         self.interface.address
     }

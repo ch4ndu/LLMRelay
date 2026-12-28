@@ -23,6 +23,7 @@ pub(super) fn scope() -> Scope {
             features: vec![Feature::Monitor, Feature::Guidance, Feature::Permission],
         },
         active: Arc::new(RwLock::new(true)),
+        links: Arc::new([super::network::Link::fixture()]),
     }
 }
 
@@ -1147,7 +1148,7 @@ fn structured_phone_answer_needs_the_original_turn_and_explicit_ack() -> Result<
             let expected = if claimed { "UNCERTAIN" } else { "CANCELLED" };
             let next_device = if revoked {
                 if matches!(event, Event::ListenerLost) {
-                    app.mobile.failed();
+                    app.mobile.failed(&device.links)?;
                 } else {
                     app.mobile.revoke_fixture(&device.grant)?;
                 }
@@ -1605,7 +1606,10 @@ fn permission_case(decision: &str, mac_first: bool) -> Result<()> {
         [],
     )?;
     let recorded = json!({"key":reviewed.key,"state":"RECORDED"});
-    assert_eq!(app.apply_mobile(&device, &reviewed, &snapshot)?, recorded);
+    let committed = app.apply_mobile(&device, &reviewed, &snapshot)?;
+    assert_eq!(committed, recorded);
+    let lost = super::transport::finish_response(committed, true, || Err(Failure::Blocked.into()));
+    assert_eq!(failure(lost.unwrap_err()), Failure::Unknown);
     assert_eq!(actions::status(&app, &device, &reviewed.key)?, recorded);
     assert_eq!(app.apply_mobile(&device, &reviewed, &snapshot)?, recorded);
     assert_eq!(
