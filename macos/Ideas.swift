@@ -474,19 +474,21 @@ struct IdeaList: View {
                 ForEach(Array(forms.enumerated()), id: \.element.id) { index, form in
                     let rows = form.fields["rows"].items
                     let name = projectName(rows.first ?? form.fields)
-                    row(.local(form.id), form.ideaTitle, "\(index + 1) · \(localStatus(form)) · \(name)")
+                    let priority = rows.count == 1 ? " · " + rows[0].prioritySummary : ""
+                    row(.local(form.id), form.ideaTitle, "\(index + 1) · \(localStatus(form)) · \(name)" + priority)
                 }
             }
             if !ideas.isEmpty {
                 heading(.saved, ideas.count)
                 ForEach(ideas, id: \.id) { idea in
-                    row(.saved(idea.id), idea["title"].text, projectName(idea))
+                    row(.saved(idea.id), idea["title"].text, projectName(idea) + " · " + idea.prioritySummary)
                 }
             }
             if !tickets.isEmpty {
                 heading(.drafts, tickets.count)
                 ForEach(tickets) { ticket in
-                    row(.draft(ticket.id), ticket.task["title"].text, projectName(ticket.task) + " · " + ticket.teamLabel)
+                    row(.draft(ticket.id), ticket.task["title"].text,
+                        projectName(ticket.task) + " · " + ticket.teamLabel + " · " + ticket.task.prioritySummary)
                 }
             }
             if empty {
@@ -560,7 +562,7 @@ struct IdeaList: View {
     }
 
     private func heading(_ group: Source, _ count: Int) -> some View {
-        Text("\(group.rawValue)  \(count)").font(.headline).foregroundColor(studio.muted)
+        Text("\(group.rawValue)  \(count)").font(studio.body.weight(.semibold)).foregroundColor(studio.muted)
             .padding(.top, studio.gap).accessibilityAddTraits(.isHeader)
     }
 
@@ -610,7 +612,7 @@ struct IdeaList: View {
         }
         let rows = form.fields["rows"].items
         ForEach(rows, id: \.id) { row in
-            if rows.count > 1 { Text(verbatim: row["title"].text).font(.headline) }
+            if rows.count > 1 { Text(verbatim: row["title"].text).font(studio.body.weight(.semibold)) }
             if !row["selected"].flag { Text("Unchecked · Stays on this Mac").foregroundColor(studio.muted) }
             if row["startingBranch"].present && row["selection"]["workspace_mode"] == "isolated_worktree" {
                 Text(verbatim: "Starting branch · " + row["startingBranch"].text)
@@ -652,7 +654,7 @@ struct IdeaList: View {
     }
 
     @ViewBuilder private func request(_ idea: J) -> some View {
-        Text(verbatim: projectName(idea) + " · " + priorityLabel(idea["priority"].number ?? 0) + " priority")
+        Text(verbatim: projectName(idea) + " · " + idea.prioritySummary)
             .foregroundColor(studio.muted)
         if idea["description"].present { Text(verbatim: idea["description"].text).textSelection(.enabled) }
         if !idea["acceptance_criteria"].items.isEmpty {
@@ -672,6 +674,7 @@ struct IdeaList: View {
     @ViewBuilder private func draftDetail(_ ticket: WorkspaceTicket, revision: String) -> some View {
         Text(verbatim: ticket.task["title"].text).font(studio.title).accessibilityAddTraits(.isHeader)
         Text(verbatim: projectName(ticket.task) + " · " + ticket.teamLabel + " · " + ticket.location)
+        Text(verbatim: ticket.task.prioritySummary)
         WorkspacePlanSummary(model: model, task: ticket.task)
         Button("Open task") { model.openBoardTicket(ticket, revision: revision) }.desktopAction(.primary)
         if ticket.task["description"].present { Text(verbatim: ticket.task["description"].text).textSelection(.enabled) }
@@ -774,7 +777,7 @@ struct IdeaEditor: View {
         GeometryReader { bounds in
             let simple = rows.count == 1 && !expanded && selection.isNull && !locked &&
                 first["description"].text.isEmpty && first.ideaCriteria.isEmpty
-            VStack(alignment: .leading, spacing: 10) {
+            VStack(alignment: .leading, spacing: studio.gap) {
                 ScrollView {
                     VStack(alignment: .leading, spacing: studio.gap) {
                         HStack {
@@ -810,7 +813,7 @@ struct IdeaEditor: View {
     private var recoveryText: String {
         if !form.fields["paste"].isNull { return form.fields["paste"].text }
         return rows.map { row in
-            var lines = [row["title"].text, row["description"].text, row.ideaCriteria]
+            var lines = [row["title"].text, row.prioritySummary, row["description"].text, row.ideaCriteria]
             if row["startingBranch"].present { lines.append("Starting branch · " + row["startingBranch"].text) }
             return lines.joined(separator: "\n")
         }
@@ -820,7 +823,7 @@ struct IdeaEditor: View {
     private var paste: some View {
         let lines = form.fields["paste"].text.components(separatedBy: .newlines)
             .map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
-        return VStack(alignment: .leading, spacing: 10) {
+        return VStack(alignment: .leading, spacing: studio.gap) {
             Text("One idea per line. Preview up to 100 at a time.")
             TextEditor(text: Binding(get: { activeForm?.fields["paste"].text ?? "" }, set: { value in
                 guard var fields = activeForm?.fields else { return }
@@ -841,7 +844,7 @@ struct IdeaEditor: View {
     }
 
     private var preview: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: studio.gap) {
             Text("Each selected line becomes an idea. Unchecked lines stay on this Mac.")
             if first["project_id"].present {
                 Button("Move this list to No project") {
@@ -875,12 +878,12 @@ struct IdeaEditor: View {
     private var details: some View {
         let origin = model.binding
         let projects = model.state["projects"].items.filter { !$0["archived"].flag }
-        return VStack(alignment: .leading, spacing: 10) {
+        return VStack(alignment: .leading, spacing: studio.gap) {
             TextField("What should change?", text: text("title")).focused($writing)
-                .textFieldStyle(.plain).font(.title3).padding(.horizontal, studio.gap)
-                .frame(minHeight: studio.compact ? 60 : 78)
-                .background(studio.colors.canvas, in: RoundedRectangle(cornerRadius: 9))
-                .overlay(RoundedRectangle(cornerRadius: 9).stroke(writing ? studio.colors.accent : studio.border))
+                .textFieldStyle(.plain).font(studio.body.weight(.semibold)).padding(.horizontal, studio.gap)
+                .frame(minHeight: studio.row * 2)
+                .background(studio.colors.canvas, in: RoundedRectangle(cornerRadius: studio.radius))
+                .overlay(RoundedRectangle(cornerRadius: studio.radius).stroke(writing ? studio.colors.accent : studio.border))
                 .accessibilityLabel("Idea title or one-line request")
                 .onChange(of: first["title"]) { _ in editedTitle = true }
             if !first["selected"].flag {
@@ -896,7 +899,7 @@ struct IdeaEditor: View {
                 }
             }
             HStack {
-                Text("One line, up to 200 characters").font(.callout).foregroundColor(studio.muted)
+                Text("One line, up to 200 characters").font(studio.secondary).foregroundColor(studio.muted)
                 Spacer()
                 if first["selected"].flag && first["expected_version"] == 0 && first["description"].text.isEmpty &&
                     first.ideaCriteria.isEmpty && selection.isNull && first["priority"] == 0 {
@@ -918,16 +921,16 @@ struct IdeaEditor: View {
                 StartingBranchPicker(model: model, project: owner, choices: $branches,
                                      name: text("startingBranch"), inheritDefault: true)
                 Text("The branch is saved when you create a task. Save for later keeps the idea without a branch.")
-                    .font(.callout).foregroundColor(studio.muted)
+                    .font(studio.secondary).foregroundColor(studio.muted)
             }
-            StudioDisclosure("Description, finish line, priority and task settings", isExpanded: $expanded) {
-                VStack(alignment: .leading, spacing: 10) {
+            StudioDisclosure("Description, finish line and task settings", isExpanded: $expanded) {
+                VStack(alignment: .leading, spacing: studio.gap) {
                     requestFields
                     if !selection.isNull && !owner.isNull { options }
                 }
             }
             if !selection.isNull {
-                VStack(alignment: .leading, spacing: 6) { runSummary }
+                VStack(alignment: .leading, spacing: studio.rowGap) { runSummary }
             }
             if !expanded { requestSummary }
             if !owner.isNull {
@@ -983,17 +986,17 @@ struct IdeaEditor: View {
                  : "Choose an agent or team to queue or start this task.").foregroundColor(studio.muted)
         } else {
             Text("Changing projects or choosing later clears the agent, tests, work location and access choice.")
-                .font(.callout).foregroundColor(studio.muted)
+                .font(studio.secondary).foregroundColor(studio.muted)
         }
+        Text(verbatim: first.prioritySummary).font(studio.body.weight(.semibold))
+        Text("Queue task and Start keep this priority. To change it first, choose Create draft. In the task details, open Task settings → Edit task.")
+            .font(studio.secondary).foregroundColor(studio.muted).fixedSize(horizontal: false, vertical: true)
         if !model.workspaceProjectID.isEmpty && model.workspaceProjectID != first["project_id"].text {
-            Text("After Finish later, find this draft in All projects → Ideas.").font(.callout)
+            Text("After Finish later, find this draft in All projects → Ideas.").font(studio.secondary)
         }
     }
 
     @ViewBuilder private var requestSummary: some View {
-        if let priority = first["priority"].number, priority != 0 {
-            Text(verbatim: "Priority · " + priorityLabel(priority))
-        }
         if !first["description"].text.isEmpty && !(single && first.ideaInput["acceptance_criteria"] == []) {
             Text(verbatim: "Description · " + first["description"].text).textSelection(.enabled)
         }
@@ -1003,22 +1006,16 @@ struct IdeaEditor: View {
     }
 
     @ViewBuilder private var requestFields: some View {
-        Text("Description").font(.headline)
-        TextEditor(text: text("description")).frame(minHeight: 82).border(studio.border).accessibilityLabel("Description")
-        Text("Finish line · Optional, one result per line").font(.headline)
+        Text("Description").font(studio.body.weight(.semibold))
+        TextEditor(text: text("description")).frame(minHeight: studio.bodySize * 6).border(studio.border).accessibilityLabel("Description")
+        Text("Finish line · Optional, one result per line").font(studio.body.weight(.semibold))
         TextEditor(text: Binding(get: { activeRow(0).ideaCriteria }, set: { value in
             update(0) { row in
                 guard !row.ideaCriteria.utf8.elementsEqual(value.utf8) else { return }
                 let lines = value.utf8.elementsEqual(row["description"].text.utf8) ? [value] : value.components(separatedBy: .newlines)
                 row["criteria"] = .array(lines.map(J.string))
             }
-        })).frame(minHeight: 62).border(studio.border).accessibilityLabel("Finish line")
-        Picker("Priority", selection: Binding(get: { first["priority"].number ?? 0 }, set: { value in
-            update(0) { $0["priority"] = .int(value) }
-        })) {
-            ForEach([-1, 0, 1] as [Int64], id: \.self) { Text(priorityLabel($0)).tag($0) }
-            if let value = first["priority"].number, !(-1...1).contains(value) { Text(String(value)).tag(value) }
-        }
+        })).frame(minHeight: studio.bodySize * 5).border(studio.border).accessibilityLabel("Finish line")
     }
 
     @ViewBuilder private var options: some View {
@@ -1048,8 +1045,8 @@ struct IdeaEditor: View {
 
     @ViewBuilder private var runSummary: some View {
         if !expanded || owner.isNull {
-            Text(verbatim: workflow.summary(execution)).font(.callout).fixedSize(horizontal: false, vertical: true)
-            if single && workflow.checks.isEmpty { Text("No project tests selected.").font(.callout) }
+            Text(verbatim: workflow.summary(execution)).font(studio.secondary).fixedSize(horizontal: false, vertical: true)
+            if single && workflow.checks.isEmpty { Text("No project tests selected.").font(studio.secondary) }
             if !single {
                 let preset = selection["trip_team"]["preset"]
                 if preset["name"].present {
@@ -1083,9 +1080,9 @@ struct IdeaEditor: View {
         } else if owner.hasLocalTeamChecks && !single ||
                     (single && execution.localWriter(profile: workflow.profile, configuration: workflow.configuration) != nil) {
             Text("Local checks are on file. Work can pause if the first delivery can’t be confirmed.")
-                .font(.callout).foregroundColor(studio.muted)
+                .font(studio.secondary).foregroundColor(studio.muted)
         }
-        if !single { Text(tripReviewTerms).font(.callout) }
+        if !single { Text(tripReviewTerms).font(studio.secondary) }
     }
 
     private var profiles: [(String, J)] {
@@ -1147,7 +1144,8 @@ struct IdeaEditor: View {
         let baseline = main ? owner["base_revision"].text :
             "Starting branch · " + first["startingBranch"].text + "\nAgentPane checks its local commit at reservation. " + localReviewNotice
         var lines = [owner["display_name"].text, owner["repository_path"].text, baseline,
-                     workflow.summary(execution), fullAccess ? "Full access requires a separate approval." : "Usual prompts"]
+                     workflow.summary(execution), first.prioritySummary,
+                     fullAccess ? "Full access requires a separate approval." : "Usual prompts"]
         if !single {
             for (role, profile) in profiles { lines.append(role.roleTitle + " · " + TicketRole(profile).summary) }
             lines.append(tripReviewTerms)
@@ -1182,17 +1180,17 @@ struct IdeaEditor: View {
                     .desktopAction(.primary).accessibilityHint("Create a draft and request a start for only this task")
             }
         }
-        return VStack(alignment: .leading, spacing: 8) {
+        return VStack(alignment: .leading, spacing: studio.gap) {
             if !emptyTitle, let problem {
                 Text(verbatim: problem).foregroundColor(studio.colors.warning).fixedSize(horizontal: false, vertical: true)
             } else {
-                Text("Saving leaves work unstarted and grants no access.").font(.callout).foregroundColor(studio.muted)
+                Text("Saving leaves work unstarted and grants no access.").font(studio.secondary).foregroundColor(studio.muted)
                 if available && !main {
-                    Text(verbatim: "Starting branch · " + first["startingBranch"].text).font(.callout)
+                    Text(verbatim: "Starting branch · " + first["startingBranch"].text).font(studio.secondary)
                     Text("For optional files and the setup script, choose Create draft. Open Workspace setup before queueing or starting.")
-                        .font(.callout).fixedSize(horizontal: false, vertical: true)
+                        .font(studio.secondary).fixedSize(horizontal: false, vertical: true)
                 }
-                if ready { Text(startEffect).font(.callout).fixedSize(horizontal: false, vertical: true) }
+                if ready { Text(startEffect).font(studio.secondary).fixedSize(horizontal: false, vertical: true) }
             }
             if narrow {
                 saving

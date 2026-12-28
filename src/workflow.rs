@@ -17,7 +17,8 @@ use anyhow::{anyhow, bail, ensure, Context, Result};
 use chrono::Utc;
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use sha2::{Digest, Sha256};
-use std::collections::HashSet;
+use std::cmp::Reverse;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 pub(crate) mod delegation;
@@ -12025,8 +12026,9 @@ impl AttentionSources<'_> {
     /// is its own item, as is the restore hold. A continuation action bound to
     /// an open recovery record or to an unready project's setup folds into
     /// that item; implementation authorization folds into its attempt's
-    /// decision. A task item comes last and is omitted when listed permission
-    /// or recovery items already explain its attention.
+    /// decision. A task item is added last and omitted when listed permission
+    /// or recovery items already explain its attention. Within a category,
+    /// service holds lead and equal priorities keep this source order.
     fn items(&self) -> Vec<AttentionItem> {
         let mut items: Vec<AttentionItem> = self.permission_items().collect();
         items.extend(self.restore_hold_item());
@@ -12048,7 +12050,25 @@ impl AttentionSources<'_> {
         items.extend(task_items);
         let mut seen = HashSet::new();
         items.retain(|item| seen.insert(item.id.clone()));
-        items.sort_by_key(|item| item.category);
+        if items.len() < 2 {
+            return items;
+        }
+        let priorities: HashMap<_, _> = self
+            .tasks
+            .iter()
+            .map(|task| (task.id.as_str(), task.priority))
+            .collect();
+        items.sort_by_key(|item| {
+            let service_hold = matches!(item.id.as_str(), "restore_hold" | "coordinator_deferred");
+            let priority = item
+                .target
+                .as_ref()
+                .and_then(AttentionTarget::task_id)
+                .and_then(|id| priorities.get(id))
+                .copied()
+                .unwrap_or(0);
+            (item.category, !service_hold, Reverse(priority))
+        });
         items
     }
 

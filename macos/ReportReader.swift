@@ -10,7 +10,7 @@ import WebKit
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
-        VStack(spacing: 12) {
+        ReportLayout {
             if report.isCurrent(model, pinned: closeWindow != nil) {
                 DeliveryStatus(model: model, task: model.state.row("tasks", report.sourceKey.scope.taskID),
                                attemptID: report.sourceKey.attemptID)
@@ -23,7 +23,6 @@ import WebKit
                 Button("Close", action: close).desktopAction(.secondary).keyboardShortcut(.cancelAction)
             }
         }
-        .padding(18)
         .frame(minWidth: 760, idealWidth: 940, maxWidth: .infinity,
                minHeight: 440, idealHeight: 640, maxHeight: .infinity)
         .desktopDialog()
@@ -51,6 +50,16 @@ import WebKit
         window.setContentSize(NSSize(width: 940, height: 640))
         window.center()
         window.present()
+    }
+}
+
+// A detached window gets its studio environment inside desktopDialog.
+private struct ReportLayout<Content: View>: View {
+    @Environment(\.studio) private var studio
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        VStack(spacing: studio.gap, content: content).padding(studio.inset)
     }
 }
 
@@ -83,13 +92,13 @@ private final class ReportWindow: NSWindow {
     @State private var details = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: studio.compact ? 5 : 8) {
+        VStack(alignment: .leading, spacing: studio.rowGap) {
             HStack(spacing: studio.gap) {
                 Image(systemName: "doc.richtext").font(.title2).foregroundColor(studio.colors.accent)
                     .frame(width: studio.row, height: studio.row)
-                    .background(studio.colors.soft, in: RoundedRectangle(cornerRadius: 9))
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(verbatim: report.taskTitle).font(.callout).foregroundColor(studio.muted)
+                    .background(studio.colors.soft, in: RoundedRectangle(cornerRadius: studio.radius))
+                VStack(alignment: .leading, spacing: studio.rowGap) {
+                    Text(verbatim: report.taskTitle).font(studio.secondary).foregroundColor(studio.muted)
                         .help(Text(verbatim: report.taskTitle))
                     Text(verbatim: report.title).font(studio.title).help(Text(verbatim: report.title))
                 }.lineLimit(1).truncationMode(.middle)
@@ -102,7 +111,7 @@ private final class ReportWindow: NSWindow {
                 Button("Close", action: close).desktopAction(.secondary).keyboardShortcut(.cancelAction)
             }
             HStack {
-                Text(verbatim: provenance).font(.callout.weight(.semibold)).lineLimit(2)
+                Text(verbatim: provenance).font(studio.secondary.weight(.semibold)).lineLimit(2)
                     .help(Text(verbatim: provenance))
                 Spacer()
                 Button { details.toggle() } label: {
@@ -121,7 +130,7 @@ private final class ReportWindow: NSWindow {
                 Text(verbatim: failure).foregroundColor(studio.colors.warning)
             } else if !source {
                 Text("Choose Original text to copy text or open a web link.")
-                    .font(.callout).foregroundColor(studio.muted)
+                    .font(studio.secondary).foregroundColor(studio.muted)
             }
             Group {
                 if source {
@@ -134,13 +143,13 @@ private final class ReportWindow: NSWindow {
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .clipShape(RoundedRectangle(cornerRadius: 12))
-            .overlay(RoundedRectangle(cornerRadius: 12).stroke(studio.border).allowsHitTesting(false))
+            .clipShape(RoundedRectangle(cornerRadius: studio.radius))
+            .overlay(RoundedRectangle(cornerRadius: studio.radius).stroke(studio.border).allowsHitTesting(false))
             if let message { Text(verbatim: message).foregroundColor(studio.colors.warning) }
             exportBar
             if let export {
                 Text(verbatim: "Saved copy  \(export.url.path)").lineLimit(1).truncationMode(.middle)
-                    .font(.callout.monospaced()).help(Text(verbatim: export.url.path))
+                    .font(studio.code).help(Text(verbatim: export.url.path))
             }
         }.foregroundColor(studio.colors.text)
     }
@@ -157,23 +166,23 @@ private final class ReportWindow: NSWindow {
             Text(verbatim: "Task  \(report.sourceKey.scope.taskID) · Run  \(report.sourceKey.attemptID)")
             Text(verbatim: "Source  \(report.source) · Version  \(report.revision.isEmpty ? "Unpublished" : report.revision)")
             Text(verbatim: "SHA-256  \(report.sha256)")
-        }.font(.callout.monospaced()).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+        }.font(studio.code).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private var searchBar: some View {
-        HStack {
+        HStack(spacing: studio.rowGap) {
             Picker("View", selection: $source) {
                 Text("Preview").tag(false)
                 Text("Original text").tag(true)
-            }.labelsHidden().pickerStyle(.segmented).frame(width: 180).disabled(failure != nil)
+            }.labelsHidden().pickerStyle(.segmented).fixedSize().disabled(failure != nil)
             TextField("Find in report", text: $query).desktopFind(priority: 10)
                 .onSubmit { search.find(query) }
                 .onChange(of: query) { search.find($0) }
-            if search.missing { Text("No matches").font(.callout).foregroundColor(studio.muted) }
+            if search.missing { Text("No matches").font(studio.secondary).foregroundColor(studio.muted) }
             Button("Previous") { search.find(query, backwards: true) }.desktopAction(.navigation).disabled(query.isEmpty)
             Button("Next") { search.find(query) }.desktopAction(.navigation).disabled(query.isEmpty)
             if source { Button("Open selected link…", action: openLink).desktopAction(.navigation) }
-        }.padding(.horizontal, 10).background(studio.colors.paper, in: RoundedRectangle(cornerRadius: 10))
+        }.padding(.horizontal, studio.gap).background(studio.colors.paper, in: RoundedRectangle(cornerRadius: studio.radius))
     }
 
     private var exportBar: some View {
@@ -349,8 +358,6 @@ private struct ReportText: NSViewRepresentable {
         if let view = scroll.documentView as? NSTextView {
             view.isEditable = false
             view.isRichText = false
-            view.font = .monospacedSystemFont(ofSize: 13, weight: .regular)
-            view.textContainerInset = NSSize(width: 14, height: 12)
             view.string = text
             DispatchQueue.main.async { [weak view] in
                 if let view, view.window != nil { search.attach(view) }
@@ -361,6 +368,7 @@ private struct ReportText: NSViewRepresentable {
 
     func updateNSView(_ view: NSScrollView, context: Context) {
         guard let textView = view.documentView as? NSTextView else { return }
+        studio.styleCodeView(textView)
         let paper = NSColor(studio.colors.paper)
         let ink = NSColor(studio.colors.text)
         if textView.backgroundColor != paper { textView.backgroundColor = paper }
@@ -379,7 +387,10 @@ private final class PassivePreview: WKWebView {
     override func performDragOperation(_ sender: NSDraggingInfo) -> Bool { false }
 }
 
+private let previewBodySize: CGFloat = 15
+
 private struct ReportPreview: NSViewRepresentable {
+    @Environment(\.studio) private var studio
     let report: TaskReport
     let search: ReportSearch
     let failed: () -> Void
@@ -425,7 +436,10 @@ private struct ReportPreview: NSViewRepresentable {
         return view
     }
 
-    func updateNSView(_ view: WKWebView, context: Context) {}
+    func updateNSView(_ view: WKWebView, context: Context) {
+        let zoom = studio.bodySize / previewBodySize
+        if view.pageZoom != zoom { view.pageZoom = zoom }
+    }
 
     static func dismantleNSView(_ view: WKWebView, coordinator: Coordinator) {
         view.navigationDelegate = nil
@@ -486,7 +500,7 @@ private func markdownPreview(_ text: String) throws -> String {
     var html = """
     <style>
     :root {color-scheme:light dark}
-    body {font:15px/1.55 system-ui;margin:20px;overflow-wrap:anywhere}
+    body {font:\(previewBodySize)px/1.55 system-ui;margin:20px;overflow-wrap:anywhere}
     table {border-collapse:collapse} th,td {padding:6px 10px;border:1px solid #8888}
     th,code,pre {background:#8882} pre {padding:12px;white-space:pre-wrap}
     li p {margin:0} blockquote {border-left:3px solid #8888;padding-left:12px}

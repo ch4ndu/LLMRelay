@@ -68,7 +68,7 @@ private struct DiagnosticCard<Content: View>: View {
                 Image(systemName: symbol)
                     .foregroundColor(studio.colors.accent)
                     .frame(width: studio.row, height: studio.row)
-                    .background(studio.colors.soft, in: RoundedRectangle(cornerRadius: 9))
+                    .background(studio.colors.soft, in: RoundedRectangle(cornerRadius: studio.radius))
                 Text(verbatim: title).font(.title3.bold()).accessibilityAddTraits(.isHeader)
             }
             content()
@@ -87,9 +87,9 @@ private struct DiagnosticDetails: View {
             StudioDisclosure("Technical details") {
                 Text(verbatim: lines.joined(separator: "\n"))
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .font(.callout.monospaced()).textSelection(.enabled)
+                    .font(studio.code).textSelection(.enabled)
                     .padding(studio.gap)
-                    .background(studio.colors.canvas, in: RoundedRectangle(cornerRadius: 8))
+                    .background(studio.colors.canvas, in: RoundedRectangle(cornerRadius: studio.radius))
             }
         }
     }
@@ -213,7 +213,7 @@ struct DiagnosticsView: View {
                 if !model.task.isNull || !model.project.isNull {
                     Text(verbatim: [model.project["display_name"].text, model.task["title"].text]
                         .filter { !$0.isEmpty }.joined(separator: "  /  "))
-                        .font(.callout).foregroundColor(studio.muted)
+                        .font(studio.secondary).foregroundColor(studio.muted)
                         .lineLimit(2).textSelection(.enabled)
                 }
                 let matches = interrupted
@@ -269,7 +269,7 @@ struct DiagnosticsView: View {
         let sameService = saved.identity == model.identity
         let projectID = saved.request?.body?["project_id"].text ?? ""
         let project = model.state["projects"].named(projectID)
-        return VStack(alignment: .leading, spacing: 4) {
+        return VStack(alignment: .leading, spacing: studio.rowGap) {
             Label("Check the saved request before trying again", systemImage: "exclamationmark.triangle").font(.headline)
             if sameService && !project.isNull {
                 Text(verbatim: "\(saved.title) · \(project["display_name"].text)").font(.headline)
@@ -281,9 +281,9 @@ struct DiagnosticsView: View {
             }
             Text("Removing this notice won’t stop work or undo changes. A new request could repeat the action.")
         }
-        .font(.callout).frame(maxWidth: .infinity, alignment: .leading)
+        .font(studio.secondary).frame(maxWidth: .infinity, alignment: .leading)
         .padding(studio.gap)
-        .background(studio.colors.warningFill, in: RoundedRectangle(cornerRadius: 12))
+        .background(studio.colors.warningFill, in: RoundedRectangle(cornerRadius: studio.radius))
     }
 }
 
@@ -427,7 +427,7 @@ private struct ServiceDiagnostics: View {
             if events.isEmpty {
                 Text(search.isEmpty ? "No service events recorded." : "No matching events. Try another term.")
             }
-            LazyVStack(alignment: .leading, spacing: 8) {
+            LazyVStack(alignment: .leading, spacing: studio.gap) {
                 ForEach(events.indices, id: \.self) { index in
                     eventRow(events[index])
                     Divider()
@@ -934,7 +934,7 @@ private struct RestartPanel: View {
 
     var body: some View {
         let scope = self.scope
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: studio.gap) {
             ScrollView {
                 VStack(alignment: .leading, spacing: studio.gap) {
                     Label("Interrupted sessions", systemImage: "arrow.clockwise").font(.title2.bold()).accessibilityAddTraits(.isHeader)
@@ -1034,13 +1034,13 @@ private struct RestartPanel: View {
             ScrollView {
                 Text(verbatim: scope.projects.joined(separator: "\n"))
                     .frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled)
-            }.frame(maxHeight: 80)
+            }.frame(maxHeight: studio.bodySize * 6)
         }
         if !scope.hidden.isEmpty && !scope.stale {
-            Text("Hidden sessions are also selected. Choose Show all sessions to review them.").font(.callout.bold())
+            Text("Hidden sessions are also selected. Choose Show all sessions to review them.").font(studio.secondary.bold())
         }
         Text("AgentPane checks one session now or queues up to four if you select several. Resuming can use credits.")
-            .font(.callout)
+            .font(studio.secondary)
         HStack {
             Button("Clear selection") { selection = [:] }.desktopAction(.secondary).disabled(selection.isEmpty)
             Spacer()
@@ -1374,7 +1374,7 @@ private struct LegacyImport: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: studio.gap) {
             ScrollView {
                 VStack(alignment: .leading, spacing: studio.gap) {
                     HStack {
@@ -1768,10 +1768,10 @@ private struct RecoveryRecord: View {
     }
 
     private var annotation: some View {
-        VStack(alignment: .leading, spacing: 4) {
+        VStack(alignment: .leading, spacing: studio.rowGap) {
             Text("What did you check?").font(.headline)
             Text("Leave out passwords, keys and private logs. The service also checks the record.").foregroundColor(studio.muted)
-            TextEditor(text: $evidence).frame(height: 65).border(studio.border)
+            TextEditor(text: $evidence).frame(minHeight: studio.bodySize * 5).border(studio.border)
                 .accessibilityLabel("Recovery evidence for \(record.id)")
                 .protectEdits(model, name: "recovery note", when: !evidence.isEmpty)
             if evidence.utf8.count > 65536 { Text("Shorten your note to 64 KiB or less.") }

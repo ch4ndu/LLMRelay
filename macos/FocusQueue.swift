@@ -31,6 +31,10 @@ struct QueueEntry: Identifiable {
     let ticket: WorkspaceTicket?
     let item: J
     let summary: String
+    var requestDate: Date?
+    var requestNumber: Int?
+    var deadline: Date?
+    var waitReason: String?
 
     var id: String {
         switch focus {
@@ -63,6 +67,20 @@ struct QueueEntry: Identifiable {
         scope.isEmpty || projectID.isEmpty || projectID == scope
     }
 
+    static func permissionStatus(target: J, request: J, task: J, session: J) -> (deadline: Date?, coversPrompt: Bool) {
+        guard target["kind"] == "permission_request", request["revision"] == target["request_revision"],
+              request.matches(target, "project_id", "task_id", "attempt_id", "session_id") else { return (nil, false) }
+        let deadline = request["deadline_at"].timestampDate
+        guard request["actionable"].flag, (target["request_revision"].number ?? -1) >= 0,
+              request["id"].matchesIdentifier(target["request_id"]),
+              task["id"].matchesIdentifier(target["task_id"]), task["project_id"].matchesIdentifier(target["project_id"]),
+              task["active_attempt"]["id"].matchesIdentifier(target["attempt_id"]),
+              session["id"].matchesIdentifier(target["session_id"]), session.matches(target, "task_id", "attempt_id")
+        else { return (deadline, false) }
+        let generation = request["role_generation_id"]
+        return (deadline, generation.isNull || session["role_generation_id"].matchesIdentifier(generation))
+    }
+
     static func live(_ ticket: WorkspaceTicket, identity: DesktopIdentity) -> Self {
         let run = QueueRun(identity: identity, project: ticket.project.id, task: ticket.id,
                            attempt: ticket.task["active_attempt"].id, repository: ticket.project["repository_identity"])
@@ -84,7 +102,8 @@ struct QueueFilters: Equatable {
         let query = search.trimmingCharacters(in: .whitespacesAndNewlines)
         if query.isEmpty || row.ticket?.matches(query) == true { return true }
         let target = row.item["target"]
-        return [row.title, row.subtitle, row.id, row.item.id, row.item["reason"].text, row.project["repository_path"].text,
+        return [row.title, row.subtitle, row.waitReason ?? "", row.id, row.item.id, row.item["reason"].text,
+                row.project["repository_path"].text,
                 target["request_id"].text, target["session_id"].text, target["recovery_id"].text]
             .contains { $0.localizedCaseInsensitiveContains(query) }
     }
@@ -103,6 +122,44 @@ extension WorkspaceTicket {
     }
 }
 
+// Resolve the same start and scheduler evidence as taskWait without scanning the whole snapshot per row.
+private struct QueueWaits {
+    let starts, decisions, plans, ends, deliveries: [String: [J]]
+
+    init(_ state: J) {
+        starts = Dictionary(grouping: state["start_requests"].items) { $0["task_id"].text }
+        decisions = Dictionary(grouping: state["decisions"].items) { $0["subject"]["task_id"].text }
+        plans = Dictionary(grouping: state["workspace_plans"].items) { $0["task_id"].text }
+        ends = Dictionary(grouping: state["task_end"].items) { $0["task_id"].text }
+        deliveries = Dictionary(grouping: state["deliveries"].items) { $0["target"]["task_id"].text }
+    }
+
+    func plan(for task: J) -> J {
+        plans[task.id]?.first {
+            $0["task_id"].text.utf8.elementsEqual(task.id.utf8) && $0["version"] == task["version"]
+        } ?? .null
+    }
+
+    func reason(for ticket: WorkspaceTicket) -> String? {
+        let task = ticket.task
+        if let rows = ends[ticket.id], rows.count == 1, let end = TaskEnd(rows[0], task: task), end.phase == .held {
+            return end.row["reason"].text
+        }
+        if let start = starts[ticket.id]?.first, start["version"] == task["version"], start["reason"].present {
+            return start["reason"].text
+        }
+        let decision = TicketQueueState(task: task, project: ticket.project, decisions: decisions[ticket.id] ?? []).decision
+        let blocker = decision["primary_blocker"]
+        if blocker["code"] == decision["reason_code"], blocker["message"].present { return blocker["message"].text }
+        if task["progress"]["waiting_reason"].present { return task["progress"]["waiting_reason"].text }
+        let target = task.acceptedDeliveryTarget
+        if target.deliveryTargetValid,
+           let delivery = deliveries[ticket.id]?.first(where: { $0["target"].sameDeliveryTarget(target) }),
+           delivery["state"] == "rework", delivery["reason"].present { return delivery["reason"].text }
+        return nil
+    }
+}
+
 @MainActor
 extension DesktopModel {
     var queueEntries: [QueueEntry] {
@@ -110,12 +167,15 @@ extension DesktopModel {
         let tickets = workspaceIndex.tickets
         let byID = Dictionary(tickets.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         let projects = state["projects"].items
+        let projectByID = Dictionary(projects.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let sessions = Dictionary(state["active_sessions"].items.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let requests = Dictionary(state["permission_requests"].items.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         var entries = [QueueEntry]()
         var covered = Set<String>()
         var prompts = Set<String>()
         for item in state["attention"].items {
             let target = item["target"]
-            let project = state.row("projects", target["project_id"].text)
+            let project = projectByID[target["project_id"].text] ?? .null
             let task = target["task_id"].text
             let ticket: WorkspaceTicket? = byID[task].flatMap { $0.project.id == project.id ? $0 : nil }
             if let ticket {
@@ -126,15 +186,24 @@ extension DesktopModel {
                 if target["kind"] == "session" { prompts.insert(target["session_id"].text) }
             }
             var summary = ticket == nil ? item["action"]["label"].text : item["title"].text
+            var deadline: Date?
             if target["kind"] == "permission_request" {
-                let session = state.row("active_sessions", target["session_id"].text)
+                let session = sessions[target["session_id"].text] ?? .null
                 let role = desktopWords(session["role"].text)
                 let shortID = String(target["request_id"].text.suffix(8))
                 summary = [summary, role, shortID].filter { !$0.isEmpty }.joined(separator: " · ")
+                if let request = requests[target["request_id"].text] {
+                    let status = QueueEntry.permissionStatus(target: target, request: request,
+                                                             task: ticket?.task ?? .null, session: session)
+                    deadline = status.deadline
+                    if status.coversPrompt { prompts.insert(session.id) }
+                }
             }
             entries.append(QueueEntry(identity: identity, group: .needsYou, focus: .request(item.id, target),
-                                      project: project, ticket: ticket, item: item, summary: summary))
+                                      project: project, ticket: ticket, item: item, summary: summary, deadline: deadline))
         }
+        let checkNames = Dictionary(state["trip_checks"].items.map { ($0.id, $0["check_key"].text) },
+                                    uniquingKeysWith: { first, _ in first })
         let checks = Dictionary(grouping: state["trip_task_verification"].items.filter {
             $0.has("attempt_id", "check_id") && $0["authorization"]["source"] == "service_check" &&
                 $0["authorization"]["action_state"] == "actionable" &&
@@ -160,6 +229,7 @@ extension DesktopModel {
                                           project: project, ticket: nil, item: .null, summary: issue))
             }
         }
+        let waits = QueueWaits(state)
         for ticket in tickets {
             if let replacement = ReviewReplacement(task: ticket.task, in: state) {
                 let revision = ticket.task["active_attempt"]["progression"]["revision"]
@@ -170,7 +240,7 @@ extension DesktopModel {
             }
             for check in checks[ticket.task["active_attempt"].id] ?? [] {
                 guard check.fields["task_id"] == nil || check["task_id"] == ticket.task["id"] else { continue }
-                let name = state.row("trip_checks", check["check_id"].text)["check_key"].text
+                let name = checkNames[check["check_id"].text] ?? ""
                 entries.append(QueueEntry(identity: identity, group: .needsYou, focus: .serviceCheck(ticket.id, check),
                                           project: ticket.project, ticket: ticket, item: check,
                                           summary: "Review service check · " + (name.isEmpty ? check["check_id"].text : name)))
@@ -185,7 +255,8 @@ extension DesktopModel {
             }
             if ticket.lane == .attention && !covered.contains(ticket.id) {
                 entries.append(QueueEntry(identity: identity, group: .needsYou, focus: .task(ticket.id),
-                                          project: ticket.project, ticket: ticket, item: .null, summary: ticket.status))
+                                          project: ticket.project, ticket: ticket, item: .null, summary: ticket.status,
+                                          waitReason: waits.reason(for: ticket)))
                 covered.insert(ticket.id)
             }
             if hasQueueTerminal(ticket) {
@@ -201,27 +272,28 @@ extension DesktopModel {
             case .running:
                 group = ticket.task["progress"]["waiting_reason"].present ? .waiting : .running
             }
-            var summary = group == .done && !ticket.timestamp.isEmpty ? ticket.status + " · " + ticket.timestamp : ticket.status
-            if group == .waiting, let reason = state.taskWait(ticket.task) { summary = reason }
+            var wait = group == .waiting ? waits.reason(for: ticket) : nil
+            var summary = wait ?? ticket.status
+            if group == .done && !ticket.timestamp.isEmpty { summary += " · " + ticket.timestamp }
             if group == .waiting, ticket.task.isolatedTask {
-                let plan = state.workspacePlan(for: ticket.task)
+                let plan = waits.plan(for: ticket.task)
                 if ticket.task["lifecycle"].oneOf("backlog", "ready") && plan["reserved_base"].present {
                     if let issue = state.workspaceRunIssue(for: ticket.task) {
+                        wait = issue
                         summary = issue + " · " + summary
                     } else {
                         summary = "Fresh plan · " + summary
                     }
-                } else if plan["needs_review"].flag { summary = "Review workspace changes · " + summary }
+                } else if plan["needs_review"].flag {
+                    wait = plan.workspaceReason ?? "Review workspace changes"
+                    summary = "Review workspace changes · " + summary
+                }
                 if plan["branch"].present { summary += " · Starting branch · " + plan["branch"].text }
             }
             entries.append(QueueEntry(identity: identity, group: group, focus: .task(ticket.id),
-                                      project: ticket.project, ticket: ticket, item: .null, summary: summary))
+                                      project: ticket.project, ticket: ticket, item: .null, summary: summary, waitReason: wait))
         }
-        return QueueGroup.allCases.flatMap { group in
-            let rows = entries.filter { $0.group == group }
-            guard group == .done else { return rows }
-            return rows.sorted { ($0.ticket?.lastActivity ?? .distantPast) > ($1.ticket?.lastActivity ?? .distantPast) }
-        }
+        return TaskAttention(state: state, tickets: tickets).orderedQueue(entries)
     }
 
     func hasQueueTerminal(_ ticket: WorkspaceTicket) -> Bool {
@@ -236,120 +308,48 @@ extension DesktopModel {
 struct FocusQueue: View {
     @ObservedObject var model: DesktopModel
     @Environment(\.studio) private var studio
-    @FocusState private var searching: Bool
+    @State private var sidebarHidden = false
+    @AppStorage("queue.sidebar.width.comfortable") private var comfortableWidth: Double?
+    @AppStorage("queue.sidebar.width.trim") private var trimWidth: Double?
+    @AppStorage("queue.sidebar.width.compact") private var compactWidth: Double?
+    @AppStorage("queue.sidebar.width.dense") private var denseWidth: Double?
+
+    private var savedWidth: Binding<Double?> {
+        switch studio.density {
+        case .comfortable: return $comfortableWidth
+        case .trim: return $trimWidth
+        case .compact: return $compactWidth
+        case .dense: return $denseWidth
+        }
+    }
 
     private var filters: QueueFilters { model.ticketFilters.queue }
 
     var body: some View {
         let entries = model.queueEntries
-        let scoped = entries.filter { $0.belongs(to: model.workspaceProjectID) }
-        let visible = scoped.filter(filters.matches)
-        let selected = visible.first { $0.focus == model.queueFocus }
-        GeometryReader { geometry in
-            HStack(spacing: 0) {
-                VStack(alignment: .leading, spacing: 0) {
-                    tools(visible.count, total: entries.count)
-                    rows(visible)
-                }
-                .frame(width: max(318, geometry.size.width * 0.38))
-                .background(studio.colors.canvas)
-                .disabled(!model.terminalOwner.isEmpty)
-                Divider()
-                if let selected {
-                    QueueDetail(model: model, row: selected, revision: model.state["revision"].text)
-                        .id(selected.id)
-                } else {
-                    empty(visible: visible, total: entries.count)
-                }
+        let visible = entries.filter { $0.belongs(to: model.workspaceProjectID) && filters.matches($0) }
+        let selected = visible.first {
+            $0.focus == model.queueFocus && $0.taskID == model.taskID && $0.projectID == model.projectID
+        }
+        let origin = model.binding
+        WorkspaceSplit(name: "Queue sidebar", fraction: studio.metrics.queueSidebarFraction,
+                       bounds: studio.metrics.queueSidebarBounds, minimumDetail: 480,
+                       savedWidth: savedWidth, hidden: $sidebarHidden, controlsDisabled: !model.terminalOwner.isEmpty) {
+            QueueSidebar(model: model, rows: visible, total: entries.count, selected: selected,
+                         hidden: $sidebarHidden, origin: origin)
+        } detail: {
+            if let selected {
+                QueueDetail(model: model, row: selected, revision: origin.revision)
+                    .id(selected.id)
+            } else {
+                empty(visible: visible, total: entries.count)
             }
         }
         .foregroundColor(studio.colors.text).background(studio.colors.paper)
         .reviewTicketFolder(model, project: model.project)
-        .onChange(of: selected?.id) { id in
-            if id == nil, model.queueFocus != nil, model.queueFocus != .list {
+        .onChange(of: selected?.focus) { focus in
+            if focus == nil, model.binding == origin, origin.queue != nil, origin.queue != .list {
                 model.clearQueueSelection()
-            }
-        }
-    }
-
-    private func tools(_ count: Int, total: Int) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                TextField("Find projects, tasks or IDs", text: $model.ticketFilters.queue.search)
-                    .textFieldStyle(.roundedBorder).desktopFind($searching)
-                Menu {
-                    Picker("Status", selection: $model.ticketFilters.queue.status) {
-                        Text("All statuses").tag(nil as QueueGroup?)
-                        ForEach(QueueGroup.allCases, id: \.self) { group in
-                            Text(group.rawValue).tag(Optional(group))
-                        }
-                    }
-                    Picker("Priority", selection: $model.ticketFilters.queue.priority) {
-                        Text("All priorities").tag(nil as Int64?)
-                        Text("High").tag(Optional(Int64(1)))
-                        Text("Normal").tag(Optional(Int64(0)))
-                        Text("Low").tag(Optional(Int64(-1)))
-                    }
-                    Picker("Workflow", selection: $model.ticketFilters.queue.workflow) {
-                        Text("All workflows").tag("")
-                        Text("Single agent").tag("Single agent")
-                        Text("TRIP").tag("TRIP")
-                    }
-                    Divider()
-                    Button("Clear filters") { model.ticketFilters.queue = QueueFilters() }
-                } label: {
-                    Image(systemName: filters == QueueFilters() ? "line.3.horizontal.decrease.circle" : "line.3.horizontal.decrease.circle.fill")
-                        .font(.title3)
-                }.menuStyle(.borderlessButton).fixedSize().desktopIcon("Filter queue")
-            }
-            HStack {
-                Text("\(count) of \(total)").monospacedDigit().foregroundColor(studio.muted)
-                if filters != QueueFilters() {
-                    Button("Clear") { model.ticketFilters.queue = QueueFilters() }.desktopAction(.navigation)
-                }
-                Spacer(minLength: 2)
-                WhileAwayButton(model: model)
-            }.font(.callout)
-        }.padding(.horizontal, studio.inset).padding(.top, studio.gap)
-    }
-
-    private func rows(_ visible: [QueueEntry]) -> some View {
-        let revision = model.state["revision"].text
-        return ScrollViewReader { reader in
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: studio.compact ? 4 : 8) {
-                    ForEach(QueueGroup.allCases, id: \.self) { group in
-                        let items = visible.filter { $0.group == group }
-                        if !items.isEmpty {
-                            Text("\(group.rawValue)  \(items.count)").font(.headline)
-                                .foregroundColor(studio.muted).padding(.top, studio.gap).accessibilityAddTraits(.isHeader)
-                            ForEach(items) { item in
-                                Button {
-                                    model.selectQueueEntry(item, revision: revision)
-                                } label: {
-                                    QueueRow(row: item, selected: item.focus == model.queueFocus)
-                                }
-                                .buttonStyle(.plain)
-                                .accessibilityAddTraits(item.focus == model.queueFocus ? .isSelected : [])
-                                .accessibilityHint("Show details in Queue")
-                                .id(item.id)
-                            }
-                        }
-                    }
-                    if visible.isEmpty {
-                        Text("No items in this view.").foregroundColor(studio.muted).padding(.top, studio.inset)
-                    }
-                }.padding(.horizontal, studio.inset).padding(.bottom, studio.inset)
-            }
-            .onAppear {
-                if let current = visible.first(where: { $0.focus == model.queueFocus }) {
-                    reader.scrollTo(current.id)
-                } else if model.queueFocus == .list, let first = visible.first, first.group == .needsYou {
-                    model.selectQueueEntry(first, revision: revision)
-                }
-            }
-            .onChange(of: model.queueFocus) { focus in
-                if let row = visible.first(where: { $0.focus == focus }) { reader.scrollTo(row.id) }
             }
         }
     }
@@ -373,7 +373,9 @@ struct FocusQueue: View {
                 Text("No matching items").font(studio.title)
                 Button("Show all projects and clear filters") {
                     model.openQueue(project: "")
-                    model.ticketFilters.queue = QueueFilters()
+                    if model.workspaceProjectID.isEmpty && model.queueFocus == .list {
+                        model.ticketFilters.queue = QueueFilters()
+                    }
                 }.desktopAction(.secondary)
             } else {
                 Text("Queue").font(studio.title)
@@ -387,44 +389,6 @@ struct FocusQueue: View {
     }
 }
 
-private struct QueueRow: View {
-    @Environment(\.studio) private var studio
-    let row: QueueEntry
-    let selected: Bool
-
-    var body: some View {
-        let decision = row.group == .needsYou
-        let color = decision ? studio.colors.decision : selected ? studio.colors.paper : Color.clear
-        HStack(alignment: .firstTextBaseline, spacing: 10) {
-            if let dot = studio.colors.decisionDot, decision {
-                marker(dot)
-            } else if row.group == .running {
-                marker(studio.colors.running)
-            } else if !decision {
-                Image(systemName: row.group == .done ? "checkmark.circle" : "clock").foregroundColor(studio.muted)
-            }
-            VStack(alignment: .leading, spacing: 3) {
-                Text(verbatim: row.title).font(.headline).lineLimit(2)
-                Text(verbatim: row.subtitle).foregroundColor(decision ? studio.colors.text : studio.muted).lineLimit(2)
-            }
-            Spacer(minLength: 0)
-        }
-        .multilineTextAlignment(.leading).padding(.horizontal, 14).padding(.vertical, studio.compact ? 6 : 11)
-        .background(color)
-        .overlay(alignment: .leading) { if selected { studio.colors.selection.frame(width: 5) } }
-        .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
-        .contentShape(Rectangle())
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(Text(verbatim: [row.group.rawValue, row.title, row.subtitle].joined(separator: ", ")))
-        .help(row.title + "\n" + row.subtitle)
-    }
-
-    private func marker(_ color: Color) -> some View {
-        Circle().fill(color).overlay(Circle().strokeBorder(studio.muted))
-            .frame(width: 11, height: 11).accessibilityHidden(true)
-    }
-}
-
 @MainActor
 private struct QueueDetail: View {
     @ObservedObject var model: DesktopModel
@@ -433,11 +397,23 @@ private struct QueueDetail: View {
     @Environment(\.studio) private var studio
 
     var body: some View {
+        let context = DecisionContext(model, page: .inbox)
         if let task = model.queueWatchTaskID, task == row.taskID, case .live = row.focus {
             VStack(alignment: .leading, spacing: studio.gap) {
                 heading.padding(.horizontal, studio.inset).padding(.top, studio.gap)
                 RunningTerminals(model: model, taskID: task)
             }.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        } else if let ticket = row.ticket, let target = context.queueReviewTarget(row) {
+            QueueReview(context: context, row: row, target: target) {
+                heading
+            } details: {
+                TaskPlaces(state: model.state, task: ticket.task)
+                LocalReviewCommits(model: model, task: ticket.task)
+                if case .request(let id, _) = row.focus {
+                    requestDetails(id)
+                }
+                taskLinks(ticket)
+            }.id(target.key)
         } else {
             ScrollView {
                 VStack(alignment: .leading, spacing: studio.inset) {
@@ -479,7 +455,8 @@ private struct QueueDetail: View {
         let label = [owner, agent].filter { !$0.isEmpty }.joined(separator: " · ")
         return VStack(alignment: .leading, spacing: 8) {
             HStack {
-                Text(verbatim: label.isEmpty ? "AgentPane" : label).foregroundColor(studio.muted).lineLimit(2)
+                Text(verbatim: label.isEmpty ? "AgentPane" : label).foregroundColor(studio.muted)
+                    .lineLimit(model.queueWatchTaskID == nil ? nil : 2)
                 Spacer()
                 if row.ticket != nil {
                     Menu("Task") {
@@ -533,6 +510,10 @@ private struct QueueDetail: View {
                 QueueQuestion(model: model, target: target)
                     .id([target["attempt_id"].text, target["session_id"].text, target["role_generation_id"].text])
             }
+            if row.item["action"]["kind"] == "review_result" {
+                Text("The current result can’t be verified here. Refresh or open Decisions to review the saved evidence.")
+                    .foregroundColor(studio.colors.warning)
+            }
             if !target.isNull && model.state.resolves(target) {
                 Button(actionLabel) {
                     model.openQueueDecision(row.item, revision: revision)
@@ -540,13 +521,7 @@ private struct QueueDetail: View {
             } else {
                 Label("This request has no current action. Refresh or inspect its history.", systemImage: "info.circle")
             }
-            HeldTasks(model: model, item: row.item, revision: revision)
-            StudioDisclosure("Request details") {
-                Text(verbatim: id).font(.callout.monospaced()).textSelection(.enabled)
-                if row.item["details"].present {
-                    Text(verbatim: row.item["details"].text).textSelection(.enabled)
-                }
-            }
+            requestDetails(id)
         case .reviewer:
             if let replacement = ReviewReplacement(task: ticket.task, in: model.state) {
                 Label(replacement.stage, systemImage: "exclamationmark.triangle").font(.title3.bold())
@@ -588,6 +563,23 @@ private struct QueueDetail: View {
         case .live, .folder, .list, .providerCheck:
             Text("Live output is unavailable. Open Sessions to check recorded activity.")
         }
+        taskLinks(ticket)
+    }
+
+    @ViewBuilder private func requestDetails(_ id: String) -> some View {
+        HeldTasks(model: model, item: row.item, revision: revision)
+        StudioDisclosure("Request details") {
+            Text(verbatim: id).font(.callout.monospaced()).textSelection(.enabled)
+            if row.item["reason"].present && row.item["action"]["kind"] == "review_result" {
+                Text(verbatim: row.item["reason"].text).textSelection(.enabled)
+            }
+            if row.item["details"].present {
+                Text(verbatim: row.item["details"].text).textSelection(.enabled)
+            }
+        }
+    }
+
+    @ViewBuilder private func taskLinks(_ ticket: WorkspaceTicket) -> some View {
         Divider()
         let plan = model.state.workspacePlan(for: ticket.task)
         let run = ticket.task["lifecycle"].oneOf("backlog", "ready") && plan["reserved_base"].present

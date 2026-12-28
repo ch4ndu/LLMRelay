@@ -296,6 +296,31 @@ struct DecisionContext {
         }
         return reviewingResult || offersRun("accept_result") || offersRun("request_rework") || (boundResult && inactiveWriter)
     }
+
+    func queueReviewTarget(_ row: QueueEntry) -> ChangeTarget? {
+        guard page == .inbox, row.group == .needsYou, row.identity == identity, row.focus == queueFocus,
+              row.ticket?.task == task, row.project == project, task["project_id"] == project["id"],
+              current, targetMatches, live, !state.agentCheckTaskIDs.contains(task.id) else { return nil }
+        switch row.focus {
+        case .request(let id, let destination):
+            guard row.item["action"]["kind"] == "review_result", row.item["target"] == destination,
+                  destination["kind"].oneOf("attempt", "task"), state.row("attention", id) == row.item,
+                  destination["task_id"] == task["id"], destination["project_id"] == project["id"],
+                  state.resolves(destination) else { return nil }
+        case .task(let id):
+            guard id == task.id else { return nil }
+        default: return nil
+        }
+        if single {
+            guard !retired, run["probe_admission_id"].isNull, decidingResult, boundResult,
+                  attempt["phase"].oneOf("awaiting_checks", "awaiting_human") else { return nil }
+        } else {
+            guard reviewingResult, attempt["accepted_snapshot_id"] == snapshot["id"] else { return nil }
+        }
+        guard let result = ChangeTarget(self), result.isCurrent(model) else { return nil }
+        return result
+    }
+
     var retired: Bool {
         single && [task["workflow"]["preset"], run["preset"]].contains { !$0.isNull && $0 != "single_agent" }
     }
@@ -1927,6 +1952,10 @@ private extension DecisionContext {
 
     var changesBlock: String? {
         if let reviewBlock { return reviewBlock }
+        return reworkBlock
+    }
+
+    var reworkBlock: String? {
         if providerHeld { return "Review the stopped agent in Sessions before requesting changes." }
         if inactiveWriter { return "The original agent is unavailable. You can copy your feedback into a new task and choose another agent." }
         if single && !offersRun("request_rework") { return "This result doesn’t allow a new run. Copy your feedback for a follow-up task." }
@@ -1935,6 +1964,97 @@ private extension DecisionContext {
 
     var inactiveWriter: Bool {
         single && !offersRun("request_rework") && run["rework_unavailable_reason"] == "admission_inactive"
+    }
+}
+
+@MainActor
+struct QueueFeedback: View {
+    @Environment(\.studio) private var studio
+    @ObservedObject var model: DesktopModel
+    let context: DecisionContext
+    let row: QueueEntry
+    @ObservedObject var comparison: SavedComparison
+
+    private var target: ChangeTarget { comparison.target }
+    private var review: ReviewDraft { model.review(for: target) }
+
+    private var editIssue: String? {
+        if comparison.commentSheetOpen { return "Finish your comment in Changes first." }
+        if model.pending != nil { return "Check request status before editing feedback." }
+        if !model.storageAvailable { return "Refresh to check request storage before editing feedback." }
+        if let issue = model.reviewIssue(target) { return issue }
+        if context.providerHeld || !context.inactiveWriter { return context.reworkBlock }
+        return nil
+    }
+
+    private var locked: Bool { model.busy || model.confirmation != nil || !model.terminalOwner.isEmpty }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: studio.gap) {
+            if let issue = editIssue {
+                Text(verbatim: issue).foregroundColor(studio.colors.warning)
+                if !review.text.isEmpty { CopyReviewText(title: "Copy feedback", text: review.text) }
+            } else {
+                entry("Feedback for the agent", Binding(get: { review.feedback }, set: { value in
+                    guard !locked, editIssue == nil, context.queueReviewTarget(row)?.key == target.key else {
+                        model.showError(DesktopError.stale.localizedDescription)
+                        return
+                    }
+                    model.updateReview(target) { $0.feedback = value }
+                })).disabled(locked)
+                if !review.notes.isEmpty {
+                    Text(review.notes.count == 1 ? "1 line comment in this draft" : "\(review.notes.count) line comments in this draft")
+                        .font(studio.secondary)
+                }
+                ReviewBudget(bytes: review.text.utf8.count)
+                if context.inactiveWriter {
+                    Text("The original agent is unavailable. Prepare a follow-up draft in Decisions.")
+                } else {
+                    Text("Feedback stays on this Mac until you send it in Decisions. Sending starts another run and can use credits.")
+                }
+            }
+            ReviewSaveStatus(model: model, target: target)
+            UnsentReviewDrafts(model: model, excluding: target.reviewScope, taskID: context.task.id)
+            if context.main {
+                Text("The edits are already in your original folder. Accepting won’t commit them.")
+            } else {
+                Text("Accepting records a local decision. Review the push and pull request separately. Updates and merges need your approval.")
+            }
+            if context.single && !context.run["guidance_changes"].items.isEmpty {
+                Label("Acceptance includes instruction file changes. Inspect them in Decisions.", systemImage: "exclamationmark.triangle")
+                    .foregroundColor(studio.colors.warning)
+            }
+            if !context.single && !context.attempt["progression"].currentWaivers.isEmpty {
+                Label("This run includes a waiver. Review the exceptions in Decisions.", systemImage: "exclamationmark.triangle")
+                    .foregroundColor(studio.colors.warning)
+            }
+            if !review.text.isEmpty, editIssue == nil {
+                Button(context.inactiveWriter ? "Prepare follow-up in Decisions" : "Review feedback in Decisions") {
+                    openDecision(feedback: true)
+                }.desktopAction(.secondary).disabled(locked)
+            }
+            Button(context.phase == "awaiting_checks" ? "Review checks in Decisions" : "Review acceptance in Decisions") {
+                openDecision(feedback: false)
+            }.desktopAction(.secondary).disabled(locked || comparison.commentSheetOpen)
+        }.font(studio.secondary)
+    }
+
+    private func openDecision(feedback: Bool) {
+        guard !locked, context.queueReviewTarget(row)?.key == target.key,
+              !feedback || (editIssue == nil && !review.text.isEmpty) else {
+            model.showError(DesktopError.stale.localizedDescription)
+            return
+        }
+        let revision = context.state["revision"].text
+        if case .request = row.focus {
+            model.openQueueDecision(row.item, revision: revision)
+        } else {
+            model.openOverview(.decisions, revision: revision, project: row.projectID, task: row.taskID)
+        }
+        let destination = DecisionContext(model)
+        guard destination.current, destination.targetMatches, destination.showsResultDecision,
+              ChangeTarget(destination)?.key == target.key else { return }
+        comparison.editingFeedback = feedback
     }
 }
 
@@ -2277,7 +2397,7 @@ private struct PlanConsent: View {
                     } else if !ready {
                         Text("Waiting for a matching plan and independent approval for this version.").foregroundColor(studio.muted)
                     } else {
-                        Text("Approve the plan only. File changes need separate permission.")
+                        Text("Approve the plan only. Allow file changes separately. Asking for a revised plan can use credits.")
                     }
                     if let issue { Text(verbatim: issue).foregroundColor(studio.muted) }
                     if feedbackHidden { Text("Send or discard your plan feedback before approving.").foregroundColor(studio.colors.warning) }
@@ -3885,7 +4005,13 @@ extension J {
         case "until_approved": return "Allow until approved · " + gate
         case "set_cap": return "Set task review limit"
         case "revoke": return "Revoke unused extras · " + gate
-        case "repair": return "Repair and continue · " + gate
+        case "repair":
+            switch self["gate"].text {
+            case "plan_review": return "Revise the plan and review it again"
+            case "code_review": return "Repair the code and review it again"
+            case "final_repair": return "Repair and repeat final verification"
+            default: return "Repair and continue · " + gate
+            }
         case "review": return "Request " + gate
         case "waive": return "Waive " + gate
         case "accept": return "Accept saved result"
@@ -4192,8 +4318,13 @@ private struct ProgressionPanel: View {
             return gate == "plan_review" ? "Approve this plan without requiring a passing review. Allow file changes separately." :
                 "Skip only this step. No passing result is recorded. Remaining steps can still require approval."
         case "repair":
-            return gate == "final_repair" ? "Authorize correction, affected checks, a retained recheck and a fresh final review. Each cycle needs two review deliveries." :
-                "Authorize correction and review. Further work stays subject to the task’s permissions and limits."
+            if gate == "plan_review" {
+                return "Ask the Manager to revise the plan and the Plan Reviewer to check it again. This can use credits. File changes still need separate permission."
+            }
+            if gate == "final_repair" {
+                return "Authorize a repair, affected checks, a retained recheck and a fresh final review. Each cycle needs two review deliveries and can use credits."
+            }
+            return "Authorize code changes and another code review. This can use credits. The task’s permissions and limits still apply."
         case "retire":
             return view["unanswered_request"].filled ? "Close the unanswered request. Keep its charge and missing verdict." :
                 "Release this unlaunched reservation."

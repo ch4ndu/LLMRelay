@@ -448,24 +448,25 @@ enum WorkspaceAction: Equatable {
 
 @MainActor
 struct WorkspaceHeader: View {
+    @Environment(\.studio) private var studio
     @ObservedObject var model: WorkspaceModel
     let send: (WorkspaceAction) -> Void
 
     var body: some View {
-        HStack(spacing: 14) {
-            HStack(spacing: 6) {
+        HStack(spacing: studio.gap) {
+            HStack(spacing: studio.rowGap) {
                 Circle().fill(serviceColor).frame(width: 8, height: 8).accessibilityHidden(true)
                 Text(verbatim: model.canSetUpAndStart && !model.busy ? "Local workspace" : model.serviceLabel)
                     .font(.headline)
             }
             Divider().frame(height: 18)
             Text(verbatim: model.path)
-                .font(.callout).foregroundColor(.secondary).textSelection(.enabled)
+                .font(studio.secondary).foregroundColor(.secondary).textSelection(.enabled)
                 .lineLimit(1).truncationMode(.middle).help(model.path)
                 .frame(maxWidth: .infinity, alignment: .leading)
             if model.snapshot != nil && model.busy { ProgressView().controlSize(.small).accessibilityLabel("Refreshing") }
         }
-        .padding(.horizontal, 16).padding(.vertical, 12)
+        .padding(.horizontal, studio.inset).padding(.vertical, studio.gap)
     }
 
     private var serviceColor: Color {
@@ -493,7 +494,7 @@ struct WorkspaceFolderControls: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: studio.gap) {
             Label("Data folders", systemImage: "folder").font(.headline).accessibilityAddTraits(.isHeader)
             Text(workspace.explicitFolder
                  ? "You opened a specific folder. Switching here leaves the usual data folder unchanged."
@@ -513,7 +514,7 @@ struct WorkspaceFolderControls: View {
                 Button("Check recovery…") { send(.folders(.recovery)) }
             }.disabled(block != nil)
             Text("Valid Mac-wide safety passes can carry over. New projects need their own checks. Signed withdrawals always stay.")
-                .font(.callout).foregroundColor(.secondary)
+                .font(studio.secondary).foregroundColor(.secondary)
             Button("Clear all passes…") { send(.folders(.passes)) }.disabled(block != nil)
         }.fixedSize(horizontal: false, vertical: true)
     }
@@ -528,8 +529,8 @@ struct WorkspaceRecovery: View {
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 14) {
-                Label("Recovery steps", systemImage: "stethoscope").font(.title.bold()).accessibilityAddTraits(.isHeader)
+            VStack(alignment: .leading, spacing: studio.gap) {
+                Label("Recovery steps", systemImage: "stethoscope").font(studio.title).accessibilityAddTraits(.isHeader)
                 Text(verbatim: model.serviceLabel).font(.headline)
                 Text(verbatim: model.path).textSelection(.enabled)
                 if desktop.pending != nil {
@@ -571,7 +572,7 @@ struct WorkspaceRecovery: View {
                         Button("Show diagnostics folder") { send(.diagnostics) }.disabled(model.path.isEmpty)
                     }
                     Text("Check service-error.log for the cause. Remove secrets before sharing logs.")
-                        .font(.callout).foregroundColor(.secondary)
+                        .font(studio.secondary).foregroundColor(.secondary)
                     Divider()
                     WorkspaceFolderControls(workspace: model, desktop: desktop, send: send)
                 }
@@ -579,7 +580,7 @@ struct WorkspaceRecovery: View {
             .disabled(model.busy || model.settingUp || desktop.busy || desktop.confirmation != nil)
             .lineLimit(nil)
             .fixedSize(horizontal: false, vertical: true)
-            .studioCard().frame(maxWidth: 660, alignment: .leading).padding(24)
+            .studioCard().frame(maxWidth: 660, alignment: .leading).padding(studio.inset)
         }.frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
@@ -589,12 +590,12 @@ struct WorkspaceRecovery: View {
         Text("Check service-error.log and run these read-only checks in Terminal with a compatible copy of AgentPane. They don’t release a hold.")
         if let command = BundledCLI.databaseCommand(for: model.path) {
             Text(verbatim: "\(command) inspect\n\(command) check")
-                .font(.callout.monospaced()).textSelection(.enabled)
+                .font(studio.code).textSelection(.enabled)
         }
         Text("Resolve reported sessions, checks, claims and external references before installing again. If the owner is still unknown, get help with the recovery record or use Start fresh below.")
         Text("Use database release-hold only for a restore hold, after confirming the service stopped and resolving all reported issues. Paused work stays paused.")
         DisclosureGroup("Installation details") {
-            Text(verbatim: diagnostic).font(.callout).textSelection(.enabled)
+            Text(verbatim: diagnostic).font(studio.secondary).textSelection(.enabled)
         }
     }
 
@@ -635,7 +636,7 @@ struct WorkspaceView: View {
                 service(snapshot)
             } else {
                 ScrollView {
-                    connection.studioCard().frame(maxWidth: 560).padding(28)
+                    connection.studioCard().frame(maxWidth: 560).padding(studio.inset)
                 }
             }
         }
@@ -648,7 +649,7 @@ struct WorkspaceView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else if model.problem != nil || model.installationIssue != nil || model.observed == .draining ||
                     (model.stopUnconfirmed && model.status == nil) {
-            VStack(spacing: 16) {
+            VStack(spacing: studio.gap) {
                 if let problem = model.problem {
                     placeholder("exclamationmark.triangle", problem.title, problem.localizedDescription)
                 } else {
@@ -664,15 +665,16 @@ struct WorkspaceView: View {
                 }.desktopAction(.navigation)
             }.frame(maxWidth: .infinity)
         } else if let status = model.status, !status.online {
-            VStack(spacing: 16) {
+            VStack(spacing: studio.gap) {
                 Image(systemName: model.installFailure == nil && !status.desired_running && model.startFailure == nil
                       ? "power" : "exclamationmark.triangle")
                     .font(.largeTitle).foregroundColor(studio.colors.accent)
-                    .frame(width: 64, height: 64).background(studio.colors.soft, in: RoundedRectangle(cornerRadius: 16))
+                    .padding(studio.gap)
+                    .background(studio.colors.soft, in: RoundedRectangle(cornerRadius: studio.radius))
                 let failedBeforeLaunch = model.startFailure != nil && !status.desired_running
                 Text(verbatim: model.installFailure?.title ?? (failedBeforeLaunch ? "Couldn’t start the service" :
                     (model.canSetUpAndStart ? "Set up AgentPane" : model.serviceLabel)))
-                    .font(.title2.bold())
+                    .font(studio.title)
                 if model.stopUnconfirmed {
                     Text("The last stop is unconfirmed. Stopping again may interrupt work.")
                     if desktop.pending == nil { Button("Check connection") { send(.refresh) }.disabled(model.busy) }
@@ -683,13 +685,13 @@ struct WorkspaceView: View {
                 }
                 startupDetails
                 if let warning = status.startWarning, model.canStart || model.canSetUpAndStart {
-                    Text(warning).font(.callout).foregroundColor(studio.colors.warning)
+                    Text(warning).font(studio.secondary).foregroundColor(studio.colors.warning)
                 }
                 if model.canSetUpAndStart {
                     Button("Set up and start") { send(.setupAndStart) }
                         .desktopAction(.primary).controlSize(.large).disabled(model.busy)
                     Text("Close the window to keep working in the background. Quitting stops the service.")
-                        .font(.callout).foregroundColor(.secondary)
+                        .font(studio.secondary).foregroundColor(.secondary)
                 } else if model.canInstall && !model.installationHeld
                             && (status.pending_installation || status.needsUpdate || model.installFailure != nil) {
                     Button(status.installTitle) { send(.install) }
@@ -719,7 +721,7 @@ struct WorkspaceView: View {
         if let failure = model.startFailure, !failure.loginRecovery {
             StudioDisclosure("Startup error", isExpanded: $model.startupErrorExpanded) {
                 ScrollView {
-                    Text(verbatim: failure.message).font(.callout).textSelection(.enabled)
+                    Text(verbatim: failure.message).font(studio.secondary).textSelection(.enabled)
                 }.frame(maxHeight: 112)
             }.frame(maxWidth: 480)
         }
@@ -729,25 +731,25 @@ struct WorkspaceView: View {
     }
 
     private func placeholder(_ symbol: String, _ title: String, _ message: String) -> some View {
-        VStack(spacing: 10) {
+        VStack(spacing: studio.gap) {
             Image(systemName: symbol).font(.largeTitle).foregroundColor(.secondary).accessibilityHidden(true)
             Text(verbatim: title).font(.title3.bold())
             Text(verbatim: message).foregroundColor(.secondary).frame(maxWidth: 380)
         }
-        .multilineTextAlignment(.center).padding(20)
+        .multilineTextAlignment(.center).padding(studio.inset)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     private func service(_ snapshot: WorkspaceSnapshot) -> some View {
         let connected = !desktop.readOnly && !desktop.state.isNull
         return ScrollView {
-            VStack(alignment: .leading, spacing: 19) {
+            VStack(alignment: .leading, spacing: studio.gap) {
                 HStack {
                     Label("Service and recovery", systemImage: "server.rack").font(studio.title)
                     Spacer()
                     Button("Check connection") { send(.refresh) }.disabled(model.busy)
                 }
-                VStack(alignment: .leading, spacing: 10) {
+                VStack(alignment: .leading, spacing: studio.gap) {
                     StudioBadge("Service running", .success)
                     Text(verbatim: model.path).textSelection(.enabled).foregroundColor(studio.muted)
                     Text("Closing this window keeps the queue running. Quitting AgentPane stops the service.")
@@ -761,7 +763,7 @@ struct WorkspaceView: View {
                             .foregroundColor(studio.colors.warning)
                     }
                 }.taskPanel()
-                VStack(alignment: .leading, spacing: 12) {
+                VStack(alignment: .leading, spacing: studio.gap) {
                     Text("Current work").font(.headline)
                     Text("\(snapshot.projects.count) projects · \(snapshot.sessions.count) live sessions · \(snapshot.attention.count) need attention")
                     switch snapshot.stopImpact {
@@ -794,7 +796,7 @@ struct WorkspaceView: View {
                     }
                 }
                 Button("Show diagnostics folder") { send(.diagnostics) }.disabled(model.path.isEmpty)
-            }.padding(26).frame(maxWidth: 760)
+            }.padding(studio.inset).frame(maxWidth: 760)
         }.frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }

@@ -137,7 +137,8 @@ struct TaskPlaces: View {
             VStack(alignment: .leading, spacing: 4) {
                 Text(verbatim: task.taskConcurrency).font(.headline)
                 if state.parkedTask(task) {
-                    Text("This task no longer counts toward the running task limit. Its branch and workspace stay reserved. A repair needs an available slot.")
+                    Label("Local task place released", systemImage: "checkmark.circle")
+                    Text("This task no longer counts toward the app or project limit. Its branch and workspace stay reserved. A repair needs a free task place.")
                 }
                 Text(verbatim: "App · " + state.taskLimitRow(.null).placeUsage + "\nProject · " + state.taskLimitRow(task["project_id"]).placeUsage)
                 if let reason = state.taskWait(task) { Text(verbatim: reason).textSelection(.enabled) }

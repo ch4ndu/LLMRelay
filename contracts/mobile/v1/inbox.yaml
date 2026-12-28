@@ -40,7 +40,10 @@ tasks: |
   Retain separate task holds. A replacement has its own attempt and episode.
   Project setup progress has no task episode.
   One row per visible task, in priority order PERMISSION, QUESTION, PLAN, CHANGES,
-  REVIEW, RECOVERY, WATCH, PAUSED, BLOCKED, CLEAR then newest update and task ID.
+  REVIEW, RECOVERY, WATCH, PAUSED, BLOCKED, CLEAR. Within each wait, higher task
+  priorities come first. Break ties by newest update, then task ID. CLEAR uses
+  only newest update and task ID so While away retains recent completed work.
+  Apply this order before paging. Task priority stays on the host.
   Since is null for unknown wait start. Completed means task lifecycle done.
   Attempted means an eligible attempt exists, not proof of provider execution.
   Task revision covers version, timestamp, lifecycle, attention, ending and episode.

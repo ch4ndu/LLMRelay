@@ -169,11 +169,11 @@ struct ProjectBoard: View {
             } else if all.isEmpty && !canAddTask {
                 GeometryReader { bounds in
                     ScrollView {
-                        VStack(spacing: 15) {
+                        VStack(spacing: studio.gap) {
                             ProjectSetupPrompt(model: model, compact: false)
                             if model.preparation == nil {
                                 Label("Adding a folder doesn’t start any work.", systemImage: "checkmark.shield")
-                                    .font(.callout).foregroundColor(.secondary)
+                                    .font(studio.secondary).foregroundColor(studio.muted)
                             }
                         }.frame(maxWidth: .infinity, minHeight: bounds.size.height)
                     }
@@ -194,20 +194,22 @@ struct ProjectBoard: View {
     private func reviewBanner(_ ticket: WorkspaceTicket, count: Int) -> some View {
         let revision = revision
         return HStack(spacing: studio.gap) {
-            VStack(alignment: .leading, spacing: 4) {
+            VStack(alignment: .leading, spacing: studio.rowGap) {
                 Text("Needs you · \(count) ready for review")
-                    .font(.callout.bold()).foregroundColor(studio.colors.accent)
+                    .font(studio.secondary.bold()).foregroundColor(studio.colors.accent)
                 Text(verbatim: ticket.task["title"].text).font(.title3.bold()).lineLimit(2)
-                Text(verbatim: ticket.teamLabel + " · " + ticket.location).foregroundColor(studio.muted)
+                Text(verbatim: ticket.teamLabel + " · " + ticket.location + " · " + ticket.task.prioritySummary)
+                    .font(studio.secondary).foregroundColor(studio.muted)
             }
             Spacer()
             Button { model.openBoardTicket(ticket, revision: revision) } label: {
                 Label("Review result", systemImage: "arrow.right")
             }.desktopAction(.primary)
-        }.padding(studio.gap).background(studio.colors.soft, in: RoundedRectangle(cornerRadius: 14))
+        }.padding(studio.gap).background(studio.colors.soft, in: RoundedRectangle(cornerRadius: studio.radius))
     }
 
     @ViewBuilder private func taskColumns(queue: ProjectQueue, all: [WorkspaceTicket], tickets: [WorkspaceTicket]) -> some View {
+        let attention = TaskAttention(state: model.state, tickets: all, preview: QueuePreview(model: model, project: project))
         if filtered {
             HStack {
                 Text(tickets.isEmpty ? "No matching tasks." : "Showing \(tickets.count) of \(all.count) tasks.")
@@ -220,7 +222,8 @@ struct ProjectBoard: View {
                 ScrollView(.horizontal) {
                     HStack(alignment: .top, spacing: studio.gap) {
                         ForEach(BoardColumn.allCases, id: \.self) { lane in
-                            column(lane, tickets: tickets.filter { $0.column == lane }, queue: queue, revision: revision)
+                            column(lane, tickets: tickets.filter { $0.column == lane }, queue: queue,
+                                   attention: attention, revision: revision)
                                 .frame(width: width, height: proxy.size.height).id(lane)
                         }
                     }
@@ -240,10 +243,10 @@ struct ProjectBoard: View {
         let drafts = model.ticketDraftCounts[project.id] ?? 0
         let idle = queue.waiting.isEmpty && queue.underway.isEmpty
         let summary = idle && activeProject ? model.state.workflowForProject(project.id).enabledWorkflows : queue.summary
-        return VStack(alignment: .leading, spacing: 12) {
-            HStack(spacing: 12) {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("PROJECT BOARD").font(.caption.bold()).tracking(1.3).foregroundColor(studio.colors.accent)
+        return VStack(alignment: .leading, spacing: studio.gap) {
+            HStack(spacing: studio.gap) {
+                VStack(alignment: .leading, spacing: studio.rowGap) {
+                    Text("PROJECT BOARD").font(studio.secondary.bold()).tracking(1.3).foregroundColor(studio.colors.accent)
                     Text(verbatim: project["display_name"].text).font(studio.title)
                         .lineLimit(1).truncationMode(.middle).accessibilityAddTraits(.isHeader)
                     Text(project["archived"].flag ? "Archived · No new tasks" : summary)
@@ -262,14 +265,14 @@ struct ProjectBoard: View {
                 model.state["tasks"].items.contains(where: {
                     $0["project_id"].text == project.id && $0["lifecycle"] == "ready" && !$0["archived"].flag
                 }) {
-                HStack(spacing: 10) {
-                    VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: studio.gap) {
+                    VStack(alignment: .leading, spacing: studio.rowGap) {
                         Text(project["queue_paused"].flag ? "You choose when tasks start" : "Ready tasks start automatically")
                             .fontWeight(.semibold)
                         Text(project["run_controls"]["enabled"].flag
                              ? QueueLimits.status(project["run_controls"])
                              : model.state.taskLimitRow(project["id"]).placeUsage)
-                            .font(.callout).foregroundColor(studio.muted)
+                            .font(studio.secondary).foregroundColor(studio.muted)
                     }
                     Spacer()
                     WhileAwayButton(model: model)
@@ -311,69 +314,75 @@ struct ProjectBoard: View {
     }
 
     private var search: some View {
-        HStack(spacing: 7) {
+        HStack(spacing: studio.gap) {
             Image(systemName: "magnifyingglass").foregroundColor(.secondary)
             TextField("Find a task", text: $model.ticketFilters.boardSearch)
                 .textFieldStyle(.plain).desktopFind($searching)
             if model.ticketFilters.boardSearch.isEmpty {
-                Text("⌘F").font(.caption).foregroundColor(.secondary)
+                Text("⌘F").font(studio.secondary).foregroundColor(studio.muted)
             } else {
                 Button { model.ticketFilters.boardSearch = "" } label: {
                     Image(systemName: "xmark.circle.fill")
                 }.buttonStyle(.plain).desktopIcon("Clear search")
             }
-        }.padding(.horizontal, 9).frame(minWidth: 145, maxWidth: 205, minHeight: studio.row)
-            .background(studio.colors.paper, in: RoundedRectangle(cornerRadius: 9))
-            .overlay(RoundedRectangle(cornerRadius: 9).stroke(searching ? studio.colors.accent : studio.border))
+        }.padding(.horizontal, studio.controlInset).frame(minWidth: 145, maxWidth: 205, minHeight: studio.row)
+            .background(studio.colors.paper, in: RoundedRectangle(cornerRadius: studio.radius))
+            .overlay(RoundedRectangle(cornerRadius: studio.radius).stroke(searching ? studio.colors.accent : studio.border))
     }
 
     private func queueBanner(_ queue: ProjectQueue, occupant: WorkspaceTicket) -> some View {
         let revision = revision
-        return HStack(spacing: 14) {
+        return HStack(spacing: studio.gap) {
             Image(systemName: "square.stack.3d.up").font(.title2).foregroundColor(.accentColor)
-            VStack(alignment: .leading, spacing: 4) {
-                Text(verbatim: occupant.task["title"].text + " · " + occupant.location).fontWeight(.semibold).lineLimit(1)
+            VStack(alignment: .leading, spacing: studio.rowGap) {
+                Text(verbatim: occupant.task["title"].text).fontWeight(.semibold).lineLimit(1)
+                Text(verbatim: occupant.workflow + " · " + occupant.location + " · " + occupant.task.prioritySummary)
+                    .font(studio.secondary).foregroundColor(studio.muted)
                 if let next = queue.waiting.first(where: { $0.originalFolder }) {
                     let first = queue.earlierTask(for: next, decisions: model.state["decisions"].items) ?? next
                     Text(verbatim: project["queue_paused"].flag ? "Original folder tasks need Automatic starts." :
                          (model.state.taskWait(next.task) ?? "Waiting for the project to be idle · " + first.task["title"].text))
-                        .lineLimit(2).foregroundColor(.secondary)
+                        .font(studio.secondary).foregroundColor(studio.muted)
                 } else {
                     Text("Other tasks in this folder will wait until this one finishes.")
-                        .foregroundColor(.secondary)
+                        .font(studio.secondary).foregroundColor(studio.muted)
                 }
             }
             Spacer()
             Button("Open task") { model.openBoardTicket(occupant, revision: revision) }
                 .desktopAction(.secondary)
-        }.padding(studio.gap).background(studio.colors.soft, in: RoundedRectangle(cornerRadius: 11))
+        }.padding(studio.gap).background(studio.colors.soft, in: RoundedRectangle(cornerRadius: studio.radius))
     }
 
-    private func column(_ lane: BoardColumn, tickets: [WorkspaceTicket], queue: ProjectQueue, revision: String) -> some View {
+    private func column(_ lane: BoardColumn, tickets: [WorkspaceTicket], queue: ProjectQueue,
+                        attention: TaskAttention, revision: String) -> some View {
         let selected = tickets.first { $0.id == model.taskID }?.id
+        let cards = lane == .done ? tickets.sorted {
+            ($0.lastActivity ?? .distantPast) > ($1.lastActivity ?? .distantPast)
+        } : tickets
         return VStack(spacing: 0) {
-            HStack(spacing: 7) {
+            HStack(spacing: studio.gap) {
                 Image(systemName: lane.symbol).foregroundColor(lane == .done ? studio.colors.good : studio.colors.accent)
-                Text(lane.rawValue).font(.headline)
-                Text("\(tickets.count)").font(.callout.bold()).monospacedDigit()
-                    .padding(.horizontal, 8).padding(.vertical, 3)
+                Text(lane.rawValue).font(studio.body.weight(.semibold))
+                Text("\(tickets.count)").font(studio.secondary.bold()).monospacedDigit()
+                    .padding(.horizontal, studio.gap).padding(.vertical, studio.rowGap)
                     .background(studio.colors.paper, in: Capsule())
                 Spacer(minLength: 0)
-            }.padding(13)
+            }.padding(studio.controlInset)
             ScrollViewReader { proxy in
                 ScrollView {
                     LazyVStack(spacing: studio.gap) {
                         if tickets.isEmpty {
                             Text(filtered ? "No matches" : lane.placeholder)
-                                .font(.callout).foregroundColor(.secondary).multilineTextAlignment(.center)
-                                .padding(15).frame(maxWidth: .infinity, minHeight: 100)
-                                .overlay(RoundedRectangle(cornerRadius: 9)
-                                    .stroke(Color.secondary.opacity(0.35), style: StrokeStyle(dash: [5, 4])))
+                                .font(studio.secondary).foregroundColor(studio.muted).multilineTextAlignment(.center)
+                                .padding(studio.inset).frame(maxWidth: .infinity, minHeight: studio.metrics.taskRowHeight * 2)
+                                .overlay(RoundedRectangle(cornerRadius: studio.radius)
+                                    .stroke(studio.border, style: StrokeStyle(dash: [5, 4])))
                         }
-                        ForEach(tickets) { ticket in
+                        ForEach(cards) { ticket in
                             Button { model.openBoardTicket(ticket, revision: revision) } label: {
-                                BoardCard(ticket: ticket, selected: selected == ticket.id,
-                                          position: queue.position(ticket.id), progress: progress(ticket))
+                                BoardCard(ticket: ticket, selected: selected == ticket.id, position: queue.position(ticket.id),
+                                          progress: progress(ticket, attention: attention))
                             }
                             .buttonStyle(.plain).accessibilityHint("Open task details")
                             .contextMenu {
@@ -383,20 +392,21 @@ struct ProjectBoard: View {
                                 }
                             }.id(ticket.id)
                         }
-                    }.padding(.horizontal, 10).padding(.top, 2).padding(.bottom, 16)
+                    }.padding(.horizontal, studio.gap).padding(.top, 2).padding(.bottom, studio.inset)
                 }
                 .onAppear { if let selected { proxy.scrollTo(selected) } }
                 .onChange(of: selected) { id in if let id { proxy.scrollTo(id) } }
             }
         }.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-            .background(studio.colors.text.opacity(0.035), in: RoundedRectangle(cornerRadius: 14))
-            .overlay(RoundedRectangle(cornerRadius: 14).stroke(studio.border))
+            .background(studio.colors.text.opacity(0.035), in: RoundedRectangle(cornerRadius: studio.radius))
+            .overlay(RoundedRectangle(cornerRadius: studio.radius).stroke(studio.border))
     }
 
-    private func progress(_ ticket: WorkspaceTicket) -> String {
-        if model.state.endBlocksWork(ticket.task) || !model.state.startRequest(for: ticket.id).isNull { return ticket.status }
-        if ticket.lane == .queued, let reason = model.state.taskWait(ticket.task) { return reason }
-        if model.state.workspacePlan(for: ticket.task)["needs_review"].flag { return "Review workspace changes" }
+    private func progress(_ ticket: WorkspaceTicket, attention: TaskAttention) -> String {
+        let start = model.state.startRequest(for: ticket.id)
+        if ticket.lane == .queued, start["version"] == ticket.task["version"], start["reason"].present { return ticket.status }
+        if let reason = attention.reason(for: ticket) { return reason }
+        if model.state.endBlocksWork(ticket.task) { return ticket.status }
         guard ticket.task["lifecycle"] == "ready" || (ticket.lane == .draft && model.teamAccess(ticket.project, ticket: ticket.task).folderChanged) else {
             return ticket.status
         }
@@ -464,7 +474,8 @@ private struct UpNext: View {
                     let item = Selection(project: project.id, task: entry.id)
                     let position = entry.position.map { "#\($0)  " } ?? ""
                     let status = entry.exception ?? entry.readiness.rawValue
-                    TaskListRow(title: position + entry.task["title"].text, subtitle: status + " · " + entry.reason,
+                    let priority = entry.agentCheck ? "" : " · " + entry.task.prioritySummary
+                    TaskListRow(title: position + entry.task["title"].text, subtitle: status + priority + " · " + entry.reason,
                                 selected: active == item) { selected = item }
                         .padding(.leading, studio.gap).accessibilityHint("Review this item in \(project["display_name"].text)")
                 }
@@ -497,7 +508,7 @@ private struct UpNext: View {
     @ViewBuilder private func queue(_ preview: QueuePreview, owner: J, revision: String) -> some View {
         let origin = model.binding
         Text(verbatim: owner["display_name"].text).font(studio.title).accessibilityAddTraits(.isHeader)
-        Text(owner["queue_paused"].flag ? "Manual queue" : "Automatic queue").font(.headline)
+        Text(owner["queue_paused"].flag ? "Manual queue" : "Automatic queue").font(studio.body.weight(.semibold))
         if owner["archived"].flag {
             Text("Archived project")
         } else if owner.id == model.workspaceProjectID {
@@ -523,14 +534,14 @@ private struct UpNext: View {
         let mode = owner["queue_paused"].flag ? "Manual" : "Automatic"
         Text(verbatim: owner["display_name"].text + " · " + mode + " queue").foregroundColor(studio.muted)
         Text(verbatim: row.task["title"].text).font(studio.title).accessibilityAddTraits(.isHeader)
-        Text(verbatim: row.exception ?? row.readiness.rawValue).font(.headline)
+        Text(verbatim: row.exception ?? row.readiness.rawValue).font(studio.body.weight(.semibold))
         Text(verbatim: row.reason).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
         if row.agentCheck {
             Button("View agent check") {
                 model.openOverview(.decisions, revision: revision, project: owner.id, task: row.id)
             }.desktopAction(.primary)
         } else if let ticket = model.workspaceIndex.byProject[owner.id]?.first(where: { $0.id == row.id }) {
-            Text(verbatim: ticket.teamLabel + " · " + ticket.location)
+            Text(verbatim: ticket.teamLabel + " · " + ticket.location + " · " + ticket.task.prioritySummary)
             WorkspacePlanSummary(model: model, task: row.task)
             if ticket.originalFolder {
                 Text(originalFolderWarning).foregroundColor(studio.colors.warning)
@@ -547,10 +558,9 @@ private struct UpNext: View {
             }
             Button("Open task") { model.openBoardTicket(ticket, revision: revision) }.desktopAction(.primary)
             if let position = row.position, let order = row.task["manual_order"].number,
-               let priority = row.task["priority"].number {
+               row.task["priority"].number != nil {
                 Divider()
-                Text("Queue position \(position)").font(.headline)
-                Text(verbatim: "\(priorityLabel(priority)) priority · Order \(order)")
+                Text(verbatim: "Queue position \(position) · Order \(order)").font(studio.body.weight(.semibold))
                 Text("Higher priority comes first. Within a priority, smaller order numbers come first. The oldest task wins a tie.")
                     .foregroundColor(studio.muted)
                 if row.task.canEditQueueOrder && !owner["archived"].flag && !model.state.endBlocksWork(row.task) {
@@ -584,45 +594,68 @@ private struct BoardCard: View {
 
     private var label: String {
         if let position { return "#\(position) in queue" }
-        if ticket.column == .review { return "Ready to review" }
-        return progress
+        return ticket.status
+    }
+
+    private var badgeTone: StudioBadge.Tone {
+        if ticket.lane == .attention || ticket.column == .review { return .pending }
+        if ticket.lane == .done && ticket.task["lifecycle"] == "done" { return .success }
+        return .neutral
+    }
+
+    private var tooltip: String {
+        [ticket.task["title"].text, ticket.task.prioritySummary, progress, ticket.id].joined(separator: "\n")
     }
 
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: 13, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: studio.radius, style: .continuous)
         VStack(alignment: .leading, spacing: studio.gap) {
-            StudioBadge(label, ticket.lane == .attention || ticket.column == .review ? .pending :
-                        ticket.task["lifecycle"] == "done" ? .success : .neutral)
+            StudioBadge(label, badgeTone)
                 .fixedSize(horizontal: false, vertical: true)
             Text(verbatim: ticket.task["title"].text)
-                .font(.system(size: 15, weight: .semibold)).lineLimit(3).fixedSize(horizontal: false, vertical: true)
-            VStack(alignment: .leading, spacing: 6) {
-                Label(ticket.teamLabel, systemImage: ticket.boardWorkflow == "trip" ? "person.2" : "terminal")
-                Label(ticket.location, systemImage: ticket.originalFolder ? "folder" : "arrow.triangle.branch")
-                if ticket.task["task_access"]["state"] == "active" {
-                    Label("Full access on", systemImage: "lock.open")
-                        .foregroundColor(.accentColor)
-                }
-            }.font(.callout).foregroundColor(studio.muted)
-            if ticket.column == .review {
-                Divider()
-                Label("Review result", systemImage: "arrow.right").font(.body.weight(.semibold)).foregroundColor(.accentColor)
-            } else if position != nil {
-                Divider()
-                Label(progress, systemImage: "clock").font(.callout).foregroundColor(.secondary).fixedSize(horizontal: false, vertical: true)
-            } else if ticket.liveCount > 0 {
-                Divider()
-                Label(ticket.liveCount == 1 ? "1 live session" : "\(ticket.liveCount) live sessions", systemImage: "play.circle")
-                    .font(.callout).foregroundColor(studio.colors.accent)
+                .font(studio.body.weight(.semibold)).lineLimit(3).fixedSize(horizontal: false, vertical: true)
+            metadata
+            if position != nil && ticket.lane == .attention && ticket.status != progress {
+                Text(verbatim: ticket.status).font(studio.secondary.weight(.semibold)).foregroundColor(studio.colors.warning)
             }
+            if !progress.isEmpty && !label.contains(progress) {
+                Label(progress, systemImage: ticket.lane == .attention ? "bell" : "clock")
+                    .font(studio.secondary).foregroundColor(studio.colors.text).fixedSize(horizontal: false, vertical: true)
+            }
+            footer
         }
-        .padding(studio.compact ? 10 : 14).frame(maxWidth: .infinity, alignment: .leading)
+        .multilineTextAlignment(.leading)
+        .padding(studio.controlInset).frame(maxWidth: .infinity, alignment: .leading)
         .background(shape.fill(studio.colors.paper))
         .overlay(shape.stroke(selected || hovered ? studio.colors.accent : studio.border,
                               lineWidth: selected ? 2 : 1))
         .contentShape(shape)
         .onHover { hovered = $0 }
-        .help(ticket.task["title"].text + "\n" + progress + "\n" + ticket.id)
+        .help(tooltip)
+        .accessibilityElement(children: .combine)
         .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
+    private var metadata: some View {
+        VStack(alignment: .leading, spacing: studio.rowGap) {
+            Text(verbatim: ticket.task.prioritySummary).fontWeight(.semibold).foregroundColor(studio.colors.text)
+            Label(ticket.teamLabel, systemImage: ticket.boardWorkflow == "trip" ? "person.2" : "terminal")
+            Label(ticket.location, systemImage: ticket.originalFolder ? "folder" : "arrow.triangle.branch")
+            if ticket.task["task_access"]["state"] == "active" {
+                Label("Full access on", systemImage: "lock.open")
+                    .foregroundColor(studio.colors.accent)
+            }
+        }.font(studio.secondary).foregroundColor(studio.muted)
+    }
+
+    @ViewBuilder private var footer: some View {
+        if ticket.column == .review {
+            Divider()
+            Label("Review result", systemImage: "arrow.right").font(studio.body.weight(.semibold)).foregroundColor(studio.colors.accent)
+        } else if position == nil && ticket.liveCount > 0 {
+            Divider()
+            Label(ticket.liveCount == 1 ? "1 live session" : "\(ticket.liveCount) live sessions", systemImage: "play.circle")
+                .font(studio.secondary).foregroundColor(studio.colors.accent)
+        }
     }
 }

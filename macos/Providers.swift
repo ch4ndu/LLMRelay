@@ -8,7 +8,7 @@ struct ProvidersView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            VStack(alignment: .leading, spacing: 8) {
+            VStack(alignment: .leading, spacing: studio.gap) {
                 HStack {
                     Picker("AI tools", selection: Binding(get: { model.providerTab }, set: { model.openProviders($0) })) {
                         ForEach(DesktopProviderTab.allCases, id: \.self) { tab in
@@ -32,7 +32,7 @@ struct ProvidersView: View {
             }.padding(studio.gap).background(studio.colors.paper)
             Divider()
             ScrollView {
-                VStack(alignment: .leading, spacing: 14) {
+                VStack(alignment: .leading, spacing: studio.gap) {
                     switch model.providerTab {
                     case .overview:
                         ProviderInspection(model: model)
@@ -78,7 +78,7 @@ private func modelSummary(_ item: J) -> String {
 }
 
 private func facts(_ text: String) -> some View {
-    Text(verbatim: text).font(.callout).foregroundColor(.secondary).textSelection(.enabled)
+    Text(verbatim: text).modifier(StudioSecondaryFont()).foregroundColor(.secondary).textSelection(.enabled)
         .fixedSize(horizontal: false, vertical: true)
 }
 
@@ -494,7 +494,7 @@ struct InlineSetupTools: View {
     var body: some View {
         VStack(alignment: .leading, spacing: studio.gap) {
             HStack {
-                VStack(alignment: .leading, spacing: 5) {
+                VStack(alignment: .leading, spacing: studio.rowGap) {
                     Text("Installed versions").font(.title3.bold())
                     facts("Sign in through each tool’s CLI. You can skip tools you won’t use.")
                 }
@@ -516,12 +516,12 @@ struct InlineSetupTools: View {
         let choice = ModelChoice(provider: provider)
         let checking = inspections.checking.contains(provider)
         let failure = inspections.failures[provider]
-        return VStack(alignment: .leading, spacing: 4) {
-            HStack(spacing: 12) {
+        return VStack(alignment: .leading, spacing: studio.rowGap) {
+            HStack(spacing: studio.gap) {
                 Image(systemName: "cpu").foregroundColor(studio.colors.accent)
                     .frame(width: studio.row, height: studio.row)
-                    .background(studio.colors.soft, in: RoundedRectangle(cornerRadius: 10))
-                VStack(alignment: .leading, spacing: 4) {
+                    .background(studio.colors.soft, in: RoundedRectangle(cornerRadius: studio.radius))
+                VStack(alignment: .leading, spacing: studio.rowGap) {
                     Text(verbatim: providerName(provider)).font(.headline)
                     if let failure { facts(failure) }
                     else if let item {
@@ -720,9 +720,9 @@ private struct ProviderInspection: View {
     @EnvironmentObject private var inspections: ProviderInspections
 
     var body: some View {
-        HStack(alignment: .center, spacing: 12) {
-            VStack(alignment: .leading, spacing: 4) {
-                Text("AI tools on this Mac").font(.title2.bold()).accessibilityAddTraits(.isHeader)
+        HStack(alignment: .center, spacing: studio.gap) {
+            VStack(alignment: .leading, spacing: studio.rowGap) {
+                Text("AI tools on this Mac").font(studio.title).accessibilityAddTraits(.isHeader)
                 facts("Sign in through each tool’s CLI. Free local checks send no AI requests.")
             }
             Spacer()
@@ -1101,10 +1101,10 @@ private struct ProviderRow: View {
         let name = providerName(provider)
         let item = inspections.results[provider]
         let current = inspections.checking.contains(provider)
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 12) {
+        VStack(alignment: .leading, spacing: studio.gap) {
+            HStack(spacing: studio.gap) {
                 Image(systemName: "cpu").font(.title2).foregroundColor(.accentColor)
-                VStack(alignment: .leading, spacing: 4) {
+                VStack(alignment: .leading, spacing: studio.rowGap) {
                     HStack {
                         Text(verbatim: name).font(.headline).accessibilityAddTraits(.isHeader)
                         if let item, item.signedIn && !item.version.isEmpty {
@@ -1159,7 +1159,7 @@ private struct InstallationFacts: View {
 
     var body: some View {
         let installation = item.installation
-        VStack(alignment: .leading, spacing: 5) {
+        VStack(alignment: .leading, spacing: studio.rowGap) {
             if item.version.isEmpty {
                 Text(verbatim: item.installationIssue).foregroundColor(studio.colors.warning)
                 facts("Last checked " + item.checked.formatted(date: .abbreviated, time: .standard))
@@ -1176,7 +1176,7 @@ private struct InstallationFacts: View {
                 facts("If AGY needs its tools, open the session and enter /mcp. Close the panel when the tools appear, then choose Finish typing.")
             }
             StudioDisclosure("Supported versions by feature") {
-                VStack(alignment: .leading, spacing: 5) {
+                VStack(alignment: .leading, spacing: studio.rowGap) {
                     facts("Single agent · " + versions("writer"))
                     facts("TRIP · " + versions("trip"))
                     if item.provider != "agy" && !installation["guidance"].text.isEmpty { facts(installation["guidance"].text) }
@@ -1242,14 +1242,15 @@ enum GeminiQuota {
 
 @MainActor
 private struct ProviderCapacity: View {
+    @Environment(\.studio) private var studio
     @ObservedObject var model: DesktopModel
     @EnvironmentObject private var inspections: ProviderInspections
 
     var body: some View {
         let capacity = model.state["resources"]["capacity"]
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: studio.gap) {
             HStack {
-                Text("Account usage").font(.title2.bold()).accessibilityAddTraits(.isHeader)
+                Text("Account usage").font(studio.title).accessibilityAddTraits(.isHeader)
                 Spacer()
                 Button("Compare usage in History") {
                     model.navigate(.history)

@@ -105,9 +105,9 @@ struct ChatView: View {
                 }
                 TextField("Find a chat", text: $search).desktopFind()
                 Text("\(chat.chatActiveCount) of \(chat["open_limit"].number ?? 0) open across all folders")
-                    .font(.callout).foregroundColor(studio.muted)
+                    .font(studio.secondary).foregroundColor(studio.muted)
                 ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 5) {
+                    LazyVStack(alignment: .leading, spacing: studio.rowGap) {
                         if rows.isEmpty {
                             Text(search.isEmpty ? "No chats in this view." : "No matching chats.")
                             if !model.projectID.isEmpty {
@@ -119,13 +119,13 @@ struct ChatView: View {
                             let selected = model.chatTarget == target
                             let project = model.state.row("projects", row["project_id"].text)
                             Button { model.showChats(project: model.projectID, target: target) } label: {
-                                VStack(alignment: .leading, spacing: 4) {
+                                VStack(alignment: .leading, spacing: studio.rowGap) {
                                     Text(verbatim: row["title"].text).fontWeight(.semibold).lineLimit(2)
                                     Text(verbatim: (project["display_name"].present ? project["display_name"].text : row["folder"].text))
                                         .lineLimit(1).truncationMode(.middle)
-                                    Text(verbatim: row.chatProfile.chatModelLabel + " · " + row.chatStatus).font(.callout).foregroundColor(studio.muted)
-                                }.padding(10).frame(maxWidth: .infinity, alignment: .leading)
-                                    .background(selected ? studio.colors.soft : Color.clear, in: RoundedRectangle(cornerRadius: 9))
+                                    Text(verbatim: row.chatProfile.chatModelLabel + " · " + row.chatStatus).font(studio.secondary).foregroundColor(studio.muted)
+                                }.padding(studio.gap).frame(maxWidth: .infinity, alignment: .leading)
+                                    .background(selected ? studio.colors.soft : Color.clear, in: RoundedRectangle(cornerRadius: studio.radius))
                                     .contentShape(Rectangle())
                             }.buttonStyle(.plain).accessibilityAddTraits(selected ? .isSelected : [])
                                 .disabled(!model.terminalOwner.isEmpty)
@@ -197,7 +197,7 @@ private struct NewChat: View {
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 14) {
+            VStack(alignment: .leading, spacing: studio.gap) {
                 Text("New chat").font(studio.title).accessibilityAddTraits(.isHeader)
                 Picker("Model and effort", selection: $selection) {
                     ForEach(chat.chatProfiles, id: \.chatModelLabel) { option in
@@ -205,7 +205,7 @@ private struct NewChat: View {
                     }
                 }.accessibilityLabel("Chat model and effort")
                 Text("This choice applies to the new conversation. To change it later, open a new chat.")
-                    .font(.callout).foregroundColor(studio.muted)
+                    .font(studio.secondary).foregroundColor(studio.muted)
                 TextField("Chat title", text: $title).textFieldStyle(.roundedBorder)
                 Text("Starting folder").font(.headline)
                 HStack {
@@ -224,7 +224,7 @@ private struct NewChat: View {
                 ChatQuota(model: model, row: nil)
                 Text("This chat uses no task slot. Claude’s session ends when you close the chat. AgentPane records output only. Replies can repeat your words or contain private information.")
                 Text("Codex and Antigravity haven’t passed the required isolation checks. Ask separately is unavailable because read-only access hasn’t been verified for the CLI and its tools.")
-                    .font(.callout).foregroundColor(studio.muted)
+                    .font(studio.secondary).foregroundColor(studio.muted)
                 if let issue { Text(verbatim: issue).foregroundColor(studio.colors.warning) }
                 HStack {
                     Button("Open chat…") { open() }.desktopAction(.primary).disabled(issue != nil)
@@ -316,7 +316,7 @@ private struct ChatDetail: View {
                     }
                 }
                 Text(verbatim: chatMode(row.chatProfile) + " · " + row["folder"].text)
-                    .font(.callout).textSelection(.enabled)
+                    .font(studio.secondary).textSelection(.enabled)
                 if row["folder_unverified"].flag {
                     ChatWarning("Task starts are waiting. Reconnect the original folder and recheck it, or close this chat. A replacement folder with the same name cannot take its place.")
                     Button("Recheck folder") { model.recheckFolder(row) }
@@ -342,7 +342,7 @@ private struct ChatDetail: View {
                 ChatRecordingControls(model: model, row: row)
                 if let reason = model.chatBlock(), model.terminalOwner.isEmpty { Text(verbatim: reason) }
                 Text("Closing the window leaves open chats running. Quit asks before stopping them. No conversation is resumed automatically.")
-                    .font(.callout).foregroundColor(studio.muted)
+                    .font(studio.secondary).foregroundColor(studio.muted)
             }.padding(4).frame(maxWidth: .infinity, alignment: .leading)
         }
     }
@@ -350,6 +350,7 @@ private struct ChatDetail: View {
 
 @MainActor
 private struct ChatDisplay: View {
+    @Environment(\.studio) private var studio
     @ObservedObject var model: DesktopModel
     let row: J
     let height: CGFloat
@@ -365,7 +366,7 @@ private struct ChatDisplay: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: studio.rowGap) {
             HStack {
                 if terminal.failed {
                     Button("Reconnect to output") { retry += 1; model.refresh() }
@@ -383,13 +384,13 @@ private struct ChatDisplay: View {
                 }
                 Spacer()
                 Button("Jump to latest") { (terminal.display?.documentView as? NSTextView)?.scrollToEndOfDocument(nil) }
-            }
+            }.frame(minHeight: studio.metrics.terminalHeaderHeight)
             if terminal.missingOutput {
                 ChatWarning("Some earlier output is missing from this view. Review the current screen before continuing.")
             }
             WatchTerminalView(terminal: terminal)
                 .frame(height: height).background(Color(white: 0.07))
-                .clipShape(RoundedRectangle(cornerRadius: 10))
+                .clipShape(RoundedRectangle(cornerRadius: studio.radius))
                 .accessibilityLabel(terminal.recording ? "Saved Claude output" : "Claude terminal")
             if !terminal.notice.isEmpty { Text(verbatim: terminal.notice) }
             if !terminal.recording && !terminal.failed { messageControls }
@@ -415,11 +416,11 @@ private struct ChatDisplay: View {
                 } else {
                     Text("Review the latest output, then connect to write a message. Only Send submits text.")
                 }
-            }.font(.callout)
+            }.font(studio.secondary)
             if terminal.hasComposer {
                 HStack(alignment: .bottom) {
                     ChatComposer(terminal: terminal, editable: terminal.editorEnabled)
-                        .frame(maxWidth: .infinity).frame(height: 64)
+                        .frame(maxWidth: .infinity).frame(height: max(64, studio.bodySize * 5))
                     Button("Send") { terminal.sendMessage() }
                         .desktopAction(.primary).keyboardShortcut(.return, modifiers: .command)
                         .disabled(!terminal.canSend)
@@ -428,13 +429,14 @@ private struct ChatDisplay: View {
             }
         }
         if terminal.attached {
-            Text("Disconnect to manage the recording or close the chat.").font(.callout)
+            Text("Disconnect to manage the recording or close the chat.").font(studio.secondary)
         }
     }
 }
 
 @MainActor
 private struct ChatComposer: NSViewRepresentable {
+    @Environment(\.studio) private var studio
     let terminal: ChatTerminal
     let editable: Bool
 
@@ -446,7 +448,6 @@ private struct ChatComposer: NSViewRepresentable {
         let text = ChatMessageText(frame: NSRect(x: 0, y: 0, width: 0, height: 56))
         text.terminal = terminal
         terminal.composer = text
-        text.font = .systemFont(ofSize: NSFont.systemFontSize)
         text.textContainerInset = NSSize(width: 5, height: 5)
         text.isEditable = editable
         text.isSelectable = true
@@ -472,8 +473,9 @@ private struct ChatComposer: NSViewRepresentable {
     }
 
     func updateNSView(_ scroll: NSScrollView, context: Context) {
-        guard let text = scroll.documentView as? ChatMessageText, text.isEditable != editable else { return }
-        text.isEditable = editable
+        guard let text = scroll.documentView as? ChatMessageText else { return }
+        if text.font?.pointSize != studio.bodySize { text.font = .systemFont(ofSize: studio.bodySize) }
+        if text.isEditable != editable { text.isEditable = editable }
     }
 
     static func dismantleNSView(_ scroll: NSScrollView, coordinator: ()) {

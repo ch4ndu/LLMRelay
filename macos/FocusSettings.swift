@@ -30,18 +30,18 @@ struct FocusSettings: View {
         GeometryReader { geometry in
             HStack(spacing: 0) {
                 ScrollView {
-                    VStack(spacing: 4) {
+                    VStack(spacing: studio.rowGap) {
                         ForEach(FocusSettingsSection.allCases.filter { $0 != .chats || (!offline && !model.state["chat"].isNull) }, id: \.self) { item in
                             Button { if item != section { choose(item) } } label: {
-                                Text(item.rawValue).font(.body.weight(section == item ? .semibold : .regular))
+                                Text(item.rawValue).font(studio.body.weight(section == item ? .semibold : .regular))
                                     .multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true)
-                                    .padding(.horizontal, 16)
+                                    .padding(.horizontal, studio.controlInset)
                                     .frame(maxWidth: .infinity, minHeight: studio.row, alignment: .leading)
                                     .background(section == item ? studio.colors.soft : Color.clear)
                                     .overlay(alignment: .leading) {
                                         if section == item { studio.colors.selection.frame(width: 5) }
                                     }
-                                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                                    .clipShape(RoundedRectangle(cornerRadius: studio.radius))
                                     .contentShape(Rectangle())
                             }.buttonStyle(.plain)
                                 .accessibilityAddTraits(section == item ? .isSelected : [])
@@ -113,7 +113,7 @@ struct FocusSettings: View {
                     default: FocusAppearance()
                     }
                 }
-                .padding(studio.inset + 8).frame(maxWidth: .infinity, alignment: .leading)
+                .padding(studio.inset).frame(maxWidth: .infinity, alignment: .leading)
             }.id(section)
         }
     }
@@ -182,12 +182,16 @@ private struct FocusAppearance: View {
     @Environment(\.studio) private var studio
     @Environment(\.colorScheme) private var scheme
     @AppStorage("workspacePalette") private var palette = StudioPalette.honey.rawValue
-    @AppStorage("workspaceSpacing") private var spacing = "comfortable"
+    @AppStorage("workspaceSpacing") private var spacing: String?
     @AppStorage("workspaceAppearance") private var mode = "system"
     @AppStorage("workspaceIcon") private var icon: AppIcon = .flare
 
+    private var density: Binding<StudioDensity> {
+        Binding(get: { StudioDensity(preference: spacing) }, set: { spacing = $0.rawValue })
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: studio.inset) {
+        VStack(alignment: .leading, spacing: studio.gap) {
             HStack {
                 Text("Mode").font(.headline)
                 Spacer()
@@ -199,20 +203,18 @@ private struct FocusAppearance: View {
             }
             Divider()
             Text("Theme").font(.headline)
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 78), spacing: 6)], spacing: 12) {
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 78), spacing: studio.rowGap)], spacing: studio.gap) {
                 ForEach(StudioPalette.allCases, id: \.self) { theme in
                     choice(theme)
                 }
             }
             Divider()
-            HStack {
-                Text("Spacing").font(.headline)
-                Spacer()
-                Picker("Spacing", selection: $spacing) {
-                    Text("Comfortable").tag("comfortable")
-                    Text("Compact").tag("compact")
-                }.pickerStyle(.segmented).labelsHidden().frame(maxWidth: 304)
-            }
+            Text("Density").font(.headline)
+            Picker("Density", selection: density) {
+                ForEach(StudioDensity.allCases, id: \.self) { choice in
+                    Text(choice.rawValue.capitalized).tag(choice)
+                }
+            }.pickerStyle(.segmented).labelsHidden().accessibilityLabel("Density")
             Divider()
             AppIconPicker(selection: $icon)
         }
@@ -222,7 +224,7 @@ private struct FocusAppearance: View {
         let colors = theme.colors(dark: scheme == .dark)
         let selected = theme == (StudioPalette(rawValue: palette) ?? .honey)
         return Button { palette = theme.rawValue } label: {
-            VStack(spacing: 7) {
+            VStack(spacing: studio.rowGap) {
                 HStack(spacing: 0) {
                     colors.decision
                     colors.accent
@@ -231,7 +233,7 @@ private struct FocusAppearance: View {
                 .frame(width: 42, height: 42).clipShape(Circle())
                 .overlay(Circle().stroke(studio.border))
                 .padding(4).overlay(Circle().stroke(selected ? studio.colors.selection : .clear, lineWidth: 2))
-                Text(theme.rawValue).font(.callout).multilineTextAlignment(.center)
+                Text(theme.rawValue).font(studio.secondary).multilineTextAlignment(.center)
                     .fixedSize(horizontal: false, vertical: true)
             }.frame(maxWidth: .infinity, alignment: .top).contentShape(Rectangle())
         }

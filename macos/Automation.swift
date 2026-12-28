@@ -235,7 +235,7 @@ private struct AutomationScroll<Content: View>: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
             Group {
                 if separateCards { stack } else { stack.studioCard() }
-            }.padding(1).padding(.trailing, 8)
+            }.padding(1).padding(.trailing, studio.gap)
         }
     }
 }
@@ -1539,6 +1539,7 @@ private struct TaskNotes: View {
 
     var body: some View {
         Text("Notes for \(task["title"].text)").font(studio.title).accessibilityAddTraits(.isHeader)
+        Text(verbatim: task.prioritySummary).font(studio.secondary).foregroundColor(studio.muted)
         if !notes["admission_hold"].isNull { noteText(notes["admission_hold"].text) }
         if !preparation["hold_reason"].isNull { noteText(preparation["hold_reason"].text) }
         if retired {
@@ -2015,7 +2016,7 @@ private struct RecipeSetupLink: View {
     let scope: AutomationScope
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: studio.gap) {
             if scope.project["archived"].flag {
                 Label("Project archived", systemImage: "archivebox").font(.headline)
                 Text("Choose an active project to create drafts or enable schedules. You can still review history and pause or archive schedules here.")
@@ -2053,9 +2054,9 @@ private struct Recipes: View {
                     Label("New template", systemImage: "plus")
                 }.desktopAction(items.isEmpty ? .primary : .secondary).disabled(editing != nil)
             }
-            LazyVStack(alignment: .leading, spacing: studio.compact ? 4 : 8) {
+            LazyVStack(alignment: .leading, spacing: studio.rowGap) {
                 ForEach(items, id: \.id) { item in
-                    let status = item.workflowName + (item["archived"].flag ? " · Archived" : "")
+                    let status = item.workflowName + " · " + item.prioritySummary + (item["archived"].flag ? " · Archived" : "")
                     LibraryRow(title: item.revisionLabel, subtitle: status, selected: item.id == (editing ?? selected)?.id) {
                         guard scope.current, editing == nil else { return }
                         selectedID = item.id
@@ -2091,7 +2092,8 @@ private struct Recipes: View {
             StudioBadge(item.workflowName)
             if item["archived"].flag { StudioBadge("Archived") }
         }
-        Text(verbatim: item["title"].text).font(.headline)
+        Text(verbatim: item["title"].text).font(studio.body.weight(.semibold))
+        Text(verbatim: item.prioritySummary)
         Text("Review each draft before you queue it. Queue rules decide when work starts.")
             .foregroundColor(studio.muted)
         StudioDisclosure("Template details and versions") {
@@ -2140,7 +2142,7 @@ private struct Recipes: View {
         let lines = recipe["acceptance_criteria"].items.map(\.text)
         let criteria = lines.isEmpty && recipe["family"] == "single_agent" ? recipe.finishLine : lines.joined(separator: "\n")
         let tests = recipe["required_check_ids"].items.map { scope.checkName($0.text) }
-        return "\(recipe["title"].text) · priority \(recipe["priority"].digits)\n\(recipe["description"].text)\n\(criteria)\nRequired tests · \(tests.isEmpty ? "None" : tests.joined(separator: "\n"))"
+        return "\(recipe["title"].text) · \(recipe.prioritySummary)\n\(recipe["description"].text)\n\(criteria)\nRequired tests · \(tests.isEmpty ? "None" : tests.joined(separator: "\n"))"
     }
 
     private func create(_ item: J) {
@@ -2180,7 +2182,8 @@ private struct Recipes: View {
 // A setup detour keeps the original revision for concurrency checks.
 struct RecipeSetupReturn: Equatable {
     let base: J
-    let name, title, description, criteria, priority: String
+    let name, title, description, criteria: String
+    let priority: Int64
     let single: Bool
     let configuration, profile: String
     let selected: [String]
@@ -2198,7 +2201,7 @@ private struct RecipeEditor: View {
     @State private var title: String
     @State private var description: String
     @State private var criteria: String
-    @State private var priority: String
+    @State private var priority: Int64
     @State private var single: Bool
     @State private var configuration: String
     @State private var profile: String
@@ -2217,7 +2220,7 @@ private struct RecipeEditor: View {
         _title = State(initialValue: base["title"].text)
         _description = State(initialValue: base["description"].text)
         _criteria = State(initialValue: base["acceptance_criteria"].items.map(\.text).joined(separator: "\n"))
-        _priority = State(initialValue: base.isNull ? "0" : base["priority"].digits)
+        _priority = State(initialValue: base["priority"].number ?? 0)
         _single = State(initialValue: single)
         let writer = base.isNull ? defaultWriter : base
         _configuration = State(initialValue: single ? writer?["execution_config_revision_id"].text ?? "" : scope.tripConfig.text)
@@ -2317,7 +2320,6 @@ private struct RecipeEditor: View {
         if !J.validDraftContent(description: description, criteria: rows) {
             return "Use up to 2,000 bytes per requirement, or the full description as the only requirement."
         }
-        if Int64(priority) == nil { return "Enter a whole number for priority." }
         if single {
             if config.isNull { return "Choose project settings." }
             if !agentReady { return "Choose an agent checked for these project settings." }
@@ -2336,7 +2338,7 @@ private struct RecipeEditor: View {
         AutomationScroll { fields }
         Divider()
         if let issue = setupIssue ?? fieldIssue {
-            Label(issue, systemImage: "info.circle").font(.callout).foregroundColor(studio.colors.warning)
+            Label(issue, systemImage: "info.circle").font(studio.secondary).foregroundColor(studio.colors.warning)
         }
         HStack {
             Button("Discard edits…", action: discard)
@@ -2359,7 +2361,7 @@ private struct RecipeEditor: View {
                 Button("Review current tests") { configuration = scope.tripConfig.text }.desktopAction(.secondary)
             }
         }
-        VStack(alignment: .leading) {
+        VStack(alignment: .leading, spacing: studio.gap) {
             Text("Template name")
             TextField("Template name", text: $name)
             Text("Task title")
@@ -2369,8 +2371,9 @@ private struct RecipeEditor: View {
             if single && criteria.trimmed.isEmpty {
                 Text(verbatim: "Finish line · " + (rows.first ?? "")).fixedSize(horizontal: false, vertical: true)
             }
-            Text("Priority")
-            TextField("Priority", text: $priority)
+            Text(verbatim: "Priority · " + priorityLabel(priority)).font(studio.body.weight(.semibold))
+            Text("To change priority before starting, create a draft. In the task details, open Task settings → Edit task.")
+                .font(studio.secondary).foregroundColor(studio.muted).fixedSize(horizontal: false, vertical: true)
         }
         if setupIssue == nil {
             Divider()
@@ -2517,7 +2520,7 @@ private struct RecipeEditor: View {
     }
 
     private func save() {
-        guard canSave, let priority = Int64(priority) else { return }
+        guard canSave else { return }
         let checkIDs = J.array(selected.map(J.string))
         var recipe: J = ["name": .string(name), "title": .string(title), "description": .string(description),
                          "acceptance_criteria": .array(rows.map(J.string)), "priority": .int(priority)]
@@ -2538,7 +2541,7 @@ private struct RecipeEditor: View {
         let removed = base["required_check_ids"].items.filter { !selected.contains($0.text) }.map { scope.checkName($0.text) }
         let detail = "\(name) · \(family)\nConfiguration \(configuration)\nProfile \(profile)\nRequired tests · \(tests.isEmpty ? "None" : tests.joined(separator: "\n"))\n"
             + (removed.isEmpty ? "" : "Removed tests · \(removed.joined(separator: "\n"))\n")
-            + "\(title) · priority \(priority)\n\(description)\n\(rows.joined(separator: "\n"))\nExisting tasks and schedules keep their current template versions."
+            + "\(title) · Priority · \(priorityLabel(priority))\n\(description)\n\(rows.joined(separator: "\n"))\nExisting tasks and schedules keep their current template versions."
         scope.change(.recipe, base: base, fields: fields, outcome: "saved", title: "Save template", detail: detail, saved: { _ in close() })
     }
 }
@@ -2791,7 +2794,7 @@ private struct DraftSchedules: View {
                     Label("New draft schedule", systemImage: "plus")
                 }.desktopAction(items.isEmpty ? .primary : .secondary).disabled(editing != nil)
             }
-            LazyVStack(alignment: .leading, spacing: studio.compact ? 4 : 8) {
+            LazyVStack(alignment: .leading, spacing: studio.rowGap) {
                 ForEach(items, id: \.id) { item in
                     let mode = item.draftSchedule ? "Draft only" : "Legacy · Automatic starts blocked"
                     LibraryRow(title: item.scheduleLabel, subtitle: mode, selected: item.id == (editing ?? selected)?.id) {
@@ -3098,6 +3101,7 @@ private struct HistoricalGrant: View {
 
 @MainActor
 private struct Occurrence: View {
+    @Environment(\.studio) private var studio
     let scope: AutomationScope
     let schedule, fire: J
     @Binding var requested: Set<String>
@@ -3120,8 +3124,8 @@ private struct Occurrence: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            noteText("\(scheduleTime(fire["scheduled_for_utc"])) · \(fire["outcome"].words)").font(.headline)
+        VStack(alignment: .leading, spacing: studio.rowGap) {
+            noteText("\(scheduleTime(fire["scheduled_for_utc"])) · \(fire["outcome"].words)").font(studio.body.weight(.semibold))
             noteText("Occurrence \(fire.id) · \(fire["invocations_spent"].digits) invocations · \(reserved ? "allowance reserved" : "no reservation")")
             if !fire["runtime_deadline_utc"].isNull {
                 noteText("Run time limit · \(scheduleTime(fire["runtime_deadline_utc"]))")
@@ -3132,6 +3136,7 @@ private struct Occurrence: View {
                 if task.isNull {
                     Text("The recorded task is unavailable in this project.")
                 } else {
+                    Text(verbatim: task.prioritySummary).font(studio.secondary).foregroundColor(studio.muted)
                     Button("Open task · \(task["title"].text)") {
                         guard scope.current else { scope.model.showError(DesktopError.stale.localizedDescription); return }
                         scope.model.openOverview(.tickets, revision: scope.state["revision"].text, project: scope.project.id, task: task.id)

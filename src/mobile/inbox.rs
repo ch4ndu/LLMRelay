@@ -7,6 +7,7 @@ use anyhow::{ensure, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::cmp::Reverse;
 use std::time::{Duration, Instant};
 
 #[cfg(test)]
@@ -51,7 +52,8 @@ pub(super) fn handle(call: &Call<'_>, request: Request) -> Result<Value> {
             }
             Request::Tasks { offset, boundary } => {
                 let mut tasks = tasks(db, &project, None, boot, true)?;
-                tasks.sort_by_key(|t| (t.wait, std::cmp::Reverse(t.updated)));
+                // Stable sorting keeps the query's task ID order for exact ties.
+                tasks.sort_by_key(|t| (t.wait, Reverse(t.priority), Reverse(t.updated)));
                 page(&tasks, offset, &boundary, false)
             }
             Request::Check { task } => {
@@ -112,6 +114,8 @@ struct Fact {
     completed: bool,
     attempts: usize,
     wait: Wait,
+    #[serde(skip)]
+    priority: Option<i64>,
     since: Option<i64>,
     episode: Option<String>,
     key: String,
@@ -141,7 +145,7 @@ fn tasks(
                AND {} AND julianday(pr.deadline_at)>julianday('now')
              ORDER BY pr.created_at,pr.id LIMIT 1),
             (SELECT r.id FROM recovery_records r WHERE r.attempt_id=a.id AND r.state='attention_required'
-             ORDER BY r.created_at,r.id LIMIT 1)
+             ORDER BY r.created_at,r.id LIMIT 1),t.priority
          {TASKS} ORDER BY t.id LIMIT {}",
         crate::permissions::ACTIONABLE_REQUEST_SQL,
         TASK_LIMIT + 1
@@ -273,6 +277,11 @@ fn tasks(
             completed,
             attempts,
             wait,
+            priority: if compare && wait != Wait::Clear {
+                Some(row.get(13)?)
+            } else {
+                None
+            },
             since: since.as_deref().map(summary::millis).transpose()?,
             episode,
             revision,

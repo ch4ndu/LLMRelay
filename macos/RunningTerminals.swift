@@ -23,7 +23,8 @@ struct RunningTerminals: View {
                     model.sessionTab = 1
                 }
             }
-            .padding(studio.inset)
+            .padding(.horizontal, studio.inset)
+            .padding(.bottom, studio.gap)
         } else {
             Text("This selection changed. Refresh Queue and choose the running task again.")
                 .foregroundColor(studio.muted).padding(studio.inset)

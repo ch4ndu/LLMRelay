@@ -32,16 +32,31 @@ struct AwayMarker: Codable, Equatable {
     }
 
     func changes(_ tickets: [WorkspaceTicket]) -> [WorkspaceTicket] {
-        tickets.filter { tasks[Self.key($0)] != Self.signature($0) }.sorted {
-            if $0.awayRank != $1.awayRank { return $0.awayRank < $1.awayRank }
-            let lhs = $0.lastActivity ?? .distantPast, rhs = $1.lastActivity ?? .distantPast
-            if lhs != rhs { return lhs > rhs }
-            return $0.id < $1.id
-        }
+        tickets.filter { tasks[Self.key($0)] != Self.signature($0) }
     }
 
     func removed(_ tickets: [WorkspaceTicket]) -> Int {
         Set(tasks.keys).subtracting(tickets.map(Self.key)).count
+    }
+}
+
+private extension TaskAttention {
+    func awayOrder(_ tickets: [WorkspaceTicket], newestFirst: Bool) -> [WorkspaceTicket] {
+        let actions = tickets.filter { $0.lane == .attention || $0.column == .review }
+        let ranks = Dictionary(actions.map { ($0.id, rank(first(for: $0), ticket: $0)) },
+                               uniquingKeysWith: { first, _ in first })
+        return tickets.sorted {
+            if $0.awayRank != $1.awayRank { return $0.awayRank < $1.awayRank }
+            if let lhs = ranks[$0.id], let rhs = ranks[$1.id], lhs != rhs { return lhs < rhs }
+            if $0.column != .done {
+                let lhs = $0.task["priority"].number ?? 0, rhs = $1.task["priority"].number ?? 0
+                if lhs != rhs { return lhs > rhs }
+            }
+            guard newestFirst else { return false }
+            let lhs = $0.lastActivity ?? .distantPast, rhs = $1.lastActivity ?? .distantPast
+            if lhs != rhs { return lhs > rhs }
+            return $0.id < $1.id
+        }
     }
 }
 
@@ -106,12 +121,14 @@ extension DesktopModel {
     }
 }
 
+@MainActor
 struct WhileAwayButton: View {
     @ObservedObject var model: DesktopModel
     @State private var showing = false
     @State private var marker: AwayMarker?
     @State private var chosenProject = ""
     @State private var openedKey = ""
+    @State private var counts = [String: Int]()
 
     private var project: J {
         model.state.row("projects", model.workspaceProjectID.isEmpty ? chosenProject : model.workspaceProjectID)
@@ -120,45 +137,71 @@ struct WhileAwayButton: View {
         guard let identity = model.identity, !project.id.isEmpty else { return "" }
         return model.awayHistory.scope(identity, project)
     }
-    private var tickets: [WorkspaceTicket] { model.workspaceIndex.byProject[project.id] ?? [] }
-    private var count: Int { (marker?.changes(tickets).count ?? 0) + (marker?.removed(tickets) ?? 0) }
-    private var available: Bool { !key.isEmpty && !model.readOnly && !model.workspaceIndex.restoreHeld }
+    private var available: Bool { model.identity != nil && !model.readOnly && !model.workspaceIndex.restoreHeld }
+
+    private func refreshCounts() {
+        guard let identity = model.identity else { counts = [:]; return }
+        var updates = [String: Int]()
+        for choice in model.state["projects"].items where model.workspaceProjectID.isEmpty || choice.id == model.workspaceProjectID {
+            let key = model.awayHistory.scope(identity, choice)
+            guard let baseline = model.awayHistory.load(key) else { continue }
+            let tickets = model.workspaceIndex.byProject[choice.id] ?? []
+            updates[choice.id] = baseline.changes(tickets).count + baseline.removed(tickets)
+        }
+        counts = updates
+    }
+
+    private func open(_ choice: J, from origin: DesktopBinding) {
+        guard available, origin == model.binding, let identity = model.identity, !choice.id.isEmpty,
+              model.workspaceProjectID.isEmpty || model.workspaceProjectID == choice.id,
+              model.state.row("projects", choice.id) == choice else {
+            model.showError(DesktopError.stale.localizedDescription)
+            return
+        }
+        chosenProject = choice.id
+        openedKey = model.awayHistory.scope(identity, choice)
+        marker = model.awayHistory.load(openedKey)
+        showing = true
+    }
 
     var body: some View {
+        let origin = model.binding
+        let choice = project
+        let count = model.workspaceProjectID.isEmpty ? counts.values.reduce(0, +) : (counts[choice.id] ?? 0)
+        let tracked = model.workspaceProjectID.isEmpty ? !counts.isEmpty : counts[choice.id] != nil
+        let queueTitle = tracked ? "While away (\(count))" : "While away"
         Group {
             if model.workspaceProjectID.isEmpty {
-                Menu("While away") {
-                    ForEach(model.state["projects"].items, id: \.id) { choice in
-                        Button(choice["display_name"].text) {
-                            guard let identity = model.identity, model.state.row("projects", choice.id) == choice else { return }
-                            chosenProject = choice.id
-                            let selectedKey = model.awayHistory.scope(identity, choice)
-                            openedKey = selectedKey
-                            marker = model.awayHistory.load(selectedKey)
-                            showing = true
+                Menu(queueTitle) {
+                    ForEach(model.state["projects"].items, id: \.id) { project in
+                        let suffix = counts[project.id].map { " (\($0))" } ?? " · No starting point"
+                        Button(project["display_name"].text + suffix) {
+                            open(project, from: origin)
                         }
                     }
-                }.fixedSize().disabled(model.readOnly || model.workspaceIndex.restoreHeld || model.state["projects"].items.isEmpty)
+                }
+                .accessibilityHint("Counts include projects with a starting point on this Mac.")
+                .disabled(!available || model.state["projects"].items.isEmpty)
             } else {
-                Button {
-                    openedKey = key
-                    marker = model.awayHistory.load(key)
-                    showing = true
-                } label: {
-                    Label(count == 0 ? "While away" : "What changed (\(count))", systemImage: "clock.arrow.circlepath")
-                }.desktopAction(.navigation).disabled(!available)
+                let boardTitle = count == 0 ? "While away" : "What changed (\(count))"
+                let title = model.queueFocus == nil ? boardTitle : queueTitle
+                Button { open(choice, from: origin) } label: {
+                    Label(title, systemImage: "clock.arrow.circlepath")
+                }.desktopAction(.navigation).disabled(!available || key.isEmpty)
             }
         }
         .help("See what changed and which tasks are still open")
-        .onAppear { marker = model.awayHistory.load(key) }
+        .onAppear(perform: refreshCounts)
+        .onChange(of: model.taskListScope + [origin.freshness.uuidString, origin.revision]) { _ in refreshCounts() }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            refreshCounts()
             marker = model.awayHistory.load(key)
         }
         .onChange(of: key) { value in
             if openedKey != value { showing = false }
             marker = model.awayHistory.load(value)
         }
-        .sheet(isPresented: $showing) {
+        .sheet(isPresented: $showing, onDismiss: refreshCounts) {
             AwaySummary(model: model, key: openedKey, project: project, marker: $marker, showing: $showing).desktopDialog()
         }
     }
@@ -182,25 +225,23 @@ private struct AwaySummary: View {
 
     var body: some View {
         let tickets = model.workspaceIndex.byProject[project.id] ?? []
-        let changes = marker?.changes(tickets) ?? []
+        let attention = TaskAttention(state: model.state, tickets: tickets, preview: QueuePreview(model: model, project: project))
+        let changes = attention.awayOrder(marker?.changes(tickets) ?? [], newestFirst: true)
         let changedIDs = Set(changes.map(\.id))
-        let reasons = Dictionary(QueuePreview(model: model, project: project).rows.map {
-            ($0.id, $0.reason)
-        }, uniquingKeysWith: { first, _ in first })
-        let unfinished = tickets.filter { $0.openWhileAway && !changedIDs.contains($0.id) }
-            .sorted { $0.awayRank < $1.awayRank }
+        let unfinished = attention.awayOrder(tickets.filter { $0.openWhileAway && !changedIDs.contains($0.id) },
+                                             newestFirst: false)
         let removed = marker?.removed(tickets) ?? 0
         let revision = model.state["revision"].text
         VStack(alignment: .leading, spacing: studio.gap) {
             Text("While you were away").font(studio.title)
-            Label(project["display_name"].text, systemImage: "folder").font(.headline).lineLimit(2)
+            Label(project["display_name"].text, systemImage: "folder").font(studio.body.weight(.semibold)).lineLimit(2)
             if !current {
                 Text("Reconnect, then reopen the board to see changes.").foregroundColor(studio.colors.warning)
             } else if let marker {
                 Text("Task changes since \(marker.date.formatted(date: .abbreviated, time: .shortened))")
-                    .foregroundColor(.secondary)
+                    .foregroundColor(studio.muted)
                 if changes.isEmpty && removed == 0 {
-                    Text("No change in task status.").foregroundColor(.secondary)
+                    Text("No change in task status.").foregroundColor(studio.muted)
                 } else {
                     HStack {
                         StudioBadge("Needs you · \(changes.filter { $0.awayRank == 0 }.count)", .pending)
@@ -213,10 +254,10 @@ private struct AwaySummary: View {
             }
             if current && (!changes.isEmpty || removed > 0 || !unfinished.isEmpty) {
                 ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 10) {
+                    LazyVStack(alignment: .leading, spacing: studio.gap) {
                         ForEach(changes) { ticket in
                             row(ticket, added: marker?.tasks[AwayMarker.key(ticket)] == nil,
-                                revision: revision, queueReason: reasons[ticket.id])
+                                revision: revision, reason: attention.reason(for: ticket))
                                 .studioCard()
                         }
                         if removed > 0 {
@@ -224,16 +265,16 @@ private struct AwaySummary: View {
                         }
                         if !unfinished.isEmpty {
                             Text(marker == nil ? "Open tasks" : "Still open · Unchanged status")
-                                .font(.headline).accessibilityAddTraits(.isHeader)
+                                .font(studio.body.weight(.semibold)).accessibilityAddTraits(.isHeader)
                             ForEach(unfinished) { ticket in
-                                row(ticket, added: false, revision: revision, queueReason: reasons[ticket.id]).studioCard()
+                                row(ticket, added: false, revision: revision, reason: attention.reason(for: ticket)).studioCard()
                             }
                         }
                     }
                 }.frame(maxHeight: 330)
             }
             Text("This compares task status on this Mac. It doesn’t start work, accept results or clear requests.")
-                .font(.callout).foregroundColor(.secondary)
+                .font(studio.secondary).foregroundColor(studio.muted)
             if !error.isEmpty { Text(error).foregroundColor(studio.colors.bad) }
             HStack {
                 Button("Close") { showing = false }.keyboardShortcut(.cancelAction).desktopAction(.secondary)
@@ -251,36 +292,38 @@ private struct AwaySummary: View {
         }.padding(studio.inset).frame(width: 580, alignment: .leading)
     }
 
-    private func row(_ ticket: WorkspaceTicket, added: Bool, revision: String, queueReason: String?) -> some View {
-        HStack(alignment: .top, spacing: 12) {
-            Image(systemName: ticket.statusSymbol).foregroundColor(studio.colors.accent)
+    private func row(_ ticket: WorkspaceTicket, added: Bool, revision: String, reason: String?) -> some View {
+        HStack(alignment: .top, spacing: studio.gap) {
+            Image(systemName: ticket.statusSymbol).foregroundColor(ticket.lane == .attention ? studio.colors.warning : studio.colors.accent)
                 .frame(width: studio.row, height: studio.row)
-                .background(studio.colors.soft, in: RoundedRectangle(cornerRadius: 9))
-            VStack(alignment: .leading, spacing: 4) {
-                Text(verbatim: ticket.task["title"].text).font(.headline).lineLimit(2)
+                .background(studio.colors.soft, in: RoundedRectangle(cornerRadius: studio.radius))
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: studio.rowGap) {
+                Text(verbatim: ticket.task["title"].text).font(studio.body.weight(.semibold)).lineLimit(2)
                 Text(verbatim: (added ? "New · " : "") + ticket.awayStatus)
-                Text(verbatim: ticket.runSummary).font(.callout).foregroundColor(studio.muted)
+                Text(verbatim: ticket.runSummary + " · " + ticket.workflow + " · " + ticket.task.prioritySummary)
+                    .font(studio.secondary).foregroundColor(studio.muted)
                 if ticket.openWhileAway || ticket.lane == .attention {
                     let progress = ticket.task["progress"]
-                    let reason = queueReason ?? progress["waiting_reason"].text
-                    if !reason.isEmpty && reason != ticket.awayStatus {
-                        Text(verbatim: reason).font(.callout).foregroundColor(.secondary).lineLimit(3)
+                    if let reason, !reason.isEmpty && !ticket.awayStatus.contains(reason) {
+                        Text(verbatim: reason).font(studio.secondary).foregroundColor(studio.colors.text)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                     if let date = progress["waiting_since"].timestampDate {
                         Text("Waiting since \(date.formatted(date: .abbreviated, time: .shortened))")
-                            .font(.caption).foregroundColor(.secondary)
+                            .font(studio.secondary).foregroundColor(studio.muted)
                     }
                 }
             }
             Spacer()
-            VStack(alignment: .trailing, spacing: 6) {
+            VStack(alignment: .trailing, spacing: studio.rowGap) {
                 if ticket.openWhileAway {
                     if let date = ticket.task["progress"]["last_meaningful_at"].timestampDate {
                         Text("Last step · \(date.formatted(date: .abbreviated, time: .shortened))")
-                            .font(.caption).foregroundColor(.secondary)
+                            .font(studio.secondary).foregroundColor(studio.muted)
                     }
                 } else if !ticket.timestamp.isEmpty {
-                    Text(ticket.timestamp).font(.caption).foregroundColor(.secondary)
+                    Text(ticket.timestamp).font(studio.secondary).foregroundColor(studio.muted)
                 }
                 Button(ticket.column == .review ? "Review result" : "Open task") {
                     guard current else { return }
@@ -291,6 +334,7 @@ private struct AwaySummary: View {
                         model.openBoardTicket(ticket, revision: revision)
                     }
                 }.desktopAction(.navigation).disabled(model.busy)
+                    .accessibilityLabel(Text(verbatim: (ticket.column == .review ? "Review result for " : "Open task ") + ticket.task["title"].text))
             }
         }
     }

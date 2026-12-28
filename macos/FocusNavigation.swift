@@ -1,7 +1,7 @@
 import SwiftUI
 
 private enum FocusTab: String, CaseIterable {
-    case queue = "Queue", tasks = "Tasks", chat = "Chat", memory = "Memory"
+    case queue = "Queue", tasks = "Tasks", sessions = "Sessions", chat = "Chat", memory = "Memory"
 }
 
 enum TaskListSection: String {
@@ -17,11 +17,13 @@ struct FocusNavigation: View {
     let showSettings: () -> Void
     let refresh: () -> Void
     @Binding var sidebar: Bool
+    @State private var width: CGFloat = 0
 
     private var current: FocusTab? {
         guard !offline else { return nil }
         switch model.page {
         case .inbox where model.queueFocus != nil: return .queue
+        case .sessions: return .sessions
         case .chat: return .chat
         case .ledger: return .memory
         case .providers, .overview, .presets, .diagnostics: return nil
@@ -38,57 +40,86 @@ struct FocusNavigation: View {
     }
 
     var body: some View {
-        HStack(spacing: 12) {
-            HStack(spacing: 10) {
-                Text("AgentPane").font(.title3.bold())
-                if model.returnPage != nil && !offline {
-                    Button { model.goBack() } label: {
-                        Image(systemName: "chevron.left").frame(width: 26, height: 30).contentShape(Rectangle())
-                    }.buttonStyle(.plain).desktopIcon(model.backLabel).keyboardShortcut("[")
-                        .disabled(navigationBlocked)
-                }
-                DesktopHelp("Keyboard shortcuts", "Press ⌘N for a new task, ⌘F to find, ⌘R to refresh and ⌘[ to go back. ⌘, opens Settings. ⌘W closes the window. ⌘1 reopens it. Quit stops the app and service.", explainTrip: true)
-                actions
-                if model.busy || model.showingRefresh {
-                    ProgressView().controlSize(.small).accessibilityLabel(model.busy ? "Working" : "Refreshing")
-                }
-            }.frame(maxWidth: .infinity, alignment: .leading)
-            HStack(spacing: 2) {
-                ForEach(FocusTab.allCases.filter { $0 != .chat || model.state["chat"].showsChat }, id: \.self) { tab in
-                    Button { open(tab) } label: {
-                        Text(tab.rawValue).font(.body.weight(tab == current ? .semibold : .regular))
-                            .frame(minWidth: 76, minHeight: 29).padding(.horizontal, 6)
-                            .background(tab == current ? studio.colors.paper : Color.clear, in: RoundedRectangle(cornerRadius: 7))
-                            .contentShape(Rectangle())
-                    }.buttonStyle(.plain).accessibilityAddTraits(tab == current ? .isSelected : [])
-                }
+        let twoRows = width < 530 + 34 * studio.bodySize
+        VStack(spacing: studio.rowGap) {
+            HStack(spacing: studio.gap) {
+                workspaceActions
+                if !twoRows { tabs }
+                projectActions
             }
-            .padding(3).background(studio.colors.soft, in: RoundedRectangle(cornerRadius: 9))
-            .disabled(offline || navigationBlocked)
-            HStack(spacing: 12) {
-                projects
-                Button(action: showSettings) {
-                    Image(systemName: "gearshape").font(.title2)
-                        .frame(width: 32, height: 32).contentShape(Rectangle())
-                }.buttonStyle(.plain).desktopIcon("Settings", help: "Settings (⌘,)").keyboardShortcut(",")
-                    .disabled(navigationBlocked)
-                Button {
-                    guard newTaskBlock == nil else { return }
-                    model.quickAdd()
-                } label: {
-                    Image(systemName: "plus").font(.title3.bold())
-                        .frame(width: 36, height: 36)
-                        .foregroundColor(newTaskBlock == nil ? studio.colors.ink : studio.muted)
-                        .background(newTaskBlock == nil ? studio.colors.accent : studio.colors.soft, in: Circle())
-                }
-                .buttonStyle(.plain).keyboardShortcut("n")
-                .desktopIcon("Quick add", help: newTaskBlock ?? "Add an idea or task (⌘N)")
-                .accessibilityHint(Text(newTaskBlock ?? "Save an idea or choose a project and review a task"))
-                .disabled(newTaskBlock != nil)
-            }.frame(maxWidth: .infinity, alignment: .trailing)
+            if twoRows { tabs }
         }
-        .padding(.horizontal, 18).padding(.vertical, studio.compact ? 7 : 11)
+        .padding(.horizontal, studio.inset).frame(minHeight: studio.metrics.navigationHeight)
         .foregroundColor(studio.colors.text).background(studio.colors.paper)
+        .background(GeometryReader { bounds in
+            Color.clear.onAppear { width = bounds.size.width }
+                .onChange(of: bounds.size.width) { width = $0 }
+        })
+    }
+
+    private var workspaceActions: some View {
+        HStack(spacing: studio.gap) {
+            Text("AgentPane").font(.title3.bold())
+            if model.returnPage != nil && !offline {
+                Button { model.goBack() } label: {
+                    Image(systemName: "chevron.left").frame(minWidth: studio.row, minHeight: studio.row).contentShape(Rectangle())
+                }.buttonStyle(.plain).desktopIcon(model.backLabel).keyboardShortcut("[")
+                    .disabled(navigationBlocked)
+            }
+            DesktopHelp("Keyboard shortcuts", "Press ⌘N for a new task, ⌘F to find, ⌘R to refresh and ⌘[ to go back. ⌘, opens Settings. ⌘W closes the window. ⌘1 reopens it. Quit stops the app and service.", explainTrip: true)
+            actions
+            if model.busy || model.showingRefresh {
+                ProgressView().controlSize(.small).accessibilityLabel(model.busy ? "Working" : "Refreshing")
+            }
+        }.frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var tabs: some View {
+        let origin = model.binding
+        let project = model.visibleProjectID
+        return HStack(spacing: 2) {
+            ForEach(FocusTab.allCases.filter { $0 != .chat || model.state["chat"].showsChat }, id: \.self) { tab in
+                Button {
+                    guard model.binding == origin, project == model.visibleProjectID else {
+                        model.showError(DesktopError.stale.localizedDescription)
+                        return
+                    }
+                    open(tab)
+                } label: {
+                    Text(tab.rawValue).font(studio.body.weight(tab == current ? .semibold : .regular))
+                        .frame(minWidth: 64, minHeight: studio.row).padding(.horizontal, studio.rowGap)
+                        .background(tab == current ? studio.colors.paper : Color.clear, in: RoundedRectangle(cornerRadius: studio.radius))
+                        .contentShape(Rectangle())
+                }.buttonStyle(.plain).accessibilityAddTraits(tab == current ? .isSelected : [])
+                    .accessibilityHint(Text(tab == .sessions ? "Watch live agents or open Needs you to answer requests." : ""))
+            }
+        }
+        .padding(3).background(studio.colors.soft, in: RoundedRectangle(cornerRadius: studio.radius))
+        .disabled(offline || navigationBlocked)
+    }
+
+    private var projectActions: some View {
+        HStack(spacing: studio.gap) {
+            projects
+            Button(action: showSettings) {
+                Image(systemName: "gearshape").font(.title2)
+                    .frame(minWidth: studio.row, minHeight: studio.row).contentShape(Rectangle())
+            }.buttonStyle(.plain).desktopIcon("Settings", help: "Settings (⌘,)").keyboardShortcut(",")
+                .disabled(navigationBlocked)
+            Button {
+                guard newTaskBlock == nil else { return }
+                model.quickAdd()
+            } label: {
+                Image(systemName: "plus").font(.title3.bold())
+                    .frame(minWidth: studio.row, minHeight: studio.row)
+                    .foregroundColor(newTaskBlock == nil ? studio.colors.ink : studio.muted)
+                    .background(newTaskBlock == nil ? studio.colors.accent : studio.colors.soft, in: Circle())
+            }
+            .buttonStyle(.plain).keyboardShortcut("n")
+            .desktopIcon("Quick add", help: newTaskBlock ?? "Add an idea or task (⌘N)")
+            .accessibilityHint(Text(newTaskBlock ?? "Save an idea or choose a project and review a task"))
+            .disabled(newTaskBlock != nil)
+        }.frame(maxWidth: .infinity, alignment: .trailing)
     }
 
     private var actions: some View {
@@ -146,10 +177,22 @@ struct FocusNavigation: View {
         case .inbox where model.queueFocus != nil: model.openQueue(project: project)
         case .chat: model.showChats(project: project)
         case .board: model.filterWorkspace(project, section: model.ticketFilters.taskList)
-        case .ledger, .history, .automation, .decisions, .sessions, .projects:
+        case .sessions:
+            openSessions(project, needsInput: model.sessionTab == 2 || model.target["kind"] == "permission_request")
+        case .ledger, .history, .automation, .decisions, .projects:
             model.openOverview(model.page, revision: revision, project: project)
         default: model.filterWorkspace(project)
         }
+    }
+
+    private func openSessions(_ project: String, needsInput: Bool = false) {
+        let revision = model.state["revision"].text
+        if model.page == .sessions, model.projectID == project, model.taskID.isEmpty, model.sessionID.isEmpty,
+           model.target.isNull, !model.canDiscardEdits() { return }
+        model.openOverview(.sessions, revision: revision, project: project)
+        guard model.page == .sessions, model.projectID == project, model.taskID.isEmpty, model.sessionID.isEmpty,
+              model.target.isNull, model.state["revision"].text == revision, !navigationBlocked else { return }
+        model.sessionTab = needsInput ? 2 : 1
     }
 
     private func open(_ tab: FocusTab) {
@@ -159,6 +202,7 @@ struct FocusNavigation: View {
         case .queue:
             if model.queueFocus == nil { model.openQueue(project: project) }
         case .tasks: model.filterWorkspace(project)
+        case .sessions: openSessions(project)
         case .chat:
             if model.page != .chat { model.showChats(project: project) }
         case .memory: model.openOverview(.ledger, revision: model.state["revision"].text, project: project)

@@ -81,7 +81,7 @@ struct TeamPresetsView: View {
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
+            VStack(alignment: .leading, spacing: studio.gap) {
                 HStack {
                     Label("Saved teams", systemImage: "person.3").font(studio.title)
                     Spacer()
@@ -130,7 +130,7 @@ struct TeamPresetsView: View {
                                             if let error = library.save(item, replacing: item) { model.showError(error) }
                                         }
                                     }
-                                }.padding(.vertical, 4)
+                                }.padding(.vertical, studio.rowGap)
                             }
                         }
                     }
@@ -169,10 +169,10 @@ struct TeamPresetsView: View {
 
     private func copyTeam(_ name: String, _ roles: [String: TicketRole]) -> some View {
         HStack {
-            Text(verbatim: name).lineLimit(1)
+            Text(verbatim: name).fixedSize(horizontal: false, vertical: true)
             Spacer()
             Button("Copy to presets") { editing = TeamEdit(roles: roles, name: name) }
-        }.padding(.vertical, 4)
+        }.padding(.vertical, studio.rowGap)
     }
 }
 
@@ -195,8 +195,8 @@ struct TaskTeamPicker: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            VStack(alignment: .leading, spacing: 5) {
+        VStack(alignment: .leading, spacing: studio.gap) {
+            VStack(alignment: .leading, spacing: studio.rowGap) {
                 Label("Team preset", systemImage: "person.3").font(.headline)
                 Menu {
                     if defaults.count == RunRole.tripOrder.count {
@@ -214,12 +214,12 @@ struct TaskTeamPicker: View {
                     }
                 } label: { Text(verbatim: label).lineLimit(1) }
                 .frame(maxWidth: .infinity)
-                .accessibilityLabel("Team preset")
+                .accessibilityLabel("Team preset").accessibilityValue(Text(verbatim: label)).help(label)
             }.frame(maxWidth: .infinity, alignment: .leading)
             if library.presets == nil { Text("Saved presets unavailable. Review the selected roles.").foregroundColor(studio.colors.warning) }
             HStack {
                 Text(verbatim: Set(resolved.values.map { providerName($0.provider) }).sorted().joined(separator: " · "))
-                    .font(.caption).foregroundColor(studio.muted).lineLimit(1)
+                    .font(studio.secondary).foregroundColor(studio.muted).fixedSize(horizontal: false, vertical: true)
                 Spacer()
                 if forSetup {
                     Button("Customize team…") { editing = TeamEdit(roles: resolved.isEmpty ? TeamPreset.recommended : resolved) }
@@ -283,18 +283,18 @@ struct TripExplanation: View {
     @Environment(\.studio) private var studio
     var body: some View {
         StudioDisclosure("How TRIP works") {
-            VStack(alignment: .leading, spacing: 10) {
+            VStack(alignment: .leading, spacing: studio.gap) {
                 Text("Follow the team in Watch. You normally review the plan before edits and decide whether to accept the result.")
                 Text("For example, to fix a search bug, the Explorer finds the filter, the Implementer fixes it and the reviewers check the plan and the change.")
                     .foregroundColor(studio.muted)
                 ForEach(RunRole.tripOrder, id: \.self) { role in
-                    HStack(alignment: .top, spacing: 10) {
+                    HStack(alignment: .top, spacing: studio.gap) {
                         Image(systemName: RunRole.symbol(role)).frame(width: 18).foregroundColor(studio.colors.accent)
-                        Text(role.roleTitle).fontWeight(.medium).frame(width: 118, alignment: .leading)
+                        Text(role.roleTitle).fontWeight(.medium).frame(minWidth: 118, alignment: .leading)
                         Text(RunRole.purpose(role)).foregroundColor(studio.muted)
                     }
                 }
-            }.fixedSize(horizontal: false, vertical: true).padding(.vertical, 10)
+            }.fixedSize(horizontal: false, vertical: true).padding(.vertical, studio.gap)
         }
     }
 }
@@ -411,9 +411,9 @@ private struct PresetRows: View {
             HStack {
                 Image(systemName: RunRole.symbol(role)).foregroundColor(studio.colors.accent)
                     .frame(width: studio.row, height: studio.row)
-                    .background(studio.colors.soft, in: RoundedRectangle(cornerRadius: 10))
+                    .background(studio.colors.soft, in: RoundedRectangle(cornerRadius: studio.radius))
                 Text(role.roleTitle).frame(minWidth: 112, alignment: .leading).help(RunRole.purpose(role))
-                VStack(alignment: .leading, spacing: 3) {
+                VStack(alignment: .leading, spacing: studio.rowGap) {
                     Text(verbatim: roles[role]?.summary ?? "Choose a model")
                     if role != "manager" || roles[role]?.complete != true {
                         Text("Guidance on Mac only").font(.caption)
@@ -427,7 +427,7 @@ private struct PresetRows: View {
                 if let edit {
                     Button("Edit") { edit(role) }.desktopAction(.secondary).accessibilityLabel("Edit " + role.roleTitle)
                 }
-            }.padding(.vertical, 3)
+            }.padding(.vertical, studio.rowGap)
         }
     }
 }
@@ -452,7 +452,7 @@ private struct TeamEditor: View {
     @State private var problem = ""
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
+        VStack(alignment: .leading, spacing: studio.gap) {
             Text(forTask ? "Choose a team" : edit.replacing == nil ? "New team preset" : "Edit team preset")
                 .font(studio.title)
             if naming {
@@ -460,11 +460,11 @@ private struct TeamEditor: View {
                 TextField("Team name", text: $name).textFieldStyle(.roundedBorder)
             }
             ScrollView {
-                VStack(alignment: .leading, spacing: 7) {
+                VStack(alignment: .leading, spacing: studio.gap) {
                     PresetRows(roles: roles) { key in role = EditingRole(id: key, value: roles[key] ?? TicketRole(.null)) }
                     TripExplanation()
                 }
-            }.frame(height: 320)
+            }.frame(minHeight: studio.row * 3, idealHeight: 320, maxHeight: 320)
             Text("Only the Implementer can edit files. Access is checked separately in each project.")
                 .foregroundColor(studio.muted)
             if !problem.isEmpty { Text(verbatim: problem).foregroundColor(studio.colors.warning) }
@@ -488,7 +488,7 @@ private struct TeamEditor: View {
                 }
             }
         }
-        .frame(width: 560).padding(24).interactiveDismissDisabled().desktopDialog()
+        .frame(width: 560).padding(studio.inset).interactiveDismissDisabled().desktopDialog()
         .onAppear {
             if roles.isEmpty {
                 roles = edit.roles
@@ -511,16 +511,18 @@ private struct RoleDialog: View {
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        VStack(alignment: .leading, spacing: studio.gap) {
             Label("Edit " + key.roleTitle, systemImage: RunRole.symbol(key)).font(studio.title)
             Text(RunRole.purpose(key)).foregroundColor(studio.muted)
-            TicketRoleFields(model: model, role: key, value: $value).studioCard()
+            ScrollView {
+                TicketRoleFields(model: model, role: key, value: $value).studioCard().padding(1)
+            }.frame(minHeight: studio.row * 4, idealHeight: 260, maxHeight: 360)
             if !value.complete { Text("Choose a tool, model and effort.").foregroundColor(studio.colors.warning) }
             HStack {
                 Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
                 Spacer()
                 Button("Use for " + key.roleTitle) { save(value) }.disabled(!value.complete).desktopAction(.primary)
             }
-        }.frame(width: 460).padding(22).interactiveDismissDisabled().desktopDialog()
+        }.frame(width: 460).padding(studio.inset).interactiveDismissDisabled().desktopDialog()
     }
 }

@@ -1163,8 +1163,8 @@ struct TaskPreparationBanner: View {
         let verifier = run.verifierProgress(model, now: now)
         let prompt = request == nil && verifier == nil ? active.flatMap { preparationPrompt($0, now: now) } : nil
         let stale = (run.waitingSession != nil && active == nil) || (run.permission != nil && permission == nil)
-        return VStack(alignment: .leading) {
-            HStack(spacing: 12) {
+        return VStack(alignment: .leading, spacing: studio.gap) {
+            HStack(spacing: studio.gap) {
                 Group {
                     if run.blocked || run.needsReview || permission != nil || prompt != nil || request != nil || verifier?.needsReview == true {
                         Image(systemName: "exclamationmark.triangle").foregroundColor(studio.colors.warning)
@@ -1172,13 +1172,13 @@ struct TaskPreparationBanner: View {
                         ProgressView().controlSize(.small)
                     }
                 }.frame(width: 20, height: 20)
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(verbatim: run.title).font(.headline).lineLimit(1)
+                VStack(alignment: .leading, spacing: studio.rowGap) {
+                    Text(verbatim: run.title).font(studio.body.weight(.semibold)).fixedSize(horizontal: false, vertical: true)
                     Text(verbatim: verifier?.message ?? (stale ? "Checking the latest session status…" : run.status))
                         .foregroundColor(run.blocked ? studio.colors.bad : .primary)
                         .fixedSize(horizontal: false, vertical: true)
                     if let prompt {
-                        Text(verbatim: prompt).foregroundColor(studio.colors.warning).font(.callout)
+                        Text(verbatim: prompt).foregroundColor(studio.colors.warning).font(studio.secondary)
                             .fixedSize(horizontal: false, vertical: true)
                     }
                 }
@@ -1214,9 +1214,9 @@ struct TaskPreparationBanner: View {
                             open(active, revision: revision, watch: watch)
                         }
                     } else {
-                        Color.clear.frame(height: 1)
+                        Color.clear.frame(width: 0, height: 1)
                     }
-                }.frame(width: 152)
+                }.frame(minWidth: 152)
                 Button(run.blocked ? "Dismiss" : run.projectSetup ? "Stop setup" : "Stop preparing") {
                     model.stopPreparation()
                 }.help("Stop the next check. Sessions already running will continue.")

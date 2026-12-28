@@ -180,7 +180,7 @@ private struct LedgerContents: View {
         return LibrarySplit(minimumListWidth: 318) {
             VStack(alignment: .leading, spacing: studio.gap) {
                 filters
-                LazyVStack(alignment: .leading, spacing: studio.compact ? 4 : 8) {
+                LazyVStack(alignment: .leading, spacing: studio.rowGap) {
                     ForEach(entries, id: \.id) { item in
                         let title = item["withheld"].flag ? "Source unavailable or withheld" : entryText(item)
                         let kind = item["kind"] == "knowledge" ? "Approved note" : item["kind"].text.capitalized
@@ -201,7 +201,7 @@ private struct LedgerContents: View {
                     } else {
                         Text("Ledger").font(studio.title).accessibilityAddTraits(.isHeader)
                         Text("Recheck earlier findings before use. Only approved instructions direct new work.")
-                            .font(.callout).foregroundColor(studio.muted)
+                            .font(studio.secondary).foregroundColor(studio.muted)
                         ledgerResults
                     }
                 }.frame(maxWidth: .infinity, alignment: .leading).padding(1)
@@ -235,7 +235,7 @@ private struct LedgerContents: View {
             if let selected { card(selected) }
             else { Text("Choose an entry to review its source.") }
         } else {
-            LazyVStack(alignment: .leading, spacing: 12) {
+            LazyVStack(alignment: .leading, spacing: studio.gap) {
                 ForEach(entries, id: \.id) { item in card(item) }
             }
         }
@@ -403,7 +403,7 @@ private struct LedgerContents: View {
     }
 
     private func card(_ item: J) -> some View {
-        VStack(alignment: .leading, spacing: 11) {
+        VStack(alignment: .leading, spacing: studio.gap) {
             HStack {
                 StudioBadge(item["kind"] == "knowledge" ? "Approved note" : item["kind"].text.capitalized)
                 if !item["withheld"].flag { Text(author(item)).bold() }
@@ -418,7 +418,7 @@ private struct LedgerContents: View {
                     .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
                 if !evidence(item).isEmpty {
                     Label(evidence(item), systemImage: "point.3.connected.trianglepath.dotted")
-                        .font(.callout).foregroundColor(studio.muted).textSelection(.enabled)
+                        .font(studio.secondary).foregroundColor(studio.muted).textSelection(.enabled)
                 }
                 if item["citation_unavailable"].flag {
                     let status = item["superseded_by"].present ? "Corrected" : "Withdrawn"
@@ -465,11 +465,11 @@ private struct LedgerContents: View {
     }
 
     private var correctionEditor: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: studio.gap) {
             Text("Correct entry #\(correcting["sequence"].number ?? 0)").font(.headline)
             Text(verbatim: correcting["text"].text).foregroundColor(studio.muted).textSelection(.enabled)
             Text("Correction").fontWeight(.semibold)
-            TextEditor(text: $note).frame(height: 88).border(studio.border)
+            TextEditor(text: $note).frame(minHeight: studio.bodySize * 6).border(studio.border)
                 .accessibilityLabel("Correction")
             Text("Shared with this project’s agents. Leave out passwords and tokens. \(note.utf8.count)/1,024 bytes.")
                 .font(.caption).foregroundColor(studio.muted)
@@ -595,14 +595,14 @@ private struct LessonBrowser: View {
                                 Text(scope == .recurring
                                      ? "Choose Draft project note on a verified source. For a guide, select sources from at least two independent tasks, then choose Compare → Draft guide."
                                      : "Open Repeated lessons for note and guide suggestions. Choose a task and check sharing to see what was sent.")
-                                    .font(.callout).foregroundColor(studio.muted)
+                                    .font(studio.secondary).foregroundColor(studio.muted)
                             }
                             response
                         }.frame(maxWidth: .infinity, alignment: .leading).padding(1)
                     }.id(highlighted?.lessonEntry)
                 }
             } else {
-                VStack(alignment: .leading, spacing: 12) {
+                VStack(alignment: .leading, spacing: studio.gap) {
                     response
                     if loadedKey == readKey, failure == nil { paging }
                 }
@@ -629,7 +629,7 @@ private struct LessonBrowser: View {
 
     private var lessonList: some View {
         let current = highlighted?.lessonEntry
-        return LazyVStack(alignment: .leading, spacing: studio.compact ? 4 : 8) {
+        return LazyVStack(alignment: .leading, spacing: studio.rowGap) {
             ForEach(rows, id: \.lessonEntry) { row in
                 let source = scope == .recurring ? (row["sources"].items.first ?? .null) : row
                 let chosen = scope == .list && selected.contains(source.lessonIdentity) ? "Selected for comparison · " : ""
@@ -835,7 +835,7 @@ private struct LessonBrowser: View {
     }
 
     private func receiptCard(_ receipt: J) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: studio.gap) {
             Text("\(desktopWords(receipt["role"].text).capitalized) · \(WorkspaceTicket.providerName(receipt["provider"].text))").font(.headline)
             Text(verbatim: "Attempt " + receipt["attempt_id"].text).font(.caption).textSelection(.enabled)
             if receipt["served_at"].isNull {
@@ -881,7 +881,7 @@ private struct LessonBrowser: View {
     }
 
     private func sourceCard(_ item: J) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: studio.gap) {
             sourceDetails(item)
             Divider()
             HStack {

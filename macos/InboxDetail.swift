@@ -109,17 +109,17 @@ private struct TaskPage: View {
     }
 
     private var summary: some View {
-        HStack(alignment: .center, spacing: 12) {
-            VStack(alignment: .leading, spacing: 10) {
+        HStack(alignment: .center, spacing: studio.gap) {
+            VStack(alignment: .leading, spacing: studio.rowGap) {
                 Text(verbatim: task["title"].text).font(studio.title).textSelection(.enabled)
                     .lineLimit(3).help(task["title"].text)
                     .frame(maxWidth: .infinity, alignment: .leading).accessibilityAddTraits(.isHeader)
-                HStack(spacing: 14) {
+                HStack(spacing: studio.gap) {
                     if task["archived"].flag { Label("Archived", systemImage: "archivebox") }
                     Label(ticket.teamLabel, systemImage: context.single ? "terminal" : "person.2")
                     Label(ticket.location, systemImage: ticket.originalFolder ? "folder" : "arrow.triangle.branch")
                         .help(context.workspace)
-                }.lineLimit(2).font(.callout).foregroundColor(studio.muted)
+                }.lineLimit(2).font(studio.secondary).foregroundColor(studio.muted)
             }
             let progression = attempt["progression"]
             StudioBadge(progression.acceptanceLabel ?? ticket.status, ticket.lane == .attention || progression.exceptionAccepted ? .pending :
@@ -136,7 +136,7 @@ private struct TaskPage: View {
 
     private var tabs: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 12) {
+            HStack(spacing: studio.gap) {
                 ForEach(TaskTab.allCases, id: \.self) { item in
                     Button {
                         guard tab != item, tab != .context || model.canDiscardEdits() else { return }
@@ -191,7 +191,7 @@ private struct TaskPage: View {
 
     private var mainColumn: some View {
         VStack(alignment: .leading, spacing: studio.gap) {
-            VStack(alignment: .leading, spacing: 10) {
+            VStack(alignment: .leading, spacing: studio.gap) {
                 if !context.single && context.live && !attempt["progression"].isNull {
                     if attempt["progression"]["blocker"].present {
                         Text(verbatim: attempt["progression"]["blocker"].text)
@@ -247,7 +247,7 @@ private struct TaskPage: View {
                 }
             }
             .padding(studio.inset).frame(maxWidth: .infinity, alignment: .leading)
-            .background(studio.colors.soft, in: RoundedRectangle(cornerRadius: 15))
+            .background(studio.colors.soft, in: RoundedRectangle(cornerRadius: studio.radius))
             request
             if !attempt.id.isEmpty { savedFiles(compact: true).taskPanel() }
         }
@@ -312,7 +312,7 @@ private struct TaskPage: View {
 
     private var queueState: some View {
         let queue = ProjectQueue(model.workspaceIndex.byProject[ticket.project.id] ?? [])
-        return VStack(alignment: .leading, spacing: 8) {
+        return VStack(alignment: .leading, spacing: studio.gap) {
             if let place = queue.position(ticket.id) {
                 Text("Queue position \(place) of \(queue.waiting.count)").fontWeight(.semibold)
                 if ticket.originalFolder, let occupant = queue.occupying {
@@ -333,7 +333,7 @@ private struct TaskPage: View {
         VStack(alignment: .leading, spacing: studio.gap) {
             if !context.single && !attempt.id.isEmpty {
                 let reportLinks = TaskReport.current(context)
-                VStack(alignment: .leading, spacing: 12) {
+                VStack(alignment: .leading, spacing: studio.gap) {
                     Text("Reports").font(.headline)
                     if reportLinks.isEmpty { Text("No verified reports for this version yet.").foregroundColor(studio.muted) }
                     ForEach(reportLinks) { report in
@@ -349,12 +349,12 @@ private struct TaskPage: View {
                     }
                     if !reportLinks.contains(where: { $0.kind == "final" }) && !context.terminal {
                         if context.phase == "final_review" {
-                            Text("Waiting for the final review.").font(.callout).foregroundColor(.secondary)
+                            Text("Waiting for the final review.").font(studio.secondary).foregroundColor(.secondary)
                         } else if context.reviewingResult || context.phase == "manager_handoff" {
                             Text("No final review report for this result. Check Decisions before accepting.")
-                                .font(.callout).foregroundColor(studio.colors.warning)
+                                .font(studio.secondary).foregroundColor(studio.colors.warning)
                         } else {
-                            Text("Final review follows the project tests.").font(.callout).foregroundColor(.secondary)
+                            Text("Final review follows the project tests.").font(studio.secondary).foregroundColor(.secondary)
                         }
                     }
                 }.taskPanel()
@@ -365,7 +365,7 @@ private struct TaskPage: View {
     }
 
     private var reportError: some View {
-        VStack(alignment: .leading, spacing: 7) {
+        VStack(alignment: .leading, spacing: studio.gap) {
             Label("Couldn’t load reports", systemImage: "exclamationmark.triangle").foregroundColor(studio.colors.warning)
             Button("Reload reports") { reload += 1 }.desktopAction(.secondary)
             StudioDisclosure("Technical details") { Text(verbatim: readError).textSelection(.enabled) }
@@ -393,7 +393,7 @@ private struct TaskPage: View {
             context.recordLinks(input)
         }
         ForEach(reportRecords, id: \.id) { record in
-            VStack(alignment: .leading, spacing: 8) {
+            VStack(alignment: .leading, spacing: studio.gap) {
                 HStack {
                     Text(record["kind"] == "rework_request" ? "Your change request" : desktopWords(record["role"].text).capitalized)
                         .font(.headline)
@@ -494,15 +494,15 @@ private struct TaskPage: View {
     private var agents: some View {
         ForEach(ticket.sessions, id: \.id) { session in
             let role = session["role"].text
-            HStack(spacing: 10) {
+            HStack(spacing: studio.gap) {
                 Image(systemName: RunRole.symbol(role)).foregroundColor(RunRole.color(role))
-                VStack(alignment: .leading, spacing: 4) {
+                VStack(alignment: .leading, spacing: studio.rowGap) {
                     Text(desktopWords(role).capitalized).font(.headline)
                     Text(verbatim: [WorkspaceTicket.providerName(session["provider"].text), session["launch"]["model"].text,
                                     desktopWords(session["status"].text)].filter { !$0.isEmpty }.joined(separator: " · "))
                         .foregroundColor(.secondary)
                     if let observation = session.firstUseObservation {
-                        Text(verbatim: observation).font(.callout).fixedSize(horizontal: false, vertical: true)
+                        Text(verbatim: observation).font(studio.secondary).fixedSize(horizontal: false, vertical: true)
                     }
                 }
                 Spacer()
@@ -517,7 +517,7 @@ private struct TaskPage: View {
 
     private var verification: some View {
         let rows = verificationRows
-        return VStack(alignment: .leading, spacing: 9) {
+        return VStack(alignment: .leading, spacing: studio.gap) {
             HStack {
                 Text("Verification").font(.headline)
                 DesktopHelp("Verification", "Only checks and reviews linked to this result count. Open a row to inspect the evidence in Decisions.")
@@ -545,12 +545,12 @@ private struct TaskPage: View {
                                 Spacer(minLength: 0)
                                 Text(verbatim: row.outcome).foregroundColor(row.passed ? studio.colors.good : studio.muted)
                                 Image(systemName: "chevron.right").font(.caption2).foregroundColor(studio.muted)
-                            }.padding(8).frame(minHeight: studio.row).contentShape(Rectangle())
+                            }.padding(studio.rowGap).frame(minHeight: studio.row).contentShape(Rectangle())
                         }.buttonStyle(.plain).help("Review evidence in Decisions")
                     }
-                }.font(.callout)
-                    .background(studio.colors.canvas, in: RoundedRectangle(cornerRadius: 10))
-                    .overlay(RoundedRectangle(cornerRadius: 10).stroke(studio.border))
+                }.font(studio.secondary)
+                    .background(studio.colors.canvas, in: RoundedRectangle(cornerRadius: studio.radius))
+                    .overlay(RoundedRectangle(cornerRadius: studio.radius).stroke(studio.border))
             }
         }.frame(maxWidth: .infinity, alignment: .leading)
     }

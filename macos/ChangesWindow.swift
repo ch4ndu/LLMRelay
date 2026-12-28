@@ -39,12 +39,19 @@ struct ChangeTarget {
     let inspectionOnly: Bool
     private(set) var roundComparison: (commit: String, base: String, previous: String?, previousCommit: String?)?
     private let source: [String]
+    private var publication: [String] = []
 
     private static func comparisonSource(_ plan: J) -> [String] {
         guard plan["task_branch"].validTaskBranch else { return [] }
         let source = [plan["task_branch"].text, plan["reserved_base"].text] + plan["files"].items.map(\.text)
         guard !plan["edits"].items.isEmpty else { return source }
         return source + [plan["reviewed_base"].text, plan["branch"].text, plan.editSummary]
+    }
+
+    private static func publicationKey(_ task: J, project: J) -> [String] {
+        let publication = task["active_attempt"]["candidate_publication"]
+        return [publication.id, publication["completed_at"].text, publication["snapshot_id"].text,
+                project["repository_identity"].text, project["repository_path"].text, project["base_revision"].text]
     }
 
     init?(_ context: DecisionContext) {
@@ -56,11 +63,9 @@ struct ChangeTarget {
         let plan = context.state.workspacePlan(for: context.task)
         hasSelectedInput = !plan["edits"].items.isEmpty
         source = Self.comparisonSource(plan)
-        let publication = context.attempt["candidate_publication"]
-        key = context.key + [context.snapshot.id, context.attempt["candidate_hash"].text, resultID,
-                             publication.id, publication["completed_at"].text, publication["snapshot_id"].text,
-                             context.project["repository_identity"].text, context.project["repository_path"].text,
-                             context.project["base_revision"].text, reviewScope == nil ? "view" : "review"] + source
+        publication = Self.publicationKey(context.task, project: context.project)
+        key = context.key + [context.snapshot.id, context.attempt["candidate_hash"].text, resultID] +
+            publication + [reviewScope == nil ? "view" : "review"] + source
         request = ["task_id": context.task["id"], "attempt_id": context.attempt["id"],
                    "snapshot_id": context.snapshot["id"], "candidate_hash": context.attempt["candidate_hash"]]
         main = context.main
@@ -132,11 +137,13 @@ struct ChangeTarget {
             guard !model.readOnly, let current = ChangeTarget(progression: DecisionContext(model)) else { return false }
             return current.key == key && current.request == request && current.main == main
         }
+        let project = model.state.row("projects", key[2])
         guard !model.readOnly, let identity = model.identity, identity.instanceKey == key[0], identity.incarnation == key[1],
-              task["project_id"].text == key[2] else { return false }
+              task["project_id"].text == key[2], project.id == key[2],
+              publication == Self.publicationKey(task, project: project) else { return false }
         let attempt = task["active_attempt"], result = task["workflow"]["run"]["result"]
         if let reviewScope,
-           reviewScope != DesktopForm.Scope.review(identity: identity, project: model.state.row("projects", key[2]), task: task) {
+           reviewScope != DesktopForm.Scope.review(identity: identity, project: project, task: task) {
             return false
         }
         let accepted = attempt["accepted_snapshot_id"]
@@ -160,12 +167,20 @@ struct ChangeTarget {
 @MainActor
 final class SavedComparison: ObservableObject {
     let target: ChangeTarget
-    fileprivate let previous: String?
+    let previous: String?
     @Published var editingFeedback = false
     let deliveryDraft = DeliveryDraft()
     @Published var showingDelivery = false
-    @Published fileprivate(set) var commentSheetOpen = false
-    @Published fileprivate var selectedFile: Int64?
+    @Published fileprivate var windowSheetOpen = false
+    @Published fileprivate var workspaceSheetOpen = false
+    var commentSheetOpen: Bool { windowSheetOpen || workspaceSheetOpen }
+    @Published private(set) var selection: ComparisonSelection?
+    @Published private(set) var history: SavedComparison?
+    @Published private(set) var progress: ReviewProgress?
+    @Published private(set) var reviewSummary = ReviewSummary()
+    @Published private(set) var summaryIssue = ""
+    @Published private(set) var summarizing = false
+    private var selectedRead: Task<J, Error>?
     @Published private(set) var listing: J = .null
     @Published private(set) var error = ""
     @Published private(set) var loading = false
@@ -190,6 +205,8 @@ final class SavedComparison: ObservableObject {
     }
 
     var files: [J] { listing["files"].items }
+    var changedFiles: [J] { files.filter { !$0.unchangedSetup } }
+    var selectedFile: Int64? { selection?.index }
     var setupCount: Int { files.filter(\.unchangedSetup).count }
     var verified: Bool { !loading && !listing.isNull && error.isEmpty && unverified.isEmpty }
     var firstEdit: String? {
@@ -207,6 +224,101 @@ final class SavedComparison: ObservableObject {
 
     var unavailable: [J] { files.filter { !$0.unchangedSetup && $0["preview_kind"] != "text" } }
 
+    func setViewed(_ value: Bool, item: J, model: DesktopModel) {
+        guard target.isCurrent(model), verified, !commentSheetOpen, !item.unchangedSetup,
+              model.terminalOwner.isEmpty, !model.busy, model.confirmation == nil, model.pending == nil,
+              selection?.path == Data(item["path"].text.utf8), selectedFile == item.indexForDiff,
+              files.contains(item) else { return }
+        progress?.setViewed(value, index: item.indexForDiff)
+    }
+
+    func setHistory(_ enabled: Bool, model: DesktopModel) {
+        guard target.isCurrent(model), !commentSheetOpen, !target.inspectionOnly, previous == nil else { return }
+        let baseline = listing["review_snapshot_id"].text
+        if !enabled {
+            history = nil
+        } else if !baseline.isEmpty && history?.previous != baseline {
+            history = SavedComparison(target: target, previous: baseline)
+        }
+    }
+
+    @discardableResult
+    func select(_ item: J, model: DesktopModel, anchor: ComparisonSelection.Anchor? = nil) -> Bool {
+        guard !commentSheetOpen else { return false }
+        guard target.isCurrent(model), let saved = files.first(where: { $0.indexForDiff == item.indexForDiff }),
+              saved == item, saved["path"].text.utf8.elementsEqual(item["path"].text.utf8) else {
+            model.showError(DesktopError.stale.localizedDescription)
+            return false
+        }
+        if history != nil { history = nil }
+        if selectedFile != item.indexForDiff {
+            selectedRead?.cancel()
+            selectedRead = nil
+        }
+        selection = ComparisonSelection(index: item.indexForDiff, path: Data(item["path"].text.utf8), anchor: anchor)
+        return true
+    }
+
+    // Two viewports may be showing the same selected file. Share its verified page only.
+    func selectedPage(_ item: J, model: DesktopModel) async throws -> J {
+        let path = Data(item["path"].text.utf8)
+        guard selectedFile == item.indexForDiff, selection?.path == path, target.isCurrent(model) else { throw DesktopError.stale }
+        let read = selectedRead ?? Task { try await self.fetch(item, model: model) }
+        selectedRead = read
+        do {
+            let page = try await read.value
+            try Task.checkCancellation()
+            guard selectedFile == item.indexForDiff, selection?.path == path, page["file"] == item,
+                  target.isCurrent(model) else { throw DesktopError.stale }
+            return page
+        } catch {
+            if !Task.isCancelled, selectedRead == read { selectedRead = nil }
+            throw error
+        }
+    }
+
+    var uncounted: [J] {
+        changedFiles.filter { $0["preview_kind"] == "text" && reviewSummary.counts[$0.indexForDiff] == nil }
+    }
+
+    func summarize(_ model: DesktopModel, limit: Int, includeSelection: Bool = false) async {
+        guard verified, !summarizing, target.isCurrent(model) else { return }
+        summarizing = true
+        summaryIssue = ""
+        defer { summarizing = false }
+        for item in uncounted.prefix(min(16, max(0, limit))) {
+            guard !Task.isCancelled, verified, target.isCurrent(model) else { return }
+            guard await countLines(item, model: model) else { return }
+        }
+        // The reader may have moved during the batch. Reuse only its current,
+        // already requested page, without starting another indexed read.
+        if includeSelection, !Task.isCancelled, verified, target.isCurrent(model), selectedRead != nil,
+           let item = uncounted.first(where: { $0.indexForDiff == selectedFile }) {
+            _ = await countLines(item, model: model)
+        }
+    }
+
+    private func countLines(_ item: J, model: DesktopModel) async -> Bool {
+        let selected = selectedFile == item.indexForDiff && selectedRead != nil
+        do {
+            let page: J
+            if selected {
+                page = try await selectedPage(item, model: model)
+            } else {
+                page = try await fetch(item, model: model)
+            }
+            let result = try await ReviewSummary.inspect(page, preview: reviewSummary.excerpt == nil)
+            guard !Task.isCancelled, verified, target.isCurrent(model) else { return false }
+            reviewSummary.record(result, at: item.indexForDiff)
+            return true
+        } catch {
+            guard !Task.isCancelled, target.isCurrent(model) else { return false }
+            if selected, selectedFile != item.indexForDiff, verified { return true }
+            summaryIssue = error.localizedDescription
+            return false
+        }
+    }
+
     var previewSummary: String {
         let total = files.count - setupCount
         let skipped = unavailable.count
@@ -223,13 +335,24 @@ final class SavedComparison: ObservableObject {
             defer { loading = false }
             do {
                 let page = try await model.readChanges(target, previous: previous)
-                guard listing.isNull || (listing["baseline"] == page["baseline"] && listing["files"] == page["files"])
+                try Task.checkCancellation()
+                guard target.isCurrent(model), listing.isNull ||
+                    (listing["baseline"].text.utf8.elementsEqual(page["baseline"].text.utf8) && listing["files"] == page["files"] &&
+                     zip(files, page["files"].items).allSatisfy({ $0["path"].text.utf8.elementsEqual($1["path"].text.utf8) }))
                 else { throw DesktopError.invalid }
+                if progress == nil {
+                    let restored = await ReviewProgress.restore(key: target.key, previous: previous, listing: page)
+                    guard !Task.isCancelled, target.isCurrent(model) else { return }
+                    progress = restored
+                }
                 listing = page
+                if let history, history.previous != page["review_snapshot_id"].text { self.history = nil }
+                if selection == nil, let first = changedFiles.first { select(first, model: model) }
                 for item in files where unverified.contains(item.indexForDiff) {
                     _ = try await fetch(item, model: model)
                 }
             } catch {
+                guard !Task.isCancelled, target.isCurrent(model) else { return }
                 self.error = Self.message(error)
             }
         }
@@ -239,12 +362,15 @@ final class SavedComparison: ObservableObject {
         do {
             let result = try await model.readChanges(target, index: item.indexForDiff, previous: previous)
             try Task.checkCancellation()
-            guard result["file"] == item, result["file"]["path"].text.utf8.elementsEqual(item["path"].text.utf8),
-                  result["baseline"] == listing["baseline"] else { throw DesktopError.invalid }
+            guard target.isCurrent(model), result["file"] == item, result["file"]["path"].text.utf8.elementsEqual(item["path"].text.utf8),
+                  result["baseline"].text.utf8.elementsEqual(listing["baseline"].text.utf8) else { throw DesktopError.invalid }
             if unverified.contains(item.indexForDiff) { unverified.remove(item.indexForDiff) }
             return result
         } catch {
-            if !Task.isCancelled { unverified.insert(item.indexForDiff) }
+            if !Task.isCancelled, target.isCurrent(model) {
+                if selectedFile == item.indexForDiff { selectedRead = nil }
+                unverified.insert(item.indexForDiff)
+            }
             throw error
         }
     }
@@ -300,15 +426,12 @@ struct ViewChanges: View {
     @Environment(\.studio) private var studio
     let context: DecisionContext
     private let comparison: SavedComparison?
+    private let windowLabel: String?
 
-    init(context: DecisionContext) {
-        self.context = context
-        comparison = nil
-    }
-
-    init(context: DecisionContext, comparison: SavedComparison) {
+    init(context: DecisionContext, comparison: SavedComparison? = nil, windowLabel: String? = nil) {
         self.context = context
         self.comparison = comparison
+        self.windowLabel = windowLabel
     }
 
     var body: some View {
@@ -321,7 +444,8 @@ struct ViewChanges: View {
                 }
                 ChangesWindow.show(model: context.model, comparison: comparison ?? .review(target))
             } label: {
-                Label(context.acceptedResult ? "View accepted changes" : "View changes", systemImage: "macwindow.on.rectangle")
+                Label(windowLabel ?? (context.acceptedResult ? "View accepted changes" : "View changes"),
+                      systemImage: "macwindow.on.rectangle")
             }.desktopAction(.secondary).help("Open the saved comparison in a separate window.")
                 .disabled(!target.isCurrent(context.model))
             if !target.isCurrent(context.model) { Text("Refresh to compare the current result.") }
@@ -337,6 +461,7 @@ struct TaskChanges: View {
     let context: DecisionContext
     let compact: Bool
     @StateObject private var comparison: SavedComparison
+    @State private var reviewing = false
 
     init(context: DecisionContext, target: ChangeTarget, compact: Bool) {
         self.context = context
@@ -345,35 +470,34 @@ struct TaskChanges: View {
     }
 
     var body: some View {
-        let files = comparison.files.filter { !$0.unchangedSetup }
+        let files = comparison.changedFiles
         VStack(alignment: .leading, spacing: studio.gap) {
-            HStack {
+            if reviewing {
+                ComparisonWorkspace(model: context.model, comparison: comparison, backLabel: "Back to files") {
+                    reviewing = false
+                }.frame(height: max(540, studio.bodySize * 40))
+            } else {
                 Text(comparison.summary).font(compact ? .headline : .title2.bold())
-                Spacer()
-                ViewChanges(context: context, comparison: comparison)
+                HStack {
+                    Button("Review changes") { open() }.desktopAction(.secondary)
+                    ViewChanges(context: context, comparison: comparison, windowLabel: "Open in separate window")
+                }
             }
-            if !comparison.error.isEmpty {
+            if !reviewing && !comparison.error.isEmpty {
                 Text(verbatim: comparison.error).foregroundColor(studio.colors.warning)
                 if !context.showsResultDecision {
                     Button("Check again") { comparison.load(context.model, retry: true) }
                         .desktopAction(.secondary).disabled(comparison.loading)
                 }
-            } else if !files.isEmpty {
+            } else if !reviewing && !files.isEmpty {
                 let added = files.filter { $0["status"] == "added" }.count
                 let deleted = files.filter { $0["status"] == "deleted" }.count
                 Text("\(added) added · \(files.count - added - deleted) modified · \(deleted) deleted")
                     .font(.callout.monospacedDigit()).foregroundColor(studio.muted)
-                LazyVStack(spacing: studio.compact ? 2 : 5) {
+                LazyVStack(spacing: studio.rowGap) {
                     ForEach(files.prefix(compact ? 4 : files.count), id: \.indexForDiff) { item in
                         Divider()
-                        Button {
-                            guard context.current, context.targetMatches, comparison.target.isCurrent(context.model) else {
-                                context.model.showError(DesktopError.stale.localizedDescription)
-                                return
-                            }
-                            comparison.selectedFile = item.indexForDiff
-                            ChangesWindow.show(model: context.model, comparison: comparison)
-                        } label: {
+                        Button { open(item) } label: {
                             HStack {
                                 Image(systemName: "doc.text").foregroundColor(studio.colors.accent)
                                     .frame(width: studio.row, height: studio.row)
@@ -406,6 +530,20 @@ struct TaskChanges: View {
                     .font(.callout).foregroundColor(studio.muted)
             }
         }.onAppear { comparison.load(context.model) }
+    }
+
+    private func open(_ item: J? = nil) {
+        guard context.current, context.targetMatches, comparison.target.isCurrent(context.model) else {
+            context.model.showError(DesktopError.stale.localizedDescription)
+            return
+        }
+        guard !comparison.commentSheetOpen else {
+            context.model.showError("Finish the open comment in Changes first.")
+            return
+        }
+        if let item, !comparison.select(item, model: context.model) { return }
+        comparison.setHistory(false, model: context.model)
+        reviewing = true
     }
 }
 
@@ -682,8 +820,8 @@ final class ChangesWindow: NSObject, NSWindowDelegate {
     }
 
     func windowShouldClose(_ sender: NSWindow) -> Bool { sender.attachedSheet == nil }
-    func windowWillBeginSheet(_ notification: Notification) { comparison.commentSheetOpen = true }
-    func windowDidEndSheet(_ notification: Notification) { comparison.commentSheetOpen = false }
+    func windowWillBeginSheet(_ notification: Notification) { comparison.windowSheetOpen = true }
+    func windowDidEndSheet(_ notification: Notification) { comparison.windowSheetOpen = false }
 
     static func show(model: DesktopModel, comparison: SavedComparison, delivery: Bool = false) {
         let target = comparison.target
@@ -738,20 +876,22 @@ final class ChangesWindow: NSObject, NSWindowDelegate {
 
 // Only the original comparison participates in review, acceptance and delivery.
 @MainActor
-private struct ComparisonRange: View {
+struct ComparisonRange: View {
     @Environment(\.studio) private var studio
     @ObservedObject var model: DesktopModel
     @ObservedObject var original: SavedComparison
-    @State private var history: SavedComparison?
+    var closeWorkspace: (() -> Void)? = nil
+    var showFiles = false
 
     var body: some View {
         let previous = original.listing["review_snapshot_id"].text
-        let selected = history?.previous == previous ? history ?? original : original
+        let selected = original.history ?? original
+        let delivery = closeWorkspace == nil && original.showingDelivery
         VStack(spacing: 0) {
-            if original.showingDelivery || original.target.canInspectDelivery(model) {
+            if closeWorkspace == nil && (delivery || original.target.canInspectDelivery(model)) {
                 HStack {
                     Button(original.showingDelivery ? "Back to accepted changes" : "Review pull request…") {
-                        history = nil
+                        original.setHistory(false, model: model)
                         original.showingDelivery.toggle()
                         if original.showingDelivery { original.deliveryDraft.review(model, comparison: original) }
                     }.desktopAction(.secondary)
@@ -767,21 +907,20 @@ private struct ComparisonRange: View {
                 Text(verbatim: source + "\nLocal review commit · " + round.commit)
                     .font(.callout.monospaced()).textSelection(.enabled).padding(8)
             }
-            if !original.showingDelivery && !original.target.inspectionOnly && !previous.isEmpty && original.target.isCurrent(model) {
+            if !delivery && !original.target.inspectionOnly && !previous.isEmpty && original.target.isCurrent(model) {
                 HStack {
-                    Label("Compare", systemImage: "rectangle.split.2x1").font(.headline)
                     Picker("Compare changes", selection: Binding(
                         get: { selected.previous != nil },
-                        set: { history = $0 ? SavedComparison(target: original.target, previous: previous) : nil }
+                        set: { original.setHistory($0, model: model) }
                     )) {
                         Text("All changes").tag(false)
                         Text("Since you requested changes").tag(true)
-                    }.labelsHidden().pickerStyle(.segmented).frame(width: 390)
+                    }.labelsHidden().pickerStyle(.segmented).frame(maxWidth: 390).disabled(original.commentSheetOpen)
                         .help("Compare the latest result with the version you last sent back for changes.")
                     Spacer()
                 }.padding(.horizontal, studio.inset).frame(minHeight: studio.row)
             }
-            if original.showingDelivery {
+            if delivery {
                 if original.target.canInspectDelivery(model) {
                     ReviewDelivery(model: model, comparison: original, draft: original.deliveryDraft)
                 } else {
@@ -805,11 +944,11 @@ private struct ComparisonRange: View {
                     }
                 }
             } else {
-                ChangesView(model: model, comparison: selected).id(ObjectIdentifier(selected))
+                ChangesView(model: model, comparison: selected, closeWorkspace: closeWorkspace,
+                            narrowFiles: showFiles).id(ObjectIdentifier(selected))
             }
         }
         .foregroundColor(studio.colors.text)
-        .onChange(of: original.selectedFile) { if $0 != nil { history = nil } }
     }
 }
 
@@ -835,34 +974,78 @@ private struct ChangeSearch {
     let filter: ChangeFilter
     var indices = Set<Int64>()
     var skipped: [Int64: String] = [:]
+
+    static func matches(_ content: J, term: String) async -> Bool {
+        content["before"].text.localizedCaseInsensitiveContains(term) ||
+            content["after"].text.localizedCaseInsensitiveContains(term)
+    }
 }
 
 @MainActor
 private struct ChangesView: View {
     @ObservedObject var model: DesktopModel
     @ObservedObject var comparison: SavedComparison
+    let closeWorkspace: (() -> Void)?
     @Environment(\.studio) private var studio
     private var target: ChangeTarget { comparison.target }
     private var listing: J { comparison.listing }
-    @State private var selected: Int64?
     @State private var content: J = .null
     @State private var fileError = ""
     @State private var showSkipped = false
-    @State private var showFiles = true
+    @AppStorage("diff.filesWidth") private var filesWidth: Double?
+    @State private var filesHidden = false
+    @State private var narrowFiles = false
     @State private var showDetails = false
     @State private var showNotes = false
+    @State private var editNote: ReviewNote?
+    @State private var removeNote: ReviewNote?
+    @State private var pendingJump: ReviewNote?
+    @State private var showSummary = false
+    @State private var countLimit = 4
+    @State private var reviewFilter = ReviewFilter.all
     @State private var filter = ChangeFilter()
     @State private var query = ""
+    @FocusState private var filteringPath: Bool
+    @FocusState private var searchingFiles: Bool
     @State private var result: ChangeSearch?
+    @State private var find = ""
+    @State private var reading = DiffReading()
+    @State private var moveRequest: DiffMove?
+
+    init(model: DesktopModel, comparison: SavedComparison, closeWorkspace: (() -> Void)?, narrowFiles: Bool) {
+        self.model = model
+        self.comparison = comparison
+        self.closeWorkspace = closeWorkspace
+        _narrowFiles = State(initialValue: narrowFiles)
+    }
 
     private var review: ReviewDraft { model.review(for: target) }
     private var files: [J] { comparison.files }
     private var setupCount: Int { comparison.setupCount }
     private var searching: Bool { !filter.search.isEmpty && result?.filter != filter }
-    private var visible: [J] { filter.visible(files, result: result) }
+    private var viewed: Set<Int64> { comparison.progress?.viewed ?? [] }
+    private var notes: [ReviewNote] { comparison.previous == nil && !target.inspectionOnly ? review.notes : [] }
+    private var noteCounts: [Data: Int] {
+        Dictionary(grouping: notes, by: { Data($0.path.utf8) }).mapValues(\.count)
+    }
+    private func matching(_ items: [J]) -> [J] {
+        let matches = filter.visible(items, result: result)
+        switch reviewFilter {
+        case .all: return matches
+        case .unviewed:
+            let marks = viewed
+            return matches.filter { !$0.unchangedSetup && !marks.contains($0.indexForDiff) }
+        case .notes:
+            let counts = noteCounts
+            return matches.filter { counts[Data($0["path"].text.utf8)] != nil }
+        }
+    }
+    private var directories: [DiffDirectory] { DiffDirectory.groups(matching(files)) }
+    private var visible: [J] { directories.flatMap(\.files) }
     private var file: J {
-        let rows = visible
-        return rows.first { $0["index"].number == selected } ?? rows.first ?? .null
+        guard let selection = comparison.selection, let item = files.first(where: { $0.indexForDiff == selection.index }),
+              Data(item["path"].text.utf8) == selection.path else { return .null }
+        return matching([item]).first ?? .null
     }
     private var commentBlock: String? {
         if target.roundComparison != nil { return "Read-only comparison of saved review files." }
@@ -870,7 +1053,7 @@ private struct ChangesView: View {
         if comparison.previous != nil {
             return "Choose All changes to add or review comments."
         }
-        guard model.confirmation == nil, !model.busy, model.pending == nil else {
+        guard model.confirmation == nil, !model.busy, model.pending == nil, model.terminalOwner.isEmpty else {
             return "Finish the current request before adding a draft."
         }
         guard let task = model.state["tasks"].items.first(where: { $0["id"] == target.request["task_id"] }),
@@ -886,77 +1069,45 @@ private struct ChangesView: View {
 
     var body: some View {
         if target.isCurrent(model) {
-            VStack(spacing: 0) {
-                HStack {
-                    Button { showFiles.toggle() } label: { Label("Files", systemImage: "sidebar.left") }
-                        .desktopAction(.secondary).fixedSize()
-                        .accessibilityValue(showFiles ? "Shown" : "Hidden")
-                        .help(showFiles ? "Hide changed files" : "Show changed files")
-                    Text(comparison.summary).font(.headline)
-                    Button { showDetails.toggle() } label: { Image(systemName: "questionmark.circle") }
-                        .buttonStyle(.borderless).desktopIcon("About this comparison")
-                        .popover(isPresented: $showDetails) { comparisonDetails.desktopDialog() }
-                    Spacer()
-                    if !target.inspectionOnly { UnsentReviewDrafts(model: model, excluding: target.reviewScope) }
-                    if !target.inspectionOnly && comparison.previous == nil && !review.text.isEmpty {
-                        Button(review.title) { showNotes.toggle() }
-                            .desktopAction(.secondary)
-                            .disabled(model.confirmation != nil || model.busy)
-                            .sheet(isPresented: $showNotes) {
-                                ReviewNotes(model: model, comparison: comparison, returnToTask: reviewFeedback)
-                                    .padding(16).frame(width: 420)
-                            }
-                    }
-                }.padding(.horizontal, studio.inset).padding(.vertical, studio.compact ? 4 : 8)
-                let plan = model.state.workspacePlan(for: model.state.row("tasks", target.request["task_id"].text))
-                if !plan["edits"].items.isEmpty {
-                    StudioDisclosure("Agent changes · Review selected starting versions") {
-                        ScrollView {
-                            Text(verbatim: plan.workspaceSummary).font(.callout).textSelection(.enabled)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                        }.frame(maxHeight: 130)
-                    }
-                }
-                PreviewStatus(comparison: comparison)
-                if !target.inspectionOnly && comparison.previous == nil {
-                    ReviewSaveStatus(model: model, target: target).font(.callout)
-                }
-                if let commentBlock {
-                    Text(verbatim: commentBlock).font(.callout).foregroundColor(studio.muted).padding(.bottom, 8)
-                }
-                if !comparison.unverified.isEmpty && comparison.error.isEmpty && fileError.isEmpty {
-                    HStack {
-                    Text(target.inspectionOnly ? "Some saved files couldn’t be checked." :
-                         comparison.previous == nil ? "Some files couldn’t be checked. Check them again before accepting."
-                             : "Some files couldn’t be compared with the last review.").foregroundColor(studio.colors.warning)
-                        Button("Check again") { comparison.load(model, retry: true) }.desktopAction(.secondary).disabled(comparison.loading)
-                    }.padding(.bottom, 8)
-                }
-                Divider()
-                HSplitView {
-                    if showFiles { sidebar.frame(minWidth: 210, idealWidth: 265, maxWidth: 420) }
-                    detail.frame(minWidth: 550, maxWidth: .infinity, maxHeight: .infinity)
-                        .background(studio.colors.paper)
-                        .clipShape(RoundedRectangle(cornerRadius: 12))
-                        .overlay(RoundedRectangle(cornerRadius: 12).stroke(studio.border).allowsHitTesting(false))
-                        .padding(studio.compact ? 5 : 10)
-                }
+            GeometryReader { geometry in
+                let narrow = geometry.size.width < 790 * studio.textScale
+                contents(narrow: narrow)
             }
             .onAppear {
                 comparison.load(model)
-                showSelectedFile()
+                revealSelection()
             }
-            .onChange(of: comparison.selectedFile) { _ in showSelectedFile() }
-            .onChange(of: visible.map(\.indexForDiff)) { indices in
-                if !indices.contains(where: { $0 == selected }) { selected = indices.first }
+            .onChange(of: comparison.selection) { selection in
+                revealSelection()
+                if selection?.anchor != nil { narrowFiles = false }
             }
-            .onChange(of: comparison.loading) { loading in
-                if !loading && comparison.error.isEmpty && !fileError.isEmpty {
-                    Task { await loadFile() }
+            .onChange(of: comparison.commentSheetOpen) { open in
+                if !open {
+                    if pendingJump != nil {
+                        jumpToNote()
+                    } else if file.isNull, let first = visible.first {
+                        comparison.select(first, model: model)
+                    }
                 }
             }
-            .task(id: file["index"].number) { await loadFile() }
-            .task(id: filter) { await search(filter) }
+            .onChange(of: filter.search) { find = $0 }
+            .onChange(of: visible.map(\.indexForDiff)) { _ in
+                if file.isNull, let first = visible.first, !comparison.commentSheetOpen, pendingJump == nil {
+                    comparison.select(first, model: model)
+                }
+            }
+            .task(id: comparison.loading ? nil : file["index"].number) {
+                guard !comparison.loading, comparison.error.isEmpty else { return }
+                await loadFile()
+            }
+            .task(id: comparison.loading || listing.isNull ? nil : filter) {
+                guard !comparison.loading, !listing.isNull else { return }
+                await search(filter)
+            }
+            .task(id: comparison.verified ? countLimit : 0) {
+                let needed = countLimit - comparison.reviewSummary.counts.count
+                if needed > 0 { await comparison.summarize(model, limit: needed, includeSelection: true) }
+            }
         } else {
             VStack(alignment: .leading, spacing: 12) {
                 StudioBadge("Comparison unavailable", .error)
@@ -967,18 +1118,232 @@ private struct ChangesView: View {
                     Text("Your feedback stays with the original result. Open Saved drafts to review it.")
                     UnsentReviewDrafts(model: model)
                 }
-                Button("Close") { ChangesWindow.close(target) }.desktopAction(.secondary).keyboardShortcut(.cancelAction)
+                Button("Close") {
+                    if let closeWorkspace { closeWorkspace() } else { ChangesWindow.close(target) }
+                }.desktopAction(.secondary).keyboardShortcut(.cancelAction)
             }.studioCard().frame(maxWidth: 440).padding().frame(maxWidth: .infinity, maxHeight: .infinity)
         }
     }
 
-    private func showSelectedFile() {
-        guard let index = comparison.selectedFile,
-              files.contains(where: { $0.indexForDiff == index }) else { return }
+    private func contents(narrow: Bool) -> some View {
+        VStack(spacing: 0) {
+            ScrollView(.horizontal) {
+                HStack(spacing: studio.gap) {
+                    if narrow {
+                        Button { narrowFiles.toggle() } label: {
+                            Label(narrowFiles ? "Back to diff" : "Files", systemImage: "sidebar.left")
+                        }.desktopAction(.secondary).accessibilityValue(narrowFiles ? "Shown" : "Hidden")
+                    }
+                    fileNavigation
+                    if !target.inspectionOnly && comparison.previous == nil && !review.text.isEmpty {
+                        Button(review.title) { manageNotes() }.desktopAction(.secondary)
+                            .disabled(model.confirmation != nil || model.busy || comparison.commentSheetOpen)
+                    }
+                    Button("Finish review…") { showSummary = true }.desktopAction(.secondary)
+                        .disabled(comparison.commentSheetOpen)
+                        .popover(isPresented: $showSummary) { finishSummary.desktopDialog() }
+                    Text(comparison.summary).font(studio.secondary.bold())
+                    Button { showDetails.toggle() } label: { Image(systemName: "questionmark.circle") }
+                        .buttonStyle(.borderless).desktopIcon("About this comparison")
+                        .popover(isPresented: $showDetails) { comparisonDetails.desktopDialog() }
+                    if !target.inspectionOnly { UnsentReviewDrafts(model: model, excluding: target.reviewScope) }
+                }.padding(.horizontal, studio.gap).padding(.vertical, studio.rowGap)
+            }.fixedSize(horizontal: false, vertical: true)
+            comparisonNotices
+            Divider()
+            if narrow {
+                if narrowFiles { sidebar } else { detail.frame(maxWidth: .infinity, maxHeight: .infinity) }
+            } else {
+                WorkspaceSplit(name: "changed files", fraction: 0.24, bounds: 225...325, minimumDetail: 490,
+                               savedWidth: $filesWidth, hidden: $filesHidden,
+                               controlsDisabled: !model.terminalOwner.isEmpty) {
+                    sidebar
+                } detail: {
+                    detail.frame(maxWidth: .infinity, maxHeight: .infinity).background(studio.colors.paper)
+                }
+            }
+        }
+        .background(DiffNavigation { handle($0, narrow: narrow) })
+        .sheet(isPresented: $showNotes, onDismiss: jumpToNote) {
+            ReviewNotes(model: model, comparison: comparison, returnToTask: { reviewFeedback() },
+                        jump: { pendingJump = $0 }, initialEdit: editNote, initialRemoval: removeNote)
+                .padding(studio.inset).frame(width: 440)
+                .onAppear { if closeWorkspace != nil { comparison.workspaceSheetOpen = true } }
+                .onDisappear { if closeWorkspace != nil { comparison.workspaceSheetOpen = false } }
+        }
+    }
+
+    private var fileNavigation: some View {
+        let files = visible
+        let position = files.firstIndex { $0.indexForDiff == comparison.selectedFile }
+        return HStack(spacing: studio.rowGap) {
+            Button { moveFile(-1) } label: { Image(systemName: "chevron.left") }
+                .desktopIcon("Previous file", help: "Previous file (K)")
+            if let position {
+                Text("File \(position + 1) of \(files.count)").font(studio.secondary.monospacedDigit())
+            } else {
+                Text("\(files.count) files").font(studio.secondary)
+            }
+            Button { moveFile(1) } label: { Image(systemName: "chevron.right") }
+                .desktopIcon("Next file", help: "Next file (J)")
+        }.disabled(files.isEmpty || comparison.commentSheetOpen)
+    }
+
+    private func moveFile(_ delta: Int) {
+        let matches = visible
+        guard !matches.isEmpty else { return }
+        let position = matches.firstIndex { $0.indexForDiff == comparison.selectedFile } ?? (delta > 0 ? -1 : 0)
+        select(matches[(position + delta + matches.count) % matches.count])
+    }
+
+    private func select(_ item: J) {
+        guard visible.contains(item), comparison.select(item, model: model) else { return }
+        narrowFiles = false
+    }
+
+    private func handle(_ action: DiffNavigation.Action, narrow: Bool) -> Bool {
+        guard model.terminalOwner.isEmpty, model.confirmation == nil, !model.busy, model.pending == nil,
+              !comparison.commentSheetOpen, !showNotes, !showDetails, !showSkipped, !showSummary,
+              target.isCurrent(model) else { return false }
+        switch action {
+        case .file(let delta):
+            guard !visible.isEmpty else { return false }
+            moveFile(delta)
+        case .change(let delta):
+            guard !(narrow && narrowFiles), !file.isNull, content["file"] == file,
+                  content["content"]["kind"] == "text", fileError.isEmpty else { return false }
+            moveRequest = DiffMove(delta: delta)
+        case .escape:
+            if narrow && narrowFiles {
+                narrowFiles = false
+            } else if !find.isEmpty {
+                find = ""
+            } else if !filter.path.isEmpty || !query.isEmpty || reviewFilter != .all {
+                clearFilters()
+            } else if let closeWorkspace {
+                closeWorkspace()
+            } else {
+                ChangesWindow.close(target)
+            }
+        }
+        return true
+    }
+
+    private func manageNotes(_ note: ReviewNote? = nil, remove: Bool = false) {
+        guard target.isCurrent(model), !comparison.commentSheetOpen, model.confirmation == nil,
+              !model.busy, model.terminalOwner.isEmpty else { return }
+        if let note {
+            guard commentBlock == nil, notes.contains(note), comparison.verified,
+                  comparison.selection?.path == Data(note.path.utf8) else { return }
+        }
+        editNote = remove ? nil : note
+        removeNote = remove ? note : nil
+        showNotes = true
+    }
+
+    private func jumpToNote() {
+        guard !showNotes, !comparison.commentSheetOpen, let note = pendingJump else { return }
+        pendingJump = nil
+        guard target.isCurrent(model), notes.contains(note), comparison.verified, model.terminalOwner.isEmpty,
+              let item = files.first(where: { $0["path"].text.utf8.elementsEqual(note.path.utf8) }),
+              item.previewIssue == nil else {
+            model.showError("The comment or file is unavailable. Check the saved result and reopen the comment.")
+            return
+        }
+        let anchor = ComparisonSelection.Anchor(side: note.side == "before" ? .before : .after, line: note.start)
+        if comparison.select(item, model: model, anchor: anchor) {
+            narrowFiles = false
+            revealSelection()
+        }
+    }
+
+    private var finishSummary: some View {
+        let context = DecisionContext(model, page: model.page)
+        let current = context.current && context.targetMatches && ChangeTarget(context)?.key == target.key
+        let original = !target.inspectionOnly && comparison.previous == nil
+        return VStack(alignment: .leading, spacing: studio.gap) {
+            Text("Review summary").font(.title2.bold()).accessibilityAddTraits(.isHeader)
+            if listing.isNull {
+                Text("File count unavailable. Check the saved comparison.").foregroundColor(studio.colors.warning)
+            } else {
+                Text("\(viewed.count) of \(comparison.changedFiles.count) changed files viewed")
+                if setupCount > 0 { Text("\(setupCount) unchanged setup files excluded") }
+                if !comparison.unavailable.isEmpty {
+                    Text("\(comparison.unavailable.count) files without text previews. Inspect their contents separately.")
+                        .foregroundColor(studio.colors.warning)
+                }
+            }
+            if !comparison.verified {
+                Text("Verification incomplete. Check the saved files before deciding.")
+                    .foregroundColor(studio.colors.warning)
+            }
+            if !comparison.unverified.isEmpty {
+                Text("\(comparison.unverified.count) files could not be verified.").foregroundColor(studio.colors.warning)
+            }
+            if original {
+                Text("\(notes.count) open draft comments")
+                if !review.feedback.isEmpty { Text("You also have unsent feedback.") }
+                Text(verbatim: "Checks · " + (current ? ReviewChecks(context).summary : "Unavailable here. Open the task to check."))
+            } else {
+                Text("Read-only comparison. Open the current result to review feedback and checks.")
+            }
+            Text("Viewed marks only track reading. Returning to the task sends nothing.").font(studio.secondary)
+            HStack {
+                Button("Keep reading") { showSummary = false }.desktopAction(.secondary).keyboardShortcut(.cancelAction)
+                if original && target.reviewScope != nil {
+                    Button("Return to review actions") {
+                        showSummary = false
+                        reviewFeedback(edit: false)
+                    }.desktopAction(.primary)
+                        .disabled(model.busy || model.pending != nil || model.confirmation != nil ||
+                                  !model.terminalOwner.isEmpty || !target.isCurrent(model))
+                }
+            }
+        }.padding(studio.inset).frame(width: 440)
+    }
+
+    @ViewBuilder private var comparisonNotices: some View {
+        let plan = model.state.workspacePlan(for: model.state.row("tasks", target.request["task_id"].text))
+        if comparison.progress?.sessionOnly == true {
+            Label("Couldn’t save Viewed marks. Changes to the checklist last only in this session.",
+                  systemImage: "exclamationmark.triangle").font(studio.secondary).foregroundColor(studio.colors.warning)
+        }
+        if !plan["edits"].items.isEmpty {
+            StudioDisclosure("Agent changes · Review selected starting versions") {
+                ScrollView {
+                    Text(verbatim: plan.workspaceSummary).font(.callout).textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }.frame(maxHeight: 130)
+            }
+        }
+        PreviewStatus(comparison: comparison)
+        if !target.inspectionOnly && comparison.previous == nil {
+            ReviewSaveStatus(model: model, target: target).font(.callout)
+        }
+        if let commentBlock {
+            Text(verbatim: commentBlock).font(.callout).foregroundColor(studio.muted).padding(.bottom, 8)
+        }
+        if !comparison.unverified.isEmpty && comparison.error.isEmpty && fileError.isEmpty {
+            HStack {
+                Text(target.inspectionOnly ? "Some saved files couldn’t be checked." :
+                     comparison.previous == nil ? "Some files couldn’t be checked. Check them again before accepting."
+                         : "Some files couldn’t be compared with the last review.").foregroundColor(studio.colors.warning)
+                Button("Check again") { comparison.load(model, retry: true) }.desktopAction(.secondary).disabled(comparison.loading)
+            }.padding(.bottom, 8)
+        }
+    }
+
+    private func revealSelection() {
+        guard let index = comparison.selectedFile, let item = files.first(where: { $0.indexForDiff == index }),
+              !visible.contains(where: { $0.indexForDiff == index }) else { return }
+        clearFilters()
+        filter.includeSetup = item.unchangedSetup
+    }
+
+    private func clearFilters() {
         filter = ChangeFilter()
+        reviewFilter = .all
         query = ""
-        selected = index
-        comparison.selectedFile = nil
     }
 
     private var comparisonDetails: some View {
@@ -1002,55 +1367,77 @@ private struct ChangesView: View {
     }
 
     private var sidebar: some View {
-        VStack(alignment: .leading, spacing: studio.compact ? 5 : 8) {
-            Label("Changed files", systemImage: "doc.on.doc").font(.headline)
-            if setupCount > 0 {
-                Toggle("Show setup files already present", isOn: $filter.includeSetup)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .help("These files were present when work started. Include them to see the full Git comparison.")
-            }
-            TextField("Filter by file name or path", text: $filter.path).desktopFind().disabled(listing.isNull)
-            HStack {
-                TextField("Find in listed files", text: $query).desktopFind(priority: 1)
-                    .onSubmit { filter.search = query }
-                    .onChange(of: query) { if $0 != filter.search { filter.search = "" } }
-                Button { filter.search = query } label: { Image(systemName: "magnifyingglass") }
-                    .desktopIcon("Search listed files", help: "Press Return to search both versions of the listed files.")
-                    .disabled(query.isEmpty)
-                DesktopHelp("Search", "Search checks both versions of files that match your filters. Binary files, large files and files that fail to load are skipped.")
-            }.disabled(listing.isNull)
-            if !filter.search.isEmpty {
-                HStack {
-                    Text(searching ? "Searching…" : (visible.count == 1 ? "1 matching file" : "\(visible.count) matching files"))
-                    Spacer()
-                    Button("Clear") { filter.search = ""; query = "" }.help("Clear file content search")
-                }.font(.caption)
-                if let result, result.filter == filter, !result.skipped.isEmpty {
-                    Button("\(result.skipped.count) couldn’t be searched") { showSkipped = true }
-                        .desktopAction(.navigation)
-                        .popover(isPresented: $showSkipped) { skippedFiles(result).desktopDialog() }
+        DiffNavigator(directories: directories, selection: comparison.selection, viewed: viewed, noteCounts: noteCounts,
+                      counts: comparison.verified ? comparison.reviewSummary.counts : [:], select: select) {
+            VStack(alignment: .leading, spacing: studio.rowGap) {
+                Label("Changed files", systemImage: "doc.on.doc").font(.headline)
+                if !listing.isNull {
+                    let count = comparison.changedFiles.count
+                    Text("\(viewed.count) of \(count) viewed").font(studio.secondary.monospacedDigit())
+                    ProgressView(value: Double(viewed.count), total: Double(max(count, 1)))
+                        .accessibilityLabel("Review progress").accessibilityValue("\(viewed.count) of \(count) viewed")
+                    counts
                 }
-            }
-            List(visible, id: \.indexForDiff, selection: Binding(get: { file["index"].number }, set: { selected = $0 })) { item in
-                HStack {
-                    let status = item["status"].text
-                    Image(systemName: status == "added" ? "plus.circle" : status == "deleted" ? "minus.circle" : "pencil.circle")
-                        .font(.title3).accessibilityHidden(true)
-                    VStack(alignment: .leading) {
-                        Text(verbatim: item["path"].text).font(.callout.monospaced()).lineLimit(2).truncationMode(.middle)
-                        Text(verbatim: status.capitalized).font(.caption.weight(.semibold))
-                        if item.previewIssue != nil {
-                            Text("No text preview").font(.caption).foregroundColor(studio.colors.warning)
-                        }
-                        if item.unchangedSetup {
-                            Text("Setup file already present").font(.caption)
-                        } else if item["setup"] == "review" {
-                            Text("Review setup file").font(.caption.bold())
-                        }
+                Picker("Show", selection: $reviewFilter) {
+                    ForEach(ReviewFilter.allCases, id: \.self) { option in
+                        Text(option.rawValue).tag(option)
                     }
-                }.frame(minHeight: studio.row).help(item["path"].text).tag(item.indexForDiff)
-            }.listStyle(.sidebar)
-        }.padding(studio.compact ? 8 : 12).background(studio.colors.paper)
+                }.accessibilityLabel("Filter by review progress")
+                if setupCount > 0 {
+                    Toggle("Show setup files already present", isOn: $filter.includeSetup)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .help("These files were present when work started. Choose All files to include them.")
+                }
+                searchControls
+            }
+        }.padding(studio.gap).background(studio.colors.paper)
+    }
+
+    @ViewBuilder private var counts: some View {
+        if comparison.verified {
+            Text(verbatim: comparison.reviewSummary.total(changed: comparison.changedFiles.count))
+                .font(studio.secondary.monospacedDigit()).fixedSize(horizontal: false, vertical: true)
+            if comparison.summarizing {
+                ProgressView("Counting changed lines…").controlSize(.small)
+            } else if !comparison.uncounted.isEmpty {
+                let next = min(16, comparison.uncounted.count)
+                Button(next == 1 ? "Count the next file" : "Count the next \(next) files") {
+                    guard target.isCurrent(model), comparison.verified else { return }
+                    countLimit = max(countLimit, comparison.reviewSummary.counts.count) + next
+                }.desktopAction(.navigation)
+            }
+        }
+        if !comparison.summaryIssue.isEmpty {
+            Text("Line counts are incomplete. Check the saved files and try again.").foregroundColor(studio.colors.warning)
+            StudioDisclosure("Technical details") { Text(verbatim: comparison.summaryIssue).textSelection(.enabled) }
+        }
+    }
+
+    @ViewBuilder private var searchControls: some View {
+        TextField("Filter by file name or path", text: $filter.path).desktopFind($filteringPath).disabled(listing.isNull)
+            .onExitCommand { filter.path = ""; filteringPath = false }
+        HStack(spacing: studio.rowGap) {
+            TextField("Find in listed files", text: $query).desktopFind($searchingFiles, priority: 1)
+                .onSubmit { filter.search = query }
+                .onExitCommand { query = ""; filter.search = ""; searchingFiles = false }
+                .onChange(of: query) { if $0 != filter.search { filter.search = "" } }
+            Button { filter.search = query } label: { Image(systemName: "magnifyingglass") }
+                .desktopIcon("Search listed files", help: "Press Return to search both versions of the listed files.")
+                .disabled(query.isEmpty)
+            DesktopHelp("Search", "Search checks both versions of files that match the path and setup filters. Review filters narrow the results. Binary files, large files and files that fail to load are skipped.")
+        }.disabled(listing.isNull)
+        if !filter.search.isEmpty {
+            HStack {
+                Text(searching ? "Searching…" : (visible.count == 1 ? "1 matching file" : "\(visible.count) matching files"))
+                Spacer()
+                Button("Clear") { filter.search = ""; query = "" }.help("Clear file content search")
+            }.font(studio.secondary)
+            if let result, result.filter == filter, !result.skipped.isEmpty {
+                Button("\(result.skipped.count) couldn’t be searched") { showSkipped = true }
+                    .desktopAction(.navigation)
+                    .popover(isPresented: $showSkipped) { skippedFiles(result).desktopDialog() }
+            }
+        }
     }
 
     private func skippedFiles(_ search: ChangeSearch) -> some View {
@@ -1070,19 +1457,32 @@ private struct ChangesView: View {
         }.padding().frame(width: 360)
     }
 
-    private func reviewFeedback() {
-        guard target.isCurrent(model), model.confirmation == nil, model.pending == nil, !model.busy else { return }
+    private func reviewFeedback(edit: Bool = true) {
+        guard target.isCurrent(model), model.confirmation == nil, model.pending == nil, !model.busy,
+              model.terminalOwner.isEmpty, !target.inspectionOnly, comparison.previous == nil,
+              edit || !comparison.commentSheetOpen else { return }
         showNotes = false
+        closeWorkspace?()
         let task = target.request["task_id"].text
-        if model.taskID != task || ![.inbox, .decisions].contains(model.page) ||
+        if model.page == .inbox, model.taskID == task, case .request(let id, let destination)? = model.queueFocus,
+           model.state.row("attention", id)["action"]["kind"] == "review_result" {
+            let item = model.state.row("attention", id)
+            guard item["target"] == destination, destination["task_id"] == target.request["task_id"],
+                  destination["project_id"].text == target.key[2], model.state.resolves(destination) else {
+                model.showError(DesktopError.stale.localizedDescription)
+                return
+            }
+            model.openQueueDecision(item, revision: model.state["revision"].text)
+        } else if model.taskID != task || ![.inbox, .decisions].contains(model.page) ||
             !DecisionContext(model, page: model.page).showsResultDecision {
             model.openOverview(.decisions, revision: model.state["revision"].text, project: target.key[2], task: task)
         }
         ChangesWindow.showWorkspace()
         guard model.taskID == task, [.inbox, .decisions].contains(model.page) else { return }
         let context = DecisionContext(model, page: model.page)
-        if context.showsResultDecision, context.targetMatches, commentBlock == nil, ChangeTarget(context)?.key == target.key {
-            comparison.editingFeedback = true
+        if context.current, context.showsResultDecision, context.targetMatches, ChangeTarget(context)?.key == target.key,
+           !edit || commentBlock == nil {
+            comparison.editingFeedback = edit
         }
     }
 
@@ -1096,6 +1496,7 @@ private struct ChangesView: View {
                         comparison.load(model, retry: true)
                     }.desktopAction(.primary).disabled(comparison.loading)
                     Button("Back to saved files") {
+                        if let closeWorkspace { closeWorkspace(); return }
                         let taskID = target.request["task_id"].text
                         if model.taskID != taskID || ![.inbox, .decisions].contains(model.page) {
                             let archived = model.state["tasks"].items.first { $0.id == taskID }?["archived"].flag == true
@@ -1117,29 +1518,16 @@ private struct ChangesView: View {
             VStack {
                 if setupCount == files.count && !filter.includeSetup {
                     Text("Only setup files already present differ from the starting version.")
-                    Button("Show setup files") { filter.includeSetup = true }.desktopAction(.secondary)
+                    Button("Show setup files") { clearFilters(); filter.includeSetup = true }.desktopAction(.secondary)
                 } else {
                     Text(result?.skipped.isEmpty == false && !filter.search.isEmpty
                          ? "No matches in the files we could search." : "No files match these filters.")
-                    Button("Clear filters") { filter.path = ""; filter.search = ""; query = "" }.desktopAction(.secondary)
+                    Button("Clear filters", action: clearFilters).desktopAction(.secondary)
                 }
             }
         } else {
             VStack(alignment: .leading, spacing: 0) {
-                HStack {
-                    Image(systemName: "doc.text").foregroundColor(studio.colors.accent)
-                    Text(verbatim: file["path"].text).font(.body.monospaced().bold()).textSelection(.enabled)
-                        .lineLimit(2).truncationMode(.middle).help(Text(verbatim: file["path"].text))
-                    Spacer()
-                    Text(verbatim: file["status"].text.capitalized).font(.callout.bold())
-                        .padding(.horizontal, 10).padding(.vertical, 5).background(studio.colors.soft, in: Capsule())
-                        .fixedSize()
-                    if let change = permissionChange {
-                        Text(verbatim: change).font(.callout).fixedSize()
-                    }
-                }.padding(.horizontal, 12).padding(.vertical, studio.compact ? 4 : 8)
-                Text(verbatim: file.diffMetadata).font(.callout.monospacedDigit()).textSelection(.enabled)
-                    .padding(.horizontal, 12).padding(.bottom, 6)
+                fileHeader(file)
                 Divider()
                 if let reason = file.previewIssue {
                     VStack(alignment: .leading, spacing: 6) {
@@ -1157,13 +1545,49 @@ private struct ChangesView: View {
                         }
                     }.padding()
                 } else if content["file"] == file {
-                    bodyForFile(content["content"])
+                    GeometryReader { size in
+                        bodyForFile(content["content"], width: size.size.width)
+                    }
                 } else {
                     ProgressView("Verifying file…").padding()
                 }
                 Spacer(minLength: 0)
             }
         }
+    }
+
+    private func fileHeader(_ item: J) -> some View {
+        let path = item["path"].text
+        return VStack(alignment: .leading, spacing: studio.rowGap) {
+            HStack(spacing: studio.gap) {
+                Text(verbatim: path).font(studio.body.monospaced().bold()).textSelection(.enabled)
+                    .lineLimit(2).truncationMode(.middle).help(Text(verbatim: path))
+                Spacer(minLength: 0)
+                Text(verbatim: item["status"].text.capitalized).font(studio.secondary.bold())
+                if !item.unchangedSetup {
+                    Toggle("Viewed", isOn: Binding(get: { viewed.contains(item.indexForDiff) },
+                                                   set: { markViewed($0, item: item) }))
+                        .toggleStyle(.checkbox).fixedSize()
+                        .disabled(!comparison.verified || comparison.commentSheetOpen ||
+                                  !model.terminalOwner.isEmpty || model.busy || model.confirmation != nil || model.pending != nil ||
+                                  (item.previewIssue == nil && content["file"] != item))
+                        .help("Track your progress. This does not accept the result.")
+                }
+            }
+            if let change = permissionChange { Text(verbatim: change).font(studio.secondary.bold()) }
+            Text(verbatim: item.diffMetadata.replacingOccurrences(of: "\n", with: "    "))
+                .font(studio.secondary.monospacedDigit()).textSelection(.enabled)
+        }.padding(.horizontal, studio.gap).padding(.vertical, studio.rowGap)
+    }
+
+    private func markViewed(_ value: Bool, item: J) {
+        guard item == file, model.terminalOwner.isEmpty,
+              item.previewIssue != nil || content["file"] == item else { return }
+        let matches = visible
+        comparison.setViewed(value, item: item, model: model)
+        guard reviewFilter == .unviewed, value, viewed.contains(item.indexForDiff), matches.count > 1,
+              let position = matches.firstIndex(of: item) else { return }
+        select(matches[(position + 1) % matches.count])
     }
 
     private var permissionChange: String? {
@@ -1184,46 +1608,62 @@ private struct ChangesView: View {
         return before != nil && after != nil ? "File permissions changed" : nil
     }
 
-    @ViewBuilder private func bodyForFile(_ value: J) -> some View {
+    @ViewBuilder private func bodyForFile(_ value: J, width: CGFloat) -> some View {
         let before = value["before"].text, after = value["after"].text
         if before.utf8.elementsEqual(after.utf8) {
             Text(before.isEmpty ? "Empty file. There are no lines to comment on." :
                     "File permissions or type changed. The text is the same, so you can’t add line comments.").padding()
-        } else {
+        } else if let selection = comparison.selection {
             let item = file
             let path = file["path"].text
             DiffViewer(path: path, before: before, after: after,
                        usedBytes: review.text.utf8.count, onComment: { note in
                 guard target.isCurrent(model), commentBlock == nil, file == item, content["file"] == item,
-                      comparison.error.isEmpty, fileError.isEmpty,
+                      comparison.selectedFile == item.indexForDiff, comparison.selection?.path == Data(path.utf8),
+                      comparison.verified, fileError.isEmpty,
                       !comparison.unverified.contains(item.indexForDiff),
                       ReviewNote.payload(review.feedback, notes: review.notes + [note]).utf8.count <= ReviewNote.limit,
                       model.updateReview(target, { $0.notes.append(note) }) else { return false }
                 return true
-            }, initialSearch: filter.search, canComment: commentBlock == nil)
-            .id([String(file.indexForDiff), filter.search])
+            }, canComment: commentBlock == nil && comparison.verified && !comparison.commentSheetOpen,
+                       navigation: selection, width: width, commentPresented: { open in
+                if closeWorkspace != nil { comparison.workspaceSheetOpen = open }
+            }, notes: notes.filter { $0.path.utf8.elementsEqual(path.utf8) },
+                       manage: { manageNotes($0, remove: $1) }, reading: reading, moveRequest: moveRequest, search: $find)
+            .id(item.indexForDiff)
         }
     }
 
     private func loadFile() async {
+        guard !Task.isCancelled, target.isCurrent(model) else { return }
         content = .null
         fileError = ""
+        find = filter.search
         let item = file
         guard !listing.isNull, !item.isNull, item.previewIssue == nil else { return }
         do {
-            let result = try await comparison.fetch(item, model: model)
+            let result = try await comparison.selectedPage(item, model: model)
             try Task.checkCancellation()
-            if file == item { content = result }
-        } catch { if !Task.isCancelled && file == item { fileError = SavedComparison.message(error) } }
+            guard target.isCurrent(model), file == item else { return }
+            content = result
+            if !item.unchangedSetup, comparison.reviewSummary.counts[item.indexForDiff] == nil {
+                let needed = countLimit - comparison.reviewSummary.counts.count
+                await comparison.summarize(model, limit: needed, includeSelection: true)
+            }
+        } catch {
+            guard !Task.isCancelled, target.isCurrent(model), file == item else { return }
+            fileError = SavedComparison.message(error)
+        }
     }
 
     private func search(_ scope: ChangeFilter) async {
+        guard !Task.isCancelled, scope == filter, target.isCurrent(model) else { return }
         result = nil
         let term = scope.search
         guard !term.isEmpty else { return }
         var found = ChangeSearch(filter: scope)
         for item in scope.candidates(files) {
-            if target.inspectionOnly && !target.isCurrent(model) { return }
+            guard !Task.isCancelled, target.isCurrent(model), scope == filter else { return }
             if item["preview_kind"].oneOf("binary", "too_large") {
                 found.skipped[item.indexForDiff] = item.previewIssue
                 continue
@@ -1236,8 +1676,7 @@ private struct ChangesView: View {
                     found.skipped[item.indexForDiff] = item.previewIssue ?? "No searchable text."
                     continue
                 }
-                if value["before"].text.localizedCaseInsensitiveContains(term) ||
-                    value["after"].text.localizedCaseInsensitiveContains(term) {
+                if await ChangeSearch.matches(value, term: term) {
                     found.indices.insert(item.indexForDiff)
                 }
             } catch {
@@ -1245,12 +1684,12 @@ private struct ChangesView: View {
                 found.skipped[item.indexForDiff] = "Couldn’t verify the file. Check the service and retry."
             }
         }
-        guard !Task.isCancelled, scope == filter else { return }
+        guard !Task.isCancelled, scope == filter, target.isCurrent(model) else { return }
         result = found
     }
 }
 
-private extension J {
+extension J {
     var indexForDiff: Int64 { self["index"].number ?? -1 }
     var diffMetadata: String {
         func version(_ side: String) -> String {
@@ -1379,13 +1818,18 @@ struct ReviewNotes: View {
     @ObservedObject var model: DesktopModel
     @ObservedObject var comparison: SavedComparison
     var returnToTask: (() -> Void)? = nil
+    var jump: ((ReviewNote) -> Void)?
+    var initialEdit: ReviewNote?
+    var initialRemoval: ReviewNote?
     @Environment(\.dismiss) private var dismiss
     @State private var removing: ReviewNote?
     @State private var editing: ReviewNote?
     @State private var edit = ""
     private var target: ChangeTarget { comparison.target }
     private var locked: Bool {
-        !target.isCurrent(model) || model.confirmation != nil || model.busy || model.pending != nil || model.reviewIssue(target) != nil
+        !target.isCurrent(model) || model.confirmation != nil || model.busy || model.pending != nil ||
+            !model.terminalOwner.isEmpty || model.reviewIssue(target) != nil ||
+            target.inspectionOnly || comparison.previous != nil || (jump != nil && !comparison.verified)
     }
 
     var body: some View {
@@ -1424,19 +1868,41 @@ struct ReviewNotes: View {
                     }
                     ForEach(notes) { note in
                         HStack(alignment: .top) {
-                            Text(verbatim: note.formatted).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+                            VStack(alignment: .leading, spacing: studio.rowGap) {
+                                if let jump {
+                                    Button {
+                                        guard target.isCurrent(model), comparison.verified,
+                                              model.review(for: target).notes.contains(note) else { return }
+                                        jump(note)
+                                        dismiss()
+                                    } label: { Text(verbatim: note.location).multilineTextAlignment(.leading) }
+                                    .desktopAction(.navigation).disabled(!comparison.verified)
+                                    .accessibilityLabel("Go to " + note.location)
+                                    Text(verbatim: note.text).textSelection(.enabled)
+                                } else {
+                                    Text(verbatim: note.formatted).textSelection(.enabled)
+                                }
+                            }.frame(maxWidth: .infinity, alignment: .leading)
                             Button("Edit") { edit = note.text; editing = note }.desktopAction(.navigation).disabled(locked)
+                                .accessibilityLabel("Edit draft on " + note.location)
                             Button { removing = note } label: {
                                 Image(systemName: "trash")
                             }.desktopAction(.destructive).disabled(locked)
                                 .desktopIcon("Remove draft on " + note.location)
                         }.padding(.vertical, 4)
                     }
-                }.frame(maxHeight: 180)
+                }.frame(maxHeight: 260)
                 if locked { Text("Finish the current request or reconnect before editing drafts.").font(.caption) }
             } else { Text("No unsent feedback remains.").foregroundColor(studio.muted) }
         }
         .desktopDialog()
+        .onAppear {
+            if let initialEdit, notes.contains(initialEdit) {
+                edit = initialEdit.text
+                editing = initialEdit
+            }
+            if let initialRemoval, notes.contains(initialRemoval) { removing = initialRemoval }
+        }
         .interactiveDismissDisabled(editing != nil)
         .alert(item: $removing) { note in
             Alert(title: Text("Remove draft comment?"), message: Text(verbatim: note.location),

@@ -60579,6 +60579,25 @@ fn m6_attention_projection_orders_exact_targets_and_folds_duplicate_reasons() {
         );
     }
 
+    for (priority, first, second) in [
+        (-1, "recovery_record:rv0", "recovery_record:rv"),
+        (1, "recovery_record:rv", "recovery_record:rv0"),
+    ] {
+        fixture.execute("UPDATE tasks SET priority=?1 WHERE id='v'", [priority]);
+        let ranked = workflow::state(&fixture.store).unwrap();
+        assert_eq!(
+            ranked
+                .attention
+                .iter()
+                .filter(|item| item.category == AttentionCategory::Recovery)
+                .map(|item| item.id.as_str())
+                .collect::<Vec<_>>(),
+            ["restore_hold", first, second],
+            "task v at priority {priority}"
+        );
+    }
+    fixture.execute("UPDATE tasks SET priority=0 WHERE id='v'", []);
+
     fixture.execute(
         "UPDATE recovery_records SET state='resolved' WHERE id='rv'",
         [],

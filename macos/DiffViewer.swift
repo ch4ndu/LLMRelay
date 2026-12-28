@@ -2,7 +2,7 @@ import SwiftUI
 
 // LF is a byte delimiter. Swift String equality would also treat differently
 // encoded Unicode as equal, and Character splitting would miss CRLF.
-private struct DiffLine {
+struct DiffLine {
     let text: String
     let ending: String
     let key: Data
@@ -29,11 +29,18 @@ private struct DiffLine {
     }
 }
 
-private struct FileDiff {
+struct FileDiff {
     struct Row {
         let before: Int?
         let after: Int?
         let changed: Bool
+        var partner: Int?
+
+        var anchor: ComparisonSelection.Anchor? {
+            if let after { return .init(side: .after, line: after + 1) }
+            if let before { return .init(side: .before, line: before + 1) }
+            return nil
+        }
     }
 
     let before: [DiffLine]
@@ -62,14 +69,47 @@ private struct FileDiff {
     private mutating func edit(_ old: Range<Int>, _ new: Range<Int>, split: Bool) {
         additions += new.count
         deletions += old.count
+        guard !old.isEmpty || !new.isEmpty else { return }
+        let pairs = aligned(old, new)
         if split {
-            for offset in 0..<max(old.count, new.count) {
-                rows.append(Row(before: offset < old.count ? old.lowerBound + offset : nil,
-                                after: offset < new.count ? new.lowerBound + offset : nil, changed: true))
+            for (i, j) in pairs {
+                rows.append(Row(before: i, after: j, changed: true))
             }
         } else {
-            for i in old { rows.append(Row(before: i, after: nil, changed: true)) }
-            for j in new { rows.append(Row(before: nil, after: j, changed: true)) }
+            for (i, j) in pairs where i != nil {
+                rows.append(Row(before: i, after: nil, changed: true, partner: j))
+            }
+            for (i, j) in pairs where j != nil {
+                rows.append(Row(before: nil, after: j, changed: true, partner: i))
+            }
+        }
+    }
+
+    private func nearestPivot(for index: Int, in range: Range<Int>, expected: Int) -> Int? {
+        let key = before[index].key
+        if range.contains(expected), after[expected].key == key { return expected }
+        let matches = range.lazy.filter { self.after[$0].key == key }
+        return matches.min { abs($0 - expected) < abs($1 - expected) }
+    }
+
+    // A shorter edit script must match more copies of a key we both inserted
+    // and deleted. It would skip strictly fewer lines on each side, which
+    // bounds where each deleted line could match, even among repeated lines.
+    private func hasAmbiguousPartition() -> Bool {
+        var inserted = Set<Data>()
+        var possibleMatches = [Data: Range<Int>]()
+        for row in rows where row.changed {
+            if let j = row.after { inserted.insert(after[j].key) }
+            if let i = row.before {
+                let key = before[i].key
+                let lower = possibleMatches[key]?.lowerBound ?? (i - deletions + 1)
+                possibleMatches[key] = lower..<(i + additions)
+            }
+        }
+        if inserted.isDisjoint(with: possibleMatches.keys) { return false }
+        return after.indices.contains { j in
+            let key = after[j].key
+            return inserted.contains(key) && possibleMatches[key]?.contains(j) == true
         }
     }
 
@@ -93,10 +133,11 @@ private struct FileDiff {
         if (a - i) + (b - j) > 1_536 {
             if depth < 8 {
                 let mid = (i + a) / 2
-                if let pivot = (j..<b).first(where: { before[mid].key == after[$0].key }) {
+                if let pivot = nearestPivot(for: mid, in: j..<b, expected: j + (mid - i)) {
                     compare(i..<mid, j..<pivot, split: split, depth: depth + 1)
                     equal(mid, pivot)
                     compare((mid + 1)..<a, (pivot + 1)..<b, split: split, depth: depth + 1)
+                    if depth == 0, !grouped { grouped = hasAmbiguousPartition() }
                     return
                 }
             }
@@ -125,26 +166,24 @@ private struct FileDiff {
     }
 }
 
-private struct DiffSelection {
-    let visible: [Int]
-    let matches: [Int]
-    let changes: [Int]
-
-    init(_ diff: FileDiff, context: Int, query: String) {
-        var show = IndexSet()
-        var matches = [Int](), changes = [Int]()
-        for (index, row) in diff.rows.enumerated() {
-            let found = !query.isEmpty && (row.before.map { diff.before[$0].text.localizedCaseInsensitiveContains(query) } == true ||
-                                          row.after.map { diff.after[$0].text.localizedCaseInsensitiveContains(query) } == true)
-            if found { matches.append(index) }
-            if row.changed && (index == 0 || !diff.rows[index - 1].changed) { changes.append(index) }
-            if context >= 0 && (row.changed || found) {
-                show.insert(integersIn: max(0, index - context)..<min(diff.rows.count, index + context + 1))
-            }
+extension ReviewSummary {
+    // Run on the generic executor. Keep only counts and a few lines from the first text edit.
+    static func inspect(_ page: J, preview: Bool) async throws -> (ReviewLineCounts, ReviewExcerpt?) {
+        try Task.checkCancellation()
+        let content = page["content"]
+        guard content["kind"] == "text", let index = page["file"]["index"].number,
+              let diff = FileDiff(before: content["before"].text, after: content["after"].text,
+                                  split: false, ignoreWhitespace: false) else { throw DesktopError.invalid }
+        try Task.checkCancellation()
+        let counts = ReviewLineCounts(additions: diff.additions, deletions: diff.deletions, grouped: diff.grouped)
+        guard preview, let first = diff.rows.firstIndex(where: \.changed) else { return (counts, nil) }
+        let lines = diff.rows.dropFirst(max(0, first - 1)).prefix(6).compactMap { row -> ReviewExcerpt.Line? in
+            guard let line = row.after.map({ diff.after[$0] }) ?? row.before.map({ diff.before[$0] }) else { return nil }
+            let text = String(line.text.prefix(200))
+            return ReviewExcerpt.Line(before: row.before.map { $0 + 1 }, after: row.after.map { $0 + 1 },
+                                      text: text, ending: text.utf8.count < line.text.utf8.count ? "…" : line.ending)
         }
-        self.visible = context < 0 ? Array(diff.rows.indices) : Array(show)
-        self.matches = matches
-        self.changes = changes
+        return (counts, ReviewExcerpt(index: index, lines: lines))
     }
 }
 
@@ -215,6 +254,15 @@ private struct DiffNote: View {
     }
 }
 
+final class DiffReading {
+    struct Position {
+        let anchor: ComparisonSelection.Anchor
+        let folded: Bool
+    }
+    var positions: [Int64: Position] = [:]
+    var lastJump: UUID?
+}
+
 struct DiffViewer: View {
     @Environment(\.studio) private var studio
     let path: String
@@ -222,60 +270,39 @@ struct DiffViewer: View {
     let after: String
     let usedBytes: Int
     let onComment: (ReviewNote) -> Bool
-    var initialSearch: String = ""
-    var canComment: Bool = true
+    let canComment: Bool
+    let navigation: ComparisonSelection
+    let width: CGFloat
+    let commentPresented: (Bool) -> Void
+    let notes: [ReviewNote]
+    let manage: (ReviewNote, Bool) -> Void
+    let reading: DiffReading
+    let moveRequest: DiffMove?
+    @Binding var search: String
 
-    @AppStorage("diff.split") private var split = false
+    @AppStorage("diff.split") private var explicitSplit: Bool?
     @AppStorage("diff.ignoreWhitespace") private var ignoreWhitespace = false
     @AppStorage("diff.wrap") private var wrap = true
     @AppStorage("diff.context") private var context = 3
-    @AppStorage("diff.fontSize") private var fontSize = 13
+    @AppStorage("diff.fontSize") private var fontSize: Int?
     @AppStorage("diff.accessibleColors") private var accessibleColors = false
     @AppStorage("diff.syntax") private var syntax = true
-    @State private var search = ""
     @FocusState private var searching: Bool
     @State private var selected: Int?
+    @State private var selectedLine: ComparisonSelection.Anchor?
     @State private var anchor: DiffAnchor?
-    @State private var file: FileDiff?
+    @State private var layout: DiffLayout?
     @State private var tooLarge = false
-    @State private var selection: DiffSelection?
+    @State private var missingLine = false
+    @State private var page = 0..<0
+    @State private var viewport = UUID()
+    @State private var visible: ClosedRange<Int>?
+    @State private var scroll: ScrollTarget?
 
-    private var removal: Color { accessibleColors ? studio.colors.warning : studio.colors.bad }
-    private var addition: Color { accessibleColors ? .blue : studio.colors.good }
-
-    var body: some View {
-        ScrollViewReader { proxy in
-            VStack(spacing: 0) {
-                controls(proxy)
-                Divider()
-                if tooLarge {
-                    Text("This file is too large for previews or line comments. Each version can have up to 20,000 lines and 16 KiB per line.")
-                        .foregroundColor(studio.muted).padding()
-                } else if let file, let selection, file.split == split, file.ignoreWhitespace == ignoreWhitespace {
-                    results(file, selection)
-                } else {
-                    ProgressView("Comparing saved lines…").padding()
-                }
-            }
-            .onAppear { search = initialSearch }
-            .task(id: Query(context: context, search: search, split: split, ignore: ignoreWhitespace)) {
-                let previous = file?.split == split && file?.ignoreWhitespace == ignoreWhitespace ? file : nil
-                let (next, filter) = await Task.detached(priority: .userInitiated) { [before, after, split, ignoreWhitespace, context, search] in
-                    let diff = previous ?? FileDiff(before: before, after: after, split: split, ignoreWhitespace: ignoreWhitespace)
-                    return (diff, diff.map { DiffSelection($0, context: context, query: search) })
-                }.value
-                guard !Task.isCancelled else { return }
-                tooLarge = next == nil
-                file = next
-                selection = filter
-                selected = filter?.matches.first
-                if let selected {
-                    await Task.yield()
-                    if !Task.isCancelled { proxy.scrollTo("line-\(selected)", anchor: .center) }
-                }
-            }
-        }
-        .sheet(item: $anchor) { DiffNote(path: path, anchor: $0, usedBytes: usedBytes, submit: onComment).desktopDialog() }
+    private struct ScrollTarget: Equatable {
+        let id = UUID()
+        let source: Int
+        let center: Bool
     }
 
     private struct Query: Equatable {
@@ -283,48 +310,171 @@ struct DiffViewer: View {
         let search: String
         let split: Bool
         let ignore: Bool
+        let jump: UUID
     }
 
-    private func controls(_ proxy: ScrollViewProxy) -> some View {
-        let targets = search.isEmpty ? selection?.changes ?? [] : selection?.matches ?? []
+    private var size: CGFloat { fontSize.map { CGFloat($0) } ?? studio.codeSize }
+    private var split: Bool { explicitSplit ?? (width >= 64 * size) }
+    private var removal: Color { accessibleColors ? studio.colors.warning : studio.colors.bad }
+    private var addition: Color { accessibleColors ? .blue : studio.colors.good }
+    private var query: Query {
+        Query(context: context, search: search, split: split, ignore: ignoreWhitespace, jump: navigation.id)
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            ScrollView(.horizontal) {
+                controls.frame(minWidth: max(width, 480 * studio.textScale))
+            }.fixedSize(horizontal: false, vertical: true)
+            Divider()
+            if tooLarge {
+                Text("This file is too large for previews or line comments. Each version can have up to 20,000 lines and 16 KiB per line.")
+                    .foregroundColor(studio.muted).padding()
+            } else if let layout, layout.diff.split == split, layout.diff.ignoreWhitespace == ignoreWhitespace {
+                results(layout)
+            } else {
+                ProgressView("Comparing saved lines…").padding()
+            }
+            footer
+        }
+        .task(id: query) { await refresh(query) }
+        .onChange(of: moveRequest) { if let request = $0 { move(request.delta) } }
+        .onChange(of: width) { _ in restorePosition() }
+        .onChange(of: wrap) { _ in restorePosition() }
+        .onChange(of: size) { _ in restorePosition() }
+        .sheet(item: $anchor) {
+            DiffNote(path: path, anchor: $0, usedBytes: usedBytes, submit: onComment).desktopDialog()
+                .onAppear { commentPresented(true) }
+                .onDisappear { commentPresented(false) }
+        }
+    }
+
+    private nonisolated static func prepare(_ query: Query, before: String, after: String, prior: DiffLayout?) async -> DiffLayout? {
+        let reuse = prior?.diff.split == query.split && prior?.diff.ignoreWhitespace == query.ignore
+        let existing = reuse ? prior?.diff : nil
+        guard !Task.isCancelled, let diff = existing ?? FileDiff(before: before, after: after, split: query.split,
+                                                                 ignoreWhitespace: query.ignore),
+              !Task.isCancelled else { return nil }
+        let expanded = reuse && prior?.context == query.context ? prior?.expanded ?? [] : []
+        return DiffLayout(diff, context: query.context, query: query.search, expanded: expanded)
+    }
+
+    private func refresh(_ request: Query) async {
+        let previous = layout
+        let next = await Self.prepare(request, before: before, after: after, prior: previous)
+        guard !Task.isCancelled, request == query else { return }
+        tooLarge = next == nil
+        guard var next else { layout = nil; return }
+        let jump = reading.lastJump != navigation.id ? navigation.anchor : nil
+        let destination = jump.flatMap(next.diff.sourceIndex)
+        missingLine = jump != nil && destination == nil
+        reading.lastJump = navigation.id
+        let match = previous?.query != search ? next.matches.first : nil
+        let prior = reading.positions[navigation.index]
+        let position = prior.flatMap { next.diff.sourceIndex($0.anchor) }
+        let source = destination ?? match ?? position ?? next.visible.first ?? 0
+        let restoring = previous == nil || (previous?.context == context && previous?.query == search)
+        if destination != nil || (restoring && prior?.folded == false && position == source) {
+            next.reveal(source)
+        }
+        if let jump {
+            selectedLine = destination == nil ? nil : jump
+        } else if let match {
+            selectedLine = next.diff.rows[match].anchor
+        }
+        selected = selectedLine.flatMap(next.diff.sourceIndex)
+        layout = next
+        show(source, in: next, center: destination != nil || match != nil)
+    }
+
+    private func restorePosition() {
+        guard let layout, layout.diff.split == split, let visible, layout.visible.indices.contains(visible.lowerBound) else { return }
+        show(layout.visible[visible.lowerBound], in: layout, center: false)
+    }
+
+    private func show(_ source: Int, in layout: DiffLayout, center: Bool) {
+        let target = layout.page(containing: source)
+        if page != target { visible = nil }
+        page = target
+        guard let index = layout.visible[target].last(where: { $0 <= source }) else { return }
+        scroll = ScrollTarget(source: index, center: center)
+    }
+
+    private func jump(_ source: Int) {
+        guard let layout, layout.diff.rows.indices.contains(source) else { return }
+        selected = source
+        selectedLine = layout.diff.rows[source].anchor
+        show(source, in: layout, center: true)
+    }
+
+    private func move(_ delta: Int) {
+        guard let layout, layout.query == search, !layout.targets.isEmpty else { return }
+        let targets = layout.targets
+        let first = visible?.lowerBound ?? page.lowerBound
+        guard layout.visible.indices.contains(first) else { return }
+        var start = layout.visible[first] - (delta > 0 ? 1 : 0)
+        if let selected, let visible, layout.visible.indices.contains(visible.upperBound),
+           selected >= layout.visible[first], selected <= layout.visible[visible.upperBound] {
+            start = selected
+        }
+        if delta > 0 {
+            if let target = targets.first(where: { $0 > start }) ?? targets.first { jump(target) }
+        } else if let target = targets.last(where: { $0 < start }) ?? targets.last { jump(target) }
+    }
+
+    private var controls: some View {
+        let targets = layout?.targets ?? []
         let position = selected.flatMap { targets.firstIndex(of: $0) }
         let unit = search.isEmpty ? (targets.count == 1 ? "change" : "changes") : (targets.count == 1 ? "match" : "matches")
-        func move(_ delta: Int) {
-            guard !targets.isEmpty else { return }
-            let current = position ?? (delta > 0 ? -1 : 0)
-            let target = targets[(current + delta + targets.count) % targets.count]
-            selected = target
-            proxy.scrollTo("line-\(target)", anchor: .center)
-        }
-        return HStack(spacing: 6) {
-            Picker("Layout", selection: $split) {
-                Text("Inline").tag(false)
-                Text("Split").tag(true)
-            }.pickerStyle(.segmented).labelsHidden().frame(width: 124)
+        return HStack(spacing: studio.rowGap) {
+            Picker("Layout", selection: $explicitSplit) {
+                Text(split ? "Auto · Split" : "Auto · Inline").tag(nil as Bool?)
+                Text("Inline").tag(false as Bool?)
+                Text("Split").tag(true as Bool?)
+            }.labelsHidden().fixedSize().accessibilityLabel("Comparison layout")
             Button { searching = true } label: { Image(systemName: "magnifyingglass") }
                 .buttonStyle(.plain).desktopIcon("Find in file", help: "Find in file (⌘F)")
-            TextField("Find in file", text: $search).desktopFind($searching, priority: 2)
+            TextField("Find in file", text: $search).frame(minWidth: 100).desktopFind($searching, priority: 2)
                 .onSubmit { move(NSEvent.modifierFlags.contains(.shift) ? -1 : 1) }
+                .onExitCommand { search = ""; searching = false }
             if !search.isEmpty {
                 Button { search = "" } label: { Image(systemName: "xmark.circle.fill") }
                     .buttonStyle(.plain).desktopIcon("Clear search")
             }
-            if tooLarge || selection == nil {
-                Text(tooLarge ? "Unavailable" : "Comparing…").font(.caption).foregroundColor(studio.muted)
+            if tooLarge || layout == nil {
+                Text(tooLarge ? "Unavailable" : "Comparing…").foregroundColor(studio.muted)
             } else {
                 Text("\(position.map { String($0 + 1) + " / " } ?? "")\(targets.count) \(unit)")
-                    .foregroundColor(studio.muted).font(.caption.monospacedDigit()).fixedSize()
+                    .foregroundColor(studio.muted).monospacedDigit().fixedSize()
             }
             Group {
-                Button("Previous") { move(-1) }.desktopAction(.navigation)
-                    .keyboardShortcut("g", modifiers: [.shift, .command])
-                    .desktopIcon(search.isEmpty ? "Previous change" : "Previous match", help: "Previous (⇧⌘G)")
-                Button("Next") { move(1) }.desktopAction(.navigation)
-                    .keyboardShortcut("g")
-                    .desktopIcon(search.isEmpty ? "Next change" : "Next match", help: "Next (⌘G)")
+                Button { move(-1) } label: { Image(systemName: "chevron.up") }
+                    .desktopIcon(search.isEmpty ? "Previous change" : "Previous match", help: "Previous (P or ⇧⌘G)")
+                Button { move(1) } label: { Image(systemName: "chevron.down") }
+                    .desktopIcon(search.isEmpty ? "Next change" : "Next match", help: "Next (N or ⌘G)")
             }.disabled(targets.isEmpty)
+        }.font(studio.secondary).padding(.horizontal, studio.gap).padding(.vertical, studio.rowGap)
+            .background(studio.colors.canvas)
+    }
+
+    private var footer: some View {
+        HStack(spacing: studio.gap) {
+            if let layout, layout.visible.count > DiffLayout.pageSize {
+                let count = (layout.visible.count - 1) / DiffLayout.pageSize + 1
+                Button { show(layout.visible[page.lowerBound - DiffLayout.pageSize], in: layout, center: false) } label: {
+                    Image(systemName: "chevron.left")
+                }.disabled(page.lowerBound == 0).desktopIcon("Previous page")
+                Text("Page \(page.lowerBound / DiffLayout.pageSize + 1) of \(count)").monospacedDigit().fixedSize()
+                Button { show(layout.visible[page.upperBound], in: layout, center: false) } label: {
+                    Image(systemName: "chevron.right")
+                }.disabled(page.upperBound >= layout.visible.count).desktopIcon("Next page")
+            }
+            ScrollView(.horizontal) {
+                Text("J/K files · N/P changes or matches · ⌘F find · ⌘G next · ⇧⌘G previous · Esc back")
+                    .foregroundColor(studio.muted).fixedSize()
+            }.fixedSize(horizontal: false, vertical: true)
             options
-        }.padding(.horizontal, 10).padding(.vertical, studio.compact ? 1 : 3)
+        }.font(studio.secondary).frame(minHeight: studio.row).padding(.horizontal, studio.gap)
             .background(studio.colors.canvas)
     }
 
@@ -336,105 +486,189 @@ struct DiffViewer: View {
             Toggle("Syntax highlighting", isOn: $syntax)
             Picker("Lines around each change", selection: $context) {
                 ForEach([0, 3, 5, 10, 20], id: \.self) { Text("\($0) lines").tag($0) }
-                Text("Entire file").tag(-1)
+                Text("Show entire file").tag(-1)
             }
             Picker("Font size", selection: $fontSize) {
-                ForEach([10, 11, 12, 13, 14, 16, 18, 20, 24], id: \.self) { Text("\($0) pt").tag($0) }
+                Text("Use density default").tag(nil as Int?)
+                ForEach([10, 11, 12, 13, 14, 16, 18, 20, 24], id: \.self) { Text("\($0) pt").tag($0 as Int?) }
             }
         } label: {
             Image(systemName: "slider.horizontal.3")
         }.menuStyle(.borderlessButton).fixedSize().desktopIcon("Comparison settings")
     }
 
-    @ViewBuilder private func results(_ diff: FileDiff, _ filter: DiffSelection) -> some View {
-        HStack(spacing: 10) {
-            Text("+\(diff.additions)").foregroundColor(addition)
-            Text("−\(diff.deletions)").foregroundColor(removal)
+    @ViewBuilder private func results(_ layout: DiffLayout) -> some View {
+        let diff = layout.diff
+        HStack(spacing: studio.gap) {
+            Text("+\(diff.additions)").foregroundColor(addition).accessibilityLabel("\(diff.additions) additions")
+            Text("−\(diff.deletions)").foregroundColor(removal).accessibilityLabel("\(diff.deletions) deletions")
             if ignoreWhitespace { Text("Whitespace changes hidden").foregroundColor(studio.colors.warning) }
             Spacer()
             if canComment {
-                Text("Click a line number or").foregroundColor(studio.muted)
                 Button("Add comment") {
-                    let index = selected ?? filter.changes.first ?? 0
+                    let index = selected ?? layout.changes.first ?? 0
                     guard diff.rows.indices.contains(index) else { return }
                     let row = diff.rows[index]
-                    if let line = row.after {
+                    if selectedLine?.side == .before, let line = row.before {
+                        anchor = DiffAnchor(side: "before", line: line + 1, count: diff.before.count)
+                    } else if let line = row.after {
                         anchor = DiffAnchor(side: "after", line: line + 1, count: diff.after.count)
                     } else if let line = row.before {
                         anchor = DiffAnchor(side: "before", line: line + 1, count: diff.before.count)
                     }
-                }.desktopAction(.navigation)
+                }.desktopAction(.navigation).help("Choose a line number to comment on that side or a range.")
             }
-        }.font(.callout.monospacedDigit()).frame(minHeight: studio.row).padding(.horizontal, 12)
+        }.font(studio.secondary.monospacedDigit()).frame(minHeight: studio.row).padding(.horizontal, studio.gap)
         if diff.grouped {
-            Text("Large edits are shown as whole replacements. Counts include all lines in those sections.")
-                .font(.callout).foregroundColor(studio.colors.warning).padding(.horizontal, 12).padding(.bottom, 6)
+            Text("Large or ambiguous edits are grouped. Counts include all lines shown as changed and may overstate the edits.")
+                .font(studio.secondary).foregroundColor(studio.colors.warning).padding(.horizontal, studio.gap)
         }
-        if filter.changes.isEmpty {
+        if missingLine {
+            Text("That line is unavailable. Check the saved file and the comment range.")
+                .font(studio.secondary).foregroundColor(studio.colors.warning)
+        }
+        if layout.changes.isEmpty {
             Text(diff.before.isEmpty && diff.after.isEmpty ? "No text in either version." :
                 (ignoreWhitespace ? "No line changes with whitespace ignored." : "No text changes."))
-                .foregroundColor(studio.muted).padding(10)
+                .foregroundColor(studio.muted).padding(studio.gap)
         }
-        Divider()
         if split {
             HStack(spacing: 0) {
                 Text("Before").frame(maxWidth: .infinity, alignment: .leading)
                 Text("After").frame(maxWidth: .infinity, alignment: .leading)
-            }.font(.callout.weight(.semibold)).padding(.horizontal, 12).padding(.vertical, 6)
+            }.font(studio.secondary.weight(.semibold)).padding(.leading, studio.gap)
+                .padding(.trailing, max(20, studio.row * 0.8)).padding(.vertical, studio.rowGap)
                 .background(studio.colors.canvas)
-            Divider()
         }
-        ScrollView(.vertical) {
-            LazyVStack(alignment: .leading, spacing: 0) {
-                ForEach(filter.visible.indices, id: \.self) { position in
-                    let index = filter.visible[position]
-                    let previous = position > 0 ? filter.visible[position - 1] : -1
-                    if previous + 1 < index { folded(index - previous - 1) }
-                    row(diff, index).id("line-\(index)")
-                }
-                if let last = filter.visible.last, last + 1 < diff.rows.count {
-                    folded(diff.rows.count - last - 1)
-                }
-            }
+        HStack(spacing: 0) {
+            codePage(layout)
+            DiffOverview(layout: layout, visible: visible, addition: addition, removal: removal, move: move, jump: jump)
         }.background(studio.colors.paper)
     }
 
-    private func folded(_ count: Int) -> some View {
-        Button { context = -1 } label: {
-            Label(count == 1 ? "1 line hidden · Show entire file" : "\(count) lines hidden · Show entire file",
-                  systemImage: "arrow.up.and.down")
-                .padding(.leading, 14)
-                .frame(maxWidth: .infinity, minHeight: studio.row, alignment: .leading)
-                .background(studio.colors.soft)
-        }.buttonStyle(.plain).foregroundColor(studio.colors.accent).font(.callout)
-    }
-
-    private func row(_ diff: FileDiff, _ index: Int) -> some View {
-        let row = diff.rows[index]
-        return HStack(alignment: .top, spacing: 0) {
-            if split {
-                cell(diff, row.before, nil, row.changed)
-                Divider()
-                cell(diff, nil, row.after, row.changed)
-            } else {
-                cell(diff, row.before, row.after, row.changed)
+    private func codePage(_ layout: DiffLayout) -> some View {
+        let currentPage = page
+        return GeometryReader { geometry in
+            ScrollViewReader { proxy in
+                ScrollView(.vertical) {
+                    LazyVStack(alignment: .leading, spacing: 0) {
+                        ForEach(Array(layout.visible[currentPage].enumerated()), id: \.element) { offset, index in
+                            let position = currentPage.lowerBound + offset
+                            sourceRow(layout, index, match: layout.hits.contains(position))
+                                .id(index)
+                                .background(GeometryReader { row in
+                                    let rect = row.frame(in: .named(viewport))
+                                    Color.clear.preference(key: DiffVisibleRows.self, value:
+                                        DiffVisibleRows.intersection(rect, viewport: geometry.size, position: position))
+                                })
+                        }
+                    }
+                }
+                .coordinateSpace(name: viewport)
+                .onPreferenceChange(DiffVisibleRows.self) { range in
+                    guard let range, page == currentPage, page.contains(range.lowerBound), page.contains(range.upperBound),
+                          range != visible else { return }
+                    visible = range
+                    let first = layout.visible[range.lowerBound]
+                    if let line = layout.diff.rows[first].anchor {
+                        let folded = layout.sections[first] != nil && !layout.expanded.contains(first)
+                        reading.positions[navigation.index] = .init(anchor: line, folded: folded)
+                    }
+                }
+                .task(id: scroll) {
+                    guard let target = scroll else { return }
+                    await Task.yield()
+                    guard !Task.isCancelled, target == scroll else { return }
+                    proxy.scrollTo(target.source, anchor: target.center ? .center : .top)
+                }
             }
         }
-        .font(.system(size: CGFloat(fontSize), design: .monospaced))
-        .overlay(Rectangle().stroke(selected == index ? Color.accentColor : .clear, lineWidth: 1)
+    }
+
+    private func sourceRow(_ layout: DiffLayout, _ index: Int, match: Bool) -> some View {
+        let section = layout.sections[index]
+        let open = layout.expanded.contains(index)
+        return VStack(alignment: .leading, spacing: 0) {
+            if let section {
+                HStack {
+                    Button {
+                        var revised = layout
+                        revised.toggle(index)
+                        self.layout = revised
+                        show(index, in: revised, center: false)
+                    } label: {
+                        Label((open ? "Refold" : "Show") + " \(section.count) unchanged lines",
+                              systemImage: open ? "chevron.up" : "arrow.up.and.down")
+                    }.desktopAction(.navigation)
+                    if !open {
+                        Button("Show entire file") { context = -1 }.desktopAction(.navigation)
+                    }
+                }.font(studio.secondary).padding(.leading, studio.gap)
+                    .frame(maxWidth: .infinity, minHeight: studio.row, alignment: .leading)
+                    .background(studio.colors.soft)
+            }
+            if section == nil || open {
+                if let title = layout.hunkTitle(at: index) {
+                    Text(verbatim: title).font(studio.secondary.weight(.medium)).foregroundColor(studio.muted)
+                        .padding(.horizontal, studio.gap).padding(.vertical, studio.rowGap)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(studio.colors.canvas).accessibilityAddTraits(.isHeader)
+                }
+                row(layout.diff, index, match: match)
+                inlineNotes(layout.diff.rows[index])
+            }
+        }
+    }
+
+    @ViewBuilder private func inlineNotes(_ row: FileDiff.Row) -> some View {
+        let attached = notes.filter { ($0.side == "before" ? row.before : row.after) == $0.start - 1 }
+        ForEach(attached) { note in
+            HStack(alignment: .top, spacing: studio.gap) {
+                VStack(alignment: .leading, spacing: studio.rowGap) {
+                    let range = note.start == note.end ? "line \(note.start)" : "lines \(note.start)–\(note.end)"
+                    Label("Draft · \(note.side.capitalized) \(range)", systemImage: "text.bubble").font(studio.secondary.bold())
+                    Text(verbatim: note.text).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer()
+                Button("Edit") { manage(note, false) }.desktopAction(.navigation)
+                    .accessibilityLabel("Edit draft on " + note.location).disabled(!canComment)
+                Button { manage(note, true) } label: { Image(systemName: "trash") }
+                    .desktopAction(.destructive).disabled(!canComment).desktopIcon("Remove draft on " + note.location)
+            }.padding(studio.gap).background(studio.colors.soft)
+        }
+    }
+
+    private func row(_ diff: FileDiff, _ index: Int, match: Bool) -> some View {
+        let row = diff.rows[index]
+        return HStack(alignment: .top, spacing: 0) {
+            if diff.split {
+                cell(diff, row.before, nil, row.changed, partner: row.after, side: "before")
+                Divider()
+                cell(diff, nil, row.after, row.changed, partner: row.before, side: "after")
+            } else {
+                cell(diff, row.before, row.after, row.changed, partner: row.partner, side: nil)
+            }
+        }
+        .font(.system(size: size, design: .monospaced))
+        .fixedSize(horizontal: false, vertical: true)
+        .background(match ? studio.colors.accent.opacity(0.15) : Color.clear)
+        .overlay(Rectangle().stroke(selected == index ? studio.colors.selection : .clear, lineWidth: 2)
             .allowsHitTesting(false))
     }
 
-    private func cell(_ diff: FileDiff, _ old: Int?, _ new: Int?, _ changed: Bool) -> some View {
+    private func cell(_ diff: FileDiff, _ old: Int?, _ new: Int?, _ changed: Bool, partner: Int?, side: String?) -> some View {
         let line = new.map { diff.after[$0] } ?? old.map { diff.before[$0] }
-        let color: Color = changed && line != nil ? (new == nil ? removal : addition) : .secondary
+        let color: Color = changed && line != nil ? (new == nil ? removal : addition) : studio.muted
         return HStack(alignment: .top, spacing: 0) {
-            if !split || old != nil { number(old, count: diff.before.count, side: "before") }
-            if !split || new != nil { number(new, count: diff.after.count, side: "after") }
+            if side != "after" { number(old, count: diff.before.count, side: "before") }
+            if side != "before" { number(new, count: diff.after.count, side: "after") }
             if let line {
                 Text(changed ? (new == nil ? "−" : "+") : " ").bold().foregroundColor(color)
-                    .padding(.horizontal, 7)
-                let code = (highlight(line.text) + Text(verbatim: line.ending).foregroundColor(studio.muted))
+                    .padding(.horizontal, studio.rowGap)
+                let other = changed ? partner.map { new == nil ? diff.after[$0].text : diff.before[$0].text } : nil
+                let emphasis = other.flatMap { FileDiff.emphasis(line.text, comparedTo: $0) }
+                let text = Self.highlight(line.text, syntax: syntax, studio: studio, emphasis: emphasis, color: color)
+                let code = (text + Text(verbatim: line.ending).foregroundColor(studio.muted))
                     .textSelection(.enabled).fixedSize(horizontal: !wrap, vertical: true)
                 if wrap {
                     code
@@ -444,20 +678,25 @@ struct DiffViewer: View {
             }
             Spacer(minLength: 0)
         }
-        .padding(.trailing, 5).padding(.vertical, studio.compact ? 2 : 4)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(color.opacity(changed && line != nil ? 0.12 : 0))
+        .padding(.trailing, studio.rowGap).padding(.vertical, studio.rowGap / 2)
+        .frame(minWidth: 0, maxWidth: .infinity, minHeight: fontSize == nil ? studio.codeLineHeight : size + 4,
+               maxHeight: .infinity, alignment: .topLeading)
+        .background(line == nil ? studio.colors.soft : color.opacity(changed ? 0.12 : 0))
     }
 
     private func number(_ index: Int?, count: Int, side: String) -> some View {
         let label = index.map { "\(side.capitalized) line \($0 + 1) in \(path)" + (canComment ? " · Add draft comment" : "") } ?? ""
+        let active = index.map { selectedLine?.line == $0 + 1 &&
+            selectedLine?.side == (side == "before" ? .before : .after) } == true
         return Button {
             if let index { anchor = DiffAnchor(side: side, line: index + 1, count: count) }
         } label: {
             Text(verbatim: index.map { String($0 + 1) } ?? " ")
-                .frame(width: CGFloat(fontSize) * 3.4, alignment: .trailing)
+                .frame(width: size * CGFloat(max(2, String(count).count)) * 0.68 + 4, alignment: .trailing)
                 .contentShape(Rectangle())
-        }.buttonStyle(.plain).foregroundColor(studio.muted)
+        }.buttonStyle(.plain).foregroundColor(active ? studio.colors.ink : studio.muted)
+            .background(active ? studio.colors.selection : Color.clear)
+            .accessibilityAddTraits(active ? .isSelected : [])
             .disabled(!canComment || index == nil).accessibilityHidden(index == nil)
             .accessibilityLabel(label).help(label)
     }
@@ -465,13 +704,19 @@ struct DiffViewer: View {
     private static let tokens = try? NSRegularExpression(pattern:
         #"(//.*|#.*)|("(?:\\.|[^"\\])*"|'[^']*')|\b(func|fn|var|let|const|if|else|return|class|struct|public|private|import|use|enum|case|switch|for|in|while|def|async|await|function|export|from|type|interface|new|throw|guard|try|self|true|false|null|nil|\d+)\b"#)
 
-    private func highlight(_ line: String) -> Text {
-        guard syntax, line.utf8.count <= 1024, let tokens = Self.tokens else { return Text(verbatim: line) }
+    static func highlight(_ line: String, syntax: Bool, studio: StudioStyle, emphasis: NSRange? = nil,
+                          color: Color = .accentColor) -> Text {
+        guard line.utf8.count <= 1024, syntax || emphasis != nil else { return Text(verbatim: line) }
         var result = AttributedString(line)
-        for token in tokens.matches(in: line, range: NSRange(line.startIndex..., in: line)) {
+        let matches = syntax ? Self.tokens?.matches(in: line, range: NSRange(line.startIndex..., in: line)) : nil
+        for token in matches ?? [] {
             guard let range = Range(token.range, in: result) else { continue }
             result[range].foregroundColor = token.range(at: 1).location != NSNotFound ? studio.muted :
                 (token.range(at: 2).location != NSNotFound ? studio.colors.good : studio.colors.accent)
+        }
+        if let emphasis, let range = Range(emphasis, in: result) {
+            result[range].backgroundColor = color.opacity(0.24)
+            result[range].underlineStyle = Text.LineStyle(pattern: .solid, color: color)
         }
         return Text(result)
     }

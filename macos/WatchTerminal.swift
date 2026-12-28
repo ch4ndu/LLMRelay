@@ -269,6 +269,7 @@ final class WatchTerminal: ObservableObject {
     private(set) var revision = 0
     weak var display: NSScrollView?
     var viewport: (origin: NSPoint, following: Bool, discardedRows: Int)?
+    var viewportCell: NSSize?
     var focusRequested = false
     let run: WatchBinding
     private weak var model: DesktopModel?
@@ -507,9 +508,25 @@ extension WatchTerminal: TerminalDisplay {
     func lostFocus() {}
 }
 
+struct WatchFont: Equatable {
+    let size: CGFloat
+    let lineHeight: CGFloat
+
+    init(studio: StudioStyle, size: Int?) {
+        if let size, (10...24).contains(size) {
+            self.size = CGFloat(size) * studio.textScale
+            lineHeight = ceil(self.size * 1.5)
+        } else {
+            self.size = studio.codeSize
+            lineHeight = studio.codeLineHeight
+        }
+    }
+}
+
 @MainActor
 struct WatchTerminalView<Source: ObservableObject & TerminalDisplay>: NSViewRepresentable {
     @ObservedObject var terminal: Source
+    var watchFont: WatchFont? = nil
 
     func makeNSView(context: Context) -> NSScrollView {
         let scroll = TerminalScroll()
@@ -518,7 +535,7 @@ struct WatchTerminalView<Source: ObservableObject & TerminalDisplay>: NSViewRepr
         scroll.autohidesScrollers = true
         scroll.drawsBackground = false
         let text = TerminalText(frame: .zero)
-        text.font = TerminalText.fontRegular
+        text.font = text.fontRegular
         text.isEditable = false
         text.isSelectable = true
         text.isRichText = false
@@ -543,6 +560,11 @@ struct WatchTerminalView<Source: ObservableObject & TerminalDisplay>: NSViewRepr
             terminal.display = scroll
         }
         text.terminal = terminal
+        if text.watchFont != watchFont {
+            text.saveViewport()
+            text.watchFont = watchFont
+            scroll.fontChanged()
+        }
         scroll.needsDisplay = true
     }
 
@@ -560,6 +582,12 @@ struct WatchTerminalView<Source: ObservableObject & TerminalDisplay>: NSViewRepr
 private final class TerminalScroll: NSScrollView {
     private var last = NSSize.zero
     private var deferred: DispatchWorkItem?
+
+    func fontChanged() {
+        deferred?.cancel()
+        last = .zero
+        needsLayout = true
+    }
 
     // Transcript processing continues for hidden panes. Only build attributed text on display.
     override func viewWillDraw() {
@@ -597,10 +625,8 @@ private final class TerminalScroll: NSScrollView {
         }
         let work = DispatchWorkItem { [weak self] in
             guard let self, let text = self.documentView as? TerminalText, text.terminal?.display === self else { return }
-            let font = TerminalText.fontRegular
-            let height = text.layoutManager?.defaultLineHeight(for: font) ?? 16
-            let width = ("M" as NSString).size(withAttributes: [.font: font]).width
-            text.terminal?.resize((Int((size.width - 20) / width), Int((size.height - 16) / height)), force: false)
+            let cell = text.cellSize
+            text.terminal?.resize((Int((size.width - 20) / cell.width), Int((size.height - 16) / cell.height)), force: false)
         }
         deferred = work
         DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(90), execute: work)
@@ -608,8 +634,28 @@ private final class TerminalScroll: NSScrollView {
 }
 
 private final class TerminalText: NSTextView {
-    static let fontRegular = NSFont.monospacedSystemFont(ofSize: 12, weight: .regular)
-    private static let fontBold = NSFont.monospacedSystemFont(ofSize: 12, weight: .bold)
+    private(set) var fontRegular = NSFont.monospacedSystemFont(ofSize: 12, weight: .regular)
+    private var fontBold = NSFont.monospacedSystemFont(ofSize: 12, weight: .bold)
+    private var measuredCell: NSSize?
+    var watchFont: WatchFont? {
+        didSet {
+            revision = -1
+            measuredCell = nil
+            fontRegular = .monospacedSystemFont(ofSize: watchFont?.size ?? 12, weight: .regular)
+            fontBold = .monospacedSystemFont(ofSize: watchFont?.size ?? 12, weight: .bold)
+            let paragraph = NSMutableParagraphStyle()
+            paragraph.minimumLineHeight = watchFont?.lineHeight ?? 0
+            defaultParagraphStyle = paragraph
+        }
+    }
+    var cellSize: NSSize {
+        if let measuredCell { return measuredCell }
+        let height = layoutManager?.defaultLineHeight(for: fontRegular) ?? 16
+        let cell = NSSize(width: ("M" as NSString).size(withAttributes: [.font: fontRegular]).width,
+                          height: max(height, watchFont?.lineHeight ?? 0))
+        measuredCell = cell
+        return cell
+    }
     private static let palette = [
         0x373d47, 0xe66b6b, 0x8bddaf, 0xe9c876, 0x7baeed, 0xc397e6, 0x77d4d1, 0xced2da,
         0x888f9b, 0xff9292, 0x9eefb7, 0xffd580, 0x9acfff, 0xdbb8ff, 0x95f2ed, 0xffffff
@@ -644,6 +690,7 @@ private final class TerminalText: NSTextView {
         guard revision >= 0, let viewport = enclosingScrollView?.contentView.bounds else { return }
         let following = viewport.maxY + 20 >= bounds.maxY && selectedRange().length == 0
         terminal?.viewport = (viewport.origin, following, discardedRows)
+        (terminal as? WatchTerminal)?.viewportCell = cellSize
     }
 
     func update(_ source: any TerminalDisplay) {
@@ -656,21 +703,30 @@ private final class TerminalText: NSTextView {
         var position = viewport?.origin ?? .zero
         discardedRows = source.screen.discardedRows
         let removed = max(0, discardedRows - (viewport?.discardedRows ?? 0))
-        if removed > 0, let layoutManager {
-            position.y = max(0, position.y - CGFloat(removed) * layoutManager.defaultLineHeight(for: Self.fontRegular))
+        // An offscreen pane can be restored at a different density. Keep its reading position in cells.
+        if let previous = (source as? WatchTerminal)?.viewportCell {
+            let cell = cellSize
+            position.x *= cell.width / previous.width
+            position.y *= cell.height / previous.height
+        }
+        if removed > 0 {
+            position.y = max(0, position.y - CGFloat(removed) * cellSize.height)
         }
         revision = source.revision
         typing = owner
         let selection = selectedRange()
         let rendered = NSMutableAttributedString()
+        let paragraph = watchFont == nil ? nil : defaultParagraphStyle
         source.screen.render(cursor: owner) { text, style in
             let fg = style.foreground.map(color) ?? NSColor(white: 0.86, alpha: 1)
             let bg = style.background.map(color) ?? NSColor(white: 0.07, alpha: 1)
-            rendered.append(NSAttributedString(string: text, attributes: [
-                .font: style.bold ? Self.fontBold : Self.fontRegular,
+            var attributes: [NSAttributedString.Key: Any] = [
+                .font: style.bold ? fontBold : fontRegular,
                 .foregroundColor: style.inverse ? bg : fg, .backgroundColor: style.inverse ? fg : bg,
                 .ligature: 0
-            ]))
+            ]
+            if let paragraph { attributes[.paragraphStyle] = paragraph }
+            rendered.append(NSAttributedString(string: text, attributes: attributes))
         }
         textStorage?.setAttributedString(rendered)
         if source is ChatTerminal { needsDisplay = true }

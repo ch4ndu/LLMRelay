@@ -10,9 +10,9 @@ private struct SetupStep: View {
     var body: some View {
         let steps = ["Workflow", "Tools", single ? "Agent" : "Team", "Review", "Enable"]
         VStack(alignment: .leading, spacing: studio.gap) {
-            HStack(spacing: 8) {
+            HStack(spacing: studio.gap) {
                 ForEach(steps.indices, id: \.self) { index in
-                    VStack(alignment: .leading, spacing: 8) {
+                    VStack(alignment: .leading, spacing: studio.rowGap) {
                         Text((index + 1 < number ? "✓ " : "\(index + 1) ") + steps[index])
                             .fontWeight(index + 1 == number ? .bold : .regular)
                             .foregroundColor(index < number ? studio.colors.accent : studio.muted)
@@ -20,7 +20,7 @@ private struct SetupStep: View {
                     }.frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
-            VStack(alignment: .leading, spacing: 6) {
+            VStack(alignment: .leading, spacing: studio.rowGap) {
                 Text("STEP \(number) OF 5").font(.caption.bold()).tracking(1.3).foregroundColor(studio.colors.accent)
                 Text(title).font(studio.title)
                 Text(summary).foregroundColor(studio.muted).fixedSize(horizontal: false, vertical: true)
@@ -227,18 +227,18 @@ struct ProjectSetupWizard: View {
     private func option(_ one: Bool, icon: String, title: String, detail: String) -> some View {
         let selected = single == one
         return Button { single = one } label: {
-            VStack(alignment: .leading, spacing: 10) {
+            VStack(alignment: .leading, spacing: studio.gap) {
                 HStack {
-                    Label(title, systemImage: icon).font(.headline)
+                    Label(title, systemImage: icon).font(studio.body.weight(.semibold))
                     Spacer()
                     Image(systemName: selected ? "checkmark.circle.fill" : "circle")
                         .foregroundColor(selected ? studio.colors.accent : studio.muted)
                 }
                 Text(detail).foregroundColor(studio.muted).fixedSize(horizontal: false, vertical: true)
-            }.padding(16).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            }.padding(studio.inset).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                 .background(selected ? studio.colors.soft : studio.colors.paper,
-                            in: RoundedRectangle(cornerRadius: 12))
-                .overlay(RoundedRectangle(cornerRadius: 12).stroke(selected ? studio.colors.accent : studio.border))
+                            in: RoundedRectangle(cornerRadius: studio.radius))
+                .overlay(RoundedRectangle(cornerRadius: studio.radius).stroke(selected ? studio.colors.accent : studio.border))
                 .contentShape(Rectangle())
         }.buttonStyle(.plain).accessibilityAddTraits(selected ? .isSelected : [])
     }
@@ -363,11 +363,11 @@ struct SingleAgentProjectTests: View {
 
     var body: some View {
         if let config = execution["configurations"].items.first, !config["checks"].items.isEmpty {
-            VStack(alignment: .leading, spacing: 8) {
+            VStack(alignment: .leading, spacing: studio.gap) {
                 Label("Saved tests for this agent", systemImage: "checkmark.square").font(.headline)
                 Text("These checks are saved with the project’s current agent settings.").foregroundColor(studio.muted)
                 ForEach(config["checks"].items, id: \.id) { test in
-                    Text(verbatim: test["original_text"].text).font(.body.monospaced()).textSelection(.enabled)
+                    Text(verbatim: test["original_text"].text).font(studio.code).textSelection(.enabled)
                 }
             }.studioCard()
         }
@@ -451,14 +451,14 @@ struct ProjectSetupProgress: View {
             return !setup.receipt(key).isNull && TicketRole(setup.selection(key)["profile"]) == run.projectRoles[key]
         })
         let current = run.waitingRole
-        return VStack(alignment: .leading, spacing: 12) {
+        return VStack(alignment: .leading, spacing: studio.gap) {
             HStack {
                 Text(run.checkingAccess ? "Work access" : "Team checks").font(.headline)
                 Spacer()
                 Text("\(local.count) local · \(verified.count) with test results")
             }
             ForEach(setupRoles, id: \.self) { key in
-                HStack(spacing: 10) {
+                HStack(spacing: studio.gap) {
                     Image(systemName: RunRole.symbol(key)).foregroundColor(studio.colors.accent).frame(width: 20)
                     Text(key.roleTitle).fontWeight(.medium)
                     if let member = run.projectRoles[key] {
@@ -527,7 +527,7 @@ private struct ProjectSetupTests: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: studio.gap) {
             ScrollView {
                 VStack(alignment: .leading, spacing: studio.gap) {
                     instructions
@@ -537,7 +537,7 @@ private struct ProjectSetupTests: View {
                     } else {
                         Label("Saved tests · Unchanged", systemImage: "checklist").font(.headline)
                         ForEach(run.savedChecks.indices, id: \.self) { index in
-                            Text(verbatim: run.savedChecks[index]).font(.body.monospaced()).textSelection(.enabled)
+                            Text(verbatim: run.savedChecks[index]).font(studio.code).textSelection(.enabled)
                         }
                     }
                 }.studioCard().padding(2)
@@ -571,11 +571,11 @@ private struct ProjectSetupTests: View {
                     let text = setup["agents_file"]["content"].text
                     Text("Current root AGENTS.md").font(.headline)
                     Text(verbatim: text.isEmpty ? "(Empty file)" : text)
-                        .font(.body.monospaced()).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                        .font(studio.code).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
                 } else if setup.rootGuideChange != nil {
                     StudioDisclosure("Previously approved AGENTS.md") {
                         Text(verbatim: setup["proposal"]["agents_file"]["approved_content"].text)
-                            .font(.body.monospaced()).textSelection(.enabled)
+                            .font(studio.code).textSelection(.enabled)
                     }
                 }
             }
@@ -609,7 +609,7 @@ private struct ProjectSetupTests: View {
             ProjectTestSuggestions(model: model, managerCommands: run.suggestedChecks, text: $run.checkText, offersGuidePreview: false)
             Text("Test commands").font(.headline)
             Text("Enter one per line. Tests run from the root of the task workspace. Leave out passwords and tokens.")
-            TextEditor(text: $run.checkText).font(.body.monospaced()).frame(height: 88)
+            TextEditor(text: $run.checkText).font(studio.code).frame(minHeight: 4 * studio.codeLineHeight)
                 .border(studio.border).accessibilityLabel("Project test commands")
                 .onChange(of: run.checkText) { _ in approved = "" }
             Toggle("Use these exact commands", isOn: Binding(
@@ -643,7 +643,7 @@ struct ProjectTestSuggestions: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: studio.gap) {
             if loading {
                 Text("Looking for tests in the saved commit…")
             } else if rows.isEmpty {
@@ -656,11 +656,11 @@ struct ProjectTestSuggestions: View {
             ForEach(Array(rows.enumerated()), id: \.offset) { _, item in
                 let command = item["command"].text
                 let included = text.components(separatedBy: .newlines).contains(command)
-                HStack(spacing: 12) {
-                    VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: studio.gap) {
+                    VStack(alignment: .leading, spacing: studio.rowGap) {
                         Text(verbatim: item["source"].text + " · " + item["purpose"].text)
                             .foregroundColor(studio.muted).fixedSize(horizontal: false, vertical: true)
-                        Text(verbatim: command).font(.body.monospaced()).textSelection(.enabled)
+                        Text(verbatim: command).font(studio.code).textSelection(.enabled)
                             .fixedSize(horizontal: false, vertical: true)
                     }
                     Spacer()
@@ -668,7 +668,7 @@ struct ProjectTestSuggestions: View {
                         if !text.isEmpty && !text.hasSuffix("\n") { text += "\n" }
                         text += command
                     }.desktopAction(.secondary).disabled(included)
-                }.padding(studio.inset).background(studio.colors.soft, in: RoundedRectangle(cornerRadius: 12))
+                }.padding(studio.inset).background(studio.colors.soft, in: RoundedRectangle(cornerRadius: studio.radius))
             }
         }.task(id: key) { await inspect() }
     }

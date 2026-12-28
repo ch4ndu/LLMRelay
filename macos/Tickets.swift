@@ -1171,7 +1171,7 @@ struct TicketsView: View {
 
     var body: some View {
         let scope = TicketScope(model)
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: studio.gap) {
             if let editor, editor.identity == scope.identity {
                 TicketEditor(scope: scope, draft: binding(for: editor), finish: finish, chooseProject: changeProject)
                     .id([editor.form.id.uuidString, editor.project.id])
@@ -1197,7 +1197,7 @@ struct TicketsView: View {
                 localDrafts(scope)
             } else if !scope.task.isNull && !scope.task["archived"].flag {
                 TicketDetail(scope: scope, edit: { request($0, scope: scope) })
-                    .id(scope.task.id).padding(10).frame(maxWidth: 920, alignment: .topLeading)
+                    .id(scope.task.id).padding(studio.gap).frame(maxWidth: 920, alignment: .topLeading)
             } else {
                 toolbar(scope)
                 Divider()
@@ -1450,7 +1450,7 @@ struct TicketsView: View {
             Text("Check the saved request before resuming a draft.")
         }
         ScrollView {
-            LazyVStack(alignment: .leading, spacing: 14) {
+            LazyVStack(alignment: .leading, spacing: studio.gap) {
                 if forms.isEmpty { Text("No local drafts in this project.").foregroundColor(.secondary) }
                 ForEach(forms) { form in
                     TicketDraftRow(model: model, form: form, resume: { resume(form, scope: scope) },
@@ -1610,7 +1610,7 @@ struct TicketsView: View {
                 Text(rows.count == 1 ? "1 project task" : "\(rows.count) project tasks").foregroundColor(.secondary)
                 Spacer()
                 Toggle("Group by status", isOn: $grouped)
-            }.font(.callout)
+            }.font(studio.secondary)
             if rows.isEmpty && drafts.isEmpty {
                 Text(needle.isEmpty ? "No tasks here." : "No tasks match this search.").foregroundColor(.secondary)
                 if !needle.isEmpty { Button("Clear search") { search = "" } }
@@ -1623,7 +1623,7 @@ struct TicketsView: View {
                     if !drafts.isEmpty {
                         Section("Drafts on this Mac") {
                             ForEach(drafts) { form in
-                                VStack(alignment: .leading, spacing: 4) {
+                                VStack(alignment: .leading, spacing: studio.rowGap) {
                                     Text(verbatim: localDraftTitle(form, model)).font(.headline).lineLimit(2)
                                     if model.formStatus(form) == .saved && model.pending?.formID == nil {
                                         Button("Resume") { resume(form, scope: scope) }.buttonStyle(.link)
@@ -1646,7 +1646,7 @@ struct TicketsView: View {
                     } else { cards(rows) }
                 }
             }
-        }.padding(.trailing, 10).frame(maxHeight: .infinity, alignment: .top)
+        }.padding(.trailing, studio.gap).frame(maxHeight: .infinity, alignment: .top)
     }
 
     private func boardLifecycle(_ task: J) -> String {
@@ -1657,8 +1657,8 @@ struct TicketsView: View {
     private func cards(_ rows: [J]) -> some View {
         ForEach(rows, id: \.id) { row in
             let project = model.state["projects"].items.first { $0.id == row["project_id"].text }
-            VStack(alignment: .leading, spacing: 3) {
-                Text(verbatim: row["title"].text).font(.headline).lineLimit(2)
+            VStack(alignment: .leading, spacing: studio.rowGap) {
+                Text(verbatim: row["title"].text).font(studio.body.weight(.semibold)).lineLimit(2)
                 let status = ticketLabel(boardLifecycle(row))
                 Text(verbatim: "\(status) · \(priorityLabel(row["priority"].number ?? 0)) priority")
                     .help(row.id)
@@ -1678,7 +1678,8 @@ struct TicketsView: View {
                    ticket.status != status {
                     Text(verbatim: ticket.status).bold()
                 }
-            }.font(.callout).padding(.vertical, studio.compact ? 4 : 8).tag(row.id)
+            }.font(studio.secondary).padding(.vertical, studio.rowGap)
+                .frame(minHeight: studio.metrics.taskRowHeight, alignment: .leading).tag(row.id)
         }
     }
 }
@@ -1696,6 +1697,7 @@ private func localDraftTitle(_ form: DesktopForm, _ model: DesktopModel) -> Stri
 
 @MainActor
 private struct TicketDraftRow: View {
+    @Environment(\.studio) private var studio
     @ObservedObject var model: DesktopModel
     let form: DesktopForm
     let resume: () -> Void
@@ -1708,7 +1710,7 @@ private struct TicketDraftRow: View {
         let edit = TicketEdit(fields: fields, taskID: form.scope.taskID)
         let status = model.formStatus(form)
         let canCopy = model.canCopyTaskText(form)
-        VStack(alignment: .leading, spacing: 7) {
+        VStack(alignment: .leading, spacing: studio.gap) {
             HStack {
                 VStack(alignment: .leading) {
                     Text(verbatim: title).font(.headline).lineLimit(2)
@@ -1828,7 +1830,7 @@ private struct TicketEditor: View {
 
     private var recovery: some View {
         let text = draft.recoveryText
-        return VStack(alignment: .leading, spacing: 12) {
+        return VStack(alignment: .leading, spacing: studio.gap) {
             Text(draft.edit == .create && !model.state.canAddTask(to: draft.project.id)
                  ? "This project can’t accept new tasks" : "This task changed or is unavailable").font(studio.title)
             Text(verbatim: draft.project["display_name"].text + " · " + draft.edit.title)
@@ -1856,14 +1858,14 @@ private struct TicketEditor: View {
 
     private var editor: some View {
         let creating = draft.edit == .create
-        return VStack(alignment: .leading, spacing: 10) {
+        return VStack(alignment: .leading, spacing: studio.gap) {
             HStack {
                 Text(draft.edit.title).font(studio.title)
                 if !creating { Text(verbatim: draft.project["display_name"].text).foregroundColor(.secondary) }
                 DesktopHelp("Local drafts", "Edits save on this Mac. Once saved to the project, the task replaces the local copy. Saving a draft never queues work or grants full access.")
                 if creating {
                     Spacer()
-                    Button(action: closeDraft) { Image(systemName: "xmark").frame(width: 30, height: 30).contentShape(Rectangle()) }
+                    Button(action: closeDraft) { Image(systemName: "xmark").frame(width: studio.row, height: studio.row).contentShape(Rectangle()) }
                         .buttonStyle(.plain).keyboardShortcut(.cancelAction)
                         .help("Close. Edits stay on this Mac.")
                         .accessibilityLabel("Close. Edits stay on this Mac.")
@@ -1873,9 +1875,9 @@ private struct TicketEditor: View {
             if !draft.task.isNull { Text(verbatim: draft.task.ticketName).font(.headline).lineLimit(2) }
             GeometryReader { proxy in
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 14) {
+                    VStack(alignment: .leading, spacing: studio.gap) {
                         editorContent(width: proxy.size.width)
-                    }.padding(6).frame(maxWidth: .infinity, alignment: .leading)
+                    }.padding(studio.rowGap).frame(maxWidth: .infinity, alignment: .leading)
                 }
                 .disabled(locked)
             }
@@ -1911,7 +1913,7 @@ private struct TicketEditor: View {
             }
         } else if draft.edit == .fields {
             if width >= 820 {
-                HStack(alignment: .top, spacing: 20) {
+                HStack(alignment: .top, spacing: studio.gap) {
                     fields.studioCard().frame(maxWidth: .infinity, alignment: .leading)
                     settings.studioCard().frame(width: min(width * 0.42, 480), alignment: .leading)
                 }
@@ -2068,21 +2070,21 @@ private struct TicketEditor: View {
     }
 
     private var fields: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: studio.gap) {
             Text("Title").font(.headline)
             TextField("Title", text: $draft.title).focused($writingTitle)
             Text("Description").font(.headline)
-            TextEditor(text: $draft.description).frame(minHeight: 150).border(studio.border)
+            TextEditor(text: $draft.description).frame(minHeight: studio.bodySize * 10).border(studio.border)
                 .accessibilityLabel("Description")
             Text("Expected results · One per line").font(.headline)
-            TextEditor(text: $draft.criteria).frame(minHeight: 110).border(studio.border)
+            TextEditor(text: $draft.criteria).frame(minHeight: studio.bodySize * 7).border(studio.border)
                 .accessibilityLabel("Expected results, one per line")
             finishLinePreview
         }
     }
 
     private var settings: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: studio.gap) {
             Text("Task settings").font(.headline)
             Picker("Priority", selection: $draft.priority) {
                 ForEach([-1, 0, 1] as [Int64], id: \.self) { Text(priorityLabel($0)).tag($0) }
@@ -2099,16 +2101,16 @@ private struct TicketEditor: View {
     }
 
     private var newTask: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: studio.gap) {
             TaskProjectPicker(model: model, change: chooseProject)
             if model.state.taskProjects.count > 1 {
                 Text("Changing projects moves the request, expected results and priority. The new project’s defaults replace your settings. Full access resets to off.")
-                    .font(.callout).foregroundColor(studio.muted)
+                    .font(studio.secondary).foregroundColor(studio.muted)
             }
             Text("What should change?").font(.title3.bold())
             TextEditor(text: Binding(get: { draft.description }, set: { draft.setRequest($0) }))
-                .focused($writingRequest).frame(minHeight: studio.compact ? 100 : 144)
-                .overlay(RoundedRectangle(cornerRadius: 6).stroke(writingRequest ? studio.colors.accent : studio.border))
+                .focused($writingRequest).frame(minHeight: studio.bodySize * 8)
+                .overlay(RoundedRectangle(cornerRadius: studio.radius).stroke(writingRequest ? studio.colors.accent : studio.border))
                 .accessibilityLabel("Task description")
             if let requested = draft.regressionChecks {
                 if !draft.workflow.single {
@@ -2132,7 +2134,7 @@ private struct TicketEditor: View {
             }
             expectedResults
             StudioDisclosure("Title and priority") {
-                VStack(alignment: .leading, spacing: 8) {
+                VStack(alignment: .leading, spacing: studio.gap) {
                     TextField("Title", text: $draft.title).textFieldStyle(.roundedBorder)
                     Picker("Priority", selection: $draft.priority) {
                         ForEach([-1, 0, 1] as [Int64], id: \.self) { Text(priorityLabel($0)).tag($0) }
@@ -2180,12 +2182,12 @@ private struct TicketEditor: View {
     }
 
     private var expectedResults: some View {
-        VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: studio.rowGap) {
             HStack {
                 Text("How will you know it’s done?").font(.headline)
                 Text("Optional · One per line").foregroundColor(studio.muted)
             }
-            TextEditor(text: $draft.criteria).frame(minHeight: 78).border(studio.border)
+            TextEditor(text: $draft.criteria).frame(minHeight: studio.bodySize * 6).border(studio.border)
                 .accessibilityLabel("Expected results")
             finishLinePreview
         }
@@ -2304,7 +2306,7 @@ private struct TicketEditor: View {
                 Label(automatic, systemImage: "clock")
             }
         }.fixedSize(horizontal: false, vertical: true).frame(maxWidth: .infinity, alignment: .leading)
-            .padding(12).background(studio.colors.soft, in: RoundedRectangle(cornerRadius: 10))
+            .padding(studio.inset).background(studio.colors.soft, in: RoundedRectangle(cornerRadius: studio.radius))
     }
 
     private var plannedProfiles: [(String, J)] {
@@ -2602,7 +2604,7 @@ private struct TicketDetail: View {
                 }
             }.pickerStyle(.segmented).labelsHidden()
             ScrollView {
-                VStack(alignment: .leading, spacing: 12) {
+                VStack(alignment: .leading, spacing: studio.gap) {
                     switch tab {
                     case "Workflow":
                         workflow.disabled(model.state.endBlocksWork(task))
@@ -2616,7 +2618,7 @@ private struct TicketDetail: View {
                 }.studioCard().padding(3)
             }.id(tab)
         }
-        .padding(.leading, 10)
+        .padding(.leading, studio.gap)
         .onAppear {
             if let restored = model.ticketFilters.settingsTab { tab = restored }
             else { followTarget(scope.target) }

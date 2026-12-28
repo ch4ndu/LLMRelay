@@ -106,10 +106,20 @@ cover the same actions in the installed app.
 - [ ] **Shell controls.** Exercise the menu bar, notification routing and denial,
   project switcher, Settings, +, Quick add without a project and shortcuts for
   create, find, refresh, navigation, save and confirm. Preserve edits and input ownership.
-- [ ] **Appearance.** Check six themes, light and dark modes, spacing, icon
+- [ ] **Appearance.** Check six themes, light and dark modes, density, icon
   and persistence. Verify focus order, keyboard, VoiceOver, large text, small
   windows, scrolling, contrast and text cues. Keep decisions distinguishable
-  from terminal and diff colors. Record the current layout before the compact redesign.
+  from terminal and diff colors. Change all four density settings and
+  verify earlier choices and independent font settings in open windows.
+  Use the keyboard and VoiceOver at narrow and wide sizes and with larger text.
+- [ ] Resize, hide and restore Queue. Relaunch, move to a smaller screen and
+  return. Restore automatic width for one density only. Collapse each group,
+  open an urgent task from a long list and refresh during a live session.
+  Check that the selected task and keyboard owner stay current.
+- [ ] Mix priorities within a wait type and include denied and overdue waits.
+  Keep global holds visible and blocked tasks waiting. Set priority on a new
+  task, change it before the first attempt and check that cards, Ideas and
+  templates show a read-only value. Check the phone Inbox across two pages.
 
 ### Setup, tasks and history
 
@@ -202,6 +212,12 @@ R11 is proposed. Existing free local checks and exact withdrawals still apply.
   sandbox separately. A Chat result gives no task-role approval.
 
 ## Saved diffs and reports
+
+- [ ] From Queue, open a large result and switch between the embedded
+  comparison and its separate window. Check the same selected file, notes
+  and Viewed state. Test directory filters, wrapped lines, local folds,
+  jumps across pages, shortcuts while typing, and a changed revision.
+  No open, close or Viewed action can accept, repair or publish a result.
 
 - [ ] Open View changes from the task and review screen. Inspect a file beyond
   the first 100, an original-folder edit, a binary, a deletion and a replaced

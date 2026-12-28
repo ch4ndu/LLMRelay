@@ -448,17 +448,18 @@ struct LibraryRow: View {
 
     var body: some View {
         Button(action: action) {
-            VStack(alignment: .leading, spacing: 3) {
-                Text(verbatim: title).font(.headline).lineLimit(2)
+            VStack(alignment: .leading, spacing: studio.rowGap) {
+                Text(verbatim: title).font(studio.body.weight(.semibold)).lineLimit(2)
                 if !subtitle.isEmpty {
-                    Text(verbatim: subtitle).foregroundColor(studio.muted).lineLimit(3)
+                    Text(verbatim: subtitle).font(studio.secondary).foregroundColor(studio.muted).lineLimit(3)
                 }
             }
-            .multilineTextAlignment(.leading).frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.horizontal, 14).padding(.vertical, studio.compact ? 6 : 11)
+            .multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true)
+            .padding(.horizontal, studio.controlInset).padding(.vertical, studio.rowGap)
+            .frame(maxWidth: .infinity, minHeight: subtitle.isEmpty ? studio.row : studio.metrics.taskRowHeight, alignment: .leading)
             .background(selected ? studio.colors.paper : Color.clear)
             .overlay(alignment: .leading) { if selected { studio.colors.selection.frame(width: 5) } }
-            .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+            .clipShape(RoundedRectangle(cornerRadius: studio.radius, style: .continuous))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -492,7 +493,7 @@ struct ProjectsView: View {
 
     var body: some View {
         let context = ProjectContext(model)
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: studio.gap) {
             if model.state.isNull {
                 Text("Connect to the service to load projects.")
                 Button("Retry") { model.refresh() }
@@ -551,7 +552,7 @@ struct ProjectsView: View {
             if let request {
                 registration(ProjectContext(model), request: request)
                     .frame(minWidth: 460, idealWidth: 540, maxWidth: 680)
-                    .padding(20).interactiveDismissDisabled().desktopDialog()
+                    .padding(studio.inset).interactiveDismissDisabled().desktopDialog()
             }
         }
         .onChange(of: request != nil && addedID.isEmpty && (!path.isEmpty || !name.isEmpty)) {
@@ -615,7 +616,7 @@ struct ProjectsView: View {
         let checked = folder?.input == input ? folder : nil
         let duplicate = context.state["projects"].items.first { checked?.matches($0) == true }
         let reviewable = checked?.inspection != nil && checked?.problem == nil && !name.trimmed.isEmpty
-        return VStack(alignment: .leading, spacing: 12) {
+        return VStack(alignment: .leading, spacing: studio.gap) {
             Label("Add project", systemImage: "folder.badge.plus").font(studio.title).accessibilityAddTraits(.isHeader)
             ScrollView {
                 VStack(alignment: .leading, spacing: studio.gap) {
@@ -687,7 +688,7 @@ struct ProjectsView: View {
                     }
                     if let issue = context.mutationIssue { Text(issue).foregroundColor(.secondary) }
                 }.padding(3)
-            }.frame(height: 320)
+            }.frame(minHeight: studio.row * 3, idealHeight: 320, maxHeight: 320)
             Divider()
             HStack {
                 Button("Cancel") { cancel(request) }.keyboardShortcut(.cancelAction)
@@ -785,7 +786,7 @@ private struct ProjectDetails: View {
                 .fixedSize(horizontal: false, vertical: true)
             if activeSetup == nil {
                 let selection = model.guardedSelection($panel)
-                VStack(spacing: 4) {
+                VStack(spacing: studio.rowGap) {
                     ForEach(["Setup", "Repository", "Tests", "Workspaces", "History"], id: \.self) { label in
                         LibraryRow(title: label, selected: panel == label) { selection.wrappedValue = label }
                     }
@@ -835,7 +836,7 @@ private struct ProjectDetails: View {
                             Button("Diagnostics") { model.navigate(.diagnostics) }.desktopAction(.secondary)
                         default: EmptyView()
                         }
-                    }.frame(maxWidth: 860, alignment: .leading).padding(.vertical, 8)
+                    }.frame(maxWidth: 860, alignment: .leading).padding(.vertical, studio.gap)
                         .frame(maxWidth: .infinity, alignment: .center)
                 }.id(panel)
             }
@@ -864,7 +865,7 @@ private struct RepositorySettings: View {
         let savedPath = project["repository_path"].text
         let saved = project["base_revision"].text
         let guides = context.trip["configuration"]["config"]["guidance"].lines
-        return VStack(alignment: .leading, spacing: 8) {
+        return VStack(alignment: .leading, spacing: studio.gap) {
             Label("Project folder", systemImage: "folder").font(.title3.bold())
             Text("Project setup commit · \(saved.prefix(10))").textSelection(.enabled)
             HStack {
@@ -1142,7 +1143,7 @@ private struct ProjectWorktrees: View {
         let tasks = context.tasks.filter {
             filter.isEmpty || $0["title"].text.localizedCaseInsensitiveContains(filter) || $0.id.localizedCaseInsensitiveContains(filter)
         }
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: studio.gap) {
             Label("Task workspaces", systemImage: "folder").font(.title3.bold())
             Text("Choose ignored files and setup commands for a saved task before queueing it. Each task has its own approval.")
             Text("Original folder tasks need Automatic starts and wait for other tasks to finish. To run another task alongside one, choose Separate workspace and allow parallel work on that task.")
@@ -1251,7 +1252,7 @@ private struct ProjectChecks: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: studio.gap) {
             Label("TRIP tests", systemImage: "checkmark.square").font(.title3.bold())
             Text("The Manager selects tests for each task. Saving a command won’t run it.").foregroundColor(studio.muted)
             if current.isEmpty {
@@ -1260,7 +1261,7 @@ private struct ProjectChecks: View {
             }
             ForEach(current, id: \.id) { check in
                 Text(verbatim: check["original_text"].text)
-                    .font(.body.monospaced()).textSelection(.enabled)
+                    .font(studio.code).textSelection(.enabled)
                 Text(check["enabled"].checked ? check["category"].text.words.capitalized : "Disabled")
                     .font(.caption).foregroundColor(.secondary)
             }
@@ -1298,7 +1299,7 @@ private struct ProjectChecks: View {
             Text("Add test commands").font(.headline)
             ProjectTestSuggestions(model: context.model, managerCommands: [], text: $additions)
             Text("Enter one trusted command per line. Leave out passwords and tokens.")
-            TextEditor(text: $additions).font(.body.monospaced()).frame(height: 74)
+            TextEditor(text: $additions).font(studio.code).frame(minHeight: 4 * studio.codeLineHeight)
                 .border(Color.secondary.opacity(0.4)).accessibilityLabel("New test commands")
             if !commands.isEmpty, let issue { Text(issue).foregroundColor(studio.colors.warning) }
             Button("Review new tests…") {
@@ -1339,7 +1340,7 @@ private struct ProjectChecks: View {
         let commands = additions.map(\.text).joined(separator: "\n")
         Divider()
         Text("Tests waiting for approval").font(.headline)
-        Text(verbatim: commands).font(.body.monospaced()).textSelection(.enabled)
+        Text(verbatim: commands).font(studio.code).textSelection(.enabled)
         if setup["state"] == "draft", setup.canCheckTeam {
             Text("Check whether AgentPane can reuse the team’s access. No agent will start.")
             Button("Check saved access…") {
@@ -1475,14 +1476,14 @@ private struct CheckRecovery: View {
     var body: some View {
         VStack(alignment: .leading, spacing: studio.gap) {
             Label("Interrupted check · \(record["role"].text.roleTitle)", systemImage: "pause.circle").font(.headline)
-            VStack(alignment: .leading, spacing: 8) {
+            VStack(alignment: .leading, spacing: studio.gap) {
                 Text("Session · \(record["session_status"].text.words)")
                 StudioDisclosure("Details") {
                     Text("Attempt \(record["attempt_id"].text) · Session \(record["session_id"].text)").textSelection(.enabled)
                 }
                 if matches {
                     Text("Describe what happened before checking that the agent stopped.")
-                    TextEditor(text: $evidence).frame(height: 70).border(Color.secondary.opacity(0.4))
+                    TextEditor(text: $evidence).frame(minHeight: studio.bodySize * 5).border(Color.secondary.opacity(0.4))
                         .accessibilityLabel("Recovery note")
                     Text("Cancelling ends this check and keeps the task.")
                     if evidence.trimmed.isEmpty { Text("Enter what happened before continuing.") }
@@ -1549,6 +1550,7 @@ private func matchesInstallation(_ setup: J) -> Bool {
 }
 
 private struct InstallationFile: View {
+    @Environment(\.studio) private var studio
     let file: J
     @State private var expanded = false
 
@@ -1570,12 +1572,12 @@ private struct InstallationFile: View {
     @ViewBuilder private func contents(_ source: String, path: String) -> some View {
         if path.hasSuffix(".json") {
             if let document = try? JSONDecoder().decode(J.self, from: Data(source.utf8)) {
-                Text(verbatim: outline(document, indent: "")).font(.body.monospaced())
+                Text(verbatim: outline(document, indent: "")).font(studio.code)
             } else {
                 Text("This file could not be read as structured settings. Check the file in the repository before continuing.")
             }
         } else {
-            Text(verbatim: source).font(.body.monospaced())
+            Text(verbatim: source).font(studio.code)
         }
     }
 

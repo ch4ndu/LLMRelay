@@ -20,7 +20,10 @@ one main window. Changes and Reports can open alongside it. Quick add
 has its own space at the top right. I can use the keyboard, VoiceOver
 and larger text without losing access to an action.
 
-Appearance keeps my choice of icon, mode, spacing and one of six themes.
+I can choose Comfortable, Trim, Compact or Dense in Settings → Appearance.
+Compact is the default when I have no saved choice. I can resize or hide the
+Queue list. Each density remembers its width until I restore automatic sizing.
+Appearance keeps my choice of icon, mode and one of six themes.
 Honey and slate is the default. The decision highlight tells me where
 I need to act. Terminal output and diff colors keep their meaning across
 themes. Color alone cannot carry a decision or warning.
@@ -51,6 +54,13 @@ One line is enough to save an idea. I can also paste a list and review the
 items before saving. In **Tasks → Ideas** I can finish the request, choose
 a project and use **Run with…** to pick an agent or a team. For a single
 agent, I can use the request itself as the finish line.
+
+I can set priority in **New project task…**. To change it before the first
+attempt, I open the task and choose **Task settings → Edit task**. For an
+idea, I create a draft first if I want to change its priority. Starting
+directly uses the saved priority. The Queue and Inbox
+show the reason for a wait. Higher priority comes first within the same
+kind of request. Raising priority cannot bypass a dependency.
 
 Saving can’t start work. Saved ideas live in the selected instance. Unsent
 edits stay on this Mac. If I lose the reply, I can check which ideas were
@@ -176,7 +186,8 @@ Signed withdrawals stay in force. New projects need their own checks.
 I can see the current step, session, decisions and progress on the task.
 I can open a running task in Queue and see its live sessions together.
 One task owns each grid. Panes have equal heights and use one or two
-columns as space permits. I can expand a pane and restore the grid.
+columns as space permits. I can keep a single column or restore automatic
+layout. I can expand a pane and restore the grid.
 I can tell a private note from a message that will reach an agent.
 I can scroll without sending input. Take keyboard lets me type in one eligible
 session. Finish typing or ⌘. gives the keyboard back. Closing the viewer
@@ -257,6 +268,12 @@ Do not release a folder to another writer while the previous one might
 still be active.
 
 ## 7. Decide what to keep
+
+I can review changes in Queue or in a separate window. Both show the
+same saved comparison, selected file and feedback. I can mark files
+Viewed and return to the places that still need review. A new result
+starts with a fresh checklist. Opening a diff or marking a file Viewed
+does not accept the result, approve a repair or publish changes.
 
 I can compare the result with where it started, inspect checks against my
 expectations, read reports, leave comments and ask for revisions. I can

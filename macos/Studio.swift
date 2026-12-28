@@ -61,20 +61,82 @@ struct StudioColors {
     }
 }
 
+enum StudioDensity: String, CaseIterable {
+    case comfortable, trim, compact, dense
+
+    init(preference: String?) {
+        self = preference.flatMap(StudioDensity.init(rawValue:)) ?? .compact
+    }
+
+    var metrics: StudioMetrics {
+        switch self {
+        case .comfortable:
+            return StudioMetrics(bodySize: 15, secondarySize: 13, titleSize: 26, codeSize: 14, codeLineHeight: 23,
+                                 buttonHeight: 40, navigationHeight: 60, taskRowHeight: 62, terminalHeaderHeight: 42,
+                                 inset: 20, gap: 14, radius: 10, queueSidebarFraction: 0.25, queueSidebarBounds: 290...372)
+        case .trim:
+            return StudioMetrics(bodySize: 14, secondarySize: 12.5, titleSize: 24, codeSize: 13, codeLineHeight: 21,
+                                 buttonHeight: 35, navigationHeight: 52, taskRowHeight: 53, terminalHeaderHeight: 38,
+                                 inset: 16, gap: 11, radius: 8, queueSidebarFraction: 0.23, queueSidebarBounds: 285...348)
+        case .compact:
+            return StudioMetrics(bodySize: 13, secondarySize: 12, titleSize: 22, codeSize: 12.5, codeLineHeight: 19,
+                                 buttonHeight: 30, navigationHeight: 46, taskRowHeight: 46, terminalHeaderHeight: 34,
+                                 inset: 12, gap: 8, radius: 8, queueSidebarFraction: 0.22, queueSidebarBounds: 268...334)
+        case .dense:
+            return StudioMetrics(bodySize: 12.5, secondarySize: 11.5, titleSize: 19, codeSize: 12, codeLineHeight: 17,
+                                 buttonHeight: 26, navigationHeight: 39, taskRowHeight: 32, terminalHeaderHeight: 30,
+                                 inset: 9, gap: 5, radius: 6, queueSidebarFraction: 0.20, queueSidebarBounds: 247...298)
+        }
+    }
+}
+
+struct StudioMetrics {
+    let bodySize, secondarySize, titleSize, codeSize, codeLineHeight: CGFloat
+    let buttonHeight, navigationHeight, taskRowHeight, terminalHeaderHeight: CGFloat
+    let inset, gap, radius, queueSidebarFraction: CGFloat
+    let queueSidebarBounds: ClosedRange<CGFloat>
+}
+
 struct StudioStyle {
     let colors: StudioColors
-    let compact: Bool
+    let density: StudioDensity
     let increased: Bool
+    let textScale: CGFloat
+
+    var metrics: StudioMetrics { density.metrics }
     var border: Color { increased ? colors.muted : colors.stroke }
     var muted: Color { increased ? colors.text : colors.muted }
-    var row: CGFloat { compact ? 32 : 40 }
-    var gap: CGFloat { compact ? 8 : 14 }
-    var inset: CGFloat { compact ? 12 : 20 }
-    var title: Font { .system(size: compact ? 22 : 26, weight: .bold) }
+    var row: CGFloat { metrics.buttonHeight }
+    var gap: CGFloat { metrics.gap }
+    var rowGap: CGFloat { gap / 2 }
+    var inset: CGFloat { metrics.inset }
+    var controlInset: CGFloat { (gap + inset) / 2 }
+    var radius: CGFloat { metrics.radius }
+    var bodySize: CGFloat { metrics.bodySize * textScale }
+    var codeSize: CGFloat { metrics.codeSize * textScale }
+    var codeLineHeight: CGFloat { metrics.codeLineHeight * textScale }
+    var body: Font { .system(size: bodySize) }
+    var secondary: Font { .system(size: metrics.secondarySize * textScale) }
+    var title: Font { .system(size: metrics.titleSize * textScale, weight: .bold) }
+    var code: Font { .system(size: codeSize, design: .monospaced) }
+
+    @MainActor func styleCodeView(_ view: NSTextView) {
+        let padding = NSSize(width: inset, height: inset)
+        if view.textContainerInset != padding { view.textContainerInset = padding }
+        guard view.font?.pointSize != codeSize || view.defaultParagraphStyle?.minimumLineHeight != codeLineHeight else { return }
+        view.font = .monospacedSystemFont(ofSize: codeSize, weight: .regular)
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.minimumLineHeight = codeLineHeight
+        view.defaultParagraphStyle = paragraph
+        if let storage = view.textStorage {
+            storage.addAttribute(.paragraphStyle, value: paragraph, range: NSRange(location: 0, length: storage.length))
+        }
+    }
 }
 
 private enum StudioKey: EnvironmentKey {
-    static let defaultValue = StudioStyle(colors: StudioPalette.honey.colors(dark: false), compact: false, increased: false)
+    static let defaultValue = StudioStyle(colors: StudioPalette.honey.colors(dark: false), density: .compact,
+                                          increased: false, textScale: 1)
 }
 
 extension EnvironmentValues {
@@ -86,20 +148,30 @@ extension EnvironmentValues {
 
 private struct StudioRoot: ViewModifier {
     @AppStorage("workspacePalette") private var palette = StudioPalette.honey.rawValue
-    @AppStorage("workspaceSpacing") private var spacing = "comfortable"
+    @AppStorage("workspaceSpacing") private var spacing: String?
     @AppStorage("workspaceAppearance") private var appearance = "system"
+    @ScaledMetric(relativeTo: .body) private var textScale: CGFloat = 1
     @Environment(\.colorScheme) private var system
     @Environment(\.colorSchemeContrast) private var contrast
 
     func body(content: Content) -> some View {
         let scheme = appearance == "dark" ? ColorScheme.dark : appearance == "light" ? .light : system
         let colors = (StudioPalette(rawValue: palette) ?? .honey).colors(dark: scheme == .dark)
-        let style = StudioStyle(colors: colors, compact: spacing == "compact", increased: contrast == .increased)
+        let style = StudioStyle(colors: colors, density: StudioDensity(preference: spacing),
+                                increased: contrast == .increased, textScale: max(1, textScale))
         content.environment(\.studio, style).environment(\.colorScheme, scheme)
-            .accentColor(colors.accent).background(colors.canvas)
+            .font(style.body).accentColor(colors.accent).background(colors.canvas)
             .onAppear {
                 if StudioPalette(rawValue: palette) == nil { palette = StudioPalette.honey.rawValue }
             }
+    }
+}
+
+struct StudioSecondaryFont: ViewModifier {
+    @Environment(\.studio) private var studio
+
+    func body(content: Content) -> some View {
+        content.font(studio.secondary)
     }
 }
 
@@ -107,7 +179,7 @@ private struct StudioCard: ViewModifier {
     @Environment(\.studio) private var studio
 
     func body(content: Content) -> some View {
-        let shape = RoundedRectangle(cornerRadius: 15, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: studio.radius, style: .continuous)
         content.padding(studio.inset).frame(maxWidth: .infinity, alignment: .leading)
             .background(studio.colors.paper, in: shape).overlay(shape.stroke(studio.border))
     }
@@ -126,13 +198,13 @@ struct StudioAction: ButtonStyle {
 
     func makeBody(configuration: Configuration) -> some View {
         let colors = studio.colors
-        let shape = RoundedRectangle(cornerRadius: 9, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: studio.radius, style: .continuous)
         let link = style == .navigation
         let primary = style == .primary && enabled
         let foreground = style == .destructive ? colors.bad : link ? colors.accent : primary ? colors.ink : colors.text
-        configuration.label.font(.body.weight(.semibold))
+        configuration.label.font(studio.body.weight(.semibold))
             .foregroundColor(enabled ? foreground : studio.muted)
-            .padding(.horizontal, link ? 2 : studio.compact ? 10 : 14)
+            .padding(.horizontal, link ? 2 : studio.controlInset)
             .frame(minHeight: studio.row)
             .background(link ? Color.clear : primary ? colors.accent : enabled ? colors.paper : colors.canvas, in: shape)
             .overlay(shape.stroke(link || primary ? .clear : studio.border))
@@ -157,8 +229,8 @@ struct StudioBadge: View {
         let color = tone == .success ? c.good : tone == .pending ? c.warning : tone == .error ? c.bad : c.accent
         Label(title, systemImage: tone == .success ? "checkmark.circle" : tone == .pending ? "clock" :
                 tone == .error ? "exclamationmark.triangle" : "info.circle")
-            .font(.callout.weight(.semibold)).foregroundColor(color)
-            .padding(.horizontal, 10).padding(.vertical, 6)
+            .font(studio.secondary.weight(.semibold)).foregroundColor(color)
+            .padding(.horizontal, studio.controlInset).padding(.vertical, studio.rowGap)
             .background(tone == .success ? c.goodFill : tone == .pending ? c.warningFill :
                         tone == .error ? c.bad.opacity(0.09) : c.soft, in: Capsule())
     }
@@ -179,7 +251,7 @@ struct StudioDisclosure<Content: View>: View {
 
     var body: some View {
         let open = selection ?? $expanded
-        VStack(alignment: .leading, spacing: 4) {
+        VStack(alignment: .leading, spacing: studio.rowGap) {
             Button { open.wrappedValue.toggle() } label: {
                 HStack {
                     Text(verbatim: title).fontWeight(.semibold).multilineTextAlignment(.leading)

@@ -33,6 +33,9 @@ private extension J {
         !self["actionable"].flag && self["native_resolution"].isNull &&
             ["not_reserved", "reserved", "unknown", "deny_required"].contains(self["delivery_state"].text)
     }
+    var pendingServiceCheck: Bool {
+        self["authorization"]["state"] == "pending" && self["authorization"]["action_state"] == "actionable"
+    }
 
     func isNext(after value: J) -> Bool {
         guard let before = value.number, before >= 0, before < Int64.max else { return false }
@@ -438,6 +441,7 @@ private struct SessionBrowser: View {
     private var inbox: Bool { model.sessionTab == 2 }
     @State private var search = ""
     @State private var otherRun = ""
+    @State private var toolbarWidth: CGFloat = 0
 
     private var agents: [AgentSession] {
         scope.state["active_sessions"].items.map { scope.agent($0) }.filter { scope.includes($0) }
@@ -483,15 +487,18 @@ private struct SessionBrowser: View {
 
     private func tabButton(_ title: String, _ index: Int, selected: Int) -> some View {
         Button {
-            guard scope.current, model.terminalOwner.isEmpty, model.canDiscardEdits() else { return }
-            if index == 0, !scope.sessionID.isEmpty, model.requestedWatch == nil {
-                model.requestedWatch = scope.liveAgents.first.flatMap { model.preparationWatch($0.session, projectID: $0.project.id) }
+            guard scope.current, !model.busy, model.confirmation == nil, model.terminalOwner.isEmpty,
+                  model.canDiscardEdits(), scope.current else { return }
+            if index == 0, !scope.sessionID.isEmpty {
+                guard let agent = scope.liveAgents.first else { return }
+                watchSelection(agent)
+                return
             }
             scope.model.sessionTab = index
         } label: {
             Text(verbatim: title).fontWeight(.semibold)
                 .foregroundColor(index == selected ? studio.colors.accent : studio.muted)
-                .padding(.horizontal, 9).frame(minHeight: studio.row)
+                .padding(.horizontal, studio.rowGap).frame(minHeight: studio.row)
                 .overlay(alignment: .bottom) {
                     if index == selected { Rectangle().fill(studio.colors.accent).frame(height: 3) }
                 }.contentShape(Rectangle())
@@ -510,7 +517,8 @@ private struct SessionBrowser: View {
     }
 
     private func openPrompt(_ agent: AgentSession) {
-        guard scope.current, model.terminalOwner.isEmpty, !model.busy, model.canDiscardEdits(),
+        guard scope.current, model.terminalOwner.isEmpty, !model.busy, model.confirmation == nil,
+              model.canDiscardEdits(), scope.current,
               terminalRequests.contains(where: { $0.session == agent.session }) else {
             scope.model.showError(DesktopError.stale.localizedDescription)
             return
@@ -518,11 +526,40 @@ private struct SessionBrowser: View {
         scope.selectAgent(agent.id)
         guard scope.model.sessionID == agent.id, scope.model.page == .sessions else { return }
         if agent.session.acceptsTerminalInput {
-            model.requestedWatch = model.preparationWatch(agent.session, projectID: agent.project.id)
-            model.sessionTab = 0
+            watchSelection(agent)
         } else {
             model.sessionTab = 1
         }
+    }
+
+    private func watchSelection(_ agent: AgentSession) {
+        let selected = SessionScope(model)
+        guard selected.current, model.page == .sessions, selected.identity == scope.identity,
+              selected.includes(agent), selected.sessionID == agent.id, !model.watchInvalidated,
+              selected.state.row("active_sessions", agent.id) == agent.session,
+              let run = model.preparationWatch(agent.session, projectID: agent.project.id),
+              model.requestedWatch == nil || model.requestedWatch == run,
+              model.terminalOwner.isEmpty, !model.busy, model.confirmation == nil else {
+            model.showError("This session changed or can’t be verified. Choose Check again before opening Watch.")
+            return
+        }
+        model.requestedWatch = run
+        model.sessionTab = 0
+    }
+
+    private func watch(_ agent: AgentSession, run: WatchBinding) {
+        guard scope.current, scope.includes(agent), scope.sessionID.isEmpty, scope.target.isNull,
+              !model.watchInvalidated, model.requestedWatch == nil, model.terminalOwner.isEmpty,
+              model.preparationWatch(model.state.row("active_sessions", agent.id), projectID: agent.project.id) == run
+        else { model.showError(DesktopError.stale.localizedDescription); return }
+        let session = agent.isSetup ? agent.id : ""
+        guard scope.open(.sessions, project: agent.project.id, task: agent.ownerTaskID, session: session) else { return }
+        guard model.identity == scope.identity, model.state["revision"] == scope.state["revision"],
+              !model.watchInvalidated, model.terminalOwner.isEmpty, model.confirmation == nil, !model.busy,
+              model.preparationWatch(model.state.row("active_sessions", agent.id), projectID: agent.project.id) == run
+        else { model.showError(DesktopError.stale.localizedDescription); return }
+        if agent.isSetup { model.requestedWatch = run }
+        model.sessionTab = 0
     }
 
     private func searchHistory(_ selected: AgentSession?) {
@@ -546,10 +583,26 @@ private struct SessionBrowser: View {
         scope.model.sessionTab = 0
     }
 
+    private func sessionActions(_ selected: AgentSession?, focused: Bool) -> some View {
+        HStack(spacing: studio.rowGap) {
+            if !scope.projectID.isEmpty || !scope.taskID.isEmpty || !scope.sessionID.isEmpty {
+                Button("All sessions") {
+                    if scope.open(.sessions, project: "") { model.sessionTab = focused || inbox ? 2 : 1 }
+                }.desktopAction(.navigation).disabled(!model.terminalOwner.isEmpty)
+                    .help("Show all projects, agents and approvals")
+            }
+            Button(model.refreshing ? "Checking…" : "Check again") { model.refresh() }
+                .desktopAction(.secondary).disabled(model.refreshing)
+                .help("Refresh session and permission status without sending a response")
+            Button { searchHistory(selected) } label: { Label("Search history", systemImage: "clock.arrow.circlepath") }
+                .desktopAction(.navigation).disabled(!model.terminalOwner.isEmpty)
+        }
+    }
+
     var body: some View {
         let selected = agents.first { $0.id == scope.sessionID }
         let focused = scope.target["kind"] == "permission_request"
-        let running = scope.liveAgents
+        let running = scope.liveAgents.filter { model.preparationWatch($0.session, projectID: $0.project.id) != nil }
         let changedWatch = model.requestedWatch.map { requested in
             guard running.count == 1, let agent = running.first else { return true }
             return model.preparationWatch(agent.session, projectID: agent.project.id) != requested
@@ -557,13 +610,12 @@ private struct SessionBrowser: View {
         let preferWatch = model.sessionTab.map { $0 == 0 } ?? (scope.target.isNull && scope.sessionID.isEmpty)
         let tab = focused || inbox ? 2 : preferWatch && (!running.isEmpty || model.sessionTab == 0) ? 0 : 1
         let watching = tab == 0
+        let stacked = toolbarWidth < 52 * studio.bodySize
         let waiting = requests.filter {
             $0["actionable"].flag && ($0["deadline_at"].timestampDate ?? .distantPast) > Date()
-        }.count + checks.filter {
-            $0["authorization"]["action_state"] == "actionable" && $0["authorization"]["state"] == "pending"
-        }.count + terminalRequests.count
+        }.count + checks.filter(\.pendingServiceCheck).count + terminalRequests.count
         VStack(alignment: .leading, spacing: studio.gap) {
-            HStack {
+            HStack(spacing: studio.rowGap) {
                 if focused {
                     Label("Permission request", systemImage: "lock.shield").font(.headline)
                     Button("Needs you") {
@@ -579,24 +631,30 @@ private struct SessionBrowser: View {
                     .disabled(!model.terminalOwner.isEmpty)
                 }
                 Spacer()
-                if !scope.projectID.isEmpty || !scope.taskID.isEmpty || !scope.sessionID.isEmpty {
-                    Button("All sessions") {
-                        if scope.open(.sessions, project: "") { model.sessionTab = focused || inbox ? 2 : 1 }
-                    }.desktopAction(.navigation).disabled(!scope.model.terminalOwner.isEmpty)
-                        .help("Show all projects, agents and approvals")
-                }
-                Button(scope.model.refreshing ? "Checking…" : "Check again") { scope.model.refresh() }
-                    .desktopAction(.secondary).disabled(scope.model.refreshing)
-                    .help("Refresh session and permission status without sending a response")
-                Button { searchHistory(selected) } label: { Label("Search history", systemImage: "clock.arrow.circlepath") }
-                    .desktopAction(.navigation).disabled(!scope.model.terminalOwner.isEmpty)
-            }
+                if !stacked { sessionActions(selected, focused: focused) }
+            }.fixedSize(horizontal: false, vertical: true)
+                .background(GeometryReader { bounds in
+                    Color.clear.onAppear { toolbarWidth = bounds.size.width }
+                        .onChange(of: bounds.size.width) { toolbarWidth = $0 }
+                })
+            if stacked { sessionActions(selected, focused: focused) }
             Rectangle().fill(studio.border).frame(height: 1)
+            if !focused, !inbox, running.isEmpty, scope.sessionID.isEmpty, scope.target.isNull,
+               model.task["attention"] == "paused", !model.watchInvalidated,
+               model.task["project_id"] == model.project["id"], !scope.state.agentCheckTaskIDs.contains(scope.taskID) {
+                HStack(spacing: studio.gap) {
+                    Text(verbatim: model.task["title"].text).font(studio.title)
+                        .lineLimit(2).help(model.task["title"].text).accessibilityAddTraits(.isHeader)
+                    Spacer(minLength: 0)
+                    LiveTaskControls(scope: scope, context: DecisionContext(model, page: .sessions))
+                }
+            }
             if watching && (running.isEmpty || !scope.current || changedWatch || model.watchInvalidated) {
                 StudioBadge("Watch unavailable", .pending)
                 Text("This session changed or ended. Choose Check again to see the latest status.")
                 Button("Choose a session") {
-                    guard scope.current, model.terminalOwner.isEmpty, model.canDiscardEdits() else { return }
+                    guard scope.current, model.terminalOwner.isEmpty, !model.busy, model.confirmation == nil,
+                          model.canDiscardEdits(), scope.current else { return }
                     model.sessionTab = 1
                     model.sessionID = ""
                     model.requestedWatch = nil
@@ -607,13 +665,10 @@ private struct SessionBrowser: View {
                     }.disabled(!model.terminalOwner.isEmpty)
                 }
             } else if watching {
-                if running.count == 1, let agent = running.first, agent.isSetup {
-                    SetupWatchGuide(scope: scope, agent: agent)
-                        .id([agent.id, agent.session.epoch, agent.session["role_generation_id"].text])
-                }
                 WatchDeck(scope: scope, agents: running) { id in
                     guard scope.current, model.terminalOwner.isEmpty, !model.busy,
-                          model.confirmation == nil, model.canDiscardEdits() else { return }
+                          model.confirmation == nil, model.canDiscardEdits(), scope.current,
+                          let agent = running.first(where: { $0.id == id }), scope.watchBinding(for: agent) != nil else { return }
                     scope.selectAgent(id)
                     if model.sessionID == id { model.sessionTab = 1 }
                 }
@@ -652,33 +707,18 @@ private struct SessionBrowser: View {
                     if !focused {
                         Text("Review permissions, answer terminal questions and check delivery.")
                             .foregroundColor(studio.muted)
-                        ForEach(terminalRequests) { agent in
-                            HStack {
-                                VStack(alignment: .leading, spacing: 4) {
-                                    Label(agent.session.promptTitle ?? "Waiting for a reply", systemImage: "terminal").font(.headline)
-                                    Text(verbatim: agent.session.roleKey.roleTitle + " · " + agent.providerName)
-                                    Text(verbatim: agent.isSetup ? agent.project["display_name"].text : agent.task["title"].text)
-                                        .font(.callout).foregroundColor(.secondary)
-                                }
-                                Spacer()
-                                Button(agent.session.acceptsTerminalInput ? "Open terminal" : "View request") {
-                                    openPrompt(agent)
-                                }.desktopAction(.primary)
-                            }.taskPanel()
-                        }
                     }
                     if priorityReceipt {
                         receipts(requests, focused: focused)
                     }
                     PermissionInbox(scope: scope, requests: requests, checks: checks, focused: focused,
-                                    hasTerminalRequests: !terminalRequests.isEmpty) {
+                                    terminalRequests: terminalRequests, openPrompt: openPrompt) {
                         scope.model.sessionTab = 1
                     }
                 } else if let selected {
                     SessionDetail(scope: scope, agent: selected, requests: requests) {
-                        guard scope.current, model.terminalOwner.isEmpty, scope.model.canDiscardEdits() else { return }
-                        model.requestedWatch = model.preparationWatch(selected.session, projectID: selected.project.id)
-                        scope.model.sessionTab = 0
+                        guard scope.current, model.terminalOwner.isEmpty, model.canDiscardEdits(), scope.current else { return }
+                        watchSelection(selected)
                     }
                         .id([selected.id, selected.session.epoch, selected.session["role_generation_id"].text])
                 } else if !scope.sessionID.isEmpty {
@@ -743,29 +783,19 @@ private struct SessionBrowser: View {
                     }
                     ForEach(rows) { item in
                         Divider()
-                        Button {
-                            scope.selectAgent(item.id)
-                        } label: {
-                            HStack(spacing: 12) {
-                                let role = item.session.roleKey
-                                Image(systemName: RunRole.symbol(role)).foregroundColor(studio.colors.accent)
-                                    .frame(width: studio.row, height: studio.row)
-                                    .background(studio.colors.soft, in: RoundedRectangle(cornerRadius: 9))
-                                VStack(alignment: .leading, spacing: 4) {
-                                    Text(verbatim: role.roleTitle + " · " + item.providerName).font(.headline)
-                                    Text(verbatim: item.project["display_name"].text + " · " +
-                                         (item.isSetup ? "Project setup" : item.task["title"].text))
-                                    Text(verbatim: "\(item.session["launch"]["model"].text) · \(item.session["updated_at"].localTime) · \(item.id.prefix(8))")
-                                        .font(.caption).foregroundColor(studio.muted)
-                                }
-                                Spacer()
-                                StudioBadge(item.live ? "Live" : item.session["status"].label.capitalized,
-                                            item.live ? .success : active ? .pending : .neutral)
-                                Image(systemName: "chevron.right").foregroundColor(studio.muted)
-                            }.frame(minHeight: studio.row)
-                            .contentShape(Rectangle())
+                        HStack(spacing: studio.gap) {
+                            Button { scope.selectAgent(item.id) } label: {
+                                sessionRow(item, active: active)
+                            }.buttonStyle(.plain)
+                            if item.live, let run = model.preparationWatch(item.session, projectID: item.project.id) {
+                                Button("Watch") { watch(item, run: run) }
+                                    .desktopAction(.secondary)
+                                    .accessibilityLabel(Text(verbatim: "Watch " + item.name))
+                                    .accessibilityHint(Text(item.isSetup ? "Watch this setup session" : "Watch all live agents on this task"))
+                                    .help(item.isSetup ? "Watch this setup session" : "Watch all live agents on this task")
+                                    .disabled(!model.terminalOwner.isEmpty || model.busy || model.confirmation != nil)
+                            }
                         }
-                        .buttonStyle(.plain)
                     }
                 }.studioCard()
             }
@@ -774,6 +804,33 @@ private struct SessionBrowser: View {
                 Button("Project settings") { scope.model.navigate(.projects) }.desktopAction(.navigation)
             }
         }
+    }
+
+    private func sessionRow(_ item: AgentSession, active: Bool) -> some View {
+        HStack(spacing: studio.gap) {
+            let role = item.session.roleKey
+            Image(systemName: RunRole.symbol(role)).foregroundColor(studio.colors.accent)
+                .frame(width: studio.row, height: studio.row)
+                .background(studio.colors.soft, in: RoundedRectangle(cornerRadius: studio.radius))
+            VStack(alignment: .leading, spacing: studio.rowGap) {
+                Text(verbatim: role.roleTitle + " · " + item.providerName).font(studio.body.bold())
+                Text(verbatim: item.project["display_name"].text + " · " +
+                     (item.isSetup ? "Project setup" : item.task["title"].text))
+                Text(verbatim: "\(item.session["launch"]["model"].text) · \(item.session["updated_at"].localTime) · \(item.id.prefix(8))")
+                    .font(studio.secondary).foregroundColor(studio.muted)
+                if item.live, let permission = scope.state.terminalPermission(for: item.session) {
+                    Text(permission["actionable"].flag ? "Needs you · Review request" : "Delivery unconfirmed · Don’t answer again")
+                        .foregroundColor(studio.colors.warning)
+                } else if item.live, let prompt = item.session.promptTitle {
+                    Text(verbatim: "Needs you · " + prompt).foregroundColor(studio.colors.warning)
+                }
+            }
+            Spacer()
+            StudioBadge(item.live ? "Live" : item.session["status"].label.capitalized,
+                        item.live ? .success : active ? .pending : .neutral)
+            Image(systemName: "chevron.right").foregroundColor(studio.muted)
+        }.frame(minHeight: studio.row)
+        .contentShape(Rectangle())
     }
 }
 
@@ -825,6 +882,9 @@ struct WatchDeck: View {
     private let details: (String) -> Void
     @StateObject private var connections = WatchConnections()
     @State private var expanded: WatchBinding?
+    @State private var oneColumn = false
+    @State private var headerHeight: CGFloat = 0
+    @AppStorage("terminal.fontSize") private var fontSize: Int?
 
     init(scope: SessionScope, agents: [AgentSession], details: @escaping (String) -> Void) {
         self.model = scope.model
@@ -834,28 +894,27 @@ struct WatchDeck: View {
     }
 
     private var queue: Bool { model.page == .inbox }
+    private var taskSessions: [J] {
+        guard agents.contains(where: { !$0.isSetup && $0.currentTask && $0.task.id == scope.taskID }) else { return [] }
+        return DecisionContext(model, page: model.page).sessions.filter { $0["setup_operation_id"].isNull }
+    }
 
     var body: some View {
         let runs = agents.compactMap { scope.watchBinding(for: $0) }
         let current = expanded.flatMap { run in runs.contains(run) ? run.sessionID : nil }
-        let visible = agents.filter { current == nil || $0.id == current }
-        VStack(alignment: .leading, spacing: studio.gap) {
-            if let owner = connections.items.values.first(where: { $0.ownsKeyboard }) {
-                HStack {
-                    if let agent = agents.first(where: { $0.id == owner.run.sessionID }) {
-                        Text(verbatim: agent.watchRole + " · " + agent.providerName)
-                            .font(.headline).lineLimit(1)
-                    }
-                    Spacer(minLength: 0)
-                    FinishTyping(terminal: owner).fixedSize()
-                }
-            }
+        let visible = agents.filter { agent in
+            (current == nil || agent.id == current) && runs.contains { $0.sessionID == agent.id }
+        }
+        VStack(alignment: .leading, spacing: studio.rowGap) {
             grid(visible, expandedID: current)
+            statusBar(count: runs.count)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .onAppear { connections.update(runs, model: model) }
         .onChange(of: runs) { newValue in
-            if let expanded, !newValue.contains(expanded) { self.expanded = nil }
+            if let expanded, !newValue.contains(expanded) || (agents.count == 1 && agents.first?.isSetup == true) {
+                self.expanded = nil
+            }
             connections.update(newValue, model: model)
         }
         .onChange(of: model.preparationRoute) { _ in
@@ -867,75 +926,128 @@ struct WatchDeck: View {
 
     private func grid(_ visible: [AgentSession], expandedID: String?) -> some View {
         GeometryReader { geometry in
-            let twoColumns = visible.count > 1 && geometry.size.width >= 720 + studio.gap
-            let column = GridItem(.flexible(), spacing: studio.gap)
-            let minimum: CGFloat = studio.compact ? 254 : 298
-            let height = expandedID == nil ? minimum : max(minimum, geometry.size.height)
+            let width = geometry.size.width
+            let font = WatchFont(studio: studio, size: fontSize)
+            let twoColumns = !oneColumn && visible.count > 1 && width >= 720 * studio.textScale + studio.gap
+            let column = GridItem(.flexible(minimum: 0), spacing: studio.gap)
+            let paneWidth = twoColumns ? (width - studio.gap) / 2 : width
+            let rows = CGFloat(max(1, twoColumns ? (visible.count + 1) / 2 : visible.count))
+            let minimum = studio.metrics.terminalHeaderHeight * studio.textScale + 2 * studio.row + 10 * font.lineHeight + 16
+            let heading = expandedID == nil ? headerHeight + studio.gap : 0
+            let available = geometry.size.height - heading - (rows - 1) * studio.gap
+            let height = max(minimum, floor(available / rows))
             ScrollViewReader { page in
                 ScrollView {
                     VStack(alignment: .leading, spacing: studio.gap) {
-                        if expandedID == nil { header }
-                        if agents.isEmpty {
+                        if expandedID == nil {
+                            header(width: width)
+                                .background(GeometryReader { bounds in
+                                    Color.clear.onAppear { headerHeight = bounds.size.height }
+                                        .onChange(of: bounds.size.height) { headerHeight = $0 }
+                                })
+                        }
+                        if visible.isEmpty {
                             Text("No live terminal is available. Open Sessions to check the agents and saved output.")
                                 .foregroundColor(studio.muted)
                         }
                         LazyVGrid(columns: twoColumns ? [column, column] : [column], spacing: studio.gap) {
                             ForEach(visible) { agent in
-                                pane(agent).frame(height: height).id(agent.id)
+                                pane(agent, width: paneWidth, font: font).frame(height: height).id(agent.id)
                             }
                         }
                     }
                 }
-                .onChange(of: expandedID) { id in
+                .onChange(of: expandedID) { [expandedID] id in
                     if let id { page.scrollTo(id, anchor: .top) }
-                }
-            }
-        }
-    }
-
-    private var header: some View {
-        let tasks = model.workspaceTickets.filter { $0.liveCount > 0 }
-        let task = model.task
-        return VStack(alignment: .leading, spacing: 4) {
-            HStack(spacing: 8) {
-                Text(verbatim: model.project["display_name"].text)
-                if let ticket = tasks.first(where: { $0.id == scope.taskID }) {
-                    Text("·")
-                    Text(verbatim: ticket.workflow)
-                    Text("·")
-                    Text(verbatim: ticket.status)
-                }
-            }.foregroundColor(studio.muted).lineLimit(2)
-            Text(verbatim: task.isNull ? "Live setup" : task["title"].text)
-                .font(studio.title).fixedSize(horizontal: false, vertical: true)
-                .accessibilityAddTraits(.isHeader)
-            controls(tasks, task: task)
-            if queue, task["workflow"]["family"] == "trip", let step = activeStep(task["active_attempt"]["phase"].text) {
-                HStack(spacing: 0) {
-                    ForEach(["Explore", "Plan", "Build", "Review", "Verify"], id: \.self) { title in
-                        VStack(spacing: 3) {
-                            Image(systemName: step == title ? "largecircle.fill.circle" : "circle")
-                            Text(verbatim: title).font(.callout).fontWeight(step == title ? .bold : .regular)
-                        }
-                        .foregroundColor(step == title ? studio.colors.accent : studio.muted)
-                        .frame(maxWidth: .infinity)
+                    else if let expandedID, visible.contains(where: { $0.id == expandedID }) {
+                        page.scrollTo(expandedID, anchor: .center)
                     }
                 }
-                .accessibilityElement(children: .ignore)
-                .accessibilityLabel(Text(verbatim: "Current step, " + step))
             }
         }
     }
 
-    private func activeStep(_ phase: String) -> String? {
-        switch phase {
-        case "planning" where agents.contains(where: { $0.session["role"] == "explorer" }): return "Explore"
-        case "planning", "plan_review", "awaiting_plan_approval": return "Plan"
-        case "implementation": return "Build"
-        case "code_review": return "Review"
-        case "checks", "final_review": return "Verify"
-        default: return nil
+    private func header(width: CGFloat) -> some View {
+        let tasks: [WorkspaceTicket] = queue ? [] : model.workspaceIndex.tickets.filter {
+            (scope.projectID.isEmpty || $0.project.id == scope.projectID) && $0.liveCount > 0
         }
+        let task = model.task
+        let context = DecisionContext(model, page: model.page)
+        let sessions = taskSessions
+        let narrow = width < 56 * studio.bodySize
+        return VStack(alignment: .leading, spacing: studio.rowGap) {
+            if !queue {
+                HStack(spacing: studio.gap) {
+                    Text(verbatim: model.project["display_name"].text)
+                    if let ticket = model.selectedTask {
+                        Text(verbatim: ticket.workflow + " · " + ticket.status)
+                    }
+                }.font(studio.secondary).foregroundColor(studio.muted)
+                Text(verbatim: task.isNull ? "Live setup" : task["title"].text)
+                    .font(studio.title).fixedSize(horizontal: false, vertical: true)
+                    .accessibilityAddTraits(.isHeader)
+            }
+            if agents.count == 1, let agent = agents.first, agent.isSetup {
+                SetupWatchGuide(scope: scope, agent: agent)
+                    .id([agent.id, agent.session.epoch, agent.session["role_generation_id"].text])
+            }
+            HStack(spacing: studio.gap) {
+                LiveElapsed(sessions: sessions.isEmpty ? agents.map(\.session) : sessions)
+                    .font(studio.secondary).foregroundColor(studio.muted)
+                if !sessions.isEmpty, !scope.state.agentCheckTaskIDs.contains(scope.taskID) {
+                    LiveTaskControls(scope: scope, context: context)
+                }
+                Spacer(minLength: 0)
+                if !narrow { controls(tasks, task: task) }
+                layoutMenu
+            }
+            if narrow { controls(tasks, task: task) }
+            if !sessions.isEmpty { LiveStages(context: context) }
+        }
+    }
+
+    private var layoutMenu: some View {
+        Menu {
+            Picker("Columns", selection: $oneColumn) {
+                Text("Automatic").tag(false)
+                Text("One column").tag(true)
+            }.pickerStyle(.inline)
+            Divider()
+            Picker("Terminal font size", selection: $fontSize) {
+                Text("Use density").tag(Int?.none)
+                ForEach([10, 11, 12, 13, 14, 16, 18, 20, 24], id: \.self) { size in
+                    Text("\(size) pt").tag(Optional(size))
+                }
+            }
+        } label: {
+            Label(oneColumn ? "One column" : "Automatic", systemImage: "rectangle.split.2x1")
+        }
+        .fixedSize().accessibilityLabel("Terminal layout")
+        .accessibilityValue(Text(oneColumn ? "One column" : "Automatic"))
+        .help("Choose one column or let Watch fit one or two columns to the available width.")
+    }
+
+    private func statusBar(count: Int) -> some View {
+        let owner = connections.items.values.first { $0.ownsKeyboard }
+        let keyboard = agents.first { $0.id == owner?.run.sessionID }
+        let branch = scope.state.workspacePlan(for: model.task)["task_branch"]
+        let branchLabel = !taskSessions.isEmpty && branch.validTaskBranch ? "Branch · " + branch.text : "Branch unavailable"
+        let countLabel = count == 1 ? "1 session" : "\(count) sessions"
+        let other = agents.filter { !$0.session["input_control"].isNull }.map(\.watchRole)
+        let status = other.isEmpty ? "Keyboard · None here" : "Keyboard in use · " + other.joined(separator: ", ")
+        return HStack(spacing: studio.gap) {
+            Text(verbatim: countLabel).fixedSize()
+            Text(verbatim: branchLabel).lineLimit(1).truncationMode(.middle).help(branchLabel)
+            Spacer(minLength: 0)
+            if let owner {
+                FinishTyping(terminal: owner, agent: keyboard)
+            } else {
+                Text(verbatim: status).lineLimit(2).help(status)
+            }
+        }
+        .font(studio.secondary).foregroundColor(studio.muted)
+        .padding(.horizontal, studio.rowGap).frame(minHeight: studio.row)
+        .background(studio.colors.soft, in: RoundedRectangle(cornerRadius: studio.radius))
     }
 
     private func controls(_ tasks: [WorkspaceTicket], task: J) -> some View {
@@ -974,8 +1086,10 @@ struct WatchDeck: View {
     }
 
     private func switchTask(to ticket: WorkspaceTicket) {
-        guard scope.current, model.terminalOwner.isEmpty, model.canDiscardEdits() else { return }
-        if model.returnPage == .inbox {
+        guard scope.current, model.terminalOwner.isEmpty, !model.busy, model.confirmation == nil,
+              scope.projectID.isEmpty || ticket.project.id == scope.projectID, model.canDiscardEdits(), scope.current,
+              model.state.row("tasks", ticket.id) == ticket.task, ticket.liveCount > 0 else { return }
+        if model.watchingTask {
             model.goBack()
             guard model.page == .inbox, model.taskID == scope.taskID, model.projectID == scope.projectID else { return }
         }
@@ -985,11 +1099,15 @@ struct WatchDeck: View {
         model.openOverview(.sessions, revision: revision, project: ticket.project.id, task: ticket.id)
     }
 
-    @ViewBuilder private func pane(_ agent: AgentSession) -> some View {
+    @ViewBuilder private func pane(_ agent: AgentSession, width: CGFloat, font: WatchFont) -> some View {
         if let terminal = connections.items[agent.id], scope.watchBinding(for: agent) == terminal.run {
-            WatchPane(model: model, agent: agent, terminal: terminal,
+            WatchPane(model: model, agent: agent, terminal: terminal, width: width, font: font,
                       expanded: expanded == terminal.run, canExpand: !agent.isSetup || agents.count > 1 || expanded != nil,
-                      expand: { expanded = expanded == terminal.run ? nil : terminal.run },
+                      expand: {
+                          guard terminal.currentRun, model.terminalOwner.isEmpty || terminal.ownsKeyboard,
+                                connections.items[agent.id] === terminal else { return }
+                          expanded = expanded == terminal.run ? nil : terminal.run
+                      },
                       details: { details(agent.id) })
                 .id(ObjectIdentifier(terminal))
         } else if queue {
@@ -1008,10 +1126,14 @@ struct WatchDeck: View {
 @MainActor
 private struct FinishTyping: View {
     @ObservedObject var terminal: WatchTerminal
+    let agent: AgentSession?
 
     var body: some View {
+        let name = agent.map { $0.watchRole + " · " + $0.providerName } ?? "Session"
+        let mode = terminal.mode == .taking ? "Connecting" : terminal.mode == .returning ? "Returning keyboard" : "Keyboard"
+        Text(verbatim: mode + " · " + name).lineLimit(2).help(name)
         Button("Finish typing", action: terminal.handBack)
-            .desktopAction(.primary).disabled(terminal.mode != .typing)
+            .desktopAction(.primary).fixedSize().disabled(terminal.mode != .typing)
             .keyboardShortcut(".", modifiers: .command)
             .help("Press Command-period to give the keyboard back and keep watching.")
     }
@@ -1023,6 +1145,8 @@ private struct WatchPane: View {
     @ObservedObject var model: DesktopModel
     let agent: AgentSession
     @ObservedObject var terminal: WatchTerminal
+    let width: CGFloat
+    let font: WatchFont
     let expanded: Bool
     let canExpand: Bool
     let expand: () -> Void
@@ -1034,6 +1158,29 @@ private struct WatchPane: View {
         if terminal.mode == .failed || terminal.mode == .opening { return .gray }
         return Color(red: 0.47, green: 0.83, blue: 0.82)
     }
+    private var connection: String {
+        switch terminal.mode {
+        case .opening, .taking: return "Connecting…"
+        case .watching: return terminal.run.interactive ? "Watching" : "View only"
+        case .occupied: return "View only"
+        case .typing: return "Typing"
+        case .returning: return "Returning…"
+        case .failed: return "Disconnected"
+        }
+    }
+
+    private var identity: some View {
+        HStack(spacing: studio.rowGap) {
+            Text(verbatim: role).font(studio.body.weight(.semibold)).help(role)
+            Text(verbatim: agent.providerName).font(studio.secondary).foregroundColor(Color(white: 0.86))
+            if let count = agent.session["resume_count"].number, count > 0 {
+                Text("Resumes · \(count)").font(studio.secondary)
+            }
+        }
+        .fixedSize(horizontal: false, vertical: true)
+        .accessibilityElement(children: .combine).accessibilityAddTraits(.isHeader)
+    }
+
     private var permission: J? {
         if agent.isSetup { return model.state.setupRequest(for: agent.session) }
         return model.state.terminalPermission(for: agent.session)
@@ -1045,7 +1192,7 @@ private struct WatchPane: View {
               permission == request, scope.includes(agent),
               scope.state.row("active_sessions", agent.id) == agent.session,
               model.preparationWatch(agent.session, projectID: agent.project.id) == terminal.run,
-              model.canDiscardEdits() else { return }
+              model.canDiscardEdits(), scope.current, terminal.currentRun, permission == request else { return }
         if let item = scope.state["attention"].items.first(where: {
             let target = $0["target"]
             return target["kind"] == "permission_request" && target["request_id"] == request["id"]
@@ -1060,18 +1207,71 @@ private struct WatchPane: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 8) {
-                Circle().fill(connectionColor)
-                    .frame(width: 9, height: 9).accessibilityHidden(true)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(verbatim: role).fontWeight(.semibold).help(role)
-                    Text(verbatim: agent.providerName).font(.caption).foregroundColor(Color(white: 0.86))
-                }.lineLimit(2)
+            header
+            if !terminal.notice.isEmpty {
+                Text(verbatim: terminal.notice).foregroundColor(studio.colors.warning)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading).padding(studio.rowGap)
+            }
+            if permission != nil, terminal.mode == .failed {
+                Button("Reconnect", action: terminal.start).desktopAction(.secondary)
+            }
+            if terminal.run.manager && !terminal.run.interactive && agent.currentTask && !agent.isSetup {
+                HStack {
+                    Text("View only. You can give the Manager feedback during review.")
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 0)
+                    Button("Task controls") {
+                        guard terminal.currentRun, model.terminalOwner.isEmpty, model.confirmation == nil,
+                              model.state.row("active_sessions", agent.id) == agent.session,
+                              model.task == agent.task, model.project == agent.project else { return }
+                        model.openOverview(.decisions, revision: model.state["revision"].text,
+                                           project: agent.project.id, task: agent.task.id)
+                    }.disabled(!model.terminalOwner.isEmpty)
+                }.font(studio.secondary).padding(studio.rowGap)
+            }
+            WatchTerminalView(terminal: terminal, watchFont: font)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(Color(white: 0.07))
+                .accessibilityLabel(Text(verbatim: role + (terminal.run.interactive ? " terminal" : " activity")))
+                .accessibilityHint("Click to scroll. Use Take keyboard to type in an interactive terminal.")
+            HStack {
+                if terminal.screen.hasGap {
+                    Image(systemName: "exclamationmark.triangle").foregroundColor(studio.colors.warning).help("Some output is missing.")
+                }
+                Text(verbatim: footer).fixedSize(horizontal: false, vertical: true).help(footer)
+                    .foregroundColor(owner ? studio.colors.good : studio.muted)
+                if terminal.run.manager, terminal.run.interactive, agent.session["launch"]["argv"].items.first == "internal-codex-trip" {
+                    DesktopHelp("Talk to the Manager", "Press Return to send the Manager a message. This can change the work and use credits. Use AgentPane to stop work or approve a request.")
+                }
+                if agent.session["provider"] == "agy", let folder = agent.terminalFolder(model.identity) {
+                    DesktopHelp("Antigravity folder trust",
+                                "Check the folder before trusting it. This session starts in \(folder). If tools are missing, type /mcp, wait for the role tools, press Escape, then choose Finish typing.")
+                }
                 Spacer(minLength: 0)
+                Button(expanded && !agent.isSetup ? "Progress and details" : "Details", action: details)
+                    .desktopAction(.navigation).disabled(!model.terminalOwner.isEmpty)
+            }.font(studio.secondary).padding(.horizontal, studio.controlInset).padding(.vertical, studio.rowGap)
+        }
+        .background(studio.colors.paper)
+        .clipShape(RoundedRectangle(cornerRadius: studio.radius))
+        .overlay(RoundedRectangle(cornerRadius: studio.radius).stroke(owner ? studio.colors.good : studio.border))
+    }
+
+    private var header: some View {
+        let stacked = width < 35 * studio.bodySize
+        return VStack(alignment: .leading, spacing: 0) {
+            if stacked { identity.padding(.top, studio.rowGap) }
+            HStack(spacing: studio.rowGap) {
+                if !stacked { identity }
+                Spacer(minLength: 0)
+                Circle().fill(connectionColor).frame(width: 8, height: 8).accessibilityHidden(true)
+                Text(verbatim: connection).font(studio.secondary)
                 if let permission, !owner, !agent.isSetup || canExpand {
                     Button(permission["actionable"].flag ? "Review request" : "Check delivery") {
                         review(permission)
-                    }.desktopAction(.primary).disabled(!model.terminalOwner.isEmpty || model.busy || model.readOnly)
+                    }.desktopAction(.primary)
+                        .disabled(!model.terminalOwner.isEmpty || model.busy || model.readOnly || model.confirmation != nil)
                 } else if owner || permission == nil {
                     keyboardButton
                 }
@@ -1085,63 +1285,22 @@ private struct WatchPane: View {
                         .disabled(!owner && !model.terminalOwner.isEmpty)
                 }
             }
-            .foregroundColor(.white)
-            .padding(.horizontal, 10).padding(.vertical, studio.compact ? 2 : 5)
-            .background(Color(white: 0.15))
-            if !terminal.notice.isEmpty {
-                Text(verbatim: terminal.notice).foregroundColor(studio.colors.warning)
-                    .frame(maxWidth: .infinity, alignment: .leading).padding(6)
-            }
-            if terminal.run.manager && !terminal.run.interactive && agent.currentTask && !agent.isSetup {
-                HStack {
-                    Text("View only. You can give the Manager feedback during review.")
-                        .fixedSize(horizontal: false, vertical: true)
-                    Spacer(minLength: 0)
-                    Button("Task controls") {
-                        model.openOverview(.decisions, revision: model.state["revision"].text,
-                                           project: agent.project.id, task: agent.task.id)
-                    }.disabled(!model.terminalOwner.isEmpty)
-                }.font(.callout).padding(8)
-            }
-            WatchTerminalView(terminal: terminal)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(Color(white: 0.07))
-                .accessibilityLabel(Text(verbatim: role + (terminal.run.interactive ? " terminal" : " activity")))
-                .accessibilityHint("Click to scroll. Use Take keyboard to type in an interactive terminal.")
-            HStack {
-                if terminal.screen.hasGap {
-                    Image(systemName: "exclamationmark.triangle").foregroundColor(studio.colors.warning).help("Some output is missing.")
-                }
-                Text(verbatim: footer).lineLimit(2).help(footer).foregroundColor(owner ? studio.colors.good : studio.muted)
-                if terminal.run.manager, terminal.run.interactive, agent.session["launch"]["argv"].items.first == "internal-codex-trip" {
-                    DesktopHelp("Talk to the Manager", "Press Return to send the Manager a message. This can change the work and use credits. Use AgentPane to stop work or approve a request.")
-                }
-                if agent.session["provider"] == "agy", let folder = agent.terminalFolder(model.identity) {
-                    DesktopHelp("Antigravity folder trust",
-                                "Check the folder before trusting it. This session starts in \(folder). If tools are missing, type /mcp, wait for the role tools, press Escape, then choose Finish typing.")
-                }
-                Spacer(minLength: 0)
-                Button(expanded && !agent.isSetup ? "Progress and details" : "Details", action: details)
-                    .desktopAction(.navigation).disabled(!model.terminalOwner.isEmpty)
-            }.font(.caption).padding(.horizontal, 10).padding(.vertical, 6)
         }
-        .background(studio.colors.paper)
-        .clipShape(RoundedRectangle(cornerRadius: 10))
-        .overlay(RoundedRectangle(cornerRadius: 10).stroke(owner ? studio.colors.good : studio.border))
+        .foregroundColor(.white)
+        .padding(.horizontal, studio.controlInset).frame(minHeight: studio.metrics.terminalHeaderHeight)
+        .background(Color(white: 0.15))
     }
 
     @ViewBuilder private var keyboardButton: some View {
         switch terminal.mode {
-        case .opening, .taking: Text("Connecting…").font(.callout)
-        case .returning: Text("Returning…")
-        case .typing: StudioBadge("Typing", .success)
+        case .opening, .taking, .returning: EmptyView()
+        case .typing:
+            Button("Finish typing", action: terminal.handBack)
+                .desktopAction(.secondary).accessibilityLabel(Text(verbatim: "Finish typing in " + role))
         case .watching, .occupied:
             if terminal.run.interactive {
-                Button(action: terminal.take) {
-                    Label("Take keyboard", systemImage: "keyboard")
-                        .labelStyle(.iconOnly).frame(width: studio.row, height: studio.row)
-                        .contentShape(Rectangle())
-                }.buttonStyle(.plain)
+                Button("Take keyboard", action: terminal.take)
+                    .desktopAction(.secondary)
                     .accessibilityLabel(Text(verbatim: "Take keyboard for " + role))
                     .help("Take keyboard for " + role)
                     .disabled(!terminal.canTake)
@@ -2633,13 +2792,114 @@ private func sessionDiagnostic(_ text: String) -> String {
 
 private let ruleRevocation = "To stop future matches, open Sessions → Needs you → Saved rules → Revoke rule. Earlier actions and provider permissions stay unchanged."
 
+enum SessionAttention: Identifiable {
+    case permission(J)
+    case prompt(AgentSession)
+    case serviceCheck(task: J, check: J)
+
+    var id: [String] {
+        switch self {
+        case .permission(let request): return ["permission", request.id]
+        case .prompt(let agent): return ["prompt", agent.id]
+        case .serviceCheck(let task, let check): return ["check", task.id, check["attempt_id"].text, check["check_id"].text]
+        }
+    }
+
+    fileprivate var isServiceCheck: Bool {
+        if case .serviceCheck = self { return true }
+        return false
+    }
+
+    private func hostItem(in items: [String: J]) -> J {
+        func lookup(_ prefix: String, _ sourceID: J) -> J? {
+            let key = prefix + sourceID.text
+            guard sourceID.present, let item = items[key], item.id.utf8.elementsEqual(key.utf8),
+                  item["category"].present else { return nil }
+            return item
+        }
+
+        switch self {
+        case .permission(let request):
+            guard let item = lookup("permission_request:", request["id"]) else { return .null }
+            let target = item["target"]
+            guard target["project_id"].matchesIdentifier(request["project_id"]),
+                  target["task_id"].matchesIdentifier(request["task_id"]),
+                  target["attempt_id"].matchesIdentifier(request["attempt_id"]),
+                  target["session_id"].matchesIdentifier(request["session_id"]) else { return .null }
+            // A request can still be pending after exit, when the host routes it to session output.
+            if target["kind"] == "session" {
+                return target["role_generation_id"].matchesIdentifier(request["role_generation_id"]) ? item : .null
+            }
+            guard target["kind"] == "permission_request", target["request_id"].matchesIdentifier(request["id"]),
+                  request["revision"].revisionValid, target["request_revision"] == request["revision"] else { return .null }
+            return item
+        case .prompt(let agent):
+            guard let item = lookup("native_prompt:", agent.session["native_prompt"]["hook_event_id"]) else { return .null }
+            let target = item["target"]
+            let project = agent.isSetup ? agent.setup["fixture_project_id"] : agent.project["id"]
+            guard target["kind"] == "session", target["project_id"].matchesIdentifier(project),
+                  target["task_id"].matchesIdentifier(agent.session["task_id"]),
+                  target["attempt_id"].matchesIdentifier(agent.session["attempt_id"]),
+                  target["session_id"].matchesIdentifier(agent.session["id"]),
+                  target["role_generation_id"].matchesIdentifier(agent.session["role_generation_id"]) else { return .null }
+            return item
+        case .serviceCheck:
+            return .null
+        }
+    }
+
+    static func ordered(state: J, tickets: [WorkspaceTicket], waiting: [J], prompts: [AgentSession], service: [J]) -> [Self] {
+        guard !waiting.isEmpty || !prompts.isEmpty || !service.isEmpty else { return [] }
+        let attention = TaskAttention(state: state, tickets: tickets)
+        let items = Dictionary(state["attention"].items.map { ($0.id, $0) }, uniquingKeysWith: { _, _ in J.null })
+        let byID = Dictionary(tickets.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        var ranked = [(card: Self, rank: TaskAttentionRank, offset: Int)]()
+        var rules = [Self]()
+
+        func append(_ card: Self, task: String, project: String, fallback: TaskAttentionRank.Category, requested: Date?) {
+            let ticket = byID[task].flatMap { $0.project.id == project ? $0 : nil }
+            let item = card.hostItem(in: items)
+            let base = attention.rank(item, ticket: ticket)
+            // A task can have several waits. Only the card's own timestamp describes its age.
+            let rank = TaskAttentionRank(category: item.isNull ? fallback : base.category, serviceHold: base.serviceHold,
+                                         priority: base.priority, dependents: base.dependents, requested: requested ?? .distantFuture)
+            ranked.append((card, rank, ranked.count))
+        }
+
+        // Keep the previous display order for exact ties, including independent waits on one task.
+        for agent in prompts {
+            append(.prompt(agent), task: agent.ownerTaskID, project: agent.project.id, fallback: .decision,
+                   requested: agent.session["native_prompt"]["observed_at"].timestampDate)
+        }
+        for request in waiting {
+            let owner = state.setupAgent(for: request)
+            append(.permission(request), task: owner?.ownerTaskID ?? request["task_id"].text,
+                   project: owner?.project.id ?? request["project_id"].text, fallback: .permission,
+                   requested: request["created_at"].timestampDate)
+        }
+        for check in service {
+            guard let task = state["tasks"].items.first(where: { $0["active_attempt"]["id"] == check["attempt_id"] }) else { continue }
+            let card = Self.serviceCheck(task: task, check: check)
+            if check.pendingServiceCheck {
+                append(card, task: task.id, project: task["project_id"].text, fallback: .decision, requested: nil)
+            } else {
+                rules.append(card)
+            }
+        }
+        return ranked.sorted {
+            $0.rank == $1.rank ? $0.offset < $1.offset : $0.rank < $1.rank
+        }.map(\.card) + rules
+    }
+}
+
 @MainActor
 private struct PermissionInbox: View {
     let scope: SessionScope
     let requests: [J]
     let checks: [J]
     let focused: Bool
-    let hasTerminalRequests: Bool
+    let terminalRequests: [AgentSession]
+    let openPrompt: (AgentSession) -> Void
     private var setupSession: Bool { !scope.state.row("active_sessions", scope.sessionID)["setup_operation_id"].isNull }
     let openedSession: () -> Void
 
@@ -2647,14 +2907,14 @@ private struct PermissionInbox: View {
         let waiting = requests.filter { $0["actionable"].flag }
         let answered = requests.filter { !$0["actionable"].flag && !$0["native_resolution"].isNull }
         let decisions = requests.filter { !$0["actionable"].flag && $0["native_resolution"].isNull }
-        let service = checks.filter {
-            ($0["authorization"]["state"] == "pending" && $0["authorization"]["action_state"] == "actionable")
-                || !$0["authorization"]["matching_rule"].isNull
-        }
+        let service = checks.filter { $0.pendingServiceCheck || !$0["authorization"]["matching_rule"].isNull }
+        let cards = focused ? waiting.map(SessionAttention.permission) :
+            SessionAttention.ordered(state: scope.state, tickets: scope.model.workspaceIndex.tickets,
+                                     waiting: waiting, prompts: terminalRequests, service: service)
         if requests.isEmpty && focused {
             StudioBadge("Request changed", .pending)
             Text("Choose Check again, then open Needs you.")
-        } else if waiting.isEmpty && !focused && !hasTerminalRequests
+        } else if waiting.isEmpty && !focused && terminalRequests.isEmpty
                     && !decisions.contains(where: { $0.permissionDeliveryPending })
                     && !service.contains(where: { $0["authorization"]["action_state"] == "actionable" }) {
             VStack(alignment: .leading, spacing: 8) {
@@ -2662,24 +2922,36 @@ private struct PermissionInbox: View {
                 Text("Check the agent’s terminal for provider prompts.")
             }.studioCard()
         }
-        ForEach(waiting, id: \.id) { request in
-            PermissionCard(scope: scope, request: request, openedSession: openedSession)
-                .id([request.id, request["revision"].valueLabel, request["session_id"].text])
+        ForEach(Array(cards.enumerated()), id: \.element.id) { entry in
+            switch entry.element {
+            case .permission(let request):
+                PermissionCard(scope: scope, request: request, openedSession: openedSession)
+                    .id([request.id, request["revision"].valueLabel, request["session_id"].text])
+            case .prompt(let agent):
+                HStack {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Label(agent.session.promptTitle ?? "Waiting for a reply", systemImage: "terminal").font(.headline)
+                        Text(verbatim: agent.session.roleKey.roleTitle + " · " + agent.providerName)
+                        Text(verbatim: agent.isSetup ? agent.project["display_name"].text : agent.task["title"].text)
+                            .font(.callout).foregroundColor(.secondary)
+                    }
+                    Spacer()
+                    Button(agent.session.acceptsTerminalInput ? "Open terminal" : "View request") {
+                        openPrompt(agent)
+                    }.desktopAction(.primary)
+                }.taskPanel()
+            case .serviceCheck(let task, let check):
+                if entry.offset == 0 || !cards[entry.offset - 1].isServiceCheck {
+                    Text("Checks run by AgentPane").font(.headline)
+                    Text("Allowing a check gives the agent no additional access.")
+                }
+                ServiceCheckPermission(scope: scope, task: task, check: check)
+                    .id([task.id, check["check_id"].text, check["scope_hash"].text, check["exact_command_hash"].text])
+            }
         }
         if !focused {
             if !scope.sessionID.isEmpty && !setupSession {
                 Text("Rules include this session and project rules for its role and provider. Choose All agents to see task checks and other sessions.").font(.callout)
-            }
-            if !service.isEmpty {
-                Text("Checks run by AgentPane").font(.headline)
-                Text("Allowing a check gives the agent no additional access.")
-                ForEach(service.indices, id: \.self) { index in
-                    let check = service[index]
-                    if let task = scope.state["tasks"].items.first(where: { $0["active_attempt"]["id"] == check["attempt_id"] }) {
-                        ServiceCheckPermission(scope: scope, task: task, check: check)
-                            .id([task.id, check["check_id"].text, check["scope_hash"].text, check["exact_command_hash"].text])
-                    }
-                }
             }
             if !setupSession { SavedPermissionRules(scope: scope) }
             history("Answered in the agent", answered)

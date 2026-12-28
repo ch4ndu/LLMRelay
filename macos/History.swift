@@ -85,7 +85,7 @@ private struct HistoryNote: View {
     init(_ text: String) { self.text = text }
 
     var body: some View {
-        historyText(text).font(.callout).foregroundColor(studio.muted)
+        historyText(text).font(studio.secondary).foregroundColor(studio.muted)
     }
 }
 
@@ -98,7 +98,7 @@ private func historyFields(_ record: J, _ keys: [String]) -> some View {
                 historyText(record.historyField(key))
             }
         }
-    }.font(.callout)
+    }.modifier(StudioSecondaryFont())
 }
 
 enum HistorySection: String, CaseIterable {
@@ -332,7 +332,7 @@ struct HistoryView: View {
 
     private func taskHeader(_ task: J) -> some View {
         let origin = model.binding
-        return VStack(alignment: .leading, spacing: 8) {
+        return VStack(alignment: .leading, spacing: studio.gap) {
             historyText(task["title"].text).font(studio.title).accessibilityAddTraits(.isHeader)
             HistoryNote(projectName(task) + "  ·  " + outcomeLabel(task) + (task["archived"].flag ? "  ·  Archived" : ""))
             DeliveryStatus(model: model, task: task)
@@ -340,8 +340,8 @@ struct HistoryView: View {
             if task.isolatedTask && !model.state.agentCheckTaskIDs.contains(task.id) {
                 let plan = model.state.workspacePlan(for: task)
                 Text(verbatim: plan.isNull ? "Starting branch and commits unconfirmed." : plan.workspaceRunSummary)
-                    .font(.callout).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
-                if let reason = plan.workspaceReason { Text(verbatim: reason).font(.callout) }
+                    .font(studio.secondary).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                if let reason = plan.workspaceReason { Text(verbatim: reason).font(studio.secondary) }
                 LocalReviewCommits(model: model, task: task)
             }
             if model.state.taskEnd(for: task)?.phase == .ended {
@@ -391,7 +391,7 @@ struct HistoryView: View {
     private func taskList(_ rows: [J], selected: J?) -> some View {
         let origin = model.binding
         let section = tab
-        return LazyVStack(alignment: .leading, spacing: studio.compact ? 4 : 8) {
+        return LazyVStack(alignment: .leading, spacing: studio.rowGap) {
             if rows.isEmpty { HistoryNote("No tasks in this view.") }
             ForEach(rows, id: \.id) { row in
                 let record = model.state.delivery(for: row.acceptedDeliveryTarget)
@@ -421,7 +421,7 @@ struct HistoryView: View {
         let events = model.state["history"].items.filter {
             $0["entity_kind"] == "task" && visible[$0["entity_id"].text] != nil
         }
-        return VStack(alignment: .leading, spacing: 10) {
+        return VStack(alignment: .leading, spacing: studio.gap) {
             Label("Recent task changes", systemImage: "clock.arrow.circlepath").font(.title3.bold())
             HistoryNote("Choose a task to see all runs, notes and agent activity.")
             if events.isEmpty { Text("No recent changes. Choose a task to check earlier activity.") }
@@ -441,7 +441,7 @@ struct HistoryView: View {
         let sessions = model.state["active_sessions"].items.filter {
             visible[$0["task_id"].text] != nil
         }
-        return LazyVStack(alignment: .leading, spacing: 10) {
+        return LazyVStack(alignment: .leading, spacing: studio.gap) {
             Label("Recordings", systemImage: "terminal").font(.title3.bold())
             HistoryNote("To find older recordings, choose a task and open Activity or Usage.")
             if sessions.isEmpty { Text("No recent sessions for this selection.") }
@@ -871,7 +871,7 @@ private struct SavedSearch: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: studio.gap) {
             Label("Search saved records", systemImage: "magnifyingglass").font(.title3.bold())
             HStack {
                 TextField("Word or phrase", text: $text).controlSize(.large).desktopFind().onSubmit(search)
@@ -1139,9 +1139,9 @@ private struct ComparisonFilters: View {
         let range = HistoryDateRange(from: start, through: end, calendar: calendar)
         let query = filters(range)
         let invalid = validationError(query)
-        return VStack(alignment: .leading, spacing: 10) {
+        return VStack(alignment: .leading, spacing: studio.gap) {
             HStack {
-                Text("Includes archived tasks. Totals may be incomplete. Costs are unavailable.").font(.callout).foregroundColor(studio.muted)
+                Text("Includes archived tasks. Totals may be incomplete. Costs are unavailable.").font(studio.secondary).foregroundColor(studio.muted)
                 DesktopHelp("Usage", "Totals include only recorded usage. Missing or conflicting records can leave gaps. "
                     + (sessions ? "Dates select sessions by their start time. Later responses from those sessions still count."
                         : "Filters match within a run. Outcomes cover the whole task or run. These counts cannot rank providers."))
@@ -1519,7 +1519,7 @@ private struct RecordedSession: View {
         let latest = session["transcript_epoch"].text
         let prior = !epoch.isEmpty && !latest.isEmpty && epoch != latest
         let ended = ["exited", "launch_failed"].contains(session["status"].text)
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: studio.gap) {
             historyText(model.task["title"].text).font(.headline)
             HistoryNote(model.project["display_name"].text)
             StudioDisclosure("Recording details") {
@@ -1870,9 +1870,7 @@ private struct OutputText: NSViewRepresentable {
             view.isEditable = false
             view.isRichText = false
             view.usesFindBar = true
-            view.font = .monospacedSystemFont(ofSize: 12, weight: .regular)
             view.setAccessibilityLabel(title)
-            view.textContainerInset = NSSize(width: 12, height: 12)
         }
         return scroll
     }
@@ -1884,6 +1882,7 @@ private struct OutputText: NSViewRepresentable {
         if view.backgroundColor != background { view.backgroundColor = background }
         if view.textColor != foreground { view.textColor = foreground }
         if view.string != text { view.string = text }
+        studio.styleCodeView(view)
     }
 }
 

@@ -20,7 +20,7 @@ struct TaskListSplit<Rows: View, Detail: View>: View {
             // Keep the same editor mounted when the list moves above it.
             ZStack(alignment: .topLeading) {
                 ScrollView {
-                    LazyVStack(alignment: .leading, spacing: studio.compact ? 4 : 8) {
+                    LazyVStack(alignment: .leading, spacing: studio.rowGap) {
                         rows()
                     }.padding(studio.inset)
                 }
@@ -49,25 +49,54 @@ struct TaskListRow: View {
 
     var body: some View {
         Button(action: select) {
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(verbatim: title).font(.headline).lineLimit(2)
-                    Text(verbatim: subtitle).foregroundColor(studio.muted).lineLimit(2)
+            HStack(alignment: .firstTextBaseline, spacing: studio.gap) {
+                VStack(alignment: .leading, spacing: studio.rowGap) {
+                    Text(verbatim: title).font(studio.body.weight(.semibold)).lineLimit(2)
+                    Text(verbatim: subtitle).font(studio.secondary).foregroundColor(studio.muted)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
                 Spacer(minLength: 0)
                 if selected {
                     Image(systemName: "checkmark").foregroundColor(studio.colors.accent).accessibilityHidden(true)
                 }
             }
-            .multilineTextAlignment(.leading).padding(.horizontal, 14).padding(.vertical, studio.compact ? 6 : 11)
+            .multilineTextAlignment(.leading).padding(.horizontal, studio.controlInset).padding(.vertical, studio.rowGap)
+            .frame(minHeight: studio.metrics.taskRowHeight)
             .background(selected ? studio.colors.paper : Color.clear)
             .overlay(alignment: .leading) { if selected { studio.colors.selection.frame(width: 5) } }
-            .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+            .clipShape(RoundedRectangle(cornerRadius: studio.radius, style: .continuous))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain).accessibilityLabel(Text(verbatim: title + ", " + subtitle))
         .accessibilityAddTraits(selected ? .isSelected : [])
         .help(Text(verbatim: title + "\n" + subtitle))
+    }
+}
+
+private struct InboxAttentionRow: Identifiable {
+    let ticket: WorkspaceTicket?
+    let item: J
+    let rank: TaskAttentionRank
+    var id: String { ticket?.id ?? item.id }
+
+    static func rows(state: J, index: WorkspaceIndex, attention: TaskAttention) -> [Self] {
+        let cards = index.tickets.filter { $0.lane == .attention }
+        var remaining = Dictionary(cards.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let notices = Set(index.notices.map(\.id))
+        var rows = [Self]()
+        for item in state["attention"].items {
+            let id = item["target"]["task_id"].text
+            if notices.contains(item.id) {
+                rows.append(Self(ticket: nil, item: item, rank: attention.rank(item, ticket: nil)))
+            } else if let ticket = remaining[id], attention.first(for: ticket).id == item.id {
+                remaining[id] = nil
+                rows.append(Self(ticket: ticket, item: item, rank: attention.rank(item, ticket: ticket)))
+            }
+        }
+        for ticket in cards where remaining[ticket.id] != nil {
+            rows.append(Self(ticket: ticket, item: .null, rank: attention.rank(.null, ticket: ticket)))
+        }
+        return rows.sorted { $0.rank < $1.rank }
     }
 }
 
@@ -92,7 +121,7 @@ struct AllProjects: View {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: studio.gap) {
                     chatHolds
-                    attention(revision)
+                    attention(revision, actions: TaskAttention(state: model.state, tickets: index.tickets))
                 }.padding(studio.inset)
             }
         } else {
@@ -101,11 +130,12 @@ struct AllProjects: View {
     }
 
     private func home(_ projects: [J], revision: String, drafts: [String: Int], draftCount: Int) -> some View {
-        ScrollView {
+        let actions = TaskAttention(state: model.state, tickets: index.tickets)
+        return ScrollView {
             LazyVStack(alignment: .leading, spacing: studio.gap) {
                 chatHolds
                 HStack {
-                    VStack(alignment: .leading, spacing: 6) {
+                    VStack(alignment: .leading, spacing: studio.rowGap) {
                         Text(projects.isEmpty ? "Add your first project" : "All projects")
                             .font(studio.title).accessibilityAddTraits(.isHeader)
                         Text(projects.isEmpty ? "Choose a Git folder on this Mac. Review the branch and local changes before adding it." :
@@ -125,35 +155,35 @@ struct AllProjects: View {
                         .disabled(model.addProjectRequest != nil)
                 }
                 if !query.isEmpty && !projects.isEmpty {
-                    searchResults(revision)
+                    searchResults(revision, actions: actions)
                 } else if projects.isEmpty {
-                    HStack(alignment: .top, spacing: 14) {
+                    HStack(alignment: .top, spacing: studio.gap) {
                         step("folder", "Add a project", "Add a Git folder and set up one agent or a team.")
                         step("pencil", "Describe a task", "Explain the change and choose when to start.")
                         step("checkmark.circle", "Review the result", "Review the edits and checks before accepting.")
-                    }.padding(.top, 12)
+                    }.padding(.top, studio.inset)
                 } else {
-                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 295), spacing: 14)], spacing: 14) {
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 295), spacing: studio.gap)], spacing: studio.gap) {
                         ForEach(projects, id: \.id) { project in
                             projectCard(project)
                         }
                     }
                 }
                 if query.isEmpty && (!projects.isEmpty || !index.notices.isEmpty) {
-                    attention(revision)
-                    taskGroup(.running, title: "In progress", revision: revision)
-                    taskGroup(.draft, title: "Drafts", extra: draftCount, revision: revision)
+                    attention(revision, actions: actions)
+                    taskGroup(.running, title: "In progress", revision: revision, actions: actions)
+                    taskGroup(.draft, title: "Drafts", extra: draftCount, revision: revision, actions: actions)
                     LocalDraftLinks(model: model, projects: projects, revision: revision, drafts: drafts)
                 }
-            }.padding(studio.inset + 6)
+            }.padding(studio.inset)
         }.background(studio.colors.canvas)
     }
 
     @ViewBuilder private var chatHolds: some View {
         ForEach(model.state["chat"]["rows"].items.filter { $0["folder_unverified"].flag }, id: \.id) { row in
-            VStack(alignment: .leading, spacing: 6) {
+            VStack(alignment: .leading, spacing: studio.rowGap) {
                 Label("Task starts are waiting for a Chat folder", systemImage: "folder.badge.questionmark")
-                    .font(.headline)
+                    .font(studio.body.weight(.semibold))
                 Text(verbatim: row["title"].text + " · " + row["folder"].text).textSelection(.enabled)
                 Text("AgentPane cannot verify which project owns this folder. Reconnect it or close the chat.")
                 Button("Review chat") {
@@ -163,19 +193,24 @@ struct AllProjects: View {
         }
     }
 
-    @ViewBuilder private func attention(_ revision: String) -> some View {
-        taskGroup(.attention, title: "Needs you", extra: index.notices.count, revision: revision)
-        ForEach(index.notices, id: \.id) { item in
-            ProjectNotice(model: model, item: item, revision: revision)
+    @ViewBuilder private func attention(_ revision: String, actions: TaskAttention) -> some View {
+        let rows = InboxAttentionRow.rows(state: model.state, index: index, attention: actions)
+        groupHeading(.attention, title: "Needs you", count: rows.count)
+        ForEach(rows) { row in
+            if let ticket = row.ticket {
+                taskRow(ticket, revision: revision, reason: actions.reason(for: ticket))
+            } else {
+                ProjectNotice(model: model, item: row.item, revision: revision)
+            }
         }
     }
 
     private func step(_ symbol: String, _ title: String, _ text: String) -> some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: studio.gap) {
             Image(systemName: symbol).foregroundColor(studio.colors.accent).font(.title2)
-                .frame(width: 44, height: 44).background(studio.colors.soft, in: RoundedRectangle(cornerRadius: 12))
-            Text(title).font(.headline)
-            Text(text).foregroundColor(.secondary)
+                .frame(width: 44, height: 44).background(studio.colors.soft, in: RoundedRectangle(cornerRadius: studio.radius))
+            Text(title).font(studio.body.weight(.semibold))
+            Text(text).foregroundColor(studio.muted)
         }.taskPanel()
     }
 
@@ -187,9 +222,9 @@ struct AllProjects: View {
         let revision = model.state["revision"].text
         return VStack(alignment: .leading, spacing: studio.gap) {
             Button { model.filterWorkspace(project.id) } label: {
-                HStack(spacing: 14) {
+                HStack(spacing: studio.gap) {
                     ProjectBadge(project: project).scaleEffect(1.6).padding(6)
-                    VStack(alignment: .leading, spacing: 4) {
+                    VStack(alignment: .leading, spacing: studio.rowGap) {
                         Text(verbatim: project["display_name"].text).font(.title3.bold()).lineLimit(2)
                         Text(verbatim: (path as NSString).abbreviatingWithTildeInPath)
                             .foregroundColor(studio.muted).lineLimit(1).truncationMode(.middle).help(path)
@@ -199,7 +234,7 @@ struct AllProjects: View {
                 }.frame(minHeight: studio.row).contentShape(Rectangle())
             }.buttonStyle(.plain).help("Open board for " + project["display_name"].text)
             Divider()
-            HStack(spacing: 8) {
+            HStack(spacing: studio.gap) {
                 if project["archived"].flag {
                     StudioBadge("Archived")
                 } else if !ready {
@@ -211,12 +246,12 @@ struct AllProjects: View {
                     StudioBadge("Ready", .success)
                 }
                 Spacer(minLength: 0)
-                Text(queue.summary).font(.callout).foregroundColor(studio.muted).multilineTextAlignment(.trailing)
+                Text(queue.summary).font(studio.secondary).foregroundColor(studio.muted).multilineTextAlignment(.trailing)
             }.frame(minHeight: studio.row)
         }.studioCard()
     }
 
-    @ViewBuilder private func searchResults(_ revision: String) -> some View {
+    @ViewBuilder private func searchResults(_ revision: String, actions: TaskAttention) -> some View {
         let projects = model.state["projects"].items.filter {
             $0["display_name"].text.localizedCaseInsensitiveContains(query) ||
                 $0["repository_path"].text.localizedCaseInsensitiveContains(query)
@@ -230,42 +265,61 @@ struct AllProjects: View {
         }
         ForEach(projects, id: \.id) { project in projectCard(project) }
         ForEach(notices, id: \.id) { item in ProjectNotice(model: model, item: item, revision: revision) }
-        taskRows(tasks, revision: revision)
+        taskRows(tasks, revision: revision, actions: actions)
     }
 
-    @ViewBuilder private func taskGroup(_ lane: TicketLane, title: String, extra: Int = 0, revision: String) -> some View {
+    @ViewBuilder private func taskGroup(_ lane: TicketLane, title: String, extra: Int = 0, revision: String,
+                                        actions: TaskAttention) -> some View {
         let rows = index.tickets.filter { $0.lane == lane }
+        groupHeading(lane, title: title, count: rows.count + extra)
+        taskRows(rows, revision: revision, actions: actions)
+    }
+
+    @ViewBuilder private func groupHeading(_ lane: TicketLane, title: String, count: Int) -> some View {
         HStack {
             Image(systemName: lane.symbol).foregroundColor(lane == .attention ? studio.colors.warning : studio.colors.accent)
             Text(title).font(.title3.bold())
-            Text("\(rows.count + extra)").font(.caption.bold()).foregroundColor(.secondary)
-        }.padding(.top, 16)
-        if rows.isEmpty && extra == 0 {
+            Text("\(count)").font(studio.secondary.bold()).foregroundColor(studio.muted)
+        }.padding(.top, studio.gap).accessibilityAddTraits(.isHeader)
+        if count == 0 {
             Text(lane == .attention ? "No tasks in this section. Check Queue for other requests." :
                  lane == .running ? "No tasks in progress on the board." : "No drafts on the board.")
                 .foregroundColor(studio.muted).studioCard()
         }
-        taskRows(rows, revision: revision)
     }
 
-    private func taskRows(_ rows: [WorkspaceTicket], revision: String) -> some View {
+    private func taskRows(_ rows: [WorkspaceTicket], revision: String, actions: TaskAttention) -> some View {
         ForEach(rows) { ticket in
-            Button {
-                model.openBoardTicket(ticket, revision: revision)
-            } label: {
-                HStack(spacing: 14) {
+            taskRow(ticket, revision: revision, reason: actions.reason(for: ticket))
+        }
+    }
+
+    private func taskRow(_ ticket: WorkspaceTicket, revision: String, reason: String?) -> some View {
+        let outcome = ticket.task["active_attempt"]["progression"]
+        let status = outcome.acceptanceLabel ?? ticket.status
+        let warning = outcome.exceptionAccepted || ticket.lane == .attention
+        return Button {
+            model.openBoardTicket(ticket, revision: revision)
+        } label: {
+            VStack(alignment: .leading, spacing: studio.rowGap) {
+                HStack(spacing: studio.gap) {
                     Text(verbatim: ticket.project["display_name"].text).lineLimit(1)
-                        .frame(maxWidth: 140, alignment: .leading).foregroundColor(.secondary)
+                        .frame(maxWidth: 140, alignment: .leading).foregroundColor(studio.muted)
                     Text(verbatim: ticket.task["title"].text).fontWeight(.semibold).lineLimit(2)
                     Spacer()
-                    let outcome = ticket.task["active_attempt"]["progression"]
-                    Label(outcome.acceptanceLabel ?? ticket.status, systemImage: outcome.exceptionAccepted ? "exclamationmark.triangle" : ticket.statusSymbol)
-                        .font(.callout.weight(.medium)).foregroundColor(outcome.exceptionAccepted ? studio.colors.warning : ticket.statusColor)
+                    Label(status, systemImage: outcome.exceptionAccepted ? "exclamationmark.triangle" : ticket.statusSymbol)
+                        .font(studio.secondary.weight(.semibold)).foregroundColor(warning ? studio.colors.warning : studio.colors.text)
                         .frame(maxWidth: 190, alignment: .trailing)
-                    Image(systemName: "chevron.right").foregroundColor(.secondary)
-                }.taskPanel().contentShape(Rectangle())
-            }.buttonStyle(.plain).help(ticket.id)
-        }
+                    Image(systemName: "chevron.right").foregroundColor(studio.muted).accessibilityHidden(true)
+                }
+                Text(verbatim: ticket.workflow + " · " + ticket.task.prioritySummary)
+                    .font(studio.secondary).foregroundColor(studio.muted)
+                if let reason, !reason.isEmpty, !status.contains(reason) {
+                    Text(verbatim: reason).font(studio.secondary).fixedSize(horizontal: false, vertical: true)
+                }
+            }.multilineTextAlignment(.leading).taskPanel().contentShape(Rectangle())
+                .accessibilityElement(children: .combine)
+        }.buttonStyle(.plain).help(ticket.id).accessibilityHint("Open task details")
     }
 }
 
@@ -328,13 +382,13 @@ struct ProjectNotice: View {
                 ($0.projectSetup || (setup != nil && !$0.taskID.isEmpty)) ? $0 : nil
         }
         let action = projectSetup ? "Project setup" : item["action"]["label"].text
-        let detail = VStack(alignment: .leading, spacing: 6) {
+        let detail = VStack(alignment: .leading, spacing: studio.rowGap) {
             if let run {
-                Text(verbatim: run.title).font(.headline)
+                Text(verbatim: run.title).font(studio.body.weight(.semibold))
                 Text(verbatim: run.status)
             } else if projectSetup {
                 let project = model.state["projects"].items.first { $0["id"] == target["project_id"] }
-                Text(verbatim: project?["display_name"].text ?? "").font(.headline)
+                Text(verbatim: project?["display_name"].text ?? "").font(studio.body.weight(.semibold))
                 if !sessions.isEmpty {
                     Text("Agent checks are running. Review progress in Project setup.")
                 } else if setup != nil {
@@ -343,8 +397,8 @@ struct ProjectNotice: View {
                     Text("Finish setting up your team to use TRIP.")
                 }
             } else {
-                if !focused { Text(verbatim: item["title"].text).font(.headline) }
-                Text(verbatim: item["reason"].text).font(.callout).textSelection(.enabled)
+                if !focused { Text(verbatim: item["title"].text).font(studio.body.weight(.semibold)) }
+                Text(verbatim: item["reason"].text).font(studio.body).textSelection(.enabled)
             }
             ForEach(sessions, id: \.id) { session in
                 if !session["native_prompt"].isNull && !session["native_prompt"]["dismissed"].flag {
@@ -378,17 +432,17 @@ struct ProjectNotice: View {
             if !item["details"].text.isEmpty || (projectSetup && setup != nil && !item["reason"].text.isEmpty) {
                 StudioDisclosure("Details") {
                     if projectSetup && setup != nil { Text(verbatim: item["reason"].text).textSelection(.enabled) }
-                    Text(verbatim: item["details"].text).font(.caption.monospaced()).textSelection(.enabled)
+                    Text(verbatim: item["details"].text).font(studio.code).textSelection(.enabled)
                 }
             }
         }
         if focused {
             detail
-            Text(verbatim: item.id).font(.caption.monospaced()).foregroundColor(studio.muted).textSelection(.enabled)
+            Text(verbatim: item.id).font(studio.code).foregroundColor(studio.muted).textSelection(.enabled)
         } else {
             detail.studioCard()
-                .overlay(RoundedRectangle(cornerRadius: 15).stroke(studio.colors.warning.opacity(0.6)))
-                .padding(.bottom, 6)
+                .overlay(RoundedRectangle(cornerRadius: studio.radius).stroke(studio.colors.warning.opacity(0.6)))
+                .padding(.bottom, studio.rowGap)
         }
     }
 }
@@ -402,7 +456,7 @@ struct HeldTasks: View {
     var body: some View {
         ForEach(item["held_tasks"].items, id: \.heldTaskID) { held in
             let task = model.state.row("tasks", held.heldTaskID)
-            Button(task.isNull ? held.heldTaskID : task["title"].text) {
+            Button(task.isNull ? held.heldTaskID : task["title"].text + " · " + task.prioritySummary) {
                 var target = held
                 target["kind"] = "task"
                 guard model.state.row("attention", item.id) == item, model.state.resolves(target) else {

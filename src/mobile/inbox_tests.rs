@@ -174,6 +174,62 @@ fn scoped_waits_require_history_and_recheck_the_episode() -> Result<()> {
 }
 
 #[test]
+fn task_pages_rank_waits_by_priority_and_keep_clear_tasks_chronological() -> Result<()> {
+    let (root, app, ..) = server_test_application();
+    let mut scope = crate::mobile::tests::scope();
+    scope.config.features.push(Feature::History);
+    app.store.lock()?.execute_batch(
+        "UPDATE tasks SET lifecycle='done' WHERE id='task';
+         WITH RECURSIVE n(i) AS (VALUES(29) UNION ALL SELECT i-1 FROM n WHERE i>1)
+         INSERT INTO tasks(id,project_id,title,lifecycle,attention,created_at,updated_at)
+         SELECT printf('tie%02d',i),'project','Tie','in_progress','paused',
+                '2024-01-01T00:00:00Z','2024-01-01T00:00:00Z' FROM n;",
+    )?;
+    app.store.lock()?.execute(
+        "WITH extra(id,lifecycle,attention,priority,updated) AS (VALUES
+            ('old-high','in_progress','paused',7,'2023-01-01T00:00:00Z'),
+            ('z-new','in_progress','paused',0,'2025-01-01T00:00:00Z'),
+            ('low','in_progress','paused',?1,'2026-01-01T00:00:00Z'),
+            ('blocked','in_progress','needs_input',?2,'2026-01-01T00:00:00Z'),
+            ('done-high','done','none',1,'2025-01-01T00:00:00Z'))
+         INSERT INTO tasks(id,project_id,title,lifecycle,attention,priority,created_at,updated_at)
+         SELECT id,'project',id,lifecycle,attention,priority,updated,updated FROM extra",
+        params![i64::MIN, i64::MAX],
+    )?;
+    let first = read(
+        &app,
+        &scope,
+        json!({"kind":"tasks","offset":0,"boundary":""}),
+    )?;
+    assert_eq!(first["total"], 35);
+    let rows = first["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 30);
+    assert_eq!(rows[0]["task"], "old-high");
+    assert!(rows[0].get("priority").is_none());
+    assert_eq!(rows[1]["task"], "z-new");
+    for i in 1usize..=28 {
+        assert_eq!(rows[i + 1]["task"], format!("tie{i:02}"));
+    }
+    let next = || json!({"kind":"tasks","offset":30,"boundary":first["boundary"]});
+    let second = read(&app, &scope, next())?;
+    assert_eq!(second["rows"][0]["task"], "tie29");
+    assert_eq!(second["rows"][1]["task"], "low");
+    assert_eq!(second["rows"][2]["task"], "blocked");
+    assert_eq!(second["rows"][3]["task"], "task");
+    assert_eq!(second["rows"][4]["task"], "done-high");
+
+    app.store
+        .lock()?
+        .execute("UPDATE tasks SET priority=?1 WHERE id='low'", [i64::MAX])?;
+    assert_eq!(
+        failure(read(&app, &scope, next()).unwrap_err()),
+        Failure::Replaced
+    );
+    std::fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
 fn prior_attempt_changes_break_the_page_boundary_and_history_masks_detail() -> Result<()> {
     let (root, app, ..) = server_test_application();
     let mut scope = crate::mobile::tests::scope();

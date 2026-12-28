@@ -108,18 +108,19 @@ struct DesktopHelp: View {
         }
         .buttonStyle(.plain).desktopIcon("Help with " + title, help: explanation)
         .popover(isPresented: $showing) {
-            VStack(alignment: .leading, spacing: 10) {
+            VStack(alignment: .leading, spacing: studio.gap) {
                 Text(verbatim: title).font(.headline).accessibilityAddTraits(.isHeader)
                 Text(verbatim: explanation).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
                 if explainTrip { ScrollView { TripExplanation() }.frame(maxHeight: 270) }
                 Button("Close") { showing = false }.keyboardShortcut(.cancelAction)
-            }.foregroundColor(studio.colors.text).padding().frame(width: explainTrip ? 480 : 320).desktopDialog()
+            }.foregroundColor(studio.colors.text).padding(studio.inset).frame(width: explainTrip ? 480 : 320).desktopDialog()
         }
     }
 }
 
 @MainActor
 struct DesktopFormNotice: View {
+    @Environment(\.studio) private var studio
     @ObservedObject var model: DesktopModel
     let form: DesktopForm
 
@@ -135,7 +136,7 @@ struct DesktopFormNotice: View {
             case .stale: Text("This draft belongs to an older selection. Review and copy the text before starting again.")
             case .uncertain: Text("Check the saved request and the workspace. Sending a new request could repeat the change.")
             }
-        }.font(.callout).fixedSize(horizontal: false, vertical: true)
+        }.font(studio.secondary).fixedSize(horizontal: false, vertical: true)
     }
 }
 
@@ -300,7 +301,7 @@ private struct StudioWorkspace: View {
         .sheet(isPresented: $recoverySheet, onDismiss: finishDismissal) {
             VStack {
                 WorkspaceRecovery(model: workspace, desktop: model, send: dismissAndSend)
-                Button("Close") { recoverySheet = false }.keyboardShortcut(.cancelAction).padding()
+                Button("Close") { recoverySheet = false }.keyboardShortcut(.cancelAction).padding(studio.inset)
             }
             .frame(minWidth: 500, idealWidth: 620, maxWidth: 900, minHeight: 320, idealHeight: 450, maxHeight: 850)
             .desktopDialog()
@@ -363,7 +364,7 @@ private struct StudioWorkspace: View {
                         .disabled(model.busy || !model.terminalOwner.isEmpty || model.confirmation != nil ||
                                   workspace.busy || workspace.folderReview != nil || workspace.pendingDeletionReview != nil)
                 }
-            }.padding(10).background(studio.colors.warningFill)
+            }.padding(studio.gap).background(studio.colors.warningFill)
         }
     }
 
@@ -371,7 +372,7 @@ private struct StudioWorkspace: View {
         if offline {
             HStack {
                 WorkspaceHeader(model: workspace, send: send)
-                workspaceLinks.padding(.trailing, 16)
+                workspaceLinks.padding(.trailing, studio.inset)
             }.disabled(model.busy)
             Divider()
         }
@@ -380,7 +381,7 @@ private struct StudioWorkspace: View {
                 Text("Notifications are off in macOS. Allow AgentPane alerts, then check Settings.")
                 Spacer()
                 Button("Notification settings") { send(.notificationSettings) }
-            }.padding(10)
+            }.padding(studio.gap)
             Divider()
         }
         if let status = workspace.status, status.needsUpdate && status.observed == .running {
@@ -391,7 +392,7 @@ private struct StudioWorkspace: View {
                 Text("Work is on hold after a restore. Review the required checks before restarting.")
                 Spacer()
                 Button("Recovery steps") { openDestination(.diagnostics) }
-            }.padding(10).background(studio.colors.warningFill)
+            }.padding(studio.gap).background(studio.colors.warningFill)
         }
         if model.readOnly && model.hasOpenWork {
             HStack {
@@ -406,7 +407,7 @@ private struct StudioWorkspace: View {
                     }
                 }
                 Button("Discard unsaved work…") { model.reviewDiscard() }
-            }.padding(10)
+            }.padding(studio.gap)
             Divider()
         }
         if model.reconnecting {
@@ -429,7 +430,7 @@ private struct StudioWorkspace: View {
             if model.busy {
                 notice("Request in progress · " + pending.title)
                 if let stop = model.activeDeliveryStop, !offline {
-                    DeliveryStopControls(model: model, stop: stop).padding(.horizontal, 12)
+                    DeliveryStopControls(model: model, stop: stop).padding(.horizontal, studio.inset)
                 }
             } else {
                 recovery(pending)
@@ -452,7 +453,7 @@ private struct StudioWorkspace: View {
                 Spacer()
                 Button("Check recovery…") { send(.folders(.recovery)) }
                     .disabled(workspace.busy || model.workspaceSwitchBlock != nil || workspace.status == nil)
-            }.padding(10).background(studio.colors.warningFill)
+            }.padding(studio.gap).background(studio.colors.warningFill)
         }
     }
 
@@ -513,14 +514,14 @@ private struct StudioWorkspace: View {
 
     private var navigation: some View {
         VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 8) {
+            HStack(spacing: studio.gap) {
                 if let image = appIcon.image {
                     Image(nsImage: image).resizable().frame(width: 28, height: 28)
                 }
                 Text("AgentPane").font(.title3.bold()).foregroundColor(studio.colors.heading)
                 Spacer(minLength: 0)
                 DesktopHelp("Keyboard shortcuts", "Press ⌘N for a new task, ⌘F to search the board and ⌘R to refresh. ⌘W closes the window and keeps work running. ⌘1 reopens it. Quit stops the app and service.", explainTrip: true)
-            }.padding(.horizontal, 14).frame(height: 64)
+            }.padding(.horizontal, studio.gap).frame(minHeight: studio.metrics.navigationHeight)
             ScrollView {
                 VStack(alignment: .leading, spacing: 2) {
                     projectFilter(nil)
@@ -538,23 +539,23 @@ private struct StudioWorkspace: View {
                     Button(action: showSettings) {
                         navLabel("Settings", "slider.horizontal.3", selected: visiblePage == .overview)
                     }.buttonStyle(.plain)
-                }.padding(.horizontal, 10).padding(.bottom, 12)
+                }.padding(.horizontal, studio.gap).padding(.bottom, studio.inset)
             }
-            HStack(spacing: 8) {
+            HStack(spacing: studio.gap) {
                 if model.busy || (model.showingRefresh && !offline) {
                     ProgressView().controlSize(.small).accessibilityLabel(model.busy ? "Working" : "Refreshing")
                 } else {
                     Circle().fill(statusColor).frame(width: 8, height: 8).accessibilityHidden(true)
                 }
                 Button { openDestination(.overview) } label: {
-                    Text(verbatim: workspace.serviceLabel).font(.callout.weight(.medium))
+                    Text(verbatim: workspace.serviceLabel).font(studio.secondary.weight(.medium))
                         .fixedSize(horizontal: false, vertical: true).frame(minHeight: studio.row)
                 }.buttonStyle(.plain).help("Service status and recovery")
                 Spacer(minLength: 0)
                 Button { send(.refresh) } label: {
                     Image(systemName: "arrow.clockwise").frame(width: studio.row, height: studio.row)
                 }.buttonStyle(.plain).desktopIcon("Refresh", help: "Refresh (⌘R)").disabled(workspace.busy)
-            }.padding(.horizontal, 16).padding(.vertical, 8)
+            }.padding(.horizontal, studio.inset).padding(.vertical, studio.rowGap)
         }
         .foregroundColor(studio.colors.navText).background(studio.colors.nav)
         .disabled(model.busy)
@@ -562,12 +563,12 @@ private struct StudioWorkspace: View {
 
     @ViewBuilder private var projectSelector: some View {
         Button { showProjects.toggle() } label: {
-            HStack(spacing: 10) {
+            HStack(spacing: studio.gap) {
                 Image(systemName: "folder").frame(width: 18)
                 Text("Projects")
                 Spacer()
                 Image(systemName: showProjects ? "chevron.down" : "chevron.right").font(.caption)
-            }.padding(.horizontal, 10).frame(minHeight: studio.row).contentShape(Rectangle())
+            }.padding(.horizontal, studio.gap).frame(minHeight: studio.row).contentShape(Rectangle())
         }.buttonStyle(.plain).accessibilityValue(showProjects ? "Expanded" : "Collapsed")
         if showProjects {
             ForEach(model.state["projects"].items, id: \.id) { project in
@@ -596,7 +597,7 @@ private struct StudioWorkspace: View {
     }
 
     private func navLabel(_ title: String, _ icon: String, selected: Bool = false, count: Int = 0) -> some View {
-        HStack(spacing: 10) {
+        HStack(spacing: studio.gap) {
             Image(systemName: icon).frame(width: 18)
             Text(verbatim: title).lineLimit(2).truncationMode(.middle)
             Spacer(minLength: 0)
@@ -606,9 +607,9 @@ private struct StudioWorkspace: View {
             }
         }
         .foregroundColor(selected || studio.increased ? studio.colors.heading : studio.colors.navText)
-        .font(selected ? .body.weight(.semibold) : .body)
-        .padding(.horizontal, 10).frame(minHeight: studio.row)
-        .background(selected ? studio.colors.active : .clear, in: RoundedRectangle(cornerRadius: 9))
+        .font(studio.body.weight(selected ? .semibold : .regular))
+        .padding(.horizontal, studio.gap).frame(minHeight: studio.row)
+        .background(selected ? studio.colors.active : .clear, in: RoundedRectangle(cornerRadius: studio.radius))
         .contentShape(Rectangle()).accessibilityAddTraits(selected ? .isSelected : [])
     }
 
@@ -622,7 +623,7 @@ private struct StudioWorkspace: View {
 
     private func section(_ title: String) -> some View {
         Text(title.uppercased()).font(.caption.bold()).tracking(1.3).foregroundColor(studio.colors.navText)
-            .padding(.leading, 10).padding(.top, 17).padding(.bottom, 4)
+            .padding(.leading, studio.gap).padding(.top, studio.inset).padding(.bottom, studio.rowGap)
     }
 
     private var workspaceLinks: some View {
@@ -743,8 +744,8 @@ private struct StudioWorkspace: View {
         let inTask = model.page == .inbox || model.watchingTask
         let chooseProject = ![.ledger, .presets, .board, .providers, .projects].contains(model.page) &&
             !inTask && !model.composingTask && model.addProjectRequest == nil
-        return VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 12) {
+        return VStack(alignment: .leading, spacing: studio.gap) {
+            HStack(spacing: studio.gap) {
                 TaskSections(model: model)
                     .disabled(workspace.busy || workspace.folderReview != nil || workspace.pendingDeletionReview != nil)
                 Divider().frame(height: 18)
@@ -802,10 +803,10 @@ private struct StudioWorkspace: View {
                 } else if model.page == .board && !project.isNull && !model.canCreateHere && !project["archived"].flag {
                     Button("Finish setup") { model.openProjectSetup() }.desktopAction(.secondary)
                 }
-            }.frame(minHeight: 32).disabled(model.editingIdeaID != nil)
+            }.frame(minHeight: studio.row).disabled(model.editingIdeaID != nil)
             if chooseProject { scopePickers }
         }.lineLimit(1).truncationMode(.middle)
-            .padding(.horizontal, 20).padding(.vertical, 10)
+            .padding(.horizontal, studio.inset).padding(.vertical, studio.rowGap)
             .background(studio.colors.canvas)
     }
 
@@ -887,14 +888,13 @@ private struct StudioWorkspace: View {
 
     private func notice(_ message: String, dismiss: Bool = false) -> some View {
         VStack(spacing: 0) {
-            HStack {
+            HStack(alignment: .top, spacing: studio.gap) {
                 Image(systemName: "info.circle").foregroundColor(studio.colors.warning)
-                ScrollView {
-                    Text(verbatim: message).font(.callout).textSelection(.enabled)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }.frame(height: message.count > 100 || message.contains("\n") ? 48 : 20)
+                Text(verbatim: message).font(studio.secondary).textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 if dismiss { Button("Dismiss") { model.showError("") }.desktopAction(.navigation) }
-            }.padding(10).background(studio.colors.warningFill)
+            }.padding(studio.gap).background(studio.colors.warningFill)
             Divider()
         }
     }
@@ -980,7 +980,7 @@ private struct StudioWorkspace: View {
                 }
             }.controlSize(.small)
         }
-        .font(.callout).padding(12).frame(maxWidth: .infinity, alignment: .leading)
+        .font(studio.secondary).padding(studio.inset).frame(maxWidth: .infinity, alignment: .leading)
         .background(studio.colors.warningFill)
     }
 
@@ -993,18 +993,18 @@ private struct StudioWorkspace: View {
     }
 
     private func confirmation(_ review: DesktopConfirmation) -> some View {
-        VStack(alignment: .leading, spacing: 16) {
-            Text(verbatim: review.presentation?.heading ?? review.title).font(.title2.bold())
+        VStack(alignment: .leading, spacing: studio.gap) {
+            Text(verbatim: review.presentation?.heading ?? review.title).font(studio.title)
                 .fixedSize(horizontal: false, vertical: true)
             if let usage = review.presentation?.usage {
                 StudioBadge(usage, .pending)
             }
             if review.authorizesTaskAccess {
                 Label("Review the folder, agents and checks below. Only allow commands you trust.", systemImage: "lock.open")
-                    .font(.callout).fixedSize(horizontal: false, vertical: true)
+                    .font(studio.secondary).fixedSize(horizontal: false, vertical: true)
             }
             ScrollView {
-                VStack(alignment: .leading, spacing: 12) {
+                VStack(alignment: .leading, spacing: studio.gap) {
                     if review.presentation?.explainTrip == true {
                         TripExplanation()
                     }
@@ -1014,11 +1014,11 @@ private struct StudioWorkspace: View {
                         ForEach(hint.points.indices, id: \.self) { index in
                             let point = hint.points[index]
                             Divider()
-                            HStack(alignment: .top, spacing: 12) {
+                            HStack(alignment: .top, spacing: studio.gap) {
                                 Image(systemName: point.symbol).foregroundColor(studio.colors.accent)
                                     .frame(width: studio.row, height: studio.row)
-                                    .background(studio.colors.soft, in: RoundedRectangle(cornerRadius: 10))
-                                VStack(alignment: .leading, spacing: 4) {
+                                    .background(studio.colors.soft, in: RoundedRectangle(cornerRadius: studio.radius))
+                                VStack(alignment: .leading, spacing: studio.rowGap) {
                                     Text(verbatim: point.title).font(.headline)
                                     Text(verbatim: point.detail).foregroundColor(studio.muted)
                                 }.fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
@@ -1032,7 +1032,7 @@ private struct StudioWorkspace: View {
                     }
                     if !review.technicalDetail.isEmpty {
                         StudioDisclosure("Technical details") {
-                            Text(verbatim: review.technicalDetail).font(.caption).textSelection(.enabled)
+                            Text(verbatim: review.technicalDetail).font(studio.secondary).textSelection(.enabled)
                             CopyReviewText(title: "Copy technical details", text: review.technicalDetail)
                         }
                     }
@@ -1055,6 +1055,6 @@ private struct StudioWorkspace: View {
                 }.desktopAction(review.isDestructive ? .destructive : .primary)
             }
         }
-        .padding(22).frame(width: review.authorizesTaskAccess ? 640 : 570)
+        .padding(studio.inset).frame(width: review.authorizesTaskAccess ? 640 : 570)
     }
 }
