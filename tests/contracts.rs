@@ -325,6 +325,14 @@ fn m4a_recreate_verified_boundary(paths: &InstancePaths, journal: &mut serde_jso
 fn m4a_assert_recovered_restore(paths: &InstancePaths, journal: &serde_json::Value) {
     assert_eq!(m4a_read_journal(paths)["phase"], "completed");
     assert_eq!(database::check(paths).unwrap()["integrity"], "ok");
+    let store = Store::open_current_readonly(&paths.database).unwrap();
+    let receipt = |id: &str| {
+        store
+            .operation_receipt(id, "human_control", "journal", id)
+            .unwrap()
+    };
+    assert_eq!(receipt("before"), Some(serde_json::json!({"id":"before"})));
+    assert_eq!(receipt("after"), None);
     let staged = PathBuf::from(journal["staged_database"].as_str().unwrap());
     for suffix in ["-wal", "-shm"] {
         let sidecar = PathBuf::from(format!("{}{suffix}", staged.display()));
@@ -343,6 +351,10 @@ fn m4a_assert_recovered_restore(paths: &InstancePaths, journal: &serde_json::Val
         live_metadata.ino(),
         journal["staged_binding"]["inode"].as_u64().unwrap()
     );
+    m4a_assert_quarantine(journal);
+}
+
+fn m4a_assert_quarantine(journal: &serde_json::Value) {
     let quarantine = PathBuf::from(journal["quarantine"].as_str().unwrap());
     for binding in journal["live_family_before"].as_array().unwrap() {
         let source = PathBuf::from(binding["path"].as_str().unwrap());
@@ -2134,10 +2146,44 @@ fn m4a_repeated_restore_supersedes_snapshot_holds_and_remains_releasable() {
 }
 
 #[test]
+fn m4a_restore_rolls_back_extensions_when_hold_insert_aborts() -> anyhow::Result<()> {
+    let paths = m4a_paths("hold-abort");
+    drop(Store::open(&paths.database)?);
+    Connection::open(&paths.database)?.execute_batch(
+        "CREATE TRIGGER abort_hold BEFORE INSERT ON recovery_records
+         WHEN NEW.id='database-restore-hold'
+         BEGIN SELECT RAISE(ABORT,'injected hold failure'); END;",
+    )?;
+    let backups = paths.root.with_extension("backups");
+    let backup = m4a_backup_path(&database::backup(&paths, Some(&backups))?);
+    let error = database::restore(&paths, &backup).unwrap_err();
+    assert_eq!(error.to_string(), "injected hold failure");
+    let journal = m4a_read_journal(&paths);
+    assert_eq!(journal["phase"], "hold_pending");
+    m4a_assert_file_binding(&paths.database, &journal["staged_binding"]);
+    m4a_assert_quarantine(&journal);
+    for item in &journal["moves"].as_array().unwrap()[1..] {
+        assert!(!PathBuf::from(item["source"].as_str().unwrap()).try_exists()?);
+    }
+    let lock = database::InstanceLock::acquire(&paths)?;
+    m4a_assert_recovery_refusal_preserves_files(&paths, &journal, "injected hold failure");
+    drop(lock);
+    std::fs::remove_dir_all(paths.root)?;
+    std::fs::remove_dir_all(backups)?;
+    Ok(())
+}
+
+#[test]
 fn m4a_restore_journal_boundaries_recover_or_refuse_exactly() {
     let source = m4a_paths("journal-source");
     Store::open(&source.database).unwrap();
+    let db = Connection::open(&source.database).unwrap();
+    let insert = "INSERT INTO operation_receipts(operation_id,actor_key,operation_kind,request_hash,result_json,created_at)
+                  VALUES(?1,'human_control','journal',?1,json_object('id',?1),'now')";
+    assert_eq!(db.execute(insert, ["before"]).unwrap(), 1);
     let backup = m4a_backup_path(&database::backup(&source, None).unwrap());
+    assert_eq!(db.execute(insert, ["after"]).unwrap(), 1);
+    drop(db);
     let verified_target = m4a_paths("journal-verified");
     Store::open(&verified_target.database).unwrap();
     database::restore(&verified_target, &backup).unwrap();

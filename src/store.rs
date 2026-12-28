@@ -4281,6 +4281,13 @@ impl Store {
     }
 
     pub(crate) fn open_current_writable(path: &Path) -> Result<Self> {
+        Self::open_current_writable_with(path, |_| Ok(()))
+    }
+
+    pub(crate) fn open_current_writable_with(
+        path: &Path,
+        before_commit: impl FnOnce(&Transaction<'_>) -> Result<()>,
+    ) -> Result<Self> {
         // Closing the last writable connection can checkpoint and remove a WAL.
         // Refuse an incompatible database before any writable connection opens.
         drop(Self::open_current_readonly(path)?);
@@ -4295,8 +4302,9 @@ impl Store {
         let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         require_current_schema(&tx)?;
         install_current_extensions(&tx)?;
+        Self::install_cleanup_guard(&tx)?;
+        before_commit(&tx)?;
         tx.commit()?;
-        Self::install_cleanup_guard(&connection)?;
         Ok(Self::from_connection(connection))
     }
 

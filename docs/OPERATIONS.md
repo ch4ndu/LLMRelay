@@ -1284,6 +1284,10 @@ agentpane database --data-dir <ABSOLUTE_INSTANCE_PATH> settle-provider-validatio
 agentpane database --data-dir <ABSOLUTE_INSTANCE_PATH> release-hold
 ```
 
+`inspect` reports `sqlite_version` and `sqlite_source_id` for the SQLite
+library linked into the command you ran. `schema_version` identifies the
+AgentPane database format.
+
 Inspection, integrity checks and sanitized export never create a database.
 Stop the service and wait for drain to finish before manual backup,
 restore, restored provider-validation settlement or hold release. These
@@ -1378,6 +1382,13 @@ unfinished operation. Explicitly repeat `database restore` with the same backup;
 the command continues only if the backup, staging file and original live file
 bindings still match the journal. Changed evidence is a refusal, not permission
 to overwrite it. Later replacement phases are reconciled from the journal.
+
+AgentPane installs the current schema extensions and records the restore hold
+in one transaction. After a clean rollback, recovery can retry if the installed
+database still matches the verified file and has no sidecars. An abrupt stop
+can leave sidecars even during the initial read. If AgentPane cannot confirm
+the original file state or a committed hold for this restore, it stops.
+Keep the files and the backup for recovery.
 
 A restored instance is held for reconciliation. Old credentials, reusable
 permission rules and automatic resume authority are invalidated. AgentPane

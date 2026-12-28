@@ -678,8 +678,30 @@ fn initialize_schema_refuses_foreign_and_unversioned_databases() -> Result<()> {
     Ok(())
 }
 
+fn writable_guards(db: &Connection) -> Result<String> {
+    require_current_schema(db)?;
+    let mode: String = db.query_row("PRAGMA journal_mode", [], |row| row.get(0))?;
+    assert_eq!(mode, "wal");
+    let pragma = |sql| db.query_row(sql, [], |row| row.get::<_, u64>(0));
+    assert_eq!(pragma("PRAGMA foreign_keys")?, 1);
+    assert_eq!(pragma("PRAGMA synchronous")?, 2);
+    assert_eq!(
+        std::time::Duration::from_millis(pragma("PRAGMA busy_timeout")?),
+        STATE_DATABASE_BUSY_TIMEOUT
+    );
+    let (views, triggers, sql): (i64, i64, String) = db.query_row(
+        "SELECT count(*) FILTER (WHERE type='view'), count(*) FILTER (WHERE type='trigger'),
+                group_concat(sql ORDER BY name)
+         FROM sqlite_temp_schema WHERE name GLOB 'retiring_*'",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )?;
+    assert_eq!((views, triggers), (2, 7));
+    Ok(sql)
+}
+
 #[test]
-fn restorepoint_new_current_service_reopens_only_under_its_own_lock() {
+fn restorepoint_new_current_service_reopens_only_under_its_own_lock() -> Result<()> {
     let paths = restorepoint_paths();
     assert!(Store::open_current_readonly(&paths.database).is_err());
     assert!(Store::open_current_writable(&paths.database).is_err());
@@ -691,9 +713,35 @@ fn restorepoint_new_current_service_reopens_only_under_its_own_lock() {
     assert!(!paths.database.exists());
     assert_eq!(std::fs::read(&wal).unwrap(), b"orphaned pages");
     std::fs::remove_file(wal).unwrap();
-    for _ in 0..2 {
-        let store = database::open_service_locked(&paths, &lock).unwrap();
-        require_current_schema(&store.lock().unwrap()).unwrap();
+    let guards = {
+        let store = database::open_service_locked(&paths, &lock)?;
+        let guards = writable_guards(&*store.lock()?)?;
+        assert_eq!(writable_guards(&store.admission_connection()?)?, guards);
+        assert!(!restorepoint_root(&paths).exists());
+        guards
+    };
+    {
+        let store = database::open_service_locked(&paths, &lock)?;
+        let mut admission = store.admission_connection()?;
+        assert_eq!(writable_guards(&*store.lock()?)?, guards);
+        assert_eq!(writable_guards(&admission)?, guards);
+        let checkpoint_busy = |db: &Connection| -> rusqlite::Result<i64> {
+            db.query_row("PRAGMA main.wal_checkpoint(FULL)", [], |row| row.get(0))
+        };
+        let checkpointer = store.admission_connection()?;
+        checkpointer.busy_timeout(std::time::Duration::ZERO)?;
+        let before = read_state_revision(&checkpointer)?;
+        let tx = admission.transaction()?;
+        tx.execute("UPDATE state_revision SET revision=revision+1", [])?;
+        let checkpointer = std::thread::spawn(move || {
+            assert_eq!(checkpoint_busy(&checkpointer).unwrap(), 1);
+            checkpointer
+        })
+        .join()
+        .unwrap();
+        tx.commit()?;
+        assert_eq!(checkpoint_busy(&checkpointer)?, 0);
+        assert_eq!(read_state_revision(&checkpointer)?, before + 1);
         assert!(!restorepoint_root(&paths).exists());
     }
     assert!(database::InstanceLock::acquire(&paths).is_err());
@@ -707,6 +755,7 @@ fn restorepoint_new_current_service_reopens_only_under_its_own_lock() {
     drop(lock);
     std::fs::remove_dir_all(paths.root).unwrap();
     std::fs::remove_dir_all(other.root).unwrap();
+    Ok(())
 }
 
 #[test]
@@ -1831,6 +1880,7 @@ fn memory_restore_preserves_disabled_withdrawal_and_replay_under_hold() -> Resul
     change_memory(&store, &off)?;
     let clear = command(1, serde_json::json!({"action":"clear"}))?;
     let saved = change_memory(&store, &clear)?;
+    let guards = writable_guards(&*store.lock()?)?;
     drop(store);
     let backup = database::backup(&source, None)?;
     let snapshot = std::path::PathBuf::from(backup["backup"].as_str().context("backup path")?);
@@ -1840,6 +1890,7 @@ fn memory_restore_preserves_disabled_withdrawal_and_replay_under_hold() -> Resul
     assert!(restored.restore_hold()?.is_some());
     {
         let db = restored.lock()?;
+        assert_eq!(writable_guards(&db)?, guards);
         assert!(!memory_enabled(&db, "p")?);
         assert!(lesson_withdrawn(&db, "p", &entry)?);
         let expired: i64 = db.query_row(
@@ -1849,6 +1900,7 @@ fn memory_restore_preserves_disabled_withdrawal_and_replay_under_hold() -> Resul
         )?;
         assert_eq!(expired, 2);
     }
+    assert_eq!(writable_guards(&restored.admission_connection()?)?, guards);
     assert_eq!(change_memory(&restored, &clear)?, saved);
     let on = command(
         2,

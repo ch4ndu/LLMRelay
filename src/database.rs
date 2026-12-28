@@ -11,7 +11,7 @@ use chrono::{DateTime, Utc};
 use fs2::FileExt;
 use rusqlite::{
     backup::{Backup, StepResult},
-    Connection, OpenFlags, OptionalExtension, TransactionBehavior,
+    Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -292,6 +292,10 @@ pub fn inspect(paths: &InstancePaths) -> Result<serde_json::Value> {
     validate_live_database_family(paths)?;
     let store = Store::open_current_readonly(&paths.database)?;
     let connection = store.lock()?;
+    let (sqlite_version, sqlite_source_id): (String, String) =
+        connection.query_row("SELECT sqlite_version(), sqlite_source_id()", [], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })?;
     let page_count: i64 = connection.query_row("PRAGMA page_count", [], |row| row.get(0))?;
     let page_size: i64 = connection.query_row("PRAGMA page_size", [], |row| row.get(0))?;
     let journal_mode: String = connection.query_row("PRAGMA journal_mode", [], |row| row.get(0))?;
@@ -299,6 +303,8 @@ pub fn inspect(paths: &InstancePaths) -> Result<serde_json::Value> {
         "database":paths.database,
         "schema_version":CURRENT_SCHEMA_VERSION,
         "application_version":crate::VERSION,
+        "sqlite_version":sqlite_version,
+        "sqlite_source_id":sqlite_source_id,
         "page_count":page_count,
         "page_size":page_size,
         "bytes":page_count.saturating_mul(page_size),
@@ -1184,12 +1190,21 @@ fn establish_restore_hold(paths: &InstancePaths, journal: &RestoreJournal) -> Re
         recorded_live_binding(journal, &paths.database).map(|b| (b.device, b.inode)),
         (journal.staged_binding.device, journal.staged_binding.inode),
     )?;
-    let store = Store::open_current_writable(&paths.database)?;
-    let mut connection = store.lock()?;
-    let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    require_current_schema(&tx)?;
+    // Until the hold commits, recovery requires the exact installed backup bytes.
+    Store::open_current_writable_with(&paths.database, |tx| {
+        record_restore_hold(tx, paths, journal)
+    })?;
+    Ok(())
+}
+
+fn record_restore_hold(
+    tx: &Transaction<'_>,
+    paths: &InstancePaths,
+    journal: &RestoreJournal,
+) -> Result<()> {
+    require_current_schema(tx)?;
     // An older snapshot must never reinstate unattended task access.
-    if matching_restore_hold_state_in(&tx, journal)?.is_none() {
+    if matching_restore_hold_state_in(tx, journal)?.is_none() {
         tx.execute(
             "UPDATE task_access_grants SET state='expired' WHERE state IN ('queued','active')",
             [],
@@ -1228,8 +1243,8 @@ fn establish_restore_hold(paths: &InstancePaths, journal: &RestoreJournal) -> Re
            AND COALESCE(json_extract(detail_json,'$.operation_id'),'')!=?3",
         rusqlite::params![now, HOLD_ID, journal.operation_id],
     )?;
-    crate::delivery::reconcile::restore_history(&tx, paths)?;
-    cleanup::restore(&tx, paths)?;
+    crate::delivery::reconcile::restore_history(tx, paths)?;
+    cleanup::restore(tx, paths)?;
     tx.execute("DELETE FROM restored_parked_claims", [])?;
     let candidates = tx
         .prepare(
@@ -1239,7 +1254,7 @@ fn establish_restore_hold(paths: &InstancePaths, journal: &RestoreJournal) -> Re
         .query_map([], |r| r.get::<_, String>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     for claim in candidates {
-        if let Ok(proof) = cleanup::parked(&tx, &claim) {
+        if let Ok(proof) = cleanup::parked(tx, &claim) {
             tx.execute(
                 "UPDATE claims SET parked_generation=(SELECT proof FROM parkable_claims WHERE id=?1)
                  WHERE id=?1 AND parked_generation IS NULL",
@@ -1305,7 +1320,7 @@ fn establish_restore_hold(paths: &InstancePaths, journal: &RestoreJournal) -> Re
         rows
     };
     for (occurrence, child, delivery, intent, state, preparation) in repairs {
-        if !crate::recipes::schedule_attempt_member_in(&tx, &occurrence, &child)? {
+        if !crate::recipes::schedule_attempt_member_in(tx, &occurrence, &child)? {
             continue;
         }
         scheduled_repair_deliveries.push(delivery);
@@ -1352,7 +1367,7 @@ fn establish_restore_hold(paths: &InstancePaths, journal: &RestoreJournal) -> Re
     };
     for (session, attempt, occurrence) in submissions {
         // Copied occurrence bindings cannot establish repair membership.
-        if crate::recipes::schedule_attempt_member_in(&tx, &occurrence, &attempt)? {
+        if crate::recipes::schedule_attempt_member_in(tx, &occurrence, &attempt)? {
             tx.execute(
                 "INSERT OR IGNORE INTO recovery_records(id,session_id,attempt_id,state,
                      process_identity_json,detail_json,created_at,updated_at)
@@ -1455,8 +1470,8 @@ fn establish_restore_hold(paths: &InstancePaths, journal: &RestoreJournal) -> Re
         WHERE state IN ('issued','reserved') AND consumed_at IS NULL AND consumed_generation_id IS NULL", [])?;
     tx.execute("UPDATE launch_permits SET state='released',consumed_at=COALESCE(consumed_at,?1) WHERE state IN ('issued','reserved')", [&now])?;
     tx.execute("UPDATE instance_settings SET auto_resume_eligible=0,version=version+1,updated_at=?1 WHERE singleton=1 AND auto_resume_eligible!=0", [&now])?;
-    crate::workflow::end::hold_interrupted(&tx, &now)?;
-    crate::workflow::start::invalidate_restored(&tx, &now)?;
+    crate::workflow::end::hold_interrupted(tx, &now)?;
+    crate::workflow::start::invalidate_restored(tx, &now)?;
     tx.execute("UPDATE projects SET queue_paused=1,updated_at=?1", [&now])?;
     tx.execute("UPDATE tasks SET attention=CASE WHEN attention='none' THEN 'pause_requested' ELSE attention END,updated_at=?1 WHERE lifecycle NOT IN ('done','cancelled')", [&now])?;
     let restart_candidates = {
@@ -1534,15 +1549,14 @@ fn establish_restore_hold(paths: &InstancePaths, journal: &RestoreJournal) -> Re
     tx.execute("UPDATE provider_validation_invocations SET state='cancelled',failure_reason='database restore cancelled a provider check that had not started',updated_at=?1,finished_at=?1 WHERE state='pending'", [&now])?;
     // A restored record cannot prove whether its provider call ran.
     tx.execute("UPDATE provider_validation_invocations SET state='delivery_unknown',failure_reason='database restore cannot show whether this provider check ran; check the provider before validating again',updated_at=?1 WHERE state IN ('reserved','running','cancel_requested')", [&now])?;
-    crate::store::finish_settled_provider_batches_in(&tx, &now)?;
+    crate::store::finish_settled_provider_batches_in(tx, &now)?;
     tx.execute("UPDATE history_pane_views SET state='unknown',failure_reason='database restore cannot show whether this history pane opened; check cmux before opening another history pane',updated_at=?1 WHERE state='reserved'", [&now])?;
-    crate::knowledge::invalidate_restored_observations_in(&tx, &journal.operation_id)?;
+    crate::knowledge::invalidate_restored_observations_in(tx, &journal.operation_id)?;
     // Restoring cannot restore knowledge of external delivery or candidate
     // bytes. Preserve every spent reservation and repair receipt.
     tx.execute("UPDATE single_agent_review_deliveries SET state='abandoned',reason='Database restore invalidated the delivery and its external materialization; allowance remains spent',updated_at=?1 WHERE state!='abandoned' AND result_binding_id IN (SELECT id FROM workflow_result_bindings WHERE state!='accepted') AND id NOT IN (SELECT value FROM json_each(?2))",rusqlite::params![now,serde_json::to_string(&scheduled_repair_deliveries)?])?;
     tx.execute("UPDATE workflow_result_bindings SET state='review_blocked',state_reason='Database restore requires review recovery; no new review allowance was granted',updated_at=?1 WHERE state IN ('awaiting_review','review_running','review_changes_requested') OR (state='awaiting_human' AND id IN (SELECT result_binding_id FROM single_agent_review_deliveries WHERE state='abandoned'))",[&now])?;
     tx.execute("UPDATE attempts SET phase='review_blocked',status='needs_input',updated_at=?1 WHERE id IN (SELECT attempt_id FROM workflow_result_bindings WHERE state='review_blocked') AND status!='done' AND id NOT IN (SELECT attempt_id FROM task_end_attempts) AND NOT EXISTS(SELECT 1 FROM recovery_records r WHERE r.attempt_id=attempts.id AND r.state='attention_required')",[&now])?;
-    tx.commit()?;
     Ok(())
 }
 
