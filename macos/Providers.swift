@@ -226,7 +226,7 @@ struct AgyModelMenu: View {
                         }
                     }.fixedSize()
                 }
-                DesktopHelp("AGY models", "Runs agy models with the service’s CLI account. AGY may contact Google. No prompt is sent. Choosing a model keeps the current effort. AgentPane checks access when you prepare a task.")
+                DesktopHelp("AGY models", "Runs agy models with the service’s CLI account. AGY may contact Google. No prompt is sent. Choosing a model keeps the current effort. Argus Prime checks access when you prepare a task.")
             }
             if !lookup.failure.isEmpty {
                 facts("Couldn’t load AGY models. Check the service and try again, or enter an exact model ID.")
@@ -846,7 +846,7 @@ func preflightTripResume(_ profile: J, model: DesktopModel, expectedVersion: Str
         preflightTripProbe(profile, model: model) { submit("") }
         return
     }
-    submit("AgentPane checks the original \(expectedVersion) installation before resuming. If its files changed, review recovery options in Watch.")
+    submit("Argus Prime checks the original \(expectedVersion) installation before resuming. If its files changed, review recovery options in Watch.")
 }
 
 // The service resolves the installed build against the current Manager profile.
@@ -875,7 +875,7 @@ func mainCheckoutIssue(_ installation: J, check: J, single: Bool) throws -> Stri
     if installation[mode + "_requires_worktree"].flag {
         let provider = providerName(installation["provider"].text)
         let feature = single ? "Single agent" : "TRIP"
-        return "AgentPane can’t verify original folder access for \(provider) \(installation["executable_version"].text) in \(feature). Choose a different agent or Separate workspace."
+        return "Argus Prime can’t verify original folder access for \(provider) \(installation["executable_version"].text) in \(feature). Choose a different agent or Separate workspace."
     }
     return try profileIssue(installation, check: check, mode: mode)
 }
@@ -941,7 +941,7 @@ func agyProbeIssue(_ installation: J, status: J) -> String? {
     }
     switch status["sign_in"].text {
     case "cli_available", "unchecked": return nil
-    case "authentication_required": return "Open agy in Terminal as the user running AgentPane and sign in."
+    case "authentication_required": return "Open agy in Terminal as the user running Argus Prime and sign in."
     default: return "Couldn’t confirm Antigravity sign-in. Open agy in Terminal with this Mac account."
     }
 }
@@ -969,9 +969,9 @@ private extension ProviderObservation {
 
     var installationIssue: String {
         if installation["executable_path"].text.isEmpty {
-            return "AgentPane can’t find \(providerName(provider)). Check that the tool is installed for this Mac account, then check again. Sign-in hasn’t been checked."
+            return "Argus Prime can’t find \(providerName(provider)). Check that the tool is installed for this Mac account, then check again. Sign-in hasn’t been checked."
         }
-        return "AgentPane found \(providerName(provider)) but couldn’t read its version. Check the installation, then check again."
+        return "Argus Prime found \(providerName(provider)) but couldn’t read its version. Check the installation, then check again."
     }
 
     var signIn: String {
@@ -1197,7 +1197,7 @@ private struct InstallationFacts: View {
 enum GeminiQuota {
     static func details(_ item: J) -> [String] {
         if item["gemini_quota_status"] == "unsupported" {
-            return ["This version does not support quota checks in AgentPane. Check usage in the AGY CLI."]
+            return ["This version does not support quota checks in Argus Prime. Check usage in the AGY CLI."]
         }
         if item["gemini_quota_status"] == "unchecked" {
             return ["Gemini quota was not checked. Check usage in the AGY CLI."]

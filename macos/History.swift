@@ -297,7 +297,7 @@ struct HistoryView: View {
                                                    session: recording.session, generation: recording.generation, epoch: epoch)
                     }.id([recording.session, recording.attempt, recording.generation])
                 } else {
-                    historyText("This session changed or left the recent list. AgentPane cleared its output from this view.")
+                    historyText("This session changed or left the recent list. Argus Prime cleared its output from this view.")
                     StudioDisclosure("Previous selection") {
                         HistoryNote("Session \(recording.session)  ·  Start \(recording.epoch)")
                     }
@@ -1992,7 +1992,7 @@ private struct SavedOutput: View {
                 Text("This recording has no saved output. The file includes only the recording details.")
             } else if !retention["complete"].flag {
                 Text("Some output is missing. The export includes only what’s available.")
-                HistoryNote("AgentPane keeps up to 10 MiB per session. Gaps are marked in the file.")
+                HistoryNote("Argus Prime keeps up to 10 MiB per session. Gaps are marked in the file.")
             } else if captureFailed {
                 Text("Recording stopped early. The file may be missing later output.")
             }

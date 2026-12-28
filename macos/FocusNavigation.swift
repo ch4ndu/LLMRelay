@@ -59,7 +59,10 @@ struct FocusNavigation: View {
 
     private var workspaceActions: some View {
         HStack(spacing: studio.gap) {
-            Text("AgentPane").font(.title3.bold())
+            HStack(spacing: studio.rowGap) {
+                StudioArtwork(artwork: .scope, size: min(24, studio.row))
+                Text("Argus Prime").font(.title3.bold()).lineLimit(1)
+            }
             if model.returnPage != nil && !offline {
                 Button { model.goBack() } label: {
                     Image(systemName: "chevron.left").frame(minWidth: studio.row, minHeight: studio.row).contentShape(Rectangle())

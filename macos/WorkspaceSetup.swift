@@ -192,7 +192,7 @@ extension J {
         if plan.fields["fresh_plan_parent"] != nil || !plan["reserved_base"].isNull || plan["task_head"].present {
             if plan.freshPlanMatches(task), row("tasks", task.id) == task { return nil }
             let reason = plan["reason"].present && plan["reason"] != "hold" ? plan["reason"].text :
-                "AgentPane couldn’t verify the retained task branch and starting commit."
+                "Argus Prime couldn’t verify the retained task branch and starting commit."
             return reason + " Refresh the task before queueing or starting."
         }
         if plan["needs_review"].flag {
@@ -208,8 +208,8 @@ extension J {
 
     var reservationNotice: String {
         self["fresh_plan_parent"].present
-            ? "AgentPane rechecks the retained starting commit before creating the new workspace."
-            : "AgentPane checks the latest local commit on this branch at reservation."
+            ? "Argus Prime rechecks the retained starting commit before creating the new workspace."
+            : "Argus Prime checks the latest local commit on this branch at reservation."
     }
 
     private var workspaceCommits: [String] {
@@ -390,13 +390,13 @@ extension J {
 
     var workspaceApprovalIssue: String? {
         guard validCommitHooks, case .bool(let eligible) = self["eligible"] else {
-            return "AgentPane couldn’t verify whether setup is available. Refresh and preview again."
+            return "Argus Prime couldn’t verify whether setup is available. Refresh and preview again."
         }
         guard eligible, self["reason"].text.lowercased() != "hold" else {
             return workspaceReason ?? "Preview this starting branch again before saving."
         }
         if !self["commands"].items.isEmpty && !self["reason"].present {
-            return "AgentPane couldn’t verify which ignored files the script may write. Clear Run ./setup.sh or preview again."
+            return "Argus Prime couldn’t verify which ignored files the script may write. Clear Run ./setup.sh or preview again."
         }
         guard let free = self["free_bytes"].number, let required = self["required_bytes"].number, free >= 0, required >= 0,
               self["files"].items.allSatisfy({ $0["bytes"].workspaceSize }) else {
@@ -442,15 +442,15 @@ private func spaceLabel(_ value: J) -> String {
 
 private let workspaceEffects = """
 Each task agent, parallel implementer and the optional setup script can read private setup files you select, including secrets. \
-AgentPane excludes these copies from results, comparisons, exports and memory. Your approval also covers private copies for checks and local review commits.
+Argus Prime excludes these copies from results, comparisons, exports and memory. Your approval also covers private copies for checks and local review commits.
 
 Saving replaces the previous choices. It does not copy files, run the script, start work, grant Full access or allow edits in the original folder.
 """
 
 private let scriptEffects = """
-The project must have a committed, executable setup.sh at its root. AgentPane runs the reviewed version as ./setup.sh in each separate workspace root. \
+The project must have a committed, executable setup.sh at its root. Argus Prime runs the reviewed version as ./setup.sh in each separate workspace root. \
 It runs offline with no arguments and only the reviewed inputs. It cannot start other processes, call external utilities or run another script. \
-It can write only the ignored outputs listed in the preview. AgentPane keeps no script output log.
+It can write only the ignored outputs listed in the preview. Argus Prime keeps no script output log.
 """
 
 @MainActor
@@ -689,7 +689,7 @@ final class WorkspaceSetupDraft: ObservableObject {
             preview = result
         } catch {
             guard !Task.isCancelled, previewID == id else { return }
-            issue = "AgentPane couldn’t verify setup. " + (error as? DesktopError ?? .stale).localizedDescription +
+            issue = "Argus Prime couldn’t verify setup. " + (error as? DesktopError ?? .stale).localizedDescription +
                 " Your choices are still here. Preview again before saving."
         }
     }
@@ -934,7 +934,7 @@ struct WorkspaceSetupEditor: View {
         Text(verbatim: "Starting branch · " + (preview["branch"].present ? preview["branch"].text : "Unknown"))
         Text(verbatim: "Current commit · " + (preview["base_revision"].present ? preview["base_revision"].text : "Unknown"))
             .textSelection(.enabled)
-        Text("At reservation, AgentPane checks the latest local commit on this branch. A change to reviewed inputs requires another review.")
+        Text("At reservation, Argus Prime checks the latest local commit on this branch. A change to reviewed inputs requires another review.")
         let choices = preview["edit_choices"].items
         let editsCurrent = draft.editsCurrent
         Text("Staged and working versions · \(draft.edits.count) of \(editLimit) selected").font(.headline)

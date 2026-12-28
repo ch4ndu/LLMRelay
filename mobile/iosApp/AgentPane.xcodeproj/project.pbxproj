@@ -22,7 +22,10 @@
         };
         A00000000000000000000003 = {
             isa = PBXGroup;
-            children = (A00000000000000000000008, B00000000000000000000001, B00000000000000000000002, A00000000000000000000004);
+            children = (
+                A00000000000000000000008, B00000000000000000000001, B00000000000000000000002,
+                C00000000000000000000001, C00000000000000000000008, A00000000000000000000004,
+            );
             sourceTree = "<group>";
         };
         A00000000000000000000004 = {
@@ -34,7 +37,10 @@
         A00000000000000000000005 = {
             isa = PBXNativeTarget;
             buildConfigurationList = A0000000000000000000000A;
-            buildPhases = (A0000000000000000000000B, A0000000000000000000000C, B00000000000000000000004);
+            buildPhases = (
+                A0000000000000000000000B, A0000000000000000000000C,
+                C00000000000000000000009, B00000000000000000000004,
+            );
             buildRules = ();
             dependencies = (B0000000000000000000000A);
             name = AgentPane;
@@ -90,6 +96,8 @@
             isa = XCBuildConfiguration;
             name = Debug;
             buildSettings = {
+                ASSETCATALOG_COMPILER_APPICON_NAME = SwitchboardJade;
+                ASSETCATALOG_COMPILER_ALTERNATE_APPICON_NAMES = (SwitchboardVermilion, SwitchboardPeriwinkle);
                 ENABLE_USER_SCRIPT_SANDBOXING = NO;
                 FRAMEWORK_SEARCH_PATHS = ("$(inherited)", "$(SRCROOT)/../shared/build/xcode-frameworks/$(CONFIGURATION)/$(SDK_NAME)");
                 INFOPLIST_FILE = AgentPane/Info.plist;
@@ -105,6 +113,8 @@
             isa = XCBuildConfiguration;
             name = Release;
             buildSettings = {
+                ASSETCATALOG_COMPILER_APPICON_NAME = SwitchboardJade;
+                ASSETCATALOG_COMPILER_ALTERNATE_APPICON_NAMES = (SwitchboardVermilion, SwitchboardPeriwinkle);
                 ENABLE_USER_SCRIPT_SANDBOXING = NO;
                 FRAMEWORK_SEARCH_PATHS = ("$(inherited)", "$(SRCROOT)/../shared/build/xcode-frameworks/$(CONFIGURATION)/$(SDK_NAME)");
                 INFOPLIST_FILE = AgentPane/Info.plist;
@@ -219,6 +229,44 @@
             fileRef = B00000000000000000000003;
             settings = { ATTRIBUTES = (RemoveHeadersOnCopy, ); };
         };
+        C00000000000000000000001 = {
+            isa = PBXFileReference;
+            lastKnownFileType = folder.assetcatalog;
+            path = AgentPane/Assets.xcassets;
+            sourceTree = "<group>";
+        };
+        C00000000000000000000002 = { isa = PBXFileReference; explicitFileType = file; path = ScopeDoubleJade.png; sourceTree = "<group>"; };
+        C00000000000000000000003 = { isa = PBXFileReference; explicitFileType = file; path = ScopeDoubleVermilion.png; sourceTree = "<group>"; };
+        C00000000000000000000004 = { isa = PBXFileReference; explicitFileType = file; path = ScopeDoublePeriwinkle.png; sourceTree = "<group>"; };
+        C00000000000000000000005 = { isa = PBXFileReference; explicitFileType = file; path = LookoutJade.png; sourceTree = "<group>"; };
+        C00000000000000000000006 = { isa = PBXFileReference; explicitFileType = file; path = LookoutVermilion.png; sourceTree = "<group>"; };
+        C00000000000000000000007 = { isa = PBXFileReference; explicitFileType = file; path = LookoutPeriwinkle.png; sourceTree = "<group>"; };
+        C00000000000000000000008 = {
+            isa = PBXGroup;
+            children = (
+                C00000000000000000000002, C00000000000000000000003, C00000000000000000000004,
+                C00000000000000000000005, C00000000000000000000006, C00000000000000000000007,
+            );
+            path = "../branding";
+            sourceTree = "<group>";
+        };
+        C00000000000000000000009 = {
+            isa = PBXResourcesBuildPhase;
+            buildActionMask = 2147483647;
+            files = (
+                D00000000000000000000001, D00000000000000000000002, D00000000000000000000003,
+                D00000000000000000000004, D00000000000000000000005, D00000000000000000000006,
+                D00000000000000000000007,
+            );
+            runOnlyForDeploymentPostprocessing = 0;
+        };
+        D00000000000000000000001 = { isa = PBXBuildFile; fileRef = C00000000000000000000001; };
+        D00000000000000000000002 = { isa = PBXBuildFile; fileRef = C00000000000000000000002; };
+        D00000000000000000000003 = { isa = PBXBuildFile; fileRef = C00000000000000000000003; };
+        D00000000000000000000004 = { isa = PBXBuildFile; fileRef = C00000000000000000000004; };
+        D00000000000000000000005 = { isa = PBXBuildFile; fileRef = C00000000000000000000005; };
+        D00000000000000000000006 = { isa = PBXBuildFile; fileRef = C00000000000000000000006; };
+        D00000000000000000000007 = { isa = PBXBuildFile; fileRef = C00000000000000000000007; };
     };
     rootObject = A00000000000000000000001;
 }

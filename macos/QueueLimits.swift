@@ -67,7 +67,7 @@ struct QueueLimits: Equatable {
         let remaining = max(0, starts - used)
         let stopped = paused || remaining == 0 || failed >= failures
         let pickup = stopped ? "Automatic starts will wait." : "Up to \(remaining) more tasks can start automatically and use credits."
-        let checks = holdChecks ? "Hold new AgentPane checks, including approved checks." : "Approved AgentPane checks can run."
+        let checks = holdChecks ? "Hold new Argus Prime checks, including approved checks." : "Approved Argus Prime checks can run."
         return """
         \(pickup) \(clear ? "Start both counts at zero." : "Keep both counts.")
         \(starts) automatic starts · \(failures) consecutive failures · Automatic task limit \(concurrency)
@@ -124,7 +124,7 @@ struct QueueLimitEditor: View {
                         Text("This limit controls automatic starts. A task you start yourself still needs an app place and a project place. Change those limits in Settings → Task limits.")
                         Divider()
                         Toggle("Pause automatic starts", isOn: $draft.paused)
-                        Toggle("Pause new builds and tests run by AgentPane", isOn: $draft.holdChecks)
+                        Toggle("Pause new builds and tests run by Argus Prime", isOn: $draft.holdChecks)
                         Text("Running work continues. Approved checks wait while paused. Agents can still run commands you’ve allowed.")
                             .foregroundColor(studio.muted)
                         if original.enabled {

@@ -255,7 +255,7 @@ final class SlackAlerts: ObservableObject {
         switch snapshot?.notification_delay {
         case "sources": reason = "Some current sessions, recoveries or pending permissions are missing. Review pending requests on this Mac."
         case "size", "count": reason = "The alert list exceeds the workspace limit. Review outstanding work on this Mac."
-        default: reason = "AgentPane couldn’t verify current work. Refresh the workspace and check the service."
+        default: reason = "Argus Prime couldn’t verify current work. Refresh the workspace and check the service."
         }
         let affected = snapshot?.projects.filter { preferences.projects[$0.id] != nil }.map(\.name).sorted() ?? []
         delay = reason + (affected.isEmpty ? " Alerts are paused for all selected projects."
@@ -359,7 +359,7 @@ final class SlackAlerts: ObservableObject {
                     persist()
                     status = "Slack refused the webhook. Alerts are off. Check channel access and save a new URL."
                 case .uncertain:
-                    status = "Delivery is unknown. Check the channel. AgentPane won’t resend this message."
+                    status = "Delivery is unknown. Check the channel. Argus Prime won’t resend this message."
                 case .rateLimited:
                     for var entry in batch where !entry.retried && active.contains(entry.event.id) {
                         entry.retried = true

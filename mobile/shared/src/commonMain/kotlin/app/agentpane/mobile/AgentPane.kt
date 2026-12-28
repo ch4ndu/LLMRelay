@@ -1,8 +1,11 @@
 package app.agentpane.mobile
 
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
@@ -10,7 +13,9 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -21,8 +26,6 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.darkColorScheme
-import androidx.compose.material3.lightColorScheme
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -32,9 +35,12 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -43,20 +49,14 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CancellationException
 
-private val day = lightColorScheme(
-    primary = Color(0xFF006B63), onPrimary = Color.White,
-    surface = Color(0xFFF5F8FA), onSurface = Color(0xFF12263B),
-    surfaceContainerHighest = Color.White, onSurfaceVariant = Color(0xFF4C6072),
-    primaryContainer = Color(0xFFCEF3ED), onPrimaryContainer = Color(0xFF004E48),
-    tertiary = Color(0xFF875400), outline = Color(0xFF6A7F8F),
-)
-private val night = darkColorScheme(
-    primary = Color(0xFF74DED0), onPrimary = Color(0xFF003733),
-    surface = Color(0xFF0D1826), onSurface = Color(0xFFE4EDF6),
-    surfaceContainerHighest = Color(0xFF192A3C), onSurfaceVariant = Color(0xFFB0C2D2),
-    primaryContainer = Color(0xFF12453F), onPrimaryContainer = Color(0xFFB0F3E6),
-    tertiary = Color(0xFFFFCC73), outline = Color(0xFF8297A9),
-)
+internal fun MobileState.canChangeIcon(active: AccessWindow, current: AccessWindow, editor: PairingEditor?): Boolean {
+    if (active.activation == null || active != current || !ready || busy || inboxTap.value ||
+        destination != null || choosing != null || pending != null || hasTask
+    ) return false
+    if (endpoint != null) return editor == null && screen == Screen.MAC
+    val view = editor?.visible(active) ?: return false
+    return view.manual.isEmpty() && view.scan !is ScanResult.Code && !view.scanning
+}
 
 @Composable
 fun AgentPane(platform: MobilePlatform) {
@@ -64,6 +64,12 @@ fun AgentPane(platform: MobilePlatform) {
     val activation by platform.activation.collectAsState()
     val revocation by platform.revocations.collectAsState()
     val window = AccessWindow(activation, revocation)
+    val scope = key(platform) { rememberCoroutineScope() }
+    val appearance = remember(platform, scope) {
+        platform.appearance?.let { AppearanceState(it, scope) { platform.window } }
+    }
+    LaunchedEffect(appearance) { appearance?.loadImages() }
+    LaunchedEffect(appearance, window) { appearance?.restore(window) }
     val editor = if (state.endpoint == null && state.pending == null && !state.canRetryStorage) {
         val scanner = platform.scanner
         val pairing = remember(state, revocation) {
@@ -79,11 +85,18 @@ fun AgentPane(platform: MobilePlatform) {
         if (scanner != null) CameraRequest(pairing, scanner)
         pairing
     } else null
+    val currentEditor by rememberUpdatedState(editor)
     LaunchedEffect(state) { state.observe() }
-    MaterialTheme(colorScheme = if (isSystemInDarkTheme()) night else day) {
+    val accent = appearance?.view?.accent ?: Accent.JADE
+    MaterialTheme(colorScheme = accent.colors(isSystemInDarkTheme())) {
         Surface(Modifier.fillMaxSize()) {
             if (activation != null && window == platform.window) key(window) {
-                if (!state.ready) {
+                if (appearance?.reconcilingIcon(window) == true) {
+                    Text(
+                        AppearanceProgress.WAITING_FOR_ICON.message,
+                        Modifier.safeDrawingPadding().verticalScroll(rememberScrollState()).padding(16.dp),
+                    )
+                } else if (!state.ready) {
                     Column(Modifier.safeDrawingPadding().verticalScroll(rememberScrollState()).padding(16.dp)) {
                         if (state.canRetryStorage) {
                             Text("Secure storage is unavailable. Unlock your phone and try again.")
@@ -93,7 +106,7 @@ fun AgentPane(platform: MobilePlatform) {
                             Text("Opening secure storage…")
                         }
                     }
-                } else Shell(state, { platform.window == window }) {
+                } else Shell(state, { platform.window == window }, appearance, { appearance?.open(window) }) {
                     val comparison = state.pending
                     if (comparison != null) {
                         val address = state.pendingAddress
@@ -105,8 +118,23 @@ fun AgentPane(platform: MobilePlatform) {
                         }
                     } else if (editor != null) {
                         editor.visible(window)?.let { view ->
-                            PairingEntry(view, state.busy, editor.canScan) { editor.accept(window, view, it) }
+                            val artwork = if (state.error == null) appearance?.artwork else null
+                            PairingEntry(view, state.busy, editor.canScan, artwork) {
+                                if (appearance?.view?.changingIcon != true) editor.accept(window, view, it)
+                            }
                         }
+                    }
+                }
+                val session = appearance?.dialog
+                if (appearance != null && session != null && session.window == window) {
+                    val epoch = state.epoch
+                    val eligible = {
+                        epoch == state.epoch && currentEditor === editor &&
+                            state.canChangeIcon(window, platform.window, editor)
+                    }
+                    val shown = appearance.view
+                    AppearanceDialog(shown, eligible(), appearance.iconNote) {
+                        appearance.accept(session, shown, it, eligible)
                     }
                 }
             }
@@ -132,19 +160,26 @@ private fun CameraRequest(editor: PairingEditor, scanner: Scanner) {
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun Shell(state: MobileState, inWindow: () -> Boolean, pairing: @Composable () -> Unit) {
+private fun Shell(
+    state: MobileState,
+    inWindow: () -> Boolean,
+    appearance: AppearanceState?,
+    settings: () -> Unit,
+    pairing: @Composable () -> Unit,
+) {
     val endpoint = state.endpoint
     val snapshot = state.snapshot
     val detail = snapshot?.detail
     val tapped by state.inboxTap.collectAsState()
-    LaunchedEffect(tapped, state.ready, state.busy) {
-        if (tapped && state.ready && !state.busy) state.followInboxTap()
+    val changingIcon = appearance?.view?.changingIcon == true
+    LaunchedEffect(tapped, state.ready, state.busy, changingIcon) {
+        if (tapped && state.ready && !state.busy && !changingIcon) state.followInboxTap()
     }
     val destination = state.destination
     val picker = state.choosing
     val epoch = state.epoch
     Column(Modifier.fillMaxSize().safeDrawingPadding()) {
-        Header(state.header(), state::back, state::refresh)
+        Header(state.header(), appearance?.artwork, appearance?.view, state::back, state::refresh, settings)
         if (destination != null && endpoint != null) {
             Column(Modifier.weight(1f).fillMaxWidth().padding(horizontal = 12.dp)) {
                 CompanionContent(state)
@@ -192,14 +227,14 @@ private fun Shell(state: MobileState, inWindow: () -> Boolean, pairing: @Composa
                         }
                         !state.hasTask -> {
                             if (state.screen == Screen.TEAM) Section("Select a task to see its team")
-                            CompanionLinks(state, snapshot, null)
+                            CompanionLinks(state, snapshot, null, appearance?.artwork)
                             Queue(state, snapshot)
                         }
                         detail == null -> Text("Task unavailable. Return to the queue and refresh.")
                         state.screen == Screen.GUIDE -> Guidance(state, snapshot, detail)
                         state.screen == Screen.TOOLS -> Permissions(state, snapshot, detail)
                         else -> {
-                            CompanionLinks(state, snapshot, detail.summary)
+                            CompanionLinks(state, snapshot, detail.summary, appearance?.artwork)
                             Team(state, snapshot, detail)
                         }
                     }
@@ -215,13 +250,14 @@ private fun Shell(state: MobileState, inWindow: () -> Boolean, pairing: @Composa
 }
 
 @Composable
-private fun CompanionLinks(state: MobileState, snapshot: Snapshot, task: Task?) {
+private fun CompanionLinks(state: MobileState, snapshot: Snapshot, task: Task?, artwork: Artwork?) {
     val target = task?.let { CompanionTarget.Task(it.task) } ?: CompanionTarget.Project
     val features = state.companionFeatures
     val online = state.online
     val choices = Destination.entries.filter { it.permissionsFor(target, features, true).isNotEmpty() }
     val epoch = state.epoch
     if (snapshot.page.projects.isEmpty()) {
+        if (state.error == null) Lookout(artwork)
         Caption("No shared projects. Check Mobile access on the Mac.")
         return
     }
@@ -343,34 +379,75 @@ private fun CurrentInbox(session: CompanionState) {
 }
 
 @Composable
-private fun Header(header: ShellHeader, back: () -> Unit, refresh: () -> Unit) {
+private fun Header(
+    header: ShellHeader,
+    artwork: Artwork?,
+    appearance: AppearanceView?,
+    back: () -> Unit,
+    refresh: () -> Unit,
+    settings: () -> Unit,
+) {
     Row(
         Modifier.fillMaxWidth().padding(horizontal = 12.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        if (header.back) {
-            TextButton(enabled = !header.busy, onClick = back) { Text("Back") }
+        artwork?.scope?.let {
+            Image(
+                it, contentDescription = null,
+                modifier = Modifier.size(32.dp).background(Color(0xFF303236), RoundedCornerShape(8.dp)),
+            )
         }
         Text(
             header.title,
             modifier = Modifier.weight(1f).semantics { heading() },
             style = MaterialTheme.typography.titleMedium,
         )
-        if (header.refresh != null) {
-            TextButton(enabled = !header.busy, onClick = refresh) {
-                Text(header.refresh)
+        if (appearance != null) {
+            TextButton(onClick = settings, modifier = Modifier.heightIn(min = 48.dp)) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Text("Settings")
+                    if (appearance.progress == null) {
+                        val status = when {
+                            appearance.pending && !appearance.launcher.supported -> "Colors only"
+                            appearance.pending -> "Icon pending"
+                            appearance.error != null -> "Check color"
+                            else -> null
+                        }
+                        if (status != null) Text(status, style = MaterialTheme.typography.labelSmall)
+                    }
+                }
             }
         }
     }
-    if (header.connection != null) {
-        Text(
-            header.connection,
-            color = if (header.online) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.tertiary,
-            style = MaterialTheme.typography.labelMedium,
-            modifier = Modifier.padding(start = 16.dp, bottom = 8.dp),
-        )
+    BoxWithConstraints(Modifier.fillMaxWidth().padding(horizontal = 8.dp)) {
+        val actionWidth = if (header.back && header.refresh != null) 340.dp else 260.dp
+        val wrap = maxWidth < actionWidth * LocalDensity.current.fontScale
+        Column {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                if (header.back) {
+                    TextButton(enabled = !header.busy, onClick = back) { Text("Back") }
+                }
+                if (!wrap) Connection(header, Modifier.weight(1f))
+                if (header.refresh != null) {
+                    TextButton(enabled = !header.busy, onClick = refresh) { Text(header.refresh) }
+                }
+            }
+            if (wrap) Connection(header, Modifier.fillMaxWidth())
+        }
     }
     HorizontalDivider()
+}
+
+@Composable
+private fun Connection(header: ShellHeader, modifier: Modifier) {
+    val text = header.connection ?: return
+    Text(
+        text,
+        color = if (header.online) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.tertiary,
+        style = MaterialTheme.typography.labelMedium,
+        modifier = modifier.padding(horizontal = 8.dp),
+    )
 }
 
 @Composable
@@ -416,6 +493,11 @@ private fun Navigation(current: Screen, busy: Boolean, select: (Screen) -> Unit)
                 enabled = !busy,
                 onClick = { select(tab) },
                 color = if (selected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surface,
+                contentColor = when {
+                    busy -> MaterialTheme.colorScheme.onSurfaceVariant
+                    selected -> MaterialTheme.colorScheme.onPrimaryContainer
+                    else -> MaterialTheme.colorScheme.onSurface
+                },
                 modifier = Modifier.weight(1f).heightIn(min = 56.dp),
             ) {
                 Text(

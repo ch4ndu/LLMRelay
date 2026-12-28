@@ -1242,7 +1242,7 @@ private struct WatchPane: View {
                 Text(verbatim: footer).fixedSize(horizontal: false, vertical: true).help(footer)
                     .foregroundColor(owner ? studio.colors.good : studio.muted)
                 if terminal.run.manager, terminal.run.interactive, agent.session["launch"]["argv"].items.first == "internal-codex-trip" {
-                    DesktopHelp("Talk to the Manager", "Press Return to send the Manager a message. This can change the work and use credits. Use AgentPane to stop work or approve a request.")
+                    DesktopHelp("Talk to the Manager", "Press Return to send the Manager a message. This can change the work and use credits. Use Argus Prime to stop work or approve a request.")
                 }
                 if agent.session["provider"] == "agy", let folder = agent.terminalFolder(model.identity) {
                     DesktopHelp("Antigravity folder trust",
@@ -1314,7 +1314,7 @@ private struct WatchPane: View {
         if terminal.mode == .opening { return "Opening terminal…" }
         if owner && permission != nil { return "Choose Finish typing to review the permission request." }
         if owner && terminal.run.manager && agent.session["launch"]["argv"].items.first == "internal-codex-trip" {
-            return "Return sends text · Use AgentPane to stop or approve"
+            return "Return sends text · Use Argus Prime to stop or approve"
         }
         if owner { return "Typing to \(role) · Choose Finish typing before leaving" }
         if let permission {
@@ -1519,7 +1519,7 @@ private struct SessionDetail: View {
         case "interrupt_requested": return "Stopping the agent. Wait for confirmation before continuing."
         default: break
         }
-        if !session.stopped { return "AgentPane can’t confirm that this agent has stopped. Check Diagnostics before starting more work." }
+        if !session.stopped { return "Argus Prime can’t confirm that this agent has stopped. Check Diagnostics before starting more work." }
         if session["manager_transition_completed"].flag && session["latest_invocation_report"].isNull {
             return "The Manager finished this turn and handed off the work."
         }
@@ -1796,7 +1796,7 @@ private struct SessionAccess: View {
                 }
             } else if agy {
                 startup
-                Text("Use AgentPane for recovery. Starting Antigravity separately won’t reconnect this session. Resuming may use credits.")
+                Text("Use Argus Prime for recovery. Starting Antigravity separately won’t reconnect this session. Resuming may use credits.")
             }
             if (waiting || (agy && stage == .turnError)) && session["native_turn"]["failure"].isNull {
                 StudioDisclosure("Sign-in or usage limits") {
@@ -1855,7 +1855,7 @@ private struct SessionAccess: View {
                 Text(resumed
                      ? "Resumed session · AGY can ask again because this session can’t save trust in your global settings."
                      : "AGY uses a separate folder for each session. It may ask for trust again on resume.")
-                DesktopHelp("Why AGY asks again", "Compare the prompt with Terminal folder above. Trusting the project checkout alone doesn’t cover this folder. AgentPane protects your CLI settings from changes by agents. Pairing cmux only helps you reach the terminal.")
+                DesktopHelp("Why AGY asks again", "Compare the prompt with Terminal folder above. Trusting the project checkout alone doesn’t cover this folder. Argus Prime protects your CLI settings from changes by agents. Pairing cmux only helps you reach the terminal.")
             }
         }
         let terminal = SurfaceStatus(session["cmux_surface"])
@@ -2059,7 +2059,7 @@ private struct TerminalAccess: View {
                     }
                 }
                 Divider()
-                Text("Connect cmux to AgentPane").font(.headline)
+                Text("Connect cmux to Argus Prime").font(.headline)
                 Text("Paste the pairing command into a regular cmux terminal. After pairing, choose Open in cmux again. Repeat after either cmux or the service restarts.")
                 CopyReviewText(title: "Copy pairing command", text: commands.pair)
             }.frame(maxWidth: .infinity, alignment: .leading)
@@ -2494,12 +2494,12 @@ private struct SessionFailures: View {
                 Text(verbatim: hold["cause"].text).bold()
                 Text(verbatim: hold["remedy"].text).foregroundColor(studio.muted)
                 if hold.containsText("expires_at") {
-                    Text(verbatim: "AgentPane will wait until \(hold["expires_at"].localTime). Your provider may reset earlier or later.")
+                    Text(verbatim: "Argus Prime will wait until \(hold["expires_at"].localTime). Your provider may reset earlier or later.")
                 }
                 Text("Check your provider’s limit first. Lifting this app hold won’t reset your quota. Approved work may continue and use credits.")
                 if session.stopped && hold.identifiesRun(session) && hold.containsText("id")
                     && hold["task_version"].revisionValid && (agent.task.isNull || hold["task_version"] == agent.task["version"]) {
-                    Button("Lift AgentPane hold…") { release(hold) }.desktopAction(.secondary)
+                    Button("Lift Argus Prime hold…") { release(hold) }.desktopAction(.secondary)
                 } else {
                     Text("Wait for the session to stop and choose Check again. The hold must still match this task.")
                 }
@@ -2537,7 +2537,7 @@ private struct SessionFailures: View {
         let command: J = ["kind": "release_provider_failure_hold", "task_id": hold["task_id"],
                           "attempt_id": hold["attempt_id"], "session_id": hold["session_id"],
                           "hold_id": hold["id"], "expected_task_version": hold["task_version"]]
-        scope.command(command, "Lift AgentPane hold", "Remove this hold in AgentPane only. Your provider’s limit won’t change. Approved work may continue and use credits.\n\(agent.details)\nHold \(hold.id)",
+        scope.command(command, "Lift Argus Prime hold", "Remove this hold in Argus Prime only. Your provider’s limit won’t change. Approved work may continue and use credits.\n\(agent.details)\nHold \(hold.id)",
                       entity: "provider_failure_hold", id: hold.id) { result in
             let version = result["version"]
             guard result["state"] == "released" ? version.isNext(after: hold["task_version"]) : version == hold["task_version"]
@@ -2942,7 +2942,7 @@ private struct PermissionInbox: View {
                 }.taskPanel()
             case .serviceCheck(let task, let check):
                 if entry.offset == 0 || !cards[entry.offset - 1].isServiceCheck {
-                    Text("Checks run by AgentPane").font(.headline)
+                    Text("Checks run by Argus Prime").font(.headline)
                     Text("Allowing a check gives the agent no additional access.")
                 }
                 ServiceCheckPermission(scope: scope, task: task, check: check)
@@ -3197,7 +3197,7 @@ struct PermissionCard: View {
                 }
             }
         } else if request.permissionDeliveryPending {
-            Text("AgentPane can’t confirm the original session. Check earlier recordings before continuing.")
+            Text("Argus Prime can’t confirm the original session. Check earlier recordings before continuing.")
             Text(verbatim: "Session " + request["session_id"].text).textSelection(.enabled)
             if let openedSession, session.isNull, !project.id.isEmpty, !task.id.isEmpty,
                task["project_id"].text == project.id, !request["session_id"].text.isEmpty {
@@ -3268,7 +3268,7 @@ struct PermissionCard: View {
         let reviewable = permissionCommand(request) != nil && !sensitive
         Text("Allow once permits this command one time. Deny refuses it. Continuing may use credits.")
         if !request["native_correlation_available"].flag {
-            Text("AgentPane can’t confirm an answer given in the terminal. If you already answered, check the result before deciding here.")
+            Text("Argus Prime can’t confirm an answer given in the terminal. If you already answered, check the result before deciding here.")
         }
         HStack {
             Button("Allow once…") { decide("approve_once", "Allow once") }
@@ -3497,7 +3497,7 @@ private struct ServiceCheckPermission: View {
                 }
             }
             if bound && authorization["action_state"] == "actionable" && authorization["state"] == "pending" {
-                Text("Allow one check lets AgentPane run this command once on this version. Deny blocks this check. Neither grants agent access.")
+                Text("Allow one check lets Argus Prime run this command once on this version. Deny blocks this check. Neither grants agent access.")
                 HStack {
                     Button("Allow one check…") { decide("approved", "once", "Allow one check") }
                         .desktopAction(.primary).disabled(authorization["authorized"].flag || sensitive)

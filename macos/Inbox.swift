@@ -185,7 +185,7 @@ struct AllProjects: View {
                 Label("Task starts are waiting for a Chat folder", systemImage: "folder.badge.questionmark")
                     .font(studio.body.weight(.semibold))
                 Text(verbatim: row["title"].text + " · " + row["folder"].text).textSelection(.enabled)
-                Text("AgentPane cannot verify which project owns this folder. Reconnect it or close the chat.")
+                Text("Argus Prime cannot verify which project owns this folder. Reconnect it or close the chat.")
                 Button("Review chat") {
                     model.showChats(project: row["project_id"].text, target: ChatTarget(row))
                 }.disabled(model.busy || !model.terminalOwner.isEmpty || model.confirmation != nil)

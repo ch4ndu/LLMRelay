@@ -128,6 +128,7 @@ abstract class MobilePlatform {
     }
 
     internal open val scanner: Scanner? get() = null
+    internal open val appearance: PhoneAppearance? get() = null
     internal open val storage: SecureStorage? get() = null
     internal open val transport: PinnedTransport? get() = null
 }

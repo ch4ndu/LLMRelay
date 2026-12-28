@@ -18,7 +18,7 @@ internal fun MobileState.header(): ShellHeader {
     val destination = this.destination
     val online = this.online
     return ShellHeader(
-        title = if (address == null) "AgentPane" else destination?.title ?: choosing?.title ?: screen.title,
+        title = if (address == null) "Argus Prime" else destination?.title ?: choosing?.title ?: screen.title,
         back = hasTask || destination != null || choosing != null,
         refresh = when {
             busy -> "Checking…"

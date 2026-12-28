@@ -68,7 +68,7 @@ private final class CommandRunner: Sendable {
         let url = BundledCLI.url
         let values = try url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
         guard values.isRegularFile == true, values.isSymbolicLink != true else {
-            throw MenuError.message("AgentPane can’t safely open its bundled service. Reinstall the app.")
+            throw MenuError.message("Argus Prime can’t safely open its bundled service. Reinstall the app.")
         }
         executable = url
         desktopQueue.maxConcurrentOperationCount = 3
@@ -332,7 +332,7 @@ private final class CommandRunner: Sendable {
             if ProcessInfo.processInfo.systemUptime >= deadline {
                 if desktop { throw DesktopError.unavailable }
                 if arguments == ["quit"] {
-                    throw MenuError.message("Shutdown is unconfirmed. Refresh service status. AgentPane won’t send another Stop automatically.")
+                    throw MenuError.message("Shutdown is unconfirmed. Refresh service status. Argus Prime won’t send another Stop automatically.")
                 }
                 throw MenuError.message("The service took too long. Refresh status and check whether the change went through before trying again.")
             }
@@ -352,7 +352,7 @@ private final class CommandRunner: Sendable {
                 throw DesktopError.unavailable
             }
             if arguments == ["resolve"], detail.hasPrefix("agentpane: This folder contains an earlier database at ") {
-                throw MenuError.message("AgentPane can’t migrate the earlier database in this folder. Reopen AgentPane with --data-dir and a new folder to keep your existing data intact.")
+                throw MenuError.message("Argus Prime can’t migrate the earlier database in this folder. Reopen Argus Prime with --data-dir and a new folder to keep your existing data intact.")
             }
             if detail.contains("The selected instance changed.")
                 || detail.contains("Desktop response belongs to a different instance") {
@@ -402,7 +402,10 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
     private var menuRows: [MenuRow] = []
     private var openedStatus: ServiceStatus?
     private var menuObservation: AnyCancellable?
-    private var menuSymbol: (stopping: Bool, attention: Bool)?
+    private var appearanceObservation: AnyCancellable?
+    private var appearance = StudioPreferences.shared.appearance
+    private var artworkWarning: String?
+    private var menuSymbol: (brand: StudioBrand, stopping: Bool, attention: Bool)?
     private var menuLabel: String?
     private var runner: CommandRunner?
     private var identity: InstanceIdentity?
@@ -427,7 +430,12 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-        updateMenuIcon()
+        appearanceObservation = StudioPreferences.shared.$appearance.removeDuplicates().sink { [weak self] choice in
+            guard let self else { return }
+            self.appearance = choice
+            self.artworkWarning = AppIcon.apply(choice)
+            self.rebuildMenu()
+        }
         menuObservation = desktop.$busy.combineLatest(desktop.$confirmation, desktop.$terminalOwner, desktop.$state)
             .sink { [weak self] _ in
                 DispatchQueue.main.async { [weak self] in self?.rebuildMenu() }
@@ -451,7 +459,7 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
                     ? (arguments.dropFirst(index + 1).first ?? "")
                     : String(argument.dropFirst("--data-dir=".count))
                 guard !workspace.explicitFolder, folder.hasPrefix("/") else {
-                    throw MenuError.message("Open AgentPane with one absolute data folder path.")
+                    throw MenuError.message("Open Argus Prime with one absolute data folder path.")
                 }
                 selectedRoot = folder
                 workspace.explicitFolder = true
@@ -473,15 +481,15 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
             item.submenu = menu
             return menu
         }
-        let app = submenu("AgentPane")
-        app.addItem(withTitle: "About AgentPane", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
+        let app = submenu("Argus Prime")
+        app.addItem(withTitle: "About Argus Prime", action: #selector(showAbout), keyEquivalent: "").target = self
         app.addItem(.separator())
-        app.addItem(withTitle: "Hide AgentPane", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
+        app.addItem(withTitle: "Hide Argus Prime", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
         app.addItem(withTitle: "Hide Others", action: #selector(NSApplication.hideOtherApplications(_:)), keyEquivalent: "h")
             .keyEquivalentModifierMask = [.command, .option]
         app.addItem(withTitle: "Show All", action: #selector(NSApplication.unhideAllApplications(_:)), keyEquivalent: "")
         app.addItem(.separator())
-        app.addItem(withTitle: "Quit AgentPane", action: #selector(quit), keyEquivalent: "q").target = self
+        app.addItem(withTitle: "Quit Argus Prime", action: #selector(quit), keyEquivalent: "q").target = self
         submenu("File").addItem(withTitle: "Close", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
         let edit = submenu("Edit")
         edit.addItem(withTitle: "Undo", action: Selector(("undo:")), keyEquivalent: "z")
@@ -504,6 +512,10 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
         NSApp.windowsMenu = windows
     }
 
+    @objc private func showAbout() {
+        NSApp.orderFrontStandardAboutPanel(options: [.applicationName: "Argus Prime"])
+    }
+
     @objc private func showWorkspace() {
         guard !shuttingDown else { return }
         presentWorkspace()
@@ -514,7 +526,7 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
         if window == nil {
             let root = DesktopShell(model: desktop, workspace: workspace) { [weak self] in self?.send($0) }
             let window = NSWindow(contentViewController: NSHostingController(rootView: root))
-            window.title = "AgentPane"
+            window.title = "Argus Prime"
             window.identifier = NSUserInterfaceItemIdentifier("AgentPaneWorkspace")
             window.styleMask = [.titled, .closable, .miniaturizable, .resizable]
             window.titleVisibility = .hidden
@@ -863,7 +875,7 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
                 }
                 guard identity.bundledSHA256?.utf8.count == 64,
                       identity.bundledSHA256?.range(of: #"^[a-f0-9]{64}$"#, options: .regularExpression) != nil else {
-                    throw MenuError.message("AgentPane couldn’t verify its bundled service. Reinstall the app.")
+                    throw MenuError.message("Argus Prime couldn’t verify its bundled service. Reinstall the app.")
                 }
                 if self.workspace.explicitFolder && identity.data_dir != self.selectedRoot {
                     throw WorkspaceProblem.changed
@@ -1211,7 +1223,7 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
 
     private func rebuildMenu() {
         guard item != nil else { return }
-        let messages = [notice, readNotice, serviceNotice].filter { !$0.isEmpty }
+        let messages = [notice, readNotice, serviceNotice, artworkWarning ?? ""].filter { !$0.isEmpty }
         let message = messages.joined(separator: "\n")
         if workspace.notice != message { workspace.notice = message }
         if workspace.notificationsEnabled != notificationsEnabled { workspace.notificationsEnabled = notificationsEnabled }
@@ -1235,7 +1247,7 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
         if workspace.observed == .running { row(attentionLabel, nil, enabled: false) }
         if let failure = workspace.installFailure { row(failure.title, nil, enabled: false) }
         if workspace.startFailure != nil {
-            row(workspace.loginRecovery ?? "Open AgentPane to review the startup problem.", nil, enabled: false)
+            row(workspace.loginRecovery ?? "Open Argus Prime to review the startup problem.", nil, enabled: false)
         }
         for message in messages { row(message, nil, enabled: false) }
         rows.append(.separator)
@@ -1261,7 +1273,7 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
         if workspace.notificationsDenied { row("Notification settings…", #selector(notificationSettings)) }
         row("Show diagnostics folder", #selector(showDiagnostics), enabled: identity != nil)
         row("Refresh status", #selector(refresh), enabled: runner != nil && !busy)
-        row("Quit AgentPane and stop service", #selector(quit), needsRunner: true)
+        row("Quit Argus Prime and stop service", #selector(quit), needsRunner: true)
         updateMenuIcon()
         guard rows != menuRows else { return }
         menuRows = rows
@@ -1281,14 +1293,17 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
     private func updateMenuIcon() {
         let stopping = workspace.observed == .draining || workspace.shutdown == .stopping
         let running = workspace.observed == .running && !stopping
-        let label = "AgentPane · " + (stopping ? "Stopping" : running ? attentionLabel : workspace.serviceLabel)
+        let label = "Argus Prime · " + (stopping ? "Stopping" : running ? attentionLabel : workspace.serviceLabel)
         let needsAttention = running && attentionCount > 0
-        if menuSymbol?.stopping != stopping || menuSymbol?.attention != needsAttention {
-            menuSymbol = (stopping, needsAttention)
-            item.button?.image = AppIcon.menuSymbol(stopping: stopping, needsAttention: needsAttention)
+        let symbolChanged = menuSymbol?.brand != appearance.brand || menuSymbol?.stopping != stopping ||
+            menuSymbol?.attention != needsAttention
+        guard symbolChanged || menuLabel != label else { return }
+        if symbolChanged {
+            menuSymbol = (appearance.brand, stopping, needsAttention)
+            item.button?.image = AppIcon.menuSymbol(appearance, stopping: stopping, needsAttention: needsAttention)
         }
-        guard menuLabel != label else { return }
         menuLabel = label
+        item.button?.title = item.button?.image == nil ? label : ""
         item.button?.toolTip = label
         item.button?.setAccessibilityLabel(label)
     }
@@ -1330,7 +1345,7 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
         if action == .install && shown.login_enabled {
             let alert = NSAlert()
             alert.messageText = "Replace the service and turn off start at login?"
-            alert.informativeText = "Your data will stay in this folder. To restore automatic startup, choose Start the service at login in the AgentPane menu after installation."
+            alert.informativeText = "Your data will stay in this folder. To restore automatic startup, choose Start the service at login in the Argus Prime menu after installation."
             alert.addButton(withTitle: "Cancel")
             alert.addButton(withTitle: shown.installTitle)
             guard alert.runModal() == .alertSecondButtonReturn else { finishAction(); return }
@@ -1421,7 +1436,7 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
                     guard updated.generation == previous.generation,
                           updated.installed_executable_sha256 == previous.installed_executable_sha256,
                           updated.observed == .running, updated.desired_running, !updated.pending_installation else {
-                        throw MenuError.message("AgentPane couldn’t confirm that this service started. Refresh status before retrying.")
+                        throw MenuError.message("Argus Prime couldn’t confirm that this service started. Refresh status before retrying.")
                     }
                 } else {
                     guard updated.login_pending == nil, updated.login_enabled == (previous.nextLoginOperation == .enable) else {
@@ -1505,7 +1520,7 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
         }
         guard desktop.flushForms() else { presentWorkspace(); return .terminateCancel }
         guard let runner, let identity else {
-            return confirmAppOnlyQuit("AgentPane couldn’t identify the selected service") ? .terminateNow : .terminateCancel
+            return confirmAppOnlyQuit("Argus Prime couldn’t identify the selected service") ? .terminateNow : .terminateCancel
         }
         requestShutdown(runner, identity, terminating: sender)
         return .terminateLater
@@ -1563,7 +1578,7 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
                 details.append("Open or unverified chats · \(chats). Stopping ends their CLIs. Unsent input can be lost. Saved recordings stay on this Mac. No chat will restart automatically.")
             }
         } else {
-            details.append("AgentPane couldn’t verify the open chat count. Stopping can end live chats and lose unsent input.")
+            details.append("Argus Prime couldn’t verify the open chat count. Stopping can end live chats and lose unsent input.")
         }
         var affected = ""
         let verifying = !quitting && workspace.needsStopVerification
@@ -1575,7 +1590,7 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
             details.append("Stopping can interrupt agents and checks for the items below.")
             affected = names
         case .unknown:
-            details.append("AgentPane couldn’t check for active work. Stopping the service can interrupt agents and checks.")
+            details.append("Argus Prime couldn’t check for active work. Stopping the service can interrupt agents and checks.")
         case .idle: break
         }
         let discard = quitting && desktop.hasDraft
@@ -1620,12 +1635,12 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
     private func refuseShutdownForSelection(_ sender: NSApplication?) {
         invalidateObservation(.usualFolderChanged)
         if let sender {
-            let quit = confirmAppOnlyQuit("AgentPane couldn’t verify the usual data folder. No Stop request was sent.")
+            let quit = confirmAppOnlyQuit("Argus Prime couldn’t verify the usual data folder. No Stop request was sent.")
             if !quit { resumeAfterShutdown() }
             sender.reply(toApplicationShouldTerminate: quit)
         } else {
             let alert = NSAlert()
-            alert.messageText = "AgentPane didn’t send a Stop request"
+            alert.messageText = "Argus Prime didn’t send a Stop request"
             alert.informativeText = WorkspaceProblem.usualFolderChanged.localizedDescription
             alert.runModal()
             resumeAfterShutdown()
@@ -1702,7 +1717,7 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
     @objc private func notificationSettings() {
         guard let url = URL(string: "x-apple.systempreferences:com.apple.preference.notifications"),
               NSWorkspace.shared.open(url) else {
-            notice = "Open Notifications in System Settings or System Preferences and allow alerts for AgentPane."
+            notice = "Open Notifications in System Settings or System Preferences and allow alerts for Argus Prime."
             return
         }
     }
@@ -1778,7 +1793,7 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
             defer { Darwin.close(fd) }
             guard fsync(fd) == 0 else { throw MenuError.message("Notification history could not be saved durably.") }
             return true
-        } catch { ledgerReady = false; notice = "Couldn’t save notification history. Alerts are off until you reopen AgentPane."; return false }
+        } catch { ledgerReady = false; notice = "Couldn’t save notification history. Alerts are off until you reopen Argus Prime."; return false }
     }
 
     private func reconcileNotifications() {
@@ -1801,8 +1816,8 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
               workspace.live?.incarnation == delivery.incarnation else { return }
         let selection = selectionGeneration
         let content = UNMutableNotificationContent()
-        content.title = "AgentPane needs your attention"
-        content.body = "Open AgentPane to review the current item. No action has been approved."
+        content.title = "Argus Prime needs your attention"
+        content.body = "Open Argus Prime to review the current item. No action has been approved."
         content.sound = .default
         content.userInfo = ["instance_key": identity.instance_key, "attention_id": delivery.attention,
                             "episode_key": delivery.episode]

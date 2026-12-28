@@ -1,8 +1,25 @@
-# AgentPane for Android and iPhone
+# Argus Prime for Android and iPhone
 
 Use one awake Mac and one phone on the same private network. The Mac runs
 the agents with its existing CLI setup. Keep the AgentPane service running.
 You can close the Mac window. The phone needs no provider account.
+
+## Appearance
+
+Open **Settings** to see **Appearance**. Choose **Jade** (the default),
+**Vermilion** or **Periwinkle**. Your phone remembers its own choice and
+follows the system light or dark mode. You can change colors offline or
+before pairing.
+
+If you see **Icon pending**, finish your edit first. On the **Mac** tab
+or the empty pairing screen, wait for other work to finish. Open
+**Settings** and choose **Apply icon**. You can also use this to clear
+duplicate icons after an interrupted change. The app never applies a
+pending icon automatically.
+
+Your iPhone may show a notice. On Android, the launcher can tint the
+icon, take time to update or require you to pin the shortcut again.
+If icon changes are unavailable, the selected colors still apply.
 
 ## Build from source
 
@@ -158,7 +175,7 @@ work on the Mac.
    commit using the Mac's signed-in GitHub CLI. Keep the Mac awake and
    connected. The phone needs no GitHub credentials.
 
-For a merge requested from a phone, AgentPane requires the Mac's GitHub
+For a merge requested from a phone, Argus Prime requires the Mac's GitHub
 account to have exactly the `WRITE` role, a clean and approved pull request
 and green checks. With `MAINTAIN` or `ADMIN`, you can still request
 publication from the phone. Review merge eligibility directly on the Mac.

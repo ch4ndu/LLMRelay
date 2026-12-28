@@ -17,7 +17,11 @@ use std::str::FromStr;
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Parser)]
-#[command(name = "agentpane", version, about = "Local AgentPane workflow host")]
+#[command(
+    name = "agentpane",
+    version,
+    about = "{ • } Argus Prime local workflow host"
+)]
 pub struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -25,7 +29,7 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Run the local AgentPane service on its private sockets.
+    /// Run the local Argus Prime service on its private sockets.
     Serve(ServeArgs),
     /// Review an unsigned catalog or validate a signed release offline.
     #[command(subcommand)]
@@ -275,7 +279,7 @@ struct AttachArgs {
     cmux_binding_revision: Option<i64>,
 }
 
-/// Shows the generated output export of one AgentPane history pane in
+/// Shows the generated output export of one Argus Prime history pane in
 /// a read-only pager. It accepts a view ID only, never a file path.
 #[derive(Debug, Args)]
 struct HistoryArgs {
@@ -1797,7 +1801,7 @@ async fn run_history(args: HistoryArgs) -> Result<()> {
     let error = history_pager_command(export, term.as_deref()).exec();
     Err(error).with_context(|| {
         format!(
-            "could not start the secure pager {}; read this output in AgentPane instead",
+            "could not start the secure pager {}; read this output in Argus Prime instead",
             crate::cmux::HISTORY_PAGER
         )
     })
@@ -2490,7 +2494,7 @@ async fn return_role_keyboard(
     }
     match record["role_tool_inventory"].as_str() {
         Some("keyboard_returned") => {
-            println!("AgentPane already has keyboard control.");
+            println!("Argus Prime already has keyboard control.");
             return Ok(());
         }
         Some("listed") => {}
@@ -2531,7 +2535,7 @@ async fn return_role_keyboard(
         },
     )
     .await?;
-    println!("Returned keyboard control to AgentPane.");
+    println!("Returned keyboard control to Argus Prime.");
     Ok(())
 }
 
@@ -2731,11 +2735,11 @@ async fn run_attach(args: AttachArgs) -> Result<()> {
             "attached with input ownership; Ctrl-] detaches without stopping the provider",
         );
     } else if attached.result["control_available"] == false {
-        attachment_notice("This session is view only. Review permission requests in AgentPane. Press Ctrl-] to detach without stopping the provider.");
+        attachment_notice("This session is view only. Review permission requests in Argus Prime. Press Ctrl-] to detach without stopping the provider.");
     } else if persistent_cmux_surface {
-        attachment_notice("attached view-only to the persistent cmux surface; AgentPane Take or Release changes a revision on this same authenticated connection. Ctrl-] detaches without stopping the provider");
+        attachment_notice("attached view-only to the persistent cmux surface; Argus Prime Take or Release changes a revision on this same authenticated connection. Ctrl-] detaches without stopping the provider");
     } else if args.view_only {
-        attachment_notice("attached read-only; output remains connected without an input lease. Ctrl-] detaches, and AgentPane Take keyboard control opens a separate explicit control attachment");
+        attachment_notice("attached read-only; output remains connected without an input lease. Ctrl-] detaches, and Argus Prime Take keyboard control opens a separate explicit control attachment");
     } else {
         attachment_notice(
             "Attached in view-only mode because another terminal has keyboard control. Rerun with --takeover to take control.",
@@ -2861,7 +2865,7 @@ async fn run_attach(args: AttachArgs) -> Result<()> {
                         } else if next_owns_input
                             && persistent_authority != PersistentCmuxInputAuthority::Control
                         {
-                            attachment_notice("AgentPane keyboard-control intent is active on this authenticated attachment; Ctrl-] detaches and releases it without stopping the provider");
+                            attachment_notice("Argus Prime keyboard-control intent is active on this authenticated attachment; Ctrl-] detaches and releases it without stopping the provider");
                             if let Some((rows, cols)) = terminal_size() {
                                 next_owns_input = attachment_input_request(
                                     &mut connection,
@@ -2873,7 +2877,7 @@ async fn run_attach(args: AttachArgs) -> Result<()> {
                             last_renewal = Instant::now();
                         } else if !next_owns_input && owns_input {
                             attachment_notice(response.result["message"].as_str().unwrap_or(
-                                "keyboard control returned to view-only; submit a new explicit AgentPane Take request to try again",
+                                "keyboard control returned to view-only; submit a new explicit Argus Prime Take request to try again",
                             ));
                         }
                         persistent_authority = next_authority;
@@ -2907,7 +2911,7 @@ async fn run_attach(args: AttachArgs) -> Result<()> {
                         if connection.is_poisoned() {
                             return Err(error);
                         }
-                        attachment_notice(&format!("input ownership ended ({error:#}); this attachment is now view-only; submit a new explicit AgentPane Take request to try again"));
+                        attachment_notice(&format!("input ownership ended ({error:#}); this attachment is now view-only; submit a new explicit Argus Prime Take request to try again"));
                     }
                 }
             }

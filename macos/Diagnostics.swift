@@ -407,15 +407,15 @@ private struct ServiceDiagnostics: View {
                     Text("A backup was saved, but older copies could not be removed. Check storage and permissions.")
                 }
                 if backup["durability_warning"].flag || backup["outcome"] == "publication_durability_unconfirmed" {
-                    Text("Keep the latest copy. AgentPane could not confirm that it was saved safely.")
+                    Text("Keep the latest copy. Argus Prime could not confirm that it was saved safely.")
                 }
                 switch backup["outcome"].text {
                 case "chat_deferred":
-                    Text("Close all chats to let AgentPane retry the delayed backup automatically.")
+                    Text("Close all chats to let Argus Prime retry the delayed backup automatically.")
                 case "unpublished":
-                    Text("Backup failed. Check the destination. AgentPane will try again at the next interval.")
+                    Text("Backup failed. Check the destination. Argus Prime will try again at the next interval.")
                 case "unknown":
-                    Text("AgentPane could not verify the backup history.")
+                    Text("Argus Prime could not verify the backup history.")
                 default: EmptyView()
                 }
             }
@@ -442,7 +442,7 @@ private struct ServiceDiagnostics: View {
         let detail = event["detail"]
         return VStack(alignment: .leading, spacing: 4) {
             if deferred && code == "coordinator.tick" {
-                Text("A workflow step failed. AgentPane will retry it.").font(.headline)
+                Text("A workflow step failed. Argus Prime will retry it.").font(.headline)
             } else if deferred && code == "recipe.intake" {
                 Text("The service will try to create this scheduled draft again.").font(.headline)
             } else if code == "coordinator.tick" && event["outcome"] == "completed" {
@@ -683,7 +683,7 @@ private struct AgentDiagnostics: View {
         let current = rows.map { $0.currentCapability(loaded == stamp ? bindings : [], capabilities: capabilities) }
         let previous = capabilities.filter { item in !current.contains { !$0.isNull && $0.id == item.id } }
         DiagnosticCard(title: "Agent check history", symbol: "checkmark.shield") {
-            Text("Project setup saves these checks. AgentPane confirms access again before work starts.")
+            Text("Project setup saves these checks. Argus Prime confirms access again before work starts.")
             if !model.project.isNull {
                 let access = model.teamAccess(model.project, ticket: model.task)
                 if access.folderChanged || (model.task["lifecycle"] == "backlog" && access.applies(to: model.task, project: model.project)) {
@@ -1039,7 +1039,7 @@ private struct RestartPanel: View {
         if !scope.hidden.isEmpty && !scope.stale {
             Text("Hidden sessions are also selected. Choose Show all sessions to review them.").font(studio.secondary.bold())
         }
-        Text("AgentPane checks one session now or queues up to four if you select several. Resuming can use credits.")
+        Text("Argus Prime checks one session now or queues up to four if you select several. Resuming can use credits.")
             .font(studio.secondary)
         HStack {
             Button("Clear selection") { selection = [:] }.desktopAction(.secondary).disabled(selection.isEmpty)
@@ -2132,16 +2132,16 @@ private struct ProviderFailures: View {
             Text(verbatim: hold["cause"].text).font(.headline)
             Text(verbatim: hold["remedy"].text)
             if hold["expires_at"].recorded {
-                Text("AgentPane will wait until \(hold["expires_at"].localTime). Your provider may reset at a different time.")
+                Text("Argus Prime will wait until \(hold["expires_at"].localTime). Your provider may reset at a different time.")
             }
             Text("Check the provider’s limit first. Lifting this app hold won’t reset your quota. Approved work may continue later and use credits.")
             DiagnosticDetails("Hold " + hold.id, hold["created_at"].localTime, hold["attribution"].words, hold["source"].words,
                               hold["failure_hook_event_id"].text, hold["history_observation_id"].text,
                               hold["role_generation_id"].text, hold["transcript_epoch"].text)
-            Button("Lift AgentPane hold…") { release(hold, session: session) }
+            Button("Lift Argus Prime hold…") { release(hold, session: session) }
                 .desktopAction(.primary)
                 .disabled(model.pending != nil || !canRelease(hold, session: session))
-                .accessibilityLabel("Lift AgentPane hold \(hold.id)")
+                .accessibilityLabel("Lift Argus Prime hold \(hold.id)")
             if !canRelease(hold, session: session) {
                 Text("Refresh after the service confirms that this session and its process group have stopped.")
             }
@@ -2172,7 +2172,7 @@ private struct ProviderFailures: View {
         Ticket \(hold["task_id"].text) · Version \(hold["task_version"].metric) · Run \(hold["attempt_id"].text)
         Session \(session.id) · Hold \(hold.id)
         """
-        model.submit("/api/command", body: command, confirm: "Lift AgentPane hold", detail: detail, onSuccess: { reply in
+        model.submit("/api/command", body: command, confirm: "Lift Argus Prime hold", detail: detail, onSuccess: { reply in
             switch reply["result"]["state"].text {
             case "released": model.showError("Hold released. Check Decisions for available actions.")
             case "expired": model.showError("The cooldown had already ended. Nothing changed.")

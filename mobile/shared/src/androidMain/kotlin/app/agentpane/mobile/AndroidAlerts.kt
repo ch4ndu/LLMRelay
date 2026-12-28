@@ -245,7 +245,7 @@ private class AndroidInbox(private val context: Context) {
                 if (next.message != null) {
                     val notification = Notification.Builder(context, CHANNEL)
                         .setSmallIcon(android.R.drawable.ic_dialog_info)
-                        .setContentTitle("AgentPane")
+                        .setContentTitle("Argus Prime")
                         .setContentText(next.message)
                         .setContentIntent(host.inboxIntent())
                         .setVisibility(Notification.VISIBILITY_PRIVATE)

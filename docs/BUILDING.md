@@ -125,11 +125,18 @@ test service. It leaves the default instance and start at login unchanged.
 On failure, the script reports the retained test path and instance-specific
 commands. To check a packaged copy, pass the path to `AgentPane.app/Contents/Helpers/agentpane`.
 
-The app bundles the six icon palettes in `macos/Icons/`. Flare is the default
-in `macos/Info.plist`. The bundle check compares each packaged icon with its
-source and records its hash in the verification receipt. When replacing a
-palette, export the standalone ICNS from Icon Composer with
-`xcrun actool --standalone-icon-behavior all` to include all ten sizes.
+The Mac app displays **Argus Prime**. Keep the bundle, executable and
+short name `AgentPane`, identifier `com.agentpane.menu` and helper
+`Contents/Helpers/agentpane`. The bundle check expects exactly the 15
+files in `macos/Icons/`. It compares each resource with its source and
+records the hashes in the verification receipt.
+
+- `SwitchboardJade.icns` is the bundled default. The running Dock can
+  also use Switchboard Vermilion, Switchboard Periwinkle or one of the
+  six Classic icons. Each ICNS must contain all ten sizes.
+- Scope Double and Lookout each have three PNGs. Keep them identical to
+  their counterparts in `mobile/branding/`.
+
 Check the file icon in Finder on macOS 26 for an extra frame around the tile.
 
 The service communicates through private local sockets. Building AgentPane requires no JavaScript toolchain or web assets.

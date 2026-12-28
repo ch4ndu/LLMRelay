@@ -111,7 +111,7 @@ struct TicketRole: Equatable, Codable {
     var summary: String { complete ? "\(ticketLabel(provider)) · \(model) · \(effort)" : "Not configured" }
     var managerWatchNotice: String? {
         guard complete else { return nil }
-        return "You can guide the Manager in Watch on supported versions of \(ticketLabel(provider)). AgentPane checks compatibility before starting."
+        return "You can guide the Manager in Watch on supported versions of \(ticketLabel(provider)). Argus Prime checks compatibility before starting."
     }
 
     static var suggestedWriters: [TicketRole] {
@@ -3061,7 +3061,7 @@ private struct TicketCheckout: View {
             startControls(active)
             if let action = scheduler.progress.remedy, action != .refresh { remedy(action) }
         } else if let run = scope.model.preparation, run.taskID == task.id && task["lifecycle"] == "backlog" {
-            Text("This task stays saved while AgentPane checks access.")
+            Text("This task stays saved while Argus Prime checks access.")
         } else if !task.editable {
             Text("This task is no longer available to start. Review its history.")
         } else if task["attention"] == "run_next_requested" {
@@ -3150,7 +3150,7 @@ private struct TicketCheckout: View {
                     if task["lifecycle"] == "backlog" {
                         Text(task.single
                              ? "You’ll review a local folder access check before the agent starts work."
-                             : "AgentPane will ask before testing the team in this folder. Checks can use provider quota.")
+                             : "Argus Prime will ask before testing the team in this folder. Checks can use provider quota.")
                     }
                     if task.editable {
                         Button("Review separate workspace option") { edit(.workflow) }.disabled(scope.execution.isNull)
@@ -3162,7 +3162,7 @@ private struct TicketCheckout: View {
                     }
                 }
                 if workflow["checkout_authorized"].flag && scopeValid {
-                    Text("You approved this folder for this task. AgentPane checks access before work starts.").font(.callout)
+                    Text("You approved this folder for this task. Argus Prime checks access before work starts.").font(.callout)
                 } else if task["lifecycle"] == "ready" {
                     Text("In Workflow, save the workspace choice to return this task to Drafts for authorization.")
                 }

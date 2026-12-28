@@ -19,6 +19,18 @@ Start with an awake Mac. Repeat on Android and iPhone. Follow the
 [phone setup and trial](../mobile/README.md#connect) and the
 [route and grant checks](MOBILE_ARCHITECTURE.md#qualification).
 
+- [ ] **Phone appearance.** Before pairing, offline and after pairing, open
+  **Settings** and change Jade, Vermilion and Periwinkle. Check dark and
+  light modes, a narrow screen, large text and a screen reader. Dismiss
+  Settings with a typed or scanned pairing offer and then with an unsent
+  message. Keep input and focus intact. Expect colors only during editing.
+- [ ] **Phone icon.** Use **Apply icon** from the idle Mac tab or empty
+  pairing screen. Interrupt a change, return, retry and relaunch. Check for
+  one usable launcher on Android 26–32 and 33+ with system tint off and on.
+  Check the iPhone system notice and an unsupported or declined change.
+  Confirm no prompts on restart. Upgrade without restarting the Mac service.
+  Check the same grant and projects, existing widget and notification taps,
+  revoked access and fresh Inbox data. Stop for lost input or access.
 - [ ] **Pair and monitor.** Verify the six digits and selected projects on LAN.
   Refuse an incorrect or expired offer. With monitoring alone, confirm there
   are no action controls. Try manual pairing and denied camera or network access.
@@ -151,8 +163,16 @@ the trial. Label synthetic workloads and isolated build changes.
 - [ ] **Shell controls.** Exercise the menu bar, notification routing and denial,
   project switcher, Settings, +, Quick add without a project and shortcuts for
   create, find, refresh, navigation, save and confirm. Preserve edits and input ownership.
-- [ ] **Appearance.** Check six themes, light and dark modes, density, icon
-  and persistence. Verify focus order, keyboard, VoiceOver, large text, small
+- [ ] **Mac appearance.** Confirm Argus Prime in the window, menu and About.
+  Check Jade on a fresh install. Switch to Vermilion and Periwinkle offline.
+  Verify the running Dock, menu symbol and distinct stopping and attention
+  badges. Check first setup, empty Queue and filtered results. Quit and
+  confirm Jade in Finder and the closed Dock.
+- [ ] **Upgrade.** Reopen usual and explicit folders. Confirm the same
+  service, saved choices and `agentpane` command. Check all six Classic
+  themes and icons independently, including Flare. Switch away and back.
+  Check System, Light and Dark after reconnect, relaunch and Start fresh.
+  Verify focus order, keyboard, VoiceOver, large text, small
   windows, scrolling, contrast and text cues. Keep decisions distinguishable
   from terminal and diff colors. Change all four density settings and
   verify earlier choices and independent font settings in open windows.

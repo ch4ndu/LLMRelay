@@ -4,7 +4,7 @@ import SwiftUI
 let tripReviewTerms = "New TRIP tasks include up to five automatic plan reviews, five code reviews and one fresh final review. One final repair includes a retained recheck and a fresh final follow-up. These calls can use credits. Later runs share unused allowances. Review limits and exceptions in Decisions."
 let originalFolderWarning = "Changes affect your files immediately, including uncommitted work. Git-ignored files may be visible and aren’t tracked in the change report. Avoid editing this folder elsewhere during the task. Stopping leaves edits in place."
 let originalFolderStartNotice = "Switch to Automatic on the board to start original folder tasks."
-let providerPromptNotice = "Full access covers AgentPane’s approvals for this task. Your provider may still ask you to sign in, trust a folder or approve a tool. Check Watch for prompts when a session starts or goes quiet, even if you receive no notification."
+let providerPromptNotice = "Full access covers Argus Prime’s approvals for this task. Your provider may still ask you to sign in, trust a folder or approve a tool. Check Watch for prompts when a session starts or goes quiet, even if you receive no notification."
 
 func taskAccessIssue(main: Bool, providers: [String]) -> String? {
     if main {
@@ -177,7 +177,7 @@ extension PreparationScope {
         let queue = TicketQueueState(task: task, project: project, decisions: state["decisions"].items)
         guard queue.canQueue else { return .blocked(queue.progress.message) }
         let authority = writer == nil
-            ? "AgentPane approves the plan after independent review. Only the Implementer can edit files. Other roles stay read-only."
+            ? "Argus Prime approves the plan after independent review. Only the Implementer can edit files. Other roles stay read-only."
             : "The selected agent can edit files in this workspace."
         let criteria = task.additionalTaskCriteria.map { "• " + $0.text }.joined(separator: "\n")
         let details = [
@@ -236,7 +236,7 @@ extension PreparationScope {
             let plan = state.workspacePlan(for: task)
             effects += "\n\n" + task.taskConcurrency + "\n" + plan.workspaceRunSummary
             effects += plan["fresh_plan_parent"].present ? "\n\n" + plan.reservationNotice :
-                "\n\nAgentPane checks this branch and any selected versions at reservation. Unselected edits stay in the original folder."
+                "\n\nArgus Prime checks this branch and any selected versions at reservation. Unselected edits stay in the original folder."
             effects += " The first real task can use provider credits. Missing evidence can pause work for your review."
         }
         if writer == nil { effects += "\n\n" + tripReviewTerms }

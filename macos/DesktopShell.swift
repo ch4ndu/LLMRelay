@@ -248,7 +248,6 @@ private struct StudioWorkspace: View {
     @State private var offlineSettings: FocusSettingsSection?
     @State private var noticeHeight: CGFloat = 0
     @AppStorage("workspaceAppearance") private var appearance = "system"
-    @AppStorage("workspaceIcon") private var appIcon: AppIcon = .flare
 
     private var offline: Bool { model.readOnly || model.state.isNull || workspace.observed != .running }
     private var visiblePage: DesktopPage { offline ? offlinePage ?? model.page : model.page }
@@ -270,10 +269,7 @@ private struct StudioWorkspace: View {
         }
         .background(InitialDialogFocus().frame(width: 0, height: 0))
         .disabled(workspace.shutdown != nil)
-        .onAppear {
-            applyAppearance()
-            appIcon.apply()
-        }
+        .onAppear { applyAppearance() }
         .onChange(of: offline) { disconnected in
             guard !disconnected else { return }
             offlinePage = nil
@@ -290,7 +286,6 @@ private struct StudioWorkspace: View {
             offlineSettings = nil
         }
         .onChange(of: appearance) { _ in applyAppearance() }
-        .onChange(of: appIcon) { $0.apply() }
         .sheet(item: Binding(get: { model.confirmation }, set: { if $0 == nil { model.cancelConfirmation() } })) { review in
             if review.endsTask {
                 EndConfirmation(model: model, review: review).desktopDialog()
@@ -378,14 +373,14 @@ private struct StudioWorkspace: View {
         }
         if workspace.notificationsDenied {
             HStack {
-                Text("Notifications are off in macOS. Allow AgentPane alerts, then check Settings.")
+                Text("Notifications are off in macOS. Allow Argus Prime alerts, then check Settings.")
                 Spacer()
                 Button("Notification settings") { send(.notificationSettings) }
             }.padding(studio.gap)
             Divider()
         }
         if let status = workspace.status, status.needsUpdate && status.observed == .running {
-            notice("This app and the installed service differ. When work is idle, choose Stop service in the AgentPane menu, then Update service.")
+            notice("This app and the installed service differ. When work is idle, choose Stop service in the Argus Prime menu, then Update service.")
         }
         if model.workspaceIndex.restoreHeld {
             HStack {
@@ -411,7 +406,7 @@ private struct StudioWorkspace: View {
             Divider()
         }
         if model.reconnecting {
-            notice("Reconnecting… You can read your work while AgentPane checks for changes.")
+            notice("Reconnecting… You can read your work while Argus Prime checks for changes.")
         } else if let error = model.problem {
             notice(error.localizedDescription)
         } else if let problem = workspace.problem {
@@ -423,7 +418,7 @@ private struct StudioWorkspace: View {
         if model.hasOlderJournal {
             notice(DesktopError.olderJournal.localizedDescription)
         } else if !offline && (!model.storageAvailable || !model.formsAvailable) {
-            notice("AgentPane can’t verify local requests or drafts. Check storage on this Mac and refresh.")
+            notice("Argus Prime can’t verify local requests or drafts. Check storage on this Mac and refresh.")
         }
         if !model.message.isEmpty { notice(model.message, dismiss: true) }
         if let pending = model.pending {
@@ -515,10 +510,10 @@ private struct StudioWorkspace: View {
     private var navigation: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: studio.gap) {
-                if let image = appIcon.image {
-                    Image(nsImage: image).resizable().frame(width: 28, height: 28)
+                HStack(spacing: studio.rowGap) {
+                    StudioArtwork(artwork: .scope, size: 28)
+                    Text("Argus Prime").font(.title3.bold()).foregroundColor(studio.colors.heading)
                 }
-                Text("AgentPane").font(.title3.bold()).foregroundColor(studio.colors.heading)
                 Spacer(minLength: 0)
                 DesktopHelp("Keyboard shortcuts", "Press ⌘N for a new task, ⌘F to search the board and ⌘R to refresh. ⌘W closes the window and keeps work running. ⌘1 reopens it. Quit stops the app and service.", explainTrip: true)
             }.padding(.horizontal, studio.gap).frame(minHeight: studio.metrics.navigationHeight)
@@ -857,7 +852,8 @@ private struct StudioWorkspace: View {
     @ViewBuilder private var destination: some View {
         switch model.page {
         case .inbox where model.queueFocus != nil:
-            FocusQueue(model: model)
+            FocusQueue(model: model, connected: !offline && workspace.problem == nil &&
+                       workspace.installationIssue == nil && workspace.folderRecovery.isEmpty)
         case .inbox:
             if model.selectedTask == nil {
                 VStack {

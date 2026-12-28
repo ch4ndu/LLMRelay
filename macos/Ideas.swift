@@ -1263,7 +1263,7 @@ struct IdeaEditor: View {
 
     private var review: String {
         let baseline = main ? owner["base_revision"].text :
-            "Starting branch · " + first["startingBranch"].text + "\nAgentPane checks its local commit at reservation. " + localReviewNotice
+            "Starting branch · " + first["startingBranch"].text + "\nArgus Prime checks its local commit at reservation. " + localReviewNotice
         var lines = [owner["display_name"].text, owner["repository_path"].text, baseline,
                      workflow.summary(execution), first.prioritySummary,
                      fullAccess ? "Full access requires a separate approval." : "Usual prompts"]

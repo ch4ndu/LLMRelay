@@ -126,7 +126,7 @@ struct TaskEnd {
         if task["task_access"]["state"].oneOf("active", "blocked") {
             lines.append("Full access ends with this task. A new draft needs its own authorization.")
         }
-        lines.append("AgentPane will stop work on this task and verify that its processes have exited. Local history and any published branch or pull request will stay in place.")
+        lines.append("Argus Prime will stop work on this task and verify that its processes have exited. Local history and any published branch or pull request will stay in place.")
         if row["original"].flag { lines.append("Original folder edits stay in place, including uncommitted changes.") }
         let count = row["workspace_count"].number ?? 0
         lines.append(count == 0 ? "No workspace to keep. History stays available." : "Workspaces kept for inspection · \(count)")
@@ -354,7 +354,7 @@ struct EndTaskControls: View {
                     if end.row["reason"].present { Text(verbatim: end.row["reason"].text).textSelection(.enabled) }
                 }
                 if end.phase.inProgress {
-                    Text("Work stays blocked until AgentPane verifies that all processes have stopped.")
+                    Text("Work stays blocked until Argus Prime verifies that all processes have stopped.")
                     if (end.row["workspace_count"].number ?? 0) > 0 { Text("The workspace stays reserved.") }
                     if let choice = end.choice { Text(choice.summary) }
                     if end.phase == .held && model.page != .decisions {
@@ -432,7 +432,7 @@ struct EndConfirmation: View {
         VStack(alignment: .leading, spacing: 9) {
             Text(review.retryingEnd ? "Retry ending this task?" : "End this task?")
                 .font(.title2.bold()).accessibilityAddTraits(.isHeader)
-            Text("AgentPane will verify that work has stopped. Local history and any published branch or pull request will stay in place.")
+            Text("Argus Prime will verify that work has stopped. Local history and any published branch or pull request will stay in place.")
                 .fixedSize(horizontal: false, vertical: true)
             Text(end?.row["workspace_count"].number == 0
                  ? "No workspace to keep. History stays available."

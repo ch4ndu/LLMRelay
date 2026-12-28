@@ -147,7 +147,7 @@ struct TaskReport: Identifiable, Equatable {
         header {border-bottom:1px solid #8888} h1 {line-height:1.2}
         section {white-space:pre-wrap;margin:24px 0} footer {border-top:1px solid #8888;font-size:14px}
         </style></head><body><main>
-        <header><p>AgentPane · \(escape(title))</p><h1>\(escape(taskTitle))</h1><p>\(escape(status))</p></header>
+        <header><p>Argus Prime · \(escape(title))</p><h1>\(escape(taskTitle))</h1><p>\(escape(status))</p></header>
         <section>\(escape(text))</section>
         <footer><p>Task \(escape(sourceKey.scope.taskID)) · Run \(escape(sourceKey.attemptID))</p>
         <p>Source \(escape(source))</p><p>Revision \(escape(revision))</p></footer>
@@ -163,10 +163,10 @@ enum ReportUnavailable: String, LocalizedError {
         let reason: String
         switch self {
         case .missing: reason = "The file is missing."
-        case .unsafe: reason = "AgentPane cannot safely open this path."
+        case .unsafe: reason = "Argus Prime cannot safely open this path."
         case .stale: reason = "This link belongs to an older version."
         case .tooLarge: reason = "The file is too large to preview."
-        case .invalid: reason = "AgentPane could not verify this document."
+        case .invalid: reason = "Argus Prime could not verify this document."
         case .unavailable: reason = "This document is unavailable."
         }
         return reason + " Look for a saved copy in Reports or History."

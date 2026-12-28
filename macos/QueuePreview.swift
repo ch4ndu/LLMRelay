@@ -10,7 +10,7 @@ extension J {
         if record["state"] == "merged" {
             let branch = workspacePlan(for: task)["branch"]
             let start = branch.validStartingBranch ? "starting branch “\(branch.text)”" : "starting point"
-            return "\(name) merged on GitHub. Check that this task’s \(start) includes the merged changes, then refresh. AgentPane leaves your checkout unchanged."
+            return "\(name) merged on GitHub. Check that this task’s \(start) includes the merged changes, then refresh. Argus Prime leaves your checkout unchanged."
         }
         return "\(name) still needs a confirmed merge. Open Changes on that task and review the pull request."
     }

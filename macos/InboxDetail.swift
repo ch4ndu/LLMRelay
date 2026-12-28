@@ -289,7 +289,7 @@ private struct TaskPage: View {
                 Text("This task is paused. Full access is still on. Resume in Decisions.")
                 Button("Open Decisions") { open(.decisions) }.desktopAction(.navigation)
             } else if state == "active" {
-                Text("AgentPane can approve work and checks for this task. You still review the result.")
+                Text("Argus Prime can approve work and checks for this task. You still review the result.")
             } else if state == "revoked" {
                 Text("Automatic approvals have stopped. Check the task’s status in Decisions before continuing.")
                 Button("Open Decisions") { open(.decisions) }.desktopAction(.navigation)

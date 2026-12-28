@@ -1,10 +1,15 @@
-# AgentPane
+# Argus Prime
 
 [Current milestones](docs/MILESTONES.md) · [Release checklist](docs/STABILIZATION_CHECKLIST.md) · [Product requirements](PRD.md) · [Android and iPhone](mobile/README.md)
 
-Open a Git project, describe a task and review the result. AgentPane is a native macOS app with a board, a persistent queue and live agent sessions. You can use one agent for a small fix and a saved team for a larger change in the same project.
+Open a Git project, describe a task and review the result. Argus Prime is a native macOS app with a board, a persistent queue and live agent sessions. You can use one agent for a small fix and a saved team for a larger change in the same project.
 
-AgentPane uses Codex, Claude Code and Google Antigravity (AGY) through their command-line tools. Sign in with each tool you want to use. Model calls use your account’s allowance. The Mac app connects to a local service through private sockets. There’s no web dashboard or browser sign-in.
+Argus Prime uses Codex, Claude Code and Google Antigravity (AGY) through their command-line tools. Sign in with each tool you want to use. Model calls use your account’s allowance. The Mac app connects to a local service through private sockets. There’s no web dashboard or browser sign-in.
+
+The app appears as **Argus Prime**. The installed file is still
+`AgentPane.app`, the command is `agentpane` and your existing data stays
+in the same folder. Service messages and saved records can still say
+AgentPane.
 
 ## Before you start
 
@@ -12,15 +17,17 @@ Use macOS 12 or later, Git and a build for your Mac’s processor architecture.
 Each local package targets the architecture on which it was built. Install and
 sign in to the provider tools you intend to use.
 
-Local packages are not notarized. Open AgentPane from Applications. If macOS
+Local packages are not notarized. Open Argus Prime from Applications. If macOS
 blocks an unidentified developer, first verify the source and integrity of the
 build. For a trusted copy, follow [Apple’s first-open instructions](https://support.apple.com/en-us/102445)
 under **Privacy & Security**. Stop if macOS reports damage or malware.
 
-## Start AgentPane
+<a id="start-agentpane"></a>
+
+## Start Argus Prime
 
 1. Extract the [ZIP](docs/BUILDING.md#package-contents) or open the disk image and drag **AgentPane.app** to **Applications**. Open the app, check the data folder and choose **Set up and start**.
-2. Open the project menu at the top right and choose **Add project…**. Select an existing local Git repository or paste its full path. Use a repository without submodules. Keep AgentPane and its data folder outside the project.
+2. Open the project menu at the top right and choose **Add project…**. Select an existing local Git repository or paste its full path. Use a repository without submodules. Keep the app and its data folder outside the project.
 3. Choose **Review project…**. Check the name, folder, branch, starting commit and local changes. Confirm **Add project**. This opens the board without using credits.
 4. Choose **Finish setup**. Set up **Single agent** or **TRIP team** for this project. The Tools step checks local versions and sign-in without using model credits. You can skip tools you won’t use. Eligible agents and teams can start in a separate workspace after local checks. The first real task can use credits. You can also review and approve a separate paid test. See [Project setup](docs/PROJECT_SETUP.md#choose-your-setup-path) for the steps and how to resume.
 5. When setup finishes, choose **Open board**, then **+** (⌘N) in the top right. To add the other workflow later, open **Project settings → Setup**.
@@ -31,7 +38,7 @@ Open **Queue** to see work that needs a decision and to watch running tasks. Use
 
 Open the **Tasks** menu to switch between Ideas, Up next, Board, Templates, Schedules, Done and History. Choose a project for sections that need one. Use **Memory** to check the source of a lesson before reusing it.
 
-Click the gear (⌘,) for **Settings**. **Appearance** has six themes, System, Light and Dark modes, two spacing options and a separate app icon. Open **AI tools** or **Saved teams** to manage your choices. **Service and recovery** shows the local service controls.
+Click the gear (⌘,) for **Settings**. In **Appearance**, choose Jade, Vermilion or Periwinkle for a matching accent and Dock icon. Choose **Classic** for the earlier themes and icons. Set the mode and density separately. Open **AI tools** or **Saved teams** to manage your choices. **Service and recovery** shows the local service controls.
 
 Choose which projects and events can send [Slack alerts](docs/OPERATIONS.md#slack-alerts) in **Settings → Notifications → Slack**. **Send generic test** checks the connection. Project setup and validation prompts, including requests to approve a one-time report, appear only on your Mac. Open [project setup](docs/PROJECT_SETUP.md#capability-checks-and-setup-recovery) to review them.
 
@@ -44,7 +51,7 @@ You can save an idea before you set up a project. When you're ready to run it, c
 | **Single agent** | One agent makes the change in the folder you approve. | The result and any checks you selected. |
 | **TRIP** | A Manager coordinates an Explorer, Plan Reviewer, Implementer, Code Reviewer and a fresh Final Verifier. | The plan, permission to change files, checks and final result. |
 
-New to TRIP? Open **How TRIP works** in setup or **Saved teams**. A preset saves each role’s provider, model and effort. Choose a preset in setup to check it for this project. New tasks show presets that match the verified team. AgentPane includes its own TRIP workflow and leaves standalone skills and CLI preferences alone.
+New to TRIP? Open **How TRIP works** in setup or **Saved teams**. A preset saves each role’s provider, model and effort. Choose a preset in setup to check it for this project. New tasks show presets that match the verified team. Argus Prime includes its own TRIP workflow and leaves standalone skills and CLI preferences alone.
 
 Review the selection, access and **Where to work** before starting.
 
@@ -67,7 +74,9 @@ Closing a changed form can leave unsent edits on this Mac. Reopen the local draf
 
 [Resume a local draft or turn a saved idea into a task](docs/OPERATIONS.md#saved-drafts).
 
-### When AgentPane asks to check access
+<a id="when-agentpane-asks-to-check-access"></a>
+
+### When Argus Prime asks to check access
 
 Keep the app open. Approved checks can continue while you browse. Choose **Return to setup** or **Return to task** in the banner to finish. **Checks can use credits even in Manual mode.**
 
@@ -114,7 +123,7 @@ Search **Memory → Ledger** for a file, agent or earlier task. Open the source,
 
 Agents receive cited findings and may get up to three observations from accepted work when a related task has matching files. The Final Verifier starts fresh, so include every requirement in the task or approved plan. Check that earlier findings still match today’s files. See [shared project history](docs/TASKDECK_LEDGER_DELIVERY.md#shared-project-history) and [Project notes](docs/WORKFLOWS.md#project-knowledge-with-explicit-provenance).
 
-Open a task’s **Context → Lesson delivery for this task** to see which hints AgentPane sent. In **Memory → Lessons**, compare sources, correct a finding, stop using it or draft a guide from multiple tasks. Manage automatic memory in **Project settings → Repository**. [Learn how withdrawal and project guides work](docs/TASKDECK_LEDGER_DELIVERY.md#manage-project-memory).
+Open a task’s **Context → Lesson delivery for this task** to see which hints the app sent. In **Memory → Lessons**, compare sources, correct a finding, stop using it or draft a guide from multiple tasks. Manage automatic memory in **Project settings → Repository**. [Learn how withdrawal and project guides work](docs/TASKDECK_LEDGER_DELIVERY.md#manage-project-memory).
 
 ## Chat availability
 
@@ -130,7 +139,7 @@ then choose **Create selected drafts** to save editable Ideas. Nothing starts.
 
 ## After updating a provider CLI
 
-In **AI tools → Overview**, choose **Check locally** or **Check again** beside the tool. Open **Details** for the installed version. For project checks, open **Project settings → History**. AgentPane checks eligible newer versions on your Mac without using model credits. You can turn off **Test new tool versions on this Mac** under **Compatibility updates**. Keep the previous installation intact while tasks still use it.
+In **AI tools → Overview**, choose **Check locally** or **Check again** beside the tool. Open **Details** for the installed version. For project checks, open **Project settings → History**. Argus Prime checks eligible newer versions on your Mac without using model credits. You can turn off **Test new tool versions on this Mac** under **Compatibility updates**. Keep the previous installation intact while tasks still use it.
 
 Check each feature separately. Support for one role does not establish support for another. If a feature stays unavailable, try **Check for updates** and check the provider again. See [local checks and signed updates](docs/PROVIDER_COMPATIBILITY.md#check-an-installed-cli).
 
@@ -143,7 +152,7 @@ records what each tested build demonstrated.
 ## Pause, restart and recover
 
 - Use **Pause now** to interrupt a task. To end it before accepting the result, choose **End task…**. Review the affected tasks and folders, then choose whether to keep the work or start over. Wait for confirmation before reusing the folder. Switching to Manual leaves running tasks, approved checks and separately authorized starts in place.
-- **Close window** (⌘W) leaves the service running. **Quit AgentPane** (⌘Q) asks the selected service to stop and waits for it to exit. If AgentPane can’t confirm that it stopped, refresh the service status. **Stop service** keeps the app open.
+- **Close window** (⌘W) leaves the service running. **Quit Argus Prime** (⌘Q) asks the selected service to stop and waits for it to exit. If the app can’t confirm that it stopped, refresh the service status. **Stop service** keeps the app open.
 - If [workspace cleanup](docs/OPERATIONS.md#review-workspace-cleanup) takes too long to reply, choose [Check request status](docs/OPERATIONS.md#requests-with-an-uncertain-result) before trying again. If a copy changed, keep it and review the changes on your Mac.
 - After restarting, open the task and choose **Resume after restart** when offered. If an action’s outcome is unclear, refresh and inspect the recorded result before trying again. See [restart and recovery](docs/OPERATIONS.md#restart-and-restore).
 - Choose **Settings → Service and recovery → Start fresh…** or **Recovery steps → Start fresh…**. **Keep old data** is selected initially. Check the location and stop status before confirming.
@@ -158,7 +167,7 @@ Use `agentpane status`, `agentpane service workspace` and `agentpane diagnostics
 
 For the complete [command guide](docs/OPERATIONS.md#command-reference), run
 `agentpane --help` and use `--help` after any command to see its options.
-See [removing AgentPane](docs/OPERATIONS.md#removing-agentpane) before deleting
+See [removing Argus Prime](docs/OPERATIONS.md#removing-agentpane) before deleting
 any data folders or backups.
 
 ## More help
@@ -170,7 +179,7 @@ any data folders or backups.
 | [Permissions](docs/SECURITY.md#what-you-are-allowing) | Understand file access, approvals and provider limits. |
 | [Operations](docs/OPERATIONS.md) | Inspect sessions, search history, back up and recover. |
 | [Android and iPhone](mobile/README.md) | Pair a phone, guide a task, review changes and confirm delivery. |
-| [Building](docs/BUILDING.md) | Build, test and package AgentPane from source. |
+| [Building](docs/BUILDING.md) | Build, test and package Argus Prime from source. |
 | [Manager input](docs/TASKDECK_MANAGER.md) | Check which sessions accept input and how to hand back control. |
 | [Permission signals](docs/PERMISSION_SIGNAL_MATRIX.md) | Tell a waiting prompt from a delivered reply or a native decision. |
 | [Project memory and PR delivery](docs/TASKDECK_LEDGER_DELIVERY.md) | Inspect lessons, review commits, approve publication and verify a merge. |

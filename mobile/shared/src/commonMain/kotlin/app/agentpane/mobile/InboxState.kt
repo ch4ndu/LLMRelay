@@ -219,7 +219,7 @@ internal fun InboxCount.presentation(
         return InboxPresentation(null, retained)
     }
     val message = when {
-        !settings.preview -> "Open AgentPane to check your inbox."
+        !settings.preview -> "Open Argus Prime to check your inbox."
         count == 1 -> "1 task needs attention."
         else -> "$count tasks need attention."
     }

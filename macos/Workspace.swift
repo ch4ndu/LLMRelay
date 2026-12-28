@@ -54,7 +54,7 @@ struct ServiceStatus: Decodable, Equatable {
         let refusal = "Login publication is unfinished. Finish the login change before starting."
         let line = detail.last?.isNewline == true ? String(detail.dropLast()) : detail
         guard line == refusal || line == "agentpane: " + refusal else { return nil }
-        return "Your Start at login change is unfinished. Repeat the original change in the AgentPane menu bar, then choose Start service again."
+        return "Your Start at login change is unfinished. Repeat the original change in the Argus Prime menu bar, then choose Start service again."
     }
 
     var installTitle: String {
@@ -102,7 +102,7 @@ struct ServiceStatus: Decodable, Equatable {
 
     var recovery: String {
         if pending_installation { return "Choose Install service to finish the interrupted installation." }
-        if login_pending != nil { return "Use the AgentPane menu bar to finish the interrupted login change." }
+        if login_pending != nil { return "Use the Argus Prime menu bar to finish the interrupted login change." }
         if needsUpdate {
             if desired_running {
                 return "This service needs an update. Choose Stop service to clear the start request. Then choose Update service."
@@ -116,12 +116,12 @@ struct ServiceStatus: Decodable, Equatable {
             case .exited, .notLoaded:
                 return "The last start request is still open. Check the diagnostics folder, then choose Stop service to clear it before starting again."
             case .unavailable, nil:
-                return "AgentPane couldn’t confirm whether the service started. Check the connection before stopping it. Stopping may interrupt work."
+                return "Argus Prime couldn’t confirm whether the service started. Check the connection before stopping it. Stopping may interrupt work."
             }
         }
         if startup_state == .starting { return "The service is starting. Check the connection again in a moment." }
-        if installed { return "Choose Start service to open your workspace. Closing the window leaves the service running. Quitting AgentPane stops it." }
-        return "AgentPane will install and start a local service on this Mac to manage tasks and agents. Starting at login is optional."
+        if installed { return "Choose Start service to open your workspace. Closing the window leaves the service running. Quitting Argus Prime stops it." }
+        return "Argus Prime will install and start a local service on this Mac to manage tasks and agents. Starting at login is optional."
     }
 }
 
@@ -145,7 +145,7 @@ struct InstallationFailure: LocalizedError {
             detail = "An unfinished recovery record has no confirmed owner. Open Recovery steps to check this folder offline or start fresh in another folder."
         } else if incompatibleVersion != nil {
             title = "This version can’t open your saved data"
-            detail = "Open Recovery steps and choose Start fresh. If AgentPane can’t verify the old service stopped, you can open a separate window. Your old data stays in its folder."
+            detail = "Open Recovery steps and choose Start fresh. If Argus Prime can’t verify the old service stopped, you can open a separate window. Your old data stays in its folder."
         } else {
             title = "Couldn’t install the service"
             detail = "Check the diagnostics folder, refresh status and try again. Your project folders stay in place."
@@ -180,13 +180,13 @@ enum WorkspaceProblem: LocalizedError {
         switch self {
         case .configuration(let message): return message
         case .incompatible: return "This service does not support the native workspace. Update the service when work is idle."
-        case .protocolRefused: return "The app and service versions don’t work together. Open a compatible version of AgentPane."
+        case .protocolRefused: return "The app and service versions don’t work together. Open a compatible version of Argus Prime."
         case .tooLarge: return "This workspace exceeds the 8 MiB limit. Open Diagnostics for help."
-        case .invalid: return "AgentPane couldn’t verify this workspace. Refresh or check the service in the menu bar."
+        case .invalid: return "Argus Prime couldn’t verify this workspace. Refresh or check the service in the menu bar."
         case .changed: return "Check the data folder and refresh. Open Recovery steps to switch folders."
         case .usualFolderChanged:
-            return "The usual data folder changed or can’t be verified. Restore the selection and refresh. Or press ⌘Q, choose Quit app only, then reopen AgentPane."
-        case .failed: return "Check the service status and refresh. AgentPane will also try again automatically."
+            return "The usual data folder changed or can’t be verified. Restore the selection and refresh. Or press ⌘Q, choose Quit app only, then reopen Argus Prime."
+        case .failed: return "Check the service status and refresh. Argus Prime will also try again automatically."
         }
     }
 }
@@ -314,7 +314,7 @@ struct CopyRecoveryDetails: View {
     var body: some View {
         let version = model.installFailure?.incompatibleVersion.map(String.init) ?? "unknown"
         let summary = [
-            "AgentPane · Unconfirmed request",
+            "Argus Prime · Unconfirmed request",
             "Workspace " + String(pending.identity.instanceKey.prefix(12)),
             "Local reference " + pending.id.uuidString,
             "Service " + model.serviceLabel,
@@ -498,7 +498,7 @@ struct WorkspaceFolderControls: View {
             Label("Data folders", systemImage: "folder").font(.headline).accessibilityAddTraits(.isHeader)
             Text(workspace.explicitFolder
                  ? "You opened a specific folder. Switching here leaves the usual data folder unchanged."
-                 : "Switching changes the usual data folder for AgentPane and its command line.")
+                 : "Switching changes the usual data folder for Argus Prime and its command line.")
             if desktop.hasOlderJournal {
                 Text(verbatim: DesktopError.olderJournal.localizedDescription).foregroundColor(studio.colors.warning)
             } else if desktop.pending != nil {
@@ -587,7 +587,7 @@ struct WorkspaceRecovery: View {
     @ViewBuilder private func recoveryHold(_ diagnostic: String) -> some View {
         Text("Recovery is blocking installation").font(.headline).accessibilityAddTraits(.isHeader)
         Text("An unfinished recovery record has no confirmed owner. Keep the original folder and its locks intact. Restarting won’t clear this record.")
-        Text("Check service-error.log and run these read-only checks in Terminal with a compatible copy of AgentPane. They don’t release a hold.")
+        Text("Check service-error.log and run these read-only checks in Terminal with a compatible copy of Argus Prime. They don’t release a hold.")
         if let command = BundledCLI.databaseCommand(for: model.path) {
             Text(verbatim: "\(command) inspect\n\(command) check")
                 .font(studio.code).textSelection(.enabled)
@@ -666,14 +666,19 @@ struct WorkspaceView: View {
             }.frame(maxWidth: .infinity)
         } else if let status = model.status, !status.online {
             VStack(spacing: studio.gap) {
-                Image(systemName: model.installFailure == nil && !status.desired_running && model.startFailure == nil
-                      ? "power" : "exclamationmark.triangle")
-                    .font(.largeTitle).foregroundColor(studio.colors.accent)
-                    .padding(studio.gap)
-                    .background(studio.colors.soft, in: RoundedRectangle(cornerRadius: studio.radius))
+                if model.canSetUpAndStart, status.has_workspace_data == false, model.installFailure == nil,
+                   model.startFailure == nil, model.folderRecovery.isEmpty, desktop.pending == nil, !desktop.hasOlderJournal {
+                    StudioArtwork(artwork: .lookout, size: 64)
+                } else {
+                    Image(systemName: model.installFailure == nil && !status.desired_running && model.startFailure == nil
+                          ? "power" : "exclamationmark.triangle")
+                        .font(.largeTitle).foregroundColor(studio.colors.accent)
+                        .padding(studio.gap)
+                        .background(studio.colors.soft, in: RoundedRectangle(cornerRadius: studio.radius))
+                }
                 let failedBeforeLaunch = model.startFailure != nil && !status.desired_running
                 Text(verbatim: model.installFailure?.title ?? (failedBeforeLaunch ? "Couldn’t start the service" :
-                    (model.canSetUpAndStart ? "Set up AgentPane" : model.serviceLabel)))
+                    (model.canSetUpAndStart ? "Set up Argus Prime" : model.serviceLabel)))
                     .font(studio.title)
                 if model.stopUnconfirmed {
                     Text("The last stop is unconfirmed. Stopping again may interrupt work.")
@@ -752,14 +757,14 @@ struct WorkspaceView: View {
                 VStack(alignment: .leading, spacing: studio.gap) {
                     StudioBadge("Service running", .success)
                     Text(verbatim: model.path).textSelection(.enabled).foregroundColor(studio.muted)
-                    Text("Closing this window keeps the queue running. Quitting AgentPane stops the service.")
+                    Text("Closing this window keeps the queue running. Quitting Argus Prime stops the service.")
                     if let issue = model.installationIssue { Text(verbatim: issue).foregroundColor(studio.colors.warning) }
                     if let status = model.status, model.canChangeLogin {
                         Button(status.loginActionTitle) { send(.login) }
                             .disabled(model.busy || model.settingUp || desktop.busy || desktop.confirmation != nil)
                     }
                     if !connected {
-                        Text("The service is running, but AgentPane hasn’t loaded this workspace. Check the connection or open Recovery steps.")
+                        Text("The service is running, but Argus Prime hasn’t loaded this workspace. Check the connection or open Recovery steps.")
                             .foregroundColor(studio.colors.warning)
                     }
                 }.taskPanel()
@@ -773,7 +778,7 @@ struct WorkspaceView: View {
                             .foregroundColor(studio.colors.warning)
                         Text(verbatim: tasks).textSelection(.enabled)
                     case .unknown:
-                        Text("AgentPane couldn’t check all active work. Stopping may interrupt tasks.")
+                        Text("Argus Prime couldn’t check all active work. Stopping may interrupt tasks.")
                             .foregroundColor(studio.colors.warning)
                     }
                     HStack {

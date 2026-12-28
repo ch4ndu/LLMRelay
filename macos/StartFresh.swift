@@ -204,8 +204,8 @@ struct FolderReport: Sendable {
         if let block = receipt.destination_inventory.chatStopBlock { return block }
         switch receipt.destination_inventory.database.state {
         case .compatible, .empty: return receipt.destination_inventory.held_reason
-        case .incompatible: return "This data requires a compatible version of AgentPane."
-        case .unavailable: return "AgentPane can’t verify this folder. Check the folder and try again."
+        case .incompatible: return "This data requires a compatible version of Argus Prime."
+        case .unavailable: return "Argus Prime can’t verify this folder. Check the folder and try again."
         }
     }
 
@@ -229,7 +229,7 @@ struct FolderReport: Sendable {
               confirmation != receipt.confirmation,
               !deletion.targets.items.isEmpty, deletion.targets.bytes != nil,
               deletion.targets.items.allSatisfy({ $0.path.map(validPath) == true }) else {
-            return "AgentPane couldn’t verify the complete list and sizes. Keep these items."
+            return "Argus Prime couldn’t verify the complete list and sizes. Keep these items."
         }
         guard command.action == .reviewDelete || (command.action == .recover && !command.discover) else {
             return "Cancel this review and review these items again to verify both folders."
@@ -553,7 +553,7 @@ struct FolderInventory: Decodable, Sendable {
         if service_state == .offline, let block = chatStopBlock { return block }
         guard held_reason == nil, identity != nil, bytes != nil, service_state != .unknown, form_count != nil,
               backups.complete, backup_directories.complete else {
-            return "AgentPane can’t verify every folder, draft and backup. Keep this data."
+            return "Argus Prime can’t verify every folder, draft and backup. Keep this data."
         }
         switch database.state {
         case .compatible:
@@ -567,7 +567,7 @@ struct FolderInventory: Decodable, Sendable {
                   database.seal.map(validDigest) == true else {
                 return "Use a compatible version to verify this folder before deletion."
             }
-        case .unavailable: return "AgentPane can’t read the database. Keep this folder."
+        case .unavailable: return "Argus Prime can’t read the database. Keep this folder."
         case .empty: break
         }
         return nil

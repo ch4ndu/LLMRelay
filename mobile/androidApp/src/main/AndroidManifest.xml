@@ -5,7 +5,8 @@
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <application
         android:name=".AgentPaneApplication"
-        android:label="AgentPane"
+        android:label="Argus Prime"
+        android:icon="@mipmap/switchboard_jade"
         android:theme="@android:style/Theme.DeviceDefault.NoActionBar"
         android:allowBackup="false"
         android:fullBackupContent="@xml/backup_rules"
@@ -22,11 +23,30 @@
             </intent-filter>
             <meta-data android:name="android.appwidget.provider" android:resource="@xml/attention_widget" />
         </receiver>
-        <activity android:name=".MainActivity" android:exported="true" android:launchMode="singleTop">
+        <activity android:name=".MainActivity" android:exported="true" android:launchMode="singleTop" />
+        <activity-alias android:name=".SwitchboardJade" android:targetActivity=".MainActivity"
+            android:label="Argus Prime" android:icon="@mipmap/switchboard_jade"
+            android:enabled="true" android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
-        </activity>
+        </activity-alias>
+        <activity-alias android:name=".SwitchboardVermilion" android:targetActivity=".MainActivity"
+            android:label="Argus Prime" android:icon="@mipmap/switchboard_vermilion"
+            android:enabled="false" android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
+        <activity-alias android:name=".SwitchboardPeriwinkle" android:targetActivity=".MainActivity"
+            android:label="Argus Prime" android:icon="@mipmap/switchboard_periwinkle"
+            android:enabled="false" android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
     </application>
 </manifest>

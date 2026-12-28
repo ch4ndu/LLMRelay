@@ -172,7 +172,7 @@ func writerPreparation(_ scope: PreparationScope, firstUse: Bool = false,
     let inspection = try await inspect(writer)
     if let issue = inspection.issue { return .blocked(issue) }
     guard J.string(inspection.version).present, J.string(inspection.installationKey).present else {
-        return .blocked("AgentPane couldn’t identify this installation. Check it in Settings → AI tools and try again.")
+        return .blocked("Argus Prime couldn’t identify this installation. Check it in Settings → AI tools and try again.")
     }
     return test.checked(action, inspection: inspection)
 }

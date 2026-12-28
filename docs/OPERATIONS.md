@@ -263,7 +263,17 @@ the path before installing or starting the service.
 
 Choose **All projects** in the project menu to see work across folders. Choose **Tasks**, then select a project to open its board. **Finish setup** opens workflow choices for that project. Use **Back** (⌘[) to return to the previous view. If you need the previous sidebar during the transition, finish editing and choose **Workspace actions** (…) → **Show previous navigation temporarily**.
 
-Open **Settings** (⌘,) → **Appearance** to select the theme, light or dark mode, spacing and app icon. The app remembers these choices on this Mac. Choose **Flare** to return to the default icon. Finder and the Dock when the app is closed use Flare.
+In Argus Prime open **Settings** (⌘,) → **Appearance**. On a new Mac,
+**Jade** sets the accent and running Dock icon. **Vermilion** and
+**Periwinkle** change both together. Finder and the Dock when the app is
+closed use Jade.
+
+If you saved an earlier theme or icon, the app opens in **Classic**.
+Return to Classic at any time to choose among the six earlier themes and
+six independent icons, including **Flare**. Switching themes keeps these
+choices, the mode (System, Light or Dark) and the density on this Mac.
+If artwork is unavailable, replace the app with a verified copy. Keep
+your existing data folder.
 
 Use **Queue** to find decisions and watch work in progress. Open a running task to see its live sessions. Click in a pane to scroll. Select **Take keyboard** to type in one eligible terminal. **Finish typing** (⌘.) releases the keyboard and keeps the session running. See [Manager and Watch](TASKDECK_MANAGER.md) and [Project memory and delivery](TASKDECK_LEDGER_DELIVERY.md).
 

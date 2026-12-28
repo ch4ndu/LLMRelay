@@ -120,8 +120,8 @@ struct FocusSettings: View {
 
     private var general: some View {
         VStack(alignment: .leading, spacing: studio.gap) {
-            Text("AgentPane on this Mac").font(.headline)
-            Text("Closing this window keeps work running. Quit stops AgentPane and its service.")
+            Text("Argus Prime on this Mac").font(.headline)
+            Text("Closing this window keeps work running. Quit stops Argus Prime and its service.")
             Text(verbatim: workspace.serviceLabel).fontWeight(.semibold)
             Text(verbatim: workspace.path).textSelection(.enabled).foregroundColor(studio.muted)
             if let status = workspace.status, workspace.canChangeLogin {
@@ -150,7 +150,7 @@ struct FocusSettings: View {
             Text("Alerts omit task text and project names. Agent report reminders are separate and can use provider credits.")
                 .foregroundColor(studio.muted)
             if workspace.notificationsDenied {
-                Label("macOS is blocking alerts for AgentPane.", systemImage: "bell.slash")
+                Label("macOS is blocking alerts for Argus Prime.", systemImage: "bell.slash")
                     .foregroundColor(studio.colors.warning)
                 Button("Notification settings…") { send(.notificationSettings) }
             } else {
@@ -178,13 +178,13 @@ struct FocusSettings: View {
     }
 }
 
+@MainActor
 private struct FocusAppearance: View {
     @Environment(\.studio) private var studio
     @Environment(\.colorScheme) private var scheme
-    @AppStorage("workspacePalette") private var palette = StudioPalette.honey.rawValue
     @AppStorage("workspaceSpacing") private var spacing: String?
     @AppStorage("workspaceAppearance") private var mode = "system"
-    @AppStorage("workspaceIcon") private var icon: AppIcon = .flare
+    private let preferences = StudioPreferences.shared
 
     private var density: Binding<StudioDensity> {
         Binding(get: { StudioDensity(preference: spacing) }, set: { spacing = $0.rawValue })
@@ -203,10 +203,21 @@ private struct FocusAppearance: View {
             }
             Divider()
             Text("Theme").font(.headline)
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 78), spacing: studio.rowGap)], spacing: studio.gap) {
-                ForEach(StudioPalette.allCases, id: \.self) { theme in
-                    choice(theme)
+            Text("Choose an accent and matching Dock icon for this Mac. Classic restores your separate theme and icon choices. Finder always shows Jade. The Dock returns to Jade when you quit.")
+                .font(studio.secondary).foregroundColor(studio.muted).fixedSize(horizontal: false, vertical: true)
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 110), spacing: studio.gap)], spacing: studio.gap) {
+                ForEach(StudioBrand.allCases, id: \.self) { brand in
+                    brandChoice(brand)
                 }
+            }
+            if studio.appearance.brand == .classic {
+                Text("Classic theme").font(.headline)
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 78), spacing: studio.rowGap)], spacing: studio.gap) {
+                    ForEach(StudioPalette.allCases, id: \.self) { theme in
+                        choice(theme)
+                    }
+                }
+                AppIconPicker(selection: Binding(get: { studio.appearance.icon }, set: { preferences.select(icon: $0) }))
             }
             Divider()
             Text("Density").font(.headline)
@@ -215,15 +226,41 @@ private struct FocusAppearance: View {
                     Text(choice.rawValue.capitalized).tag(choice)
                 }
             }.pickerStyle(.segmented).labelsHidden().accessibilityLabel("Density")
-            Divider()
-            AppIconPicker(selection: $icon)
         }
+    }
+
+    private func brandChoice(_ brand: StudioBrand) -> some View {
+        let selected = studio.appearance.brand == brand
+        let preview = studio.appearance.preview(brand)
+        return Button { preferences.select(brand: brand) } label: {
+            VStack(spacing: studio.rowGap) {
+                if let image = AppIcon.image(preview.dockResource, fileExtension: "icns") {
+                    Image(nsImage: image).renderingMode(.original).resizable().frame(width: 56, height: 56)
+                } else {
+                    Text("Unavailable").font(studio.secondary)
+                }
+                HStack(spacing: studio.rowGap) {
+                    Circle().fill(preview.colors(dark: scheme == .dark).accent).frame(width: 10, height: 10)
+                    Text(brand.rawValue).font(studio.body.weight(.medium)).fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .frame(maxWidth: .infinity).padding(.vertical, studio.gap)
+            .overlay(RoundedRectangle(cornerRadius: studio.radius)
+                .strokeBorder(selected ? studio.colors.accent : studio.border, lineWidth: selected ? 2 : 1))
+            .overlay(alignment: .topTrailing) {
+                if selected {
+                    Image(systemName: "checkmark.circle.fill").foregroundColor(studio.colors.accent).padding(5)
+                }
+            }.contentShape(Rectangle())
+        }
+        .buttonStyle(.plain).accessibilityLabel(brand.rawValue)
+        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
     private func choice(_ theme: StudioPalette) -> some View {
         let colors = theme.colors(dark: scheme == .dark)
-        let selected = theme == (StudioPalette(rawValue: palette) ?? .honey)
-        return Button { palette = theme.rawValue } label: {
+        let selected = theme == studio.appearance.palette
+        return Button { preferences.select(palette: theme) } label: {
             VStack(spacing: studio.rowGap) {
                 HStack(spacing: 0) {
                     colors.decision

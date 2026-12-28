@@ -1,5 +1,7 @@
 package app.agentpane.mobile
 
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.Button
@@ -9,9 +11,11 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.unit.dp
 
 @Composable
 internal fun PairingComparison(comparison: String, address: String?, busy: Boolean, cancel: () -> Unit) {
@@ -24,10 +28,19 @@ internal fun PairingComparison(comparison: String, address: String?, busy: Boole
 }
 
 @Composable
-internal fun PairingEntry(view: PairingView, busy: Boolean, canScan: Boolean, accept: (PairingIntent) -> Unit) {
+internal fun PairingEntry(
+    view: PairingView,
+    busy: Boolean,
+    canScan: Boolean,
+    artwork: Artwork?,
+    accept: (PairingIntent) -> Unit,
+) {
     val enabled = !busy && !view.scanning
-    Text("Pair with your Mac", style = MaterialTheme.typography.headlineMedium)
-    Text("Open AgentPane settings on your Mac and select Mobile access. Create a pairing code.")
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+        Lookout(artwork)
+        Text("Pair with your Mac", style = MaterialTheme.typography.headlineMedium)
+    }
+    Text("Open Settings in Argus Prime on your Mac. Select Mobile access. Create a pairing code.")
     if (canScan) {
         OutlinedButton(onClick = { accept(PairingIntent.Scan) }, enabled = enabled, modifier = Modifier.fillMaxWidth()) {
             Text(if (view.scanning) "Opening camera…" else "Scan QR code")

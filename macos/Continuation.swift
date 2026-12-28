@@ -13,7 +13,7 @@ struct SessionProgress: View {
     var body: some View {
         VStack(alignment: .leading, spacing: studio.gap) {
             Label("Save a note or continue later", systemImage: "bookmark").font(.title3.bold())
-            Text("AgentPane saves task summaries on this Mac while it’s open. Summaries don’t include files or terminal output.")
+            Text("Argus Prime saves task summaries on this Mac while it’s open. Summaries don’t include files or terminal output.")
                 .font(.callout).foregroundColor(studio.muted)
             if model.progressUnavailable {
                 Text("Can’t save on this Mac. Copy your note before leaving.").foregroundColor(studio.colors.warning)
@@ -30,7 +30,7 @@ struct SessionProgress: View {
                         model.saveProgress([progress], manual: true)
                     }
                 }.desktopAction(.secondary).disabled(note.utf8.count > 2048 || !scope.current || sensitivePermissionText(note))
-                DesktopHelp("Save progress", "Enter a note to replace the previous one, or leave the field empty to keep it. AgentPane keeps the latest 32 manual and 32 automatic summaries on this Mac. Saving sends nothing to an agent.")
+                DesktopHelp("Save progress", "Enter a note to replace the previous one, or leave the field empty to keep it. Argus Prime keeps the latest 32 manual and 32 automatic summaries on this Mac. Saving sends nothing to an agent.")
             }
             if note.utf8.count > 2048 { Text("Shorten your note to 2 KiB or less.") }
             if sensitivePermissionText(note) { Text("Remove credentials before saving.") }
@@ -77,7 +77,7 @@ struct SessionProgress: View {
             if let checkpoint = ImplementerHandoff.checkpoint(task: task, session: session) {
                 providerChange(checkpoint)
             } else if hasEarlierCheckpoint {
-                Text("An earlier Implementer saved a checkpoint for this run. If the files are unchanged, AgentPane can’t assign that checkpoint to the current Implementer. Use a separate draft to continue.")
+                Text("An earlier Implementer saved a checkpoint for this run. If the files are unchanged, Argus Prime can’t assign that checkpoint to the current Implementer. Use a separate draft to continue.")
                 followUp
             }
         }

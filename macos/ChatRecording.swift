@@ -119,7 +119,7 @@ struct ChatRecordingControls: View {
         let panel = NSSavePanel()
         panel.nameFieldStringValue = "Claude recording.txt"
         panel.allowedContentTypes = [.plainText]
-        panel.message = "Choose a new file outside AgentPane data. This copy can contain private text."
+        panel.message = "Choose a new file outside Argus Prime data. This copy can contain private text."
         guard panel.runModal() == .OK, let url = panel.url, !Task.isCancelled, model.preparationRoute == origin,
               model.chatTarget == ChatTarget(row), model.chatBlock() == nil else { return }
         message = ""

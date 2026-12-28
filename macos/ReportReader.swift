@@ -219,7 +219,7 @@ private final class ReportWindow: NSWindow {
         let suffixes = html ? ["html", "htm"] : ["md", "markdown"]
         panel.allowedContentTypes = suffixes.compactMap { UTType(filenameExtension: $0) }
         panel.nameFieldStringValue = "Report-\(report.sha256.prefix(12)).\(suffixes[0])"
-        panel.message = "Choose a new filename. AgentPane won’t replace existing files."
+        panel.message = "Choose a new filename. Argus Prime won’t replace existing files."
         panel.isExtensionHidden = false
         guard panel.runModal() == .OK, let url = panel.url, current() else { return }
         let copy = ReportExport(url: url, data: Data(content.utf8), html: html)
@@ -234,7 +234,7 @@ private final class ReportWindow: NSWindow {
         } catch let error as CocoaError where error.code == .fileWriteFileExists {
             message = "A file with this name already exists. Choose a different name."
         } catch {
-            message = "AgentPane could not save this copy. Choose a new filename in a writable folder."
+            message = "Argus Prime could not save this copy. Choose a new filename in a writable folder."
         }
     }
 
@@ -259,7 +259,7 @@ private final class ReportWindow: NSWindow {
     @MainActor private func use(_ copy: ReportExport, failure: String, action: (URL) -> Bool) {
         guard current(), copy.matches else {
             export = nil
-            message = "AgentPane cannot verify the saved copy. Save a new copy."
+            message = "Argus Prime cannot verify the saved copy. Save a new copy."
             return
         }
         message = action(copy.url) ? nil : failure + " Check the saved copy in Finder."
@@ -268,7 +268,7 @@ private final class ReportWindow: NSWindow {
     @MainActor private func open(_ copy: ReportExport) {
         if copy.html {
             let alert = NSAlert()
-            alert.messageText = "Open this HTML copy outside AgentPane?"
+            alert.messageText = "Open this HTML copy outside Argus Prime?"
             alert.informativeText = "The browser may run scripts and load external content. Open only files you trust.\n\n" + copy.url.path
             alert.addButton(withTitle: "Cancel")
             alert.addButton(withTitle: "Open copy")

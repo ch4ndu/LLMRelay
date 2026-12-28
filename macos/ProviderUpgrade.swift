@@ -20,14 +20,14 @@ struct CompatibilityUpdates: View {
         VStack(alignment: .leading, spacing: studio.gap) {
             HStack {
                 Label("Supported versions", systemImage: "checkmark.shield").font(.title3.bold())
-                DesktopHelp("Compatibility updates", "Online checks download signed information from GitHub. To update offline, import compatibility.signed.json from AgentPane’s compatibility releases. Offline copies can miss withdrawn support. Checks won’t install a CLI or grant project access.")
+                DesktopHelp("Compatibility updates", "Online checks download signed information from GitHub. To update offline, import compatibility.signed.json from Argus Prime’s compatibility releases. Offline copies can miss withdrawn support. Checks won’t install a CLI or grant project access.")
                 Spacer()
                 if running { ProgressView().controlSize(.small) }
                 Button("Reload saved status") { run(Self.statusRequest) }
                     .desktopAction(.secondary).disabled(controlsDisabled)
                     .help("Read the current status from the local service.")
             }
-            Text("AgentPane can download a signed list of supported versions from GitHub. It won’t install tools or grant project access.")
+            Text("Argus Prime can download a signed list of supported versions from GitHub. It won’t install tools or grant project access.")
             if !status.isNull {
                 Text(verbatim: summary).font(.callout).foregroundColor(studio.muted)
                 if status["expired"].flag {
@@ -105,7 +105,7 @@ struct CompatibilityUpdates: View {
         let updated = status["updated_at"]
         let expires = status["expires_at"]
         let source = updated.isNull ? "Signed compatibility update" : "Signed update saved " + updated.localTime
-        return [status["sequence"].isNull ? "Included with AgentPane" : source,
+        return [status["sequence"].isNull ? "Included with Argus Prime" : source,
                 checked.isNull ? "Never checked online" : "Last online check " + checked.localTime,
                 expires.isNull ? nil : (status["expired"].flag ? "Expired " : "Expires ") + expires.localTime]
             .compactMap { $0 }.joined(separator: " · ")
@@ -149,9 +149,9 @@ struct CompatibilityUpdates: View {
             guard identity == model.identity, !Task.isCancelled else { return }
             switch error {
             case DesktopError.unsupported:
-                self.error = "Update AgentPane and restart the service to use compatibility updates."
+                self.error = "Update Argus Prime and restart the service to use compatibility updates."
             case DesktopError.refused where request.path == "/api/compatibility/import":
-                self.error = "Couldn’t accept this update. Choose the latest signed file from AgentPane."
+                self.error = "Couldn’t accept this update. Choose the latest signed file from Argus Prime."
             case DesktopError.refused where request.path == "/api/compatibility/refresh":
                 self.error = "Couldn’t download a verified update. Check your connection or import a signed file."
             default:

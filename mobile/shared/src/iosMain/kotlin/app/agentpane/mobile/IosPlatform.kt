@@ -31,6 +31,7 @@ import kotlin.time.Clock
 import kotlin.time.Instant
 
 class IosPlatform(host: IosInboxHost) : MobilePlatform() {
+    internal override val appearance = IosAppearance()
     internal override val alerts = IosAlerts(host)
     fun refreshAlerts() = alerts.start()
     fun stopAlertRefresh() = alerts.stop()

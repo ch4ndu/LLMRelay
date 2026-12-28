@@ -137,7 +137,7 @@ struct StartingBranchPicker: View {
             Button("Refresh branches") {
                 choices = LocalBranches()
             }.desktopAction(.secondary)
-            Text("AgentPane commits changed revisions locally on separate task branches. Your checkout stays where it is. Pushing and creating a pull request require separate permission.")
+            Text("Argus Prime commits changed revisions locally on separate task branches. Your checkout stays where it is. Pushing and creating a pull request require separate permission.")
                 .font(.callout).foregroundColor(.secondary)
         }
         .task(id: key) {

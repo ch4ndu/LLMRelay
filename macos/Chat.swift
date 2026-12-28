@@ -74,7 +74,7 @@ extension DesktopModel {
         case "delete_recording":
             guard row["state"] == "closed", target.row(in: state) == row else { showError(DesktopError.stale.localizedDescription); return }
             title = "Delete recording"
-            effect = "Permanently remove \(chatBytes(row["used_bytes"])) of saved output from AgentPane."
+            effect = "Permanently remove \(chatBytes(row["used_bytes"])) of saved output from Argus Prime."
             if row.planThread.validPlanThread {
                 lookup = row.planThread.planStatusCommand
                 effect += "\n\nSaved plans and decisions remain. Without a linked Idea or task, this removes the last link to them in the app." +
@@ -187,7 +187,7 @@ private struct NewChat: View {
     private var project: J { usesProject ? (model.state.chatProject(model.projectID) ?? .null) : .null }
     private var location: String {
         if !path.isEmpty { return path }
-        if !usesProject { return "General folder managed by AgentPane" }
+        if !usesProject { return "General folder managed by Argus Prime" }
         return project.isNull ? "Selected project unavailable" : project["repository_path"].text
     }
     private var name: String { title.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -227,12 +227,12 @@ private struct NewChat: View {
                 }
                 Text(verbatim: location).textSelection(.enabled)
                 Text("Claude Code uses its normal Mac sign-in. If needed, sign in through the Claude CLI. Opening sends no message. Each Send may use paid credits or quota.")
-                Text("This conversation has no tools, shell, hooks or slash commands. AgentPane supplies no task or folder instructions. Include any instructions you want Claude to follow in your message.")
+                Text("This conversation has no tools, shell, hooks or slash commands. Argus Prime supplies no task or folder instructions. Include any instructions you want Claude to follow in your message.")
                 Toggle("Open a text-only chat with Claude", isOn: $textOnly)
                 ChatWarning(chatProjectWarning + " Active Original folders and related folders stay reserved.")
                 Toggle("Allow this chat if task files may be reachable", isOn: $allowLimited)
                 ChatQuota(model: model, row: nil)
-                Text("This chat uses no task slot. Claude’s session ends when you close the chat. AgentPane records output only. Replies can repeat your words or contain private information.")
+                Text("This chat uses no task slot. Claude’s session ends when you close the chat. Argus Prime records output only. Replies can repeat your words or contain private information.")
                 Text("Codex and Antigravity haven’t passed the required isolation checks. Ask separately is unavailable because read-only access hasn’t been verified for the CLI and its tools.")
                     .font(studio.secondary).foregroundColor(studio.muted)
                 if let issue { Text(verbatim: issue).foregroundColor(studio.colors.warning) }

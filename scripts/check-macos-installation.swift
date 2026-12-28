@@ -2,6 +2,7 @@ import Foundation
 
 @MainActor
 func verifyBackgroundInstallation() async throws {
+    verifyAppearanceRestoration()
     let files = FileManager.default
     let base = "/private/tmp/agentpane-install-\(UUID().uuidString)"
     try files.createDirectory(atPath: base, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
@@ -226,4 +227,29 @@ func verifyBackgroundInstallation() async throws {
     precondition(ServiceStatus.startRecoveryMessage("agentpane: Could not verify login settings.\n") == nil)
     let extended = ServiceStatus.startRecoveryMessage(diagnostic + "fixture-only detail\n")
     precondition(extended == nil || extended == recovery)
+}
+
+private func verifyAppearanceRestoration() {
+    let fresh = StudioAppearance([:])
+    precondition(fresh.brand == .jade && fresh.dockResource == "SwitchboardJade")
+
+    var saved = ["workspaceIcon": "Tide"]
+    let iconOnly = StudioAppearance(saved)
+    precondition(iconOnly.brand == .classic && iconOnly.palette == .honey && iconOnly.dockResource == "Tide")
+    let paletteOnly = StudioAppearance(["workspacePalette": "Rose and plum"])
+    precondition(paletteOnly.brand == .classic && paletteOnly.palette == .rose && paletteOnly.dockResource == "Flare")
+
+    saved["workspacePalette"] = "Mist and ink"
+    saved["workspaceBrand"] = "Vermilion"
+    let branded = StudioAppearance(saved)
+    precondition(branded.brand == .vermilion && branded.dockResource == "SwitchboardVermilion")
+    saved["workspaceBrand"] = "Classic"
+    let restored = StudioAppearance(saved)
+    precondition(restored.palette == .mist && restored.dockResource == "Tide" && restored.artwork == .jade)
+
+    saved["workspaceBrand"] = "Unknown"
+    saved["workspacePalette"] = "Unknown"
+    precondition(StudioAppearance(saved) == iconOnly)
+    saved["workspaceIcon"] = "Unknown"
+    precondition(StudioAppearance(saved) == fresh)
 }

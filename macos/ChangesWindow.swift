@@ -627,7 +627,7 @@ private struct AcceptedReceipt: View {
                          "Check the accepted files in View accepted changes before saving a copy.").foregroundColor(studio.colors.warning)
                 }
                 if model.managedDataDirectory == nil {
-                    Text("Reconnect to AgentPane so it can verify its data folder before saving.").foregroundColor(studio.muted)
+                    Text("Reconnect to Argus Prime so it can verify its data folder before saving.").foregroundColor(studio.muted)
                 }
                 if destination != nil {
                     HStack {
@@ -675,7 +675,7 @@ private struct AcceptedReceipt: View {
         let scope = changedFilesOnly
             ? "The Files folder includes only files added or modified since the selected input commit. Changes.json lists removals."
             : "The new folder includes all saved files, even unchanged ones."
-        panel.message = "Choose a location outside all Git projects and AgentPane’s data folder. \(scope) Keep it private."
+        panel.message = "Choose a location outside all Git projects and Argus Prime’s data folder. \(scope) Keep it private."
         panel.prompt = copyLabel
         panel.canChooseFiles = false
         panel.canChooseDirectories = true
@@ -692,7 +692,7 @@ private struct AcceptedReceipt: View {
     private func chooseDestination() {
         let panel = NSSavePanel()
         panel.title = "Save accepted changes"
-        panel.message = "Choose a new .patch file outside all Git projects and AgentPane’s data folder. Existing files won’t be replaced."
+        panel.message = "Choose a new .patch file outside all Git projects and Argus Prime’s data folder. Existing files won’t be replaced."
         panel.canCreateDirectories = false
         panel.nameFieldStringValue = "AgentPane-" + String(context.attempt["candidate_hash"].text.prefix(8)) + ".patch"
         if let type = UTType(filenameExtension: "patch") { panel.allowedContentTypes = [type] }

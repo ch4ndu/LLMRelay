@@ -213,7 +213,7 @@ private fun AlertSettings(inbox: InboxView, ready: Boolean, available: Boolean, 
         })
         Caption(when (inbox.permission) {
             InboxPermission.ALLOWED -> "Notification permission granted."
-            InboxPermission.DENIED -> "Notifications blocked. Allow AgentPane notifications in phone Settings, then try again."
+            InboxPermission.DENIED -> "Notifications blocked. Allow Argus Prime notifications in phone Settings, then try again."
             InboxPermission.ASK -> "Your phone will ask before showing notifications."
             InboxPermission.UNKNOWN -> "Notification permission unconfirmed."
         })
@@ -222,7 +222,7 @@ private fun AlertSettings(inbox: InboxView, ready: Boolean, available: Boolean, 
         Caption("The widget opens the inbox. Supported widgets show only a recent count and check time.")
         FilterChip(selected = draft.preview, onClick = { send(InboxIntent.Preview) }, enabled = ready,
             label = { Text("Show count in notifications") }, modifier = Modifier.heightIn(min = 48.dp))
-        Caption(if (draft.preview) "Preview · 1 task needs attention." else "Preview · Open AgentPane to check your inbox.")
+        Caption(if (draft.preview) "Preview · 1 task needs attention." else "Preview · Open Argus Prime to check your inbox.")
         FilterChip(selected = draft.quiet, onClick = { send(InboxIntent.Quiet) }, enabled = ready,
             label = { Text("Quiet hours") }, modifier = Modifier.heightIn(min = 48.dp))
         if (draft.quiet) {

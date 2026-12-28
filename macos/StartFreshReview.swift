@@ -46,7 +46,7 @@ struct StartFreshReview: View {
             Text(session.uncertain ? "We couldn’t verify the selected folder" : "We couldn’t verify the folders")
                 .font(.title.bold()).accessibilityAddTraits(.isHeader)
             Text(session.uncertain
-                 ? "The change may have taken effect. Check again before doing anything else. AgentPane won’t repeat your request."
+                 ? "The change may have taken effect. Check again before doing anything else. Argus Prime won’t repeat your request."
                  : "Check that the folders are available. Close this review and refresh if the service or drafts changed.")
             Text(verbatim: message).foregroundColor(.secondary).textSelection(.enabled)
             Spacer()
@@ -63,7 +63,7 @@ struct StartFreshReview: View {
 
 private extension FolderReviewSession {
     var supportDetails: String {
-        var lines = ["AgentPane · Data folder recovery", "Workspace " + String(status.instance_key.prefix(12)),
+        var lines = ["Argus Prime · Data folder recovery", "Workspace " + String(status.instance_key.prefix(12)),
                      "Service " + status.label, "Selection " + selection.rawValue]
         if case .ready(let report) = page {
             lines.append("Step " + report.receipt.phase.rawValue)
@@ -235,7 +235,7 @@ private struct FolderPreview: View {
         else { reason = deleting ? report.reviewBlock : (receipt.actions.keep.block ?? receipt.source_inventory.switchBlock) }
         guard reason == nil && receipt.phase == .held else { return reason }
         return receipt.source_inventory.held_reason ?? receipt.destination_inventory.held_reason
-            ?? receipt.warnings.first ?? "AgentPane couldn’t verify the folders. Check recovery before continuing."
+            ?? receipt.warnings.first ?? "Argus Prime couldn’t verify the folders. Check recovery before continuing."
     }
 
     private var heading: String {
@@ -252,10 +252,10 @@ private struct FolderPreview: View {
     }
 
     private var explanation: String {
-        if passes { return "AgentPane will remove safety passes. You’ll need to check the affected agents again. Signed withdrawals stay in effect." }
-        if returning { return "AgentPane will stop current work. Restarting the other folder may resume approved work and use provider credits." }
-        if deleting { return "AgentPane will stop work for review. Your current folder stays selected until you confirm deletion." }
-        return "Open an empty data folder. AgentPane will stop active work before switching."
+        if passes { return "Argus Prime will remove safety passes. You’ll need to check the affected agents again. Signed withdrawals stay in effect." }
+        if returning { return "Argus Prime will stop current work. Restarting the other folder may resume approved work and use provider credits." }
+        if deleting { return "Argus Prime will stop work for review. Your current folder stays selected until you confirm deletion." }
+        return "Open an empty data folder. Argus Prime will stop active work before switching."
     }
 
     var body: some View {
@@ -287,12 +287,12 @@ private struct FolderPreview: View {
 
     @ViewBuilder private var switchDetails: some View {
         Text(verbatim: receipt.source_inventory.impact(pending: receipt.pending)).fontWeight(.medium)
-        Text("AgentPane must verify that open chat CLIs have stopped before switching. Unsent input can be lost. Chats won’t reopen automatically.")
+        Text("Argus Prime must verify that open chat CLIs have stopped before switching. Unsent input can be lost. Chats won’t reopen automatically.")
         if receipt.source_inventory.database.state == .incompatible {
             Text("This version can’t open the old tasks or drafts. Starting fresh won’t migrate them. Use a compatible app to review the old folder.")
         }
         if receipt.pending || receipt.destination_pending {
-            Text("AgentPane won’t resend a saved request. Keep its folder and check the outcome with a compatible app.")
+            Text("Argus Prime won’t resend a saved request. Keep its folder and check the outcome with a compatible app.")
                 .foregroundColor(.orange)
         }
         if returning {
@@ -355,7 +355,7 @@ private struct SeparateFolderPreview: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("Start fresh in a separate window").font(.title.bold()).accessibilityAddTraits(.isHeader)
-            ReviewBand(message: "AgentPane can’t verify that the old service stopped. Switching or deleting this folder is blocked.", warning: true)
+            ReviewBand(message: "Argus Prime can’t verify that the old service stopped. Switching or deleting this folder is blocked.", warning: true)
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
                     Text("Open an empty workspace and choose Set up and start there. Your usual folder stays selected. This leaves any old work running and keeps all old data, including chat text.")
@@ -397,11 +397,11 @@ private struct SeparateFolderPreview: View {
         guard session.separateFolder == folder, url.deletingLastPathComponent().path == WorkspaceFolders.instances.path,
               url.path != receipt.source, url.path != receipt.default_root,
               new ? url == folder : UserDefaults.standard.string(forKey: "root." + desktopDigest(url.path)) == url.path else {
-            error = "Choose a different AgentPane workspace you previously opened in Instances."
+            error = "Choose a different Argus Prime workspace you previously opened in Instances."
             return
         }
         let preview = session.page
-        session.page = .working("Opening a separate AgentPane window…")
+        session.page = .working("Opening a separate Argus Prime window…")
         Task {
             let ready = await Task.detached {
                 guard url.resolvingSymlinksInPath().path == url.path else { return false }
@@ -412,7 +412,7 @@ private struct SeparateFolderPreview: View {
             }.value
             guard ready else {
                 session.lastCommand = FolderEntry.fresh.command
-                session.page = .failed("AgentPane couldn’t verify this separate folder. Check its location and permissions.")
+                session.page = .failed("Argus Prime couldn’t verify this separate folder. Check its location and permissions.")
                 return
             }
             let config = NSWorkspace.OpenConfiguration()
@@ -424,7 +424,7 @@ private struct SeparateFolderPreview: View {
                 session.close(false)
             } catch {
                 session.lastCommand = FolderEntry.fresh.command
-                session.page = .failed("AgentPane couldn’t open the separate window. Your usual folder is unchanged.")
+                session.page = .failed("Argus Prime couldn’t open the separate window. Your usual folder is unchanged.")
             }
         }
     }
@@ -477,7 +477,7 @@ private struct RetainedFolders: View {
             }
             Text(verbatim: path).font(.callout).textSelection(.enabled)
             if item.state == "incompatible" {
-                Text("Return requires a compatible version of AgentPane. Old chat text may remain here.")
+                Text("Return requires a compatible version of Argus Prime. Old chat text may remain here.")
             } else {
                 Text(verbatim: item.state.map(desktopWords) ?? "Compatibility unknown · Review the folder to check it.")
             }
@@ -511,8 +511,8 @@ private struct DeleteFolderReview: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 13) {
                     ReviewBand(message: report.command.create
-                        ? "AgentPane will switch folders before deleting these items. Cancel keeps the current folder selected. Stopped work may stay stopped."
-                        : "Your active folder stays selected. AgentPane can’t restore deleted items.", warning: true)
+                        ? "Argus Prime will switch folders before deleting these items. Cancel keeps the current folder selected. Stopped work may stay stopped."
+                        : "Your active folder stays selected. Argus Prime can’t restore deleted items.", warning: true)
                     FolderRow(label: "Active folder", path: receipt.selected_root, inventory: receipt.source_inventory)
                     if report.command.create {
                         Text(verbatim: "New folder\n" + receipt.destination).textSelection(.enabled)
@@ -606,15 +606,15 @@ private struct FolderOutcome: View {
 
     private var result: String {
         if session.uncertain {
-            return "The original reply was missing or couldn’t be verified. This is the recorded selection. AgentPane didn’t repeat the action."
+            return "The original reply was missing or couldn’t be verified. This is the recorded selection. Argus Prime didn’t repeat the action."
         }
         if cleanup { return "The selection is saved. Check the remaining items or keep them. No second reset is needed." }
         if stopUnconfirmed { return "Check the session before continuing. If needed, use a compatible app to finish stopping work." }
         if held { return "Check the folder and the service status before continuing." }
-        if receipt.action == .cancel { return "AgentPane won’t remove more items. Stopped work may stay stopped." }
+        if receipt.action == .cancel { return "Argus Prime won’t remove more items. Stopped work may stay stopped." }
         if receipt.action == .clearPasses { return "Signed withdrawals remain in effect. Check your agents again before using them." }
         if receipt.action == .recover && !receipt.unfinished { return "Check the selected folder before continuing. No work was sent again." }
-        return "AgentPane will refresh this folder when you close the review. Kept folders may contain old chat text."
+        return "Argus Prime will refresh this folder when you close the review. Kept folders may contain old chat text."
     }
 
     var body: some View {

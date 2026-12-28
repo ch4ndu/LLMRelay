@@ -44,7 +44,7 @@ private fun ConversationContent(
     LazyColumn(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         item("privacy") {
             Panel("Claude · Text only") {
-                Text("Private to this pairing and project. AgentPane keeps up to six turns in memory. Earlier conversations cannot be recovered.")
+                Text("Private to this pairing and project. Argus Prime keeps up to six turns in memory. Earlier conversations cannot be recovered.")
                 Caption("No task actions or task history. The Mac restricts file access but does not hide all your files. Leave out secrets.")
                 OutlinedButton(enabled = ready, onClick = { accept(ConversationIntent.Refresh) }) { Text("Refresh conversation") }
             }
@@ -92,7 +92,7 @@ private fun ConversationContent(
         }
         item("compose") {
             if (profile?.supported != true) {
-                Text("The Mac did not confirm a supported model and effort. Update AgentPane or use Chat on the Mac.")
+                Text("The Mac did not confirm a supported model and effort. Update Argus Prime or use Chat on the Mac.")
                 return@item
             }
             Text("Claude · ${profile.model} · ${profile.effort} effort")

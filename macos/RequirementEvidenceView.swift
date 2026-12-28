@@ -213,7 +213,7 @@ struct RequirementEvidenceView: View {
         panel.allowedContentTypes = recording ? EvidenceMedia.recordings : EvidenceMedia.screenshots
         panel.resolvesAliases = false
         panel.prompt = "Link"
-        panel.message = "Keep the original file in place. AgentPane saves its path and fingerprint on this Mac to check for changes."
+        panel.message = "Keep the original file in place. Argus Prime saves its path and fingerprint on this Mac to check for changes."
         guard panel.runModal() == .OK, let url = panel.url, current != nil else { return }
         perform {
             let file = try await EvidenceMedia.inspect(url)

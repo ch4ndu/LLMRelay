@@ -6,8 +6,13 @@ import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.TestTimeSource
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 
 class MobileStateTest {
     private val task = Task(ProjectId("garden"), TaskId("water"), "Water", "running", 100, 2, AttemptId("a"))
@@ -21,6 +26,96 @@ class MobileStateTest {
     private val grant = Grant(GrantId("phone"), Secret("a".repeat(64)), page.features)
     private val endpoint = Endpoint("10.0.0.1", 1234, "b".repeat(64))
     private val key = Operation("bb34e32d-a710-4d51-8114-643ebc5806a3", task.project, task.task, Kind.GUIDE)
+
+    @Test
+    fun interruptedIconChangeNeedsAnExplicitRequestFromAnIdleCurrentWindow() {
+        assertEquals(Accent.JADE, Accent.restored(null))
+        assertEquals(Accent.JADE, Accent.restored("unknown"))
+        val platform = object : MobilePlatform() {}.apply { setForeground(true) }
+        val window = platform.window
+        val state = MobileState(platform).apply { restore(PhoneState()) }
+        val editor = PairingEditor(true, { platform.window }, { true }, state::pair)
+        fun eligible() = state.canChangeIcon(window, platform.window, editor.takeIf { state.endpoint == null })
+        var submissions = 0
+        fun request(admitted: Boolean = eligible(), launcher: Launcher = Launcher(Accent.JADE)) {
+            launcher.request(Accent.PERIWINKLE, admitted, ::eligible) { submissions++ }
+        }
+
+        val idle = eligible()
+        request()
+        assertEquals(1, submissions)
+        editor.accept(window, editor.view, PairingIntent.Edit("manual"))
+        val typed = eligible()
+        request(idle)
+        editor.accept(window, editor.view, PairingIntent.Edit(""))
+        request(typed)
+        editor.accept(window, editor.view, PairingIntent.Scan)
+        request()
+        editor.scanned(editor.view, ScanResult.Code("scanned"))
+        request()
+        val features = listOf("monitor", "chat")
+        val phone = PhoneState(Pairing(endpoint, host, Grant(grant.grant, grant.credential, features)))
+        state.restore(phone)
+        val chat = Snapshot(Selection(), page.copy(features = features), null, Feature.supported(features), TestTimeSource().markNow())
+        state.acceptRead(state.beginRead(), chat)
+        state.show(Screen.MAC)
+        assertTrue(eligible())
+        val unsupported = Launcher(Accent.JADE, supported = false)
+        request(launcher = unsupported)
+        assertTrue(unsupported.pending(Accent.PERIWINKLE))
+        state.open(CompanionRoute(Destination.CONVERSATION, task.project))
+        assertEquals(Destination.CONVERSATION, state.destination)
+        request()
+        state.closeCompanion()
+
+        val callbacks = mutableListOf<CompletableDeferred<Boolean>>()
+        val native = object : PhoneAppearance {
+            var installed = Accent.JADE
+            override val iconNote = ""
+            override val iconWaitHintAfter = Duration.ZERO
+            override fun image(name: String) = null
+            override suspend fun readAccent() = "Periwinkle"
+            override suspend fun saveAccent(accent: Accent) = Unit
+            override suspend fun launcher() = Launcher(installed)
+            override suspend fun applyIcon(accent: Accent, current: () -> Boolean) =
+                CompletableDeferred<Boolean>().also { callbacks.add(it) }.await()
+        }
+        val scope = CoroutineScope(Dispatchers.Unconfined)
+        val appearance = AppearanceState(native, scope) { platform.window }
+        fun resume() {
+            assertTrue(scope.launch { appearance.restore(platform.window) }.isCompleted)
+            appearance.open(platform.window)
+        }
+        fun send(intent: AppearanceIntent) = appearance.accept(checkNotNull(appearance.dialog), appearance.view, intent) {
+            state.canChangeIcon(platform.window, platform.window, null)
+        }
+        resume()
+        assertEquals(Accent.PERIWINKLE, appearance.view.accent)
+        assertTrue(appearance.view.pending)
+        send(AppearanceIntent.ApplyIcon)
+        assertEquals(AppearanceProgress.WAITING_FOR_ICON, appearance.view.progress)
+        send(AppearanceIntent.Close)
+        send(AppearanceIntent.Select(Accent.VERMILION))
+        assertTrue(appearance.view.changingIcon)
+        platform.setForeground(false)
+        platform.setForeground(true)
+        state.restore(phone)
+        assertTrue(state.canChangeIcon(platform.window, platform.window, null))
+        request(idle)
+        assertEquals(1, submissions)
+        native.installed = Accent.PERIWINKLE
+        assertTrue(appearance.reconcilingIcon(platform.window))
+        resume()
+        assertFalse(appearance.view.changingIcon || appearance.view.pending)
+        assertEquals(1, callbacks.size)
+        send(AppearanceIntent.Select(Accent.VERMILION))
+        callbacks.first().complete(true)
+        assertTrue(appearance.view.changingIcon)
+        assertEquals(Accent.VERMILION, appearance.view.accent)
+        native.installed = Accent.VERMILION
+        callbacks[1].complete(true)
+        assertFalse(appearance.view.changingIcon || appearance.view.pending)
+    }
 
     @Test
     fun foregroundReadsExpireAndCannotOverwriteResumedState() {

@@ -307,6 +307,7 @@ extension DesktopModel {
 @MainActor
 struct FocusQueue: View {
     @ObservedObject var model: DesktopModel
+    let connected: Bool
     @Environment(\.studio) private var studio
     @State private var sidebarHidden = false
     @AppStorage("queue.sidebar.width.comfortable") private var comfortableWidth: Double?
@@ -362,6 +363,11 @@ struct FocusQueue: View {
 
     private func emptyActions(visible: [QueueEntry], total: Int) -> some View {
         VStack(alignment: .leading, spacing: studio.gap) {
+            if connected, total == 0, filters == QueueFilters(), model.identity != nil,
+               !model.reconnecting, model.pending == nil, !model.hasOlderJournal,
+               model.storageAvailable, model.formsAvailable, !model.workspaceIndex.restoreHeld {
+                StudioArtwork(artwork: .lookout, size: 76)
+            }
             if model.state["projects"].items.isEmpty {
                 Text("Add your first project").font(studio.title)
                 Text("Choose a Git folder on this Mac to review its branch and local changes.")
@@ -455,7 +461,7 @@ private struct QueueDetail: View {
         let label = [owner, agent].filter { !$0.isEmpty }.joined(separator: " · ")
         return VStack(alignment: .leading, spacing: 8) {
             HStack {
-                Text(verbatim: label.isEmpty ? "AgentPane" : label).foregroundColor(studio.muted)
+                Text(verbatim: label.isEmpty ? "Argus Prime" : label).foregroundColor(studio.muted)
                     .lineLimit(model.queueWatchTaskID == nil ? nil : 2)
                 Spacer()
                 if row.ticket != nil {
@@ -532,7 +538,7 @@ private struct QueueDetail: View {
             }
         case .serviceCheck:
             Text(verbatim: row.summary).font(.title3.bold())
-            Text("AgentPane runs this check. Review the command and folder before you decide.")
+            Text("Argus Prime runs this check. Review the command and folder before you decide.")
             Text(verbatim: row.item["check_id"].text).font(.callout.monospaced()).textSelection(.enabled)
             Button("Review service check") { open(.decisions) }.desktopAction(.primary)
         case .prompt:

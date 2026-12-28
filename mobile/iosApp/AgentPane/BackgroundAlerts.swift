@@ -176,7 +176,7 @@ private final class InboxServices: NSObject, IosInboxHost {
 
     func post(key: String, message: String, reply: @escaping (KotlinBoolean) -> Void) {
         let content = UNMutableNotificationContent()
-        content.title = "AgentPane"
+        content.title = "Argus Prime"
         content.body = message
         content.sound = .default
         let request = UNNotificationRequest(identifier: inboxPrefix + key, content: content, trigger: nil)

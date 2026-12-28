@@ -443,7 +443,7 @@ struct ReviewDelivery: View {
 
     @ViewBuilder private var actions: some View {
         if model.busy {
-            Text("An operation is in progress. AgentPane will check the outcome when it returns.")
+            Text("An operation is in progress. Argus Prime will check the outcome when it returns.")
         } else if let block = model.deliveryBlock {
             Text(verbatim: block)
         } else if !preview["actions"].items.isEmpty {

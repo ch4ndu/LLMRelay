@@ -11,7 +11,7 @@ struct SlackSettings: View {
         VStack(alignment: .leading, spacing: studio.gap) {
             Text("Slack").font(.headline).accessibilityAddTraits(.isHeader)
             Text("Send one-way alerts from this Mac for the selected data folder. Use a private channel. Everyone with channel access can read alerts, and Slack’s retention rules apply.")
-            Text("Create an incoming webhook in Slack and authorize it for that channel. AgentPane stores the URL in macOS Keychain. Saving it turns off alerts and sends nothing.")
+            Text("Create an incoming webhook in Slack and authorize it for that channel. Argus Prime stores the URL in macOS Keychain. Saving it turns off alerts and sends nothing.")
             connection
             if !alerts.status.isEmpty {
                 Text(verbatim: alerts.status).textSelection(.enabled)
@@ -50,7 +50,7 @@ struct SlackSettings: View {
                     Text("Equal times silence alerts all day.").foregroundColor(studio.colors.warning)
                 }
             }
-            Text("AgentPane groups new alerts and checks them again after quiet hours. Enabling alerts, selecting new sources or restarting skips existing waits, including those held overnight.")
+            Text("Argus Prime groups new alerts and checks them again after quiet hours. Enabling alerts, selecting new sources or restarting skips existing waits, including those held overnight.")
                 .foregroundColor(studio.muted)
         }
         .toggleStyle(.checkbox)
@@ -89,7 +89,7 @@ struct SlackSettings: View {
 
     private var projectOptions: some View {
         VStack(alignment: .leading, spacing: studio.gap) {
-            Text("Messages are generic by default. Share only names and titles that are safe for the channel. AgentPane may omit sensitive labels. Summaries use fixed descriptions.")
+            Text("Messages are generic by default. Share only names and titles that are safe for the channel. Argus Prime may omit sensitive labels. Summaries use fixed descriptions.")
                 .foregroundColor(studio.muted)
             if projects.isEmpty { Text("Connect to a workspace with projects to select one.") }
             ForEach(projects) { project in

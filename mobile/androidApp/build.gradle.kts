@@ -6,6 +6,7 @@ plugins {
 android {
     namespace = "app.agentpane.mobile"
     compileSdk = 37
+    sourceSets.getByName("main").assets.srcDir(rootProject.file("branding"))
     defaultConfig {
         applicationId = "app.agentpane.mobile"
         minSdk = 26

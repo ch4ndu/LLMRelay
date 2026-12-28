@@ -1847,7 +1847,7 @@ struct InboxReviewBar: View {
                 if context.task["attention"] == "needs_input" || context.decision["reason_code"] == "workflow.check_failure" {
                     return "Checks need your attention. Review the run evidence before continuing."
                 }
-                return "AgentPane can run the approved checks automatically."
+                return "Argus Prime can run the approved checks automatically."
             }
             return "Review the selected checks and any requests to run them."
         default:
@@ -3146,7 +3146,7 @@ private struct TripChecks: View {
             Text("No selected checks are recorded. TRIP needs a required check to finish verification.")
         } else {
             StudioBadge("\(passed.count) of \(selected.count) checks passed on this result", passed.count == selected.count ? .success : .neutral)
-            if passed.count != selected.count { Text("AgentPane runs these checks. Agent permissions are separate.") }
+            if passed.count != selected.count { Text("Argus Prime runs these checks. Agent permissions are separate.") }
             rows(selected) { selection in
                 Divider()
                 if selection == requested {
@@ -3208,7 +3208,7 @@ private struct TripCheck: View {
                     if run["status"].oneOf("launch_reserved", "running") {
                         Text("Waiting for this check to finish. The waiver does not stop a running check.")
                     } else if run["settled"] == false && !run["never_started"].flag {
-                        Text("AgentPane cannot confirm that this check stopped safely. Review recovery in Diagnostics.")
+                        Text("Argus Prime cannot confirm that this check stopped safely. Review recovery in Diagnostics.")
                     }
                 }
                 CheckEvidence(run: run, candidate: context.attempt["candidate_hash"], selectedPass: passed)
@@ -3270,16 +3270,16 @@ private struct TripCheck: View {
                      ? "Choose Retry in Task controls to recheck this selection. Retry grants no new permission."
                      : "This check never started. Review the launch details before continuing.")
             } else {
-                Text("AgentPane cannot confirm whether the check started. Review recovery in Diagnostics.")
+                Text("Argus Prime cannot confirm whether the check started. Review recovery in Diagnostics.")
             }
         } else if current && run["status"] == "finished" && run["exit_code"] != 0 {
             Text("This check didn’t pass. Read the evidence before requesting changes.")
         } else if current && run["status"] == "finished" && run["inputs_hash"].isNull {
-            Text("AgentPane can’t verify which inputs this run checked. It cannot count as a pass or run again automatically.")
+            Text("Argus Prime can’t verify which inputs this run checked. It cannot count as a pass or run again automatically.")
         } else if current && run["status"] == "finished" && run["freshness_state"] != "current" {
             Text("The result is out of date. Review the recorded inputs before continuing.")
         } else if !run.checkInProgress && !context.project.checksHeld && context.attempt["status"] == "running" {
-            Text("Approved for this task. AgentPane runs this check automatically.")
+            Text("Approved for this task. Argus Prime runs this check automatically.")
         }
     }
 
@@ -3306,7 +3306,7 @@ private struct TripCheck: View {
             if auth["authorized"] == false || rerun {
                 let title = rerun ? "Allow one more check" : "Allow one check"
                 Button(title) {
-                    decide(title, "approved", "once", "Let AgentPane run this check once for this result.\n" + scope)
+                    decide(title, "approved", "once", "Let Argus Prime run this check once for this result.\n" + scope)
                 }.desktopAction(auth["authorized"].flag ? .secondary : .primary)
             }
             if !rerun && auth["state"] != "denied" {
@@ -3469,7 +3469,7 @@ private struct SingleChecks: View {
                check["exact_command_hash"].digest, check["scope_hash"].digest {
                 HStack {
                     Button(title) {
-                        decide(check, title, "authorized", "once", "Let AgentPane run this command once for this result.\n" + scope)
+                        decide(check, title, "authorized", "once", "Let Argus Prime run this command once for this result.\n" + scope)
                     }.desktopAction(.primary)
                     if presentation.allowForRun {
                         Button("Allow for this task run…") {
@@ -3487,7 +3487,7 @@ private struct SingleChecks: View {
                 } else if ["launch_ambiguous", "recovery_required"].contains(state.text) {
                     Text("The check’s outcome is unknown. Review recovery in Diagnostics before trying again.")
                 } else if state == "unavailable" {
-                    Text("AgentPane can’t verify the saved check evidence. Review the run before continuing.")
+                    Text("Argus Prime can’t verify the saved check evidence. Review the run before continuing.")
                 } else if !context.boundResult {
                     Text("Refresh to verify the saved result before allowing a check.")
                 } else if context.attempt["status"] == "needs_input" && context.run["stage_reason"].filled {

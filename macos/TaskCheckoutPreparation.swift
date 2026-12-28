@@ -91,7 +91,7 @@ struct TaskCheckoutPreparation {
         }
         let detail = [
             task["title"].text, "\(writer.summary) · \(inspection.version)",
-            "AgentPane will check file permissions locally in this folder without sending an AI request.",
+            "Argus Prime will check file permissions locally in this folder without sending an AI request.",
             "With Automatic starts on, the agent can begin work after the check passes. Work can use credits. Tool permissions still apply.",
             originalFolderWarning
         ].joined(separator: "\n\n")
@@ -259,7 +259,7 @@ struct TaskCheckoutPreparation {
         if !remaining.isEmpty {
             let turns = remaining.reduce(0) { $0 + ($1 == "final_verifier" ? 1 : 2) }
             let count = turns == 1 ? "one paid access check here" : "\(remaining.count) paid access checks here, up to \(turns) turns"
-            lines.append("Run \(count). AgentPane creates temporary files, saves passed checks and removes their test files.")
+            lines.append("Run \(count). Argus Prime creates temporary files, saves passed checks and removes their test files.")
         }
         lines.append("When the queue is set to Automatic and it’s this task’s turn, resume the Manager once to begin work. This can make paid requests. Tool permissions still apply.")
         for role in order where remaining.contains(role) || role == "manager" {

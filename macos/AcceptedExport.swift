@@ -10,7 +10,7 @@ struct AcceptedExport: Equatable {
 
         var errorDescription: String? {
             switch self {
-            case .destination: return "Choose a location outside all Git projects and AgentPane’s data folder."
+            case .destination: return "Choose a location outside all Git projects and Argus Prime’s data folder."
             case .moved: return "A project folder couldn’t be verified. Choose a location outside all Git projects."
             case .existing: return "That name is taken. Nothing was replaced. Choose a different folder or patch name."
             case .write: return "Couldn’t save the result. Check free space and choose a folder you can write to."

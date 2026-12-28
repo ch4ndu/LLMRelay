@@ -244,7 +244,7 @@ class InboxTest {
         assertTrue(quiet.seen.isEmpty())
         assertTrue(settings.muted(6 * 60))
         val sent = current.presentation(settings, allowed, 7 * 60, quiet.seen)
-        assertEquals("Open AgentPane to check your inbox.", sent.message)
+        assertEquals("Open Argus Prime to check your inbox.", sent.message)
         assertNull(current.presentation(settings, allowed, 720, sent.seen).message)
         val replacement = InboxCount(1, listOf(second))
         assertEquals("1 task needs attention.", replacement.presentation(settings.copy(preview = true), allowed, 720, sent.seen).message)

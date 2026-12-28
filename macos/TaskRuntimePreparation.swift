@@ -418,7 +418,7 @@ func taskRuntimeStep(_ scope: PreparationScope, rows: [J], evidence: J, localRol
         // Replace only outstanding previews, never pay against that old batch.
         if let failed = probes.first(where: { $0["state"].oneOf("failed", "stale") }) {
             guard settledRuntimeChecks(probes, setup: setup) else {
-                return .blocked("Review the team’s sessions. AgentPane can’t confirm that the previous checks stopped.")
+                return .blocked("Review the team’s sessions. Argus Prime can’t confirm that the previous checks stopped.")
             }
             guard role.canRefreshPreview(scope.replies) else {
                 return .blocked("\(failed["role"].text.roleTitle) couldn’t finish. Review the session, then dismiss this message and retry the check.")
@@ -499,7 +499,7 @@ private func runtimeAction(_ role: TaskRuntimeRole, setup: J, scope: Preparation
                 $0["result"]["state"] == "authorized"
         }))
     }
-    let stopped = PreparationStep.blocked("Review the \(role.name) session. AgentPane couldn’t confirm that it’s safe to continue.")
+    let stopped = PreparationStep.blocked("Review the \(role.name) session. Argus Prime couldn’t confirm that it’s safe to continue.")
     guard !group["authorized_at"].text.isEmpty, !probe["attempt_id"].text.isEmpty else { return stopped }
     let resume = !probe["session_id"].isNull
     if resume {

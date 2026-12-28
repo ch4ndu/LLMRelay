@@ -66,7 +66,7 @@ private struct InboxView: View {
 
     private var content: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Label("AgentPane", systemImage: "tray").font(.headline)
+            Label("Argus Prime", systemImage: "tray").font(.headline)
             if let snapshot = entry.snapshot {
                 Text("\(snapshot.count) waiting").font(.title3).privacySensitive()
                 Text(Date(timeIntervalSince1970: Double(snapshot.checked) / 1000), style: .time)
@@ -86,7 +86,7 @@ struct AttentionWidget: Widget {
         StaticConfiguration(kind: "AttentionWidget", provider: InboxProvider()) { entry in
             InboxView(entry: entry)
         }
-        .configurationDisplayName("AgentPane inbox")
+        .configurationDisplayName("Argus Prime inbox")
         .description("Open your inbox to check current requests.")
         .supportedFamilies([.systemSmall, .systemMedium])
     }

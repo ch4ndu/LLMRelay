@@ -59,7 +59,7 @@ final class BackgroundControl {
         var problem: WorkspaceProblem {
             switch self {
             case .unsafeEndpoint:
-                return .configuration("AgentPane couldn’t verify the private service connection. Check the data folder and refresh status.")
+                return .configuration("Argus Prime couldn’t verify the private service connection. Check the data folder and refresh status.")
             case .changed: return .changed
             case .protocolRefused: return .protocolRefused
             case .incompatible: return .incompatible

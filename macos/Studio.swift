@@ -1,5 +1,70 @@
 import SwiftUI
 
+enum StudioBrand: String, CaseIterable {
+    case jade = "Jade"
+    case vermilion = "Vermilion"
+    case periwinkle = "Periwinkle"
+    case classic = "Classic"
+}
+
+struct StudioAppearance: Equatable {
+    private(set) var brand: StudioBrand
+    let palette: StudioPalette
+    let icon: AppIcon
+
+    init(_ domain: [String: Any]) {
+        let savedPalette = (domain["workspacePalette"] as? String).flatMap(StudioPalette.init(rawValue:))
+        let savedIcon = (domain["workspaceIcon"] as? String).flatMap(AppIcon.init(rawValue:))
+        let savedBrand = (domain["workspaceBrand"] as? String).flatMap(StudioBrand.init(rawValue:))
+        brand = savedBrand ?? (savedPalette != nil || savedIcon != nil ? .classic : .jade)
+        palette = savedPalette ?? .honey
+        icon = savedIcon ?? .flare
+    }
+
+    var artwork: StudioBrand { brand == .classic ? .jade : brand }
+    var dockResource: String { brand == .classic ? icon.rawValue : "Switchboard" + brand.rawValue }
+
+    func preview(_ brand: StudioBrand) -> StudioAppearance {
+        var choice = self
+        choice.brand = brand
+        return choice
+    }
+
+    func colors(dark: Bool) -> StudioColors {
+        let accent: Int
+        switch brand {
+        case .jade: accent = dark ? 0x36dcc1 : 0x006153
+        case .vermilion: accent = dark ? 0xff9269 : 0x9e3510
+        case .periwinkle: accent = dark ? 0xa5acff : 0x444aa0
+        case .classic: return palette.colors(dark: dark)
+        }
+        return StudioColors(dark, decision: dark ? 0x493919 : 0xffe8af, accent: accent,
+                            running: dark ? 0x84c4e4 : 0x316989, canvas: dark ? 0x191e25 : 0xf4f5f7)
+    }
+}
+
+final class StudioPreferences: ObservableObject {
+    static let shared = StudioPreferences()
+    @Published private(set) var appearance = StudioPreferences.savedAppearance()
+
+    private init() {}
+
+    private static func savedAppearance() -> StudioAppearance {
+        // Only persisted app choices count as evidence of an earlier installation.
+        let domain = Bundle.main.bundleIdentifier.flatMap { UserDefaults.standard.persistentDomain(forName: $0) }
+        return StudioAppearance(domain ?? [:])
+    }
+
+    @MainActor func select(brand: StudioBrand) { save(brand.rawValue, key: "workspaceBrand") }
+    @MainActor func select(palette: StudioPalette) { save(palette.rawValue, key: "workspacePalette") }
+    @MainActor func select(icon: AppIcon) { save(icon.rawValue, key: "workspaceIcon") }
+
+    @MainActor private func save(_ value: String, key: String) {
+        UserDefaults.standard.set(value, forKey: key)
+        appearance = Self.savedAppearance()
+    }
+}
+
 enum StudioPalette: String, CaseIterable {
     case honey = "Honey and slate"
     case clay = "Clay and sage"
@@ -98,6 +163,7 @@ struct StudioMetrics {
 }
 
 struct StudioStyle {
+    let appearance: StudioAppearance
     let colors: StudioColors
     let density: StudioDensity
     let increased: Bool
@@ -135,8 +201,9 @@ struct StudioStyle {
 }
 
 private enum StudioKey: EnvironmentKey {
-    static let defaultValue = StudioStyle(colors: StudioPalette.honey.colors(dark: false), density: .compact,
-                                          increased: false, textScale: 1)
+    private static let initial = StudioAppearance([:])
+    static let defaultValue = StudioStyle(appearance: initial, colors: initial.colors(dark: false),
+                                          density: .compact, increased: false, textScale: 1)
 }
 
 extension EnvironmentValues {
@@ -147,7 +214,7 @@ extension EnvironmentValues {
 }
 
 private struct StudioRoot: ViewModifier {
-    @AppStorage("workspacePalette") private var palette = StudioPalette.honey.rawValue
+    @ObservedObject private var preferences = StudioPreferences.shared
     @AppStorage("workspaceSpacing") private var spacing: String?
     @AppStorage("workspaceAppearance") private var appearance = "system"
     @ScaledMetric(relativeTo: .body) private var textScale: CGFloat = 1
@@ -156,14 +223,12 @@ private struct StudioRoot: ViewModifier {
 
     func body(content: Content) -> some View {
         let scheme = appearance == "dark" ? ColorScheme.dark : appearance == "light" ? .light : system
-        let colors = (StudioPalette(rawValue: palette) ?? .honey).colors(dark: scheme == .dark)
-        let style = StudioStyle(colors: colors, density: StudioDensity(preference: spacing),
+        let choice = preferences.appearance
+        let colors = choice.colors(dark: scheme == .dark)
+        let style = StudioStyle(appearance: choice, colors: colors, density: StudioDensity(preference: spacing),
                                 increased: contrast == .increased, textScale: max(1, textScale))
         content.environment(\.studio, style).environment(\.colorScheme, scheme)
             .font(style.body).accentColor(colors.accent).background(colors.canvas)
-            .onAppear {
-                if StudioPalette(rawValue: palette) == nil { palette = StudioPalette.honey.rawValue }
-            }
     }
 }
 

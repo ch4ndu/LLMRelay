@@ -66,8 +66,18 @@ app_executable = bundle / 'Contents/MacOS/AgentPane'
 bundled_cli = bundle / 'Contents/Helpers/agentpane'
 plist = bundle / 'Contents/Info.plist'
 resources = bundle / 'Contents/Resources'
-icons = {resources / f'{name}.icns': root / 'macos/Icons' / f'{name}.icns'
-         for name in ('Flare', 'Ember', 'Tide', 'Grove', 'Iris', 'Porcelain')}
+icon_directory = root / 'macos/Icons'
+icon_names = (
+    'Flare.icns', 'Ember.icns', 'Tide.icns', 'Grove.icns', 'Iris.icns', 'Porcelain.icns',
+    'SwitchboardJade.icns', 'SwitchboardVermilion.icns', 'SwitchboardPeriwinkle.icns',
+    'ScopeDoubleJade.png', 'ScopeDoubleVermilion.png', 'ScopeDoublePeriwinkle.png',
+    'LookoutJade.png', 'LookoutVermilion.png', 'LookoutPeriwinkle.png',
+)
+if (icon_directory.is_symlink() or not icon_directory.is_dir()
+        or {path.name for path in icon_directory.iterdir()} != set(icon_names)
+        or any(f'macos/Icons/{name}' not in source for name in icon_names)):
+    raise SystemExit('Unexpected native artwork inputs')
+icons = {resources / name: icon_directory / name for name in icon_names}
 bundle_files = [app_executable, bundled_cli, plist, *icons]
 products = [*bundle_files, release_cli]
 for path in (bundle.parent, bundle, bundle / 'Contents', app_executable.parent, bundled_cli.parent, resources):
@@ -91,9 +101,9 @@ def inspect_bundle():
     for path in bundle.rglob('*'):
         if path.is_symlink(): raise SystemExit('Bundle symlink refused')
     info = plistlib.loads(plist.read_bytes())
-    if (info.get('CFBundleName') != 'AgentPane' or info.get('CFBundleDisplayName') != 'AgentPane'
+    if (info.get('CFBundleName') != 'AgentPane' or info.get('CFBundleDisplayName') != 'Argus Prime'
             or info.get('CFBundleExecutable') != 'AgentPane' or info.get('CFBundleIdentifier') != 'com.agentpane.menu'
-            or info.get('CFBundleIconFile') != 'Flare.icns'
+            or info.get('CFBundleIconFile') != 'SwitchboardJade.icns'
             or info.get('CFBundlePackageType') != 'APPL' or info.get('LSMinimumSystemVersion') != '12.0'
             or info.get('LSUIElement') is not False or info.get('LSBackgroundOnly', False) is not False):
         raise SystemExit('Native bundle contract mismatch')

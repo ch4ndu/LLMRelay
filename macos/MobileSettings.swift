@@ -294,7 +294,7 @@ private struct MobilePanel: View {
 
     private func pairing(_ transfer: MobileTransfer) -> some View {
         VStack(alignment: .leading, spacing: studio.gap) {
-            Text("Scan with AgentPane Mobile").font(.headline)
+            Text("Scan with Argus Prime").font(.headline)
             countdown(transfer.expiry)
             if let image = transfer.image {
                 Image(decorative: image, scale: 1).interpolation(.none).resizable()
@@ -415,7 +415,7 @@ private struct MobilePanel: View {
                 explanation = "Choose Refresh. Check Local Network access in System Settings, the interface, private address, port and shared projects. If access stopped, enable it again and pair again. A network that reappears cannot restore a pairing."
             case "REPLACED", "REVOKED": explanation = "Access changed. Review the current phone and permissions."
             case "UNSUPPORTED": explanation = DesktopError.unsupported.localizedDescription
-            case "UNAUTHORIZED": explanation = "Open AgentPane on this Mac and reconnect to the service."
+            case "UNAUTHORIZED": explanation = "Open Argus Prime on this Mac and reconnect to the service."
             default: explanation = "The service could not confirm access. Refresh and check the current settings."
             }
             if request == .status { message = explanation }

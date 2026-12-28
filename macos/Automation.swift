@@ -142,7 +142,7 @@ private struct AutomationWorkspace: View {
             }
             if editing == nil, let draft = scope.model.recipeSetupReturn[scope.project.id] {
                 HStack {
-                    Text("Your unsaved template stays here until you quit AgentPane.")
+                    Text("Your unsaved template stays here until you quit Argus Prime.")
                     Button("Resume template") {
                         section = .templates
                         editing = draft.base
@@ -1576,7 +1576,7 @@ private struct TaskNotes: View {
                 $0["kind"] == "report" && $0["review_kind"] == review["kind"] && $0["outcome"] == review["verdict"]
                     && $0["id"].identifier && $0["superseded_by_native_turn"].isNull
             }
-            noteText("Choose the report for review \(review.id). AgentPane will check that they match.")
+            noteText("Choose the report for review \(review.id). Argus Prime will check that they match.")
             Picker("Review result", selection: $reportID) {
                 Text("Choose a report").tag("")
                 ForEach(records, id: \.id) { report in
@@ -3090,10 +3090,10 @@ private struct HistoricalGrant: View {
                 if let block = try? checkedAttachment(preview, selection: .array(preview["items"].items.map { $0["selection"] })) {
                     Attachment(preview: preview, block: block)
                 } else {
-                    Text("AgentPane couldn’t verify the saved notes for this run.")
+                    Text("Argus Prime couldn’t verify the saved notes for this run.")
                 }
             } else {
-                Text("AgentPane couldn’t match this permission to the schedule shown.")
+                Text("Argus Prime couldn’t match this permission to the schedule shown.")
             }
         }.font(.callout)
     }
@@ -3153,7 +3153,7 @@ private struct Occurrence: View {
                 }
             }
             if active && stopping {
-                Text("Stop requested. Wait for AgentPane to confirm the run has stopped.")
+                Text("Stop requested. Wait for Argus Prime to confirm the run has stopped.")
                 if !fire["stop_reason"].isNull { noteText(fire["stop_reason"].text) }
             } else if active {
                 Text("Pausing the schedule leaves this run active.")

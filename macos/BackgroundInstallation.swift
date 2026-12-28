@@ -55,7 +55,7 @@ final class BackgroundInstallation {
         if let current {
             DispatchQueue.main.async {
                 guard !current.cancellation.isCancelled else { return }
-                let message = "AgentPane is still checking the installation. Refresh status shortly."
+                let message = "Argus Prime is still checking the installation. Refresh status shortly."
                 completion(.failure(WorkspaceProblem.configuration(message)))
             }
             return

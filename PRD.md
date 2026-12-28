@@ -23,10 +23,18 @@ and larger text without losing access to an action.
 I can choose Comfortable, Trim, Compact or Dense in Settings → Appearance.
 Compact is the default when I have no saved choice. I can resize or hide the
 Queue list. Each density remembers its width until I restore automatic sizing.
-Appearance keeps my choice of icon, mode and one of six themes.
-Honey and slate is the default. The decision highlight tells me where
-I need to act. Terminal output and diff colors keep their meaning across
-themes. Color alone cannot carry a decision or warning.
+
+In Argus Prime I can choose Jade, Vermilion or Periwinkle for the accent
+and running Dock icon. Jade is the default on a new Mac. If I saved an
+earlier theme or icon, I start in Classic. Returning to Classic restores
+my separate choices. Mode and density stay independent of the theme.
+The decision highlight tells me where I need to act. Terminal output and
+diff colors keep their meaning across themes. Color alone cannot carry a
+decision or warning.
+
+On Android and iPhone I can change the accent before pairing or offline.
+Each phone follows its own light or dark mode. If the icon cannot change
+yet, I can see which colors apply and finish editing before I try again.
 
 ## 1. Get ready without spending credits by surprise
 
