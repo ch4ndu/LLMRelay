@@ -1,4 +1,4 @@
-use super::{extend_members, Close, Live, Members, LOST, STOPPED, WAIT};
+use super::{extend_members, hold_for_exit, Close, Live, Members, LOST, STOPPED};
 use crate::{store::Store, supervisor::ProcessInfo};
 use anyhow::{ensure, Result};
 use rusqlite::{params, Connection};
@@ -186,16 +186,8 @@ impl<'a> Observer<'a> {
         let (mut state, version) = self.state(&db)?;
         if self.expired(state, now) {
             if state == Tick::Closing {
-                let Some(changed) = conditional_update(db.execute(
-                    "UPDATE chats SET state='held',reason=?3,version=version+1,
-                     attachment_revision=attachment_revision+1
-                     WHERE id=?1 AND epoch=?2 AND state='closing' AND version=?4",
-                    params![self.id, self.live.epoch, WAIT, version],
-                ))?
-                else {
-                    return Ok(Tick::Busy);
-                };
-                if changed == 0 {
+                let held = hold_for_exit(&db, self.id, &self.live.epoch, version);
+                if conditional_update(held)? != Some(1) {
                     return Ok(Tick::Busy);
                 }
                 state = Tick::Held;

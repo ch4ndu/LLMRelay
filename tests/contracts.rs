@@ -72211,7 +72211,7 @@ fn exercise_ended_cleanup(contend: bool) -> anyhow::Result<()> {
             // still has a member. On Retry close the same generation is absent.
             for (version, occupied) in [(1, true), (3, false)] {
                 let db = fixture.connection();
-                let close = app.synthetic_chat_close_interleaving_for_tests(
+                app.synthetic_chat_close_interleaving_for_tests(
                     "elsewhere", "episode", version, || waiting("closing"), move || {
                         let anchor = ProcessGenerationAnchor {
                             pid: 8310, process_group_id: 8310,
@@ -72225,22 +72225,29 @@ fn exercise_ended_cleanup(contend: bool) -> anyhow::Result<()> {
                         let evidence = agentpane::recovery::verify_generation_absent_evidence(
                             "chat", "elsewhere", &[(8310, anchor.native_start_marker.clone(), 8310)],
                             Some(8310), Some(&anchor), Some(BOOT), BOOT, &inventory,
-                        )?;
-                        assert_eq!(evidence["source"], "generation_anchor_and_group_absent");
+                        );
+                        if occupied {
+                            let error = evidence.expect_err("An occupied group cannot prove exit");
+                            assert!(error.to_string().contains("group remains occupied"), "{error}");
+                            return Ok(false);
+                        }
+                        assert_eq!(evidence?["source"], "generation_anchor_and_group_absent");
                         assert_eq!(db.execute(
                             "UPDATE chats SET state='closed',version=version+1,
                              attachment_revision=attachment_revision+1,reason='Synthetic worker exited'
                              WHERE id='elsewhere' AND epoch='episode' AND boot=?1
                                AND state='closing' AND version=?2", params![BOOT, version + 1],
                         )?, 1);
-                        Ok(())
+                        Ok(true)
                     },
-                );
+                )?;
                 if occupied {
-                    assert!(close.unwrap_err().to_string().contains("group remains occupied"));
                     waiting("held")?;
-                } else {
-                    close?;
+                    fixture.assert_scalar::<i64>(
+                        "SELECT count(*) FROM chats WHERE id='elsewhere' AND epoch='episode'
+                         AND state='held' AND version=3 AND gaps=0 AND reason LIKE '%retry Close%'",
+                        1,
+                    );
                 }
             }
             assert_eq!(app.service_boot_id(), service);
@@ -72252,6 +72259,30 @@ fn exercise_ended_cleanup(contend: bool) -> anyhow::Result<()> {
             assert!(app.scheduler.claim_next()?.is_none());
             Ok(plan)
         })?;
+        let stale = app.synthetic_chat_close_interleaving_for_tests(
+            "healthy",
+            "recording",
+            2,
+            || {
+                fixture.execute(
+                    "UPDATE chats SET version=version+1,reason='Newer recording'
+                     WHERE id='healthy' AND epoch='recording' AND state='closing' AND version=3",
+                    [],
+                );
+                Ok(())
+            },
+            || Ok(false),
+        );
+        assert_eq!(
+            stale.unwrap_err().to_string(),
+            "Synthetic chat changed before the hold"
+        );
+        fixture.assert_scalar::<i64>(
+            "SELECT count(*) FROM chats WHERE id='healthy' AND epoch='recording'
+             AND state='closing' AND version=4 AND reason='Newer recording'
+             AND gaps=0 AND attachment_revision=1 AND paused=1",
+            1,
+        );
         // This recording is a fixture row without a process.
         fixture.execute("UPDATE chats SET state='closed' WHERE id='healthy'", []);
         plan

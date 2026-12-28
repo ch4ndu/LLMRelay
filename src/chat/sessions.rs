@@ -162,8 +162,37 @@ fn close_active(db: &mut Connection, id: &str, live: &Live, reason: &str) -> Res
     Ok(())
 }
 
+pub(super) fn hold_for_exit(
+    db: &Connection,
+    id: &str,
+    epoch: &str,
+    version: i64,
+) -> rusqlite::Result<usize> {
+    db.execute(
+        "UPDATE chats SET state='held',reason=?3,version=version+1,
+         attachment_revision=attachment_revision+1
+         WHERE id=?1 AND epoch=?2 AND state='closing' AND version=?4",
+        params![id, epoch, WAIT, version],
+    )
+}
+
 pub(super) fn hold_interrupted(store: &Store, id: &str) -> Result<()> {
     record_interruption(&*store.lock()?, id, None)?;
+    Ok(())
+}
+
+pub(super) fn interrupt_synthetic_close(
+    store: &Store,
+    id: &str,
+    epoch: &str,
+    version: i64,
+) -> Result<()> {
+    let mut db = store.lock()?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    // With no surviving observer, accept_close rechecks the exact Close
+    // and records the interruption under the same write lock.
+    accept_close(&tx, id, epoch, version, None)?;
+    tx.commit()?;
     Ok(())
 }
 

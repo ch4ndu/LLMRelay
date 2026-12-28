@@ -10,7 +10,7 @@ mod terminal;
 mod tests;
 
 use crate::operations::Application;
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
 pub(crate) use protection::{check_folders, Folder, FolderChecks};
 use serde_json::{json, Value};
 pub(crate) use sessions::{drain, owns_peer, recover, workers_quiet};
@@ -133,8 +133,8 @@ impl Application {
         Ok(result)
     }
 
-    // The contract fixture supplies synthetic child/EOF evidence. Use the
-    // same worker inventory, versioned Close command and failed-exit hold.
+    // The fixture supplies child/EOF evidence. An occupied group keeps Close
+    // retryable, while a worker fault interrupts the recording.
     #[doc(hidden)]
     pub fn synthetic_chat_close_interleaving_for_tests(
         &self,
@@ -142,7 +142,7 @@ impl Application {
         epoch: &str,
         version: i64,
         while_closing: impl FnOnce() -> Result<()>,
-        observe_exit: impl FnOnce() -> Result<()> + Send + 'static,
+        observe_exit: impl FnOnce() -> Result<bool> + Send + 'static,
     ) -> Result<()> {
         ensure!(
             self.store.compatibility_bundles.is_synthetic(),
@@ -159,12 +159,27 @@ impl Application {
             ensure!(!workers.contains_key(id), "Chat already has a worker");
             let store = self.store.clone();
             let chat = id.to_owned();
+            let worker_epoch = epoch.to_owned();
             let thread = std::thread::spawn(move || {
-                if wait.recv().is_ok() {
-                    let exit = observe_exit();
-                    if exit.is_err() {
-                        let _ = sessions::hold_interrupted(&store, &chat);
+                if let Ok(version) = wait.recv() {
+                    let observation = observe_exit();
+                    if observation.is_err() {
+                        let _ = sessions::interrupt_synthetic_close(
+                            &store,
+                            &chat,
+                            &worker_epoch,
+                            version,
+                        );
                     }
+                    let exit = observation.and_then(|exit_proven| {
+                        if exit_proven {
+                            return Ok(());
+                        }
+                        let db = store.lock()?;
+                        let changed = sessions::hold_for_exit(&db, &chat, &worker_epoch, version)?;
+                        ensure!(changed == 1, "Synthetic chat changed before the hold");
+                        Ok(())
+                    });
                     let _ = finished.send(exit);
                 }
             });
@@ -187,7 +202,7 @@ impl Application {
             )?;
             ensure!(receipt.state == "closing", "Close was refused");
             while_closing()?;
-            release.send(())?;
+            release.send(receipt.version.context("Missing Close version")?)?;
             Ok(())
         })();
         drop(release);
