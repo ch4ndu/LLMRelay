@@ -16050,8 +16050,11 @@ struct InspectedInput {
 
 impl InspectedInput {
     fn identity(db: &Connection, session_id: &str) -> Result<(String, String)> {
-        Self::current_identity(db, session_id)?
-            .context("The terminal is no longer current. Check Watch before trying again.")
+        if let Some(identity) = Self::current_identity(db, session_id)? {
+            return Ok(identity);
+        }
+        refuse_validation_session_in(db, session_id, "keyboard input")?;
+        bail!("The terminal is no longer current. Check Watch before trying again.")
     }
 
     fn current_identity(db: &Connection, session_id: &str) -> Result<Option<(String, String)>> {

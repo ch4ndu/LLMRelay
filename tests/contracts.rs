@@ -31817,11 +31817,14 @@ fn g14_failed_manager_signals_require_fresh_human_recovery() {
     .to_string();
     assert!(safe_boundary_error.contains("explicit Change manager interrupt action"));
 
-    fixture.execute(
+    fixture.execute_batch(
         r#"UPDATE sessions SET status='exited',exit_json='{"process_group_quiescent":true}'
          WHERE id='old-manager-session';
          UPDATE role_generations SET status='exited' WHERE id='old-manager'"#,
-        [],
+    );
+    fixture.assert_scalar::<String>(
+        "SELECT status FROM role_generations WHERE id='old-manager'",
+        "exited".into(),
     );
     let after_quiescence = app.coordinator_tick().unwrap();
     assert_ne!(after_quiescence["action"], "switch_dispatched");
