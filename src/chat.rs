@@ -15,7 +15,7 @@ pub(crate) use protection::{check_folders, Folder, FolderChecks};
 use serde_json::{json, Value};
 pub(crate) use sessions::{drain, owns_peer, recover, workers_quiet};
 pub(crate) use store::{active, projection, require_closed};
-pub(crate) use terminal::Runtime;
+pub(crate) use terminal::{apply_observation_status, Runtime};
 
 // Only known pre-commit refusals carry a message safe for the desktop journal.
 #[derive(Debug, thiserror::Error)]
@@ -50,10 +50,36 @@ pub(crate) fn desktop_projection(
     Ok(chat)
 }
 
+fn parse_command(body: &Value) -> Option<protocol::Command> {
+    serde_json::from_value::<protocol::Command>(body.clone())
+        .ok()
+        .filter(|command| {
+            command.valid_scope()
+                && uuid::Uuid::parse_str(command.id()).is_ok_and(|id| !id.is_nil())
+        })
+}
+
 pub(crate) fn valid_command(body: &Value) -> bool {
-    serde_json::from_value::<protocol::Command>(body.clone()).is_ok_and(|command| {
-        command.valid_scope() && uuid::Uuid::parse_str(command.id()).is_ok_and(|id| !id.is_nil())
-    })
+    parse_command(body).is_some()
+}
+
+fn close_target(body: &Value) -> Option<protocol::Target> {
+    let protocol::Command::Close(target) = parse_command(body)? else {
+        return None;
+    };
+    let valid_id = |id: &str| {
+        !id.is_empty()
+            && id.len() <= 128
+            && !id.chars().any(|c| c.is_control() || c.is_whitespace())
+    };
+    (valid_id(&target.chat_id)
+        && valid_id(&target.epoch)
+        && (0..i64::MAX).contains(&target.expected_version))
+    .then_some(target)
+}
+
+pub(crate) fn close_operation_id(body: &Value) -> Option<String> {
+    close_target(body).map(|target| target.operation_id)
 }
 
 impl Application {
@@ -133,17 +159,22 @@ impl Application {
             ensure!(!workers.contains_key(id), "Chat already has a worker");
             let store = self.store.clone();
             let chat = id.to_owned();
-            workers.insert(
-                chat.clone(),
-                std::thread::spawn(move || {
-                    if wait.recv().is_ok() {
-                        let exit = observe_exit();
-                        if exit.is_err() {
-                            let _ = sessions::hold_interrupted(&store, &chat);
-                        }
-                        let _ = finished.send(exit);
+            let thread = std::thread::spawn(move || {
+                if wait.recv().is_ok() {
+                    let exit = observe_exit();
+                    if exit.is_err() {
+                        let _ = sessions::hold_interrupted(&store, &chat);
                     }
-                }),
+                    let _ = finished.send(exit);
+                }
+            });
+            workers.insert(
+                id.to_owned(),
+                sessions::Worker {
+                    epoch: epoch.to_owned(),
+                    close: Default::default(),
+                    thread,
+                },
             );
         }
         let action = (|| -> Result<()> {
@@ -169,6 +200,7 @@ impl Application {
             .remove(id)
             .ok_or_else(|| anyhow::anyhow!("Missing synthetic chat worker"))?;
         worker
+            .thread
             .join()
             .map_err(|_| anyhow::anyhow!("Synthetic worker failed"))?;
         action?;
@@ -194,6 +226,7 @@ pub(crate) fn request(
     let invalid =
         |_: serde_json::Error| anyhow::anyhow!("Invalid chat request. Refresh and try again.");
     match path {
+        "/api/chat/close-receipt" => store::close_receipt(app, &body),
         "/api/chat/limits" => recording::limits(
             &*app.store.lock()?,
             &serde_json::from_value(body).map_err(invalid)?,

@@ -135,6 +135,29 @@ pub(super) fn update(db: &Connection, cmd: &Command, t: &Target) -> Result<&'sta
     Ok(result)
 }
 
+pub(super) fn close_receipt(app: &Application, body: &Value) -> Result<Value> {
+    let target = super::close_target(body).context("Invalid Close request.")?;
+    let result = app.store.operation_receipt(
+        &target.operation_id,
+        "desktop_chat",
+        "chat_command",
+        &crate::store::json_hash(body)?,
+    )?;
+    if let Some(receipt) = &result {
+        ensure!(
+            receipt.as_object().is_some_and(|fields| fields.len() == 6)
+                && receipt["operation_id"] == target.operation_id
+                && receipt["entity_kind"] == "chat"
+                && receipt["entity_id"] == target.chat_id
+                && receipt["version"] == target.expected_version + 1
+                && receipt["state"] == "closing"
+                && receipt["detail"] == json!({}),
+            "Close could not be confirmed. Check the request status again."
+        );
+    }
+    Ok(json!({"result":result}))
+}
+
 pub(super) fn command(app: &Application, body: Value) -> Result<OperationResult> {
     let op = body["operation_id"].as_str().unwrap_or_default().to_owned();
     let key = Uuid::parse_str(&op)
@@ -233,6 +256,20 @@ fn execute(app: &Application, op: &str, body: Value, owner: bool) -> Result<Oper
         .intake_lock
         .lock()
         .map_err(|_| anyhow::anyhow!("Chat admission is unavailable."))?;
+    let desktop_close = match &cmd {
+        Command::Close(target) if !super::mobile::stopping(app, &target.chat_id)? => {
+            let worker = app
+                .chats
+                .workers
+                .lock()
+                .map_err(|_| anyhow::anyhow!("Chat inventory unavailable."))?
+                .get(&target.chat_id)
+                .filter(|worker| worker.epoch == target.epoch && !worker.thread.is_finished())
+                .map(|worker| worker.close.clone());
+            Some((target, worker))
+        }
+        _ => None,
+    };
     let mut db = app.store.lock()?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     if let Some((prior, receipt)) = tx
@@ -327,6 +364,13 @@ fn execute(app: &Application, op: &str, body: Value, owner: bool) -> Result<Oper
             )
         }
     };
+    // The receipt names the original Close transition even when its
+    // interrupted hold has to commit in the same transaction.
+    let close = if let Some((target, worker)) = desktop_close {
+        sessions::accept_close(&tx, &target.chat_id, &target.epoch, version, worker)?
+    } else {
+        None
+    };
     let result = OperationResult {
         operation_id: op.into(),
         entity_kind: entity.into(),
@@ -342,12 +386,15 @@ fn execute(app: &Application, op: &str, body: Value, owner: bool) -> Result<Oper
         VALUES(?1,'desktop_chat','chat_command',?2,?3,?4)",
         params![op,hash,serde_json::to_string(&result)?,chrono::Utc::now().to_rfc3339()])?;
     tx.commit()?;
+    // Publish before releasing the store so the next holder cannot hide
+    // the start of the Close interval from the worker.
+    let notified = close.map(|signal| signal.committed(version, std::time::Instant::now()));
     drop(db);
     // The committed receipt owns the reply. A supervision failure changes live state only.
     let follow_up = if let Some(plan) = launch {
         sessions::start(app, id, epoch, plan)
-    } else if let Command::Close(t) = &cmd {
-        sessions::check_close(app, &t.chat_id)
+    } else if let Some(Err(error)) = notified {
+        Err(error)
     } else {
         Ok(())
     };

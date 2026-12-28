@@ -12,17 +12,52 @@ use crate::{
     supervisor::{self, ProcessInfo},
 };
 use anyhow::{ensure, Context, Result};
-use rusqlite::{params, TransactionBehavior};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use std::{
     collections::{HashMap, HashSet},
     io::Read,
     process::Child,
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
+mod observation;
+use observation::{Observer, Tick};
+
 pub(super) const LOST:&str="Terminal ownership was interrupted. No input was replayed. Restart the computer to verify that all children stopped.";
 const WAIT:&str="Claude or a child may still be running. Check the process and retry Close. The folder stays reserved.";
+
+pub(super) struct Worker {
+    pub epoch: String,
+    pub close: Arc<CloseSignal>,
+    pub thread: std::thread::JoinHandle<()>,
+}
+
+#[derive(Clone, Copy)]
+struct Close {
+    version: i64,
+    started: Instant,
+}
+
+// One worker owns this slot for its entire epoch, including startup. Never
+// acquire a second lock while holding the slot.
+#[derive(Default)]
+pub(super) struct CloseSignal {
+    pending: Mutex<Option<Close>>,
+}
+
+impl CloseSignal {
+    fn is_pending(&self) -> Result<bool> {
+        let pending = self.pending.lock().map_err(|_| anyhow::anyhow!(STOPPED))?;
+        Ok(pending.is_some())
+    }
+
+    pub(super) fn committed(&self, version: i64, started: Instant) -> Result<()> {
+        let mut pending = self.pending.lock().map_err(|_| anyhow::anyhow!(STOPPED))?;
+        *pending = Some(Close { version, started });
+        Ok(())
+    }
+}
 
 pub(crate) fn recover(store: &Store) -> Result<()> {
     if super::active(&*store.lock()?)? == 0 {
@@ -61,51 +96,107 @@ pub(crate) fn workers_quiet(app: &Application) -> Result<bool> {
         .workers
         .lock()
         .map_err(|_| anyhow::anyhow!("Chat worker inventory unavailable."))?;
-    workers.retain(|_, worker| !worker.is_finished());
+    workers.retain(|_, worker| !worker.thread.is_finished());
     Ok(workers.is_empty())
 }
 
 pub(crate) fn drain(app: &Application) -> Result<()> {
-    app.store.lock()?.execute("UPDATE chats SET state='closing',reason='Stopping for service shutdown.',
-        version=version+1,attachment_revision=attachment_revision+1 WHERE state IN ('open','opening')",[])?;
-    Ok(())
-}
-
-fn mark(store: &Store, id: &str, state: &str, reason: &str) -> Result<()> {
-    store.lock()?.execute(
-        "UPDATE chats SET state=?2,reason=?3,version=version+1,
-        attachment_revision=attachment_revision+1 WHERE id=?1 AND state!='closed'
-        AND (state!=?2 OR reason!=?3)",
-        params![id, state, reason],
-    )?;
-    Ok(())
-}
-
-pub(super) fn hold_interrupted(store: &Store, id: &str) -> Result<()> {
-    store.lock()?.execute(
-        "UPDATE chats SET state='held',reason=?2,version=version+1,
-         attachment_revision=attachment_revision+1,gaps=gaps+CASE WHEN reason=?2 THEN 0 ELSE 1 END
-         WHERE id=?1 AND state!='closed' AND (state!='held' OR reason!=?2)",
-        params![id, LOST],
-    )?;
-    Ok(())
-}
-
-pub(super) fn check_close(app: &Application, id: &str) -> Result<()> {
-    if super::mobile::stopping(app, id)? {
-        return Ok(());
-    }
-    let running = app
+    let owners = app
         .chats
         .workers
         .lock()
         .map_err(|_| anyhow::anyhow!("Chat inventory unavailable."))?
-        .get(id)
-        .is_some_and(|w| !w.is_finished());
-    if !running {
-        hold_interrupted(&app.store, id)?;
+        .iter()
+        .map(|(id, worker)| ((id.clone(), worker.epoch.clone()), worker.close.clone()))
+        .collect();
+    drain_active(&app.store, &owners)
+}
+
+fn drain_active(store: &Store, owners: &HashMap<(String, String), Arc<CloseSignal>>) -> Result<()> {
+    let mut db = store.lock()?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let mut query = tx.prepare(
+        "UPDATE chats SET state='closing',reason='Stopping for service shutdown.',
+         version=version+1,attachment_revision=attachment_revision+1
+         WHERE state IN ('open','opening') RETURNING id,epoch,version",
+    )?;
+    let changed = query
+        .query_map([], |row| Ok(((row.get(0)?, row.get(1)?), row.get(2)?)))?
+        .collect::<rusqlite::Result<Vec<((String, String), i64)>>>()?;
+    drop(query);
+    tx.commit()?;
+    let started = Instant::now();
+    for (key, version) in changed {
+        if let Some(signal) = owners.get(&key) {
+            signal.committed(version, started)?;
+        }
     }
     Ok(())
+}
+
+fn failed_start(store: &Store, id: &str, epoch: &str, reason: &str) -> Result<()> {
+    store.lock()?.execute(
+        "UPDATE chats SET state='closed',reason=?3,version=version+1,
+         attachment_revision=attachment_revision+1
+         WHERE id=?1 AND epoch=?2 AND state IN ('opening','closing')",
+        params![id, epoch, reason],
+    )?;
+    Ok(())
+}
+
+fn close_active(db: &mut Connection, id: &str, live: &Live, reason: &str) -> Result<()> {
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let changed = tx
+        .query_row(
+            "UPDATE chats SET state='closing',reason=?3,version=version+1,
+         attachment_revision=attachment_revision+1
+         WHERE id=?1 AND epoch=?2 AND state IN ('opening','open') RETURNING version",
+            params![id, live.epoch, reason],
+            |row| row.get(0),
+        )
+        .optional()?;
+    tx.commit()?;
+    if let Some(version) = changed {
+        live.close.committed(version, Instant::now())?;
+    }
+    Ok(())
+}
+
+pub(super) fn hold_interrupted(store: &Store, id: &str) -> Result<()> {
+    record_interruption(&*store.lock()?, id, None)?;
+    Ok(())
+}
+
+fn record_interruption(db: &Connection, id: &str, epoch: Option<&str>) -> rusqlite::Result<usize> {
+    db.execute(
+        "UPDATE chats SET state='held',reason=?2,version=version+1,
+         attachment_revision=attachment_revision+1,gaps=gaps+CASE WHEN reason=?2 THEN 0 ELSE 1 END
+         WHERE id=?1 AND (?3 IS NULL OR epoch=?3) AND state!='closed' AND (state!='held' OR reason!=?2)",
+        params![id, LOST, epoch],
+    )
+}
+
+pub(super) fn accept_close(
+    tx: &rusqlite::Transaction<'_>,
+    id: &str,
+    epoch: &str,
+    version: i64,
+    worker: Option<Arc<CloseSignal>>,
+) -> Result<Option<Arc<CloseSignal>>> {
+    // LOST survives the Close update. The interrupted worker can still be
+    // reaping after its last hold, whereas a WAIT observer keeps sampling.
+    let interrupted: bool = tx.query_row(
+        "SELECT reason=?4 FROM chats WHERE id=?1 AND epoch=?2 AND version=?3 AND state='closing'",
+        params![id, epoch, version, LOST],
+        |row| row.get(0),
+    )?;
+    if let Some(signal) = worker {
+        if !interrupted && !signal.pending.is_poisoned() {
+            return Ok(Some(signal));
+        }
+    }
+    ensure!(record_interruption(tx, id, Some(epoch))? == 1, STOPPED);
+    Ok(None)
 }
 
 pub(super) fn start(app: &Application, id: String, epoch: String, plan: Launch) -> Result<()> {
@@ -114,53 +205,140 @@ pub(super) fn start(app: &Application, id: String, epoch: String, plan: Launch) 
         .workers
         .lock()
         .map_err(|_| anyhow::anyhow!("Chat inventory unavailable."))?;
-    workers.retain(|_, worker| !worker.is_finished());
+    workers.retain(|_, worker| !worker.thread.is_finished());
     let service = app.clone();
     let chat = id.clone();
+    let close = Arc::new(CloseSignal::default());
+    let worker_close = close.clone();
+    let worker_epoch = epoch.clone();
     let worker = std::thread::Builder::new()
         .name("chat-pty".into())
         .spawn(move || {
             let Ok((mut child, master)) = launch::spawn(&service, &plan, &chat) else {
-                let _ = mark(
+                while failed_start(
                     &service.store,
                     &chat,
-                    "closed",
+                    &worker_epoch,
                     "Claude did not start. Check the version, folder and sandbox.",
-                );
+                )
+                .is_err()
+                {
+                    std::thread::sleep(Duration::from_millis(500));
+                }
                 return;
             };
-            let outcome = observe(&service, &chat, epoch, plan, master, &mut child);
-            if let Ok(mut sessions) = service.chats.live.lock() {
-                sessions.remove(&chat);
-            }
-            match outcome {
-                Ok(reason) => {
-                    let _ = mark(&service.store, &chat, "closed", reason);
+            let mut members = Members::default();
+            let outcome = observe(
+                &service,
+                &chat,
+                worker_epoch.clone(),
+                worker_close,
+                plan,
+                master,
+                &mut child,
+                &mut members,
+            );
+            let removed = service.chats.live.lock().ok().and_then(|mut sessions| {
+                if sessions.get(&chat)?.epoch != worker_epoch {
+                    return None;
                 }
-                Err(_) => {
-                    // Dropping the PTY requests hangup. Never guess at a PID or release a lost generation.
-                    let _ = hold_interrupted(&service.store, &chat);
-                    while matches!(child.try_wait(), Ok(None)) {
-                        std::thread::sleep(Duration::from_millis(500));
-                        let _ = hold_interrupted(&service.store, &chat);
+                sessions.remove(&chat)
+            });
+            if let Some(live) = removed {
+                if let Ok(mut screen) = live.terminal.lock() {
+                    screen.retire();
+                };
+            }
+            if outcome.is_err() {
+                // Dropping the PTY requests hangup. Never guess at a PID or release a lost generation.
+                loop {
+                    let running = matches!(child.try_wait(), Ok(None));
+                    let recorded =
+                        members.hold_interrupted(&service.store, &chat, &worker_epoch, child.id());
+                    if !running && recorded.is_ok() {
+                        break;
                     }
-                    let _ = hold_interrupted(&service.store, &chat);
+                    std::thread::sleep(Duration::from_millis(500));
                 }
             }
         });
     match worker {
-        Ok(worker) => {
-            workers.insert(id, worker);
+        Ok(thread) => {
+            workers.insert(
+                id,
+                Worker {
+                    epoch,
+                    close,
+                    thread,
+                },
+            );
         }
-        Err(_) => mark(&app.store, &id, "closed", "Cannot start a chat worker.")?,
+        Err(_) => {
+            drop(workers);
+            failed_start(&app.store, &id, &epoch, "Cannot start a chat worker.")?;
+        }
     }
     Ok(())
 }
 
-type Members = Vec<(u32, String, i32)>;
+type Member = (u32, String, i32);
+
+#[derive(Default)]
+struct Members {
+    committed: Vec<Member>,
+    pending: Vec<Member>,
+}
+
+impl Members {
+    fn hold_interrupted(&mut self, store: &Store, id: &str, epoch: &str, root: u32) -> Result<()> {
+        let mut db = store.lock()?;
+        ensure!(db.is_autocommit(), STOPPED);
+        record_interruption(&db, id, Some(epoch))?;
+        let held = db
+            .query_row(
+                "SELECT state='held' AND reason=?3 FROM chats
+                 WHERE id=?1 AND epoch=?2 AND state!='closed'",
+                params![id, epoch, LOST],
+                |row| row.get::<_, bool>(0),
+            )
+            .optional()?;
+        let Some(held) = held else {
+            return Ok(());
+        };
+        ensure!(held, STOPPED);
+        self.commit(&mut db, id, root)
+    }
+
+    fn commit(&mut self, db: &mut rusqlite::Connection, id: &str, root: u32) -> Result<()> {
+        if self.pending.is_empty() {
+            return Ok(());
+        }
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for (pid, marker, group) in &self.pending {
+            let inserted = tx.execute(
+                "INSERT INTO chat_members(chat_id,pid,marker,pgid,leader) VALUES(?1,?2,?3,?4,?5)
+                 ON CONFLICT(chat_id,pid,marker) DO NOTHING",
+                params![id, pid, marker, group, *pid == root],
+            )?;
+            if inserted == 0 {
+                // An earlier commit may have succeeded without returning confirmation.
+                tx.query_row(
+                    "SELECT 1 FROM chat_members WHERE chat_id=?1 AND pid=?2 AND marker=?3
+                     AND pgid=?4 AND leader=?5",
+                    params![id, pid, marker, group, *pid == root],
+                    |_| Ok(()),
+                )?;
+            }
+        }
+        tx.commit()?;
+        self.committed.append(&mut self.pending);
+        Ok(())
+    }
+}
 
 fn extend_members(members: &mut Members, inventory: &[ProcessInfo], group: i32) -> Result<()> {
     let known = members
+        .committed
         .iter()
         .map(|(pid, marker, _)| (*pid, marker))
         .collect::<HashMap<_, _>>();
@@ -180,24 +358,13 @@ fn extend_members(members: &mut Members, inventory: &[ProcessInfo], group: i32) 
             "Missing chat process identity."
         );
         if !previous.contains(&p.pid) {
-            ensure!(members.len() < 8192, "Chat process inventory is full.");
-            members.push((p.pid, p.start.clone(), p.pgid));
+            ensure!(
+                members.committed.len() + members.pending.len() < 8192,
+                "Chat process inventory is full."
+            );
+            members.pending.push((p.pid, p.start, p.pgid));
         }
     }
-    Ok(())
-}
-
-fn remember(store: &Store, id: &str, members: &[(u32, String, i32)], root: u32) -> Result<()> {
-    if members.is_empty() {
-        return Ok(());
-    }
-    let mut db = store.lock()?;
-    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    for (pid, marker, group) in members {
-        tx.execute("INSERT OR IGNORE INTO chat_members(chat_id,pid,marker,pgid,leader) VALUES(?1,?2,?3,?4,?5)",
-            params![id,pid,marker,group,*pid==root])?;
-    }
-    tx.commit()?;
     Ok(())
 }
 
@@ -247,12 +414,18 @@ pub(crate) fn owns_peer(
     supervisor::peer_matches_managed_identity_or_descendant(peer, inventory, &managed)
 }
 
-fn initialize(app: &Application, id: &str, live: &Live, child: &mut Child) -> Result<()> {
+fn initialize(
+    app: &Application,
+    id: &str,
+    live: &Live,
+    child: &mut Child,
+    observer: &mut Observer<'_>,
+) -> Result<()> {
     let pipe = child.stdin.take().context(STOPPED)?;
     live.plan.revalidate(app)?;
     live.current_process()?;
     ensure!(live.foreground(), STOPPED);
-    live.plan.check_lease(&*app.store.lock()?, id)?;
+    live.plan.check_lease(&*observer.worker_db(child)?, id)?;
     launch::nonblocking(&pipe)?;
     let (conversation, request) =
         Conversation::new(live.plan.session_id, live.plan.profile.clone());
@@ -260,12 +433,17 @@ fn initialize(app: &Application, id: &str, live: &Live, child: &mut Child) -> Re
     let mut screen = live.terminal.lock().map_err(|_| anyhow::anyhow!(STOPPED))?;
     screen.conversation = conversation;
     screen.input = Some(Arc::new(pipe));
-    screen.observe();
     Ok(())
 }
 
-fn publish(app: &Application, id: &str, live: &Live, offset: i64, text: &str) -> Result<()> {
-    let mut db = app.store.lock()?;
+fn publish(
+    app: &Application,
+    db: &mut Connection,
+    id: &str,
+    live: &Live,
+    offset: i64,
+    text: &str,
+) -> Result<()> {
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     if offset == 0 {
         live.plan.check_lease(&tx, id)?;
@@ -289,14 +467,29 @@ fn publish(app: &Application, id: &str, live: &Live, offset: i64, text: &str) ->
     Ok(())
 }
 
+fn hang_up(live: &Live, child: &mut Child) -> Result<()> {
+    if child.id() == live.anchor.pid
+        && child.try_wait()?.is_none()
+        && live.current_process().is_ok()
+    {
+        // This worker alone owns and reaps the child. Its PID cannot be reused before wait.
+        unsafe {
+            libc::kill(live.anchor.pid as i32, libc::SIGHUP);
+        }
+    }
+    Ok(())
+}
+
 fn observe(
     app: &Application,
     id: &str,
     epoch: String,
+    close: Arc<CloseSignal>,
     plan: Launch,
     master: std::fs::File,
     child: &mut Child,
-) -> Result<&'static str> {
+    members: &mut Members,
+) -> Result<()> {
     let pid = child.id();
     let birth = supervisor::paired_generation_start(pid)?;
     let marker = supervisor::native_start_marker(pid)?;
@@ -305,8 +498,7 @@ fn observe(
         pid > 1 && group == pid as i32,
         "Chat does not own its terminal group."
     );
-    let mut members = vec![(pid, marker.clone(), group)];
-    remember(&app.store, id, &members, pid)?;
+    members.pending.push((pid, marker.clone(), group));
     let anchor = ProcessGenerationAnchor {
         pid,
         process_group_id: group,
@@ -316,11 +508,17 @@ fn observe(
     let live = Arc::new(Live {
         plan,
         epoch,
+        close,
         anchor,
         birth,
         master,
         terminal: Default::default(),
     });
+    let mut observer = Observer::new(&app.store, id, &live, members)?;
+    {
+        let mut db = observer.worker_db(child)?;
+        observer.publish(&mut db)?;
+    }
     let launched = Instant::now();
     while live.current_process().is_err()
         && launched.elapsed() < Duration::from_secs(5)
@@ -329,9 +527,9 @@ fn observe(
         std::thread::sleep(Duration::from_millis(20));
     }
     let mut outcome = "Claude exited. The recording contains output only.";
-    if initialize(app, id, &live, child).is_err() {
+    if initialize(app, id, &live, child, &mut observer).is_err() {
         outcome = STOPPED;
-        mark(&app.store, id, "closing", outcome)?;
+        close_active(&mut *observer.worker_db(child)?, id, &live, outcome)?;
     }
     let mut foreground = live.foreground();
     app.chats
@@ -343,36 +541,25 @@ fn observe(
     let mut offset = 0;
     let mut reaped = false;
     let mut eof = false;
-    let mut closing: Option<Instant> = None;
     let mut sample = Instant::now();
     let mut verified = Instant::now();
     loop {
-        let state: String = app.store.lock()?.query_row(
-            "SELECT state FROM chats WHERE id=?1 AND epoch=?2",
-            params![id, live.epoch],
-            |r| r.get(0),
-        )?;
-        if state == "closing" && closing.is_none() {
-            closing = Some(Instant::now());
-            live.terminal
-                .lock()
-                .map_err(|_| anyhow::anyhow!(STOPPED))?
-                .retire();
-            if !reaped && child.try_wait()?.is_none() && live.current_process().is_ok() {
-                // This worker alone owns and reaps the child. Its PID cannot be reused before wait.
-                unsafe {
-                    libc::kill(pid as i32, libc::SIGHUP);
-                }
-            }
-        }
-        if state == "held" {
-            closing = None;
-        }
         if !reaped && child.try_wait()?.is_some() {
             reaped = true;
         }
-        let active = matches!(state.as_str(), "opening" | "open");
-        let mut failed = state == "opening" && launched.elapsed() > Duration::from_secs(30);
+        let state = observer.tick(Instant::now())?;
+        if state == Tick::Busy {
+            std::thread::sleep(Duration::from_millis(20));
+            continue;
+        }
+        if state == Tick::HangUp {
+            if !reaped {
+                hang_up(&live, child)?;
+            }
+            continue;
+        }
+        let active = matches!(state, Tick::Opening | Tick::Open);
+        let mut failed = state == Tick::Opening && launched.elapsed() > Duration::from_secs(30);
         let mut display = None;
         if !eof {
             let mut reader = &live.master;
@@ -403,7 +590,17 @@ fn observe(
                     || !live.foreground()
                     || live.current_process().is_err()
                     || live.plan.revalidate(app).is_err());
-            if invalid_open || publish(app, id, &live, offset, &text).is_err() {
+            if invalid_open
+                || publish(
+                    app,
+                    &mut *observer.worker_db(child)?,
+                    id,
+                    &live,
+                    offset,
+                    &text,
+                )
+                .is_err()
+            {
                 failed = true;
             } else {
                 offset += text.len() as i64;
@@ -413,78 +610,50 @@ fn observe(
             if failed {
                 outcome = STOPPED;
             }
-            mark(
-                &app.store,
+            close_active(
+                &mut *observer.worker_db(child)?,
                 id,
-                "closing",
+                &live,
                 if failed {
                     STOPPED
                 } else {
                     "Checking remaining processes and output."
                 },
             )?;
+            continue;
         }
         if sample <= Instant::now() {
             sample = Instant::now() + Duration::from_millis(350);
             let current = live.foreground();
-            {
-                let mut screen = live
-                    .terminal
-                    .lock()
-                    .map_err(|_| anyhow::anyhow!("Terminal unavailable."))?;
-                let lost = screen.observe();
-                if foreground && !current {
-                    screen.invalidate();
-                }
-                if lost || (foreground && !current) {
-                    // Publish the invalidation before another attachment can take ownership.
-                    app.store.lock()?.execute(
-                        "UPDATE chats SET attachment_revision=attachment_revision+1 WHERE id=?1",
-                        [id],
-                    )?;
-                }
-            }
+            observer.check_binding(foreground && !current)?;
             foreground = current;
-            if !reaped && state == "open" && verified.elapsed() > Duration::from_secs(5) {
+            if !reaped && state == Tick::Open && verified.elapsed() > Duration::from_secs(5) {
                 verified = Instant::now();
                 if live.current_process().is_err() || live.plan.revalidate(app).is_err() {
                     outcome = "Chat protection changed. Claude was stopped.";
-                    mark(
-                        &app.store,
+                    close_active(
+                        &mut *observer.worker_db(child)?,
                         id,
-                        "closing",
+                        &live,
                         "Chat protection changed. Stopping Claude.",
                     )?;
+                    continue;
                 }
             }
-            let inventory = supervisor::process_inventory()?;
-            let old = members.len();
-            extend_members(&mut members, &inventory, group)?;
-            remember(&app.store, id, &members[old..], pid)?;
-            if reaped && eof && state != "held" {
-                let observed = inventory
-                    .iter()
-                    .map(|p| (p.pid, p.pgid, p.start.clone()))
-                    .collect::<Vec<_>>();
-                if crate::recovery::verify_generation_absent_evidence(
-                    "chat",
-                    id,
-                    &members,
-                    Some(group),
-                    Some(&live.anchor),
-                    Some(&live.plan.boot),
-                    &live.plan.boot,
-                    &observed,
-                )
-                .is_ok()
-                {
-                    return Ok(outcome);
+            let exit_before_scan = (reaped && eof).then_some(outcome);
+            let mut next_check = Instant::now();
+            let inventory = supervisor::process_inventory_until(|| {
+                let now = Instant::now();
+                if now < next_check {
+                    return false;
                 }
+                next_check = now + Duration::from_millis(20);
+                observer.should_yield(state, now)
+            });
+            if observer.sample(state, exit_before_scan, inventory)? {
+                return Ok(());
             }
-            if closing.is_some_and(|at| at.elapsed() > Duration::from_secs(5)) {
-                mark(&app.store, id, "held", WAIT)?;
-                closing = None;
-            }
+            continue;
         }
         std::thread::sleep(Duration::from_millis(20));
     }

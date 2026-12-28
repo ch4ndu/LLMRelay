@@ -3380,7 +3380,7 @@ impl Supervisor {
     }
 
     pub fn peer_is_managed_or_descendant(&self, peer: &PeerProcessIdentity) -> Result<bool> {
-        let inventory = process_inventory()?;
+        let inventory = self.process_inventory()?;
         self.managed_peer_in(peer, &inventory)
     }
 
@@ -4487,19 +4487,41 @@ pub(crate) fn native_start_marker(pid: u32) -> Result<String> {
 }
 
 pub(crate) fn process_inventory() -> Result<Vec<ProcessInfo>> {
-    read_process_inventory().map_err(|error| ProcessInventoryUnavailable(error).into())
+    process_inventory_until(|| false)?.context("Process inspection was cancelled")
 }
 
-fn read_process_inventory() -> Result<Vec<ProcessInfo>> {
-    let bytes = bounded_ps_output(
+pub(crate) fn process_inventory_until(
+    should_yield: impl FnMut() -> bool,
+) -> Result<Option<Vec<ProcessInfo>>> {
+    bounded_ps_output_until(
         Command::new("/bin/ps").args(["-axo", "pid=,ppid=,pgid=,lstart=,comm="]),
         StdDuration::from_secs(2),
         4 * 1024 * 1024,
-    )?;
-    parse_supervisor_process_inventory(&bytes)
+        should_yield,
+    )
+    .and_then(|bytes| {
+        bytes
+            .map(|data| parse_supervisor_process_inventory(&data))
+            .transpose()
+    })
+    .map_err(|error| ProcessInventoryUnavailable(error).into())
 }
 
-fn bounded_ps_output(command: &mut Command, timeout: StdDuration, limit: usize) -> Result<Vec<u8>> {
+pub(crate) fn bounded_ps_output(
+    command: &mut Command,
+    timeout: StdDuration,
+    limit: usize,
+) -> Result<Vec<u8>> {
+    bounded_ps_output_until(command, timeout, limit, || false)?
+        .context("Process inspection was cancelled")
+}
+
+fn bounded_ps_output_until(
+    command: &mut Command,
+    timeout: StdDuration,
+    limit: usize,
+    mut should_yield: impl FnMut() -> bool,
+) -> Result<Option<Vec<u8>>> {
     use std::process::Stdio;
     let deadline = Instant::now() + timeout;
     let mut child = command
@@ -4508,7 +4530,7 @@ fn bounded_ps_output(command: &mut Command, timeout: StdDuration, limit: usize) 
         .stderr(Stdio::null())
         .spawn()
         .context("start process inspection")?;
-    let result = (|| -> Result<Vec<u8>> {
+    let result = (|| -> Result<Option<Vec<u8>>> {
         let mut stdout = child
             .stdout
             .take()
@@ -4518,6 +4540,9 @@ fn bounded_ps_output(command: &mut Command, timeout: StdDuration, limit: usize) 
         let mut buffer = [0_u8; 8192];
         let mut eof = false;
         loop {
+            if should_yield() {
+                return Ok(None);
+            }
             if Instant::now() >= deadline {
                 bail!("process inspection deadline elapsed")
             }
@@ -4541,7 +4566,7 @@ fn bounded_ps_output(command: &mut Command, timeout: StdDuration, limit: usize) 
                     bail!("process inspection failed: {status}")
                 }
                 if eof {
-                    return Ok(output);
+                    return Ok(Some(output));
                 }
             }
             std::thread::sleep(
@@ -4551,14 +4576,14 @@ fn bounded_ps_output(command: &mut Command, timeout: StdDuration, limit: usize) 
             );
         }
     })();
-    if result.is_err() {
+    if !matches!(result, Ok(Some(_))) {
         let _ = child.kill();
         let _ = child.wait();
     }
     result
 }
 
-fn parse_supervisor_process_inventory(bytes: &[u8]) -> Result<Vec<ProcessInfo>> {
+pub(crate) fn parse_supervisor_process_inventory(bytes: &[u8]) -> Result<Vec<ProcessInfo>> {
     let mut processes = Vec::new();
     for line in String::from_utf8_lossy(bytes)
         .lines()

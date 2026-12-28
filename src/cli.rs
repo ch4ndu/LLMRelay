@@ -1457,7 +1457,7 @@ fn desktop_input(input: impl Read) -> Result<control::DesktopRequest> {
     serde_json::from_slice(&bytes).map_err(|_| anyhow!("Invalid desktop request"))
 }
 
-async fn native_service_request(
+pub(crate) async fn native_service_request(
     paths: &InstancePaths,
     request: ControlRequest,
 ) -> Result<serde_json::Value> {
@@ -1466,14 +1466,24 @@ async fn native_service_request(
         request: desktop,
     } = &request
     {
-        control::ControlConnection::connect_desktop(
+        match control::ControlConnection::connect_desktop(
             &paths.control_socket,
             instance_key,
             &desktop.incarnation,
         )
-        .await?
-        .request(&request)
-        .await?
+        .await
+        {
+            Ok(mut connection) => connection.request(&request).await?,
+            Err(error)
+                if *instance_key == paths.root_key()
+                    && (error.is::<control::MissingHello>()
+                        || error.is::<std::io::Error>()
+                        || error.is::<tokio::time::error::Elapsed>()) =>
+            {
+                desktop.unsent_close(instance_key).ok_or(error)?
+            }
+            Err(error) => return Err(error),
+        }
     } else {
         control::request(&paths.control_socket, &request).await?
     };

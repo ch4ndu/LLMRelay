@@ -23,7 +23,9 @@ mod mobile;
 pub(crate) fn desktop_state(app: &Application, access: Result<()>) -> Result<Value> {
     let verified = app.scheduler.folders.verified(&app.store)?;
     let snapshot = crate::workflow::state_with_chat(&app.store, Some((access, &verified)))?;
-    paired_state(app.service_boot_id(), snapshot)
+    let mut state = paired_state(app.service_boot_id(), snapshot)?;
+    crate::chat::apply_observation_status(&app.chats, &mut state["chat"])?;
+    Ok(state)
 }
 
 pub(crate) fn paired_state(

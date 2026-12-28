@@ -221,7 +221,14 @@ extension J {
 }
 
 extension DesktopRequest {
+    static let chatCloseReceiptPath = "/api/chat/close-receipt"
     var chatCommand: Bool { path == "/api/chat/command" }
+    var closesChat: Bool { chatCommand && kind == "close" }
+
+    func matchesChatCloseLookup(_ response: J) -> Bool {
+        guard response.fields.count == 1, let result = response.fields["result"] else { return false }
+        return result.isNull || (result.fields.count == 6 && result["detail"] == .object([:]) && matchesChatReceipt(result))
+    }
 
     func chatReview(in snapshot: J) -> [J]? {
         let chat = snapshot["chat"]
@@ -302,12 +309,30 @@ extension DesktopRequest {
         } else if !row.matches(body, "epoch") { return nil }
         switch kind {
         case "open": return "Chat · " + row.chatStatus
-        case "close": return row["state"].oneOf("closing", "held", "closed") ? row.chatStatus : nil
+        case "close":
+            guard row["state"].oneOf("closing", "held", "closed") else { return nil }
+            return "Close request recorded. Current status · " + row.chatStatus + "."
         case "pause": return row["state"] == "open" && row["paused"].flag ? "Recording paused. Output during the pause will be missing." : nil
         case "resume": return row["state"] == "open" && row["paused"] == false && !chat["full"].flag ? "Recording resumed." : nil
         case "delete_recording":
             return row["state"] == "closed" && row["used_bytes"] == 0 ? "Recording deleted." : nil
         default: return nil
+        }
+    }
+}
+
+extension NativeClient {
+    func chatCloseReceipt(for saved: SavedMutation) async throws -> J? {
+        guard saved.identity == identity, let request = saved.request, request.closesChat,
+              request.operationID == saved.operationID, saved.recovery == .inspect else { return nil }
+        do {
+            let response = try await read(DesktopRequest.chatCloseReceiptPath, body: request.body)
+            return response["result"]
+        } catch DesktopError.changed { throw DesktopError.changed }
+        catch {
+            // A failed lookup leaves the original write uncertain. Still refresh the workspace.
+            try Task.checkCancellation()
+            return nil
         }
     }
 }

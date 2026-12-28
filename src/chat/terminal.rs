@@ -16,7 +16,10 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     fs::File,
     os::fd::AsRawFd,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex, MutexGuard, TryLockError,
+    },
     time::{Duration, SystemTime},
 };
 
@@ -28,7 +31,7 @@ pub(crate) struct Runtime {
     pub(crate) admission: Mutex<()>,
     pub(super) pending_commands: Mutex<HashSet<uuid::Uuid>>,
     pub(super) live: Mutex<HashMap<String, Arc<Live>>>,
-    pub(super) workers: Mutex<HashMap<String, std::thread::JoinHandle<()>>>,
+    pub(super) workers: Mutex<HashMap<String, super::sessions::Worker>>,
     snapshots: Mutex<HashMap<(u32, String, String), RecordingCursor>>,
 }
 
@@ -43,6 +46,7 @@ struct RecordingCursor {
 pub(super) struct Live {
     pub plan: Launch,
     pub epoch: String,
+    pub close: Arc<super::sessions::CloseSignal>,
     pub anchor: ProcessGenerationAnchor,
     pub birth: String,
     pub master: File,
@@ -50,6 +54,25 @@ pub(super) struct Live {
 }
 
 impl Live {
+    // Keep the screen-before-store order, but leave the screen available to
+    // the PTY owner while another operation holds the store.
+    fn input_guards<'a>(
+        &'a self,
+        store: &'a crate::store::Store,
+    ) -> Result<(MutexGuard<'a, Screen>, MutexGuard<'a, rusqlite::Connection>)> {
+        loop {
+            let screen = self.terminal.lock().map_err(|_| anyhow::anyhow!(STOPPED))?;
+            match store.connection.try_lock() {
+                Ok(db) => return Ok((screen, db)),
+                Err(TryLockError::Poisoned(_)) => anyhow::bail!(STOPPED),
+                Err(TryLockError::WouldBlock) => {
+                    drop(screen);
+                    drop(store.lock()?);
+                }
+            }
+        }
+    }
+
     pub fn foreground(&self) -> bool {
         unsafe { libc::tcgetpgrp(self.master.as_raw_fd()) == self.anchor.process_group_id }
     }
@@ -89,27 +112,36 @@ pub(super) struct Screen {
     owner: Option<Owner>,
     used: HashSet<String>,
     observed: Option<SystemTime>,
+    pub(super) monitored: Arc<AtomicBool>,
     presented: Option<(PeerProcessIdentity, i64)>,
 }
 
 impl Screen {
-    pub fn observe(&mut self) -> bool {
-        let lost = self.observed.is_some() && !self.fresh();
-        if lost {
+    pub(super) fn observe(&mut self, at: SystemTime) {
+        if !self.monitored.load(Ordering::Acquire) {
             self.invalidate();
         }
-        self.observed = Some(SystemTime::now());
-        lost
+        self.observed = Some(at);
+        self.monitored.store(true, Ordering::Release);
+    }
+    pub(super) fn lose_observation(&mut self) {
+        self.monitored.store(false, Ordering::Release);
+        self.observed = None;
+        self.invalidate();
+    }
+    pub(super) fn observation_expired(&self) -> bool {
+        self.observed.is_some() && !self.fresh()
     }
     fn fresh(&self) -> bool {
         self.observed
             .is_some_and(|at| at.elapsed().is_ok_and(|age| age < Duration::from_secs(4)))
+            && self.monitored.load(Ordering::Acquire)
     }
     pub fn invalidate(&mut self) {
         self.owner = None;
     }
     pub(super) fn retire(&mut self) {
-        self.invalidate();
+        self.lose_observation();
         self.input = None;
         self.conversation.stop();
     }
@@ -190,7 +222,8 @@ impl Screen {
         revision: i64,
     ) -> Result<()> {
         ensure!(
-            request.sequence == 0
+            self.fresh()
+                && request.sequence == 0
                 && request.expected_attachment_revision == Some(revision)
                 && self.end > 0
                 && request.expected_output == Some(self.end)
@@ -269,21 +302,57 @@ impl Screen {
         revision: i64,
         pipe: &impl AsRawFd,
     ) -> Result<()> {
-        ensure!(
-            self.fresh()
-                && request.expected_output == Some(self.end)
-                && self
-                    .presented
-                    .as_ref()
-                    .is_some_and(|(reader, next)| reader == peer && *next == self.end)
-                && self.owner.as_ref().is_some_and(|owner| owner.peer == *peer
+        let authorized = request.expected_output == Some(self.end)
+            && self
+                .presented
+                .as_ref()
+                .is_some_and(|(reader, next)| reader == peer && *next == self.end)
+            && self.owner.as_ref().is_some_and(|owner| {
+                owner.peer == *peer
                     && owner.revision == revision
                     && owner.binding == request.binding
-                    && owner.sequence == request.sequence),
-            STOPPED
-        );
+                    && owner.sequence == request.sequence
+            })
+            && self.fresh();
+        if !authorized {
+            // A partial JSON body may already be in the pipe. Never finish it on reattach.
+            self.retire();
+            anyhow::bail!(STOPPED);
+        }
         self.conversation.commit(pipe)
     }
+}
+
+pub(crate) fn apply_observation_status(runtime: &Runtime, chat: &mut Value) -> Result<()> {
+    let Some(rows) = chat["rows"].as_array_mut() else {
+        return Ok(());
+    };
+    for row in rows {
+        if !matches!(row["state"].as_str(), Some("opening" | "open")) {
+            continue;
+        }
+        let session = runtime
+            .live
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Chat inventory unavailable."))?
+            .get(row["id"].as_str().unwrap_or_default())
+            .filter(|live| row["epoch"] == live.epoch)
+            .cloned();
+        let Some(live) = session else {
+            continue;
+        };
+        if !live.terminal.lock().is_ok_and(|screen| screen.fresh()) {
+            let warning =
+                "Process monitoring is unavailable. Input is paused until monitoring resumes.";
+            row["keyboard_available"] = false.into();
+            row["keyboard_reason"] = warning.into();
+            if row["paused"] == false {
+                let reason = row["reason"].as_str().unwrap_or_default();
+                row["reason"] = format!("{reason} {warning}").into();
+            }
+        }
+    }
+    Ok(())
 }
 
 fn live(app: &Application, id: &str, epoch: &str) -> Result<Arc<Live>> {
@@ -399,10 +468,7 @@ pub(super) fn send(
         .intake_lock
         .lock()
         .map_err(|_| anyhow::anyhow!("Chat admission unavailable."))?;
-    let mut screen = handle
-        .terminal
-        .lock()
-        .map_err(|_| anyhow::anyhow!("Terminal unavailable."))?;
+    let (mut screen, db) = handle.input_guards(&app.store)?;
     if !screen.fresh() || (!matches!(request.kind, Action::Detach) && !handle.foreground()) {
         screen.invalidate();
         anyhow::bail!("The foreground terminal changed. Review the session and attach again.");
@@ -428,7 +494,6 @@ pub(super) fn send(
         )
         .context("The chat is no longer open.")
     };
-    let db = app.store.lock()?;
     let revision = current_revision(&db)?;
     let kind = match request.kind {
         Action::Message => {
@@ -454,11 +519,7 @@ pub(super) fn send(
                     .intake_lock
                     .lock()
                     .map_err(|_| anyhow::anyhow!(STOPPED))?;
-                let mut screen = handle
-                    .terminal
-                    .lock()
-                    .map_err(|_| anyhow::anyhow!(STOPPED))?;
-                let db = app.store.lock()?;
+                let (mut screen, db) = handle.input_guards(&app.store)?;
                 let revision = current_revision(&db)?;
                 ensure!(handle.foreground() && !handle.output_pending(), STOPPED);
                 screen.commit(peer, &request, revision, &*pipe)

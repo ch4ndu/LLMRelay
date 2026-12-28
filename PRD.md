@@ -201,6 +201,9 @@ open chats and storage. I get a warning before the oldest output rolls
 off. A full shared store stops recording. Deleting a whole recording
 requires my decision. After reconnecting, I can check the conversation
 before sending anything else. No uncertain message is replayed.
+A brief failure to check running processes pauses input and leaves my
+chat open. If I lose the reply to Close, I can check whether AgentPane
+recorded my request. My folder stays reserved until exit is verified.
 
 TRIP helps me decide. It should never trap me at a review limit. New tasks
 allow up to five plan reviews and five ordinary code reviews automatically,

@@ -183,6 +183,16 @@ uses its own process and leaves all task places free.
    could not be verified, the folder stays reserved. Check the reason
    and choose **Retry close…** when safe.
 
+If process monitoring fails, AgentPane keeps an open chat running while
+it retries for up to five seconds. Input pauses. After monitoring resumes,
+review the latest output and choose **Connect terminal** again. If checks
+keep failing, the service ends the connection and keeps the folder reserved.
+
+If you lose the reply to **Close chat…**, choose **Check request status**.
+AgentPane looks up the saved Close request without sending it again.
+A recorded Close can still be waiting for processes to exit. If the
+request remains unconfirmed, inspect the chat before deciding what to do.
+
 Closing the window leaves the service running. On Quit, review the
 shutdown prompt. Quitting while disconnected can leave chats running.
 After sleep, a crash or logout, reconnect and check the chat's status.

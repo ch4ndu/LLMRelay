@@ -57,6 +57,30 @@ pub struct DesktopRequest {
     pub(crate) body: serde_json::Value,
 }
 
+impl DesktopRequest {
+    // Only echo the caller's binding. This says nothing about previous attempts.
+    pub(crate) fn unsent_close(&self, instance_key: &str) -> Option<ControlResponse> {
+        if self.method != "POST"
+            || self.path != "/api/chat/command"
+            || uuid::Uuid::parse_str(&self.incarnation).is_err()
+        {
+            return None;
+        }
+        let operation = crate::chat::close_operation_id(&self.body)?;
+        Some(ControlResponse {
+            ok: true,
+            result: serde_json::json!({
+                "instance_key":instance_key, "incarnation":self.incarnation, "status":409,
+                "body":{
+                    "operation_id":operation, "outcome_unknown":false,
+                    "error":"This attempt did not submit Close. Refresh and check the chat."
+                }
+            }),
+            error: None,
+        })
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ControlRequest {
@@ -330,6 +354,13 @@ pub struct ControlConnection {
     writer: Option<OwnedWriteHalf>,
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "The service may be older or may have closed the connection. {}",
+    protocol::GUIDANCE
+)]
+pub(crate) struct MissingHello;
+
 impl ControlConnection {
     pub async fn connect(socket: &Path) -> Result<Self> {
         Self::connect_for_kind(socket, ClientKind::HumanCli).await
@@ -391,13 +422,8 @@ impl ControlConnection {
             ),
         )
         .await
-        .map_err(|_| anyhow!("Protocol negotiation timed out. {}", protocol::GUIDANCE))??;
-        let response = response.ok_or_else(|| {
-            anyhow!(
-                "The service may be older or may have closed the connection. {}",
-                protocol::GUIDANCE
-            )
-        })?;
+        .with_context(|| format!("Protocol negotiation timed out. {}", protocol::GUIDANCE))??;
+        let response = response.context(MissingHello)?;
         let response: serde_json::Value = serde_json::from_slice(&response).map_err(|_| {
             anyhow!(
                 "The service returned an invalid protocol response. {}",
@@ -1153,6 +1179,55 @@ impl DesktopPeer<'_> {
     }
 }
 
+enum DesktopDispatch {
+    Refused(Vec<u8>),
+    Dispatched {
+        instance_key: String,
+        incarnation: String,
+        response: axum::response::Response,
+    },
+}
+
+async fn dispatch_desktop(
+    app: &Application,
+    connection: &mut ConnectionState,
+    declaration: &Declaration,
+    instance_key: String,
+    request: DesktopRequest,
+) -> Result<DesktopDispatch> {
+    let features = declaration.required_features.clone();
+    run_connection_operation(app, connection, move |app, connection| {
+        if let Err(error) = connection.native_peer(app) {
+            if error.is::<crate::supervisor::ProcessInventoryUnavailable>() {
+                if let Some(refusal) = request.unsent_close(&instance_key) {
+                    check_desktop_identity(app, &instance_key, &request.incarnation)?;
+                    connection
+                        .admission
+                        .as_mut()
+                        .context("Missing peer proof")?
+                        .revalidate_after_inventory()?;
+                    return Ok(DesktopDispatch::Refused(encode_control_response(&refusal)?));
+                }
+            }
+            return Err(error);
+        }
+        check_desktop_identity(app, &instance_key, &request.incarnation)?;
+        let incarnation = request.incarnation.clone();
+        let response = crate::server::desktop::authenticated(
+            app,
+            &features,
+            request,
+            DesktopPeer(&connection.peer_identity),
+        );
+        Ok(DesktopDispatch::Dispatched {
+            instance_key,
+            incarnation,
+            response,
+        })
+    })
+    .await?
+}
+
 async fn desktop_frame(
     app: &Application,
     connection: &mut ConnectionState,
@@ -1160,21 +1235,23 @@ async fn desktop_frame(
     instance_key: String,
     request: DesktopRequest,
 ) -> Result<Vec<u8>> {
-    let features = declaration.required_features.clone();
-    let (instance_key, incarnation, response) =
-        run_connection_operation(app, connection, move |app, connection| -> Result<_> {
-            connection.native_peer(app)?;
-            check_desktop_identity(app, &instance_key, &request.incarnation)?;
-            let incarnation = request.incarnation.clone();
-            let response = crate::server::desktop::authenticated(
-                app,
-                &features,
-                request,
-                DesktopPeer(&connection.peer_identity),
-            );
-            Ok((instance_key, incarnation, response))
-        })
-        .await??;
+    let dispatch = dispatch_desktop(app, connection, declaration, instance_key, request).await?;
+    desktop_reply(app, connection, dispatch).await
+}
+
+async fn desktop_reply(
+    app: &Application,
+    connection: &mut ConnectionState,
+    dispatch: DesktopDispatch,
+) -> Result<Vec<u8>> {
+    let (instance_key, incarnation, response) = match dispatch {
+        DesktopDispatch::Refused(frame) => return Ok(frame),
+        DesktopDispatch::Dispatched {
+            instance_key,
+            incarnation,
+            response,
+        } => (instance_key, incarnation, response),
+    };
     let status = response.status().as_u16();
     let bytes = axum::body::to_bytes(response.into_body(), MAX_CONTROL_RESPONSE_BYTES)
         .await
@@ -1192,7 +1269,9 @@ async fn desktop_frame(
             error: None,
         })?;
         check_desktop_identity(app, &instance_key, &incarnation)?;
-        connection.native_peer(app)?;
+        connection.native_peer(app).context(
+            "Desktop result unconfirmed. Refresh and check the outcome before retrying.",
+        )?;
         Ok(frame)
     })
     .await?
@@ -2295,10 +2374,15 @@ async fn write_control_frame(writer: &mut OwnedWriteHalf, frame: &[u8]) -> Resul
 }
 
 pub async fn request(socket: &Path, request: &ControlRequest) -> Result<ControlResponse> {
-    ControlConnection::connect(socket)
-        .await?
-        .request(request)
-        .await
+    let connection = ControlConnection::connect(socket).await;
+    if matches!(request, ControlRequest::Stop { .. }) {
+        return connection
+            .context("This attempt did not send Stop. Check the service status.")?
+            .request(request)
+            .await
+            .context("Stop is unconfirmed. Check the service status before retrying.");
+    }
+    connection?.request(request).await
 }
 
 // Service status folds negotiation failures into offline_or_unavailable.
@@ -2827,6 +2911,227 @@ mod tests {
         assert_eq!(idle["stop_task_ids"], serde_json::json!([]));
         std::fs::remove_dir(&app.paths.socket_dir)?;
         std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn chat_inventory_failure_stop_and_close_separate_denial_from_lost_reply() -> Result<()> {
+        use serde_json::json;
+        let (root, app, listener) = tokio::task::spawn_blocking(|| -> Result<_> {
+            let (root, app, _) = control_test_application();
+            let listener = bind(&app)?;
+            app.store.lock()?.execute_batch(
+                "INSERT INTO chats(id,epoch,title,folder,folder_key,boot,state,reason)
+                 VALUES('c','epoch','Chat','/fixture','key','boot','open','Recording output.');",
+            )?;
+            Ok((root, app, listener))
+        })
+        .await??;
+        let key = app.paths.root_key();
+        let boot = app.service_boot_id();
+        let socket = &app.paths.control_socket;
+        let operation = uuid::Uuid::new_v4().to_string();
+        let body = json!({"kind":"close","operation_id":operation,"chat_id":"c",
+            "epoch":"epoch","expected_version":1});
+        let desktop = |path: &str, body| ControlRequest::Desktop {
+            instance_key: key.clone(),
+            request: DesktopRequest {
+                incarnation: boot.into(),
+                method: "POST".into(),
+                path: path.into(),
+                body,
+            },
+        };
+        let close = desktop("/api/chat/command", body.clone());
+        let lookup = desktop("/api/chat/close-receipt", body.clone());
+        let refused = |response: &serde_json::Value| {
+            assert_eq!(response["status"], 409);
+            assert_eq!(response["instance_key"], key);
+            assert_eq!(response["incarnation"], boot);
+            assert_eq!(response["body"]["operation_id"], operation);
+            assert_eq!(response["body"]["outcome_unknown"], false);
+            assert!(response["body"].get("terminal_refusal").is_none());
+        };
+        let serve = |stream| {
+            let (shutdown, _) = watch::channel(false);
+            handle(stream, app.clone(), shutdown, json!({"instance_id":"chat"}))
+        };
+        let denied = || async {
+            let error = serve(accept_control_stream(&listener).await?)
+                .await
+                .unwrap_err();
+            assert!(error.is::<crate::supervisor::ProcessInventoryUnavailable>());
+            Ok::<_, anyhow::Error>(())
+        };
+        app.supervisor
+            .fail_process_inventory_for_tests(Some("admission"));
+        let stop = ControlRequest::Stop { drain: true };
+        let admission_limit = std::time::Duration::from_secs(5);
+        let (server, cli) = tokio::time::timeout(admission_limit, async {
+            tokio::join!(denied(), request(socket, &stop))
+        })
+        .await?;
+        server?;
+        assert!(cli.unwrap_err().to_string().contains("did not send Stop"));
+        assert!(!app.is_draining());
+        let (server, offline) = tokio::time::timeout(admission_limit, async {
+            tokio::join!(denied(), check_desktop_offline(socket))
+        })
+        .await?;
+        server?;
+        assert!(
+            offline.is_err(),
+            "failed admission cannot prove the service stopped"
+        );
+        let (server, bridge) = tokio::time::timeout(admission_limit, async {
+            tokio::join!(
+                denied(),
+                crate::cli::native_service_request(&app.paths, close.clone())
+            )
+        })
+        .await?;
+        server?;
+        refused(&bridge?);
+        app.supervisor.fail_process_inventory_for_tests(None);
+
+        let (send_proof, proof) = tokio::sync::oneshot::channel();
+        let accepted = async {
+            let stream = accept_control_stream(&listener).await?;
+            let stream = tokio::task::spawn_blocking(move || -> Result<_> {
+                let _ = send_proof.send(peer_admission(&stream)?);
+                Ok(stream)
+            })
+            .await??;
+            serve(stream).await
+        };
+        let client = async {
+            let mut client = ControlConnection::connect_desktop(socket, &key, boot).await?;
+            app.supervisor
+                .fail_process_inventory_for_tests(Some("retained"));
+            refused(&client.request(&close).await?.result);
+            assert!(client.request(&lookup).await.is_err());
+            let mut invalid = body.clone();
+            invalid["extra"] = true.into();
+            assert!(client
+                .request(&desktop("/api/chat/command", invalid))
+                .await
+                .is_err());
+            app.supervisor.fail_process_inventory_for_tests(None);
+            assert_eq!(
+                client.request(&lookup).await?.result["body"],
+                json!({"result":null})
+            );
+            let mut stale = body.clone();
+            stale["expected_version"] = 2.into();
+            let stale = desktop("/api/chat/command", stale);
+            refused(&client.request(&stale).await?.result);
+            assert_eq!(
+                app.store.lock()?.query_row(
+                    "SELECT version FROM chats WHERE id='c' AND state='open'",
+                    [],
+                    |r| r.get::<_, i64>(0)
+                )?,
+                1
+            );
+
+            // Split the same desktop handler at the effect boundary while the peer is live.
+            let admission = proof.await?;
+            let mut connection = ConnectionState {
+                peer_identity: admission.identity.clone(),
+                admission: Some(admission),
+                attachment: None,
+            };
+            let hello = Declaration {
+                generation: protocol::GENERATION,
+                client_kind: ClientKind::HumanCli,
+                required_features: protocol::DESKTOP_FEATURES
+                    .iter()
+                    .map(|s| (*s).into())
+                    .collect(),
+            };
+            connection.admit_request(&hello, &close)?;
+            let ControlRequest::Desktop {
+                instance_key,
+                request,
+            } = close
+            else {
+                unreachable!()
+            };
+            let dispatched =
+                dispatch_desktop(&app, &mut connection, &hello, instance_key, request).await?;
+            app.supervisor
+                .fail_process_inventory_for_tests(Some("after commit"));
+            let lost = desktop_reply(&app, &mut connection, dispatched)
+                .await
+                .unwrap_err();
+            assert!(lost.to_string().contains("unconfirmed"));
+            assert!(lost.is::<crate::supervisor::ProcessInventoryUnavailable>());
+            app.supervisor.fail_process_inventory_for_tests(None);
+            let mut changed = body.clone();
+            changed["epoch"] = "other".into();
+            let mismatch = client
+                .request(&desktop("/api/chat/close-receipt", changed))
+                .await?
+                .result;
+            assert_eq!(mismatch["status"], 409);
+            assert!(mismatch["body"].get("outcome_unknown").is_none());
+            let receipt = client.request(&lookup).await?.result;
+            assert_eq!(receipt["status"], 200);
+            assert_eq!(
+                receipt["body"],
+                json!({"result":{
+                    "operation_id":operation,"entity_kind":"chat","entity_id":"c",
+                    "state":"closing","version":2,"detail":{}
+                }})
+            );
+            let db = app.store.lock()?;
+            let (count, original): (i64, String) = db.query_row(
+                "SELECT count(*),result_json FROM operation_receipts WHERE actor_key='desktop_chat'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            assert_eq!(count, 1);
+            assert_eq!(
+                receipt["body"]["result"],
+                serde_json::from_str::<serde_json::Value>(&original)?
+            );
+            Ok::<_, anyhow::Error>(())
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            tokio::try_join!(accepted, client)
+        })
+        .await??;
+
+        // The Mac service uses its original control connection for an installed Stop.
+        let installed_stop = async {
+            let mut client = ControlConnection::connect(socket).await?;
+            let binding = serde_json::from_value(json!({
+                "generation":"test", "revision":1, "incarnation":boot
+            }))?;
+            app.supervisor
+                .fail_process_inventory_for_tests(Some("before installed Stop"));
+            let deadline = tokio::time::Instant::now() + admission_limit;
+            let error = client
+                .stop_before(deadline, Some(binding))
+                .await
+                .unwrap_err();
+            assert!(error
+                .to_string()
+                .contains("process inventory is unavailable"));
+            assert!(!app.is_draining());
+            Ok::<_, anyhow::Error>(())
+        };
+        tokio::time::timeout(admission_limit, async {
+            tokio::try_join!(
+                async { serve(accept_control_stream(&listener).await?).await },
+                installed_stop
+            )
+        })
+        .await??;
+        drop(listener);
+        tokio::fs::remove_dir_all(&app.paths.socket_dir).await?;
+        tokio::fs::remove_dir_all(root).await?;
         Ok(())
     }
 

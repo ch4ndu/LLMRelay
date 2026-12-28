@@ -7,10 +7,11 @@ use serde_json::{json, Value};
 use std::fs::File;
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::path::Path;
+use std::time::SystemTime;
 
-const BOOT: &str = "darwin:bootsessionuuid:10101010-1010-4010-8010-101010101010";
+pub(super) const BOOT: &str = "darwin:bootsessionuuid:10101010-1010-4010-8010-101010101010";
 
-fn insert_chat(db: &rusqlite::Connection, id: &str, folder: &str) -> Result<()> {
+pub(super) fn insert_chat(db: &rusqlite::Connection, id: &str, folder: &str) -> Result<()> {
     db.execute(
         "INSERT INTO chats(id,epoch,title,folder,folder_key,boot,state,reason)
         VALUES(?1,?1,'Personal',?2,?1,?3,'open','Recording output.')",
@@ -385,7 +386,7 @@ fn chat_limits_bind_exact_loss_and_keep_each_recording() -> Result<()> {
 #[test]
 fn chat_terminal_takeover_refuses_old_peer_binding_and_replay() -> Result<()> {
     let mut screen = Screen::default();
-    screen.observe();
+    screen.observe(SystemTime::now());
     let peer = PeerProcessIdentity {
         pid: 42,
         native_start_marker: "first".into(),
@@ -467,7 +468,7 @@ fn chat_terminal_takeover_refuses_old_peer_binding_and_replay() -> Result<()> {
     Ok(())
 }
 
-fn test_pipe() -> std::io::Result<(File, File)> {
+pub(super) fn test_pipe() -> std::io::Result<(File, File)> {
     let mut fds = [-1; 2];
     if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
         return Err(std::io::Error::last_os_error());
@@ -481,6 +482,50 @@ fn test_pipe() -> std::io::Result<(File, File)> {
         }
     }
     Ok((reader, writer))
+}
+
+pub(super) fn ready_screen() -> Result<Screen> {
+    let sid = uuid::Uuid::new_v4();
+    let (conversation, request) = Conversation::new(sid, Default::default());
+    let init: Value = serde_json::from_str(&request)?;
+    let control = json!({"type":"control_response","response":{
+        "request_id":init["request_id"],"subtype":"success","response":{}}});
+    let bound = json!({"type":"system","subtype":"ui_invalidate","session_id":sid});
+    let mut screen = Screen::default();
+    screen.conversation = conversation;
+    screen.receive(format!("{control}\n{bound}\n").as_bytes())?;
+    assert!(screen.conversation.ready());
+    Ok(screen)
+}
+
+pub(super) fn assert_incomplete_message(
+    screen: &mut Screen,
+    interrupt: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    use std::io::Read as _;
+
+    let peer = PeerProcessIdentity::new(42, "peer".into()).unwrap();
+    let review: Read = serde_json::from_value(json!({
+        "chat_id":"c","epoch":"c","mode":"live","cursor":0
+    }))?;
+    let end = screen.present(&peer, &review)?["next"].clone();
+    let binding = uuid::Uuid::new_v4();
+    let attach = Terminal::parse(json!({"kind":"attach","chat_id":"c","epoch":"c",
+        "binding":binding,"sequence":0,"expected_attachment_revision":0,"expected_output":end}))?;
+    screen.attach(&peer, &attach, 0)?;
+    let send = Terminal::parse(json!({"kind":"message","chat_id":"c","epoch":"c",
+        "binding":binding,"sequence":1,"expected_output":end,"data":STANDARD.encode("message")}))?;
+    let body = screen.message(&peer, &send, 1)?;
+    let (mut reader, writer) = test_pipe()?;
+    launch::write_body(&writer, &body)?;
+    interrupt()?;
+    assert!(screen.commit(&peer, &send, 1, &writer).is_err());
+    assert!(screen.conversation.stopped());
+    drop(writer);
+    let mut written = Vec::new();
+    reader.read_to_end(&mut written)?;
+    assert_eq!(written, body);
+    Ok(())
 }
 
 #[test]
@@ -511,7 +556,7 @@ fn chat_text_send_survives_resize_but_never_replays_an_unconfirmed_turn() -> Res
     assert!(stream.begin(&STANDARD.encode(vec![b'x'; 16_385])).is_err());
     let mut screen = Screen::default();
     screen.conversation = stream;
-    screen.observe();
+    screen.observe(SystemTime::now());
     screen.output(ready.as_bytes());
     let peer = PeerProcessIdentity {
         pid: 42,

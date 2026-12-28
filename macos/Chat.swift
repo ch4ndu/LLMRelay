@@ -324,6 +324,10 @@ private struct ChatDetail: View {
                 }
                 if row["reason"].present { Text(verbatim: row["reason"].text).textSelection(.enabled) }
                 if row["state"] == "held" { ChatWarning("Claude may still be running. The folder stays reserved. Review the hold, then retry close.") }
+                if row["state"].oneOf("opening", "open"), !row["keyboard_available"].flag {
+                    let reason = row["keyboard_reason"].present ? row["keyboard_reason"].text : "Messages are unavailable."
+                    if !row["reason"].text.hasSuffix(reason) { Text(verbatim: reason) }
+                }
                 if live {
                     Picker("Show terminal output", selection: $saved) {
                         Text("Live terminal").tag(false)
@@ -374,7 +378,7 @@ private struct ChatDisplay: View {
                         .accessibilityHint("Clear unsent text and leave the chat running.")
                 } else {
                     Button("Connect terminal") { terminal.take(row) }.desktopAction(.primary)
-                        .disabled(!terminal.ready || terminal.more || model.chatBlock() != nil)
+                        .disabled(!row["keyboard_available"].flag || !terminal.ready || terminal.more || model.chatBlock() != nil)
                         .accessibilityHint("Take over this chat’s live connection. Press Escape to disconnect.")
                 }
                 Spacer()
@@ -397,10 +401,8 @@ private struct ChatDisplay: View {
 
     @ViewBuilder private var messageControls: some View {
         if !model.state["chat"]["available"].flag {
-            Text(verbatim: "View and resize only. " + model.state["chat"].chatUnavailableReason)
-        } else if !row["keyboard_available"].flag {
-            Text(verbatim: "View and resize only. " + (row["keyboard_reason"].present ? row["keyboard_reason"].text : "Messages are unavailable."))
-        } else {
+            Text(verbatim: model.state["chat"].chatUnavailableReason)
+        } else if row["keyboard_available"].flag {
             Group {
                 if terminal.sendingMessage {
                     Text("Sending message…")

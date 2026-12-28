@@ -494,6 +494,7 @@ struct DesktopRequest: Codable, Equatable {
                 && body["attempt_id"].boundedIdentifier
         }
         if path == "/api/chat/read" { return body.validChatRead }
+        if path == Self.chatCloseReceiptPath { return kind == "close" && body.validChatCommand }
         if path == "/api/delivery/repositories" { return body.fields.count == 1 && body["project_id"].deliveryIdentifier }
         if path == "/api/delivery/preview" { return body.validDeliveryQuery }
         if path == "/api/workspace/cleanup-preview" {
@@ -1223,6 +1224,7 @@ private extension DesktopRequest {
         if path == "/api/workspace/cleanup-preview", let body { return isRead && value.matchesCleanupPreview(body) }
         if path == "/api/workspace/preview", let body { return value.matchesWorkspacePreview(body) }
         if path == "/api/chat/read", let body { return value.chatChunk(for: body) != nil }
+        if path == Self.chatCloseReceiptPath { return matchesChatCloseLookup(value) }
         if path == "/api/chat/limits" { return value.validChatPreview }
         let route = String(path.prefix { $0 != "?" })
         if route.hasPrefix("/api/projects/") {
@@ -2662,6 +2664,11 @@ struct SavedMutation: Codable, Equatable {
                   ticketReview?.count == 32 else { throw DesktopError.storage }
         }
         if request?.isDelivery == true { throw DesktopError.storage }
+        if let request, request.chatCommand {
+            guard request.closesChat, ticketReview?.count == 32, formID == nil, formPhase == nil,
+                  draftVersion == nil, schedulePaused == nil, runtimeReview == nil, paneGeneration == nil
+            else { throw DesktopError.storage }
+        }
         if let request, request.setsCapacity {
             guard let body = request.body, body.validCapacityCommand, taskID.isEmpty,
                   body["project_id"].text.utf8.elementsEqual(projectID.utf8), body["operation_id"].text == operationID,
@@ -2739,7 +2746,9 @@ struct SavedMutation: Codable, Equatable {
         } else {
             deliveryScope = nil
             self.title = title
-            if request.setsStartingBranch, let branch = request.branchChoice {
+            if request.chatCommand {
+                self.detail = "Check request status and review Chat. This request cannot be resent."
+            } else if request.setsStartingBranch, let branch = request.branchChoice {
                 self.detail = "Starting branch · " + branch.text + "\nCheck the project default before making another request."
             } else if request.cleansWorkspace {
                 self.detail = "Check task workspace storage and the original operation before deciding. Cleanup cannot be resent."
@@ -2755,8 +2764,8 @@ struct SavedMutation: Codable, Equatable {
         }
         let retainRequest = request.recovery != .inspect || request.setsRepository || request.setsStartingBranch ||
             request.resumesReviewCommit || request.cleansWorkspace || request.setsCapacity
-        self.request = retainRequest ? request : nil
-        requestHash = retainRequest ? Data(SHA256.hash(data: payload)) : nil
+        self.request = retainRequest || request.closesChat ? request : nil
+        requestHash = self.request == nil ? nil : Data(SHA256.hash(data: payload))
         let command = request.body ?? .null
         if request.kind == "replace_reviewer" {
             guard let binding = ReviewReplacement.reviewed(in: snapshot, projectID: projectID, taskID: taskID, command: command)
@@ -6521,13 +6530,13 @@ final class DesktopModel: ObservableObject {
         }
     }
 
-    // General commands have no read-only receipt endpoint. A snapshot can
-    // establish the latest workspace state, never delivery or nondelivery.
+    // A snapshot establishes the latest workspace state, never delivery or nondelivery.
     func checkRequestStatus() {
         guard let saved = pending, !busy, !readOnly, storageAvailable, let client,
               confirmation == nil, !state.isNull else { return }
         checkedRequest = nil
         let origin = binding
+        let checkingClose = saved.request?.closesChat == true
         busy = true
         mutationTask = Task {
             defer {
@@ -6538,6 +6547,12 @@ final class DesktopModel: ObservableObject {
                 }
             }
             do {
+                var closeResult: J?
+                if checkingClose {
+                    guard try await journal.load(client.identity.instanceKey, checkForms: true) == saved,
+                          binding == origin, pending == saved, !Task.isCancelled else { throw DesktopError.stale }
+                    closeResult = try await client.chatCloseReceipt(for: saved)
+                }
                 let snapshot = try await client.read("/api/state")
                 var inspectionStatus: String?
                 if saved.request?.setsCapacity == true, let command = saved.request?.body {
@@ -6589,13 +6604,22 @@ final class DesktopModel: ObservableObject {
                 }
                 guard try await journal.load(client.identity.instanceKey, checkForms: true) == saved,
                       binding == origin, pending == saved, !Task.isCancelled else { throw DesktopError.stale }
+                let closeStatus = closeResult.flatMap { saved.request?.chatOutcome($0, before: state, after: snapshot) }
                 try apply(snapshot, selectInitial: false)
+                if let closeStatus {
+                    let refreshed = binding
+                    try await release(saved, resolution: .confirmed)
+                    if binding == refreshed, identity == saved.identity { receipt(closeStatus) }
+                    return
+                }
                 checkedRequest = saved.id
                 checkedRevision = snapshot["revision"].text
                 let owner = snapshot.row("tasks", saved.taskID)
                 let decisions = owner["active_attempt"]["progression"]["decisions"].items
                 let active = snapshot.startRequest(for: saved.taskID)
-                if let inspectionStatus {
+                if checkingClose {
+                    message = "Close is still unconfirmed. Refresh and review the original chat before deciding. Nothing was resent."
+                } else if let inspectionStatus {
                     message = inspectionStatus
                 } else if saved.deliveryInspectionTarget != nil {
                     message = saved.identity == identity ? saved.deliveryStatus(in: snapshot, preview: deliveryPreview)
