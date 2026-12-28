@@ -74,6 +74,51 @@ cover the same actions in the installed app.
   Record observed hours, build and workload. These checks cannot identify the
   cause of a kernel panic.
 
+### Resource and Stop baseline
+
+Use a disposable account and a private absolute data directory on one Mac.
+A separate `--data-dir` still uses the account’s Library for recovery records
+and app preferences. Keep credentials, other builds and hook traffic out of
+the trial. Label synthetic workloads and isolated build changes.
+
+1. Save the commit, binary hashes, hardware, service profile, workload,
+   sampling interval, results and exceptions under `.local/qualification/<build>/A2/`.
+   Start `AGENTPANE_BASELINE=1 agentpane serve --data-dir "$ROOT"`.
+   Drain standard error continuously. Retain only the `agentpane_baseline`
+   JSON summary emitted on exit. Never retain prompts or terminal content.
+2. Run the four background cases above for 30 minutes each. Use one desktop
+   pointed at the same root. Repeat online idle and active work with the host
+   variable unset. Match the queue, output rate and child count. Sample host,
+   desktop and children separately. Compare queue state and resources after
+   drain. Record helper starts and inventory and PID checks by purpose.
+3. Start a fresh root and host for each trial. Once warm, issue one new
+   operation against one known target. Time **Pause now** from the desktop
+   and with
+   `agentpane progression --data-dir "$ROOT" control --task "$TASK" --expected-version "$VERSION" --operation-id "$NEW_ID" --action pause_now`.
+   Run five trials per route and counter setting. Record monotonic client
+   time, including failures. Run five separate service-drain trials per
+   setting with `agentpane stop --drain --data-dir "$ROOT"` and confirm host exit.
+4. Allow **1,000 ms** from a complete task Stop frame to the full reply.
+   A person needs prompt feedback before deciding whether to try again.
+   Verify a successful reply against the durable receipt. Count proven
+   precommit refusals separately. A timeout, uncertain result or error after
+   commit misses the deadline. Check saved state before retrying.
+5. Match the attempt and session. Separate permit and store waits, SQLite
+   acquisition, commit, reply, signal and observed exit. With counters on,
+   use the successful `pause_now_commit` and Stop frame end times, then
+   `session_interrupt` end for signal delivery and `session_exit` start for
+   observed quiet. Its end confirms persistence. Keep the actual order if
+   exit preceded reply. Confirm quiet process groups, terminal drain and
+   settled queue. Record each latency and maximum. The deadline excludes
+   child exit. Phone **Pause after role** is a separate control.
+6. In a disposable diagnostic build, delay the permit, store lock, SQLite
+   acquisition, process scan and child exit one at a time. Verify the
+   matching interval grows. Summary times are monotonic microseconds.
+   Check `in_flight`, `overflow` and `contended` before using event times or
+   percentiles. Exclude timings with missing or ambiguous critical markers.
+   Keep counts and failures. `store_lock` includes the task-specific waits
+   and keeps totals only. Desktop and CLI status polls share one wire request.
+
 ### Queue, actions and sessions
 
 - [ ] **Shell.** Add, relink, archive and switch projects. Test Help, Back,

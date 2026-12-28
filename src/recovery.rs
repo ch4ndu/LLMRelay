@@ -1,3 +1,4 @@
+use crate::diagnostics::baseline::{Outcome, Stage};
 use crate::domain::{
     same_process_start, DecisionActionBinding, DecisionControlPolicy, DecisionDisposition,
     DecisionEvidenceState, DecisionExplanation, DecisionNextAction, DecisionObservedRevision,
@@ -1470,17 +1471,31 @@ fn process_state(identity: &crate::domain::ProcessIdentity) -> Result<&'static s
     if pgid != identity.process_group_id {
         return Ok("pid_or_process_group_drift");
     }
+    let scan = Stage::RecoveryPid.start();
     let output = std::process::Command::new("/bin/ps")
         .args(["-o", "lstart=", "-p", &identity.pid.to_string()])
-        .output()?;
+        .output();
+    let output = match output {
+        Ok(output) => output,
+        Err(error) => {
+            scan.finish(Outcome::Failed);
+            return Err(error.into());
+        }
+    };
     if output.status.success()
         && same_process_start(
             &String::from_utf8(output.stdout)?,
             &identity.native_start_marker,
         )
     {
+        scan.finish(Outcome::Ok);
         Ok("survivor_unattached")
     } else {
+        scan.finish(if output.status.success() {
+            Outcome::Mismatch
+        } else {
+            Outcome::Failed
+        });
         Ok("start_identity_drift")
     }
 }
@@ -3350,7 +3365,25 @@ fn check_identities(
     Ok(rows)
 }
 
+#[track_caller]
 pub(crate) fn process_inventory() -> Result<Vec<(u32, i32, String)>> {
+    let caller = std::panic::Location::caller().file();
+    let purpose = if caller.ends_with("src/service/shutdown.rs")
+        || caller.ends_with("src/service/reset.rs")
+    {
+        Stage::ServiceInventory
+    } else if caller.ends_with("src/recovery.rs")
+        || caller.ends_with("src/workflow/end.rs")
+        || caller.ends_with("src/database.rs")
+    {
+        Stage::RecoveryInventory
+    } else {
+        Stage::OtherInventory
+    };
+    purpose.start().result(read_process_inventory())
+}
+
+fn read_process_inventory() -> Result<Vec<(u32, i32, String)>> {
     let output = std::process::Command::new("/bin/ps")
         .args(["-axo", "pid=,pgid=,lstart="])
         .output()?;

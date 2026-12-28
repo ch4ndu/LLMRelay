@@ -1,3 +1,4 @@
+use crate::diagnostics::baseline::Stage;
 use crate::domain::{
     AttachmentBinding, CapabilityProofInput, CmuxAttachmentControlDisposition, CmuxAttachmentMode,
     FunctionalCapabilityProofInput, HumanCommand, PeerProcessIdentity,
@@ -697,7 +698,7 @@ impl ConnectionState {
         Ok(())
     }
 
-    fn native_peer(&mut self, app: &Application) -> Result<()> {
+    fn native_peer(&mut self, app: &Application, purpose: Stage) -> Result<()> {
         let proof = self
             .admission
             .as_mut()
@@ -705,7 +706,7 @@ impl ConnectionState {
         proof.revalidate_after_inventory()?;
         admit_human_control(
             proof.identity.clone(),
-            |peer| app.supervisor.peer_is_managed_or_descendant(peer),
+            |peer| app.supervisor.peer_is_managed_for(peer, purpose),
             || proof.revalidate_after_inventory(),
             |_| Ok(()),
         )
@@ -1100,18 +1101,23 @@ async fn handle(
     instance: serde_json::Value,
 ) -> Result<()> {
     let admission_app = app.clone();
-    let (stream, peer_admission, peer_identity) =
-        tokio::task::spawn_blocking(move || -> Result<_> {
-            let mut proof = peer_admission(&stream)?;
-            let identity = admit_human_control(
-                proof.identity.clone(),
-                |peer| admission_app.supervisor.peer_is_managed_or_descendant(peer),
-                || proof.revalidate_after_inventory(),
-                |peer| Ok(peer),
-            )?;
-            Ok((stream, proof, identity))
-        })
-        .await??;
+    let admission = Stage::ConnectionAdmission.start();
+    let admitted = tokio::task::spawn_blocking(move || -> Result<_> {
+        let mut proof = peer_admission(&stream)?;
+        let identity = admit_human_control(
+            proof.identity.clone(),
+            |peer| {
+                admission_app
+                    .supervisor
+                    .peer_is_managed_for(peer, Stage::ConnectionInventory)
+            },
+            || proof.revalidate_after_inventory(),
+            |peer| Ok(peer),
+        )?;
+        Ok((stream, proof, identity))
+    })
+    .await?;
+    let (stream, peer_admission, peer_identity) = admission.result(admitted)?;
     let (reader, mut writer) = stream.into_split();
     let mut reader = BufReader::new(reader);
     let connection = ConnectionState {
@@ -1150,9 +1156,18 @@ async fn run_connection_operation<T: Send + 'static>(
     connection: &mut ConnectionState,
     operation: impl FnOnce(&Application, &mut ConnectionState) -> T + Send + 'static,
 ) -> Result<T> {
-    let permit = Arc::clone(&app.blocking_operations)
-        .acquire_owned()
-        .await
+    run_with_permit(app, connection, Stage::AttachmentPermit, operation).await
+}
+
+async fn run_with_permit<T: Send + 'static>(
+    app: &Application,
+    connection: &mut ConnectionState,
+    purpose: Stage,
+    operation: impl FnOnce(&Application, &mut ConnectionState) -> T + Send + 'static,
+) -> Result<T> {
+    let permit = purpose
+        .start()
+        .result(Arc::clone(&app.blocking_operations).acquire_owned().await)
         .context("blocking operation admission is unavailable")?;
     let app = app.clone();
     let mut worker = ConnectionState {
@@ -1196,35 +1211,42 @@ async fn dispatch_desktop(
     request: DesktopRequest,
 ) -> Result<DesktopDispatch> {
     let features = declaration.required_features.clone();
-    run_connection_operation(app, connection, move |app, connection| {
-        if let Err(error) = connection.native_peer(app) {
-            if error.is::<crate::supervisor::ProcessInventoryUnavailable>() {
-                if let Some(refusal) = request.unsent_close(&instance_key) {
-                    check_desktop_identity(app, &instance_key, &request.incarnation)?;
-                    connection
-                        .admission
-                        .as_mut()
-                        .context("Missing peer proof")?
-                        .revalidate_after_inventory()?;
-                    return Ok(DesktopDispatch::Refused(encode_control_response(&refusal)?));
+    run_with_permit(
+        app,
+        connection,
+        Stage::DesktopPrePermit,
+        move |app, connection| {
+            if let Err(error) = connection.native_peer(app, Stage::DesktopPreInventory) {
+                if error.is::<crate::supervisor::ProcessInventoryUnavailable>() {
+                    if let Some(refusal) = request.unsent_close(&instance_key) {
+                        check_desktop_identity(app, &instance_key, &request.incarnation)?;
+                        connection
+                            .admission
+                            .as_mut()
+                            .context("Missing peer proof")?
+                            .revalidate_after_inventory()?;
+                        return Ok(DesktopDispatch::Refused(
+                            encode_control_response(&refusal)?.0,
+                        ));
+                    }
                 }
+                return Err(error);
             }
-            return Err(error);
-        }
-        check_desktop_identity(app, &instance_key, &request.incarnation)?;
-        let incarnation = request.incarnation.clone();
-        let response = crate::server::desktop::authenticated(
-            app,
-            &features,
-            request,
-            DesktopPeer(&connection.peer_identity),
-        );
-        Ok(DesktopDispatch::Dispatched {
-            instance_key,
-            incarnation,
-            response,
-        })
-    })
+            check_desktop_identity(app, &instance_key, &request.incarnation)?;
+            let incarnation = request.incarnation.clone();
+            let response = crate::server::desktop::authenticated(
+                app,
+                &features,
+                request,
+                DesktopPeer(&connection.peer_identity),
+            );
+            Ok(DesktopDispatch::Dispatched {
+                instance_key,
+                incarnation,
+                response,
+            })
+        },
+    )
     .await?
 }
 
@@ -1234,7 +1256,7 @@ async fn desktop_frame(
     declaration: &Declaration,
     instance_key: String,
     request: DesktopRequest,
-) -> Result<Vec<u8>> {
+) -> Result<(Vec<u8>, bool)> {
     let dispatch = dispatch_desktop(app, connection, declaration, instance_key, request).await?;
     desktop_reply(app, connection, dispatch).await
 }
@@ -1243,9 +1265,9 @@ async fn desktop_reply(
     app: &Application,
     connection: &mut ConnectionState,
     dispatch: DesktopDispatch,
-) -> Result<Vec<u8>> {
+) -> Result<(Vec<u8>, bool)> {
     let (instance_key, incarnation, response) = match dispatch {
-        DesktopDispatch::Refused(frame) => return Ok(frame),
+        DesktopDispatch::Refused(frame) => return Ok((frame, false)),
         DesktopDispatch::Dispatched {
             instance_key,
             incarnation,
@@ -1256,24 +1278,32 @@ async fn desktop_reply(
     let bytes = axum::body::to_bytes(response.into_body(), MAX_CONTROL_RESPONSE_BYTES)
         .await
         .context("Desktop response unavailable. Refresh and check the outcome before retrying.")?;
-    run_connection_operation(app, connection, move |app, connection| {
-        let body: serde_json::Value = serde_json::from_slice(&bytes)
-            .context("Invalid desktop response. Refresh and check the outcome before retrying.")?;
-        let mut result = serde_json::json!({
-            "instance_key":instance_key, "incarnation":incarnation, "status":status,
-        });
-        result["body"] = body;
-        let frame = encode_control_response(&ControlResponse {
-            ok: true,
-            result,
-            error: None,
-        })?;
-        check_desktop_identity(app, &instance_key, &incarnation)?;
-        connection.native_peer(app).context(
-            "Desktop result unconfirmed. Refresh and check the outcome before retrying.",
-        )?;
-        Ok(frame)
-    })
+    run_with_permit(
+        app,
+        connection,
+        Stage::DesktopPostPermit,
+        move |app, connection| {
+            let body: serde_json::Value = serde_json::from_slice(&bytes).context(
+                "Invalid desktop response. Refresh and check the outcome before retrying.",
+            )?;
+            let mut result = serde_json::json!({
+                "instance_key":instance_key, "incarnation":incarnation, "status":status,
+            });
+            result["body"] = body;
+            let (frame, ok) = encode_control_response(&ControlResponse {
+                ok: true,
+                result,
+                error: None,
+            })?;
+            check_desktop_identity(app, &instance_key, &incarnation)?;
+            connection
+                .native_peer(app, Stage::DesktopPostInventory)
+                .context(
+                    "Desktop result unconfirmed. Refresh and check the outcome before retrying.",
+                )?;
+            Ok((frame, ok && (200..300).contains(&status)))
+        },
+    )
     .await?
 }
 
@@ -1297,6 +1327,40 @@ fn decode_control_request(line: &[u8]) -> Result<ControlRequest> {
             anyhow!("malformed control request")
         }
     })
+}
+
+fn frame_stage(request: &ControlRequest, kind: ClientKind) -> Stage {
+    match request {
+        // Desktop background polling and human CLI status use the same declaration and frame.
+        ControlRequest::Status => Stage::SharedStatusFrame,
+        ControlRequest::Stop { drain: false } => Stage::ServiceStopFrame,
+        ControlRequest::Stop { drain: true }
+        | ControlRequest::StopInstalled { .. }
+        | ControlRequest::DrainWorkspace { .. } => Stage::ServiceDrainFrame,
+        ControlRequest::Desktop { request, .. }
+            if request.path == "/api/command"
+                && request.body["kind"] == "control"
+                && matches!(
+                    request.body["action"].as_str(),
+                    Some("pause_now" | "cancel")
+                ) =>
+        {
+            Stage::DesktopStopFrame
+        }
+        ControlRequest::Desktop { .. }
+        | ControlRequest::DesktopWorkspace
+        | ControlRequest::AttentionSnapshot
+        | ControlRequest::PairCmux => Stage::DesktopFrame,
+        ControlRequest::HumanCommand {
+            command: HumanCommand::Control { action, .. },
+        } if matches!(action.as_str(), "pause_now" | "cancel") => Stage::CliStopFrame,
+        _ if kind == ClientKind::Attachment
+            || control_request_allowed(ClientKind::Attachment, request) =>
+        {
+            Stage::AttachmentFrame
+        }
+        _ => Stage::CliFrame,
+    }
 }
 
 async fn serve_connection(
@@ -1420,6 +1484,14 @@ async fn serve_connection(
             let Some(line) = line else {
                 break;
             };
+            let mut request_time = if desktop {
+                Stage::DesktopFrame
+            } else if negotiated.client_kind == ClientKind::Attachment {
+                Stage::AttachmentFrame
+            } else {
+                Stage::CliFrame
+            }
+            .start();
             debug_assert!(connection.peer_identity.pid > 0);
             let decoded = if desktop {
                 tokio::task::spawn_blocking(move || decode_control_request(&line)).await?
@@ -1429,12 +1501,17 @@ async fn serve_connection(
             let request = match decoded {
                 Ok(request) => request,
                 Err(error) => {
-                    write_control_response(writer, &ControlResponse::failure(error)).await?;
+                    let failure = ControlResponse::failure(error);
+                    request_time.refused(write_control_response(writer, &failure).await)?;
                     break;
                 }
             };
+            if request_time.enabled() {
+                request_time.stage = frame_stage(&request, negotiated.client_kind);
+            }
             if let Err(error) = connection.admit_request(&negotiated, &request) {
-                write_control_response(writer, &ControlResponse::failure(error)).await?;
+                let failure = ControlResponse::failure(error);
+                request_time.refused(write_control_response(writer, &failure).await)?;
                 continue;
             }
             if let ControlRequest::Desktop {
@@ -1444,15 +1521,28 @@ async fn serve_connection(
             {
                 match desktop_frame(&app, &mut connection, &negotiated, instance_key, request).await
                 {
-                    Ok(frame) => write_control_frame(writer, &frame).await?,
+                    Ok((frame, ok)) => {
+                        let write = write_control_frame(writer, &frame).await;
+                        request_time.written(write.map(|_| ok))?;
+                    }
                     Err(error) => {
-                        write_control_response(writer, &ControlResponse::failure(error)).await?
+                        let failure = ControlResponse::failure(error);
+                        request_time.written(write_control_response(writer, &failure).await)?;
                     }
                 }
                 continue;
             }
             let response = if blocking_control_request(&request) {
-                let permit = Arc::clone(&app.blocking_operations).acquire_owned().await;
+                let wait = match request_time.stage {
+                    Stage::ServiceStopFrame | Stage::ServiceDrainFrame => Stage::ServicePermit,
+                    Stage::AttachmentFrame => Stage::AttachmentPermit,
+                    Stage::DesktopFrame => Stage::DesktopPrePermit,
+                    Stage::SharedStatusFrame => Stage::SharedStatusPermit,
+                    _ => Stage::CliPermit,
+                };
+                let permit = wait
+                    .start()
+                    .result(Arc::clone(&app.blocking_operations).acquire_owned().await);
                 let blocking_app = app.clone();
                 let blocking_shutdown = shutdown.clone();
                 let blocking_instance = instance.clone();
@@ -1477,8 +1567,9 @@ async fn serve_connection(
                     })
                     .await
                     {
-                        Ok(Ok(frame)) => {
-                            write_control_frame(writer, &frame).await?;
+                        Ok(Ok((frame, ok))) => {
+                            let write = write_control_frame(writer, &frame).await;
+                            request_time.written(write.map(|_| ok))?;
                             continue;
                         }
                         Ok(Err(error)) => ControlResponse::failure(error),
@@ -1503,7 +1594,7 @@ async fn serve_connection(
                     Err(error) => ControlResponse::failure(error),
                 }
             };
-            write_control_response(writer, &response).await?;
+            request_time.written(write_control_response(writer, &response).await)?;
         }
         Ok(())
     }
@@ -1576,13 +1667,13 @@ fn dispatch(
             ControlResponse::success(status)
         }
         ControlRequest::DesktopWorkspace => {
-            connection.native_peer(app)?;
+            connection.native_peer(app, Stage::DesktopPreInventory)?;
             let snapshot = crate::workflow::desktop_workspace(
                 &app.store,
                 &app.paths.root_key(),
                 app.service_boot_id(),
             );
-            connection.native_peer(app)?;
+            connection.native_peer(app, Stage::DesktopPostInventory)?;
             Ok(ControlResponse {
                 ok: true,
                 result: snapshot?,
@@ -1590,18 +1681,18 @@ fn dispatch(
             })
         }
         ControlRequest::AttentionSnapshot => {
-            connection.native_peer(app)?;
+            connection.native_peer(app, Stage::DesktopPreInventory)?;
             let snapshot = app.desktop_snapshot();
-            connection.native_peer(app)?;
+            connection.native_peer(app, Stage::DesktopPostInventory)?;
             ControlResponse::success(snapshot?)
         }
         ControlRequest::PairCmux => {
-            connection.native_peer(app)?;
+            connection.native_peer(app, Stage::DesktopPreInventory)?;
             let proof = crate::supervisor::PairedCmuxProof::capture(
                 &connection.peer_identity,
                 app.service_boot_id(),
             )?;
-            connection.native_peer(app)?;
+            connection.native_peer(app, Stage::DesktopPostInventory)?;
             ControlResponse::success(app.pair_cmux(proof)?)
         }
         ControlRequest::RestartPreview => ControlResponse::success(app.restart_preview()?),
@@ -1612,7 +1703,7 @@ fn dispatch(
             revision,
             operation_id,
         } => {
-            connection.native_peer(app)?;
+            connection.native_peer(app, Stage::ServiceInventory)?;
             crate::service::shutdown::request_drain(
                 app,
                 &instance_key,
@@ -1626,7 +1717,7 @@ fn dispatch(
             }))
         }
         ControlRequest::StopInstalled { binding } => {
-            connection.native_peer(app)?;
+            connection.native_peer(app, Stage::ServiceInventory)?;
             let stopped = crate::service::request_bound_drain(app, &binding)?;
             let drain = app.begin_drain().unwrap_or_else(
                 |error| serde_json::json!({"draining":true,"pending":format!("{error:#}")}),
@@ -2348,22 +2439,25 @@ where
     Ok(Some(line))
 }
 
-fn encode_control_response(response: &ControlResponse) -> Result<Vec<u8>> {
+fn encode_control_response(response: &ControlResponse) -> Result<(Vec<u8>, bool)> {
     let mut encoded = serde_json::to_vec(response)?;
-    if encoded.len() > MAX_CONTROL_RESPONSE_BYTES {
+    let oversized = encoded.len() > MAX_CONTROL_RESPONSE_BYTES;
+    if oversized {
         encoded = serde_json::to_vec(&ControlResponse::failure(anyhow!(
             "control response exceeds the 16 MiB message limit"
         )))?;
     }
     encoded.push(b'\n');
-    Ok(encoded)
+    Ok((encoded, response.ok && !oversized))
 }
 
 async fn write_control_response(
     writer: &mut OwnedWriteHalf,
     response: &ControlResponse,
-) -> Result<()> {
-    write_control_frame(writer, &encode_control_response(response)?).await
+) -> Result<bool> {
+    let (frame, ok) = encode_control_response(response)?;
+    write_control_frame(writer, &frame).await?;
+    Ok(ok)
 }
 
 async fn write_control_frame(writer: &mut OwnedWriteHalf, frame: &[u8]) -> Result<()> {

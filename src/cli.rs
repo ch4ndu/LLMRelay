@@ -1549,14 +1549,18 @@ pub async fn run(cli: Cli) -> Result<()> {
             tracing_subscriber::fmt()
                 .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
                 .init();
-            crate::server::serve(
-                InstancePaths::resolve(args.data_dir)?,
+            let paths = InstancePaths::resolve(args.data_dir)?;
+            crate::diagnostics::baseline::enable_foreground();
+            let result = crate::server::serve(
+                paths,
                 crate::database::BackupOptions {
                     every_hours: args.backup_every_hours,
                     directory: args.backup_dir,
                 },
             )
-            .await
+            .await;
+            crate::diagnostics::baseline::report(result.is_ok());
+            result
         }
         Command::Status(args) => {
             print_control(

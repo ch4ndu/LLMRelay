@@ -286,6 +286,7 @@ impl std::error::Error for Failure {}
 
 use super::access::{failure, identity, Config};
 use super::network::{self, Ingress, Link};
+use crate::diagnostics::baseline::{Outcome, Stage};
 use crate::operations::Application;
 use anyhow::{ensure, Context};
 use axum::body::{to_bytes, Body};
@@ -476,6 +477,7 @@ async fn http(
     workers: Arc<Semaphore>,
     request: hyper::Request<hyper::body::Incoming>,
 ) -> Response {
+    let timer = Stage::PhoneResponse.start();
     let host = identity(&app);
     let (parts, body) = request.into_parts();
     let mut grant = None;
@@ -513,12 +515,18 @@ async fn http(
         let bytes = to_bytes(Body::new(body), 16384)
             .await
             .map_err(|_| Failure::Invalid)?;
-        let permit = workers.try_acquire_owned().map_err(|_| Failure::Busy)?;
-        let global = app
-            .blocking_operations
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| Failure::Busy)?;
+        let admit = |stage: Stage, permits: Arc<Semaphore>| {
+            let wait = stage.start();
+            let permit = permits.try_acquire_owned().map_err(|_| Failure::Busy);
+            wait.finish(if permit.is_ok() {
+                Outcome::Ok
+            } else {
+                Outcome::Busy
+            });
+            permit
+        };
+        let permit = admit(Stage::PhoneLocalPermit, workers)?;
+        let global = admit(Stage::PhoneGlobalPermit, app.blocking_operations.clone())?;
         let (id, result) = tokio::task::spawn_blocking(move || {
             let _permits = (permit, global);
             let mut id = None;
@@ -531,7 +539,9 @@ async fn http(
         result
     }
     .await;
-    response(host, grant, result.map_err(failure))
+    let reply = response(host, grant, result.map_err(failure));
+    timer.reply(reply.status().is_success());
+    reply
 }
 
 pub(super) const MAX_REPLY_BYTES: usize = 256 * 1024;

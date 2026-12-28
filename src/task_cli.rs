@@ -1,3 +1,4 @@
+use crate::diagnostics::baseline::Stage;
 use crate::domain::{ExecutionContext, HookEnvelope, RolePeerProvenance, RoleResultReport};
 use crate::operations::Application;
 use anyhow::{bail, Context, Result};
@@ -384,7 +385,9 @@ async fn handle(
     // Check before looking up a credential, including AGY's connection-bound exchange.
     let gate = app.supervisor.clone();
     let source = peer.clone();
-    let permit = Arc::clone(&app.blocking_operations).acquire_owned().await?;
+    let permit = Stage::RoleSourcePermit
+        .start()
+        .result(Arc::clone(&app.blocking_operations).acquire_owned().await)?;
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
         gate.check_chat_role_source(&source)
@@ -789,9 +792,9 @@ async fn validate_request_peer(
         .await_role_attachment(session_id, generation_id)
         .await?;
 
-    let permit = Arc::clone(&app.blocking_operations)
-        .acquire_owned()
-        .await
+    let permit = Stage::RolePeerPermit
+        .start()
+        .result(Arc::clone(&app.blocking_operations).acquire_owned().await)
         .context("blocking operation admission is unavailable")?;
     let app = app.clone();
     let credential = credential.to_owned();

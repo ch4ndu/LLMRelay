@@ -1,4 +1,5 @@
 use crate::{
+    diagnostics::baseline::{Outcome, Stage},
     domain::same_process_start,
     operations::CheckedOperationRefused,
     scheduler::run_controls::{checks_held, ChecksHeld},
@@ -5459,20 +5460,24 @@ impl CheckService {
     fn process_inventory(&self) -> Result<Vec<ProcessInfo>> {
         let mut command = Command::new("/bin/ps");
         command.args(["-axo", "pid=,ppid=,pgid=,lstart="]);
-        let bytes =
-            self.inspect_process_output(&mut command, Instant::now() + PROCESS_INSPECTION_TIMEOUT)?;
-        parse_process_inventory(bytes)
+        self.inspect_process(
+            &mut command,
+            Instant::now() + PROCESS_INSPECTION_TIMEOUT,
+            Stage::CheckInventory,
+            parse_process_inventory,
+        )
     }
 
     fn start_marker(&self, pid: u32, deadline: Instant) -> Result<String> {
         let mut command = Command::new("/bin/ps");
         command.args(["-o", "lstart=", "-p", &pid.to_string()]);
-        let bytes = self.inspect_process_output(&mut command, deadline)?;
-        let marker = canonical_start_marker(&String::from_utf8(bytes)?);
-        if marker.is_empty() {
-            bail!("cannot observe check PID start identity");
-        }
-        Ok(marker)
+        self.inspect_process(&mut command, deadline, Stage::CheckPid, |bytes| {
+            let marker = canonical_start_marker(&String::from_utf8(bytes)?);
+            if marker.is_empty() {
+                bail!("cannot observe check PID start identity");
+            }
+            Ok(marker)
+        })
     }
 
     fn signal_processes(
@@ -5501,15 +5506,31 @@ impl CheckService {
                         signal_error.get_or_insert(error.into());
                     }
                 }
+            } else {
+                Stage::CheckMismatch.start().finish(Outcome::Mismatch);
             }
         }
         signal_error.map_or(Ok(()), Err)
     }
 
-    fn inspect_process_output(&self, command: &mut Command, deadline: Instant) -> Result<Vec<u8>> {
+    fn inspect_process<T>(
+        &self,
+        command: &mut Command,
+        deadline: Instant,
+        purpose: Stage,
+        parse: impl FnOnce(Vec<u8>) -> Result<T>,
+    ) -> Result<T> {
         if Instant::now() >= deadline {
             bail!("check process inspection deadline elapsed");
         }
+        let scan = purpose.start();
+        let result = self
+            .inspect_process_output(command, deadline)
+            .and_then(parse);
+        scan.result(result)
+    }
+
+    fn inspect_process_output(&self, command: &mut Command, deadline: Instant) -> Result<Vec<u8>> {
         let mut child = command
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -5913,6 +5934,7 @@ impl CheckService {
                 match inventory.iter().find(|process| process.pid == target.pid) {
                     None => CheckInterruptOutcome::PositivelyStale,
                     Some(process) if !same_process_start(&process.start, &target.start) => {
+                        Stage::CheckMismatch.start().finish(Outcome::Mismatch);
                         CheckInterruptOutcome::PositivelyStale
                     }
                     Some(process) if process.pgid != target.group => {
@@ -5926,6 +5948,7 @@ impl CheckService {
                             reason: format!("{error:#}"),
                         },
                         Ok(start) if !same_process_start(&start, &target.start) => {
+                            Stage::CheckMismatch.start().finish(Outcome::Mismatch);
                             CheckInterruptOutcome::PositivelyStale
                         }
                         Ok(_) => {

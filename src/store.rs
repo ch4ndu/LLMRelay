@@ -1,4 +1,5 @@
 use crate::auth;
+use crate::diagnostics::baseline::{Outcome, Stage};
 use crate::domain::{
     AttachmentBinding, CapabilityIdentity, CapabilityProofInput, CmuxAttachmentControlDirective,
     CmuxAttachmentControlDisposition, CmuxAttachmentMode, CmuxAttachmentRoute,
@@ -4333,8 +4334,13 @@ impl Store {
     }
 
     pub(crate) fn lock(&self) -> Result<MutexGuard<'_, Connection>> {
-        self.connection
-            .lock()
+        self.lock_for(Stage::StoreLock)
+    }
+
+    pub(crate) fn lock_for(&self, purpose: Stage) -> Result<MutexGuard<'_, Connection>> {
+        purpose
+            .start()
+            .result(self.connection.lock())
             .map_err(|_| anyhow!("state database lock poisoned"))
     }
 
@@ -7849,13 +7855,20 @@ impl Store {
         process_json: &str,
         exit_json: &str,
     ) -> Result<bool> {
-        self.update_session_exit_with_observation(
+        let observation = Stage::SessionExit.start();
+        let result = self.update_session_exit_with_observation(
             session_id,
             transcript_epoch,
             process_json,
             exit_json,
             ExecutionExitEvidence::CompletionObserved,
-        )
+        );
+        observation.finish(match &result {
+            Ok(true) => Outcome::Ok,
+            Ok(false) => Outcome::Unchanged,
+            Err(_) => Outcome::Unknown,
+        });
+        result
     }
 
     fn update_session_exit_with_observation(

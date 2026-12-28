@@ -1,3 +1,4 @@
+use crate::diagnostics::baseline::{Outcome, Stage};
 use crate::domain::{
     same_process_start, AttachmentBinding, ExecutableFingerprint, LaunchHandshake,
     ObservedProcessIdentity, PeerProcessIdentity, ProcessGenerationAnchor, ProcessIdentity,
@@ -419,6 +420,7 @@ pub(crate) fn peer_matches_managed_identity_or_descendant(
         )
     })?;
     if !same_process_start(&observed.start, &peer.native_start_marker) {
+        Stage::PeerMismatch.start().finish(Outcome::Mismatch);
         bail!("control peer changed before ancestry validation")
     }
     let mut current = peer.pid;
@@ -451,7 +453,7 @@ pub(crate) struct CmuxHostAncestry {
 
 impl CmuxHostAncestry {
     pub(crate) fn remains_current(&self) -> bool {
-        let Ok(inventory) = process_inventory() else {
+        let Ok(inventory) = inventory_for(Stage::CmuxInventory) else {
             return false;
         };
         let by_pid = inventory
@@ -481,7 +483,7 @@ impl CmuxHostAncestry {
 }
 
 pub(crate) fn capture_cmux_host_ancestry() -> Option<CmuxHostAncestry> {
-    let inventory = process_inventory().ok()?;
+    let inventory = inventory_for(Stage::CmuxInventory).ok()?;
     let by_pid = inventory
         .iter()
         .map(|process| (process.pid, process))
@@ -516,7 +518,7 @@ pub(crate) struct PairedCmuxProof {
 
 impl PairedCmuxProof {
     pub(crate) fn capture(peer: &PeerProcessIdentity, service_boot: &str) -> Result<Self> {
-        let inventory = process_inventory()?;
+        let inventory = inventory_for(Stage::CmuxInventory)?;
         let by_pid = inventory
             .iter()
             .map(|process| (process.pid, process))
@@ -537,7 +539,8 @@ impl PairedCmuxProof {
             if executable.file_name().and_then(|name| name.to_str()) == Some("cmux") {
                 validate_cmux_bundle(&executable)?;
                 let start = paired_generation_start(current)?;
-                if !same_process_start(&native_start_marker(current)?, &process.start) {
+                let observed = start_marker_for(current, Stage::CmuxPid)?;
+                if !same_process_start(&observed, &process.start) {
                     bail!("cmux restarted during pairing")
                 }
                 let proof = Self {
@@ -546,7 +549,7 @@ impl PairedCmuxProof {
                     executable,
                     service_boot: service_boot.into(),
                 };
-                let refreshed = process_inventory()?;
+                let refreshed = inventory_for(Stage::CmuxInventory)?;
                 let mut ancestor = peer.pid;
                 let mut seen = HashSet::new();
                 while ancestor > 1 && ancestor != proof.pid && seen.insert(ancestor) {
@@ -823,7 +826,7 @@ impl Supervisor {
         }
     }
 
-    fn process_inventory(&self) -> Result<Vec<ProcessInfo>> {
+    fn process_inventory(&self, purpose: Stage) -> Result<Vec<ProcessInfo>> {
         #[cfg(test)]
         if let Some(reason) = self
             .process_inventory_failure
@@ -833,7 +836,7 @@ impl Supervisor {
         {
             return Err(ProcessInventoryUnavailable(anyhow!("{reason}")).into());
         }
-        process_inventory()
+        inventory_for(purpose)
     }
 
     #[cfg(test)]
@@ -1118,7 +1121,7 @@ impl Supervisor {
             .context("persist native spawn intent")
             .map_err(SpawnFailure::proven)?;
         let spawn_baseline = self
-            .process_inventory()
+            .process_inventory(Stage::SessionInventory)
             .map_err(SpawnFailure::inventory_unavailable)?;
         if matches!(owner, SessionOwner::RoleGeneration(_)) {
             crate::providers::require_session_profile(
@@ -1169,7 +1172,7 @@ impl Supervisor {
                     "launch wrapper shares the service process group",
                 ));
             }
-            let wrapper_start = match native_start_marker(wrapper_pid) {
+            let wrapper_start = match start_marker_for(wrapper_pid, Stage::SessionPid) {
                 Ok(start) => start,
                 Err(error) => {
                     return Err(self.classify_spawn_failure(
@@ -1381,7 +1384,7 @@ impl Supervisor {
                 error.context("persist process-group leader generation anchor"),
             ));
         }
-        let inventory = match process_inventory() {
+        let inventory = match inventory_for(Stage::SessionInventory) {
             Ok(inventory) => inventory,
             Err(error) => {
                 return Err(self.classify_spawn_failure(
@@ -1415,7 +1418,7 @@ impl Supervisor {
                 reason,
             ));
         }
-        let leader_start = match native_start_marker(leader_anchor.pid) {
+        let leader_start = match start_marker_for(leader_anchor.pid, Stage::SessionPid) {
             Ok(marker) => marker,
             Err(error) => {
                 return Err(self.classify_spawn_failure(
@@ -1436,7 +1439,7 @@ impl Supervisor {
                 "process-group leader no longer matches the launch handshake generation",
             ));
         }
-        let native_start_marker = match native_start_marker(pid) {
+        let native_start_marker = match start_marker_for(pid, Stage::SessionPid) {
             Ok(marker) => marker,
             Err(error) => {
                 if unsafe { libc::getpgid(pid as libc::pid_t) } <= 0 {
@@ -1701,10 +1704,10 @@ impl Supervisor {
     ) -> OwnedProcessState {
         let safe_group =
             process_group_id.filter(|group| *group > 0 && *group != unsafe { libc::getpgrp() });
-        let before = process_inventory();
+        let before = inventory_for(Stage::SessionInventory);
         if let Ok(inventory) = &before {
             for process in discover_processes(root_pid, safe_group, inventory, &[]) {
-                if native_start_marker(process.pid)
+                if start_marker_for(process.pid, Stage::SessionPid)
                     .is_ok_and(|start| same_process_start(&start, &process.start))
                     && process.pgid != unsafe { libc::getpgrp() }
                 {
@@ -1728,7 +1731,7 @@ impl Supervisor {
             .as_ref()
             .map(|inventory| discover_processes(root_pid, safe_group, inventory, &[]))
             .unwrap_or_default();
-        let after = process_inventory();
+        let after = inventory_for(Stage::SessionInventory);
         let surviving = after
             .as_ref()
             .map(|inventory| discover_processes(root_pid, safe_group, inventory, &known))
@@ -1788,12 +1791,12 @@ impl Supervisor {
     ) -> SpawnFailure {
         let reason = error.to_string();
         capture.drain_available();
-        let mut observed = match process_inventory() {
+        let mut observed = match inventory_for(Stage::SessionInventory) {
             Ok(inventory) => newly_spawned_service_descendants(baseline, &inventory),
             Err(_) => Vec::new(),
         };
         for process in &observed {
-            if native_start_marker(process.pid)
+            if start_marker_for(process.pid, Stage::SessionPid)
                 .is_ok_and(|start| same_process_start(&start, &process.start))
             {
                 let _ = unsafe { libc::kill(process.pid as libc::pid_t, libc::SIGKILL) };
@@ -1801,7 +1804,7 @@ impl Supervisor {
         }
         let _ = child.kill();
         let _ = child.wait();
-        if let Ok(inventory) = process_inventory() {
+        if let Ok(inventory) = inventory_for(Stage::SessionInventory) {
             for process in discover_processes(None, None, &inventory, &observed) {
                 if !observed
                     .iter()
@@ -1848,7 +1851,7 @@ impl Supervisor {
             AttachedReconciliation::Complete {
                 inventory_observed: false,
                 unavailable: None,
-            } => match self.process_inventory() {
+            } => match self.process_inventory(Stage::ReconcileInventory) {
                 Ok(_) => ProcessInventory::Observed,
                 Err(error) => ProcessInventory::Unavailable(error),
             },
@@ -1885,7 +1888,7 @@ impl Supervisor {
         {
             return Ok(Err(error));
         }
-        let inventory = match self.process_inventory() {
+        let inventory = match self.process_inventory(Stage::SessionInventory) {
             Ok(inventory) => inventory,
             Err(error) => return Ok(Err(error)),
         };
@@ -1905,7 +1908,7 @@ impl Supervisor {
 
     /// A session without a handle in this boot is absent here, which is unknown, not exited.
     pub(crate) fn process_snapshot(&self) -> Result<ProcessSnapshot> {
-        let Ok(inventory) = self.process_inventory() else {
+        let Ok(inventory) = self.process_inventory(Stage::SessionInventory) else {
             return Ok(ProcessSnapshot::Unavailable);
         };
         let mut live = Vec::new();
@@ -1961,7 +1964,9 @@ impl Supervisor {
                 continue;
             }
             let child_exit = child_exit?;
-            let inventory = match pass_inventory.get_or_insert_with(|| self.process_inventory()) {
+            let inventory = match pass_inventory
+                .get_or_insert_with(|| self.process_inventory(Stage::ReconcileInventory))
+            {
                 Ok(inventory) => inventory,
                 Err(error) => {
                     let error: anyhow::Error =
@@ -2157,7 +2162,7 @@ impl Supervisor {
                 .lock()
                 .map_err(|_| anyhow!("provider child lock poisoned"))?
                 .try_wait()?;
-            let inventory = match self.process_inventory() {
+            let inventory = match self.process_inventory(Stage::ReconcileInventory) {
                 Ok(inventory) => inventory,
                 Err(error) => {
                     let observation = serde_json::json!({
@@ -2747,12 +2752,12 @@ impl Supervisor {
     pub fn native_idle_ready(&self, session_id: &str) -> Result<bool> {
         let handle = self.handle(session_id)?;
         self.verify_process(&handle)?;
-        let inventory = process_inventory()?;
+        let inventory = inventory_for(Stage::SessionInventory)?;
         self.observe_members(&handle, &inventory)?;
         let members = self.remaining_members(&handle, &inventory)?;
         let inspect = |pid| -> Result<_> {
             Ok((
-                native_start_marker(pid)?,
+                start_marker_for(pid, Stage::SessionPid)?,
                 executable_fingerprint(&process_executable_path(pid)?)?,
             ))
         };
@@ -2914,24 +2919,28 @@ impl Supervisor {
     }
 
     fn interrupt_handle_once(&self, handle: &SessionHandle) -> Result<InterruptOutcome> {
+        let interrupt = Stage::SessionInterrupt.start();
         let session_id = &handle.session_id;
         let mut first_stop = handle
             .first_stop_requested_at
             .lock()
             .map_err(|_| anyhow!("session stop-state lock poisoned"))?;
         if first_stop.is_some() {
+            interrupt.finish(Outcome::Repeated);
             return Ok(InterruptOutcome::AlreadyRequested);
         }
         self.verify_process(handle)?;
         self.store.mark_interrupt_requested(session_id)?;
         if unsafe { libc::kill(-handle.process.process_group_id, libc::SIGINT) } != 0 {
-            return Err(std::io::Error::last_os_error())
-                .context("signal verified provider process group");
+            let error = std::io::Error::last_os_error();
+            interrupt.finish(Outcome::SignalFailed);
+            return Err(error).context("signal verified provider process group");
         }
         // A failed kernel delivery is not an interrupt receipt. Leave the
         // marker clear so the setup-manager retry path can re-verify this
         // exact handle before it makes one explicit new signal attempt.
         *first_stop = Some(std::time::Instant::now());
+        interrupt.finish(Outcome::Ok);
         Ok(InterruptOutcome::Requested)
     }
 
@@ -3109,7 +3118,7 @@ impl Supervisor {
                 bail!("Recorded scheduled target changed immediately before signal")
             }
             if !same_process_start(
-                &native_start_marker(process.pid)?,
+                &start_marker_for(process.pid, Stage::SessionPid)?,
                 &process.native_start_marker,
             ) || unsafe { libc::getpgid(process.pid as libc::pid_t) } != process.process_group_id
             {
@@ -3245,7 +3254,7 @@ impl Supervisor {
     }
 
     fn signal_exact_process(process: &ProcessIdentity, signal: libc::c_int) -> Result<()> {
-        let observed = native_start_marker(process.pid)?;
+        let observed = start_marker_for(process.pid, Stage::SessionPid)?;
         if !same_process_start(&observed, &process.native_start_marker) {
             bail!(
                 "PID {} no longer matches the durable managed process start identity",
@@ -3380,7 +3389,15 @@ impl Supervisor {
     }
 
     pub fn peer_is_managed_or_descendant(&self, peer: &PeerProcessIdentity) -> Result<bool> {
-        let inventory = self.process_inventory()?;
+        self.peer_is_managed_for(peer, Stage::OtherInventory)
+    }
+
+    pub(crate) fn peer_is_managed_for(
+        &self,
+        peer: &PeerProcessIdentity,
+        purpose: Stage,
+    ) -> Result<bool> {
+        let inventory = self.process_inventory(purpose)?;
         self.managed_peer_in(peer, &inventory)
     }
 
@@ -3426,9 +3443,9 @@ impl Supervisor {
         peer.revalidate()?;
         let source = PeerProcessIdentity {
             pid: peer.pid(),
-            native_start_marker: native_start_marker(peer.pid())?,
+            native_start_marker: start_marker_for(peer.pid(), Stage::RolePid)?,
         };
-        let inventory = self.process_inventory()?;
+        let inventory = self.process_inventory(Stage::RoleInventory)?;
         peer.revalidate()?;
         self.require_non_chat_role_peer(&source, &inventory)
     }
@@ -3536,8 +3553,8 @@ impl Supervisor {
         }
         let peer_pid = role_peer.pid();
         role_peer.revalidate()?;
-        let peer_start = native_start_marker(peer_pid)?;
-        let inventory = process_inventory()?;
+        let peer_start = start_marker_for(peer_pid, Stage::RolePid)?;
+        let inventory = inventory_for(Stage::RoleInventory)?;
         role_peer.revalidate()?;
         self.require_non_chat_role_peer(
             &PeerProcessIdentity {
@@ -3555,6 +3572,7 @@ impl Supervisor {
             .copied()
             .ok_or_else(|| anyhow!("role peer PID {peer_pid} is absent from process inventory"))?;
         if !same_process_start(&peer.start, &peer_start) {
+            Stage::RoleMismatch.start().finish(Outcome::Mismatch);
             bail!("role peer changed before ancestry validation")
         }
         self.observe_members(&handle, &inventory)?;
@@ -3576,7 +3594,7 @@ impl Supervisor {
         if !rooted {
             bail!("role peer PID {peer_pid} is not a verified descendant of session {session_id}")
         }
-        self.verify_process(&handle)?;
+        self.verify_process_for(&handle, Stage::RolePid)?;
         Ok(RolePeerProvenance {
             peer_pid,
             peer_process_group_id: peer.pgid,
@@ -3607,7 +3625,7 @@ impl Supervisor {
             || process_executable_path(peer.peer_pid)?.canonicalize()?
                 != executable.canonicalize()?
             || !same_process_start(
-                &native_start_marker(peer.peer_pid)?,
+                &start_marker_for(peer.peer_pid, Stage::RolePid)?,
                 &peer.peer_start_marker,
             )
         {
@@ -3717,7 +3735,7 @@ impl Supervisor {
             .clone();
         let returned = listed.is_some_and(|helper| {
             helper.keyboard_returned
-                && native_start_marker(helper.identity.pid).is_ok_and(|start| {
+                && start_marker_for(helper.identity.pid, Stage::RolePid).is_ok_and(|start| {
                     same_process_start(&start, &helper.identity.native_start_marker)
                 })
         });
@@ -3817,7 +3835,7 @@ impl Supervisor {
         else {
             return Ok(None);
         };
-        let inventory = process_inventory()?;
+        let inventory = inventory_for(Stage::RoleInventory)?;
         let live = inventory.iter().any(|process| {
             process.pid == helper.identity.pid
                 && same_process_start(&process.start, &helper.identity.native_start_marker)
@@ -3933,7 +3951,7 @@ impl Supervisor {
         let Some(helper) = listed.as_mut() else {
             return Ok(());
         };
-        if !native_start_marker(helper.identity.pid)
+        if !start_marker_for(helper.identity.pid, Stage::RolePid)
             .is_ok_and(|start| same_process_start(&start, &helper.identity.native_start_marker))
         {
             *listed = None;
@@ -3976,7 +3994,7 @@ impl Supervisor {
             }
             bail!("session {session_id} is not attached to this service boot")
         };
-        let inventory = process_inventory()?;
+        let inventory = inventory_for(Stage::SessionInventory)?;
         self.observe_members(&handle, &inventory)?;
         Ok(self
             .remaining_members(&handle, &inventory)?
@@ -4096,7 +4114,7 @@ impl Supervisor {
         let Some(status) = status else {
             return Ok(());
         };
-        let inventory = process_inventory()
+        let inventory = inventory_for(Stage::SessionInventory)
             .context("cannot verify attachment process-group quiescence after provider exit")?;
         self.observe_members(handle, &inventory)?;
         if !self.remaining_members(handle, &inventory)?.is_empty() {
@@ -4145,8 +4163,13 @@ impl Supervisor {
     }
 
     fn verify_process(&self, handle: &SessionHandle) -> Result<()> {
-        let observed = native_start_marker(handle.process.pid)?;
+        self.verify_process_for(handle, Stage::SessionPid)
+    }
+
+    fn verify_process_for(&self, handle: &SessionHandle, purpose: Stage) -> Result<()> {
+        let observed = start_marker_for(handle.process.pid, purpose)?;
         if !same_process_start(&observed, &handle.process.native_start_marker) {
+            Stage::SessionMismatch.start().finish(Outcome::Mismatch);
             bail!(
                 "PID {} no longer matches recorded process start identity",
                 handle.process.pid
@@ -4154,6 +4177,7 @@ impl Supervisor {
         }
         let pgid = unsafe { libc::getpgid(handle.process.pid as libc::pid_t) };
         if pgid != handle.process.process_group_id {
+            Stage::SessionMismatch.start().finish(Outcome::Mismatch);
             bail!(
                 "PID {} process group changed from {} to {}",
                 handle.process.pid,
@@ -4472,7 +4496,26 @@ fn remove_launch_anchor(path: &std::path::Path) -> std::io::Result<()> {
     std::fs::remove_file(path)
 }
 
+#[track_caller]
 pub(crate) fn native_start_marker(pid: u32) -> Result<String> {
+    let caller = std::panic::Location::caller().file();
+    let purpose = if caller.ends_with("src/control.rs") {
+        Stage::ConnectionPid
+    } else if caller.ends_with("src/chat/sessions.rs") || caller.ends_with("src/chat/mobile.rs") {
+        Stage::ChatPid
+    } else if caller.ends_with("src/service/shutdown.rs") {
+        Stage::ServicePid
+    } else {
+        Stage::OtherPid
+    };
+    start_marker_for(pid, purpose)
+}
+
+fn start_marker_for(pid: u32, purpose: Stage) -> Result<String> {
+    purpose.start().result(read_start_marker(pid))
+}
+
+fn read_start_marker(pid: u32) -> Result<String> {
     let output = bounded_ps_output(
         Command::new("/bin/ps").args(["-o", "lstart=", "-p", &pid.to_string()]),
         StdDuration::from_secs(2),
@@ -4487,13 +4530,25 @@ pub(crate) fn native_start_marker(pid: u32) -> Result<String> {
 }
 
 pub(crate) fn process_inventory() -> Result<Vec<ProcessInfo>> {
-    process_inventory_until(|| false)?.context("Process inspection was cancelled")
+    inventory_for(Stage::OtherInventory)
+}
+
+fn inventory_for(purpose: Stage) -> Result<Vec<ProcessInfo>> {
+    inventory_for_until(purpose, || false)?.context("Process inspection was cancelled")
 }
 
 pub(crate) fn process_inventory_until(
     should_yield: impl FnMut() -> bool,
 ) -> Result<Option<Vec<ProcessInfo>>> {
-    bounded_ps_output_until(
+    inventory_for_until(Stage::ChatInventory, should_yield)
+}
+
+fn inventory_for_until(
+    purpose: Stage,
+    should_yield: impl FnMut() -> bool,
+) -> Result<Option<Vec<ProcessInfo>>> {
+    let timer = purpose.start();
+    let result = bounded_ps_output_until(
         Command::new("/bin/ps").args(["-axo", "pid=,ppid=,pgid=,lstart=,comm="]),
         StdDuration::from_secs(2),
         4 * 1024 * 1024,
@@ -4503,8 +4558,13 @@ pub(crate) fn process_inventory_until(
         bytes
             .map(|data| parse_supervisor_process_inventory(&data))
             .transpose()
-    })
-    .map_err(|error| ProcessInventoryUnavailable(error).into())
+    });
+    timer.finish(match &result {
+        Ok(Some(_)) => Outcome::Ok,
+        Ok(None) => Outcome::Unknown,
+        Err(_) => Outcome::Failed,
+    });
+    result.map_err(|error| ProcessInventoryUnavailable(error).into())
 }
 
 pub(crate) fn bounded_ps_output(

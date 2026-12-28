@@ -8,6 +8,8 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+pub(crate) mod baseline;
+
 const SEGMENT_LIMIT: u64 = 10 * 1024 * 1024;
 const RETENTION_LIMIT: u64 = 200 * 1024 * 1024;
 const EVENT_LIMIT: usize = 64 * 1024;

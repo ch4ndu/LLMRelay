@@ -1,3 +1,4 @@
+use crate::diagnostics::baseline::{Outcome, Stage};
 use crate::domain::{
     AppStateDto, AttentionActionKind, AttentionCategory, AttentionItem, AttentionTarget,
     ContinuationAction, ContinuationActionKind, CurrentInputSourceDto, CurrentInputSourceState,
@@ -2495,6 +2496,36 @@ fn execute_human_once(
     mobile: Option<&mobile::Admission<'_>>,
     deferred: bool,
 ) -> Result<OperationResult> {
+    let (stage, immediate, commit) = match command {
+        HumanCommand::Control { action, .. }
+            if mobile.is_some() && action == "pause_after_role" =>
+        {
+            (
+                Stage::PhonePauseAfterRole,
+                Stage::PhonePauseImmediate,
+                Stage::PhonePauseCommit,
+            )
+        }
+        _ if mobile.is_some() => (
+            Stage::PhoneCommand,
+            Stage::PhoneImmediate,
+            Stage::PhoneCommit,
+        ),
+        HumanCommand::Control { action, .. } if action == "pause_now" => (
+            Stage::PauseNow,
+            Stage::PauseNowImmediate,
+            Stage::PauseNowCommit,
+        ),
+        HumanCommand::Control { action, .. } if action == "cancel" => {
+            (Stage::Cancel, Stage::CancelImmediate, Stage::CancelCommit)
+        }
+        _ => (
+            Stage::HumanCommand,
+            Stage::HumanImmediate,
+            Stage::HumanCommit,
+        ),
+    };
+    let command_timer = stage.start();
     if matches!(command, HumanCommand::StopFailedSession { .. }) {
         bail!("failed-session stop requires the application runtime authority")
     }
@@ -2503,6 +2534,7 @@ fn execute_human_once(
     let request_hash = mobile.map_or_else(|| json_hash(command), |m| m.hash())?;
     let operation_id = command.operation_id();
     if operation_id.trim().is_empty() {
+        command_timer.finish(Outcome::Refused);
         bail!("operation_id is required")
     }
     if let HumanCommand::StartTask { task_id, .. }
@@ -2527,10 +2559,16 @@ fn execute_human_once(
     {
         bail!("Shorten the input or select fewer entries; task knowledge operations are limited to 32 KiB")
     }
-    if let Some(recorded) = mobile::receipt_result(
-        mobile.is_some(),
-        store.operation_receipt(operation_id, actor, kind, &request_hash),
-    )? {
+    let (receipt_lock, transaction_lock) = match stage {
+        Stage::PauseNow => (Stage::PauseNowReceiptLock, Stage::PauseNowTransactionLock),
+        Stage::Cancel => (Stage::CancelReceiptLock, Stage::CancelTransactionLock),
+        _ => (Stage::StoreLock, Stage::StoreLock),
+    };
+    let receipt = store.lock_for(receipt_lock).and_then(|connection| {
+        Store::operation_receipt_in(&connection, operation_id, actor, kind, &request_hash)
+    });
+    if let Some(recorded) = mobile::receipt_result(mobile.is_some(), receipt)? {
+        command_timer.finish(Outcome::Replay);
         return Ok(recorded);
     }
     if matches!(
@@ -2575,6 +2613,7 @@ fn execute_human_once(
             if let Some(result) =
                 rework_parent_receipt(store, attempt_id, operation_id, actor, kind, &request_hash)?
             {
+                command_timer.finish(Outcome::Replay);
                 return Ok(result);
             }
         }
@@ -2621,6 +2660,7 @@ fn execute_human_once(
             mobile.is_some(),
             Store::operation_receipt_in(&connection, operation_id, actor, kind, &request_hash),
         )? {
+            command_timer.finish(Outcome::Replay);
             return Ok(result);
         }
         validate_recovery_identity(
@@ -2804,13 +2844,17 @@ fn execute_human_once(
             }
         }
         if paused_grant.is_some() || inspected_repair.is_some() || plan_workspace.is_some() {
-            admission_db.transaction_with_behavior(TransactionBehavior::Immediate)?
+            immediate
+                .start()
+                .sqlite(admission_db.transaction_with_behavior(TransactionBehavior::Immediate))?
         } else {
             admission_db.transaction()?
         }
     } else {
-        connection = store.lock()?;
-        connection.transaction_with_behavior(TransactionBehavior::Immediate)?
+        connection = store.lock_for(transaction_lock)?;
+        immediate
+            .start()
+            .sqlite(connection.transaction_with_behavior(TransactionBehavior::Immediate))?
     };
     if let Some(verified) = recovery_evidence.as_ref() {
         revalidate_admission_proofs(&transaction, verified)?;
@@ -2822,6 +2866,7 @@ fn execute_human_once(
         mobile.is_some(),
         Store::operation_receipt_in(&transaction, operation_id, actor, kind, &request_hash),
     )? {
+        command_timer.finish(Outcome::Replay);
         return Ok(result);
     }
     // Start has a deferred transaction. Acquire the grant after its Git reads
@@ -4203,11 +4248,16 @@ fn execute_human_once(
             payload,
             ..
         } => {
-            let (lifecycle, attention, archived): (String, String, bool) = transaction.query_row(
+            let state: Option<(String, String, bool)> = transaction.query_row(
                 "SELECT lifecycle,attention,archived_at IS NOT NULL FROM tasks WHERE id=?1 AND version=?2",
                 params![task_id,expected_version], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)),
-            ).optional()?.ok_or_else(|| anyhow!("task version is stale"))?;
+            ).optional()?;
+            let Some((lifecycle, attention, archived)) = state else {
+                command_timer.finish(Outcome::Refused);
+                bail!("task version is stale")
+            };
             if archived || matches!(lifecycle.as_str(), "done" | "cancelled") {
+                command_timer.finish(Outcome::Refused);
                 bail!("terminal or archived tasks do not accept workflow controls")
             }
             if ![
@@ -4225,6 +4275,7 @@ fn execute_human_once(
             ]
             .contains(&action.as_str())
             {
+                command_timer.finish(Outcome::Refused);
                 bail!("unsupported workflow control {action}")
             }
             if !matches!(
@@ -4315,6 +4366,7 @@ fn execute_human_once(
                 if !ordinary_control_allowed(
                     &lifecycle, &attention, None, None, None, false, action,
                 ) {
+                    command_timer.finish(Outcome::Refused);
                     bail!("a Ready task accepts only Run next before an attempt is claimed")
                 }
                 change_queue_intent(
@@ -4645,6 +4697,7 @@ fn execute_human_once(
                             manager_control_active,
                         )?)
                 {
+                    command_timer.finish(Outcome::Refused);
                     bail!("workflow control is not available in the current task and attempt state")
                 }
                 if matches!(attempt_status.as_str(), "done" | "cancelled" | "failed")
@@ -6311,7 +6364,8 @@ fn execute_human_once(
             crate::mobile::transport::Failure::Blocked
         );
     }
-    transaction.commit()?;
+    commit.start().sqlite(transaction.commit())?;
+    command_timer.finish(Outcome::Ok);
     if let Some(mut saved) = publication {
         saved.commit();
     }
@@ -13771,10 +13825,16 @@ struct ResourceProcessSample {
 }
 
 fn sample_process_resources() -> Option<ResourceProcessSample> {
+    let scan = Stage::ResourceInventory.start();
     let output = std::process::Command::new("/bin/ps")
         .args(["-axo", "pid=,rss=,%cpu=,lstart="])
-        .output()
-        .ok()?;
+        .output();
+    scan.finish(if output.as_ref().is_ok_and(|o| o.status.success()) {
+        Outcome::Ok
+    } else {
+        Outcome::Failed
+    });
+    let output = output.ok()?;
     if !output.status.success() {
         return None;
     }
@@ -13819,7 +13879,10 @@ fn resource_observations(
                         "state":"observed","rss_bytes":rss*1024,"cpu_percent":cpu,"observed_at":sample.observed_at
                     });
                 }
-                Some(_) => "stale_pid_reused",
+                Some(_) => {
+                    Stage::ResourceMismatch.start().finish(Outcome::Mismatch);
+                    "stale_pid_reused"
+                }
                 None => "stale_absent",
             };
             serde_json::json!({
