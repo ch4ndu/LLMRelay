@@ -16,6 +16,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.decodeFromJsonElement
@@ -320,10 +321,42 @@ class ProtocolTest {
         val reply = replyJson.decodeFromJsonElement<Reply<Receipt>>(examples.getValue("recorded"))
         val receipt = checkNotNull(reply.data)
         assertEquals(Decision.ALLOW_ONCE, assertIs<Change.Decide>(request.input.change).decision)
+        assertTrue(reply.matchesScope(request.host, request.grant))
         assertEquals(request.input.key, receipt.key)
         assertEquals(Delivery.RECORDED, receipt.state)
+        assertFalse(receipt.confirmedFor(request.input.key))
         assertEquals(examples.getValue("decide"), requestJson.encodeToJsonElement(request))
         assertEquals(examples.getValue("recorded"), replyJson.encodeToJsonElement(reply))
+    }
+
+    @Test
+    fun decisionReceiptRequiresARecognizedOutcome() {
+        val key = requestJson.decodeFromJsonElement<Request<Action>>(examples.getValue("decide")).input.key
+        val sample = examples.getValue("recorded").jsonObject
+        val recorded = sample.getValue("data").jsonObject
+        fun receipt(fields: Map<String, JsonElement>): Receipt {
+            val reply = JsonObject(sample + ("data" to JsonObject(fields)))
+            return replyJson.decodeFromString<Reply<Receipt>>(reply.toString()).value()
+        }
+
+        val extra = "delivered" to JsonPrimitive(true)
+        val delivered = recorded + ("state" to JsonPrimitive("DELIVERED"))
+        assertEquals(Receipt(key, Delivery.DELIVERED), receipt(delivered + extra))
+        for (fields in listOf(recorded - "state", recorded + ("state" to JsonPrimitive("FUTURE")))) {
+            val unknown = receipt(fields + extra)
+            assertEquals(Delivery.UNKNOWN, unknown.state)
+            assertFalse(unknown.confirmedFor(key))
+        }
+        val refused = recorded + ("state" to JsonPrimitive("REFUSED"))
+        assertTrue(receipt(refused).confirmedFor(key))
+        val unknownReason = receipt(refused + ("reason" to JsonPrimitive("FUTURE")))
+        assertEquals(Reason.UNKNOWN, unknownReason.reason)
+        assertFalse(unknownReason.confirmedFor(key))
+        assertFailsWith<IllegalArgumentException> { receipt(delivered - "key") }
+        assertFailsWith<IllegalArgumentException> { receipt(delivered + ("state" to JsonObject(emptyMap()))) }
+        assertFailsWith<IllegalArgumentException> {
+            replyJson.decodeFromJsonElement<Reply<Receipt>>(JsonObject(sample + ("error" to JsonPrimitive("UNKNOWN"))))
+        }
     }
 
     @Test

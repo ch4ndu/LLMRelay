@@ -18,14 +18,22 @@ pub(super) struct Context<'a> {
     observe: &'a dyn Fn() -> Result<ProcessSnapshot>,
 }
 
-pub(super) fn receipt_error(
-    context: Option<&Admission<'_>>,
-    error: anyhow::Error,
-) -> anyhow::Error {
-    if context.is_some() && !error.is::<rusqlite::Error>() && !error.is::<serde_json::Error>() {
+pub(super) fn receipt_result(
+    mobile: bool,
+    receipt: Result<Option<serde_json::Value>>,
+) -> Result<Option<OperationResult>> {
+    receipt
+        .and_then(|value| Ok(value.map(serde_json::from_value).transpose()?))
+        .map_err(|error| receipt_error(mobile, error))
+}
+
+pub(super) fn receipt_error(mobile: bool, error: anyhow::Error) -> anyhow::Error {
+    if !mobile || error.is::<rusqlite::Error>() {
+        error
+    } else if error.is::<crate::store::ReceiptInputMismatch>() {
         Failure::Conflict.into()
     } else {
-        error
+        Failure::Unknown.into()
     }
 }
 
@@ -516,4 +524,96 @@ pub(crate) fn execute_companion(
         Some(&call.app.paths.artifacts),
         Some(&admission),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{receipt_result, Failure, HumanCommand};
+    use crate::store::Store;
+    use crate::workflow::{contended_receipt, execute, human_admission};
+    use anyhow::Result;
+    use serde_json::json;
+
+    #[test]
+    fn receipt_conflict_requires_a_typed_input_mismatch() -> Result<()> {
+        let store = Store::open(std::path::Path::new(":memory:"))?;
+        store.lock()?.execute(
+            "INSERT INTO operation_receipts(operation_id,actor_key,operation_kind,request_hash,result_json,created_at)
+             VALUES('op','actor','kind','original','{','2026-01-01')",
+            [],
+        )?;
+        let read = |hash| store.operation_receipt("op", "actor", "kind", hash);
+        let failure = |receipt| {
+            receipt_result(true, receipt)
+                .unwrap_err()
+                .downcast::<Failure>()
+        };
+        let mismatch = receipt_result(false, read("changed")).unwrap_err();
+        assert_eq!(
+            mismatch.to_string(),
+            "operation ID was already used with different input"
+        );
+        let same_words = anyhow::Error::msg(mismatch.to_string());
+        assert_eq!(
+            failure(Err(mismatch.context("read operation receipt")))?,
+            Failure::Conflict
+        );
+        for receipt in [
+            Err(same_words),
+            Err(anyhow::anyhow!("state database lock poisoned")),
+            read("original"),
+            Ok(Some(json!({}))),
+        ] {
+            assert_eq!(failure(receipt)?, Failure::Unknown);
+        }
+        assert!(receipt_result(false, read("original"))
+            .unwrap_err()
+            .is::<serde_json::Error>());
+        Ok(())
+    }
+
+    #[test]
+    fn busy_receipt_recovers_the_recorded_control_once() -> Result<()> {
+        let (root, app, _, _) = crate::server::web_operation_tests::server_test_application();
+        let mut db = app.store.admission_connection()?;
+        let stale = db.transaction()?;
+        let expected_version =
+            stale.query_row("SELECT version FROM tasks WHERE id='task'", [], |r| {
+                r.get(0)
+            })?;
+        let command = HumanCommand::Control {
+            operation_id: "continue-once".into(),
+            task_id: "task".into(),
+            expected_version,
+            action: "continue".into(),
+            payload: json!({}),
+        };
+        assert!(human_admission(&command));
+        let recorded = execute(&app.store, &command)?;
+        let busy = stale
+            .execute("UPDATE tasks SET version=version+1 WHERE id='task'", [])
+            .unwrap_err();
+        stale.rollback()?;
+        assert_eq!(
+            busy.sqlite_error_code(),
+            Some(rusqlite::ErrorCode::DatabaseBusy)
+        );
+        let error = receipt_result(true, Err(busy.into())).unwrap_err();
+        let op = command.operation_id();
+        let replay = contended_receipt(&app.store, op, "human_command", &command, None, error)?;
+        assert_eq!(
+            serde_json::to_value(replay)?,
+            serde_json::to_value(recorded)?
+        );
+        let effects: i64 = db.query_row(
+            "SELECT count(*) FROM controls WHERE requested_operation_id=?1",
+            [op],
+            |r| r.get(0),
+        )?;
+        assert_eq!(effects, 1);
+        drop(db);
+        drop(app);
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
 }

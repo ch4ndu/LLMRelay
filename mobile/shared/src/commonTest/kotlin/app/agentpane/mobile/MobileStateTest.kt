@@ -87,13 +87,58 @@ class MobileStateTest {
         assertTrue(Receipt(decision, Delivery.DELIVERED).confirmedFor(decision))
         assertTrue(Receipt(decision, Delivery.REFUSED).confirmedFor(decision))
         assertFalse(Receipt(decision, Delivery.DELIVERED).confirmedFor(key))
-        assertFalse(Receipt(key, Delivery.QUEUED).confirmedFor(key))
-        assertTrue(Receipt(key, Delivery.QUEUED, message.guidance).confirmedFor(key))
+        assertTrue(Receipt(key, Delivery.REFUSED).confirmedFor(key))
+        for (state in listOf(Delivery.QUEUED, Delivery.ACKNOWLEDGED)) {
+            assertFalse(Receipt(key, state).confirmedFor(key))
+            assertTrue(Receipt(key, state, message.guidance).confirmedFor(key))
+        }
         assertEquals("Recorded · delivery pending", Delivery.RECORDED.label())
         assertEquals("Written", Delivery.WRITTEN.label())
         assertEquals("Submitted", Delivery.SUBMITTED.label())
         assertEquals("Acknowledged", Delivery.ACKNOWLEDGED.label())
         assertEquals("Delivery uncertain · Connection lost", Delivery.UNCERTAIN.label(Reason.DISCONNECTED))
+    }
+
+    @Test
+    fun onlyMatchingDecisionReceiptsReleaseTaskActions() {
+        val decision = Unresolved(host, grant.grant, key.copy(kind = Kind.DECIDE))
+        val phone = PhoneState(Pairing(endpoint, host, grant), listOf(decision))
+        val platform = object : MobilePlatform() {}
+        platform.setForeground(true)
+        val state = MobileState(platform)
+        state.restore(phone)
+        state.show(Screen.TOOLS, selection.task)
+        state.acceptRead(state.beginRead(), snapshot.copy(received = TestTimeSource().markNow()))
+        assertTrue(state.online)
+        assertTrue(state.canCheck(decision))
+        assertFalse(state.canAct)
+
+        val pending = Receipt(decision.key, Delivery.RECORDED)
+        for ((receipt, label) in listOf(
+            pending to "Recorded · delivery pending",
+            pending.copy(reasonName = "REPLACED") to "Status unknown · Request replaced",
+            pending.copy(reasonName = "UNKNOWN") to "Status unknown · Check the Mac",
+            pending.copy(reasonName = "DISCONNECTED") to "Status unknown · Connection lost",
+            pending.copy(guidance = message.guidance) to "Status unknown",
+        )) {
+            val reconciled = phone.reconciled(decision, receipt)
+            assertEquals(label, receipt.statusLabel(confirmed = reconciled != null))
+            assertNull(reconciled)
+        }
+
+        val delivered = Receipt(decision.key, Delivery.DELIVERED)
+        val other = decision.key.copy(operation = "1212ed34-a710-4d51-8114-643ebc5806a3")
+        assertNull(phone.reconciled(decision, delivered.copy(key = other)))
+        assertNull(phone.reconciled(decision, delivered.copy(reasonName = "REPLACED")))
+        assertNull(phone.reconciled(decision, Receipt(decision.key, Delivery.ACKNOWLEDGED, message.guidance)))
+        for (receipt in listOf(delivered, Receipt(decision.key, Delivery.REFUSED))) {
+            assertNull(phone.reconciled(decision, receipt.copy(reasonName = "DISCONNECTED")))
+            assertNull(phone.reconciled(decision, receipt.copy(guidance = message.guidance)))
+        }
+
+        state.restore(checkNotNull(phone.reconciled(decision, delivered)))
+        assertFalse(state.canCheck(decision))
+        assertTrue(state.canAct)
     }
 
     @Test
@@ -112,6 +157,8 @@ class MobileStateTest {
         val afterRefusal = phone.reconciled(decision, refused)
         assertEquals("Refused · Request replaced", refused.statusLabel(afterRefusal != null))
         assertEquals(listOf(guidance), checkNotNull(afterRefusal).unresolved)
+        assertEquals(afterRefusal, phone.reconciled(decision, refused.copy(reasonName = null)))
+        assertNull(phone.reconciled(decision, refused.copy(guidance = message.guidance)))
 
         val superseded = phone.reconciled(guidance, uncertain)
         assertEquals("Delivery uncertain · Request replaced", uncertain.statusLabel(superseded != null))

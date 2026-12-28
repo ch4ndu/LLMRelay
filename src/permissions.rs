@@ -157,16 +157,23 @@ pub fn expire_prior_boot(store: &Store, service_boot_id: &str) -> Result<usize> 
 }
 
 pub fn validate_request_boot(store: &Store, request_id: &str, service_boot_id: &str) -> Result<()> {
-    let connection = store.lock()?;
-    let current: bool = connection.query_row(
-        "SELECT EXISTS(SELECT 1 FROM permission_requests WHERE id=?1 AND service_boot_id=?2)",
-        params![request_id, service_boot_id],
-        |row| row.get(0),
-    )?;
-    if !current {
+    if !request_matches_boot(store, request_id, service_boot_id)? {
         bail!("permission request belongs to a prior service boot or is unknown")
     }
     Ok(())
+}
+
+pub(crate) fn request_matches_boot(
+    store: &Store,
+    request_id: &str,
+    service_boot_id: &str,
+) -> Result<bool> {
+    let connection = store.lock()?;
+    Ok(connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM permission_requests WHERE id=?1 AND service_boot_id=?2)",
+        params![request_id, service_boot_id],
+        |row| row.get(0),
+    )?)
 }
 
 pub fn expire_deadlines(store: &Store) -> Result<usize> {

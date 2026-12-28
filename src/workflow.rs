@@ -2375,12 +2375,9 @@ fn contended_receipt(
     let mut db = store.admission_connection()?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let receipt = Store::operation_receipt_in(&tx, operation_id, actor, kind, &hash)
-        .map_err(|error| mobile::receipt_error(mobile, error))?;
+        .map_err(|error| mobile::receipt_error(mobile.is_some(), error))?;
     tx.rollback()?;
-    match receipt {
-        Some(value) => Ok(serde_json::from_value(value)?),
-        None => Err(error),
-    }
+    mobile::receipt_result(mobile.is_some(), Ok(receipt))?.ok_or(error)
 }
 
 fn rework_parent_receipt(
@@ -2529,11 +2526,11 @@ fn execute_human_once(
     {
         bail!("Shorten the input or select fewer entries; task knowledge operations are limited to 32 KiB")
     }
-    if let Some(recorded) = store
-        .operation_receipt(operation_id, actor, kind, &request_hash)
-        .map_err(|error| mobile::receipt_error(mobile, error))?
-    {
-        return Ok(serde_json::from_value(recorded)?);
+    if let Some(recorded) = mobile::receipt_result(
+        mobile.is_some(),
+        store.operation_receipt(operation_id, actor, kind, &request_hash),
+    )? {
+        return Ok(recorded);
     }
     if matches!(
         command,
@@ -2619,11 +2616,11 @@ fn execute_human_once(
     } = command
     {
         let connection = store.lock()?;
-        if let Some(result) =
-            Store::operation_receipt_in(&connection, operation_id, actor, kind, &request_hash)
-                .map_err(|error| mobile::receipt_error(mobile, error))?
-        {
-            return Ok(serde_json::from_value(result)?);
+        if let Some(result) = mobile::receipt_result(
+            mobile.is_some(),
+            Store::operation_receipt_in(&connection, operation_id, actor, kind, &request_hash),
+        )? {
+            return Ok(result);
         }
         validate_recovery_identity(
             &connection,
@@ -2820,11 +2817,11 @@ fn execute_human_once(
     if let Some(verified) = session_quiescence.as_ref() {
         revalidate_admission_proofs(&transaction, &verified["verification"])?;
     }
-    if let Some(result) =
-        Store::operation_receipt_in(&transaction, operation_id, actor, kind, &request_hash)
-            .map_err(|error| mobile::receipt_error(mobile, error))?
-    {
-        return Ok(serde_json::from_value(result)?);
+    if let Some(result) = mobile::receipt_result(
+        mobile.is_some(),
+        Store::operation_receipt_in(&transaction, operation_id, actor, kind, &request_hash),
+    )? {
+        return Ok(result);
     }
     // Start has a deferred transaction. Acquire the grant after its Git reads
     // and retain it from the first write through the receipt commit.

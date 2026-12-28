@@ -1112,6 +1112,24 @@ extension J {
     }
 }
 
+enum PermissionDecisionReceipt {
+    case approvedOnce, approvedRule, denied
+
+    init?(command: J, result: J) {
+        let detail = result["detail"]
+        guard result["entity_kind"] == "permission_request",
+              result["entity_id"].matchesIdentifier(command["request_id"]),
+              result["version"].follows(command["expected_revision"]),
+              detail["human_only"].flag, let ruleID = detail.fields["matching_rule_id"] else { return nil }
+        switch (command["decision"].text, result["state"].text) {
+        case ("approve_once", "approved_once") where ruleID.isNull: self = .approvedOnce
+        case ("always_approve", "approved_rule") where ruleID.boundedIdentifier: self = .approvedRule
+        case ("deny", "denied") where ruleID.isNull: self = .denied
+        default: return nil
+        }
+    }
+}
+
 private extension DesktopRequest {
     func matchesAcceptedFiles(_ value: J) -> Bool {
         guard let body, body.fields.count == 6,
@@ -1333,7 +1351,8 @@ private extension DesktopRequest {
         let result = path == "/api/knowledge/command" ? response : response["result"]
         guard !result["outcome_unknown"].flag, result["error"].isNull else { throw DesktopError.uncertain }
         if startAction != nil || ideaCommand != nil || endsTask || redirectsDependency || chatCommand || approvesWorkspace ||
-            setsCapacity || cleansWorkspace || resumesReviewCommit || branchChoice != nil {
+            setsCapacity || cleansWorkspace || resumesReviewCommit || branchChoice != nil ||
+            (path == "/api/command" && kind == "decide_permission") {
             guard response.fields["outcome_unknown"] == nil || response["outcome_unknown"] == false,
                   result.fields["outcome_unknown"] == nil || result["outcome_unknown"] == false,
                   response.fields["operation_id"] == nil || response["operation_id"].matchesIdentifier(.string(operationID))
@@ -1596,15 +1615,8 @@ private extension DesktopRequest {
             return type == "instance_settings" && entity == "local" && advanced && command["enabled"].isBool
                 && state == (command["enabled"].flag ? "auto_resume_enabled" : "auto_resume_disabled")
         case "decide_permission":
-            guard type == "permission_request", entity == command["request_id"], version.follows(command["expected_revision"]),
-                  detail["human_only"].flag, (command["decision"] == "always_approve") == detail["matching_rule_id"].present
-            else { return false }
-            switch command["decision"].text {
-            case "always_approve": return state == "approved_rule"
-            case "approve_once": return state == "approved_once"
-            case "deny": return state == "denied"
-            default: return false
-            }
+            return result["operation_id"].matchesIdentifier(command["operation_id"])
+                && PermissionDecisionReceipt(command: command, result: result) != nil
         case "revoke_permission_rule":
             return type == "permission_rule" && entity == command["rule_id"] && version.follows(command["expected_revision"])
                 && state == "revoked" && detail["future_decisions_only"].flag

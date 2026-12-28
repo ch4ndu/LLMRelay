@@ -1,10 +1,19 @@
 use super::Application;
 use crate::mobile::access::Scope;
 use crate::mobile::actions;
-use crate::mobile::transport::{Action, Change, Failure, Peer};
+use crate::mobile::transport::{Action, Change, Failure, Peer, Tool};
+use crate::store::Store;
 use crate::supervisor::ProcessSnapshot;
 use anyhow::{ensure, Result};
 use serde_json::Value;
+
+fn check_permission_boot(store: &Store, target: &Tool, boot: &str) -> Result<()> {
+    ensure!(target.request_boot == boot, Failure::Replaced);
+    let current = crate::permissions::request_matches_boot(store, &target.request, boot)
+        .map_err(|_| Failure::Unknown)?;
+    ensure!(current, Failure::Replaced);
+    Ok(())
+}
 
 impl Application {
     pub(crate) fn require_delivery_available(&self, task: &str) -> Result<()> {
@@ -55,16 +64,7 @@ impl Application {
             ensure!(!self.is_draining(), Failure::Blocked);
         }
         if let Change::Decide { target, .. } = &action.change {
-            ensure!(
-                target.request_boot == self.service_boot_id(),
-                Failure::Replaced
-            );
-            crate::permissions::validate_request_boot(
-                &self.store,
-                &target.request,
-                self.service_boot_id(),
-            )
-            .map_err(|_| Failure::Replaced)?;
+            check_permission_boot(&self.store, target, self.service_boot_id())?;
         }
         let result = crate::workflow::mobile::execute(self, scope, action, observe)?;
         if result.entity_kind == "permission_request" {
@@ -147,4 +147,30 @@ impl crate::mobile::companion::Call<'_> {
             .map_err(|_| Failure::Unknown)?
             .ok_or_else(|| Failure::Unknown.into())
     }
+}
+
+#[cfg(test)]
+#[test]
+fn permission_boot_read_failure_is_not_replacement() -> Result<()> {
+    let store = Store::open(std::path::Path::new(":memory:"))?;
+    let target = Tool {
+        attempt: "attempt".into(),
+        generation: 1,
+        session: "session".into(),
+        request: "request".into(),
+        request_boot: "boot".into(),
+        revision: 1,
+    };
+    let failure = |boot| {
+        check_permission_boot(&store, &target, boot)
+            .unwrap_err()
+            .downcast::<Failure>()
+    };
+    assert_eq!(failure("boot")?, Failure::Replaced);
+    store
+        .lock()?
+        .execute("CREATE TEMP TABLE permission_requests(id TEXT)", [])?;
+    assert_eq!(failure("next")?, Failure::Replaced);
+    assert_eq!(failure("boot")?, Failure::Unknown);
+    Ok(())
 }

@@ -1585,12 +1585,12 @@ fn permission_case(decision: &str, mac_first: bool) -> Result<()> {
         std::fs::remove_dir_all(root)?;
         return Ok(());
     }
-    assert!(app
-        .apply_mobile(&device, &decide(1, "old"), &snapshot)
-        .is_err());
-    assert!(app
-        .apply_mobile(&device, &decide(2, boot), &snapshot)
-        .is_err());
+    for stale in [decide(1, "old"), decide(2, boot)] {
+        assert_eq!(
+            failure(app.apply_mobile(&device, &stale, &snapshot).unwrap_err()),
+            Failure::Replaced
+        );
+    }
     app.store.lock()?.execute(
         "INSERT INTO recovery_records(id,state,detail_json,created_at,updated_at)
         VALUES('database-restore-hold','attention_required','{}','2026-01-01','2026-01-01')",
@@ -1604,19 +1604,38 @@ fn permission_case(decision: &str, mac_first: bool) -> Result<()> {
         "DELETE FROM recovery_records WHERE id='database-restore-hold'",
         [],
     )?;
+    let recorded = json!({"key":reviewed.key,"state":"RECORDED"});
+    assert_eq!(app.apply_mobile(&device, &reviewed, &snapshot)?, recorded);
+    assert_eq!(actions::status(&app, &device, &reviewed.key)?, recorded);
+    assert_eq!(app.apply_mobile(&device, &reviewed, &snapshot)?, recorded);
     assert_eq!(
-        app.apply_mobile(&device, &reviewed, &snapshot)?["state"],
-        "RECORDED"
+        failure(actions::status(&app, &scope(), &reviewed.key).unwrap_err()),
+        Failure::Unknown
     );
+    let mut opposite = json!(reviewed);
+    opposite["change"]["decision"] = json!(if decision == "DENY" {
+        "ALLOW_ONCE"
+    } else {
+        "DENY"
+    });
+    let opposite = serde_json::from_value(opposite)?;
     assert_eq!(
-        app.apply_mobile(&device, &reviewed, &snapshot)?["state"],
-        "RECORDED"
+        failure(app.apply_mobile(&device, &opposite, &snapshot).unwrap_err()),
+        Failure::Conflict
     );
-    let stored: String = app.store.lock()?.query_row(
-        "SELECT state FROM permission_requests WHERE id='request'",
+    let (stored, revision): (String, i64) = app.store.lock()?.query_row(
+        "SELECT state,revision FROM permission_requests WHERE id='request'",
         [],
-        |r| r.get(0),
+        |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
+    assert_eq!(revision, 2);
+    let applied: i64 = app.store.lock()?.query_row(
+        "SELECT count(*) FROM audit_events WHERE event_code='human.command.applied'
+         AND entity_kind='permission_request' AND entity_id='request'",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_eq!(applied, 1);
     assert_eq!(
         stored,
         if decision == "DENY" {
@@ -1628,9 +1647,13 @@ fn permission_case(decision: &str, mac_first: bool) -> Result<()> {
     let (mac, rules) = crate::permissions::state_rows(&*app.store.lock()?)?;
     assert!(mac.iter().any(|row| row.id == "private" && row.actionable));
     assert!(rules.is_empty());
-    assert!(app
-        .apply_mobile(&device, &decide(1, boot), &snapshot)
-        .is_err());
+    assert_eq!(
+        failure(
+            app.apply_mobile(&device, &decide(1, boot), &snapshot)
+                .unwrap_err()
+        ),
+        Failure::Replaced
+    );
     assert_eq!(
         app.store
             .lock()?
@@ -1648,22 +1671,72 @@ fn permission_case(decision: &str, mac_first: bool) -> Result<()> {
             actions::status(&app, &device, &reviewed.key)?,
             json!({"key": reviewed.key, "state": "UNKNOWN"})
         );
-        app.store.lock()?.execute(
-            "UPDATE permission_requests SET delivery_state='reserved',reserved_behavior='deny'
-            WHERE id='request' AND state='denied'",
-            [],
-        )?;
-        crate::permissions::mark_response_delivered(&app.store, "connection")?;
         assert_eq!(
-            actions::status(&app, &device, &reviewed.key)?["state"],
-            "DELIVERED"
+            crate::permissions::reserve_connection_denial(&app.store, "connection", "expired")?,
+            1
         );
+        assert_eq!(actions::status(&app, &device, &reviewed.key)?, recorded);
+        assert_eq!(
+            crate::permissions::mark_response_delivered(&app.store, "connection")?,
+            1
+        );
+        let delivered = json!({"key":reviewed.key,"state":"DELIVERED"});
+        assert_eq!(actions::status(&app, &device, &reviewed.key)?, delivered);
+        assert_eq!(app.apply_mobile(&device, &reviewed, &snapshot)?, delivered);
+
+        let operation = reviewed.key.operation.to_string();
+        let original: String = app.store.lock()?.query_row(
+            "SELECT result_json FROM operation_receipts WHERE operation_id=?1",
+            [&operation],
+            |row| row.get(0),
+        )?;
+        for invalid in [
+            json!({"state":"unexpected"}),
+            json!({"state":"approved_once"}),
+            json!({"operation_id":"other"}),
+            json!({"entity_kind":"task"}),
+            json!({"entity_id":"private"}),
+            json!({"version":1}),
+            json!({"version":99}),
+            json!({"detail":{"human_only":false}}),
+            json!({"detail":{"matching_rule_id":"unexpected"}}),
+            json!([]),
+        ] {
+            app.store.lock()?.execute(
+                "UPDATE operation_receipts SET result_json=json_patch(?1,?2) WHERE operation_id=?3",
+                params![original, invalid.to_string(), operation],
+            )?;
+            assert_eq!(
+                failure(actions::status(&app, &device, &reviewed.key).unwrap_err()),
+                Failure::Unknown,
+                "{invalid}"
+            );
+        }
+        app.store.lock()?.execute(
+            "UPDATE operation_receipts SET result_json=?1 WHERE operation_id=?2",
+            params![original, operation],
+        )?;
     } else {
         crate::permissions::expire_connection(&app.store, "connection", "disconnected")?;
         assert_eq!(
             actions::status(&app, &device, &reviewed.key)?["state"],
             "UNKNOWN"
         );
+        // Restored snapshots expire the approval but retain the response sent before restore.
+        for (behavior, expected) in [
+            ("allow", json!({"key":reviewed.key,"state":"DELIVERED"})),
+            (
+                "deny",
+                json!({"key":reviewed.key,"state":"REFUSED","reason":"REPLACED"}),
+            ),
+        ] {
+            app.store.lock()?.execute(
+                "UPDATE permission_requests SET state='expired',revision=revision+1,
+                 delivery_state='delivered',reserved_behavior=?1 WHERE id='request'",
+                [behavior],
+            )?;
+            assert_eq!(actions::status(&app, &device, &reviewed.key)?, expected);
+        }
     }
     *device.active.write().unwrap() = false;
     assert_eq!(

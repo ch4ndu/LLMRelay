@@ -501,29 +501,61 @@ pub(crate) fn messages(
 
 fn permission_delivery(
     db: &Connection,
+    scope: &Scope,
     key: &Operation,
     recorded: &OperationResult,
 ) -> Result<(&'static str, Option<&'static str>)> {
-    let (state, delivery, behavior): (String, String, Option<String>) = db
-        .query_row(
-            "SELECT state,delivery_state,reserved_behavior FROM permission_requests
-         WHERE id=?1 AND project_id=?2 AND task_id=?3",
-            params![recorded.entity_id, key.project, key.task],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )
-        .optional()?
-        .context(Failure::Unknown)?;
-    let expected = if recorded.state == "approved_once" {
-        "allow"
-    } else {
-        "deny"
+    ensure!(
+        recorded.operation_id == key.operation.to_string()
+            && recorded.entity_kind == "permission_request"
+            && id(&recorded.entity_id)
+            && recorded.detail["human_only"] == true
+            && recorded.detail.get("matching_rule_id") == Some(&Value::Null),
+        Failure::Unknown
+    );
+    let (decision, expected) = match recorded.state.as_str() {
+        "approved_once" => ("approve_once", "allow"),
+        "denied" => ("deny", "deny"),
+        _ => return Err(Failure::Unknown.into()),
     };
+    // The applied event binds the operation to one request even within the same task.
+    let (state, delivery, behavior, revision): (String, String, Option<String>, i64) = db
+        .query_row(
+            "SELECT pr.state,pr.delivery_state,pr.reserved_behavior,pr.revision
+             FROM permission_requests pr
+             JOIN audit_events e ON e.entity_kind='permission_request' AND e.entity_id=pr.id
+             WHERE pr.id=?1 AND pr.project_id=?2 AND pr.task_id=?3 AND pr.decision_kind=?4
+               AND pr.decision_actor='authenticated_human' AND pr.matching_rule_id IS NULL
+               AND e.new_version=?5 AND e.operation_id=?6
+               AND e.event_code='human.command.applied' AND e.actor_kind='human' AND e.actor_id=?7",
+            params![
+                recorded.entity_id,
+                key.project,
+                key.task,
+                decision,
+                recorded.version,
+                recorded.operation_id,
+                format!("mobile:{}", scope.grant),
+            ],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .context(Failure::Unknown)?;
+    ensure!(
+        recorded
+            .version
+            .is_some_and(|v| (2..=revision).contains(&v)),
+        Failure::Unknown
+    );
+    // Restore can expire an approval without undoing an earlier response.
     Ok(match (delivery.as_str(), behavior.as_deref()) {
         ("delivered", Some(actual)) if expected == actual => ("DELIVERED", None),
         ("reserved" | "delivered", Some("deny")) if expected == "allow" => {
             ("REFUSED", Some("REPLACED"))
         }
-        ("reserved" | "not_reserved", _) if state == recorded.state => ("RECORDED", None),
+        ("not_reserved", None) if state == recorded.state => ("RECORDED", None),
+        ("reserved", Some(actual)) if actual == expected && state == recorded.state => {
+            ("RECORDED", None)
+        }
         _ => ("UNKNOWN", None),
     })
 }
@@ -538,23 +570,13 @@ pub(crate) fn status(app: &Application, scope: &Scope, key: &Operation) -> Resul
         summary::task_exists(&db, &key.project, &key.task)?,
         Failure::Unknown
     );
-    let raw: String = db
-        .query_row(
-            "SELECT result_json FROM operation_receipts
-        WHERE operation_id=?1 AND actor_key=?2 AND operation_kind='human_command'",
-            params![
-                key.operation.to_string(),
-                actor(scope, &key.project, key.kind)?
-            ],
-            |r| r.get(0),
-        )
-        .optional()?
-        .context(Failure::Unknown)?;
-    let recorded: OperationResult = serde_json::from_str(&raw)?;
+    let recorded = recorded_operation(&db, scope, key);
     let mut receipt = json!({"key":key});
     let (state, reason) = if key.kind == Kind::Decide {
-        permission_delivery(&db, key, &recorded)?
+        let recorded = recorded.context(Failure::Unknown)?;
+        permission_delivery(&db, scope, key, &recorded)?
     } else {
+        let recorded = recorded?;
         let guidance = match key.kind {
             Kind::Guide | Kind::Reply => recorded.detail["guidance"]
                 .as_str()
@@ -585,4 +607,20 @@ pub(crate) fn status(app: &Application, scope: &Scope, key: &Operation) -> Resul
         receipt["reason"] = json!(reason);
     }
     Ok(receipt)
+}
+
+fn recorded_operation(db: &Connection, scope: &Scope, key: &Operation) -> Result<OperationResult> {
+    let raw: String = db
+        .query_row(
+            "SELECT result_json FROM operation_receipts
+             WHERE operation_id=?1 AND actor_key=?2 AND operation_kind='human_command'",
+            params![
+                key.operation.to_string(),
+                actor(scope, &key.project, key.kind)?
+            ],
+            |r| r.get(0),
+        )
+        .optional()?
+        .context(Failure::Unknown)?;
+    Ok(serde_json::from_str(&raw)?)
 }

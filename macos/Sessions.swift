@@ -3083,7 +3083,6 @@ struct PermissionCard: View {
                         "decision": .string(decision), "reason": ""]
         // The shared confirmation is journaled. Keep raw commands and provider input in the on-screen preview.
         let effect: String
-        let expected: String
         switch decision {
         case "always_approve":
             guard showingRule, scopes.contains(lifetime) else { return }
@@ -3092,22 +3091,17 @@ struct PermissionCard: View {
                 "Allow now and for future matches without asking again. The executable, flags and targets can change. This can use account quota.",
                 ruleEffect, ruleRevocation, permissionBoundary(request["family_preview"][lifetime])
             ].joined(separator: "\n")
-            expected = "approved_rule"
         case "approve_once":
             effect = "Allow the reviewed command once in this session. This can use account quota. No rule will be saved."
-            expected = "approved_once"
         case "deny":
             effect = "Refuse this command. The agent may need another way to continue. Saved rules stay unchanged."
-            expected = "denied"
         default: return
         }
         let detail = "\(subject)\nFolder · \(folder)\nAnswer by \(request["deadline_at"].localTime)\n\n\(effect)\n\n\(context)"
         scope.command(input, title, detail, entity: "permission_request", id: request.id,
-                      onSuccess: { _ in lifetime = ""; sample = ""; showingRule = false }) { result in
-            guard result["state"].text == expected, result["version"].isNext(after: request["revision"]),
-                  result["detail"]["human_only"].flag,
-                  (decision == "always_approve") == result["detail"].containsText("matching_rule_id") else { return nil }
-            let saved = decision == "always_approve" ? " " + ruleRevocation : ""
+                      onSuccess: { _ in lifetime = ""; sample = ""; showingRule = false }) { [input] result in
+            guard let receipt = PermissionDecisionReceipt(command: input, result: result) else { return nil }
+            let saved = receipt == .approvedRule ? " " + ruleRevocation : ""
             return "Decision recorded. Check delivery in Needs you. Execution is unconfirmed." + saved
         }
     }

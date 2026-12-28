@@ -52,6 +52,7 @@ internal fun Unresolved.belongsTo(pair: Pairing?) = pair != null && pair.host ==
 
 internal fun Receipt.confirmedFor(key: Operation): Boolean {
     if (this.key != key || reason == Reason.UNKNOWN) return false
+    if (key.kind == Kind.DECIDE && guidance != null) return false
     if (reason == Reason.REPLACED) {
         return when (key.kind) {
             Kind.DECIDE -> state == Delivery.REFUSED
@@ -59,8 +60,8 @@ internal fun Receipt.confirmedFor(key: Operation): Boolean {
         }
     }
     return when (state) {
-        Delivery.REFUSED -> true
-        Delivery.DELIVERED -> key.kind == Kind.DECIDE
+        Delivery.REFUSED -> key.kind != Kind.DECIDE || reason == null
+        Delivery.DELIVERED -> key.kind == Kind.DECIDE && reason == null
         Delivery.CANCELLED -> key.kind != Kind.DECIDE
         Delivery.QUEUED, Delivery.WRITTEN, Delivery.SUBMITTED, Delivery.ACKNOWLEDGED ->
             key.kind != Kind.DECIDE && key.kind != Kind.CANCEL && guidance != null
@@ -75,7 +76,7 @@ internal fun PhoneState.reconciled(item: Unresolved, receipt: Receipt): PhoneSta
 
 internal fun Receipt.statusLabel(confirmed: Boolean): String = when {
     confirmed || state == Delivery.UNCERTAIN -> state.label(reason)
-    key.kind == Kind.DECIDE && state == Delivery.RECORDED -> state.label(reason)
+    key.kind == Kind.DECIDE && state == Delivery.RECORDED && guidance == null && reason == null -> state.label()
     else -> Delivery.UNKNOWN.label(reason)
 }
 

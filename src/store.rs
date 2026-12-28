@@ -27,7 +27,10 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 pub(crate) mod direct_writer;
 mod manager_notice;
+mod receipt;
 pub mod task_reports;
+
+pub(crate) use receipt::ReceiptInputMismatch;
 
 pub(crate) const SWITCH_SETTLED_STATES_SQL: &str =
     "('dispatched','completed','cancelled','rejected','superseded')";
@@ -12552,44 +12555,6 @@ impl Store {
             ],
         )?;
         Ok(changed == 1)
-    }
-
-    pub fn operation_receipt(
-        &self,
-        operation_id: &str,
-        actor_key: &str,
-        operation_kind: &str,
-        request_hash: &str,
-    ) -> Result<Option<serde_json::Value>> {
-        let connection = self.lock()?;
-        Self::operation_receipt_in(
-            &connection,
-            operation_id,
-            actor_key,
-            operation_kind,
-            request_hash,
-        )
-    }
-
-    pub(crate) fn operation_receipt_in(
-        connection: &Connection,
-        operation_id: &str,
-        actor_key: &str,
-        operation_kind: &str,
-        request_hash: &str,
-    ) -> Result<Option<serde_json::Value>> {
-        let receipt = connection.query_row(
-            "SELECT request_hash, result_json FROM operation_receipts WHERE operation_id = ?1 AND actor_key = ?2 AND operation_kind = ?3",
-            params![operation_id, actor_key, operation_kind],
-            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
-        ).optional()?;
-        let Some((stored_hash, result)) = receipt else {
-            return Ok(None);
-        };
-        if stored_hash != request_hash {
-            bail!("operation ID was already used with different input")
-        }
-        Ok(Some(serde_json::from_str(&result)?))
     }
 
     pub(crate) fn browser_launch_receipt(
