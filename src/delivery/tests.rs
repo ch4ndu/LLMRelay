@@ -720,11 +720,15 @@ wait "$!"
             return Ok(());
         }
         fs::remove_file(task_root.join("unrelated.txt"))?;
-        let mut replacement = vec![0u8; 10 * 1024 * 1024];
-        for (i, chunk) in replacement.chunks_exact_mut(32).enumerate() {
-            chunk.copy_from_slice(&Sha256::digest(i.to_le_bytes()));
-        }
-        fs::write(task_root.join("existing.bin"), &replacement)?;
+        static REPLACEMENT: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+        let replacement: &[u8] = REPLACEMENT.get_or_init(|| {
+            let mut bytes = vec![0u8; 10 * 1024 * 1024];
+            for (i, chunk) in bytes.chunks_exact_mut(32).enumerate() {
+                chunk.copy_from_slice(&Sha256::digest(i.to_le_bytes()));
+            }
+            bytes
+        });
+        fs::write(task_root.join("existing.bin"), replacement)?;
         fs::create_dir(task_root.join("nested"))?;
         fs::write(task_root.join("nested/new.txt"), "new file\n")?;
         fs::set_permissions(

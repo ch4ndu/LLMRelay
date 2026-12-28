@@ -33,26 +33,31 @@ package receipt.
 Use `./scripts/verify.sh --quick` for a broader development check. It covers
 project import, team selection, queue order, task-scoped access, review and permissions, provider
 compatibility, session control, recovery, the project ledger and saved changes.
-Quick and full verification both run `python3 -B scripts/test_provider_compatibility.py`. Quick verification includes the local terminal tests and type-checks Swift on macOS. It skips
-release compilation, live service installation and the full Rust suite.
-It cannot issue a release receipt.
+Quick and full verification both run `python3 -B scripts/test_provider_compatibility.py`.
+Quick verification runs the local Rust terminal tests and type-checks Swift
+on macOS. It skips the macOS terminal screen replay, release compilation,
+live service installation and the full Rust suite. It cannot issue a release
+receipt.
 
 ### Mac background reads and alerts
 
-Run the offline checks separately. Each supplies its own entry point. The
-tests use a disposable local connection and simulated delivery.
+Run these offline checks from the repository root on macOS when changing
+background reads, installation checks or Slack alerts. They run separately
+from quick and full verification. The block compiles once, runs each Swift
+fixture in its own process and then runs the Rust companion test. It stops
+at the first failure. The fixtures use a disposable local connection and
+simulated delivery.
 
 ```sh
-mkdir -p .local
+mkdir -p .local &&
 /usr/bin/xcrun swiftc -swift-version 5 -parse-as-library -DAGENTPANE_SLACK_FIXTURE \
+    -j 4 \
     -target "$(uname -m)-apple-macosx12.0" macos/*.swift \
     scripts/check-macos-background.swift scripts/check-macos-installation.swift \
-    -o .local/check-macos-background
-/usr/bin/xcrun swiftc -swift-version 5 -parse-as-library -DAGENTPANE_SLACK_FIXTURE \
-    -target "$(uname -m)-apple-macosx12.0" macos/*.swift \
-    scripts/check-macos-slack.swift -o .local/check-macos-slack
-.local/check-macos-background
-.local/check-macos-slack tests/support/slack_waits.json
+    scripts/check-macos-slack.swift scripts/check-macos-fixtures.swift \
+    -o .local/check-macos-fixtures &&
+.local/check-macos-fixtures background &&
+.local/check-macos-fixtures slack tests/support/slack_waits.json &&
 cargo test --locked --lib -- desktop_workspace_admits_only_an_unattached_human
 ```
 
@@ -87,6 +92,18 @@ The cleanup cases check open files, discarded or merged results, and ended
 workspaces after a restore. Concurrent fixtures can cause a valid cleanup to
 be held. The release run keeps the same ownership checks and requires each
 case to pass.
+
+On macOS, run this test alone after changes to discard, automatic cleanup
+or recovery of merged history after a restore.
+
+```sh
+cargo test --locked --lib -- --exact --test-threads=1 \
+    delivery::tests::cleanup_discard_and_merged_history_survive_restore
+```
+
+Check that the named test reports `ok` and the summary shows `1 passed`,
+`0 failed` and `0 ignored`. A successful exit with zero tests means the
+case did not run.
 
 ### Release verification
 

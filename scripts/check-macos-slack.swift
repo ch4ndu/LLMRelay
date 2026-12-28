@@ -22,9 +22,8 @@ private actor MemoryStore: SlackSecretStore {
     func remove(_ instance: String) async throws { preconditionFailure() }
 }
 
-@main
 struct OfflineFixture {
-    @MainActor static func main() async throws {
+    @MainActor static func run(fixtureURL: URL) async throws {
         let refused = SingleCheckPresentation([
             "latest_run_status": "not_started", "latest_run_id": "refused",
             "latest_run_passed": .null, "authorization": "missing"
@@ -41,7 +40,7 @@ struct OfflineFixture {
             let uncertain = SingleCheckPresentation(["latest_run_status": .string(status)], passed: false)
             precondition(uncertain.allowTitle == nil && !uncertain.allowForRun)
         }
-        let data = try Data(contentsOf: URL(fileURLWithPath: CommandLine.arguments[1]))
+        let data = try Data(contentsOf: fixtureURL)
         let current = try WorkspaceSnapshot.decode(data, instanceKey: "instance", incarnation: "boot")
         var source = try JSONSerialization.jsonObject(with: data) as! [String: Any]
         let waits = source["notification_waits"] as! [[String: Any]]

@@ -6,9 +6,8 @@ private final class PendingRead {
     var reply: BackgroundControl.Reply?
 }
 
-@main
 struct BackgroundFixture {
-    static func main() async throws {
+    @MainActor static func run() async throws {
         alarm(30)
         try await Task.detached { try exercise() }.value
         try await verifyBackgroundInstallation()
