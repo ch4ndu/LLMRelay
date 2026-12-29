@@ -8965,10 +8965,11 @@ mod tests {
                             std::fs::remove_dir(&directory).unwrap();
                             symlink(tree.join("tools"), &directory).unwrap();
                         }
-                        "inaccessible" => {
-                            std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0))
-                                .unwrap()
-                        }
+                        "inaccessible" => std::fs::set_permissions(
+                            &directory,
+                            std::fs::Permissions::from_mode(0o000),
+                        )
+                        .unwrap(),
                         "ignore-rules" => {
                             std::fs::write(tree.join(".gitignore"), "*.txt\n").unwrap()
                         }
