@@ -111,8 +111,9 @@ agent settings and available checks. It can spend quota on multiple turns.
   authority and requests a pause on an active run. A queued task goes back to
   Drafts. Already executed commands, file changes and quota use remain.
   Changed settings can require a fresh review. The grant ends at result
-  review or cancellation. A sibling task or a new attempt needs its own
-  decision. Accepting work, publishing changes and merging require separate choices.
+  review, cancellation or creation of a linked replacement. Cancelling
+  that draft leaves the grant closed. A new task or attempt needs its
+  own decision. Accepting, publishing and merging require separate choices.
 
 ## What you are allowing
 
@@ -132,7 +133,11 @@ progress, save results and stop or resume work.
 | Accept a result | Records your decision. Edits in the original folder are already in place. |
 | Select unfinished edits | Shares exactly the versions you approve with the task. The input commit remains in the branch history. Review it again before sharing that history with a remote. |
 | Local review commits | AgentPane records each changed revision on the task branch. Approved checks and commit hooks can read selected setup files. |
-| Push and create PR | Publishes every listed local commit, including earlier versions, and opens a PR. Publishing an update requires its own approval. |
+| Verify combined files | Runs the reviewed checks in an isolated copy of the combined files on this Mac. |
+| Add missing rounds | Allows the listed extra reviews. A separate decision starts the work. |
+| Push and create PR | Publishes the listed commits, including earlier versions, and opens a PR on an unchanged target. Updates require their own approval. |
+| Push branch | Publishes the listed commits after a target change. Review the branch and choose **Finish creating PR** separately. |
+| Record local integration | Saves proof of the local squash. Confirmation from GitHub is still required for a PR merge. |
 | Approve and merge | Requests a merge for the reviewed PR, head and method. GitHub can require reviews or other checks. |
 | Delete task workspaces | Removes the reviewed files and worktree registrations. Local branches and any remote work stay in place. |
 | Discard accepted result | Ends delivery of this result and removes its reviewed copies. A dependent still needs a verified merge. |

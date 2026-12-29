@@ -31,6 +31,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub(crate) mod combined;
+
 const PROCESS_INSPECTION_TIMEOUT: Duration = Duration::from_secs(2);
 const PROCESS_INSPECTION_LIMIT: usize = 4 * 1024 * 1024;
 const INSPECTION_REAP_GRACE: Duration = Duration::from_millis(250);

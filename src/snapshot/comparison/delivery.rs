@@ -10,7 +10,7 @@ use std::{
 };
 
 mod files;
-pub(crate) use files::{lesson_file_matches, lesson_root_id, move_index};
+pub(crate) use files::{lesson_file_matches, lesson_root_id, move_exclusive, move_index};
 
 // None withholds delivery. Original-folder results need no Apply ID.
 pub(crate) fn lesson_delivery(

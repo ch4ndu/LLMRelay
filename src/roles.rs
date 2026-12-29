@@ -782,15 +782,16 @@ impl RoleService {
         }
         if let Some((review_kind, _)) = supplemental_review {
             let eligible: bool = transaction.query_row(
-                "SELECT EXISTS(SELECT 1 FROM review_requests r
+                "SELECT EXISTS(SELECT 1 FROM review_requests r JOIN attempts a ON a.id=r.attempt_id
                    WHERE r.attempt_id=?1 AND r.review_kind=?3
-                     AND r.candidate_hash=?2 AND r.delivery_state='finished' AND r.verdict='approved')
-                 AND EXISTS(SELECT 1 FROM review_budgets b WHERE b.attempt_id=?1
-                   AND b.review_kind=?3 AND b.spent<b.initial_allowance+b.extension_allowance)",
+                     AND (?3!='code' OR a.final_repair_round=0)
+                     AND r.candidate_hash=?2 AND r.delivery_state='finished' AND r.verdict='approved')",
                 params![attempt, candidate_hash, review_kind],
                 |row| row.get(0),
             )?;
-            if !eligible || !crate::workflow::progression::has_capacity(&transaction, &attempt, 1)?
+            if !eligible
+                || !crate::workflow::progression::has_capacity(&transaction, &attempt, 1)?
+                || !crate::review::review_available(&transaction, &attempt, review_kind)?
             {
                 bail!("supplemental {review_kind} review requires an approved exact-candidate review and explicit remaining budget")
             }
@@ -1114,6 +1115,22 @@ impl RoleService {
                 | Some("engine_plan_rejection_notice_blocked_hold")
         );
         let engine_generated = report_reminder || manager_notice;
+        let target_wait = || {
+            serde_json::json!({
+                "action":"guidance_queued","guidance_id":guidance_id,"session_id":session,
+                "attempt_id":attempt,"state":"queued","reason":"target_review_required",
+                "engine_generated":engine_generated
+            })
+        };
+        if !report_reminder {
+            use crate::delivery::target::gate::{self, Status, Step};
+            if !matches!(
+                gate::poll(&*self.store.lock()?, &attempt, Step::InitialWork),
+                Status::Ordinary | Status::FinishRound
+            ) {
+                return Ok(target_wait());
+            }
+        }
         if engine_generated
             && matches!(
                 attention.as_str(),
@@ -1213,6 +1230,9 @@ impl RoleService {
                     ));
                 }
                 Ok(crate::store::GuidanceReservation::Conflict) => false,
+                Err(error) if crate::delivery::target::gate::held(&error) => {
+                    return Ok(Some(target_wait()));
+                }
                 Err(error) => {
                     return match crate::store::ProviderFailureHeld::in_error(&error) {
                         Some(held) => Ok(Some(held_queued(held))),

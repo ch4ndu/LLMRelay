@@ -19,6 +19,31 @@ use std::time::{Duration, Instant};
 
 const HOLD: &str = "Cannot confirm workspace ownership. Keep the task copy and check recovery.";
 
+#[cfg(test)]
+mod linked_tests;
+
+fn links_installed(db: &Connection) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='target_links')",
+        [],
+        |r| r.get(0),
+    )?)
+}
+
+// A broken proof still protects the original and an unused replacement.
+pub(crate) fn replacement_protected(db: &Connection, task: &str) -> Result<bool> {
+    if !links_installed(db)? {
+        return Ok(false);
+    }
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM target_links WHERE
+           (source_task_id=?1 AND disposition!='retired')
+           OR (successor_task_id=?1 AND disposition!='consumed'))",
+        [task],
+        |r| r.get(0),
+    )?)
+}
+
 #[derive(Debug, Default)]
 pub struct Inventory {
     pub known_files: usize,
@@ -451,6 +476,10 @@ struct Plan {
 }
 
 impl Plan {
+    fn integrated(&self) -> bool {
+        matches!(self.disposition.as_str(), "merged" | "local")
+    }
+
     fn key(&self) -> Result<String> {
         let identities = self
             .copies
@@ -1178,6 +1207,7 @@ struct Publication {
     directory: Option<(u64, u64, i64, i64)>,
     receipts: String,
     binding: (String, bool),
+    local: Option<String>,
 }
 
 impl Publication {
@@ -1217,6 +1247,7 @@ impl Publication {
         let directory = Self::directory(paths)?;
         let receipts = Self::receipts(db, paths, task)?;
         let binding = delivery::reconcile::cleanup_binding(db, paths, task)?;
+        let local = delivery::dependencies::local_binding(db, task)?;
         ensure!(
             directory == Self::directory(paths)? && receipts == Self::receipts(db, paths, task)?,
             CHANGED
@@ -1225,6 +1256,7 @@ impl Publication {
             directory,
             receipts,
             binding,
+            local,
         })
     }
 
@@ -1232,10 +1264,11 @@ impl Publication {
         Application::require_mobile_settled(db, Some(task))?;
         ensure!(
             self.directory == Self::directory(paths)?
-                && self.receipts == Self::receipts(db, paths, task)?,
+                && self.receipts == Self::receipts(db, paths, task)?
+                && self.local == delivery::dependencies::local_binding(db, task)?,
             CHANGED
         );
-        if self.binding.1 {
+        if self.binding.1 && self.local.is_none() {
             let snapshot: String = db.query_row(
                 "SELECT a.accepted_snapshot_id FROM attempts a
                 JOIN task_branch_owners o ON o.attempt_id=a.id AND o.state='owned'
@@ -1243,7 +1276,10 @@ impl Publication {
                 [task],
                 |r| r.get(0),
             )?;
-            ensure!(delivery::dependencies::recorded(db, &snapshot)?, CHANGED);
+            ensure!(
+                delivery::dependencies::remote_recorded(db, &snapshot)?,
+                CHANGED
+            );
         }
         Ok(())
     }
@@ -1271,7 +1307,9 @@ fn scope(
     publication: &Publication,
 ) -> Result<Plan> {
     ensure!(
-        reservation::ordinary(db, task)? && !crate::workflow::start::restore_held(db)?,
+        !replacement_protected(db, task)?
+            && reservation::ordinary(db, task)?
+            && !crate::workflow::start::restore_held(db)?,
         HOLD
     );
     let ended: bool = db.query_row("SELECT t.lifecycle='cancelled' FROM tasks t
@@ -1304,11 +1342,14 @@ fn scope(
         AND NOT EXISTS(SELECT 1 FROM workspace_cleanup WHERE task_id=t.id AND remaining_count=0)",
         params![task,version], |r| r.get(0)).context(BUSY)?;
     publication.confirm(db, paths, task)?;
-    let (delivery, merged) = publication.binding.clone();
-    ensure!(!(ended && merged), HOLD);
+    let (delivery, integrated) = publication.binding.clone();
+    ensure!(!(ended && integrated), HOLD);
     let disposition = if ended {
         "ended"
-    } else if merged {
+    } else if publication.local.is_some() {
+        ensure!(integrated, HOLD);
+        "local"
+    } else if integrated {
         "merged"
     } else {
         "discarded"
@@ -1317,7 +1358,8 @@ fn scope(
         JOIN task_branch_owners o ON o.attempt_id=c.attempt_id AND o.task_id=c.task_id
         JOIN workspaces w ON w.id=o.workspace_id AND w.repository_identity=c.repository_identity
         WHERE c.task_id=?1 AND c.state=?2 AND (c.separate_workspace IS NULL OR c.separate_workspace=w.id)
-        ORDER BY o.rowid DESC LIMIT 1", params![task,if ended {"cancelled"} else if merged {"complete"} else {"running"}],
+        AND (?3=0 OR o.state='owned')
+        ORDER BY o.rowid DESC LIMIT 1", params![task,if ended {"cancelled"} else if integrated {"complete"} else {"running"},integrated],
         |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).context(BUSY)?;
     let actors = json_hash(&(
         claim,
@@ -1536,6 +1578,9 @@ fn inspect(
         repo,
         &publication,
     )?;
+    if plan.integrated() {
+        delivery::dependencies::verify_cleanup(&tx, &q.task_id, repo)?;
+    }
     if let Some((file, record)) = inspection {
         ensure!(record["disposition"] == plan.disposition, CHANGED);
         if !absent(file)? {
@@ -1688,15 +1733,18 @@ fn finish(db: &Connection, plan: &Plan, key: &str) -> Result<&'static str> {
     let (state, reason) = match plan.disposition.as_str() {
         "discarded" => ("result_discarded","The accepted result was explicitly discarded without integration. Dependents remain blocked."),
         "merged" => ("workspace_cleaned","Removed the task copies after verified integration. The branch and merge evidence remain."),
+        "local" => ("workspace_cleaned","Removed the task copies. The branch and verified local integration record remain."),
         "ended" => ("workspace_cleaned","Removed the ended task copies. The branch remains and dependents stay blocked."),
         _ => anyhow::bail!(HOLD),
     };
     status(db, &plan.task, state, reason, Some(key))?;
     let now = chrono::Utc::now().to_rfc3339();
-    db.execute(
-        "UPDATE claims SET state='complete',updated_at=?2 WHERE task_id=?1 AND state='running'",
-        params![plan.task, now],
-    )?;
+    if plan.disposition != "local" {
+        db.execute(
+            "UPDATE claims SET state='complete',updated_at=?2 WHERE task_id=?1 AND state='running'",
+            params![plan.task, now],
+        )?;
+    }
     if plan.disposition == "ended" {
         ensure!(
             db.execute(
@@ -1863,6 +1911,7 @@ fn stamp(path: &Path) -> Result<(u64, u64, u64, i64, i64)> {
 }
 
 fn require_retirement(db: &Connection, plan: &Plan, key: &str) -> Result<()> {
+    ensure!(!replacement_protected(db, &plan.task)?, CHANGED);
     ensure!(
         db.query_row(
             "SELECT EXISTS(SELECT 1 FROM workspace_cleanup c JOIN tasks t ON t.id=c.task_id
@@ -1875,7 +1924,13 @@ fn require_retirement(db: &Connection, plan: &Plan, key: &str) -> Result<()> {
     Ok(())
 }
 
-fn remove_reviewed(app: &Application, review: &Review, key: &str, job: &Job) -> Result<()> {
+fn remove_reviewed(
+    app: &Application,
+    repo: &super::RepositoryInfo,
+    review: &Review,
+    key: &str,
+    job: &Job,
+) -> Result<()> {
     job.phase("removing")?;
     #[cfg(test)]
     job.runtime.checkpoint("removing");
@@ -1903,13 +1958,16 @@ fn remove_reviewed(app: &Application, review: &Review, key: &str, job: &Job) -> 
         copy.verify_binding(&db, paths, &plan.task)?;
         ensure!(plan.check_branch(&db)? == review.storage, CHANGED);
         require_retirement(&db, plan, key)?;
+        if plan.integrated() {
+            delivery::dependencies::verify_cleanup(&db, &plan.task, repo)?;
+        }
         copy.remove(paths, key, progress, plan.completion_owner()?, &job.runtime)?;
     }
     job.runtime.running()?;
     verify_complete(&db, paths, plan, key)?;
     ensure!(
         delivery::reconcile::cleanup_history(&db, paths, &plan.task)?
-            == (plan.delivery.clone(), plan.disposition == "merged"),
+            == (plan.delivery.clone(), plan.integrated()),
         CHANGED
     );
     job.runtime.running()
@@ -2078,7 +2136,7 @@ fn run_cleanup(
     let removed = if review.positions.iter().all(|p| p.complete) {
         verify_complete(&*reader.lock()?, paths, &review.plan, &key)
     } else {
-        remove_reviewed(app, &review, &key, &job)
+        remove_reviewed(app, &repo, &review, &key, &job)
     };
     drop(write);
     if let Err(error) = removed {
@@ -2264,6 +2322,10 @@ pub(crate) fn require_live(db: &Connection, task: &str) -> Result<()> {
 }
 
 pub(crate) fn allow_version_change(db: &Connection, task: &str) -> Result<()> {
+    ensure!(
+        !replacement_protected(db, task)?,
+        "Review the linked replacement first."
+    );
     let retired: Option<bool> = db
         .query_row(
             "SELECT remaining_count=0 AND state IN ('workspace_cleaned','result_discarded')
@@ -2319,7 +2381,7 @@ pub(crate) fn require_merge_history(db: &Connection, task: &str, generation: &st
     let plan = saved(&paths, task)?.context(HOLD)?;
     ensure!(
         plan.key()? == key
-            && plan.disposition == "merged"
+            && plan.integrated()
             && plan
                 .copies
                 .last()
@@ -2352,10 +2414,11 @@ fn reconcile(db: &Connection, paths: &InstancePaths, task: &str) -> Result<()> {
         );
         return Ok(());
     };
+    ensure!(!replacement_protected(db, task)?, HOLD);
     let key = plan.key()?;
     let final_state = match plan.disposition.as_str() {
         "discarded" => "result_discarded",
-        "merged" | "ended" => "workspace_cleaned",
+        "merged" | "local" | "ended" => "workspace_cleaned",
         _ => anyhow::bail!(HOLD),
     };
     let mut retired_repository = None;
@@ -2370,7 +2433,7 @@ fn reconcile(db: &Connection, paths: &InstancePaths, task: &str) -> Result<()> {
                 "SELECT p.repository_identity FROM workspace_cleanup c
                  JOIN tasks t ON t.id=c.task_id JOIN projects p ON p.id=t.project_id
                  WHERE c.task_id=?1 AND c.remaining_count=0 AND t.version>?2
-                 AND t.lifecycle=CASE WHEN ?3='merged' THEN 'done' ELSE 'cancelled' END
+                 AND t.lifecycle=CASE WHEN ?3 IN ('merged','local') THEN 'done' ELSE 'cancelled' END
                  AND (?3!='ended' OR EXISTS(SELECT 1 FROM task_ends e
                     WHERE e.task_id=t.id AND e.phase='ended' AND e.version=t.version))",
                 params![task, plan.version, plan.disposition],
@@ -2397,9 +2460,11 @@ fn reconcile(db: &Connection, paths: &InstancePaths, task: &str) -> Result<()> {
     if complete && retired_repository.is_none() {
         // Do all journal and Git reads before the first receipt or task write.
         verify_complete(db, paths, &plan, &key)?;
-        let (delivery, merged) = delivery::reconcile::cleanup_history(db, paths, task)?;
+    }
+    if (complete && retired_repository.is_none()) || plan.integrated() {
+        let (delivery, integrated) = delivery::reconcile::cleanup_history(db, paths, task)?;
         ensure!(
-            plan.delivery == delivery && merged == (plan.disposition == "merged"),
+            plan.delivery == delivery && integrated == plan.integrated(),
             HOLD
         );
     }
@@ -2474,6 +2539,12 @@ fn reconcile(db: &Connection, paths: &InstancePaths, task: &str) -> Result<()> {
     Ok(())
 }
 
+fn database_failure(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<rusqlite::Error>()
+        .is_some_and(|cause| !matches!(cause, rusqlite::Error::QueryReturnedNoRows))
+}
+
 pub(crate) fn startup(store: &Store, paths: &InstancePaths) -> Result<()> {
     if store.restore_hold()?.is_some() {
         return Ok(());
@@ -2485,10 +2556,7 @@ pub(crate) fn startup(store: &Store, paths: &InstancePaths) -> Result<()> {
         let tx = db.transaction()?;
         if let Err(error) = reconcile(&tx, paths, &task) {
             tx.rollback()?;
-            if error
-                .downcast_ref::<rusqlite::Error>()
-                .is_some_and(|cause| !matches!(cause, rusqlite::Error::QueryReturnedNoRows))
-            {
+            if database_failure(&error) {
                 return Err(error);
             }
             let Some(plan) = saved(paths, &task)? else {
@@ -2517,6 +2585,88 @@ pub(crate) fn startup(store: &Store, paths: &InstancePaths) -> Result<()> {
             tx.commit()?;
         }
     }
+    drop(db);
+    check_linked_places(store)
+}
+
+pub(crate) struct LinkedPlace {
+    link: String,
+    attempt: String,
+    pub(crate) claim: Option<String>,
+}
+
+pub(crate) fn linked_places(db: &Connection) -> Result<Vec<LinkedPlace>> {
+    if !links_installed(db)? {
+        return Ok(Vec::new());
+    }
+    let places = db
+        .prepare(
+            "SELECT l.link_id,a.id,c.id FROM target_links l
+             LEFT JOIN target_proposals p ON p.proposal_id=l.proposal_id AND p.task_id=l.source_task_id
+             LEFT JOIN attempts a ON a.task_id=l.source_task_id AND a.id=p.attempt_id
+             LEFT JOIN claims c ON c.task_id=a.task_id AND c.attempt_id=a.id AND c.state='running'
+             WHERE l.disposition!='retired'",
+        )?
+        .query_map([], |r| {
+            Ok(LinkedPlace {
+                link: r.get(0)?,
+                attempt: r.get(1)?,
+                claim: r.get(2)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(places)
+}
+
+fn check_linked_places(store: &Store) -> Result<()> {
+    let db = store.lock()?;
+    let revision = crate::store::read_state_revision(&db)?;
+    let sources = linked_places(&db)?;
+    drop(db);
+    if sources.is_empty() {
+        return Ok(());
+    }
+    let reader = store.independent_reader()?;
+    let mut db = reader.lock()?;
+    let read = db.transaction()?;
+    ensure!(crate::store::read_state_revision(&read)? == revision, HOLD);
+    let mut invalid = Vec::new();
+    for source in sources {
+        if let Some(id) = &source.claim {
+            match parked(&read, id) {
+                Ok(_) => continue,
+                Err(error) if database_failure(&error) => return Err(error),
+                Err(_) => {}
+            }
+        }
+        invalid.push(source);
+    }
+    read.commit()?;
+    let mut writer = store.lock()?;
+    if invalid.is_empty() {
+        ensure!(
+            crate::store::read_state_revision(&writer)? == revision,
+            HOLD
+        );
+        return Ok(());
+    }
+    let tx = writer.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    ensure!(crate::store::read_state_revision(&tx)? == revision, HOLD);
+    for source in invalid {
+        tx.execute(
+            "INSERT INTO recovery_records(id,attempt_id,state,detail_json,created_at,updated_at)
+             SELECT ?1,?4,'attention_required',
+                json_object('kind','linked_source','link_id',?3,'automatic_signal',0),?2,?2
+             WHERE NOT EXISTS(SELECT 1 FROM recovery_records WHERE attempt_id=?4 AND state='attention_required')",
+            params![
+                uuid::Uuid::new_v4().to_string(),
+                chrono::Utc::now().to_rfc3339(),
+                source.link,
+                source.attempt
+            ],
+        )?;
+    }
+    tx.commit()?;
     Ok(())
 }
 
@@ -2535,6 +2685,7 @@ pub(crate) fn reference(db: &Connection, path: &str) -> Result<bool> {
     };
     let paths = paths_for(db)?;
     if let Some(plan) = saved(&paths, &task)? {
+        ensure!(!replacement_protected(db, &task)?, HOLD);
         let key = plan.key()?;
         ensure!(
             plan.copies
@@ -2543,6 +2694,10 @@ pub(crate) fn reference(db: &Connection, path: &str) -> Result<bool> {
             HOLD
         );
         verify_complete(db, &paths, &plan, &key)?;
+        if plan.integrated() {
+            let current = plan.copies.last().context(HOLD)?;
+            require_merge_history(db, &task, &current.generation)?;
+        }
         ensure!(
             db.query_row(
                 "SELECT EXISTS(SELECT 1 FROM workspace_cleanup WHERE task_id=?1
@@ -2559,7 +2714,34 @@ pub(crate) fn reference(db: &Connection, path: &str) -> Result<bool> {
     Ok(true)
 }
 
+fn linked_binding(db: &Connection, claim: &str) -> Result<Option<String>> {
+    if !links_installed(db)? {
+        return Ok(None);
+    }
+    // A link must already own its parked place. Restore may establish a new
+    // parking proof only for an ordinary, unlinked claim.
+    db.query_row(
+        "SELECT (SELECT json_object('place',pc.proof,'link',b.link_id,'proposal',b.proposal_id,
+                    'checkpoint',b.checkpoint_hash,'round',b.round_id,'request',b.request_id,
+                    'verdict',b.verdict,'cleared',b.cleared,'version',b.live_version,
+                    'child',b.successor_task_id,'state',b.disposition,'reservation',l.consumed_attempt_id)
+            FROM target_parking_sources b JOIN parked_claims pc
+              ON pc.task_id=b.task_id AND pc.attempt_id=b.attempt_id AND pc.id=c.id
+            JOIN target_operations op ON op.operation_id=b.link_id AND op.state='applied'
+            WHERE b.link_id=l.link_id AND b.task_id=c.task_id AND b.attempt_id=c.attempt_id
+              AND NOT EXISTS(SELECT 1 FROM occupied_claims WHERE task_id=b.task_id))
+         FROM claims c JOIN target_links l ON l.source_task_id=c.task_id
+         WHERE c.id=?1 AND l.disposition!='retired'",
+        [claim],
+        |r| r.get::<_, Option<String>>(0),
+    )
+    .optional()?
+    .map(|proof| proof.context(HOLD))
+    .transpose()
+}
+
 pub(crate) fn parked(db: &Connection, claim: &str) -> Result<String> {
+    let linked = linked_binding(db, claim)?;
     let (attempt, task, generation, proof, source): (String,String,String,String,String) = db.query_row(
         "SELECT a.id,t.id,o.generation,place.proof,
             json_object('task_id',t.id,'attempt_id',a.id,'base_revision',a.base_revision,
@@ -2569,17 +2751,19 @@ pub(crate) fn parked(db: &Connection, claim: &str) -> Result<String> {
          FROM claims c
          JOIN attempts a ON a.id=c.attempt_id AND a.task_id=c.task_id JOIN tasks t ON t.id=a.task_id
          JOIN task_branch_owners o ON o.attempt_id=a.id AND o.task_id=t.id AND o.state='owned'
-         JOIN sealed_local_candidates s ON s.attempt_id=a.id AND s.candidate_hash=a.candidate_hash
          JOIN parkable_claims place ON place.id=c.id AND place.generation=o.generation
            AND (c.parked_generation IS NULL OR c.parked_generation=place.proof)
-         WHERE c.id=?1 AND c.state='running' AND (t.lifecycle='awaiting_review' OR
+         JOIN sealed_local_candidates s ON s.attempt_id=a.id
+           AND s.snapshot_id=json_extract(place.proof,'$[3]') AND s.candidate_hash=json_extract(place.proof,'$[4]')
+         WHERE c.id=?1 AND c.state='running' AND (json_extract(?2,'$.place')=place.proof OR
+           (?2 IS NULL AND s.candidate_hash=a.candidate_hash AND (t.lifecycle='awaiting_review' OR
            (t.lifecycle='done' AND a.status='done' AND a.human_acceptance_at IS NOT NULL
              AND EXISTS(SELECT 1 FROM snapshots accepted WHERE accepted.id=a.accepted_snapshot_id
                AND accepted.attempt_id=a.id AND accepted.complete=1 AND accepted.workspace_id=o.workspace_id
-               AND accepted.manifest_hash=s.candidate_hash AND accepted.candidate_head=o.head)))
+               AND accepted.manifest_hash=s.candidate_hash AND accepted.candidate_head=o.head)))))
          AND NOT EXISTS(SELECT 1 FROM task_ends WHERE task_id=t.id)
          AND NOT EXISTS(SELECT 1 FROM cmux_task_workspaces WHERE task_id=t.id AND state IN ('opening','open','unknown'))",
-        [claim], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)))?;
+        params![claim, linked], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)))?;
     require_live(db, &task)?;
     for (reason, sql) in crate::operations::REWORK_PARENT_FENCES {
         ensure!(
@@ -2596,8 +2780,8 @@ pub(crate) fn parked(db: &Connection, claim: &str) -> Result<String> {
         false,
     )?;
     setup::exclusions(db, &attempt)?;
-    let actors = crate::workflow::end::cleanup_evidence(db, &task)?;
-    json_hash(&(
+    let actors = delivery::target::settlement::parking_evidence(db, &task, false)?;
+    let physical = json_hash(&(
         claim,
         attempt,
         task,
@@ -2607,7 +2791,12 @@ pub(crate) fn parked(db: &Connection, claim: &str) -> Result<String> {
         actors,
         proof,
         source,
-    ))
+    ))?;
+    if let Some(binding) = linked {
+        ensure!(linked_binding(db, claim)?.as_ref() == Some(&binding), HOLD);
+        return json_hash(&(physical, binding));
+    }
+    Ok(physical)
 }
 
 pub(crate) fn restore(db: &Connection, paths: &InstancePaths) -> Result<()> {

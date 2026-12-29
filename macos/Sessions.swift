@@ -906,6 +906,10 @@ struct WatchDeck: View {
             (current == nil || agent.id == current) && runs.contains { $0.sessionID == agent.id }
         }
         VStack(alignment: .leading, spacing: studio.rowGap) {
+            if !queue && !scope.taskID.isEmpty && scope.taskID == model.task.id &&
+                agents.contains(where: { !$0.isSetup && $0.currentTask && $0.ownerTaskID == scope.taskID }) {
+                TargetReviewEntry(model: model, task: model.task)
+            }
             grid(visible, expandedID: current)
             statusBar(count: runs.count)
         }
@@ -1208,6 +1212,10 @@ private struct WatchPane: View {
     var body: some View {
         VStack(spacing: 0) {
             header
+            if model.taskID.isEmpty && !agent.isSetup && agent.currentTask &&
+                !model.state.targetNotice(for: agent.task).isNull {
+                TargetReviewEntry(model: model, task: agent.task)
+            }
             if !terminal.notice.isEmpty {
                 Text(verbatim: terminal.notice).foregroundColor(studio.colors.warning)
                     .fixedSize(horizontal: false, vertical: true)
@@ -1470,7 +1478,10 @@ private struct SessionDetail: View {
     @ViewBuilder private var status: some View {
         let turn = session["native_turn"]
         let report = session["latest_invocation_report"]
-        Text(verbatim: "Startup · \(session["launch_state"].label)     Readiness · \(session["readiness"].label)     Recording · \(session["capture_state"].label)")
+        let recording = session["status"] == "exited" && session["capture_state"] == "capturing"
+            ? String(localized: "Interrupted. Output may be incomplete.")
+            : session["capture_state"].label
+        Text(verbatim: "Startup · \(session["launch_state"].label)     Readiness · \(session["readiness"].label)     Recording · \(recording)")
         if session["launch"].containsText("executable_version") {
             Text(verbatim: "CLI used for this session · " + session["launch"]["executable_version"].text)
         }

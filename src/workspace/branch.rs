@@ -301,6 +301,7 @@ fn verify_returned_copy(db: &Connection, parent: &str) -> Result<()> {
 
 pub(crate) fn before_materialization(db: &Connection, attempt: &str) -> Result<()> {
     crate::delivery::require_local_write(db, attempt)?;
+    crate::delivery::target::materialize::activation::reserved(db, attempt)?;
     let fresh = fresh_parent(db, attempt)?;
     let row: Option<(String, String, String)> = db
         .query_row(
@@ -752,6 +753,70 @@ pub(super) fn ref_storage(common: &Path, name: &str) -> Result<(Option<String>, 
     Ok((loose, key))
 }
 
+// Scheduler settlement cannot resolve a packed ref by starting Git under the writer.
+pub(crate) fn require_task_head(common: &Path, task: &str, head: &str) -> Result<()> {
+    const REVIEW: &str =
+        "The saved task branch moved or needs a fresh inspection. Review the replacement.";
+    let name = task_name(task);
+    ensure!(absent(&common.join("reftable"))?, REVIEW);
+    let (loose, stamp) = ref_storage(common, &name)?;
+    if let Some(id) = loose {
+        ensure!(id == head, REVIEW);
+        return Ok(());
+    }
+    let bytes =
+        crate::delivery::regular(&common.join("packed-refs"), 512 * 1024).context(REVIEW)?;
+    let raw = std::str::from_utf8(&bytes)?
+        .strip_suffix('\n')
+        .context(REVIEW)?;
+    let key = format!("refs/heads/{name}");
+    let descendant = format!("{key}/");
+    let oid = |id: &str| {
+        matches!(id.len(), 40 | 64)
+            && id.len() == head.len()
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+            && id.bytes().any(|b| b != b'0')
+    };
+    let mut found = false;
+    let mut peelable = false;
+    let mut sorted = false;
+    let mut previous = "";
+    for (index, line) in raw.split('\n').enumerate() {
+        if index == 0 && line.starts_with("# pack-refs with:") {
+            sorted = line.split_ascii_whitespace().any(|word| word == "sorted");
+            continue;
+        }
+        if let Some(id) = line.strip_prefix('^') {
+            ensure!(peelable && oid(id), REVIEW);
+            peelable = false;
+            continue;
+        }
+        let (id, reference) = line.split_once(' ').context(REVIEW)?;
+        let folded = folded_name(reference);
+        ensure!(
+            oid(id)
+                && reference.starts_with("refs/")
+                && !reference.bytes().any(|b| b <= b' ')
+                && (!sorted || reference > previous)
+                && !folded.starts_with(&descendant),
+            REVIEW
+        );
+        previous = reference;
+        peelable = folded != key;
+        if folded == key {
+            ensure!(!found && reference == key && id == head, REVIEW);
+            found = true;
+        }
+    }
+    ensure!(
+        found && ref_storage(common, &name)?.1 == stamp && absent(&common.join("reftable"))?,
+        REVIEW
+    );
+    Ok(())
+}
+
 pub(super) fn task_tip(root: &Path, common: &Path, name: &str) -> Result<(Option<String>, String)> {
     ensure!(
         name.strip_prefix(PREFIX)
@@ -943,45 +1008,48 @@ pub(crate) struct Owner {
     pub(crate) proof: String,
 }
 
-impl Owner {
-    fn load(db: &Connection, attempt: &str, fresh: bool) -> Result<Self> {
-        Self::load_for_head(db, attempt, fresh, None)
-    }
+struct StoredBranch {
+    task: String,
+    name: String,
+    head: String,
+    parent: Option<String>,
+    state: String,
+    token: String,
+    path: String,
+    identity: String,
+    base: String,
+    initial: String,
+}
 
-    fn load_for_head(
-        db: &Connection,
-        attempt: &str,
-        fresh: bool,
-        promoted: Option<&str>,
-    ) -> Result<Self> {
-        let (task,name,head,parent,state,token,path,identity,base,initial):
-            (String,String,String,Option<String>,String,String,String,String,String,String) =
-            db.query_row("SELECT o.task_id,o.branch,o.head,o.parent,o.state,o.generation,w.path,
+impl StoredBranch {
+    fn load(db: &Connection, attempt: &str) -> Result<Self> {
+        Ok(db.query_row(
+            "SELECT o.task_id,o.branch,o.head,o.parent,o.state,o.generation,w.path,
                 w.repository_identity,w.base_revision,w.worktree_head FROM task_branch_owners o
                 JOIN workspaces w ON w.id=o.workspace_id AND w.attempt_id=o.attempt_id
                 JOIN attempts a ON a.id=w.attempt_id AND a.task_id=o.task_id AND a.base_revision=w.base_revision
                 JOIN task_workspace_plans q ON q.task_id=o.task_id AND q.reserved_base=a.base_revision
                 WHERE o.attempt_id=?1 AND (o.parent IS NULL OR o.parent=a.parent_attempt_id)",
-                [attempt], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,
-                    r.get(5)?,r.get(6)?,r.get(7)?,r.get(8)?,r.get(9)?)))?;
-        #[cfg(test)]
-        if let Some(delay) = crate::checks::DURING_BRANCH.take() {
-            delay();
-        }
-        let repo = inspect_for_registration(Path::new(&path))?;
-        let (source, _) = reservation::project(db, &task)?;
-        ensure!(
-            repo.root == Path::new(&path)
-                && repo.identity == identity
-                && source.identity == identity
-                && repo.root != source.root
-                && repo.root.file_name().is_some_and(|s| s == attempt)
-                && name == task_name(&task)
-                && (repo.head == head || promoted == Some(repo.head.as_str()))
-                && (state != "reserved" || head == initial),
-            CHANGED
-        );
-        let gitdir = read_record(&repo.root.join(".git"))?;
+            [attempt],
+            |r| {
+                Ok(Self {
+                    task: r.get(0)?,
+                    name: r.get(1)?,
+                    head: r.get(2)?,
+                    parent: r.get(3)?,
+                    state: r.get(4)?,
+                    token: r.get(5)?,
+                    path: r.get(6)?,
+                    identity: r.get(7)?,
+                    base: r.get(8)?,
+                    initial: r.get(9)?,
+                })
+            },
+        )?)
+    }
+
+    fn admin(&self, common: &Path) -> Result<PathBuf> {
+        let gitdir = read_record(&Path::new(&self.path).join(".git"))?;
         let admin = PathBuf::from(
             gitdir
                 .trim_end_matches('\n')
@@ -990,12 +1058,16 @@ impl Owner {
         );
         ensure!(
             admin.canonicalize()? == admin
-                && admin.parent() == Some(repo.common_directory.join("worktrees").as_path())
+                && admin.parent() == Some(common.join("worktrees").as_path())
                 && fs::symlink_metadata(&admin)?.uid() == unsafe { libc::geteuid() },
             CHANGED
         );
+        Ok(admin)
+    }
+
+    fn proof(&self, db: &Connection, attempt: &str, source: &RepositoryInfo) -> Result<String> {
         let physical = crate::delivery::generation(db, attempt, false)?;
-        let lineage = if let Some(previous) = &parent {
+        let lineage = if let Some(previous) = &self.parent {
             Some(db.query_row("SELECT s.id,s.manifest_hash,o.generation FROM rework_intents r
                 JOIN snapshots s ON s.id=r.snapshot_id AND s.attempt_id=r.parent_attempt_id
                 JOIN task_branch_owners o ON o.attempt_id=s.attempt_id AND o.workspace_id=s.workspace_id
@@ -1008,7 +1080,7 @@ impl Owner {
                 WHERE p.id=?2 AND p.status='cancelled' AND d.action='fresh_plan' AND d.gate='planning'
                   AND p.base_revision=?3 AND o.head=?4 AND ?3=?4
                   AND NOT EXISTS(SELECT 1 FROM rework_intents WHERE new_attempt_id=?1)",
-                params![attempt,previous,base,initial],
+                params![attempt,previous,self.base,self.initial],
                 |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?)))?)
         } else {
             None
@@ -1017,28 +1089,62 @@ impl Owner {
             "SELECT q.review_json FROM task_workspace_plans q
             JOIN task_starting_branches b ON b.task_id=q.task_id AND b.branch=q.branch
             WHERE q.task_id=?1 AND q.reserved_base=?2",
-            params![task, base],
+            params![self.task, self.base],
             |r| r.get(0),
         )?;
-        let proof = crate::store::json_hash(&(
+        crate::store::json_hash(&(
             "task_branch_v6",
             physical,
-            &token,
+            &self.token,
             attempt,
-            &task,
-            &name,
-            &parent,
-            base,
-            initial,
+            &self.task,
+            &self.name,
+            &self.parent,
+            &self.base,
+            &self.initial,
             lineage,
             review,
-            checkout_identity(&source)?,
-        ))?;
+            checkout_identity(source)?,
+        ))
+    }
+}
+
+impl Owner {
+    fn load(db: &Connection, attempt: &str, fresh: bool) -> Result<Self> {
+        Self::load_for_head(db, attempt, fresh, None)
+    }
+
+    fn load_for_head(
+        db: &Connection,
+        attempt: &str,
+        fresh: bool,
+        promoted: Option<&str>,
+    ) -> Result<Self> {
+        let saved = StoredBranch::load(db, attempt)?;
+        #[cfg(test)]
+        if let Some(delay) = crate::checks::DURING_BRANCH.take() {
+            delay();
+        }
+        let repo = inspect_for_registration(Path::new(&saved.path))?;
+        let (source, _) = reservation::project(db, &saved.task)?;
+        ensure!(
+            repo.root == Path::new(&saved.path)
+                && repo.identity == saved.identity
+                && source.identity == saved.identity
+                && repo.root != source.root
+                && repo.root.file_name().is_some_and(|s| s == attempt)
+                && saved.name == task_name(&saved.task)
+                && (repo.head == saved.head || promoted == Some(repo.head.as_str()))
+                && (saved.state != "reserved" || saved.head == saved.initial),
+            CHANGED
+        );
+        let admin = saved.admin(&repo.common_directory)?;
+        let proof = saved.proof(db, attempt, &source)?;
         let marker = admin.join("agentpane-owner");
         if fresh {
-            ensure!(repo.branch.is_none() && state == "reserved", CHANGED);
+            ensure!(repo.branch.is_none() && saved.state == "reserved", CHANGED);
             ensure!(
-                owners(&repo.root, &repo.common_directory, &name)? <= 1,
+                owners(&repo.root, &repo.common_directory, &saved.name)? <= 1,
                 CHANGED
             );
             persist(&marker, &proof).context(
@@ -1047,9 +1153,9 @@ impl Owner {
         }
         ensure!(read_record(&marker)? == proof, CHANGED);
         let ref_storage = if repo.branch.is_some() {
-            let (oid, storage) = task_tip(&repo.root, &repo.common_directory, &name)?;
+            let (oid, storage) = task_tip(&repo.root, &repo.common_directory, &saved.name)?;
             ensure!(
-                repo.branch.as_ref() == Some(&name) && oid.as_ref() == Some(&repo.head),
+                repo.branch.as_ref() == Some(&saved.name) && oid.as_ref() == Some(&repo.head),
                 CHANGED
             );
             Some(storage)
@@ -1059,12 +1165,12 @@ impl Owner {
         Ok(Self {
             transfer_baseline: None,
             ref_storage,
-            generation: token,
-            task,
-            name,
-            head,
-            parent,
-            state,
+            generation: saved.token,
+            task: saved.task,
+            name: saved.name,
+            head: saved.head,
+            parent: saved.parent,
+            state: saved.state,
             repo,
             admin,
             proof,
@@ -1510,17 +1616,21 @@ pub(crate) fn attach_files(db: &Connection, attempt: &str) -> Result<Owner> {
     Ok(current)
 }
 
-fn check_attachment(db: &Connection, attempt: &str, owner: &Owner) -> Result<()> {
+pub(crate) fn check_attachment(db: &Connection, attempt: &str, owner: &Owner) -> Result<()> {
     ensure!(owner.ref_storage.is_some(), CHANGED);
     crate::delivery::generation(db, attempt, false)?;
     owner.check_ref()?;
+    check_records(&owner.admin, &owner.proof, &owner.head, &owner.reference())
+}
+
+fn check_records(admin: &Path, proof: &str, head: &str, reference: &str) -> Result<()> {
     ensure!(
-        read_record(&owner.admin.join("agentpane-owner"))? == owner.proof
-            && read_record(&owner.admin.join("HEAD"))? == format!("ref: {}\n", owner.reference())
-            && absent(&owner.admin.join("HEAD.lock"))?
-            && absent(&owner.admin.join("agentpane-transfer"))?
-            && read_record(&owner.admin.join("agentpane-attached"))?
-                == attachment(&owner.proof, &owner.head, &owner.admin, &owner.reference())?,
+        read_record(&admin.join("agentpane-owner"))? == proof
+            && read_record(&admin.join("HEAD"))? == format!("ref: {reference}\n")
+            && absent(&admin.join("HEAD.lock"))?
+            && absent(&admin.join("agentpane-transfer"))?
+            && read_record(&admin.join("agentpane-attached"))?
+                == attachment(proof, head, admin, reference)?,
         CHANGED
     );
     Ok(())
@@ -1634,6 +1744,51 @@ pub(crate) fn check_lineage(db: &Connection, attempt: &str) -> Result<Option<Str
 
 pub(crate) fn verify_active(db: &Connection, attempt: &str) -> Result<()> {
     inspect_active(db, attempt).map(drop)
+}
+
+// Desktop polls can detect a stale binding locally. Only a live Git inspection
+// can prove commit identity and exclusive ownership and produce an Owner.
+pub(crate) fn observe_active(db: &Connection, attempt: &str) -> Result<()> {
+    if !active(db, attempt)? {
+        return Ok(());
+    }
+    let saved = StoredBranch::load(db, attempt)?;
+    let path = Path::new(&saved.path);
+    let common = Path::new(saved.identity.strip_prefix("git:").context(CHANGED)?);
+    ensure!(
+        saved.state == "owned"
+            && saved.name == task_name(&saved.task)
+            && path.file_name().is_some_and(|name| name == attempt)
+            && path.canonicalize()? == path
+            && common.canonicalize()? == common,
+        CHANGED
+    );
+    let source = db.query_row(
+        "SELECT p.repository_path,p.base_revision FROM projects p JOIN tasks t ON t.project_id=p.id
+         WHERE t.id=?1 AND p.repository_identity=?2",
+        params![saved.task, saved.identity],
+        |row| {
+            Ok(RepositoryInfo {
+                root: PathBuf::from(row.get::<_, String>(0)?),
+                common_directory: common.to_owned(),
+                identity: saved.identity.clone(),
+                head: row.get(1)?,
+                branch: None,
+                dirty: false,
+            })
+        },
+    )?;
+    ensure!(
+        source.root != path && source.root.canonicalize()? == source.root,
+        CHANGED
+    );
+    super::cleanup::require_live(db, &saved.task)?;
+    let admin = saved.admin(common)?;
+    let proof = saved.proof(db, attempt, &source)?;
+    require_task_head(common, &saved.task, &saved.head)?;
+    let reference = format!("refs/heads/{}", saved.name);
+    check_records(&admin, &proof, &saved.head, &reference)?;
+    crate::delivery::round::check_marker(db, attempt, &admin)
 }
 
 fn active(db: &Connection, attempt: &str) -> Result<bool> {

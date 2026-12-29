@@ -863,7 +863,11 @@ struct DecisionsView: View {
                 taskList
             } else if !context.targetMatches || context.task["project_id"] != context.project["id"] {
                 Text("This decision changed. Refresh and choose it again.").padding()
+                if context.task["project_id"] == context.project["id"] {
+                    TargetReviewEntry(model: model, task: context.task)
+                }
             } else if context.target["kind"] == "recovery_record" {
+                TargetReviewEntry(model: model, task: context.task)
                 recoveryLink(context)
             } else {
                 ZStack {
@@ -943,7 +947,15 @@ struct DecisionsView: View {
                     if let end = model.state.taskEnd(for: task), end.hasIntent {
                         StudioBadge(end.phase.label)
                     } else {
-                        StudioBadge(task["active_attempt"]["progression"].acceptanceLabel ?? status)
+                        let attempt = task["active_attempt"]
+                        let notice = model.state.targetNotice(for: task)
+                        if attempt["phase"] == "awaiting_plan_approval" && task.automaticTaskStep == nil {
+                            StudioBadge(task.targetPlanLabel(notice), .pending)
+                        } else if attempt["phase"] == "planning" && task["workflow"]["family"] != "single_agent" && task["lifecycle"] == "in_progress" {
+                            StudioBadge(task.targetPlanLabel(notice, waiting: true))
+                        } else {
+                            StudioBadge(attempt["progression"].acceptanceLabel ?? status)
+                        }
                     }
                     Text(verbatim: task.id).font(.caption.monospaced()).foregroundColor(studio.muted)
                 }
@@ -1061,6 +1073,7 @@ private struct TaskDecisions: View {
                     }.fixedSize()
                     Button("History") { context.model.navigate(.history) }.desktopAction(.navigation)
                 }.padding(.horizontal, 16)
+                TargetReviewEntry(model: context.model, task: task).padding(.horizontal, 16)
                 ScrollView {
                     VStack(alignment: .leading, spacing: studio.gap) {
                         AcceptedChanges(context: context).id("Accepted changes")
@@ -1175,7 +1188,8 @@ private struct TaskDecisions: View {
         else if context.reviewingResult { status = "Ready for your review" }
         else if task["task_access"]["state"] == "blocked" { status = "Full access needs attention" }
         else if let step = task.automaticTaskStep { status = step }
-        else if context.phase == "awaiting_plan_approval" { status = "Review the plan" }
+        else if !context.single && context.phase == "planning" { status = task.targetPlanLabel(context.state.targetNotice(for: task), waiting: true) }
+        else if context.phase == "awaiting_plan_approval" { status = task.targetPlanLabel(context.state.targetNotice(for: task)) }
         else if context.phase == "awaiting_implementation_authorization" { status = "Review permission to change files" }
         else { status = attempt["phase"].filled ? attempt["phase"].words.capitalized : task["lifecycle"].words.capitalized }
         return VStack(alignment: .leading, spacing: 7) {
@@ -1837,7 +1851,8 @@ struct InboxReviewBar: View {
         if context.task["task_access"]["state"] == "blocked" { return "Revoke access in Overview and review the task." }
         if let step = context.task.automaticTaskStep { return step + " under this task’s full access." }
         switch context.phase {
-        case "awaiting_plan_approval": return "Review the plan. File changes need separate permission."
+        case "planning" where !context.single: return context.task.targetPlanLabel(context.state.targetNotice(for: context.task), waiting: true)
+        case "awaiting_plan_approval": return context.task.targetPlanLabel(context.state.targetNotice(for: context.task)) + ". File changes need separate permission."
         case "awaiting_implementation_authorization": return "Decide whether agents can edit the assigned files."
         case "checks", "awaiting_checks":
             let complete = context.single ? context.singleChecksComplete && !context.run["selected_check_ids"].items.isEmpty
@@ -2372,6 +2387,7 @@ private struct PlanConsent: View {
     private var approvePlan: some View {
         let next = context.decision["next_action"]
         let approval = context.currentReview("plan")
+        let label = task.targetPlanLabel(context.state.targetNotice(for: task))
         let hasChecks = context.matching("trip_task_verification").contains { $0["required"].flag }
         let reviewed = context.planMatches && ["in_progress", "validation"].contains(task["lifecycle"].text) &&
             ["running", "held", "needs_input"].contains(attempt["status"].text) &&
@@ -2418,8 +2434,8 @@ private struct PlanConsent: View {
                             }
                         }
                     }.desktopAction(.secondary).disabled(!feedbackHidden && issue != nil)
-                    Button("Approve plan") {
-                        context.submit("Approve plan", ["kind": "approve_plan", "task_id": task["id"], "attempt_id": attempt["id"],
+                    Button(label) {
+                        context.submit(label, ["kind": "approve_plan", "task_id": task["id"], "attempt_id": attempt["id"],
                             "expected_version": context.version, "plan_hash": attempt["plan_hash"]],
                             "Approve this reviewed plan. Agents still need permission to edit files.")
                     }.desktopAction(.primary).disabled(!ready || !feedback.isEmpty)
@@ -3943,7 +3959,7 @@ extension J {
 
     var acceptanceLabel: String? {
         let outcome = self["acceptance_outcome"]
-        return outcome == "accepted" ? "Accepted" : outcome.exceptionOutcomeLabel
+        return outcome == "accepted" ? "Accepted locally" : outcome.exceptionOutcomeLabel
     }
 
     fileprivate var exceptionOutcomeLabel: String? {

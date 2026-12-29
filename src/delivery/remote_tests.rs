@@ -165,9 +165,52 @@ fn publication_merge_policy_requires_complete_current_evidence() -> Result<()> {
     Ok(())
 }
 
+fn fixture_merge(bare: &Path, base: &str, head: &str, squash: bool) -> Result<String> {
+    let run = |root: &Path, args: &[&str]| -> Result<String> {
+        let bytes = super::git::output(
+            workspace::workspace_git_command(root)?
+                .env("GIT_ASKPASS", "")
+                .args(["-c", "commit.gpgsign=false"])
+                .args(args),
+            bare,
+            &[],
+            64 * 1024,
+        )?;
+        Ok(String::from_utf8(bytes)?.trim().to_owned())
+    };
+    let tree = if squash {
+        let worktree = bare.with_file_name(format!("squash-{}", Uuid::new_v4()));
+        let path = worktree
+            .to_str()
+            .context("Invalid fixture worktree path.")?;
+        run(bare, &["worktree", "add", "--detach", "-q", path, base])?;
+        let merged = run(
+            &worktree,
+            &["merge", "--squash", "--no-commit", "--no-edit", head],
+        )
+        .and_then(|_| run(&worktree, &["write-tree"]));
+        run(bare, &["worktree", "remove", "--force", path])?;
+        merged?
+    } else {
+        format!("{head}^{{tree}}")
+    };
+    let subject = "Merge reviewed changes";
+    valid_message(subject)?;
+    let mut args = vec!["commit-tree", &tree, "-p", base];
+    if !squash {
+        args.extend(["-p", head]);
+    }
+    args.extend(["-m", subject]);
+    let result = run(bare, &args)?;
+    assert_eq!(run(bare, &["log", "-1", "--format=%B", &result])?, subject);
+    run(bare, &["update-ref", "refs/heads/main", &result, base])?;
+    Ok(result)
+}
+
 pub(super) fn fixture_api(bare: &Path, endpoint: &str, input: Option<&Value>) -> Result<Value> {
     let branch = workspace::branch::task_name("task");
     let saved = bare.join("fixture-pr.json");
+    let squash = bare.join("allow-squash").try_exists()?;
     let repo = json!({"id":7,"full_name":"Owner/Project"});
     let search = format!(
         "repos/Owner/Project/pulls?state=all&head=Owner%3A{}&per_page=2",
@@ -177,7 +220,8 @@ pub(super) fn fixture_api(bare: &Path, endpoint: &str, input: Option<&Value>) ->
         ("user", None) => Ok(json!({"login":"owner","id":9})),
         ("repos/Owner/Project", None) => Ok(
             json!({"id":7,"node_id":"repo7","full_name":"Owner/Project","visibility":"private",
-            "permissions":{"push":true},"archived":false,"disabled":false,"allow_merge_commit":true}),
+            "permissions":{"push":true},"archived":false,"disabled":false,
+            "allow_merge_commit":true,"allow_squash_merge":squash}),
         ),
         ("graphql", Some(query)) if query["query"] == merge::CONSTRAINED => {
             let base = git(bare, &["rev-parse", "refs/heads/main"]);
@@ -224,7 +268,7 @@ pub(super) fn fixture_api(bare: &Path, endpoint: &str, input: Option<&Value>) ->
             node.as_object_mut().unwrap().extend(json!({"id":"pr11","fullDatabaseId":PR_ID.to_string(),"number":3,"state":"OPEN",
                 "headRefName":branch,"headRefOid":head,"baseRefName":"main",
                 "repository":{"id":"repo7","nameWithOwner":"Owner/Project","visibility":"PRIVATE",
-                    "mergeCommitAllowed":true,"squashMergeAllowed":false,"rebaseMergeAllowed":false},
+                    "mergeCommitAllowed":true,"squashMergeAllowed":squash,"rebaseMergeAllowed":false},
                 "headRepository":{"id":"repo7"}}).as_object().unwrap().clone());
             node["baseRef"]["name"] = json!("main");
             node["baseRef"]["prefix"] = json!("refs/heads/");
@@ -234,32 +278,18 @@ pub(super) fn fixture_api(bare: &Path, endpoint: &str, input: Option<&Value>) ->
                 assert_eq!(query["variables"], json!({"id":"pr11"}));
                 return Ok(json!({"data":{"node":node,"viewer":{"login":"owner","databaseId":9}}}));
             }
+            let method = if squash { "SQUASH" } else { "MERGE" };
             assert_eq!(
                 query["variables"],
-                json!({"input":{"pullRequestId":"pr11","expectedHeadOid":head,"mergeMethod":"MERGE"}})
+                json!({"input":{"pullRequestId":"pr11","expectedHeadOid":head,"mergeMethod":method}})
             );
-            let subject = "Merge reviewed changes";
-            valid_message(subject)?;
-            let result = git(
-                bare,
-                &[
-                    "commit-tree",
-                    &format!("{head}^{{tree}}"),
-                    "-p",
-                    &base,
-                    "-p",
-                    &head,
-                    "-m",
-                    subject,
-                ],
-            );
-            assert_eq!(git(bare, &["log", "-1", "--format=%B", &result]), subject);
-            git(bare, &["update-ref", "refs/heads/main", &result, &base]);
+            let result = fixture_merge(bare, &base, &head, squash)?;
             pr["head"]["sha"] = json!(head);
             pr["state"] = json!("closed");
             pr["merged_at"] = json!("2026-12-24T00:00:00Z");
             pr["merge_commit_sha"] = json!(result);
             fs::write(saved, serde_json::to_vec(&pr)?)?;
+            ensure!(!bare.join("lose-merge-reply").exists(), "Lost merge reply.");
             node["state"] = json!("MERGED");
             node["mergeCommit"] = json!({"oid":result});
             Ok(json!({"data":{"mergePullRequest":{"pullRequest":node}}}))
@@ -481,6 +511,7 @@ fn publication_requires_remote_base_exact_leases_and_independent_pr_confirmation
         pr_node: None,
         method: None,
         integration: None,
+        combined: None,
         branch: branch.clone(),
         target_branch: "main".into(),
         base: base.clone(),
@@ -508,6 +539,12 @@ fn publication_requires_remote_base_exact_leases_and_independent_pr_confirmation
         Store::open(&paths.database)?,
         std::env::current_exe()?,
     )?;
+    let legacy = serde_json::to_string(&record)?;
+    assert!(!legacy.contains("\"combined\""));
+    assert_eq!(
+        serde_json::to_string(&serde_json::from_str::<Record>(&legacy)?)?,
+        legacy
+    );
     let mut create = Command {
         allow_input: None,
         kind: "pull_request".into(),
@@ -773,7 +810,33 @@ fn publication_requires_remote_base_exact_leases_and_independent_pr_confirmation
         assert_eq!(client.refs("main", &branch)?.1.as_ref(), Some(&first));
     }
     record.state = "rework".into();
+    let mut prior = record.clone();
+    prior.action = "rework".into();
+    let destination = |remote: &github::Remote| {
+        pull::require_destination(
+            std::slice::from_ref(&prior),
+            "task",
+            remote,
+            &branch,
+            "main",
+        )
+    };
+    destination(&pushed)?;
+    let mut foreign = pushed.clone();
+    foreign.head = Some(second.clone());
+    assert!(destination(&foreign).is_err());
+    foreign.head = None;
+    assert!(destination(&foreign).is_err());
+    foreign = pushed.clone();
+    foreign.pr.as_mut().unwrap().body.push_str(" changed");
+    assert!(destination(&foreign).is_err());
+    foreign = pushed.clone();
+    foreign.pr.as_mut().unwrap().id += 1;
+    assert!(destination(&foreign).is_err());
+    foreign.pr = None;
+    assert!(destination(&foreign).is_err());
     pushed.pr.as_mut().unwrap().node = "foreign".into();
+    assert!(destination(&pushed).is_err());
     assert_eq!(pull::decision(Some(&record), &pushed, &second).2, None);
     pushed.pr.as_mut().unwrap().node = "pr11".into();
     assert_eq!(
@@ -781,6 +844,7 @@ fn publication_requires_remote_base_exact_leases_and_independent_pr_confirmation
         Some("update")
     );
     pushed.pr.as_mut().unwrap().open = false;
+    assert!(destination(&pushed).is_err());
     assert_eq!(pull::decision(Some(&record), &pushed, &second).2, None);
     pushed.pr.as_mut().unwrap().open = true;
     record.prior = Some(record.id.clone());
@@ -917,5 +981,76 @@ fn publication_requires_remote_base_exact_leases_and_independent_pr_confirmation
         Some((&base, "rebase"))
     )
     .is_ok());
+
+    // Both sides changed "file". The combined blob is neither original blob.
+    let parent = rewrite(&second, &base)?;
+    let combined = commit("second with first")?;
+    let result = rewrite(&combined, &parent)?;
+    let tree = git(&source, &["rev-parse", &format!("{result}^{{tree}}")]);
+    client.import(&repo, &base, &result)?;
+    pushed.target = result.clone();
+    pushed.pr.as_mut().unwrap().merged = Some(result);
+    let mut pending = recovered;
+    pending.prior = Some(pending.id.clone());
+    pending.id = Uuid::new_v4().to_string();
+    pending.sequence += 1;
+    pending.progress.clear();
+    pending.action = "merge".into();
+    pending.method = Some("squash".into());
+    pending.head = first.clone();
+    pending.published = Some(first.clone());
+    pending.target_head = parent.clone();
+    pending.registration = "a".repeat(64);
+    let approval = Uuid::new_v4().to_string();
+    pending.combined = Some(serde_json::from_value(json!({
+        "proposal":Uuid::new_v4().to_string(), "revision":approval, "approval":approval,
+        "comparison":"b".repeat(64),
+        "point":{
+            "source":{
+                "task_id":"task","attempt_id":"a","task_version":1,"workspace_id":"workspace",
+                "workspace_generation":"a".repeat(64),"branch":branch,"branch_generation":pending.generation,
+                "base":base,"head":first,"round_id":"round","snapshot_id":"candidate",
+                "candidate_hash":pending.target.candidate_hash,"accepted_snapshot_id":"s",
+                "review":null,"cleared":false,"prior_hold":null
+            },
+            "target":{"registration":pending.registration,"branch":"main","local":parent,
+                "remote":{"repository":pending.repository,"target":{"commit":parent},"head":"absent"}},
+            "method":"squash","git_hash":"c".repeat(64),"selected_input_hash":null,
+            "configuration_hash":"d".repeat(64),"checks":[],"combined_tree":tree
+        }
+    }))?);
+    pending.persist(&paths, "merging", "Awaiting GitHub confirmation.")?;
+    reconcile::startup(&app.store, &paths)?;
+    let saved = reconcile::history(&app.store, &paths)?.pop().unwrap();
+    let approval = saved.combined.as_ref().unwrap();
+    let approved_tree = approval.point.combined_tree.as_deref();
+    let mut changed = saved.clone();
+    changed.target_head.clone_from(&base);
+    assert!(!approval.matches(&changed));
+    changed.target_head.clone_from(&saved.target_head);
+    changed.method = Some("rebase".into());
+    assert!(!approval.matches(&changed));
+    let prove = |target: &str, method: &str, expected: Option<&str>| {
+        merge::prove_result(
+            &client,
+            &base,
+            &rounds[..1],
+            &pushed,
+            Some((target, method)),
+            expected,
+        )
+    };
+    let proof = prove(
+        &saved.target_head,
+        saved.method.as_deref().unwrap(),
+        approved_tree,
+    )?;
+    assert_eq!(proof.tree, tree);
+    assert_eq!(proof.effects.len(), 1);
+    assert_eq!(proof.effects[0].path, "file");
+    assert!(prove(&base, "squash", approved_tree).is_err());
+    assert!(prove(&parent, "merge", approved_tree).is_err());
+    assert!(prove(&parent, "squash", Some(&base)).is_err());
+    assert!(prove(&parent, "squash", None).is_err());
     Ok(())
 }

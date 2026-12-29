@@ -1,4 +1,5 @@
 use crate::checks::{CheckChanged, CheckFilesUnavailable, CheckObservation};
+use crate::delivery::target::gate::{self, Step as TargetStep};
 use crate::domain::{
     CurrentInputKind, CurrentInputUnavailableReason, DecisionActionBinding, DecisionControlPolicy,
     DecisionDisposition, DecisionEvidenceState, DecisionExplanation, DecisionNextAction,
@@ -16,7 +17,12 @@ use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 
 mod failure_containment;
+mod final_review;
 mod stale_access;
+mod target_admission;
+
+#[cfg(test)]
+pub(crate) use final_review::advance as advance_to_final_review;
 
 use stale_access::pause_one_stale_task;
 
@@ -160,6 +166,15 @@ fn tick_steps(app: &Application) -> Result<serde_json::Value> {
         } = evaluated;
         match flow {
             AttemptDecisionFlow::Skip => {
+                if matches!(advance, AttemptAdvance::TargetHold) {
+                    if let Some(value) = target_admission::settle(app, &attempt)? {
+                        return Ok(value);
+                    }
+                    if visible_wait.is_none() {
+                        visible_wait = Some((legacy, explanation));
+                    }
+                    continue;
+                }
                 if explanation.reason_code == "workflow.manager_control_active"
                     && visible_wait.is_none()
                 {
@@ -183,7 +198,7 @@ fn tick_steps(app: &Application) -> Result<serde_json::Value> {
             )
         };
         let advanced = match advance {
-            AttemptAdvance::None => Ok(legacy),
+            AttemptAdvance::None | AttemptAdvance::TargetHold => Ok(legacy),
             AttemptAdvance::DispatchExplorer {
                 decision_id,
                 prompt,
@@ -222,6 +237,19 @@ fn tick_steps(app: &Application) -> Result<serde_json::Value> {
         };
         let value = match advanced {
             Ok(value) => value,
+            Err(error) if gate::held(&error) => {
+                let held = target_admission::hold(
+                    &attempt,
+                    gate::poll(&*app.store.lock()?, &attempt.id, TargetStep::FreshWork),
+                );
+                if let Some(value) = target_admission::settle(app, &attempt)? {
+                    return Ok(value);
+                }
+                if visible_wait.is_none() {
+                    visible_wait = Some((held.legacy, held.explanation));
+                }
+                continue;
+            }
             Err(error) if error.is::<ChecksHeld>() || error.is::<CheckChanged>() => continue,
             Err(error) if ProviderFailureHeld::in_error(&error).is_some() => {
                 let refreshed = refreshed_attempt_decision(app, &attempt.id)?;
@@ -674,6 +702,7 @@ enum AttemptDecisionFlow {
 }
 
 enum AttemptAdvance {
+    TargetHold,
     None,
     DispatchExplorer { decision_id: String, prompt: String },
     QuiesceExplorer { session_id: String },
@@ -696,6 +725,7 @@ impl AttemptAdvance {
     fn label(&self) -> &'static str {
         match self {
             Self::None => "none",
+            Self::TargetHold => "target_hold",
             Self::DispatchExplorer { .. } => "dispatch_explorer",
             Self::QuiesceExplorer { .. } => "quiesce_explorer",
             Self::ConsumeBlockedResult => "consume_blocked_result",
@@ -716,6 +746,7 @@ impl AttemptAdvance {
     fn effect(&self) -> StepEffect {
         match self {
             Self::None
+            | Self::TargetHold
             | Self::ConsumeBlockedResult
             | Self::SupersedeUnapprovedPlan { .. }
             | Self::TaskApproval(_) => StepEffect::None,
@@ -899,15 +930,41 @@ pub(crate) fn attempts_waiting_on_manager_turn(
     Ok(waiting)
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum DecisionRead {
+    Full,
+    DesktopPoll,
+}
+
+impl DecisionRead {
+    fn access_blocked(self, db: &Connection, attempt: &str) -> Result<bool> {
+        match self {
+            Self::Full => Ok(!task_access::can_advance_in(db, attempt)?),
+            Self::DesktopPoll => task_access::poll_blocked_in(db, attempt),
+        }
+    }
+
+    fn readiness(self, db: &Connection, attempt: &str) -> Result<()> {
+        match self {
+            Self::Full => crate::trip::require_attempt_ready(db, attempt, None),
+            Self::DesktopPoll => {
+                crate::trip::require_attempt_ready_state(db, attempt, None)?;
+                crate::trip::verify_policy_files(db, attempt)
+            }
+        }
+    }
+}
+
 pub(crate) fn read_only_decisions(
     connection: &Connection,
     bundles: &crate::provider_compatibility::BundleSet,
+    read: DecisionRead,
 ) -> Result<Vec<DecisionExplanation>> {
     let mut decisions = attempts_from_connection(connection, true)?
         .into_iter()
-        .map(|attempt| Ok(evaluate_attempt(connection, &attempt)?.explanation))
+        .map(|attempt| Ok(evaluate_attempt_for(connection, &attempt, read)?.explanation))
         .collect::<Result<Vec<_>>>()?;
-    decisions.extend(single_agent_decisions(connection, bundles)?);
+    decisions.extend(single_agent_decisions(connection, bundles, read)?);
     decisions.extend(crate::recovery::read_only_restart_decisions(
         connection, bundles,
     )?);
@@ -920,6 +977,7 @@ pub(crate) fn read_only_decisions(
 fn single_agent_decisions(
     connection: &Connection,
     bundles: &crate::provider_compatibility::BundleSet,
+    read: DecisionRead,
 ) -> Result<Vec<DecisionExplanation>> {
     let attempts = {
         let mut statement = connection.prepare(
@@ -963,7 +1021,7 @@ fn single_agent_decisions(
             &attempt.task_id,
             Some(&attempt.id),
         )?;
-        let mut decision = single_agent_decision(connection, bundles, &attempt, &controls)?;
+        let mut decision = single_agent_decision(connection, bundles, &attempt, &controls, read)?;
         decision.explanation.control_policy.allowed_controls = controls;
         decisions.push(decision.explanation);
     }
@@ -975,6 +1033,7 @@ fn single_agent_decision(
     bundles: &crate::provider_compatibility::BundleSet,
     attempt: &Attempt,
     controls: &[String],
+    read: DecisionRead,
 ) -> Result<AttemptDecision> {
     let legacy =
         serde_json::json!({"action":"waiting","attempt_id":attempt.id,"workflow":"single_agent"});
@@ -1111,8 +1170,13 @@ fn single_agent_decision(
         }
     }
     let ready = |code: &str| ready_attempt_decision(attempt, Vec::new(), code);
-    let step = single_agent_step(connection, bundles, &attempt.id)?;
+    let step = single_agent_step_for(connection, bundles, &attempt.id, read)?;
     if matches!(step, SingleAgentStep::Dispatch | SingleAgentStep::Resume) {
+        if let Some(status) = target_admission::single_hold(connection, &attempt.id, &step) {
+            let mut held = target_admission::hold(attempt, status);
+            held.explanation.control_policy.allowed_controls = controls.to_vec();
+            return Ok(held);
+        }
         let provider: Option<String> = connection
             .query_row(
                 "SELECT r.provider FROM workflow_run_profiles rp
@@ -1177,7 +1241,16 @@ fn single_agent_decision(
 }
 
 fn evaluate_attempt(connection: &Connection, attempt: &Attempt) -> Result<AttemptDecision> {
-    let mut decision = evaluate_attempt_owner(connection, attempt)?;
+    evaluate_attempt_for(connection, attempt, DecisionRead::Full)
+}
+
+fn evaluate_attempt_for(
+    connection: &Connection,
+    attempt: &Attempt,
+    read: DecisionRead,
+) -> Result<AttemptDecision> {
+    let mut decision = evaluate_attempt_owner(connection, attempt, read)?;
+    target_admission::observe(connection, attempt, &mut decision)?;
     let controls =
         crate::workflow::ordinary_control_policy(connection, &attempt.task_id, Some(&attempt.id))?;
     for control in controls {
@@ -1197,7 +1270,11 @@ fn evaluate_attempt(connection: &Connection, attempt: &Attempt) -> Result<Attemp
     Ok(decision)
 }
 
-fn evaluate_attempt_owner(connection: &Connection, attempt: &Attempt) -> Result<AttemptDecision> {
+fn evaluate_attempt_owner(
+    connection: &Connection,
+    attempt: &Attempt,
+    read: DecisionRead,
+) -> Result<AttemptDecision> {
     let mut prerequisites = Vec::new();
     if crate::store::failure_stop_fence(connection, &attempt.id)?.is_some() {
         return Ok(blocked_attempt_decision(
@@ -1474,7 +1551,20 @@ fn evaluate_attempt_owner(connection: &Connection, attempt: &Attempt) -> Result<
             serde_json::json!({"action":"waiting","for":"local_commit","attempt_id":attempt.id}),
         ));
     }
-    if !task_access::can_advance_in(connection, &attempt.id)? {
+    // An invalid live grant must remain a hold, even when the next step
+    // would otherwise present a manual approval.
+    let read = if matches!(read, DecisionRead::DesktopPoll)
+        && matches!(
+            attempt.phase.as_str(),
+            "awaiting_plan_approval" | "awaiting_implementation_authorization"
+        )
+        && task_access::has_grant(connection, &attempt.task_id)?
+    {
+        DecisionRead::Full
+    } else {
+        read
+    };
+    if read.access_blocked(connection, &attempt.id)? {
         return Ok(blocked_attempt_decision(
             attempt, "workflow.task_access_stale", DecisionDisposition::Held,
             DecisionEvidenceState::Stale, DecisionOwner::Human, serde_json::json!({}),
@@ -1521,7 +1611,7 @@ fn evaluate_attempt_owner(connection: &Connection, attempt: &Attempt) -> Result<
         serde_json::json!({"project_id":attempt.project_id}),
         None,
     ));
-    if let Err(error) = crate::trip::require_attempt_ready(connection, &attempt.id, None) {
+    if let Err(error) = read.readiness(connection, &attempt.id) {
         let detail = format!("{error:#}");
         return Ok(blocked_attempt_decision(
             attempt,
@@ -1545,7 +1635,10 @@ fn evaluate_attempt_owner(connection: &Connection, attempt: &Attempt) -> Result<
     }
     prerequisites.push(attempt_prerequisite(
         "workflow.attempt_ready",
-        DecisionEvidenceState::Satisfied,
+        match read {
+            DecisionRead::Full => DecisionEvidenceState::Satisfied,
+            DecisionRead::DesktopPoll => DecisionEvidenceState::Unknown,
+        },
         DecisionOwner::Human,
         serde_json::json!({"attempt_id":attempt.id}),
         None,
@@ -1738,9 +1831,12 @@ fn superseding_plan_eligibility(
     else {
         return Ok(None);
     };
+    if !crate::workflow::progression::has_capacity(connection, attempt_id, 1)? {
+        return Ok(None);
+    }
     let eligible: bool = connection.query_row(
         "SELECT EXISTS(SELECT 1 FROM attempts a
-         JOIN review_budgets b ON b.attempt_id=a.id AND b.review_kind='plan'
+         JOIN trip_review_balances b ON b.attempt_id=a.id AND b.review_kind='plan'
          JOIN role_results rr ON rr.id=?2
          JOIN trip_structured_plans p ON p.attempt_id=a.id AND p.plan_hash=?3
          WHERE a.id=?1 AND a.phase='awaiting_plan_approval' AND (?4=0 OR a.status='running')
@@ -1748,7 +1844,7 @@ fn superseding_plan_eligibility(
            AND a.accepted_snapshot_id IS NULL
            AND json_extract(rr.metadata_json,'$.supersedes_plan_hash')=a.plan_hash
            AND p.plan_hash!=a.plan_hash
-           AND b.extension_allowance>0 AND b.spent<b.initial_allowance+b.extension_allowance)",
+           AND b.extension_allowance>0 AND b.initial_left+b.extension_left>0)",
         params![
             attempt_id,
             candidate.result_id,
@@ -1757,10 +1853,7 @@ fn superseding_plan_eligibility(
         ],
         |row| row.get(0),
     )?;
-    Ok(
-        (eligible && crate::workflow::progression::has_capacity(connection, attempt_id, 1)?)
-            .then_some(candidate),
-    )
+    Ok(eligible.then_some(candidate))
 }
 
 fn supersede_unapproved_plan(
@@ -4538,9 +4631,14 @@ fn advance_review(
                 }),
             })
         }
-        ReviewAction::Dispatch | ReviewAction::Wait { .. } => {
+        ReviewAction::Dispatch => {
             advance_review_request(app, attempt, selection.kind, selection.role)
         }
+        ReviewAction::Wait { request_id, state } => Ok(if state == "ambiguous" {
+            serde_json::json!({"action":"held","reason":"review_delivery_ambiguous","request_id":request_id})
+        } else {
+            serde_json::json!({"action":"waiting","for":"review_result","request_id":request_id})
+        }),
     }
 }
 
@@ -6471,10 +6569,19 @@ fn single_agent_step(
     bundles: &crate::provider_compatibility::BundleSet,
     attempt_id: &str,
 ) -> Result<SingleAgentStep> {
+    single_agent_step_for(connection, bundles, attempt_id, DecisionRead::Full)
+}
+
+fn single_agent_step_for(
+    connection: &Connection,
+    bundles: &crate::provider_compatibility::BundleSet,
+    attempt_id: &str,
+    read: DecisionRead,
+) -> Result<SingleAgentStep> {
     if crate::delivery::round::unfinished(connection, attempt_id)? {
         return Ok(SingleAgentStep::Wait);
     }
-    if !task_access::can_advance_in(connection, attempt_id)? {
+    if read.access_blocked(connection, attempt_id)? {
         // The pause control owns this attempt until the grant is resolved.
         return Ok(SingleAgentStep::Wait);
     }
@@ -6737,6 +6844,9 @@ fn advance_one_single_agent_attempt(app: &Application) -> Result<Option<serde_js
                         serde_json::json!({"workflow":"single_agent"}),
                     )
                 })?;
+            if target_admission::single_hold(&read, &attempt_id, &step).is_some() {
+                continue;
+            }
             if let SingleAgentStep::RunCheck { check_id, observed } = &mut step {
                 observed
                     .bind_inputs(&read, &attempt_id, check_id)
@@ -6765,6 +6875,7 @@ fn advance_one_single_agent_attempt(app: &Application) -> Result<Option<serde_js
             SingleAgentStep::Wait | SingleAgentStep::ChecksHeld => continue,
             SingleAgentStep::Dispatch => match app.dispatch_single_agent(&attempt_id) {
                 Ok(value) => return Ok(Some(value)),
+                Err(error) if gate::held(&error) => continue,
                 Err(error) if error.is::<crate::store::RoleLaunchCapacityError>() => continue,
                 Err(error) => {
                     // An uncertain launch is already held by its recorded
@@ -6796,6 +6907,7 @@ fn advance_one_single_agent_attempt(app: &Application) -> Result<Option<serde_js
             },
             SingleAgentStep::Resume => match app.resume_single_agent(&attempt_id, None) {
                 Ok(value) => return Ok(Some(value)),
+                Err(error) if gate::held(&error) => continue,
                 Err(error) if error.is::<crate::store::RoleLaunchCapacityError>() => continue,
                 Err(error) => return Err(failure(error, StepEffect::Possible)),
             },
@@ -7945,6 +8057,7 @@ fn advance_switch_intent(
     };
     let launch = match app.dispatch_switch(id, &prompt) {
         Ok(launch) => launch,
+        Err(error) if gate::held(&error) => return Ok(None),
         Err(error)
             if error
                 .downcast_ref::<crate::store::SwitchDispatchPaused>()
@@ -8884,43 +8997,17 @@ fn consume_completed_checks(
         if !retained_repair_evidence {
             bail!("second final verifier requires retained code approval and refreshed manager conformance for the repaired candidate")
         }
-        transaction.execute(
-            "UPDATE review_budgets SET extension_allowance=extension_allowance+1,version=version+1
-             WHERE attempt_id=?1 AND review_kind='final'
-               AND initial_allowance+extension_allowance<9223372036854775807
-               AND NOT EXISTS(SELECT 1 FROM review_requests r JOIN final_repair_rechecks f
-                 ON f.attempt_id=r.attempt_id JOIN review_requests c ON c.id=f.review_request_id
-                 WHERE r.attempt_id=?1 AND r.review_kind='final' AND r.rowid>c.rowid)",
-            params![attempt.id],
-        )?;
     }
-    if transaction.execute(
-        "UPDATE attempts SET phase='final_review',updated_at=?1
-         WHERE id=?2 AND phase='checks' AND status='running' AND candidate_hash=?3",
-        params![now, attempt.id, candidate],
-    )? != 1
-    {
+    if !final_review::advance(
+        &transaction,
+        &attempt.id,
+        &attempt.task_id,
+        candidate,
+        final_repair_round,
+        &now,
+    )? {
         return Ok(false);
     }
-    if transaction.execute(
-        "UPDATE tasks SET version=version+1,updated_at=?1
-         WHERE id=?2 AND attention='none' AND archived_at IS NULL",
-        params![now, attempt.task_id],
-    )? != 1
-    {
-        return Ok(false);
-    }
-    transaction.execute(
-        "INSERT INTO audit_events(id,operation_id,actor_kind,event_code,entity_kind,entity_id,detail_json,created_at)
-         VALUES(?1,?2,'service','attempt.phase.changed','attempt',?3,?4,?5)",
-        params![
-            uuid::Uuid::new_v4().to_string(),
-            uuid::Uuid::new_v4().to_string(),
-            attempt.id,
-            serde_json::json!({"phase":"final_review"}).to_string(),
-            now
-        ],
-    )?;
     transaction.commit()?;
     Ok(true)
 }
@@ -9052,7 +9139,9 @@ fn quiesce_manager_for_obligation(
     let Some(receipt) = receipt else {
         return Ok(None);
     };
-    if receipt.idle_handoff && !app.manager_control_native_idle_ready(&receipt.session_id)? {
+    if (receipt.idle_handoff || obligation == "target_review")
+        && !app.manager_control_native_idle_ready(&receipt.session_id)?
+    {
         return Ok(None);
     }
     let outcome = app.request_manager_service_stop(&attempt.id, &attempt.phase, &receipt)?;
@@ -9221,9 +9310,8 @@ fn current_plan_revision_notice(
     Ok(connection
         .query_row(
             "SELECT id,candidate_hash,verdict,feedback FROM review_requests
-             WHERE rowid=(SELECT MAX(rowid) FROM review_requests WHERE attempt_id=?1 AND review_kind='plan')
-               AND delivery_state='finished' AND verdict IN ('request_changes','needs_rework')",
-            params![attempt.id],
+             WHERE id=?1 AND delivery_state='finished' AND verdict IN ('request_changes','needs_rework')",
+            params![gate::latest_relevant(connection, &attempt.id, Some("plan"))?],
             |row| {
                 Ok(crate::store::plan_rejection_notice(
                     &row.get::<_, String>(0)?,
@@ -9249,7 +9337,7 @@ pub(crate) fn current_manager_notice(
     else {
         return Ok(None);
     };
-    let body = match evaluate_attempt_owner(connection, &attempt)?.advance {
+    let body = match evaluate_attempt_owner(connection, &attempt, DecisionRead::Full)?.advance {
         AttemptAdvance::Planning(PlanningSelection::WaitForManagerPlan) => {
             if let Some(revision) = current_plan_revision_notice(connection, &attempt)? {
                 let pending: bool = connection.query_row(
@@ -10400,6 +10488,53 @@ fn coordinator_records_a_concurrent_observation_only_for_the_same_attempt_revisi
 }
 
 #[test]
+fn desktop_poll_keeps_stale_bindings_without_live_git_inspection() -> Result<()> {
+    use crate::checks::{DURING_BRANCH, DURING_GRANT};
+
+    let (root, _, store) = running_attempt_store("desktop-poll");
+    store.lock()?.execute_batch(
+        "INSERT INTO task_workspace_plans(task_id,branch,reviewed_base,review_json,explicit_review,reserved_base)
+           VALUES('t','main','base','{}',1,'base');
+         INSERT INTO workspaces(id,attempt_id,repository_identity,path,base_revision,worktree_head,
+             policy_json,state,created_at,updated_at)
+           VALUES('w','a','identity','missing','base','base','{}','ready','now','now');
+         INSERT INTO task_access_grants(id,task_id,ready_version,reserved_attempt,attempt_id,folder,
+             scope_hash,state,created_at)
+           VALUES('grant','t',1,'a','a','missing','stale','active','now');",
+    )?;
+    let poll = || crate::workflow::desktop_attention(&store, "instance");
+    DURING_GRANT.set(Some(Box::new(|| {})));
+    let snapshot = poll();
+    assert!(DURING_GRANT.take().is_some());
+    assert!(snapshot?.0.decisions.iter().any(|decision| {
+        decision.reason_code == "workflow.task_access_stale"
+            && decision.disposition == DecisionDisposition::Held
+    }));
+
+    store.lock()?.execute_batch(
+        "DELETE FROM task_access_grants;
+         INSERT INTO task_branch_owners(attempt_id,task_id,workspace_id,branch,head,generation,state)
+           VALUES('a','t','w','branch','base','generation','owned');",
+    )?;
+    DURING_BRANCH.set(Some(Box::new(|| {})));
+    let changed = poll().unwrap_err();
+    assert!(DURING_BRANCH.take().is_some());
+    assert!(changed
+        .to_string()
+        .contains("Task branch ownership changed"));
+
+    DURING_BRANCH.set(Some(Box::new(|| {})));
+    let db = store.lock()?;
+    let attempt = active_attempts_from_connection(&db)?.remove(0);
+    assert!(evaluate_attempt(&db, &attempt).is_err());
+    assert!(DURING_BRANCH.take().is_none());
+    drop(db);
+    drop(store);
+    std::fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
 fn task_access_pauses_once_when_the_bound_workspace_is_missing() {
     let (root, _, store) = running_attempt_store("stale-task-access");
     assert!(pause_one_stale_task(&store).unwrap().is_none());
@@ -10934,7 +11069,7 @@ fn process_continue_control(
 ) -> Result<Option<serde_json::Value>> {
     let id = control.id.as_str();
     let attempt = control.attempt.as_str();
-    match finish_continue_with_restart_hold(app, id, task, attempt) {
+    match finish_continue_with_restart_hold(app, control, task) {
         Ok(Some(ContinueRefusal::Ownership(disposition))) => Ok(Some(disposition)),
         Ok(Some(ContinueRefusal::Stale(reason))) => Ok(Some(serde_json::json!({
             "action":"continue_rejected","control_id":id,"attempt_id":attempt,"reason":reason,
@@ -11010,23 +11145,31 @@ pub fn synthetic_continue_restart_refusal_for_tests(
 
 fn finish_continue_with_restart_hold(
     app: &Application,
-    id: &str,
+    control: &ControlObservation,
     task: &str,
-    attempt: &str,
 ) -> Result<Option<ContinueRefusal>> {
+    let id = control.id.as_str();
+    let attempt = control.attempt.as_str();
     let mut connection = app.store.admission_connection()?;
     let read = connection.transaction()?;
     let access = task_access::InspectedGrant::read(&read, attempt, false)?;
     read.commit()?;
     let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let now = Utc::now().to_rfc3339();
-    let (expected_version, lifecycle, attention, status, phase, archived): (i64, String, String, String, String, bool) = tx.query_row(
-        "SELECT c.expected_version,t.lifecycle,t.attention,a.status,a.phase,t.archived_at IS NOT NULL
+    let (expected_version, lifecycle, attention, status, phase, archived, materialization):
+        (i64, String, String, String, String, bool, Option<String>) = tx.query_row(
+        "SELECT c.expected_version,t.lifecycle,t.attention,a.status,a.phase,t.archived_at IS NOT NULL,
+                json_extract(c.payload_json,'$.rework_materialization')
          FROM controls c JOIN attempts a ON a.id=c.attempt_id JOIN tasks t ON t.id=a.task_id
          WHERE c.id=?1 AND c.attempt_id=?2 AND a.task_id=?3 AND c.kind='continue'
-           AND c.state IN ('requested','draining')",
-        params![id, attempt, task],
-        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?)),
+           AND c.state IN ('requested','draining') AND c.payload_json=?4 AND c.updated_at=?5",
+        params![id, attempt, task, control.payload_text(), control.updated_at],
+        |row| {
+            Ok((
+                row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?,
+                row.get(4)?, row.get(5)?, row.get(6)?,
+            ))
+        },
     )?;
     let version: i64 = tx.query_row(
         "SELECT version FROM tasks WHERE id=?1",
@@ -11153,6 +11296,14 @@ fn finish_continue_with_restart_hold(
     let eligible = version == expected_version + 1
         && !archived
         && latest_attempt
+        && match (&rework, &materialization) {
+            (None, None) => true,
+            (Some(_), Some(pin)) if matches!(attention.as_str(), "none" | "restart_parked") => {
+                crate::workflow::target_admission::materialization_pin(&tx, task, attempt)?.as_ref()
+                    == Some(pin)
+            }
+            _ => false,
+        }
         && restart != Some(false)
         && !crate::workflow::pending_continue(&tx, attempt, Some(id))?
         && crate::store::failure_stop_fence(&tx, attempt)? != Some(false)
@@ -11181,13 +11332,15 @@ fn finish_continue_with_restart_hold(
         return Ok(Some(ContinueRefusal::Stale(reason)));
     }
     require_continue_ownership(&tx, attempt)?;
-    crate::store::Store::release_restart_hold_for_fresh_dispatch_in(
-        &tx,
-        attempt,
-        "human_continue",
-        &now,
-    )?;
-    require_continue_ownership(&tx, attempt)?;
+    if rework.is_none() {
+        crate::store::Store::release_restart_hold_for_fresh_dispatch_in(
+            &tx,
+            attempt,
+            "human_continue",
+            &now,
+        )?;
+        require_continue_ownership(&tx, attempt)?;
+    }
     finish_control_in_transaction(&tx, id, task, attempt, "none", "running", None, None, &now)?;
     tx.commit()?;
     Ok(None)

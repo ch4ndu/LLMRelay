@@ -1,6 +1,6 @@
 use super::{oid, Failure};
 use crate::{
-    delivery::service::Evidence,
+    delivery::{service::Evidence, target::gate},
     mobile::evidence,
     snapshot::comparison::Request,
     store::json_hash,
@@ -83,6 +83,23 @@ pub(super) fn source(db: &Connection, project: &str, task: &str) -> Result<Sourc
             && uuid::Uuid::parse_str(&saved.snapshot)?.to_string() == saved.snapshot,
         Failure::Blocked
     );
+    if crate::workflow::progression::installed(db)? {
+        let (pending, compared): (bool, bool) = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM target_operations WHERE task_id=?1
+               AND state IN ('pending','uncertain')),
+             EXISTS(SELECT 1 FROM target_latest_comparisons WHERE task_id=?1 AND attempt_id=?2)",
+            params![task, saved.attempt],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        ensure!(
+            crate::workflow::progression::can_spend(db, &saved.attempt)?
+                && !pending
+                && (!compared
+                    || gate::poll(db, &saved.attempt, gate::Step::FreshWork)
+                        == gate::Status::Ordinary),
+            Failure::Blocked
+        );
+    }
     saved.checks = evidence::required_checks(db, &saved.attempt, task, &saved.hash)?;
     let mut history=db.prepare(
         "SELECT r.id,r.review_kind,r.verdict,r.candidate_hash,r.delivery_state,

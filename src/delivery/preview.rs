@@ -4,6 +4,8 @@ use transport::Transport;
 
 pub(super) struct Local {
     pub trip: bool,
+    pub confirmation: Option<String>,
+    pub version: i64,
     pub input: Option<workspace::overlay::Input>,
     pub repo: RepositoryInfo,
     pub head: String,
@@ -30,6 +32,10 @@ pub(super) struct Revision {
 }
 
 pub(super) fn local(app: &Application, t: &Request) -> Result<Local> {
+    read(app, t, None)
+}
+
+pub(super) fn read(app: &Application, t: &Request, prior: Option<&str>) -> Result<Local> {
     ensure!(
         app.dispatch_enabled() && !app.is_draining(),
         "Wait for the service to be ready."
@@ -53,6 +59,7 @@ pub(super) fn local(app: &Application, t: &Request) -> Result<Local> {
     let RepositoryChoices {
         settings,
         registration,
+        config_hash,
         ..
     } = repositories(&db, project)?;
     ensure!(
@@ -64,12 +71,19 @@ pub(super) fn local(app: &Application, t: &Request) -> Result<Local> {
         .context("Select a repository.")?
         .to_owned();
     let accepted = crate::snapshot::comparison::accepted_manifest(&db, t)?;
-    let (base,target,version,candidate_id):(String,String,i64,String)=db.query_row(
-        "SELECT a.base_revision,q.branch,t.version,b.snapshot_id FROM tasks t JOIN attempts a ON a.task_id=t.id
+    let (base, target, version, candidate_id, complete): (String, String, i64, String, bool) = db.query_row(
+        "SELECT a.base_revision,q.branch,t.version,b.snapshot_id,c.state='complete'
+         FROM tasks t JOIN attempts a ON a.task_id=t.id
          JOIN snapshots s ON s.id=a.accepted_snapshot_id AND s.attempt_id=a.id AND s.manifest_hash=a.candidate_hash
          JOIN task_workspace_plans q ON q.task_id=t.id AND q.reserved_base=a.base_revision
          JOIN task_branch_owners o ON o.attempt_id=a.id AND o.workspace_id=s.workspace_id AND o.state='owned'
-         JOIN claims c ON c.attempt_id=a.id AND c.task_id=t.id AND c.state='running'
+         JOIN claims c ON c.attempt_id=a.id AND c.task_id=t.id
+           AND (c.state='running' OR (c.state='complete' AND EXISTS(
+             SELECT 1 FROM operation_receipts r WHERE r.operation_kind='pull_request_v5'
+               AND r.actor_key=t.id AND r.operation_id=?6
+               AND json_extract(r.result_json,'$.target.snapshot_id')=s.id
+               AND json_extract(r.result_json,'$.generation')=o.generation
+               AND json_extract(r.result_json,'$.head')=o.head)))
          JOIN workspaces w ON w.id=o.workspace_id AND w.state='ready' AND w.repository_identity=c.repository_identity
          JOIN sealed_local_candidates b ON b.attempt_id=a.id AND b.candidate_hash=a.candidate_hash
          JOIN snapshots candidate ON candidate.id=b.snapshot_id AND candidate.attempt_id=a.id
@@ -89,8 +103,19 @@ pub(super) fn local(app: &Application, t: &Request) -> Result<Local> {
            AND NOT EXISTS(SELECT 1 FROM attempts newer WHERE newer.task_id=t.id AND newer.rowid>a.rowid)
            AND NOT EXISTS(SELECT 1 FROM recovery_records WHERE attempt_id=a.id AND state='attention_required')
            AND NOT EXISTS(SELECT 1 FROM check_runs WHERE attempt_id=a.id AND status IN ('running','launch_reserved','launch_ambiguous','recovery_required'))",
-        params![project,t.task_id,t.attempt_id,t.snapshot_id,t.candidate_hash],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))
+        params![project, t.task_id, t.attempt_id, t.snapshot_id, t.candidate_hash, prior],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+    )
         .context("Review the current accepted task branch and resolve outstanding operations.")?;
+    let confirmation = if complete {
+        ensure!(
+            dependencies::current_owner(&db, &t.task_id, &t.attempt_id)?,
+            "Check the original task and its replacement before confirming publication."
+        );
+        Some(prior.context("Check the previous publication.")?.to_owned())
+    } else {
+        None
+    };
     let owner = workspace::branch::Owner::for_round(&db, &t.attempt_id, None)?;
     let input = workspace::reservation::input(&db, &t.task_id)?;
     let input_baseline = if let Some(input) = &input {
@@ -186,6 +211,7 @@ pub(super) fn local(app: &Application, t: &Request) -> Result<Local> {
     );
     drop(rows);
     drop(stmt);
+    let target_revision = publication::combined::revision(&db, &t.task_id)?;
     drop(db);
     ensure!(
         accepted.original_base == base
@@ -262,7 +288,10 @@ pub(super) fn local(app: &Application, t: &Request) -> Result<Local> {
         .collect();
     let key = json_hash(&(
         version,
+        target_revision,
+        &input,
         &candidate_id,
+        config_hash,
         settings,
         &registration,
         &policy,
@@ -283,6 +312,8 @@ pub(super) fn local(app: &Application, t: &Request) -> Result<Local> {
         vec!["Single agent result accepted by the user".into()]
     };
     Ok(Local {
+        version,
+        confirmation,
         trip: family == "trip",
         input,
         repo: owner.repo,
@@ -303,15 +334,16 @@ pub(super) fn local(app: &Application, t: &Request) -> Result<Local> {
     })
 }
 
-fn files(
+pub(super) fn files(
     client: &Transport,
+    root: &Path,
     from: &str,
     to: &str,
     excluded: &setup::Exclusions,
     mut portable: Option<(&mut service::Inventory, &dyn service::Policy)>,
 ) -> Result<Vec<Value>> {
     let data = client.git.run(
-        &client.root,
+        root,
         &[
             "diff-tree",
             "--raw",
@@ -364,11 +396,8 @@ fn files(
                 );
             }
             let bytes = git::output(
-                client
-                    .git
-                    .private_git(&client.root)?
-                    .args(["cat-file", "blob", id]),
-                &client.root,
+                client.git.private_git(root)?.args(["cat-file", "blob", id]),
+                root,
                 &[],
                 if portable.is_some() {
                     32769
@@ -412,6 +441,11 @@ fn files(
 }
 
 impl Local {
+    pub(super) fn unchanged(&self, app: &Application, target: &Request) -> Result<bool> {
+        let now = read(app, target, self.confirmation.as_deref())?;
+        Ok(now.confirmation == self.confirmation && now.key == self.key)
+    }
+
     pub fn source(&self) -> &str {
         self.input
             .as_ref()
@@ -435,6 +469,8 @@ pub(super) fn inventory(
     client: &Transport,
     local: &Local,
     remote: &github::Remote,
+    combined: Option<&target::tree::Checkout>,
+    observation_only: bool,
     allowed: impl Fn() -> bool,
     mut portable: Option<(&mut service::Inventory, &dyn service::Policy)>,
 ) -> Result<(Vec<Value>, Vec<Value>)> {
@@ -451,7 +487,14 @@ pub(super) fn inventory(
             &input.parent,
             round::INPUT_SUBJECT,
         )?;
-        let delta = files(client, &input.parent, &input.commit, &local.excluded, None)?;
+        let delta = files(
+            client,
+            &client.root,
+            &input.parent,
+            &input.commit,
+            &local.excluded,
+            None,
+        )?;
         let mut remaining = input
             .files
             .iter()
@@ -501,7 +544,14 @@ pub(super) fn inventory(
             .as_mut()
             .filter(|_| outgoing)
             .map(|(inventory, policy)| (&mut **inventory, *policy));
-        let delta = files(client, &rev.parent, &rev.commit, &local.excluded, collect)?;
+        let delta = files(
+            client,
+            &client.root,
+            &rev.parent,
+            &rev.commit,
+            &local.excluded,
+            collect,
+        )?;
         if outgoing {
             if let Some((inventory, _)) = &mut portable {
                 inventory.commit(&rev.parent, &rev.commit, subject)?;
@@ -512,14 +562,21 @@ pub(super) fn inventory(
         commits
             .push(json!({"commit":rev.commit,"parent":rev.parent,"subject":subject,"files":delta}));
     }
-    let effective = files(client, &local.base, &local.head, &local.excluded, portable)?;
+    let effective = files(
+        client,
+        &client.root,
+        &local.base,
+        &local.head,
+        &local.excluded,
+        portable,
+    )?;
     if local.input.is_some() {
         ensure!(
             !effective.is_empty(),
             "There are no worker changes to publish."
         );
     }
-    if remote.pr.as_ref().is_some_and(|pr| pr.merged.is_some()) {
+    if observation_only || remote.pr.as_ref().is_some_and(|pr| pr.merged.is_some()) {
         return Ok((effective, commits));
     }
     local.check_input(client, &remote.target)?;
@@ -532,6 +589,19 @@ pub(super) fn inventory(
             || (local.input.is_some() && common == format!("{}\n", local.base).as_bytes()),
         "The target already contains task commits. Review its history."
     );
+    if let Some(private) = combined {
+        let tree = client.git.tree(private.repository())?;
+        let changes = files(
+            client,
+            private.repository(),
+            &remote.target,
+            &tree,
+            &local.excluded,
+            None,
+        )?;
+        ensure!(!changes.is_empty(), "No combined changes to publish.");
+        return Ok((changes, commits));
+    }
     if local.base != remote.target {
         for file in &effective {
             let path = file["path"].as_str().context("Missing path.")?;
@@ -545,6 +615,17 @@ pub(super) fn inventory(
                 "The target changed a task file. Review the new base."
             );
         }
+        // The remote may independently contain the selected input, or a
+        // history-only advance. Other content needs an approved combination.
+        let tree = |commit: &str| {
+            client
+                .git
+                .run(&client.root, &["rev-parse", &format!("{commit}^{{tree}}")])
+        };
+        ensure!(
+            tree(&local.base)? == tree(&remote.target)?,
+            "Update the local target and use Review target changes on the Mac."
+        );
     }
     Ok((effective, commits))
 }

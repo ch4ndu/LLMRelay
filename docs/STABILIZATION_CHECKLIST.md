@@ -327,6 +327,29 @@ simulated GitHub, actual GitHub and real signing as separate outcomes.
   inputs on the remote target and separate consent to share them. Test
   create, update and merge approvals, a changed head, CI and review rules,
   moved target and external merge. Reconcile uncertain operations without replay.
+- [ ] Leave a managed task open and change its local target in Git.
+  Check that the notice updates with no task edit, duplicate alert or Git
+  process on routine refresh. Repeat during an open comparison. Return to
+  the original target and check the displayed commits again.
+- [ ] Advance a shared target during a code review. Let the verdict settle,
+  open **Review target changes** and verify a clean combination and a
+  conflicting change. Move the target again before the next paid step.
+  Confirm that the saved result survives and old approval cannot be used.
+- [ ] Compare an unchanged target after code approval. Have final review
+  request a correction. Confirm the repair can reach the same code reviewer
+  with its own allowance. Close an unanswered paid recheck, compare again
+  and select **Keep on hold**. Choose **Release target hold**. Verify the
+  charge remains, no verdict appears and no work starts until authorized.
+- [ ] Use one task slot with a linked TRIP repair. Add one missing code review,
+  then raise the total limit separately. Confirm that neither starts work.
+  Reopen, cancel an unused draft and try a replacement through **Queue task**.
+  Confirm the original branch remains and only the replacement can spend.
+  Verify Full access ends on the original. Withdraw a Start request or
+  revoke access on a queued replacement. Check that a new attempt needs
+  new authorization.
+- [ ] Inspect and record a local squash. Verify the actual effects on the
+  dependent branch. Revert a file and check the hold. An interrupted PR
+  stays unconfirmed until the Mac can establish the remote result.
 - [ ] Test two Original folder tasks, a separate parallel task, both directions
   of Run alone, capacity limits, released review slots and rework. Check worker
   capacity, conflicting Git operations and independent progress. Dependents

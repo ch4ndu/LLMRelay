@@ -430,6 +430,22 @@ pub(crate) fn restart_session_facts(
     load_restart_session_facts(connection, bundles, session_id, false)
 }
 
+fn restart_owner(db: &Connection, task: &str, attempt: &str, session: &str) -> Result<bool> {
+    if !crate::scheduler::run_controls::sources_parked(db, task)? {
+        return Ok(false);
+    }
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM attempts a JOIN role_generations g ON g.attempt_id=a.id
+         JOIN sessions s ON s.role_generation_id=g.id
+         WHERE a.task_id=?1 AND a.id=?2 AND s.id=?3
+           AND NOT EXISTS(SELECT 1 FROM restart_candidates r WHERE r.session_id=s.id
+             AND (r.attempt_id!=a.id OR r.task_id!=a.task_id))
+           AND NOT EXISTS(SELECT 1 FROM target_frozen_attempts WHERE id=a.id))",
+        params![task, attempt, session],
+        |r| r.get(0),
+    )?)
+}
+
 fn load_restart_session_facts(
     connection: &Connection,
     bundles: &crate::provider_compatibility::BundleSet,
@@ -556,6 +572,15 @@ fn load_restart_session_facts(
             Some(bundles),
         )?;
         if facts.candidate_state.is_some() || facts.considered_for_preparation() {
+            if !restart_owner(
+                connection,
+                &facts.task_id,
+                &facts.attempt_id,
+                &facts.session_id,
+            )? {
+                facts.task_access_hold = Some(RestartGate::CurrentAttemptMissing);
+                continue;
+            }
             use crate::workflow::task_access::restart_allowed_in;
             // A task grant replaces only the project queue check. Revocation
             // requires a new, explicit request even for a previously queued batch.
@@ -677,6 +702,9 @@ pub fn prepare_restart_candidates(store: &Store) -> Result<Vec<serde_json::Value
                 "restart candidate {} has an unsupported durable state",
                 facts.session_id
             )
+        }
+        if facts.task_access_hold == Some(RestartGate::CurrentAttemptMissing) {
+            continue;
         }
         if facts.candidate_state.as_deref() == Some("admitting") {
             results.push(serde_json::json!({
@@ -803,6 +831,10 @@ pub fn reconcile_restart_candidates(store: &Store) -> Result<Vec<serde_json::Val
                     tx.rollback()?;
                     continue;
                 };
+                if !restart_owner(&tx, &task, &attempt, &session)? {
+                    tx.rollback()?;
+                    continue;
+                }
                 let mut candidate_result = RestartCandidateResult::parse(&result_json)?;
                 candidate_result.validate_candidate_state("pending_reconciliation", &session)?;
                 let queued = candidate_result.restart.active_batch().is_some();
@@ -1161,7 +1193,9 @@ pub fn reconcile_prior_boot(store: &Store) -> Result<Vec<serde_json::Value>> {
                 },
             )
             .optional()?;
-        let static_authority = admission.attempt_id == attempt
+        let current_owner = restart_owner(&tx, &task, &attempt, &session)?;
+        let static_authority = current_owner
+            && admission.attempt_id == attempt
             && admission.role_generation_id == role_generation
             && admission.expected_task_version == task_version
             && current_configuration
@@ -1301,7 +1335,9 @@ pub fn reconcile_prior_boot(store: &Store) -> Result<Vec<serde_json::Value>> {
             params![attempt, session],
             |row| row.get(0),
         )?;
-        if !proven_failure || (attempt_status == "running" && task_attention == "none") {
+        if current_owner
+            && (!proven_failure || (attempt_status == "running" && task_attention == "none"))
+        {
             let retryable_failure = proven_failure && admission_authority && !capped;
             tx.execute(
                 "UPDATE attempts SET status=CASE WHEN ?1 THEN 'running' WHEN ?2 THEN 'needs_input' WHEN ?3 THEN 'restart_parked' ELSE 'needs_recovery' END,updated_at=?4 WHERE id=?5",
@@ -1314,8 +1350,8 @@ pub fn reconcile_prior_boot(store: &Store) -> Result<Vec<serde_json::Value>> {
         }
         if !proven_failure && !active_restored {
             tx.execute(
-                "UPDATE claims SET state='unknown',updated_at=?1 WHERE attempt_id=?2",
-                params![now, attempt],
+                "UPDATE claims SET state='unknown',updated_at=?1 WHERE attempt_id=?2 AND task_id=?3",
+                params![now, attempt, task],
             )?;
         }
         tx.commit()?;
@@ -3058,6 +3094,13 @@ fn preview_blocker(
 pub fn verify_attempt_quiescent(store: &Store, attempt: &str) -> Result<serde_json::Value> {
     let (sessions, checks, claims, freezes) = {
         let connection = store.lock()?;
+        let task: String =
+            connection.query_row("SELECT task_id FROM attempts WHERE id=?1", [attempt], |r| {
+                r.get(0)
+            })?;
+        if crate::workspace::cleanup::replacement_protected(&connection, &task)? {
+            bail!("Check the linked task and its parked source before recovery.")
+        }
         let mut statement=connection.prepare("SELECT DISTINCT session_id FROM recovery_records WHERE attempt_id=?1 AND session_id IS NOT NULL AND state='attention_required'")?;
         let rows = statement
             .query_map(params![attempt], |row| row.get::<_, String>(0))?

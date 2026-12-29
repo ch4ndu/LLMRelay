@@ -412,6 +412,7 @@ fn desktop_chat_command(generation: Option<u64>, body: &Value) -> bool {
 }
 
 fn desktop_pending(file: &Value, key: &str, legacy: bool) -> bool {
+    let target_review = file["request"]["body"]["kind"] == "target_review";
     if !desktop_identity(&file["identity"], key)
         || uuid(&file[if legacy { "id" } else { "mutationID" }]).is_none()
         || ![
@@ -440,9 +441,11 @@ fn desktop_pending(file: &Value, key: &str, legacy: bool) -> bool {
                 "schedulePaused" => value.is_boolean(),
                 "paneGeneration" => value.is_string(),
                 "conversationHash" if legacy => value.is_string(),
-                "ticketReview" => value
-                    .as_str()
-                    .is_some_and(|s| base64::engine::general_purpose::STANDARD.decode(s).is_ok()),
+                "ticketReview" => value.as_str().is_some_and(|s| {
+                    base64::engine::general_purpose::STANDARD
+                        .decode(s)
+                        .is_ok_and(|digest| !target_review || digest.len() == 32)
+                }),
                 "runtimeReview" => {
                     value.as_object().is_some_and(|o| o.len() == 3)
                         && value["configurationID"].is_string()
@@ -524,6 +527,35 @@ fn desktop_pending(file: &Value, key: &str, legacy: bool) -> bool {
         _ => return false,
     };
     let branch_generation = matches!(file["journalGeneration"].as_u64(), Some(5 | 6));
+    if target_review {
+        let Ok(command) = crate::delivery::target::wire::command(path, body) else {
+            return false;
+        };
+        if file["journalGeneration"] != 6
+            || key.is_empty()
+            || file["projectID"] != command.target.project_id
+            || file["taskID"] != command.target.task_id
+            || file["ticketReview"].is_null()
+            || file["title"] == ""
+            || file["detail"] == ""
+            || [
+                "formID",
+                "draftVersion",
+                "schedulePaused",
+                "runtimeReview",
+                "paneGeneration",
+            ]
+            .iter()
+            .any(|name| file.get(*name).is_some())
+        {
+            return false;
+        }
+    } else if operation["kind"] == "target_review"
+        || (path == "/api/delivery/command"
+            && (!branch_generation || !crate::delivery::valid_command(operation)))
+    {
+        return false;
+    }
     if (operation.get("edits").is_some()
         && (file["journalGeneration"] != 6 || operation["kind"] != "approve_workspace_setup"))
         || (operation.get("allow_input").is_some()
@@ -618,8 +650,6 @@ fn desktop_pending(file: &Value, key: &str, legacy: bool) -> bool {
     }
     if (operation["kind"] == "replace_reviewer"
         && !matches!(file["journalGeneration"].as_u64(), Some(3..=6)))
-        || (path == "/api/delivery/command"
-            && (!branch_generation || !crate::delivery::valid_command(operation)))
         || (operation["kind"] == "approve_workspace_setup"
             && (!branch_generation || !crate::workspace::setup::valid_approval(operation)))
         || (operation["kind"] == "resume_review_commit"

@@ -80,6 +80,25 @@ The inline viewer supports UTF-8 text up to 512 KiB per side, 20,000 lines
 and 16 KiB per line. Larger files and binary data retain their file summary.
 If the result changes, reopen **View changes** from the current result.
 
+### Recover a target comparison
+
+Open **Review target changes** and choose **Refresh comparison status**.
+After choosing **Stop this target check**, wait for the Mac to confirm
+that the process exited. After an interruption, inspect the original request
+before trying again. Check an uncertain push or merge separately.
+
+When the unused draft is back in the backlog and the action is available,
+choose **Cancel unused replacement** to retire the draft and its unused
+grants. The old result stays available. An unfinished original task needs
+a free task slot to return to the active list. If all slots are busy, wait
+for one and retry. The original task stays on hold and keeps all previous
+charges.
+
+If the unfinished original previously had Full access, cancellation leaves
+that grant closed. To start again, choose **End task…**, then **Start over**.
+Review the new draft and its permissions before queueing it. The previous
+workspace stays available for inspection.
+
 ## Check a CLI update
 
 Choose **AI tools → Overview → Check all tools**. Under **Compare CLI
@@ -421,9 +440,11 @@ Choose **Enable notifications…** to request macOS notification permission.
 Notifications contain generic attention text, without task titles or transcripts.
 The current attention list establishes a quiet baseline. New supported attention
 episodes can notify; unsupported or ambiguous episodes remain in the count.
-Clicking a notification opens the native workspace and checks the instance,
-episode and current target. If that item has changed, review the current list.
-Opening a notification never approves, resumes or executes work.
+When you click an alert, the Mac checks the workspace and the saved
+request. If the alert belongs elsewhere or its record is gone, open the
+app and review **Needs you**. Otherwise, the workspace opens and
+checks whether the request still applies. Opening an alert never approves,
+resumes or executes work.
 
 The Mac saves notification attempts and checks pending and delivered requests
 after restart. It suppresses uncertain attempts and retries a confirmed failure

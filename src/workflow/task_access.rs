@@ -368,7 +368,7 @@ pub(crate) fn queue_authorized_in(db: &Connection, task: &str) -> Result<Option<
     }))
 }
 
-pub(super) fn has_grant(db: &Connection, task: &str) -> Result<bool> {
+pub(crate) fn has_grant(db: &Connection, task: &str) -> Result<bool> {
     Ok(db.query_row(
         "SELECT EXISTS(SELECT 1 FROM task_access_grants WHERE task_id=?1
         AND state IN ('queued','active'))",
@@ -515,9 +515,34 @@ pub(crate) fn grant_id_in(db: &Connection, attempt: &str) -> Result<Option<Strin
 // A live inspection must already have verified the pin and integration.
 // Compare the saved scope without following the draft or Git inspection paths.
 pub(crate) fn check_access_binding(db: &Connection, attempt: &str) -> Result<Option<String>> {
-    let Some((id, task, version, hash)) = grant_row(db, attempt, false)? else {
+    let Some(row) = grant_row(db, attempt, false)? else {
         return Ok(None);
     };
+    checked_binding(db, attempt, row)
+}
+
+// Only compare the original scope after a child ended access. This fingerprint
+// is never a grant ID or a positive dispatch check.
+pub(crate) fn expired_child_binding(
+    db: &Connection,
+    attempt: &str,
+    workspace: &str,
+) -> Result<String> {
+    let row = db.query_row(
+        "SELECT g.id,g.task_id,g.ready_version,g.scope_hash FROM task_access_grants g
+         JOIN workspaces w ON w.attempt_id=g.attempt_id AND w.path=g.folder
+         WHERE g.reserved_attempt=?1 AND g.attempt_id=?1 AND g.state='expired' AND w.id=?2",
+        [attempt, workspace],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+    )?;
+    checked_binding(db, attempt, row)?.context("Review the original task's access and workspace.")
+}
+
+fn checked_binding(
+    db: &Connection,
+    attempt: &str,
+    (id, task, version, hash): GrantRow,
+) -> Result<Option<String>> {
     let Some((pinned_task, _)) = crate::workspace::reservation::pin_binding(db, attempt)? else {
         return Ok(None);
     };
@@ -587,6 +612,14 @@ pub(super) fn end_for_child_in(db: &Transaction<'_>, parent: &str) -> Result<()>
         [parent],
     )?;
     Ok(())
+}
+
+pub(crate) fn end_for_replacement_in(db: &Transaction<'_>, parent: &str) -> Result<String> {
+    let row = grant_row(db, parent, false)?.context("Review the original task's access.")?;
+    let id = row.0.clone();
+    checked_binding(db, parent, row)?.context("Review the original task's access.")?;
+    end_for_child_in(db, parent)?;
+    Ok(id)
 }
 
 /// A control or a plan review can spend several seconds checking the source
@@ -689,13 +722,24 @@ pub(crate) fn add_task_guidance(db: &Connection, attempt: &str, task: &mut Value
     Ok(())
 }
 
+enum AccessCheck {
+    Dispatch,
+    Advance,
+    DesktopPoll,
+}
+
 // An explicit pause leaves the grant visible and revocable. A revoked
 // attempt may later continue with ordinary prompts after handback.
-fn blocked_in(db: &Connection, attempt: &str, publishing: bool) -> Result<bool> {
+fn blocked_in(db: &Connection, attempt: &str, check: AccessCheck) -> Result<bool> {
     if super::end::blocks_attempt(db, attempt)? {
         return Ok(true);
     }
-    crate::workspace::branch::verify_active(db, attempt)?;
+    match check {
+        AccessCheck::DesktopPoll => crate::workspace::branch::observe_active(db, attempt)?,
+        AccessCheck::Dispatch | AccessCheck::Advance => {
+            crate::workspace::branch::verify_active(db, attempt)?
+        }
+    }
     let row: Option<(String, bool)> = db.query_row(
         "SELECT g.state,t.attention IN ('paused','pause_requested','restart_parked','resume_failed')
             OR EXISTS(SELECT 1 FROM controls WHERE attempt_id=?1 AND kind IN ('pause_now','cancel')
@@ -707,24 +751,39 @@ fn blocked_in(db: &Connection, attempt: &str, publishing: bool) -> Result<bool> 
     let Some((state, pausing)) = row else {
         return Ok(false);
     };
+    let publishing = matches!(check, AccessCheck::Dispatch);
     Ok(match state.as_str() {
-        "active" => pausing || bound_grant(db, attempt, false)?.is_none(),
+        "active" if pausing => true,
+        "active" if matches!(check, AccessCheck::DesktopPoll) => {
+            match checked_scope(db, attempt, false, WorkspaceSource::PendingStart) {
+                Ok(grant) => grant.is_none(),
+                Err(error) if error.is::<rusqlite::Error>() => return Err(error),
+                Err(_) => true,
+            }
+        }
+        "active" => bound_grant(db, attempt, false)?.is_none(),
         "revoked" => publishing || pausing,
         _ => publishing,
     })
 }
 
 pub(crate) fn dispatch_allowed_in(db: &Connection, attempt: &str) -> Result<bool> {
-    Ok(!blocked_in(db, attempt, true)?)
+    Ok(!blocked_in(db, attempt, AccessCheck::Dispatch)?)
 }
 
 pub(crate) fn can_advance_in(db: &Connection, attempt: &str) -> Result<bool> {
-    Ok(!blocked_in(db, attempt, false)?)
+    Ok(!blocked_in(db, attempt, AccessCheck::Advance)?)
+}
+
+// Polls report blockers only. Selecting work requires the live grant and branch checks.
+pub(crate) fn poll_blocked_in(db: &Connection, attempt: &str) -> Result<bool> {
+    blocked_in(db, attempt, AccessCheck::DesktopPoll)
 }
 
 #[derive(PartialEq)]
 pub(crate) enum PauseEvidence {
     MissingBinding,
+    InvalidPlan,
     InvalidScope { scope: String, workspace: String },
     RequiresInspection { access: String, workspace: String },
 }
@@ -735,6 +794,13 @@ pub(crate) fn pause_evidence(db: &Connection, attempt: &str) -> Result<PauseEvid
     let Some((id, task, version, hash)) = grant_row(db, attempt, false)? else {
         return Ok(PauseEvidence::MissingBinding);
     };
+    // input reads only the saved Review and checks its branch, base and selection.
+    if let Err(error) = crate::workspace::reservation::input(db, &task) {
+        if error.is::<rusqlite::Error>() {
+            return Err(error);
+        }
+        return Ok(PauseEvidence::InvalidPlan);
+    }
     let Some(workspace) = crate::workspace::reservation::check_binding(db, attempt)? else {
         return Ok(PauseEvidence::MissingBinding);
     };
@@ -768,6 +834,42 @@ pub(crate) fn request_pause_in(
     Ok(inserted == 1)
 }
 
+// Withdrawing the current grant needs no fresh setup approval. The audit
+// and receipt written by the caller still have to prove any later admission.
+fn revoke_held_grant(
+    db: &Transaction<'_>,
+    task: &str,
+    version: i64,
+    grant: &str,
+    now: &str,
+) -> Result<()> {
+    crate::workspace::cleanup::require_live(db, task)?;
+    let revoked = db.execute(
+        "UPDATE task_access_grants AS g SET state='revoked'
+         WHERE g.id=?1 AND g.task_id=?2 AND g.ready_version=?3 AND g.state='queued'
+           AND g.attempt_id IS NULL
+           AND EXISTS(SELECT 1 FROM target_links l JOIN tasks t ON t.id=l.successor_task_id
+               WHERE t.id=?2 AND t.version=?3 AND t.lifecycle='ready' AND t.archived_at IS NULL
+                 AND l.disposition='held' AND l.consumed_attempt_id IS NULL AND l.successor_version<?3)
+           AND NOT EXISTS(SELECT 1 FROM target_links WHERE source_task_id=?2 AND disposition!='retired')
+           AND NOT EXISTS(SELECT 1 FROM task_start_requests WHERE task_id=?2)
+           AND NOT EXISTS(SELECT 1 FROM task_workspace_plans WHERE task_id=?2 AND reserved_base IS NOT NULL)
+           AND NOT EXISTS(SELECT 1 FROM attempts WHERE task_id=?2 OR id=g.reserved_attempt)
+           AND NOT EXISTS(SELECT 1 FROM claims WHERE task_id=?2)",
+        params![grant, task, version],
+    )?;
+    if revoked != 1
+        || db.execute(
+            "UPDATE tasks SET lifecycle='backlog',attention='none',ready_at=NULL,version=version+1,updated_at=?3
+             WHERE id=?1 AND version=?2 AND lifecycle='ready' AND archived_at IS NULL",
+            params![task, version, now],
+        )? != 1
+    {
+        bail!("The replacement or its access changed. Refresh the task before revoking access.")
+    }
+    Ok(())
+}
+
 pub(super) fn revoke_in(
     db: &Transaction<'_>,
     id: &str,
@@ -776,21 +878,35 @@ pub(super) fn revoke_in(
     grant: &str,
     now: &str,
 ) -> Result<OperationResult> {
-    super::task_version(db, task, version)?;
-    let attempt: Option<String> = db.query_row(
-        "UPDATE task_access_grants SET state='revoked' WHERE id=?1 AND task_id=?2 AND state IN ('queued','active') RETURNING attempt_id",
-        params![grant, task],
-        |r| r.get(0),
-    ).optional()?.context("This access has ended. Refresh the task.")?;
-    if let Some(attempt) = &attempt {
-        request_pause_in(db, attempt, id, now)?;
+    let unstarted = if crate::delivery::target::materialize::activation::queued(db, task)? {
+        revoke_held_grant(db, task, version, grant, now)?;
+        true
     } else {
-        db.execute("UPDATE tasks SET lifecycle='backlog',ready_at=NULL,attention='none' WHERE id=?1 AND lifecycle='ready'",[task])?;
-    }
-    super::bump_task(db, task, version, now)?;
+        super::task_version(db, task, version)?;
+        let attempt: Option<String> = db
+            .query_row(
+                "UPDATE task_access_grants SET state='revoked'
+                 WHERE id=?1 AND task_id=?2 AND state IN ('queued','active') RETURNING attempt_id",
+                params![grant, task],
+                |r| r.get(0),
+            )
+            .optional()?
+            .context("This access has ended. Refresh the task.")?;
+        if let Some(attempt) = &attempt {
+            request_pause_in(db, attempt, id, now)?;
+        } else {
+            db.execute(
+                "UPDATE tasks SET lifecycle='backlog',ready_at=NULL,attention='none'
+                 WHERE id=?1 AND lifecycle='ready'",
+                [task],
+            )?;
+        }
+        super::bump_task(db, task, version, now)?;
+        attempt.is_none()
+    };
     // A stale selection requires a new preview at queue time and must
     // never prevent withdrawal. Record whether the preview must be renewed.
-    let preview_required = attempt.is_none()
+    let preview_required = unstarted
         && crate::knowledge::advance_task_knowledge_version_in(db, task, version).is_err();
     let mut result = super::result(
         id,

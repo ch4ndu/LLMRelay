@@ -2,6 +2,8 @@ use super::*;
 use crate::snapshot::comparison::delivery::move_index;
 use std::io::Write;
 
+pub(super) mod combined;
+
 const INDEX_LIMIT: u64 = 16 * 1024 * 1024;
 
 #[derive(Clone, Serialize, Deserialize, PartialEq)]

@@ -120,9 +120,10 @@ private struct TaskPage: View {
                     Label(ticket.location, systemImage: ticket.originalFolder ? "folder" : "arrow.triangle.branch")
                         .help(context.workspace)
                 }.lineLimit(2).font(studio.secondary).foregroundColor(studio.muted)
+                TargetReviewEntry(model: model, task: task)
             }
             let progression = attempt["progression"]
-            StudioBadge(progression.acceptanceLabel ?? ticket.status, ticket.lane == .attention || progression.exceptionAccepted ? .pending :
+            StudioBadge(progression.exceptionAccepted ? (progression.acceptanceLabel ?? ticket.status) : ticket.status, ticket.lane == .attention || progression.exceptionAccepted ? .pending :
                         task["lifecycle"] == "done" ? .success : .neutral)
                 .frame(maxWidth: 210, alignment: .trailing)
             if ticket.liveCount > 0 {

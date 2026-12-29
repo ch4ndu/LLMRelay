@@ -143,6 +143,62 @@ A commit records work. The review, checks and your decision are separate.
 **Accept result** keeps the branch local. You can leave it there. Full
 access for a task does not grant publication or merge permission.
 
+### When the target branch moves
+
+Open **Review target changes** on the task or in **Decisions**. You can
+also see the notice in Queue, Watch and History. Let the current round
+finish. If prompted, resolve outstanding requests, close the live pane
+or choose **Pause now**. The task stays on its original branch. The Mac
+checks for local branch changes while the workspace is open. The notice
+reflects the local branch. Use a remote comparison for GitHub.
+
+1. Choose **Compare locally** to inspect the saved base, task head, local
+   target and combined changes. Choose **Compare with remote** to check
+   GitHub before publication. If the two targets differ, update the registered
+   local branch through your usual Git process and compare again.
+2. Review the files, selected inputs and commands. A clean Git merge can still
+   combine incompatible code. Choose **Verify combined files** to check the
+   result in a private copy on your Mac. A failed or interrupted check remains
+   outstanding. If there are no checks, inspect the result yourself.
+3. After successful checks, choose **Approve comparison**. For manual
+   review, choose **Confirm manual verification**. To wait, choose
+   **Keep on hold**. Accept the task and approve publication separately.
+   A new commit on either branch calls for another comparison.
+
+If you chose **Keep on hold** on a TRIP task and the target is still at
+its starting commit, reopen **Review target changes**. Check the saved
+revision and choose **Release target hold** when available. This clears
+only that hold. A review closed without a verdict still counts if it was
+charged. Review the next action in **Decisions**. A repair needs its own
+authorization.
+
+For a TRIP repair or replacement, review the commits to replay, conflicts,
+file ownership and [remaining reviews](WORKFLOWS.md#extra-reviews-after-a-target-change).
+If Link is unavailable, check the TRIP team in Project setup and review
+any knowledge attached to the original task. Choose **Refresh comparison status**.
+
+Choose **Link repair task**, **Link replacement task** or
+**Link unpublished replay**, depending on which is available. Then choose
+**Open replacement task**.
+Review the new task’s setup and permissions before choosing **Queue task**.
+It uses a new branch, one writer, a fresh plan, reviews, checks and acceptance.
+The original branch, work and PR stay intact.
+
+For a remote comparison, choose **Check and retry workspace setup…** to
+recheck both branches on GitHub. After the files are ready, the task stays
+paused. Review setup, then choose **Continue automatically** in Decisions
+when you want agents to resume. These actions can use provider credits.
+
+Make these decisions on the Mac. A phone can still request delivery on
+an unchanged target.
+
+For a local squash, choose **Inspect local integration**. The squash must
+have the reviewed target as its only parent and contain exactly the
+verified files. Check the commit and tree before choosing
+**Record local integration**. If a push or PR is still open, check
+its outcome first. A dependent task needs the verified changes on its own
+starting branch.
+
 ### Publish a pull request
 
 For tasks with selected edits, first commit those versions on the target
@@ -170,9 +226,11 @@ Merging still requires a separate decision.
 3. Review each outgoing commit. An earlier commit can expose a file that
    a later commit removed. Check repository visibility, the checks that
    a push can start, the PR title and the description.
-4. Choose **Push and create PR**. AgentPane checks the branch and approval
-   again, pushes the task branch and confirms the remote commit. Then it
-   opens the PR. A push can succeed even if the PR does not open.
+4. For an unchanged target, choose **Push and create PR**. The Mac
+   rechecks the approval, pushes the branch, confirms the remote commit
+   and opens the PR. A push can succeed even if the PR does not open.
+   For a verified combined result, choose **Push branch**. Review the
+   published branch again and choose **Finish creating PR** separately.
 5. Review the PR before you decide whether to merge it. If you request
    changes, the new commits stay local through verification. Review the
    new history and choose **Push update to this PR** to publish those commits.
@@ -201,8 +259,9 @@ review **Discard accepted result…**. Discard keeps the local branch.
 ### Merge a pull request
 
 Check the PR number, task commit, target, files, checks, reviews and merge
-method. Choose **Approve and merge** for this exact PR and revision. Your
-decision in AgentPane is separate from any approvals GitHub requires.
+method. A verified combined result after a target change requires a squash.
+Choose **Approve and merge** for this exact PR and revision. Your decision
+in the app is separate from any approvals GitHub requires.
 Follow the link to GitHub if a merge queue or repository rule requires
 action there. Refresh to see the confirmed outcome.
 

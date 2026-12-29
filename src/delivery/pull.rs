@@ -2,11 +2,15 @@ use super::*;
 use github::Remote;
 use journal::Record;
 use preview::Local;
+use publication::combined;
 use std::sync::atomic::Ordering;
 use transport::Transport;
 
 pub(super) struct Review {
     pub policy: Option<merge::Policy>,
+    combined: Option<combined::Proof>,
+    confirmation: Option<combined::Confirmation>,
+    settling: bool,
     integration: Option<merge::Integration>,
     pub local: Local,
     pub client: Transport,
@@ -201,6 +205,38 @@ pub(super) fn require_destination(
     branch: &str,
     target: &str,
 ) -> Result<()> {
+    require_no_conflict(history, task, remote, branch, target)?;
+    if let Some(prior) = latest(history, task).filter(|r| r.state == "rework") {
+        let pr = remote
+            .pr
+            .as_ref()
+            .context("Check the original pull request on GitHub.")?;
+        ensure!(
+            prior.action == "rework"
+                && prior.branch == branch
+                && prior.target_branch == target
+                && prior.published.as_ref() == Some(&prior.head)
+                && remote.head.as_ref() == Some(&prior.head)
+                && pr.head == prior.head
+                && pr.open
+                && pr.merged.is_none()
+                && prior.pr_id == Some(pr.id)
+                && prior.number == Some(pr.number)
+                && prior.pr_node.as_ref() == Some(&pr.node)
+                && prior.text_hash == json_hash(&(&pr.title, &pr.body))?,
+            "The original pull request changed. Check GitHub and compare again."
+        );
+    }
+    Ok(())
+}
+
+fn require_no_conflict(
+    history: &[Record],
+    task: &str,
+    remote: &Remote,
+    branch: &str,
+    target: &str,
+) -> Result<()> {
     let mut seen = std::collections::HashSet::new();
     for other in history.iter().rev() {
         if !seen.insert(&other.target.task_id) || other.target.task_id == task || !other.pending() {
@@ -228,7 +264,11 @@ pub(super) fn review(
 ) -> Result<Review> {
     let t = &q.target;
     workspace::cleanup::require_live(&*app.store.lock()?, &t.task_id)?;
-    let local = preview::local(app, t)?;
+    let p = latest(history, &t.task_id);
+    let prior = p
+        .filter(|r| portable.is_none() && r.target == *t)
+        .map(|r| r.id.as_str());
+    let local = preview::read(app, t, prior)?;
     let policy = portable.as_ref().map(|(_, policy)| *policy);
     let allowed = || !app.is_draining() && policy.is_none_or(|p| p.allowed());
     ensure!(
@@ -236,7 +276,6 @@ pub(super) fn review(
             && (policy.is_none() || local.trip && local.hook.is_none() && local.input.is_none()),
         "Review this result locally."
     );
-    let p = latest(history, &t.task_id);
     if let Some(r) = p {
         ensure!(
             r.state != "merged" && !(r.state == "rework" && r.target == *t),
@@ -262,22 +301,12 @@ pub(super) fn review(
             );
         } else {
             ensure!(
-                r.state == "rework" && r.published.as_ref() == Some(&r.head)
-                && app.store.lock()?.query_row(
-                    "WITH RECURSIVE lineage(id) AS (SELECT ?1 UNION
-                     SELECT o.parent FROM lineage l JOIN task_branch_owners o ON o.attempt_id=l.id
-                     JOIN attempts a ON a.id=l.id AND a.parent_attempt_id=o.parent AND a.task_id=o.task_id
-                     JOIN rework_intents i ON i.new_attempt_id=l.id AND i.parent_attempt_id=o.parent
-                     WHERE o.task_id=?2 AND i.state='completed')
-                     SELECT EXISTS(SELECT 1 FROM rework_intents i
-                     JOIN task_branch_owners o ON o.attempt_id=i.parent_attempt_id AND o.task_id=?2
-                     JOIN attempts a ON a.id=o.attempt_id AND a.accepted_snapshot_id=i.snapshot_id
-                     WHERE i.new_attempt_id IN lineage AND i.parent_attempt_id IN lineage
-                     AND i.parent_attempt_id=?3 AND i.operation_id=?4
-                     AND i.snapshot_id=?5 AND i.state='completed' AND a.candidate_hash=?6
-                     AND o.state='retained' AND o.head=?7 AND o.generation=?8)",
-                    params![t.attempt_id,t.task_id,r.target.attempt_id,r.id,r.target.snapshot_id,
-                        r.target.candidate_hash,r.head,r.generation], |row|row.get::<_,bool>(0))?,
+                r.completed_rework(
+                    &*app.store.lock()?,
+                    &t.attempt_id,
+                    &local.generation,
+                    &local.head,
+                )?,
                 "Check the completed local revision and its original pull request."
             );
         }
@@ -292,7 +321,7 @@ pub(super) fn review(
         "Review pre-push hook support in the installed Git client."
     );
     let remote = client.observe_while(&local.target, &local.branch, &allowed)?;
-    require_destination(history, &t.task_id, &remote, &local.branch, &local.target)?;
+    require_no_conflict(history, &t.task_id, &remote, &local.branch, &local.target)?;
     ensure!(
         p.is_none_or(|r| r.repo_id == remote.repo_id
             && r.repo_node == remote.node
@@ -331,7 +360,41 @@ pub(super) fn review(
         policy.is_none() || local.base == remote.target,
         "Review the changed base."
     );
-    let (files, mut commits) = preview::inventory(&client, &local, &remote, allowed, portable)?;
+    let settling = local.confirmation.is_some()
+        || p.is_some_and(Record::pending)
+        || remote.pr.as_ref().is_some_and(|pr| !pr.open);
+    let reader = Store::open_current_readonly(&app.paths.database)?;
+    let combined = if settling {
+        ensure!(policy.is_none(), "Check publication on the Mac.");
+        p.and_then(|prior| prior.combined.clone())
+    } else {
+        combined::inspect(
+            &*reader.lock()?,
+            t,
+            &local,
+            &client,
+            &remote,
+            p,
+            policy.is_some(),
+        )?
+    };
+    let checkout = if !settling {
+        combined
+            .as_ref()
+            .map(|proof| proof.checkout(app, &*reader.lock()?))
+            .transpose()?
+    } else {
+        None
+    };
+    let (files, mut commits) = preview::inventory(
+        &client,
+        &local,
+        &remote,
+        checkout.as_ref(),
+        settling && combined.is_some(),
+        allowed,
+        portable,
+    )?;
     let (mut state, mut reason, action) = decision(p, &remote, &local.head);
     if action == Some("update") {
         ensure!(
@@ -347,10 +410,22 @@ pub(super) fn review(
             .context("Missing published revision.")?;
         commits.drain(..=published);
     }
-    let methods = &remote.methods;
-    let mut method = q.method.as_ref().or(methods.first());
+    let methods = remote
+        .methods
+        .iter()
+        .filter(|method| combined.is_none() || method.as_str() == "squash")
+        .cloned()
+        .collect::<Vec<_>>();
     ensure!(
-        method.is_none_or(|m| methods.contains(m)),
+        combined.is_none() || settling || !methods.is_empty(),
+        "This comparison requires squash. Check the GitHub merge settings."
+    );
+    let mut method = q.method.as_ref().or(methods.first());
+    if settling && combined.is_some() {
+        method = p.and_then(|prior| prior.method.as_ref());
+    }
+    ensure!(
+        settling && combined.is_some() || method.is_none_or(|m| methods.contains(m)),
         "Refresh the available merge methods."
     );
     let hooks: Vec<_> = local
@@ -362,8 +437,9 @@ pub(super) fn review(
     let mut actions: Vec<_> = action.into_iter().collect();
     let mut checks = local.checks.clone();
     let mut reviews = local.reviews.clone();
-    let mut policy = None;
+    let mut merge_policy = None;
     let mut integration = None;
+    let mut confirmation = None;
     if let (Some(previous), Some(pr)) = (p, &remote.pr) {
         if pr.merged.is_some() {
             ensure!(
@@ -373,8 +449,18 @@ pub(super) fn review(
                     && previous.target == *t,
                 "Refresh the verified published revision."
             );
-            // An outstanding request cannot identify the method of an external merge.
-            let proof = merge::prove(&client, &local, &remote, None)?;
+            let approved = if combined.is_some() {
+                ensure!(
+                    previous.action == "merge"
+                        && matches!(previous.state.as_str(), "merging" | "queued")
+                        && previous.text_hash == json_hash(&(&pr.title, &pr.body))?,
+                    "No confirmed squash request matches this GitHub result."
+                );
+                Some((previous.target_head.as_str(), "squash"))
+            } else {
+                None
+            };
+            let proof = merge::prove(&client, &local, &remote, approved, combined.as_ref())?;
             if matches!(previous.state.as_str(), "merging" | "queued") {
                 ensure!(
                     previous.target_head == proof.parent
@@ -386,7 +472,14 @@ pub(super) fn review(
                 q.method.as_ref().is_none_or(|m| m == &proof.method),
                 "Refresh to inspect the observed merge method."
             );
-            method = methods.iter().find(|m| **m == proof.method);
+            if combined.is_none() {
+                method = methods.iter().find(|m| **m == proof.method);
+            } else {
+                let db = reader.lock()?;
+                let observed = combined::Confirmation::observe(&db, previous, &proof)?;
+                observed.inspect(app, &db, &local, &client, &proof)?;
+                confirmation = Some(observed);
+            }
             integration = Some(proof);
             state = "interrupted";
             reason="Confirm the observed GitHub merge and its verified changes. No remote write is needed.";
@@ -408,6 +501,9 @@ pub(super) fn review(
                 "interrupted"
             };
             reason="Check the outstanding merge on GitHub. Refresh to confirm the result. Nothing will be resent.";
+        } else if local.confirmation.is_some() && state == "open" {
+            reason =
+                "The pull request is still open. Check GitHub and refresh to confirm its outcome.";
         } else if action == Some("update") {
             let current = merge::policy(&client, &remote, &local)?;
             checks.push(current.check.into());
@@ -416,7 +512,7 @@ pub(super) fn review(
                 actions.clear();
                 reason = "Resolve the merge queue on GitHub before updating this pull request.";
             }
-            policy = Some(current);
+            merge_policy = Some(current);
         } else if state == "open" && previous.published.as_ref() == Some(&local.head) {
             let current = merge::policy(&client, &remote, &local)?;
             if current.linear && q.method.is_none() {
@@ -436,10 +532,48 @@ pub(super) fn review(
                 reason = "No supported merge method or effective change is available.";
             }
             if current.can_rework {
-                actions.push("rework");
+                if combined.is_none() {
+                    actions.push("rework");
+                } else {
+                    reviews.push("You can request changes only on the original task base.".into());
+                }
             }
-            policy = Some(current);
+            merge_policy = Some(current);
         }
+    }
+    if settling {
+        actions.retain(|action| *action == "refresh");
+    }
+    if local.confirmation.is_some() {
+        if matches!(action, Some("create" | "open" | "update")) {
+            reason = "Local work is complete. Check the task branch and pull request on GitHub.";
+        }
+        if integration.is_some()
+            && confirmation.is_none()
+            && combined::current(&*reader.lock()?, &t.attempt_id, combined.as_ref()).is_err()
+        {
+            actions.clear();
+            reason = "GitHub reports a merge. Check the original target and approval before confirming it.";
+        }
+    }
+    if let Some(proof) = combined.as_ref().filter(|_| !settling) {
+        if action == Some("create") {
+            reason = "Push the reviewed commits. Then choose Finish creating PR to open the pull request.";
+        }
+        let tree = proof
+            .point
+            .combined_tree
+            .as_deref()
+            .context("Missing approved tree.")?;
+        checks.push(format!(
+            "Approved combined tree {tree}. Only squash is available."
+        ));
+    }
+    if actions
+        .iter()
+        .any(|a| matches!(*a, "create" | "open" | "update" | "merge"))
+    {
+        checks.push("GitHub can change the target during publication. AgentPane checks the result before confirming integration.".into());
     }
     let mut view = json!({"target":t,"state":state,"reason":reason,"actions":actions,"preview":null,
         "selected_input":local.input.as_ref().map(|i|i.public()),
@@ -449,6 +583,13 @@ pub(super) fn review(
         "pr_head":remote.pr.as_ref().map(|v|&v.head),"title":title,"body":body,"method":method,"methods":methods,
         "files":files,"commits":commits,"checks":checks,"reviews":reviews,"hooks":hooks,
         "progress":p.map(|r|r.progress.clone()).unwrap_or_default(),"operation_id":p.map(|r|&r.id),"merged_commit":null});
+    if policy.is_none() && actions.contains(&"create") {
+        view["creation_mode"] = json!(if combined.is_some() {
+            "push_only"
+        } else {
+            "push_and_open"
+        });
+    }
     if actions.contains(&"rework") {
         if let Some(wait) =
             crate::scheduler::run_controls::wait_reason(&*app.store.lock()?, &t.task_id)?
@@ -468,19 +609,23 @@ pub(super) fn review(
             &view,
             &local.key,
             &remote,
-            &policy,
+            &merge_policy,
             &integration,
+            &combined,
             &client.pin,
             &client.git.fingerprint,
         ))?;
-        view["preview"] = json!(key);
+        view["preview"] = json!(match &confirmation {
+            Some(observed) => json_hash(&(key, &observed.pin))?,
+            None => key,
+        });
     }
-    ensure!(
-        preview::local(app, t)?.key == local.key,
-        "The task changed. Refresh."
-    );
+    ensure!(local.unchanged(app, t)?, "The task changed. Refresh.");
     Ok(Review {
-        policy,
+        policy: merge_policy,
+        combined,
+        confirmation,
+        settling,
         integration,
         interrupted_hook: p.filter(|r| r.state == "interrupted").cloned(),
         local,
@@ -516,7 +661,7 @@ pub(super) fn preview(app: &Application, q: &Query) -> Result<Value> {
             );
         } else {
             ensure!(
-                dependencies::recorded(&*app.store.lock()?, &r.target.snapshot_id)?,
+                dependencies::remote_recorded(&*app.store.lock()?, &r.target.snapshot_id)?,
                 "Restore the verified merge history."
             );
         }
@@ -575,8 +720,14 @@ pub(super) fn preview(app: &Application, q: &Query) -> Result<Value> {
         }
         return Ok(current.view);
     }
-    let local = preview::local(app, &q.target)?;
     let prior = latest(&history, &q.target.task_id);
+    let local = preview::read(
+        app,
+        &q.target,
+        prior
+            .filter(|p| p.target == q.target)
+            .map(|p| p.id.as_str()),
+    )?;
     let (state, reason) = match prior {
         Some(p) if p.state == "queued" => ("queued", p.reason.as_str()),
         Some(p) if p.pending() => (
@@ -601,6 +752,47 @@ pub(super) fn preview(app: &Application, q: &Query) -> Result<Value> {
 }
 
 impl Review {
+    fn admit(&self, db: &Connection, t: &Request) -> Result<()> {
+        journal::require_available(db, &self.local.repo.identity, &t.task_id)?;
+        if let Some(observed) = &self.confirmation {
+            observed.recheck(
+                db,
+                self.integration
+                    .as_ref()
+                    .context("Missing squash result.")?,
+            )?;
+        } else {
+            combined::current(db, &t.attempt_id, self.combined.as_ref())?;
+        }
+        ensure!(
+            db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM tasks t JOIN attempts a ON a.task_id=t.id
+                 JOIN task_branch_owners o ON o.attempt_id=a.id
+                 JOIN claims c ON c.task_id=t.id AND c.attempt_id=a.id AND c.state=?8
+                 WHERE t.id=?1 AND t.version=?2 AND a.id=?3 AND a.accepted_snapshot_id=?4
+                   AND a.candidate_hash=?5 AND o.head=?6 AND o.generation=?7 AND o.state='owned')",
+                params![
+                    t.task_id,
+                    self.local.version,
+                    t.attempt_id,
+                    t.snapshot_id,
+                    t.candidate_hash,
+                    self.local.head,
+                    self.local.generation,
+                    if self.local.confirmation.is_some() {
+                        "complete"
+                    } else {
+                        "running"
+                    }
+                ],
+                |r| r.get::<_, bool>(0),
+            )?,
+            "The accepted revision changed. Refresh."
+        );
+        checks::evidence(db, t)?;
+        Ok(())
+    }
+
     fn check(
         &self,
         app: &Application,
@@ -610,17 +802,47 @@ impl Review {
     ) -> Result<()> {
         ensure!(
             !stop.load(Ordering::Acquire)
-                && preview::local(app, t)?.key == self.local.key
+                && self.local.unchanged(app, t)?
                 && self
                     .client
-                    .observe(&self.local.target, &self.local.branch)?
+                    .observe_while(&self.local.target, &self.local.branch, &|| {
+                        !stop.load(Ordering::Acquire) && !app.is_draining()
+                    })?
                     == *expected
                 && round::policy(&self.local.repo, &self.client.root)?.key()? == self.local.policy
-                && preview::local(app, t)?.key == self.local.key
+                && self.local.unchanged(app, t)?
                 && !stop.load(Ordering::Acquire)
                 && !app.is_draining(),
             "Publication changed or stopped. Refresh the review."
         );
+        if !self.settling || self.integration.is_some() {
+            let reader = Store::open_current_readonly(&app.paths.database)?;
+            let db = reader.lock()?;
+            if let Some(proof) = &self.combined {
+                if let Some(observed) = &self.confirmation {
+                    observed.inspect(
+                        app,
+                        &db,
+                        &self.local,
+                        &self.client,
+                        self.integration
+                            .as_ref()
+                            .context("Missing squash result.")?,
+                    )?;
+                } else {
+                    proof.checkout(app, &db)?;
+                }
+                ensure!(
+                    self.local.unchanged(app, t)?,
+                    "The task changed during the combined check. Refresh."
+                );
+            }
+            self.admit(&db, t)?;
+            ensure!(
+                !stop.load(Ordering::Acquire) && !app.is_draining(),
+                "Publication stopped. Refresh to check the outcome."
+            );
+        }
         Ok(())
     }
 
@@ -684,6 +906,7 @@ impl Review {
             "interrupted",
             "Pre-push hook outcome unconfirmed. No push has started.",
         )?;
+        self.check(app, &r.target, &self.remote, stop)?;
         let passed = runners::run_input(
             cmd,
             input.into(),
@@ -750,17 +973,51 @@ impl Review {
         execution: Option<&service::Execution<'_>>,
         previous: Option<&Record>,
     ) -> Result<()> {
-        let launch = |spawn: &mut dyn FnMut() -> Result<()>| {
-            execution
-                .context("Missing approval.")?
-                .launch(app, self, stop, spawn)
-        };
         let running = || !stop.load(Ordering::Acquire) && !app.is_draining();
-        let constrained = execution.map(|_| git::Gate {
+        let handoff = |expected: &Remote, spawn: &mut dyn FnMut() -> Result<()>| {
+            if let Some(execution) = execution {
+                return execution.launch(app, self, stop, spawn);
+            }
+            self.check(app, &c.target, expected, stop)?;
+            if let Some(policy) = &self.policy {
+                ensure!(
+                    *policy == merge::policy(&self.client, expected, &self.local)?,
+                    "GitHub policy changed. Refresh."
+                );
+            }
+            let (target, head) =
+                self.client
+                    .refs_while(&self.local.target, &self.local.branch, &running)?;
+            ensure!(
+                target == expected.target
+                    && head == expected.head
+                    && preview::local(app, &c.target)?.key == self.local.key,
+                "The branches or publication settings changed. Refresh."
+            );
+            let mut db = app.store.admission_connection()?;
+            let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            self.admit(&tx, &c.target)?;
+            Application::require_mobile_settled(&tx, Some(&c.target.task_id))?;
+            Application::require_mobile_destination(
+                &tx,
+                &service::Repository {
+                    name: self.local.repository.clone(),
+                    id: expected.repo_id,
+                    node: expected.node.clone(),
+                },
+                &c.target.task_id,
+            )?;
+            ensure!(running(), "Stopped.");
+            spawn()?;
+            tx.commit()?;
+            Ok(())
+        };
+        let launch = |spawn: &mut dyn FnMut() -> Result<()>| handoff(&self.remote, spawn);
+        let dispatch = git::Gate {
             handoff: &launch,
             running: &running,
-        });
-        let gate = constrained.as_ref();
+        };
+        let gate = Some(&dispatch);
         let mut observed = self.remote.clone();
         if c.action == "merge" || c.action == "rework" {
             self.check(app, &c.target, &observed, stop)?;
@@ -779,8 +1036,7 @@ impl Review {
                 let _journal = acquire(&app.paths.artifacts)?;
                 let mut db = app.store.lock()?;
                 let tx = db.transaction()?;
-                journal::require_available(&tx, &self.local.repo.identity, &r.target.task_id)?;
-                checks::evidence(&tx, &r.target)?;
+                self.admit(&tx, &r.target)?;
                 ensure!(
                     tx.query_row(
                         "SELECT EXISTS(SELECT 1 FROM task_branch_owners o
@@ -918,6 +1174,7 @@ impl Review {
                 &self.local,
                 &after,
                 Some((&r.target_head, method)),
+                r.combined.as_ref(),
             )?;
             self.check(app, &c.target, &after, stop)?;
             r.integration = Some(proof);
@@ -944,7 +1201,7 @@ impl Review {
                     r.confirm_stopped_create(previous, &observed)?;
                 }
             }
-            return r.save(app, state, reason);
+            return r.save_checked(app, state, reason, self.confirmation.as_ref());
         }
         if c.action != "open" {
             if let Some(bytes) = &self.local.hook {
@@ -1026,12 +1283,13 @@ impl Review {
             if c.action == "update" {
                 return r.save(app, "open", "Confirmed the updated pull request.");
             }
-            r.save(
-                app,
-                "pushed",
-                "Confirmed the published branch. The pull request is not yet confirmed.",
-            )?;
-            if execution.is_some() {
+            let reason = if self.combined.is_some() {
+                "Branch pushed. Choose Finish creating PR to open the pull request."
+            } else {
+                "Confirmed the published branch. The pull request is not yet confirmed."
+            };
+            r.save(app, "pushed", reason)?;
+            if execution.is_some() || self.combined.is_some() {
                 return Ok(());
             }
         }
@@ -1054,6 +1312,12 @@ impl Review {
                 "Branch pushed. Creation stopped before sending the request.",
             );
         }
+        let open = |spawn: &mut dyn FnMut() -> Result<()>| handoff(&observed, spawn);
+        let creation = git::Gate {
+            handoff: &open,
+            running: &running,
+        };
+        let gate = Some(&creation);
         let (id, n, node) = match self.client.open(
             &r.repo_node,
             &r.branch,
@@ -1205,6 +1469,12 @@ pub(super) fn run(
         Err(_) if execution.is_some() => return Ok((receipt, Outcome::Refused)),
         Err(error) => return Err(error),
     };
+    if let Some(prior) = &review.local.confirmation {
+        ensure!(
+            c.action == "refresh" && c.prior.as_ref() == Some(prior),
+            "Only confirmation of the previous publication is available."
+        );
+    }
     if let Some(execution) = execution {
         if execution
             .validate(app, &history, &review, inventory)
@@ -1218,7 +1488,9 @@ pub(super) fn run(
                 .as_array()
                 .is_some_and(|a| a.iter().any(|v| v.as_str() == Some(c.action.as_str())))
                 && review.view["preview"] == c.preview
-                && review.view["method"] == json!(c.method),
+                && review.view["method"] == json!(c.method)
+                && review.view["title"] == c.title
+                && review.view["body"] == c.body,
             "Review the current GitHub destination and revision."
         );
     }
@@ -1245,6 +1517,9 @@ pub(super) fn run(
         let db = app.store.lock()?;
         workspace::cleanup::require_live(&db, &c.target.task_id)?;
         journal::require_available(&db, &review.local.repo.identity, &c.target.task_id)?;
+        if !review.settling || review.integration.is_some() {
+            review.admit(&db, &c.target)?;
+        }
         if let Some(execution) = execution {
             ensure!(execution.worker.allowed(), "Review expired.");
             execution.admit(&db)?;
@@ -1295,12 +1570,16 @@ pub(super) fn run(
         pr_node: previous.and_then(|p| p.pr_node.clone()),
         method: c.method.clone(),
         integration: None,
+        combined: review.combined.clone(),
         branch: local.branch.clone(),
         target_branch: local.target.clone(),
         base: local.base.clone(),
         selected_input: local.input.clone(),
         head: local.head.clone(),
-        target_head: remote.target.clone(),
+        target_head: review.combined.as_ref().map_or_else(
+            || remote.target.clone(),
+            |proof| proof.point.target.local.clone(),
+        ),
         actor: remote.actor.clone(),
         actor_id: remote.actor_id,
         visibility: remote.visibility.clone(),
@@ -1317,6 +1596,9 @@ pub(super) fn run(
     };
     let stop = std::sync::Arc::new(AtomicBool::new(false));
     let mut view = review.view.clone();
+    if let Some(fields) = view.as_object_mut() {
+        fields.remove("creation_mode");
+    }
     view["state"] = json!(match c.action.as_str() {
         "merge" => "merging",
         "refresh" | "rework" => "interrupted",

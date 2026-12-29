@@ -23,7 +23,14 @@ mod mobile;
 pub(crate) fn desktop_state(app: &Application, access: Result<()>) -> Result<Value> {
     let verified = app.scheduler.folders.verified(&app.store)?;
     let snapshot = crate::workflow::state_with_chat(&app.store, Some((access, &verified)))?;
+    let (observation, notices) = crate::delivery::target::notice::desktop(&app.store, &snapshot.0);
     let mut state = paired_state(app.service_boot_id(), snapshot)?;
+    if let Some(observation) = observation {
+        state["target_observation"] = observation.into();
+    }
+    if !notices.is_empty() {
+        state["target_notices"] = serde_json::to_value(notices)?;
+    }
     crate::chat::apply_observation_status(&app.chats, &mut state["chat"])?;
     Ok(state)
 }

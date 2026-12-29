@@ -1,6 +1,69 @@
 use super::*;
 use journal::Record;
 
+// Completing the claim ends publication authority, including the separate
+// Open step after a confirmed push. Only a settled history can give it up.
+pub(super) fn can_record_local(db: &Connection, task: &str) -> Result<bool> {
+    let mut stmt = db.prepare(
+        "SELECT result_json FROM operation_receipts WHERE actor_key=?1 AND operation_kind='pull_request_v5'
+         ORDER BY json_extract(result_json,'$.sequence') DESC LIMIT 2",
+    )?;
+    let mut rows = stmt.query([task])?;
+    let Some(row) = rows.next()? else {
+        return Ok(true);
+    };
+    let last: Record = serde_json::from_str(row.get_ref(0)?.as_str()?)?;
+    if last.state == "closed" || last.proven_unpublished() {
+        return Ok(true);
+    }
+    if last.recovered_create.is_none() {
+        return Ok(false);
+    }
+    let Some(prior) = rows.next()? else {
+        return Ok(false);
+    };
+    last.recovers_create(&serde_json::from_str(prior.get_ref(0)?.as_str()?)?)
+}
+
+pub(super) fn release_local(tx: &Connection, receipt: &target::wire::Receipt) -> Result<()> {
+    const CHECK: &str = "Check the recorded local result and task reservation.";
+    let request = &receipt.request;
+    let scope = &request.target;
+    ensure!(
+        !tx.is_autocommit()
+            && receipt.state == target::OperationState::Applied
+            && matches!(
+                request.decision,
+                target::wire::Decision::RecordIntegration { .. }
+            ),
+        CHECK
+    );
+    let attempt = scope.attempt_id.as_deref().context(CHECK)?;
+    ensure!(
+        dependencies::current_owner(tx, &scope.task_id, attempt)?,
+        CHECK
+    );
+    let released = tx.execute(
+        "UPDATE claims SET state='complete',updated_at=?1
+         WHERE task_id=?2 AND attempt_id=?3 AND state='running' AND EXISTS(
+           SELECT 1 FROM target_operations r JOIN target_evidence e ON e.operation_id=r.operation_id
+           JOIN target_bound_sources b ON b.proposal_id=r.proposal_id AND b.checkpoint_hash=e.checkpoint_hash
+           JOIN tasks t ON t.id=b.task_id AND t.project_id=?4 AND t.lifecycle='done'
+           JOIN projects p ON p.id=t.project_id AND p.repository_identity=claims.repository_identity
+           JOIN attempts a ON a.id=b.attempt_id AND a.status='done' AND a.human_acceptance_at IS NOT NULL
+           WHERE r.operation_id=?5 AND r.request_hash=?6 AND r.state='applied' AND r.action='record_integration'
+             AND r.task_id=claims.task_id AND r.attempt_id=claims.attempt_id
+             AND b.task_id=r.task_id AND b.attempt_id=r.attempt_id AND b.accepted_snapshot_id IS NOT NULL
+             AND (claims.separate_workspace IS NULL OR claims.separate_workspace=b.workspace_id)
+             AND NOT EXISTS(SELECT 1 FROM task_ends WHERE task_id=t.id)
+             AND NOT EXISTS(SELECT 1 FROM pending_publications WHERE task_id=t.id))",
+        params![chrono::Utc::now().to_rfc3339(), scope.task_id, attempt,
+            scope.project_id, request.operation_id, request.request_hash()?],
+    )?;
+    ensure!(released == 1, CHECK);
+    Ok(())
+}
+
 pub(super) fn write(db: &Connection, r: &Record) -> Result<()> {
     let raw = serde_json::to_string(r)?;
     let saved:Option<String>=db.query_row("SELECT result_json FROM operation_receipts
@@ -17,6 +80,7 @@ pub(super) fn write(db: &Connection, r: &Record) -> Result<()> {
                 && old.prior == r.prior
                 && old.action == r.action
                 && old.method == r.method
+                && old.combined == r.combined
                 && old.registration == r.registration
                 && old.branch == r.branch
                 && old.target_branch == r.target_branch
@@ -67,6 +131,12 @@ pub(super) fn write(db: &Connection, r: &Record) -> Result<()> {
               AND a.candidate_hash=?5 AND s.candidate_head=?6 AND o.head=?6 AND o.state='owned' AND o.generation=?7
               AND NOT EXISTS(SELECT 1 FROM task_ends WHERE task_id=?2))",
             params![chrono::Utc::now().to_rfc3339(),r.target.task_id,r.target.attempt_id,r.target.snapshot_id,r.target.candidate_hash,r.head,r.generation])?;
+        if updated == 1 {
+            ensure!(
+                dependencies::current_merge(db, r)?,
+                "Check the accepted branch and reviewed merge target."
+            );
+        }
         // A backup can predate the entire attempt. Preserve its receipt without creating a claim.
         ensure!(updated==1 || db.query_row("SELECT NOT EXISTS(SELECT 1 FROM attempts WHERE id=?2)
             OR EXISTS(SELECT 1 FROM claims WHERE task_id=?1 AND attempt_id=?2 AND state='complete')",
@@ -267,6 +337,11 @@ pub(crate) fn cleanup_history(
         Some(r) if r.state == "merged" && r.integration.is_some() => true,
         _ => bail!("Resolve the pull request and refresh delivery before cleanup."),
     };
+    if !merged {
+        if let Some(binding) = dependencies::local_binding(db, task)? {
+            return Ok((json_hash(&(&history, binding))?, true));
+        }
+    }
     Ok((json_hash(&history)?, merged))
 }
 
@@ -298,8 +373,38 @@ pub(crate) fn release_integrated_claims(db: &Connection, paths: &InstancePaths) 
         )?;
         ensure!(
             changed == 0
-                || (changed == 1 && dependencies::recorded(db, &record.target.snapshot_id)?),
+                || (changed == 1
+                    && dependencies::merged(db, &record.target.snapshot_id)?
+                        .is_some_and(|saved| saved.id == record.id)),
             "Keep the restored claim until the exact accepted merge is verified."
+        );
+    }
+    if !dependencies::installed(db)? {
+        return Ok(());
+    }
+    // Older backups can contain an applied local record and a still parked
+    // claim. Restore has already verified each retained parking proof.
+    let local = db.prepare(
+        "SELECT c.task_id,r.result_json FROM restored_parked_claims saved JOIN claims c ON c.id=saved.claim_id
+         JOIN target_operations r ON r.task_id=c.task_id AND r.attempt_id=c.attempt_id
+         WHERE c.state='running' AND r.action='record_integration' AND r.state='applied'",
+    )?
+    .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+    .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (task, raw) in local {
+        let receipt = target::wire::Receipt::read(&raw)?;
+        ensure!(
+            receipt.request.target.task_id == task,
+            "Check the restored task receipt."
+        );
+        if !can_record_local(db, &task)? {
+            continue;
+        }
+        release_local(db, &receipt)?;
+        ensure!(
+            target::integration::verified_recording(db, &receipt.request.target)?
+                .is_some_and(|record| record.record_id == receipt.request.operation_id),
+            "Keep the restored claim until the local integration record is verified."
         );
     }
     Ok(())

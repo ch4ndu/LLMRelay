@@ -3,6 +3,8 @@ use crate::{domain::HumanCommand, operations::Application, workflow, workspace::
 use rusqlite::params;
 use std::os::unix::fs::PermissionsExt;
 
+mod target_review;
+
 fn git(root: &Path, args: &[&str]) -> Result<String> {
     let out = workspace::workspace_git_command(root)?
         .args(args)
@@ -48,6 +50,16 @@ fn constrained_delivery_requires_fresh_explicit_steps() -> Result<()> {
 #[test]
 fn selected_versions_require_remote_equivalence_and_explicit_publication() -> Result<()> {
     accepted_delivery("input")
+}
+
+#[test]
+fn approved_same_file_squash_recovers_after_publication() -> Result<()> {
+    accepted_delivery("combined")
+}
+
+#[test]
+fn local_squash_releases_the_claim_and_rechecks_dependency_effects() -> Result<()> {
+    accepted_delivery("local-squash")
 }
 
 #[test]
@@ -268,6 +280,41 @@ fn required_signing_holds_before_task_setup() -> Result<()> {
     accepted_delivery("signing")
 }
 
+fn bind_combined_policy(db: &Connection) -> Result<()> {
+    use crate::trip;
+    let hash = crate::workflow_resources::workflow_hash();
+    let profiles = [
+        "manager",
+        "explorer",
+        "plan_reviewer",
+        "implementer",
+        "code_reviewer",
+        "final_verifier",
+    ]
+    .map(|role| {
+        json!({
+            "role":role,"settings_revision":1,"profile":{},"source":"project_default",
+            "profile_hash":hash,"project_config_revision_id":"config","project_configuration_hash":"configuration",
+            "adapter":"codex","adapter_hash":hash,"capability_key":hash,"first_use_id":role
+        })
+    });
+    let policy = json!({
+        "kind":"activated_project","workflow_storage":"application","workflow_id":trip::WORKFLOW_ID,
+        "upstream_source_hash":trip::source_hash(),"overlay_hash":trip::overlay_hash(),
+        "manifest_hash":hash,"files":{},"task_profiles":profiles,"base_project_configuration_distinct":true
+    });
+    db.execute(
+        "UPDATE workspaces SET policy_json=json_patch(policy_json,?1) WHERE id='workspace'",
+        [policy.to_string()],
+    )?;
+    db.execute(
+        "UPDATE attempts SET workflow_version=?1,workflow_hash=?2,legacy_migration_required=0,
+         configuration_hash='configuration' WHERE id='attempt'",
+        params![trip::WORKFLOW_ID, hash],
+    )?;
+    Ok(())
+}
+
 fn accepted_delivery(case: &str) -> Result<()> {
     let rework = case == "rework-removing";
     let legacy = case == "legacy-settlement";
@@ -295,7 +342,9 @@ fn accepted_delivery(case: &str) -> Result<()> {
     };
     let cleanup = matches!(case, "discard" | "cleanup");
     let selected = case == "input";
-    let named = cleanup || selected || matches!(case, "round" | "round-hook" | "portable");
+    let combined = matches!(case, "combined" | "local-squash");
+    let one_commit = combined || case == "portable";
+    let named = cleanup || selected || one_commit || matches!(case, "round" | "round-hook");
     let with_hook = matches!(case, "hook" | "round-hook");
     let temp = std::env::temp_dir().join(format!("agentpane-b1-{}", Uuid::new_v4()));
     fs::create_dir(&temp)?;
@@ -355,7 +404,17 @@ wait "$!"
         sample.display(),
         reference.display()
     );
-    fs::write(source.join("verify.sh"), &script)?;
+    let check = if combined {
+        r#"set -eu
+while IFS= read -r line; do
+    [ "$line" != 'task second' ] || exit 0
+done < answer.txt
+exit 1
+"#
+    } else {
+        &script
+    };
+    fs::write(source.join("verify.sh"), check)?;
     if case == "round" || cleanup || selected {
         fs::write(source.join("existing.bin"), vec![0xff; 524_305])?;
     }
@@ -385,7 +444,7 @@ wait "$!"
     )?;
     let registration = workspace::branch::registration_input(&repo)?;
     workspace::branch::register(&*store.lock()?, "project", registration)?;
-    if matches!(case, "round" | "portable") || cleanup || selected {
+    if cleanup || selected || matches!(case, "round" | "portable" | "combined") {
         let bare = paths.artifacts.join("publication-fixture.git");
         ensure!(
             workspace::workspace_git_command(&temp)?
@@ -426,6 +485,35 @@ wait "$!"
             [],
         )?;
     }
+    if combined {
+        use crate::trip;
+        let mut db = store.lock()?;
+        db.execute_batch(
+            r#"UPDATE trip_config_revisions SET state='activated',
+               config_json='{"guidance":[],"workflow_storage":"application"}' WHERE id='config';"#,
+        )?;
+        db.execute(
+            "UPDATE trip_project_state SET workflow_id=?1,package_version=?2,
+             upstream_source_hash=?3,overlay_hash=?4,manifest_hash=?5 WHERE project_id='project'",
+            params![
+                trip::WORKFLOW_ID,
+                trip::PACKAGE_VERSION,
+                trip::source_hash(),
+                trip::overlay_hash(),
+                crate::workflow_resources::workflow_hash()
+            ],
+        )?;
+        if case == "local-squash" {
+            let tx = db.transaction()?;
+            tx.execute(
+                "UPDATE projects SET settings_json=json_set(settings_json,'$.trip_config_revision_id','config')
+                 WHERE id='project'",
+                [],
+            )?;
+            workflow::project_setup::pin_default_trip(&tx, "task", "now")?;
+            tx.commit()?;
+        }
+    }
     let edits = if selected {
         use crate::domain::{EditSource, WorkspaceEdit};
         fs::write(&staged, "selected index\n")?;
@@ -450,13 +538,18 @@ wait "$!"
     } else {
         vec![]
     };
+    let (files, commands) = if combined {
+        (vec![], vec![])
+    } else {
+        (vec!["setup.local".into()], vec!["./setup.sh".into()])
+    };
     let setup_request = || reservation::Request {
         edits: edits.clone(),
         starting_branch: None,
         task_id: "task".into(),
         expected_version: 1,
-        files: vec!["setup.local".into()],
-        commands: vec!["./setup.sh".into()],
+        files: files.clone(),
+        commands: commands.clone(),
     };
     let mut preview = reservation::preview(store, setup_request())?;
     if case == "signing"
@@ -491,8 +584,8 @@ wait "$!"
         task_id: "task".into(),
         expected_version: 1,
         review_key: preview["review_key"].as_str().unwrap().into(),
-        files: vec!["setup.local".into()],
-        commands: vec!["./setup.sh".into()],
+        files: files.clone(),
+        commands: commands.clone(),
     };
     if selected {
         let mut omitted = setup_request();
@@ -602,6 +695,9 @@ wait "$!"
             VALUES('attempt',1,'check','manager','now');")?;
         if named {
             tx.execute("UPDATE workspaces SET policy_json=json_object('workspace_mode','isolated_worktree','workspace_ownership','owned_worktree')",[])?;
+            if combined {
+                bind_combined_policy(&tx)?;
+            }
             workspace::branch::reserve(&tx, "attempt", None)?;
         }
         tx.commit()?;
@@ -673,7 +769,7 @@ wait "$!"
             VALUES('session','writer','codex','exited','finished','{}','fixture','epoch','{"process_group_quiescent":true}','now','now');
             INSERT INTO role_results VALUES('result','result','session','writer','candidate_ready','Review task files','[]',
                 '{"lane_yield":{"plan_hash":"plan"}}','now',NULL);"#)?;
-        if !with_hook {
+        if !with_hook && !combined {
             fs::write(&staged, "unrelated staged edit\n")?;
             git(&source, &["add", "unrelated.txt"])?;
             fs::write(&staged, "unrelated working edit\n")?;
@@ -712,10 +808,15 @@ wait "$!"
             fs::remove_dir_all(temp)?;
             return Ok(());
         }
-        if case == "portable" {
+        if one_commit {
             app.reviews.freeze("attempt", "candidate")?;
-            publish_accepted(&app, &source, &workspace::head(&task_root)?, case)?;
-            drop(app);
+            let head = workspace::head(&task_root)?;
+            if case == "local-squash" {
+                target_review::local_squash(app, &source, &head)?;
+            } else {
+                publish_accepted(&app, &source, &head, case)?;
+                drop(app);
+            }
             fs::remove_dir_all(temp)?;
             return Ok(());
         }
@@ -1592,15 +1693,226 @@ wait "$!"
     Ok(())
 }
 
-fn publish_accepted(app: &Application, source: &Path, head: &str, case: &str) -> Result<PathBuf> {
-    let bare = app.paths.artifacts.join("publication-fixture.git");
-    let branch = workspace::branch::task_name("task");
-    let remote_head = || {
-        git(
-            &bare,
-            &["branch", "--list", &branch, "--format=%(objectname)"],
+fn advance_target(bare: &Path, previous: &str) -> Result<String> {
+    let subject = "Advance the publication target";
+    valid_message(subject)?;
+    let next = git(
+        bare,
+        &[
+            "commit-tree",
+            &format!("{previous}^{{tree}}"),
+            "-p",
+            previous,
+            "-m",
+            subject,
+        ],
+    )?;
+    assert_eq!(git(bare, &["log", "-1", "--format=%B", &next])?, subject);
+    git(bare, &["update-ref", "refs/heads/main", &next, previous])?;
+    Ok(next)
+}
+
+fn edit_answer(source: &Path, contents: &str, message: &str) -> Result<String> {
+    fs::write(source.join("answer.txt"), contents)?;
+    git(source, &["add", "answer.txt"])?;
+    commit(source, message)?;
+    workspace::head(source)
+}
+
+fn claim_state(db: &Connection) -> Result<String> {
+    db.query_row("SELECT state FROM claims WHERE id='claim'", [], |r| {
+        r.get(0)
+    })
+    .context("Missing retained claim")
+}
+
+fn publication_command(view: &Value, action: &str) -> Value {
+    assert!(
+        view["actions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a == action),
+        "{view}"
+    );
+    json!({"kind":"pull_request","operation_id":Uuid::new_v4().to_string(),"target":view["target"],
+        "action":action,"preview":view["preview"],"title":view["title"],"body":view["body"],
+        "method":view["method"],"prior":view["operation_id"],"feedback":null})
+}
+
+fn publish_combined(
+    app: &Application,
+    source: &Path,
+    bare: &Path,
+    target: &Value,
+    head: &str,
+) -> Result<()> {
+    target_review::unchanged_publication(app, source, target, head)?;
+    let answer = source.join("answer.txt");
+    let newer = fs::read_to_string(&answer)?.replace("before", "after");
+    let base = edit_answer(source, &newer, "Update the independent section")?;
+    let main = "refs/heads/main";
+    assert!(workspace::workspace_git_command(bare)?
+        .env("GIT_ALLOW_PROTOCOL", "file")
+        .args(["fetch", "-q"])
+        .arg(source)
+        .arg("main:main")
+        .status()?
+        .success());
+    assert_eq!(git(bare, &["rev-parse", main])?, base);
+    fs::write(bare.join("allow-squash"), "")?;
+    let preview = || {
+        request(
+            app,
+            "/api/delivery/preview",
+            json!({"target":target,"title":"Reviewed change",
+                "body":"Ready for review","method":null,"live":true}),
         )
     };
+    let send = |command: &Value| request(app, "/api/delivery/command", command.clone());
+    let blocked = preview()?;
+    assert_eq!(blocked["state"], "blocked");
+    assert!(blocked.get("creation_mode").is_none());
+    let approved = target_review::approve_combination(app, &base, head, true)?;
+    let report = &approved["report"];
+    assert!(service::preview(
+        app,
+        serde_json::from_value(target.clone())?,
+        service::Capability::Publish,
+        &Guard::new(app, true)
+    )
+    .is_err());
+    let branch = workspace::branch::task_name("task");
+    assert!(git(bare, &["branch", "--list", &branch])?.is_empty());
+    assert!(journal::entries(&app.paths)?.is_empty());
+    let ready = preview()?;
+    assert_eq!(ready["actions"], json!(["create"]), "{ready}");
+    assert_eq!(ready["creation_mode"], "push_only");
+    assert_eq!(ready["methods"], json!(["squash"]));
+    assert_eq!(ready["commits"].as_array().unwrap().len(), 1);
+    let expected = newer.replace("original", "task");
+    assert_eq!(ready["files"][0]["hash"], digest(expected.as_bytes()));
+    assert_ne!(ready["files"], ready["commits"][0]["files"]);
+    let confirm = |view: &Value, action: &str, state: &str| -> Result<()> {
+        let command = publication_command(view, action);
+        let receipt = send(&command)?;
+        assert_eq!(receipt["result"]["operation_id"], command["operation_id"]);
+        assert_eq!(send(&command)?, receipt);
+        let history = reconcile::verified(app)?;
+        let saved = history.last().context("Missing publication")?;
+        let db = app.store.lock()?;
+        assert!(journal::matches_saved(&db, saved)?);
+        assert!(history.iter().all(|r| r.combined == saved.combined));
+        assert_eq!(saved.id, command["operation_id"]);
+        assert_eq!(saved.preview, command["preview"]);
+        assert_eq!(saved.state, state, "{}", saved.reason);
+        assert_eq!(saved.published.as_deref(), Some(head));
+        assert_eq!(saved.method.as_deref(), Some("squash"));
+        assert_eq!(saved.target_head, base);
+        let proof = json!(saved.combined);
+        assert_eq!(proof["point"], report["checkpoint"]);
+        assert_eq!(proof["approval"], report["approval_id"]);
+        assert_eq!(proof["proposal"], report["proposal_id"]);
+        if matches!(state, "pushed" | "open" | "merging") {
+            assert_eq!(claim_state(&db)?, "running");
+            assert!(!reconcile::can_record_local(&db, "task")?);
+        }
+        if state == "merging" {
+            let identity = saved.repository_identity.as_deref().unwrap();
+            journal::require_available(&db, identity, "task")?;
+            assert!(journal::require_available(&db, identity, "other").is_err());
+        }
+        Ok(())
+    };
+    confirm(&ready, "create", "pushed")?;
+    assert_eq!(git(bare, &["rev-parse", &branch])?, head);
+    assert!(!bare.join("fixture-pr.json").exists());
+    let pushed = preview()?;
+    assert!(pushed.get("creation_mode").is_none());
+    confirm(&pushed, "open", "open")?;
+    let open = preview()?;
+    assert!(open.get("creation_mode").is_none());
+    assert_eq!(open["pr_head"], head);
+    assert_eq!(open["actions"], json!(["merge"]));
+    let stale = publication_command(&open, "merge");
+    let mut feedback = stale.clone();
+    feedback["action"] = json!("rework");
+    feedback["feedback"] = json!("Revise the answer.");
+    assert!(valid_command(&feedback));
+    assert!(send(&feedback).is_err());
+    let next = advance_target(bare, &base)?;
+    assert!(send(&stale).is_err());
+    assert_eq!(preview()?["state"], "blocked");
+    assert_eq!(journal::entries(&app.paths)?.len(), 2);
+    git(bare, &["update-ref", main, &base, &next])?;
+    fs::write(bare.join("lose-merge-reply"), "")?;
+    confirm(&preview()?, "merge", "merging")?;
+    let reopened = Store::open_current_writable(&app.paths.database)?;
+    reconcile::startup(&reopened, &app.paths)?;
+    assert!(reconcile::require_settled(&app.paths).is_err());
+    let snapshot = target["snapshot_id"].as_str().unwrap();
+    assert!(!dependencies::recorded(&*reopened.lock()?, snapshot)?);
+    let result = git(bare, &["rev-parse", main])?;
+    assert_eq!(git(bare, &["log", "-1", "--format=%P", main])?, base);
+    assert_eq!(
+        git(bare, &["show", "main:answer.txt"])?,
+        expected.trim_end()
+    );
+    let recovery = preview()?;
+    assert_eq!(recovery["actions"], json!(["refresh"]), "{recovery}");
+    assert!(recovery.get("creation_mode").is_none());
+    let linked = fs::read(bare.join("fixture-pr.json"))?;
+    fetch_main(source, bare)?;
+    git(
+        source,
+        &[
+            "-c",
+            "core.hooksPath=/dev/null",
+            "merge",
+            "--ff-only",
+            &result,
+        ],
+    )?;
+    assert_eq!(workspace::head(source)?, result);
+    let observed = preview()?;
+    assert_eq!(observed["actions"], json!(["refresh"]), "{observed}");
+    assert_ne!(observed["preview"], recovery["preview"]);
+    let stale = publication_command(&observed, "refresh");
+    let other = advance_target(source, &result)?;
+    assert!(preview()?["actions"].as_array().unwrap().is_empty());
+    assert!(send(&stale).is_err());
+    assert_eq!(journal::entries(&app.paths)?.len(), 3);
+    assert_eq!(claim_state(&*reopened.lock()?)?, "running");
+    assert!(!dependencies::recorded(&*reopened.lock()?, snapshot)?);
+    git(source, &["update-ref", main, &result, &other])?;
+    confirm(&preview()?, "refresh", "merged")?;
+    assert_eq!(journal::entries(&app.paths)?.len(), 4);
+    assert_eq!(git(bare, &["rev-parse", main])?, result);
+    assert_eq!(fs::read(bare.join("fixture-pr.json"))?, linked);
+    reconcile::require_settled(&app.paths)?;
+    assert_eq!(claim_state(&*reopened.lock()?)?, "complete");
+    assert!(dependencies::recorded(&*reopened.lock()?, snapshot)?);
+    assert!(dependencies::remote_recorded(&*reopened.lock()?, snapshot)?);
+    let repo = workspace::inspect_for_registration(source)?;
+    assert!(dependencies::verified(
+        &*reopened.lock()?,
+        &repo,
+        snapshot,
+        target["candidate_hash"].as_str().unwrap(),
+        &result,
+    )?
+    .is_some());
+    dependencies::verify_cleanup(&*reopened.lock()?, "task", &repo)?;
+    let merged = preview()?;
+    assert_eq!(merged["state"], "merged", "{merged}");
+    assert_eq!(merged["merged_commit"], result);
+    assert_eq!(merged["actions"], json!([]));
+    assert!(merged.get("creation_mode").is_none());
+    assert_eq!(summaries(&*app.store.lock()?)?[0]["state"], "merged");
+    Ok(())
+}
+
+fn prepare_review(app: &Application, combined: bool) -> Result<(String, Value)> {
     let candidate_id: String = {
         let db = app.store.lock()?;
         db.execute_batch("UPDATE attempts SET manager_conformance_revision=1,
@@ -1624,6 +1936,30 @@ fn publish_accepted(app: &Application, source: &Path, head: &str, case: &str) ->
                 SELECT ?1,id,?1,candidate_hash,?1,'prompt','handoff','finished','approved','now','now',?1
                 FROM attempts WHERE id='attempt'",[kind])?;
         }
+        if combined {
+            let now = chrono::Utc::now().to_rfc3339();
+            let hash: String = db.query_row(
+                "SELECT candidate_hash FROM attempts WHERE id='attempt'",
+                [],
+                |r| r.get(0),
+            )?;
+            let handoff = json!({"task_id":"task","attempt_id":"attempt","candidate_hash":hash});
+            db.execute(
+                "UPDATE review_requests SET handoff_json=?1,handoff_hash=?2,settings_revision=1,
+                 budget_spent_at=?3,created_at=?3,updated_at=?3 WHERE attempt_id='attempt'",
+                params![handoff.to_string(), json_hash(&handoff)?, now],
+            )?;
+            db.execute(
+                "UPDATE role_results SET consumed_at=?1 WHERE id='result'",
+                [&now],
+            )?;
+            db.execute(
+                "INSERT INTO role_results SELECT id,id,session_id,role_generation_id,verdict,
+                 'Reviewed changes','[]',json_object('review_request_id',id,'review_kind',review_kind,
+                 'candidate_hash',candidate_hash),?1,?1 FROM review_requests WHERE attempt_id='attempt'",
+                [&now],
+            )?;
+        }
         db.query_row(
             "SELECT s.snapshot_id FROM sealed_local_candidates s JOIN attempts a
             ON a.id=s.attempt_id AND a.candidate_hash=s.candidate_hash WHERE a.id='attempt'",
@@ -1633,6 +1969,62 @@ fn publish_accepted(app: &Application, source: &Path, head: &str, case: &str) ->
     };
     let accepted = app.reviews.freeze("attempt", "accepted")?;
     assert_ne!(accepted["snapshot_id"], candidate_id);
+    Ok((candidate_id, accepted))
+}
+
+fn prove_exit(app: &Application) -> Result<Value> {
+    let db = app.store.lock()?;
+    assert!(crate::workflow::end::cleanup_evidence(&db, "task").is_err());
+    assert_eq!(crate::scheduler::run_controls::capacity(&db)?["active"], 1);
+    db.execute(r#"INSERT INTO sessions(id,role_generation_id,provider,status,launch_state,
+        launch_config_json,executable_version,transcript_epoch,exit_json,created_at,updated_at)
+        VALUES('manager-session','manager','codex','exited','finished','{}','fixture','manager-epoch',
+            '{"process_group_quiescent":true}','now','now')"#, [])?;
+    let boot = crate::supervisor::system_boot_identity()?;
+    let anchor = json!({"pid":429496729,"process_group_id":429496729,
+        "native_start_marker":"observed","boot_identity":boot});
+    db.execute(
+        "UPDATE sessions SET capture_state='complete',recovery_root_pid=429496729,
+        recovery_process_group_id=429496729,recovery_anchor_json=?1,launch_boot_identity=?2,
+        process_identity_json=json_set(?1,'$.observed_started_at','2026-01-01T00:00:00Z')",
+        params![anchor.to_string(), boot],
+    )?;
+    db.execute("INSERT INTO session_processes SELECT id,429496729,'observed',429496729,1,'now' FROM sessions",[])?;
+    let evidence = json!({"capture_incomplete":false,"descendants_remained_after_kill":false,
+        "tracked_processes":1,"process_group_id":429496729,
+        "observed_stop":{"pid":429496729,"check_id":"run","native_start_marker":"observed",
+            "members_quiet":true,"reaped":true},
+        "capture_settlement":{"source":"retained_output_eof","check_id":"run","stdout_eof":true,
+            "stderr_eof":true,"launch_boot_identity":boot,"observed_at":"2026-01-01T00:00:00Z"}});
+    db.execute(
+        "UPDATE check_runs SET recovery_root_pid=429496729,recovery_process_group_id=429496729,
+        recovery_anchor_json=?1,launch_boot_identity=?2,evidence_json=?3 WHERE id='run'",
+        params![anchor.to_string(), boot, evidence.to_string()],
+    )?;
+    db.execute("INSERT INTO check_processes(check_id,pid,native_start_marker,process_group_id,parent_pid,last_seen_at)
+        VALUES('run',429496729,'observed',429496729,1,'now')",[])?;
+    crate::workflow::end::cleanup_evidence(&db, "task")?;
+    drop(db);
+    crate::scheduler::run_controls::refresh_places(&app.store)?;
+    let capacity = crate::scheduler::run_controls::capacity(&*app.store.lock()?)?;
+    assert_eq!(capacity["active"], 0);
+    assert_eq!(
+        capacity["parked"],
+        json!([{"task_id":"task","attempt_id":"attempt"}])
+    );
+    Ok(capacity)
+}
+
+fn publish_accepted(app: &Application, source: &Path, head: &str, case: &str) -> Result<PathBuf> {
+    let bare = app.paths.artifacts.join("publication-fixture.git");
+    let branch = workspace::branch::task_name("task");
+    let remote_head = || {
+        git(
+            &bare,
+            &["branch", "--list", &branch, "--format=%(objectname)"],
+        )
+    };
+    let (candidate_id, accepted) = prepare_review(app, case == "combined")?;
     let accept = || -> Result<()> {
         let mut connection = app.store.admission_connection()?;
         let db = connection.transaction()?;
@@ -1666,46 +2058,8 @@ fn publish_accepted(app: &Application, source: &Path, head: &str, case: &str) ->
     } else {
         accept()?;
     }
-    let prove_exit = || -> Result<()> {
-        let db = app.store.lock()?;
-        assert!(crate::workflow::end::cleanup_evidence(&db, "task").is_err());
-        assert_eq!(crate::scheduler::run_controls::capacity(&db)?["active"], 1);
-        db.execute(r#"INSERT INTO sessions(id,role_generation_id,provider,status,launch_state,
-            launch_config_json,executable_version,transcript_epoch,exit_json,created_at,updated_at)
-            VALUES('manager-session','manager','codex','exited','finished','{}','fixture','manager-epoch',
-                '{"process_group_quiescent":true}','now','now')"#, [])?;
-        let boot = crate::supervisor::system_boot_identity()?;
-        let anchor = json!({"pid":429496729,"process_group_id":429496729,
-            "native_start_marker":"observed","boot_identity":boot});
-        db.execute(
-            "UPDATE sessions SET capture_state='complete',recovery_root_pid=429496729,
-            recovery_process_group_id=429496729,recovery_anchor_json=?1,launch_boot_identity=?2,
-            process_identity_json=json_set(?1,'$.observed_started_at','2026-01-01T00:00:00Z')",
-            params![anchor.to_string(), boot],
-        )?;
-        db.execute("INSERT INTO session_processes SELECT id,429496729,'observed',429496729,1,'now' FROM sessions",[])?;
-        let evidence = json!({"capture_incomplete":false,"descendants_remained_after_kill":false,
-            "tracked_processes":1,"process_group_id":429496729,
-            "observed_stop":{"pid":429496729,"check_id":"run","native_start_marker":"observed",
-                "members_quiet":true,"reaped":true},
-            "capture_settlement":{"source":"retained_output_eof","check_id":"run","stdout_eof":true,
-                "stderr_eof":true,"launch_boot_identity":boot,"observed_at":"2026-01-01T00:00:00Z"}});
-        db.execute(
-            "UPDATE check_runs SET recovery_root_pid=429496729,recovery_process_group_id=429496729,
-            recovery_anchor_json=?1,launch_boot_identity=?2,evidence_json=?3 WHERE id='run'",
-            params![anchor.to_string(), boot, evidence.to_string()],
-        )?;
-        db.execute("INSERT INTO check_processes(check_id,pid,native_start_marker,process_group_id,parent_pid,last_seen_at)
-            VALUES('run',429496729,'observed',429496729,1,'now')",[])?;
-        crate::workflow::end::cleanup_evidence(&db, "task")?;
-        drop(db);
-        crate::scheduler::run_controls::refresh_places(&app.store)?;
-        let capacity = crate::scheduler::run_controls::capacity(&*app.store.lock()?)?;
-        assert_eq!(capacity["active"], 0);
-        assert_eq!(
-            capacity["parked"],
-            json!([{"task_id":"task","attempt_id":"attempt"}])
-        );
+    if matches!(case, "cleanup" | "discard") {
+        let capacity = prove_exit(app)?;
         if case == "discard" {
             accept()?;
             let db = app.store.lock()?;
@@ -1720,10 +2074,6 @@ fn publish_accepted(app: &Application, source: &Path, head: &str, case: &str) ->
                 capacity["parked"]
             );
         }
-        Ok(())
-    };
-    if matches!(case, "cleanup" | "discard") {
-        prove_exit()?;
     }
     let local = summaries(&*app.store.lock()?)?;
     assert_eq!(local[0]["state"], "local");
@@ -1736,9 +2086,9 @@ fn publish_accepted(app: &Application, source: &Path, head: &str, case: &str) ->
     if case == "discard" {
         return Ok(before_merge);
     }
-    if matches!(case, "round" | "input" | "portable") {
+    if matches!(case, "round" | "input" | "portable" | "combined") {
         // Keep the backup's unresolved actors, then prove exit before publishing.
-        prove_exit()?;
+        prove_exit(app)?;
     }
     {
         let repository_query = json!({"project_id":"project"});
@@ -1795,6 +2145,10 @@ fn publish_accepted(app: &Application, source: &Path, head: &str, case: &str) ->
     assert!(target.get("index").is_none());
     let selected: Request = serde_json::from_value(target.clone())?;
     let guard = Guard::new(app, true);
+    if case == "combined" {
+        publish_combined(app, source, &bare, target, head)?;
+        return Ok(before_merge);
+    }
     if case == "portable" {
         use service::{Action::*, Capability, Outcome};
         let sample: Value =
@@ -1837,6 +2191,7 @@ fn publish_accepted(app: &Application, source: &Path, head: &str, case: &str) ->
             let approval = service::preview(app, selected.clone(), capability, &guard)?;
             assert_eq!(approval.action(), action);
             let review = serde_json::to_value(approval.review(&"a".repeat(64))?)?;
+            assert!(review.get("creation_mode").is_none());
             assert_eq!(
                 review.as_object().unwrap().len(),
                 example.as_object().unwrap().len()
@@ -1928,18 +2283,7 @@ fn publish_accepted(app: &Application, source: &Path, head: &str, case: &str) ->
                 };
                 let main = "refs/heads/main";
                 let base = git(&bare, &["rev-parse", main])?;
-                let advanced = git(
-                    &bare,
-                    &[
-                        "commit-tree",
-                        &format!("{base}^{{tree}}"),
-                        "-p",
-                        &base,
-                        "-m",
-                        "Advance the publication target",
-                    ],
-                )?;
-                git(&bare, &["update-ref", main, &advanced, &base])?;
+                let advanced = advance_target(&bare, &base)?;
                 let check_outcome = app.record_uncertain_delivery(&link)?;
                 let stale_refresh = refresh(&link.id)?;
                 let before = serde_json::to_value(journal::entries(&app.paths)?)?;
@@ -2168,6 +2512,7 @@ fn publish_accepted(app: &Application, source: &Path, head: &str, case: &str) ->
             .context("Inspect synthetic accepted publication preview")?;
     }
     assert_eq!(raw_preview["actions"], json!(["create"]), "{raw_preview}");
+    assert_eq!(raw_preview["creation_mode"], "push_and_open");
     let worker = usize::from(case == "input");
     assert_eq!(raw_preview["commits"][worker]["commit"], head);
     assert_eq!(
@@ -2190,9 +2535,7 @@ fn publish_accepted(app: &Application, source: &Path, head: &str, case: &str) ->
             && file["bytes"] == crate::snapshot::FILE_LIMIT
     }));
     assert!(!raw_preview.to_string().contains("private-b1-value"));
-    let mut command = json!({"kind":"pull_request","operation_id":Uuid::new_v4().to_string(),"target":target,
-        "action":"create","preview":raw_preview["preview"],"title":read_query["title"],"body":read_query["body"],
-        "method":raw_preview["method"],"prior":null,"feedback":null});
+    let mut command = publication_command(&raw_preview, "create");
     if case == "input" {
         assert!(request(app, command_path, command.clone()).is_err());
         assert!(remote_head()?.is_empty() && journal::entries(&app.paths)?.is_empty());
@@ -2224,6 +2567,7 @@ fn publish_accepted(app: &Application, source: &Path, head: &str, case: &str) ->
     let after_live_query =
         json!({"target":target,"title":null,"body":null,"method":null,"live":true});
     let after_live = request(app, preview_path, after_live_query.clone())?;
+    assert!(after_live.get("creation_mode").is_none());
     assert_eq!(after_live["pr_head"], head, "{after_live}");
     assert_eq!(after_live["title"], command["title"]);
     assert_eq!(after_live["body"], command["body"]);
@@ -2240,7 +2584,8 @@ fn publish_accepted(app: &Application, source: &Path, head: &str, case: &str) ->
         crate::scheduler::run_controls::refresh_places(&app.store)?;
     }
     {
-        let mut rework = journal::entries(&app.paths)?.pop().unwrap();
+        let opened = journal::entries(&app.paths)?.pop().unwrap();
+        let mut rework = opened.clone();
         rework.id = Uuid::new_v4().to_string();
         rework.action = "rework".into();
         let mut db = app.store.lock()?;
@@ -2332,6 +2677,7 @@ fn publish_accepted(app: &Application, source: &Path, head: &str, case: &str) ->
             reacquire(&tx, "attempt")?;
             assert_eq!(capacity(&tx)?["active"], 2);
             assert_eq!(capacity(&tx)?["parked"], json!([]));
+            target::checkpoint::tests::published_rework(&tx, opened, rework.clone())?;
         }
         tx.rollback()?;
         assert!(!reconcile::staged_rework(&db, &rework)?);
@@ -2377,27 +2723,7 @@ fn publish_accepted(app: &Application, source: &Path, head: &str, case: &str) ->
     let original_pr = edited.clone();
     // The PR keeps its creation-time base SHA while the target advances.
     let previous = original_pr["base"]["sha"].as_str().unwrap();
-    let subject = "Advance the publication target";
-    valid_message(subject)?;
-    let advanced = git(
-        &bare,
-        &[
-            "commit-tree",
-            &format!("{previous}^{{tree}}"),
-            "-p",
-            previous,
-            "-m",
-            subject,
-        ],
-    )?;
-    assert_eq!(
-        git(&bare, &["log", "-1", "--format=%B", &advanced])?,
-        subject
-    );
-    git(
-        &bare,
-        &["update-ref", "refs/heads/main", &advanced, previous],
-    )?;
+    let advanced = advance_target(&bare, previous)?;
     edited["title"] = json!("Updated on GitHub");
     edited["body"] = Value::Null;
     fs::write(&saved, serde_json::to_vec(&edited)?)?;
@@ -2425,9 +2751,7 @@ fn publish_accepted(app: &Application, source: &Path, head: &str, case: &str) ->
         json!(["merge", "rework"]),
         "{merge_preview}"
     );
-    let merge_command = json!({"kind":"pull_request","operation_id":Uuid::new_v4().to_string(),"target":target,
-        "action":"merge","preview":merge_preview["preview"],"title":merge_preview["title"],"body":merge_preview["body"],
-        "method":merge_preview["method"],"prior":merge_preview["operation_id"],"feedback":null});
+    let merge_command = publication_command(&merge_preview, "merge");
     let mut foreign = original_pr.clone();
     foreign["head"]["sha"] = original_pr["base"]["sha"].clone();
     fs::write(&saved, serde_json::to_vec(&foreign)?)?;
@@ -2474,17 +2798,12 @@ fn publish_accepted(app: &Application, source: &Path, head: &str, case: &str) ->
     );
     let repo = workspace::inspect_for_registration(source)?;
     let record = journal::entries(&app.paths)?.pop().unwrap();
+    assert!(json!(record).get("combined").is_none());
+    assert!(journal::matches_saved(&*app.store.lock()?, &record)?);
     let proof = record.integration.as_ref().unwrap();
     assert_eq!(proof.parent, advanced);
     assert!(dependencies::integrated(&repo, proof, &repo.head).is_err());
-    let mut fetch = workspace::workspace_git_command(source)?;
-    assert!(fetch
-        .env("GIT_ALLOW_PROTOCOL", "file")
-        .args(["fetch", "--no-write-fetch-head", "--no-tags"])
-        .arg(&bare)
-        .arg("refs/heads/main")
-        .status()?
-        .success());
+    fetch_main(source, &bare)?;
     let db = app.store.lock()?;
     assert!(dependencies::verified(
         &db,
@@ -2499,6 +2818,17 @@ fn publish_accepted(app: &Application, source: &Path, head: &str, case: &str) ->
         Some(Some(record.id.clone()))
     );
     Ok(before_merge)
+}
+
+fn fetch_main(source: &Path, bare: &Path) -> Result<()> {
+    assert!(workspace::workspace_git_command(source)?
+        .env("GIT_ALLOW_PROTOCOL", "file")
+        .args(["fetch", "--no-write-fetch-head", "--no-tags"])
+        .arg(bare)
+        .arg("refs/heads/main")
+        .status()?
+        .success());
+    Ok(())
 }
 
 #[test]

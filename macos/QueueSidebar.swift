@@ -149,6 +149,7 @@ private struct QueueRow: View {
     @FocusState private var focused: Bool
     @State private var hovered = false
 
+    private var advisory: String? { row.ticket?.targetNotice.targetAdvisory }
     private var decision: Bool { row.group == .needsYou }
     private var expanded: Bool { focused || studio.textScale > 1 }
     private var dense: Bool { studio.density == .dense && !expanded }
@@ -209,6 +210,7 @@ private struct QueueRow: View {
         if owner != row.title { parts.append(owner) }
         if let number = row.requestNumber { parts.append("Request \(number)") }
         parts.append(status)
+        if let advisory { parts.append(advisory) }
         if row.group != .done && !status.contains(row.summary) { parts.append(row.summary) }
         if !reason.isEmpty && reason != status && !row.summary.contains(reason) { parts.append(reason) }
         if let ticket = row.ticket { parts.append(ticket.task.prioritySummary) }
@@ -251,6 +253,10 @@ private struct QueueRow: View {
                     if expanded {
                         Text(verbatim: info.joined(separator: " · ")).fixedSize(horizontal: false, vertical: true)
                     } else {
+                        if let advisory {
+                            Text(verbatim: advisory).font(studio.secondary).foregroundColor(studio.colors.warning)
+                                .lineLimit(2).fixedSize(horizontal: false, vertical: true)
+                        }
                         if !dense { metadata }
                         if let action {
                             Text(verbatim: action).font(studio.secondary.weight(.medium))

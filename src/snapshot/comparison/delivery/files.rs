@@ -164,7 +164,13 @@ pub(crate) fn move_index(from: &Path, source: &str, to: &Path, destination: &str
     )
 }
 
-fn move_exclusive(from: &Dir, source: &str, to: &Dir, destination: &str) -> Result<()> {
+pub(crate) fn move_exclusive(from: &Dir, source: &str, to: &Dir, destination: &str) -> Result<()> {
+    for part in [source, destination] {
+        ensure!(
+            !matches!(part, "" | "." | "..") && !part.contains('/'),
+            "Expected a single file name."
+        );
+    }
     let source = CString::new(source)?;
     let destination = CString::new(destination)?;
     // SAFETY: both open directory descriptors and NUL-terminated single

@@ -28,6 +28,8 @@ pub(super) struct Record {
     pub pr_node: Option<String>,
     pub method: Option<String>,
     pub integration: Option<merge::Integration>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub combined: Option<publication::combined::Proof>,
     pub branch: String,
     pub target_branch: String,
     pub base: String,
@@ -149,6 +151,7 @@ pub(super) fn entries(paths: &InstancePaths) -> Result<Vec<Record>> {
                     ))
                 && (r.state == "merged") == r.integration.is_some()
                 && r.integration.as_ref().is_none_or(|proof| proof.valid(&r))
+                && r.combined.as_ref().is_none_or(|proof| proof.matches(&r))
                 && r.progress.len() <= 16
                 && r.progress.last() == Some(&r.reason),
             "Publication history changed."
@@ -194,15 +197,153 @@ pub(super) fn require_available(db: &Connection, repository: &str, task: &str) -
          OR EXISTS(SELECT 1 FROM freeze_intents WHERE attempt_id IN related AND state IN ('reserved','capturing','recovery_required'))
          OR EXISTS(SELECT 1 FROM rework_intents WHERE parent_attempt_id IN related AND state IN ('materializing','recovery_required'))
          OR EXISTS(SELECT 1 FROM sessions s JOIN role_generations g ON g.id=s.role_generation_id
-                   WHERE g.attempt_id IN related AND (s.status NOT IN ('exited','launch_failed')
-                     OR EXISTS(SELECT 1 FROM resume_invocations i WHERE i.session_id=s.id
-                       AND i.state NOT IN ('exited','proven_nondelivery'))))",
+                   WHERE g.attempt_id IN related AND s.status NOT IN ('exited','launch_failed'))",
         params![repository, task], |row| row.get(0))?;
     ensure!(!conflict, "Finish conflicting repository work, close the chat or resolve pending delivery before publishing.");
-    Ok(())
+    target::settlement::require_settled(db, Some(repository))
 }
 
 impl Record {
+    pub(super) fn completed_rework(
+        &self,
+        db: &Connection,
+        attempt: &str,
+        generation: &str,
+        head: &str,
+    ) -> Result<bool> {
+        self.transferred_to(db, attempt, generation, head, "owned")
+    }
+
+    fn transferred_to(
+        &self,
+        db: &Connection,
+        attempt: &str,
+        generation: &str,
+        head: &str,
+        owner: &str,
+    ) -> Result<bool> {
+        if self.action != "rework"
+            || self.state != "rework"
+            || self.published.as_ref() != Some(&self.head)
+            || self.pr_id.is_none()
+        {
+            return Ok(false);
+        }
+        // There may be local rework rounds between two published revisions.
+        Ok(db.query_row(
+            "WITH RECURSIVE lineage(id,operation,snapshot) AS (
+               SELECT o.attempt_id,NULL,NULL FROM task_branch_owners o
+               JOIN tasks t ON t.id=o.task_id JOIN projects p ON p.id=t.project_id
+               JOIN workspaces w ON w.id=o.workspace_id AND w.attempt_id=o.attempt_id
+               WHERE o.attempt_id=?1 AND o.generation=?2 AND o.head=?3 AND o.state=?15
+                 AND o.task_id=?4 AND o.branch=?5 AND t.project_id=?6
+                 AND w.repository_identity=p.repository_identity
+                 AND (?7 IS NULL OR w.repository_identity=?7)
+               UNION
+               SELECT p.attempt_id,i.operation_id,i.snapshot_id FROM lineage l
+               JOIN task_branch_owners o ON o.attempt_id=l.id
+               JOIN attempts a ON a.id=l.id AND a.task_id=o.task_id AND a.parent_attempt_id=o.parent
+               JOIN rework_intents i ON i.new_attempt_id=a.id AND i.parent_attempt_id=o.parent
+                 AND i.state='completed'
+               JOIN workspaces w ON w.id=o.workspace_id AND w.attempt_id=a.id AND w.state='ready'
+                 AND w.base_revision=a.base_revision
+                 AND json_extract(w.policy_json,'$.lineage_snapshot_id')=i.snapshot_id
+               JOIN task_branch_owners p ON p.attempt_id=o.parent AND p.task_id=o.task_id
+                 AND p.branch=o.branch AND p.state='retained'
+               JOIN attempts b ON b.id=p.attempt_id AND b.task_id=p.task_id AND b.status='reworked'
+                 AND b.base_revision=a.base_revision AND b.rowid<a.rowid
+               JOIN workspaces v ON v.id=p.workspace_id AND v.attempt_id=b.id AND v.state='ready'
+                 AND v.repository_identity=w.repository_identity AND v.base_revision=b.base_revision
+                 AND v.path!=w.path
+               JOIN snapshots s ON s.id=i.snapshot_id AND s.attempt_id=b.id
+                 AND s.workspace_id=v.id AND s.complete=1 AND s.candidate_head=p.head
+                 AND s.snapshot_base=p.head AND s.original_base=b.base_revision
+                 AND s.workspace_hash=s.manifest_hash)
+             SELECT EXISTS(SELECT 1 FROM lineage l
+               JOIN attempts a ON a.id=l.id AND a.accepted_snapshot_id=l.snapshot
+               JOIN snapshots s ON s.id=l.snapshot AND s.manifest_hash=a.candidate_hash
+               JOIN task_branch_owners o ON o.attempt_id=l.id
+               WHERE l.id=?8 AND l.operation=?9 AND l.snapshot=?10 AND a.candidate_hash=?11
+                 AND a.human_acceptance_at IS NOT NULL AND a.base_revision=?12
+                 AND o.head=?13 AND o.generation=?14)",
+            params![
+                attempt,
+                generation,
+                head,
+                self.target.task_id,
+                self.branch,
+                self.target.project_id,
+                self.repository_identity,
+                self.target.attempt_id,
+                self.id,
+                self.target.snapshot_id,
+                self.target.candidate_hash,
+                self.base,
+                self.head,
+                self.generation,
+                owner
+            ],
+            |row| row.get(0),
+        )?)
+    }
+
+    pub(super) fn reviewed_source(
+        &self,
+        db: &Connection,
+        s: &target::model::Source,
+    ) -> Result<bool> {
+        if self.pending()
+            || self.target.task_id != s.task_id
+            || self.branch != s.branch
+            || self.base != s.base
+        {
+            return Ok(false);
+        }
+        if self.target.attempt_id != s.attempt_id {
+            return self.completed_rework(db, &s.attempt_id, &s.branch_generation, &s.head);
+        }
+        Ok(self.state != "rework"
+            && self.head == s.head
+            && self.generation == s.branch_generation
+            && self.target.candidate_hash == s.candidate_hash
+            && Some(&self.target.snapshot_id) == s.accepted_snapshot_id.as_ref())
+    }
+
+    pub(super) fn precedes(&self, db: &Connection, next: &Self, current: &str) -> Result<bool> {
+        if !self.same_series(next)
+            || self.state == "merged"
+            || (self.pending()
+                && (self.action == "rework" || next.action != "refresh" || next.pending()))
+            || (self.pr_id.is_some()
+                && (self.pr_id != next.pr_id
+                    || self.pr_node != next.pr_node
+                    || self.number != next.number))
+            || (next.published != self.published && next.published.as_ref() != Some(&next.head))
+            || (next.state == "rework"
+                && (self.pr_id.is_none() || self.published.as_ref() != Some(&self.head)))
+        {
+            return Ok(false);
+        }
+        if self.target.attempt_id == next.target.attempt_id {
+            return Ok(self.state != "rework"
+                && self.target == next.target
+                && self.generation == next.generation
+                && self.head == next.head);
+        }
+        let owner = if next.target.attempt_id == current {
+            "owned"
+        } else {
+            "retained"
+        };
+        self.transferred_to(
+            db,
+            &next.target.attempt_id,
+            &next.generation,
+            &next.head,
+            owner,
+        )
+    }
+
     // A restored database may precede several durable journal writes.
     pub fn can_advance_to(&self, next: &Self) -> bool {
         match (
@@ -246,6 +387,30 @@ impl Record {
             && self.hook_session.is_none()
     }
 
+    fn same_series(&self, prior: &Record) -> bool {
+        self.registration == prior.registration
+            && self.repository == prior.repository
+            && self.repo_id == prior.repo_id
+            && self.repo_node == prior.repo_node
+            && self.branch == prior.branch
+            && self.target_branch == prior.target_branch
+            && self.base == prior.base
+            && self.selected_input == prior.selected_input
+            && self.actor == prior.actor
+            && self.actor_id == prior.actor_id
+            && self.visibility == prior.visibility
+    }
+
+    fn same_destination(&self, prior: &Record) -> bool {
+        self.same_series(prior)
+            && self.target == prior.target
+            && self.generation == prior.generation
+            && self.repository_identity.is_some()
+            && self.repository_identity == prior.repository_identity
+            && self.target_head == prior.target_head
+            && self.head == prior.head
+    }
+
     fn recovery_key(&self, prior: &Record) -> Result<Option<String>> {
         if prior.state != "interrupted"
             || prior.action != "create"
@@ -256,23 +421,7 @@ impl Record {
             || self.prior.as_ref() != Some(&prior.id)
             || self.hook_session.is_some()
             || !self.no_publication()
-            || self.target != prior.target
-            || self.registration != prior.registration
-            || self.generation != prior.generation
-            || self.repository != prior.repository
-            || self.repository_identity.is_none()
-            || self.repository_identity != prior.repository_identity
-            || self.repo_id != prior.repo_id
-            || self.repo_node != prior.repo_node
-            || self.branch != prior.branch
-            || self.target_branch != prior.target_branch
-            || self.target_head != prior.target_head
-            || self.base != prior.base
-            || self.selected_input != prior.selected_input
-            || self.head != prior.head
-            || self.actor != prior.actor
-            || self.actor_id != prior.actor_id
-            || self.visibility != prior.visibility
+            || !self.same_destination(prior)
         {
             return Ok(None);
         }
@@ -380,6 +529,10 @@ impl Record {
             (self.unpublished_target.is_none() || self.proven_unpublished())
                 && (state == "merged") == self.integration.is_some()
                 && self
+                    .combined
+                    .as_ref()
+                    .is_none_or(|proof| proof.matches(self))
+                && self
                     .integration
                     .as_ref()
                     .is_none_or(|proof| proof.valid(self)),
@@ -391,7 +544,44 @@ impl Record {
         fs::File::open(dir)?.sync_all()?;
         Ok(())
     }
+
+    fn require_confirmation(
+        &self,
+        db: &Connection,
+        observed: &publication::combined::Confirmation,
+    ) -> Result<()> {
+        let prior = &observed.prior;
+        ensure!(
+            self.prior.as_ref() == Some(&prior.id)
+                && self.same_destination(prior)
+                && self.number == prior.number
+                && self.pr_id == prior.pr_id
+                && self.pr_node == prior.pr_node
+                && self.text_hash == prior.text_hash
+                && self.combined == prior.combined
+                && self.method == prior.method
+                && self.published == prior.published,
+            "Refresh the original pull request before confirming the squash."
+        );
+        observed.recheck(
+            db,
+            self.integration
+                .as_ref()
+                .context("Missing squash result.")?,
+        )
+    }
+
     pub fn save(&mut self, app: &Application, state: &str, reason: &str) -> Result<()> {
+        self.save_checked(app, state, reason, None)
+    }
+
+    pub fn save_checked(
+        &mut self,
+        app: &Application,
+        state: &str,
+        reason: &str,
+        confirmation: Option<&publication::combined::Confirmation>,
+    ) -> Result<()> {
         // Only a recorded intent can need an outcome after another reader took the lock.
         let _journal = if self.pending() {
             crate::snapshot::comparison::delivery::acquire_for_outcome(&app.paths.artifacts)?
@@ -414,6 +604,37 @@ impl Record {
                     .context("Check the publication repository.")?,
                 &self.target.task_id,
             )?;
+        }
+        if state == "merged"
+            || (self.action != "refresh"
+                && matches!(
+                    state,
+                    "interrupted"
+                        | "pushing"
+                        | "updating"
+                        | "creating"
+                        | "merging"
+                        | "open"
+                        | "pushed"
+                ))
+        {
+            if self.action == "refresh" && self.combined.is_some() {
+                let observed = confirmation.context("Refresh the verified squash result.")?;
+                self.require_confirmation(&tx, observed)?;
+                ensure!(
+                    !app.is_draining(),
+                    "Refresh to check the squash after restart."
+                );
+            } else {
+                publication::combined::current(
+                    &tx,
+                    &self.target.attempt_id,
+                    self.combined.as_ref(),
+                )?;
+            }
+            if self.combined.is_some() {
+                checks::evidence(&tx, &self.target)?;
+            }
         }
         self.persist(&app.paths, state, reason)?;
         super::reconcile::write(&tx, self)?;

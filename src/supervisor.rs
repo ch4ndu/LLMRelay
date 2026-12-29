@@ -194,6 +194,18 @@ fn set_nonblocking(fd: &impl AsRawFd) -> std::io::Result<()> {
     Ok(())
 }
 
+enum StartupCursor {
+    Ordinary,
+    Deferred(Option<u64>),
+    Published,
+}
+
+enum StartupRead {
+    Capturing,
+    Failed,
+    UnconfirmedFailure,
+}
+
 struct StartupCapture {
     reader: Option<std::fs::File>,
     private_output: bool,
@@ -201,7 +213,8 @@ struct StartupCapture {
     store: Store,
     session_id: String,
     transcript_epoch: String,
-    failed: bool,
+    read: StartupRead,
+    cursor: StartupCursor,
     launch_anchor: std::path::PathBuf,
     leader: Option<ProcessGenerationAnchor>,
     provider: Option<ProcessGenerationAnchor>,
@@ -221,12 +234,29 @@ impl StartupCapture {
             .context("PTY has no readable descriptor")?;
         // Own the descriptor even if failure cleanup drops the session master.
         let reader = unsafe { BorrowedFd::borrow_raw(fd) }.try_clone_to_owned()?;
-        let private_output = store.lock()?.query_row(
+        let (private_output, dedicated): (bool, bool) = store.lock()?.query_row(
             "SELECT EXISTS(SELECT 1 FROM sessions s JOIN role_generations g ON g.id=s.role_generation_id
              JOIN attempts a ON a.id=g.attempt_id JOIN task_workspace_plans p ON p.task_id=a.task_id
              WHERE s.id=?1 AND p.reserved_base IS NOT NULL AND
-                (json_array_length(p.review_json,'$.copies')>0 OR json_array_length(p.review_json,'$.commands')>0))",
-            [session_id], |r| r.get(0),
+                (json_array_length(p.review_json,'$.copies')>0 OR json_array_length(p.review_json,'$.commands')>0)),
+             EXISTS(SELECT 1 FROM sessions s JOIN role_generations g ON g.id=s.role_generation_id
+             JOIN attempts a ON a.id=g.attempt_id
+             JOIN resume_invocations i ON i.session_id=s.id AND i.transcript_epoch=s.transcript_epoch
+               AND i.resume_ordinal=s.resume_count AND i.state='spawning'
+               AND i.prior_transcript_epoch!=s.transcript_epoch
+             JOIN trip_review_resumes m ON m.invocation_id=i.id AND m.dedicated=1
+             JOIN review_requests r ON r.id=m.request_id AND r.session_id=s.id
+               AND r.role_generation_id=g.id AND r.attempt_id=a.id AND r.settings_revision=g.config_revision
+               AND r.review_kind='code' AND r.candidate_hash=a.candidate_hash
+               AND r.delivery_state='launching' AND r.budget_spent_at IS NULL AND r.ambiguity_state='none'
+               AND r.verdict IS NULL
+             WHERE s.id=?1 AND s.transcript_epoch=?2 AND s.status='launch_reserved' AND s.launch_state='spawning'
+               AND s.validation_cell IS NULL AND g.role='code_reviewer' AND g.status='launch_reserved'
+               AND NOT EXISTS(SELECT 1 FROM workflow_run_bindings w WHERE w.attempt_id=a.id AND w.family='single_agent')
+               AND r.id=CASE WHEN json_valid(s.invocation_input_json)
+                         THEN json_extract(s.invocation_input_json,'$.review_request_id') END)",
+            [session_id, transcript_epoch],
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
         Ok(Self {
             private_output,
@@ -235,7 +265,12 @@ impl StartupCapture {
             store,
             session_id: session_id.to_owned(),
             transcript_epoch: transcript_epoch.to_owned(),
-            failed: false,
+            read: StartupRead::Capturing,
+            cursor: if dedicated {
+                StartupCursor::Deferred(None)
+            } else {
+                StartupCursor::Ordinary
+            },
             launch_anchor: launch_anchor.to_path_buf(),
             leader: None,
             provider: None,
@@ -293,16 +328,102 @@ impl StartupCapture {
     }
 
     fn record_failure(&mut self, reason: &str) {
-        if self.failed {
+        if !matches!(self.read, StartupRead::Capturing) {
             return;
         }
-        self.failed = true;
-        if let Err(error) =
-            self.store
-                .record_capture_failure(&self.session_id, &self.transcript_epoch, reason)
-        {
+        if let Err(error) = self.persist_failure(reason) {
             tracing::error!(session_id = %self.session_id, error = %error, "startup capture failure persistence failed");
+            if !matches!(self.cursor, StartupCursor::Ordinary) {
+                self.read = StartupRead::UnconfirmedFailure;
+                return;
+            }
         }
+        self.read = StartupRead::Failed;
+    }
+
+    fn persist_failure(&self, reason: &str) -> Result<()> {
+        self.store
+            .record_capture_failure(&self.session_id, &self.transcript_epoch, reason)?;
+        // The Store's epoch-guarded update can succeed without touching a row.
+        if !matches!(self.cursor, StartupCursor::Ordinary) {
+            self.store.lock()?.query_row(
+                "SELECT 1 FROM sessions WHERE id=?1 AND transcript_epoch=?2
+                 AND capture_state='failed' AND capture_error=?3",
+                [
+                    self.session_id.as_str(),
+                    self.transcript_epoch.as_str(),
+                    reason,
+                ],
+                |_| Ok(()),
+            )?;
+        }
+        Ok(())
+    }
+
+    fn require_recorded(&self) -> std::io::Result<()> {
+        if matches!(self.read, StartupRead::UnconfirmedFailure) {
+            return Err(std::io::Error::other(
+                "Startup output failure could not be saved. Check session recovery before retrying.",
+            ));
+        }
+        Ok(())
+    }
+
+    fn finish_refusal(&mut self, mut failure: SpawnFailure) -> SpawnFailure {
+        if !matches!(self.cursor, StartupCursor::Deferred(_)) {
+            return failure;
+        }
+        let SpawnFailure::ProvenNondelivery {
+            owned_process_state,
+            reason,
+            ..
+        } = &mut failure
+        else {
+            return failure;
+        };
+        let OwnedProcessState::Quiescent {
+            root_pid,
+            process_group_id,
+            members,
+        } = owned_process_state
+        else {
+            return failure;
+        };
+        self.drain_available();
+        if let Err(error) = self.require_recorded() {
+            // Keep the provider refusal unspent, but fence restoration until recovery.
+            *owned_process_state = OwnedProcessState::Uncertain {
+                root_pid: *root_pid,
+                process_group_id: *process_group_id,
+                members: std::mem::take(members),
+            };
+            reason.push_str(&format!(" {error}"));
+        } else {
+            drop(self.reader.take());
+        }
+        failure
+    }
+
+    // Frames already belong to the new epoch. Its cursor must replace the
+    // predecessor's only once, before a handle or reader can advance it.
+    fn publish_cursor(&mut self) -> Result<()> {
+        if let StartupCursor::Deferred(sequence) = self.cursor {
+            self.cursor = StartupCursor::Published;
+            if let Some(sequence) = sequence {
+                self.store.set_transcript_sequence(
+                    &self.session_id,
+                    &self.transcript_epoch,
+                    sequence,
+                )?;
+                self.store.lock()?.query_row(
+                    "SELECT 1 FROM sessions WHERE id=?1 AND transcript_epoch=?2 AND transcript_last_sequence=?3",
+                    rusqlite::params![self.session_id, self.transcript_epoch, sequence],
+                    |_| Ok(()),
+                ).context("Could not confirm the startup transcript position")?;
+            }
+        }
+        self.require_recorded()?;
+        Ok(())
     }
 
     fn drain_available(&mut self) {
@@ -338,12 +459,12 @@ impl StartupCapture {
                     self.record_failure(&format!("startup PTY read failure: {error}"));
                     return;
                 }
-                Ok(count) if !self.failed && !self.private_output => match self
-                    .transcript
-                    .append(&buffer[..count])
-                {
+                Ok(_) if self.private_output || !matches!(self.read, StartupRead::Capturing) => {}
+                Ok(count) => match self.transcript.append(&buffer[..count]) {
                     Ok(Some(frame)) => {
-                        if let Err(error) = self.store.set_transcript_sequence(
+                        if let StartupCursor::Deferred(sequence) = &mut self.cursor {
+                            *sequence = Some(frame.sequence);
+                        } else if let Err(error) = self.store.set_transcript_sequence(
                             &self.session_id,
                             &self.transcript_epoch,
                             frame.sequence,
@@ -356,7 +477,6 @@ impl StartupCapture {
                         self.record_failure(&format!("startup transcript sink failure: {error:#}"));
                     }
                 },
-                Ok(_) => {}
             }
         }
     }
@@ -366,6 +486,9 @@ impl Drop for StartupCapture {
     fn drop(&mut self) {
         if self.reader.is_some() {
             self.drain_available();
+            if let Err(error) = self.publish_cursor() {
+                tracing::warn!(session_id = %self.session_id, error = %error, "startup transcript publication failed");
+            }
             self.record_failure("PTY capture stopped before verified reader ownership");
         }
     }
@@ -717,6 +840,7 @@ impl From<ProcessInfo> for ObservedProcessIdentity {
 pub enum SpawnFailure {
     ProvenNondelivery {
         reason: String,
+        target_held: bool,
         owned_process_state: OwnedProcessState,
         inventory_unavailable: Option<anyhow::Error>,
     },
@@ -764,8 +888,17 @@ impl OwnedProcessState {
 }
 
 impl SpawnFailure {
+    fn admission(error: anyhow::Error) -> Self {
+        let mut failure = Self::proven(&error);
+        if let Self::ProvenNondelivery { target_held, .. } = &mut failure {
+            *target_held = crate::delivery::target::gate::held(&error);
+        }
+        failure
+    }
+
     fn proven(error: impl std::fmt::Display) -> Self {
         Self::ProvenNondelivery {
+            target_held: false,
             reason: error.to_string(),
             owned_process_state: OwnedProcessState::Quiescent {
                 root_pid: None,
@@ -778,6 +911,7 @@ impl SpawnFailure {
 
     fn inventory_unavailable(error: anyhow::Error) -> Self {
         Self::ProvenNondelivery {
+            target_held: false,
             reason: "no agent was started because the process table could not be read".into(),
             owned_process_state: OwnedProcessState::Quiescent {
                 root_pid: None,
@@ -804,6 +938,9 @@ impl std::fmt::Display for SpawnFailure {
 impl std::error::Error for SpawnFailure {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
+            Self::ProvenNondelivery {
+                target_held: true, ..
+            } => Some(&crate::delivery::target::gate::Held),
             Self::ProvenNondelivery {
                 inventory_unavailable: Some(error),
                 ..
@@ -1056,6 +1193,12 @@ impl Supervisor {
                 .store
                 .agy_session_scope(session_id, transcript_epoch, prior.is_some())
                 .map_err(SpawnFailure::proven)?;
+            crate::operations::target_admission::spawn(
+                &*self.store.lock().map_err(SpawnFailure::proven)?,
+                session_id,
+                transcript_epoch,
+            )
+            .map_err(SpawnFailure::admission)?;
             let role = crate::providers::agy_launch::prepare(
                 launch,
                 &self.store.compatibility_bundles,
@@ -1118,8 +1261,7 @@ impl Supervisor {
                 monotonic_deadline,
                 dispatch_enabled,
             )
-            .context("persist native spawn intent")
-            .map_err(SpawnFailure::proven)?;
+            .map_err(SpawnFailure::admission)?;
         let spawn_baseline = self
             .process_inventory(Stage::SessionInventory)
             .map_err(SpawnFailure::inventory_unavailable)?;
@@ -1142,11 +1284,22 @@ impl Supervisor {
             &anchor_path,
         )
         .map_err(SpawnFailure::proven)?;
-        let mut child = pair
-            .slave
-            .spawn_command(command)
-            .with_context(|| format!("launch {} in PTY", launch.executable.display()))
-            .map_err(SpawnFailure::proven)?;
+        let spawn_child = || {
+            if matches!(owner, SessionOwner::RoleGeneration(_)) {
+                let mut db = self
+                    .store
+                    .admission_connection()
+                    .map_err(SpawnFailure::proven)?;
+                let read = db.transaction().map_err(SpawnFailure::proven)?;
+                crate::operations::target_admission::spawn(&read, session_id, transcript_epoch)
+                    .map_err(SpawnFailure::admission)?;
+            }
+            pair.slave
+                .spawn_command(command)
+                .with_context(|| format!("launch {} in PTY", launch.executable.display()))
+                .map_err(SpawnFailure::proven)
+        };
+        let mut child = spawn_child().map_err(|error| startup_capture.finish_refusal(error))?;
         // Retain the service's slave until final capture, even if the wrapper exits.
         startup_capture.drain_available();
         let child_pid = child.process_id();
@@ -1503,6 +1656,15 @@ impl Supervisor {
                 error.context("persist provider process identity"),
             ));
         }
+        if let Err(error) = startup_capture.publish_cursor() {
+            return Err(self.classify_spawn_failure(
+                &mut startup_capture,
+                child.as_mut(),
+                Some(leader_pid),
+                Some(process_group_id),
+                error,
+            ));
+        }
         let mut known_members = HashMap::new();
         known_members.insert(leader_pid, leader_anchor.native_start_marker.clone());
         known_members.insert(pid, native_start_marker);
@@ -1571,7 +1733,7 @@ impl Supervisor {
         let capture_handle = Arc::clone(&handle);
         let private_output = startup_capture.private_output;
         startup_capture.drain_available();
-        if let Err(error) = std::thread::Builder::new().name(format!("pty-{session_id}")).spawn(move || {
+        let read_output = move || {
             let _pending = ReaderPending(Arc::clone(&capture_handle.reader_pending));
             let mut buffer = vec![0_u8; 16 * 1024];
             let mut sink_failed = false;
@@ -1582,24 +1744,38 @@ impl Supervisor {
                         capture_complete = true;
                         break;
                     }
-                    Ok(count) if !sink_failed && !private_output => match transcript.append(&buffer[..count]) {
-                        Ok(Some(frame)) => {
-                            if let Err(error) = store.set_transcript_sequence(&tracked_session, &tracked_epoch, frame.sequence) {
-                                tracing::warn!(session_id = %tracked_session, error = %error, "transcript cursor persistence failed");
+                    Ok(count) if !sink_failed && !private_output => {
+                        match transcript.append(&buffer[..count]) {
+                            Ok(Some(frame)) => {
+                                if let Err(error) = store.set_transcript_sequence(
+                                    &tracked_session,
+                                    &tracked_epoch,
+                                    frame.sequence,
+                                ) {
+                                    tracing::warn!(session_id = %tracked_session, error = %error, "transcript cursor persistence failed");
+                                }
+                            }
+                            Ok(None) => {}
+                            Err(error) => {
+                                sink_failed = true;
+                                if let Err(store_error) = store.record_capture_failure(
+                                    &tracked_session,
+                                    &tracked_epoch,
+                                    &format!("transcript sink failure: {error:#}"),
+                                ) {
+                                    tracing::error!(session_id = %tracked_session, error = %store_error, "capture failure persistence also failed");
+                                }
                             }
                         }
-                        Ok(None) => {}
-                        Err(error) => {
-                            sink_failed = true;
-                            if let Err(store_error) = store.record_capture_failure(&tracked_session, &tracked_epoch, &format!("transcript sink failure: {error:#}")) {
-                                tracing::error!(session_id = %tracked_session, error = %store_error, "capture failure persistence also failed");
-                            }
-                        }
-                    },
+                    }
                     Ok(_) => {}
                     Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
                     Err(error) => {
-                        if let Err(store_error) = store.record_capture_failure(&tracked_session, &tracked_epoch, &format!("PTY read failure: {error}")) {
+                        if let Err(store_error) = store.record_capture_failure(
+                            &tracked_session,
+                            &tracked_epoch,
+                            &format!("PTY read failure: {error}"),
+                        ) {
                             tracing::error!(session_id = %tracked_session, error = %store_error, "capture failure persistence also failed");
                         }
                         break;
@@ -1628,10 +1804,19 @@ impl Supervisor {
                     output_tail.as_deref(),
                 ) {
                     Ok(true) => {}
-                    Ok(false) => tracing::warn!(session_id = %tracked_session, "PTY capture completion no longer matches the active session binding"),
-                    Err(error) => tracing::error!(session_id = %tracked_session, error = %error, "capture completion persistence failed"),
+                    Ok(false) => {
+                        tracing::warn!(session_id = %tracked_session, "PTY capture completion no longer matches the active session binding")
+                    }
+                    Err(error) => {
+                        tracing::error!(session_id = %tracked_session, error = %error, "capture completion persistence failed")
+                    }
                 }
             }
+        };
+        if let Err(error) = startup_capture.require_recorded().and_then(|()| {
+            std::thread::Builder::new()
+                .name(format!("pty-{session_id}"))
+                .spawn(read_output)
         }) {
             if let Ok(mut sessions) = self.sessions.write() {
                 sessions.remove(session_id);
@@ -1775,11 +1960,12 @@ impl Supervisor {
         let reason = reason.to_string();
         capture.drain_available();
         let owned_process_state = self.cleanup_owned_processes(child, root_pid, process_group_id);
-        SpawnFailure::ProvenNondelivery {
+        capture.finish_refusal(SpawnFailure::ProvenNondelivery {
             reason,
+            target_held: false,
             owned_process_state,
             inventory_unavailable: None,
-        }
+        })
     }
 
     fn classify_pidless_spawn_failure(
@@ -3964,6 +4150,11 @@ impl Supervisor {
             .lock()
             .map_err(|_| anyhow!("AGY turn state poisoned"))?;
         if let Some(turn) = agy.as_mut().filter(|turn| !turn.submitted) {
+            crate::operations::target_admission::spawn(
+                &*self.store.lock()?,
+                &binding.session_id,
+                &binding.transcript_epoch,
+            )?;
             // A failed or partial PTY write is ambiguous. Never replay the marker.
             turn.submitted = true;
             let mut input = handle
@@ -4984,6 +5175,283 @@ mod tests {
                    '2026-01-01T00:00:00Z','2026-01-01T00:00:00Z');",
             )
             .unwrap();
+    }
+
+    #[test]
+    fn dedicated_recheck_preserves_capture_on_pre_child_refusal() -> Result<()> {
+        refused_recheck_capture(None)
+    }
+
+    #[test]
+    fn dedicated_recheck_preserves_capture_on_wrapper_refusal() -> Result<()> {
+        refused_recheck_capture(Some(LaunchHandshake::PreProviderSpawnFailed {
+            reason: "wrapper refused".into(),
+        }))
+    }
+
+    fn recheck_capture(
+        master: &dyn MasterPty,
+        dedicated: bool,
+    ) -> Result<(std::path::PathBuf, Store, StartupCapture)> {
+        let root = std::env::temp_dir().join(format!("agentpane-recheck-{}", uuid::Uuid::new_v4()));
+        let prior = TranscriptSink::create(&root, "s", "prior")?;
+        prior.append(b"review ")?;
+        prior.append(b"output")?;
+        let store = Store::open(&root.join("state.sqlite3"))?;
+        // Start at the stored capture boundary. The target review contracts exercise admission.
+        store.lock()?.execute_batch(
+            r#"INSERT INTO projects(id,display_name,repository_path,repository_identity,base_revision,created_at,updated_at)
+                 VALUES('p','Project','/fixture','repo','base',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP);
+               INSERT INTO tasks(id,project_id,title,lifecycle,created_at,updated_at)
+                 VALUES('t','p','Task','in_progress',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP);
+               INSERT INTO attempts(id,task_id,context_id,phase,base_revision,configuration_revision,status,candidate_hash,created_at,updated_at)
+                 VALUES('a','t','context','code_review','base',1,'running','candidate',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP);
+               INSERT INTO role_generations(id,attempt_id,role,provider,generation,config_revision,status,authority_generation,created_at,updated_at)
+                 VALUES('g','a','code_reviewer','codex',1,1,'launch_reserved','generation',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP);
+               INSERT INTO sessions(id,role_generation_id,provider,status,launch_state,launch_config_json,executable_version,
+                   native_session_id,transcript_epoch,launch_boot_identity,capability_key,capability_identity_json,
+                   capture_state,exit_json,created_at,updated_at)
+                 VALUES('s','g','codex','exited','finished','{}','fixture','native','prior','boot','key','{}','complete',
+                   '{"process_group_quiescent":true}',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP);"#,
+        )?;
+        store.set_transcript_sequence("s", "prior", prior.sequence()?)?;
+        drop(prior);
+        store.lock()?.execute_batch(
+            r#"INSERT INTO review_requests(id,attempt_id,review_kind,candidate_hash,role_generation_id,session_id,
+                   settings_revision,prompt_hash,handoff_hash,delivery_state,created_at,updated_at)
+                 VALUES('repeat','a','code','candidate','g','s',1,'prompt','handoff','launching',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP);
+               INSERT INTO resume_invocations(id,session_id,resume_ordinal,transcript_epoch,launch_config_json,capability_key,
+                   capability_identity_json,state,prior_transcript_epoch,prior_exit_json,prior_launch_boot_identity,created_at,updated_at)
+                 SELECT 'turn',id,resume_count+1,'attempted',launch_config_json,capability_key,capability_identity_json,
+                   'spawning',transcript_epoch,exit_json,launch_boot_identity,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP FROM sessions WHERE id='s';
+               UPDATE sessions SET status='launch_reserved',launch_state='spawning',transcript_epoch='attempted',
+                   exit_json=NULL,resume_count=resume_count+1,invocation_input_json='{"review_request_id":"repeat"}' WHERE id='s';"#,
+        )?;
+        store.lock()?.execute(
+            "INSERT INTO trip_review_resumes(invocation_id,request_id,dedicated) VALUES('turn','repeat',?1)",
+            [dedicated],
+        )?;
+
+        let capture = StartupCapture::new(
+            master,
+            TranscriptSink::create(&root, "s", "attempted")?,
+            store.clone(),
+            "s",
+            "attempted",
+            &root.join("anchor"),
+        )?;
+        Ok((root, store, capture))
+    }
+
+    fn startup_output(
+        master: &dyn MasterPty,
+        capture: &mut StartupCapture,
+        bytes: &[u8],
+    ) -> Result<()> {
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let before = capture.transcript.sequence()?;
+        let mut slave = std::fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_NOCTTY)
+            .open(master.tty_name().context("missing PTY slave")?)?;
+        slave.write_all(bytes)?;
+        let deadline = std::time::Instant::now() + StdDuration::from_secs(1);
+        while capture.transcript.sequence()? == before && std::time::Instant::now() < deadline {
+            capture.drain_available();
+            std::thread::yield_now();
+        }
+        assert_eq!(capture.transcript.sequence()?, before + 1);
+        Ok(())
+    }
+
+    fn refused_recheck_capture(ack: Option<LaunchHandshake>) -> Result<()> {
+        use base64::Engine;
+
+        let pair = native_pty_system().openpty(PtySize::default())?;
+        let (root, store, mut capture) = recheck_capture(pair.master.as_ref(), true)?;
+        let wrapper = ack.is_some();
+        let failure = match ack {
+            Some(LaunchHandshake::PreProviderSpawnFailed { reason }) => {
+                let leader = ProcessGenerationAnchor {
+                    pid: 2_000_000_006,
+                    process_group_id: 2_000_000_006,
+                    native_start_marker: "refused-wrapper".into(),
+                    boot_identity: "boot".into(),
+                };
+                store.record_session_anchor("s", "attempted", &leader)?;
+                let owned_process_state = OwnedProcessState::Quiescent {
+                    root_pid: Some(leader.pid),
+                    process_group_id: Some(leader.process_group_id),
+                    members: Vec::new(),
+                };
+                capture.leader = Some(leader);
+                startup_output(pair.master.as_ref(), &mut capture, reason.as_bytes())?;
+                SpawnFailure::ProvenNondelivery {
+                    reason,
+                    target_held: false,
+                    owned_process_state,
+                    inventory_unavailable: None,
+                }
+            }
+            None => SpawnFailure::admission(crate::delivery::target::gate::Held.into()),
+            _ => bail!("expected pre-provider refusal"),
+        };
+        let failure = capture.finish_refusal(failure);
+        drop(capture);
+        let SpawnFailure::ProvenNondelivery {
+            reason,
+            owned_process_state,
+            target_held,
+            ..
+        } = failure
+        else {
+            bail!("expected proven nondelivery");
+        };
+        assert!(owned_process_state.is_quiescent());
+        let (pid, group, members) = owned_process_state.evidence();
+        assert_eq!(target_held, !wrapper);
+        assert_eq!(pid.is_some(), wrapper);
+        store.record_session_spawn_uncertainty("s", pid, group, members)?;
+        store.restore_resume_after_proven_nondelivery("s", &reason)?;
+        let restored: (String, Option<String>, u64) = store.lock()?.query_row(
+            "SELECT s.capture_state,s.capture_error,s.transcript_last_sequence
+             FROM sessions s JOIN resume_invocations i ON i.session_id=s.id AND i.resume_ordinal=s.resume_count
+             JOIN trip_review_resumes m ON m.invocation_id=i.id AND m.dedicated
+             JOIN review_requests r ON r.id=m.request_id AND r.session_id=s.id
+             WHERE s.id='s' AND s.status='exited' AND s.transcript_epoch='prior' AND s.exit_json=i.prior_exit_json
+               AND i.state='proven_nondelivery' AND r.id='repeat' AND r.delivery_state='nondelivered'
+               AND r.budget_spent_at IS NULL",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+        let frames = transcript::read_frames(&root, "s", None, 0, 4096)?.frames;
+        drop(store);
+        std::fs::remove_dir_all(root)?;
+        let mut expected = vec![("prior", 1, "review "), ("prior", 2, "output")];
+        if wrapper {
+            expected.push(("attempted", 1, reason.as_str()));
+        }
+        assert_eq!(frames.len(), expected.len());
+        for (frame, (epoch, sequence, text)) in frames.iter().zip(expected) {
+            assert_eq!((frame.epoch.as_str(), frame.sequence), (epoch, sequence));
+            assert_eq!(
+                base64::engine::general_purpose::STANDARD.decode(&frame.data)?,
+                text.as_bytes()
+            );
+        }
+        assert_eq!(restored, ("complete".into(), None, 2));
+        Ok(())
+    }
+
+    fn startup_state(store: &Store) -> Result<(String, Option<String>, u64)> {
+        Ok(store.lock()?.query_row(
+            "SELECT capture_state,capture_error,transcript_last_sequence FROM sessions
+             WHERE id='s' AND transcript_epoch='attempted'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?)
+    }
+
+    #[test]
+    fn dedicated_recheck_abandonment_and_ordinary_refusal_keep_attempted_output() -> Result<()> {
+        for dedicated in [true, false] {
+            let pair = native_pty_system().openpty(PtySize::default())?;
+            let (root, store, mut capture) = recheck_capture(pair.master.as_ref(), dedicated)?;
+            startup_output(pair.master.as_ref(), &mut capture, b"diagnostic")?;
+            assert_eq!(startup_state(&store)?.2, if dedicated { 2 } else { 1 });
+            if !dedicated {
+                capture.finish_refusal(SpawnFailure::proven("refused"));
+            }
+            drop(capture);
+            let (state, error, sequence) = startup_state(&store)?;
+            assert_eq!(state, "failed");
+            assert_eq!(
+                error.as_deref(),
+                Some("PTY capture stopped before verified reader ownership")
+            );
+            assert_eq!(sequence, 1);
+            drop(store);
+            std::fs::remove_dir_all(root)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn dedicated_recheck_publishes_startup_cursor_before_reader_handoff() -> Result<()> {
+        let pair = native_pty_system().openpty(PtySize::default())?;
+        let (root, store, mut capture) = recheck_capture(pair.master.as_ref(), true)?;
+        startup_output(pair.master.as_ref(), &mut capture, b"first")?;
+        assert_eq!(startup_state(&store)?.2, 2);
+        capture.publish_cursor()?;
+        assert_eq!(startup_state(&store)?.2, 1);
+        startup_output(pair.master.as_ref(), &mut capture, b"second")?;
+        assert_eq!(startup_state(&store)?.2, 2);
+        drop(capture.reader.take());
+        let frame = capture
+            .transcript
+            .append(b"reader")?
+            .context("reader frame")?;
+        store.set_transcript_sequence("s", &frame.epoch, frame.sequence)?;
+        drop(capture);
+        assert_eq!(startup_state(&store)?, ("complete".into(), None, 3));
+        drop(store);
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn dedicated_recheck_refusal_requires_durable_capture_failure() -> Result<()> {
+        for ignore in [false, true] {
+            let pair = native_pty_system().openpty(PtySize::default())?;
+            let (root, store, mut capture) = recheck_capture(pair.master.as_ref(), true)?;
+            if ignore {
+                store.lock()?.execute_batch(
+                    "CREATE TEMP TRIGGER ignore_capture_failure BEFORE UPDATE OF capture_state ON sessions
+                     WHEN NEW.capture_state='failed' BEGIN SELECT RAISE(IGNORE); END;",
+                )?;
+            }
+            // A write-only descriptor produces a real read failure during the final drain.
+            capture.reader = Some(
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(capture.transcript.path()?)?,
+            );
+            let failure = capture.finish_refusal(SpawnFailure::proven("refused"));
+            drop(capture);
+            let SpawnFailure::ProvenNondelivery {
+                owned_process_state,
+                reason,
+                ..
+            } = failure
+            else {
+                bail!("capture failure cannot spend the review");
+            };
+            assert_eq!(owned_process_state.is_quiescent(), !ignore);
+            store.record_session_spawn_uncertainty("s", None, None, &[])?;
+            if ignore {
+                store.hold_session_after_proven_nondelivery("s", &reason, true)?;
+                store.lock()?.query_row(
+                    "SELECT 1 FROM resume_invocations i JOIN trip_review_resumes m ON m.invocation_id=i.id
+                     JOIN review_requests r ON r.id=m.request_id JOIN attempts a ON a.id=r.attempt_id
+                     WHERE i.id='turn' AND i.state='proven_nondelivery_cleanup_unknown'
+                       AND r.budget_spent_at IS NULL AND a.status='needs_recovery'",
+                    [],
+                    |_| Ok(()),
+                )?;
+            } else {
+                store.restore_resume_after_proven_nondelivery("s", &reason)?;
+                store.lock()?.query_row(
+                    "SELECT 1 FROM sessions WHERE id='s' AND transcript_epoch='prior'
+                     AND capture_state='failed' AND capture_error LIKE 'startup PTY read failure:%'",
+                    [],
+                    |_| Ok(()),
+                )?;
+            }
+            drop(store);
+            std::fs::remove_dir_all(root)?;
+        }
+        Ok(())
     }
 
     #[test]

@@ -26,7 +26,10 @@ fn target(db: &Connection, attempt: &str) -> Result<Option<Target>> {
         return Ok(None);
     }
     let evidence = task_access::pause_evidence(db, attempt)?;
-    let unbound = matches!(evidence, PauseEvidence::MissingBinding);
+    let unbound = matches!(
+        evidence,
+        PauseEvidence::MissingBinding | PauseEvidence::InvalidPlan
+    );
     let sql = format!(
         "SELECT g.id,t.id,t.version,json_array(
             g.ready_version,g.reserved_attempt,g.folder,g.scope_hash,g.created_at,
@@ -90,7 +93,9 @@ pub(super) fn pause_one_stale_task(store: &crate::store::Store) -> Result<Option
             inspected.push(None);
             continue;
         };
-        if !task_access::can_advance_in(&read, attempt)? {
+        if matches!(candidate.evidence, PauseEvidence::InvalidPlan)
+            || !task_access::can_advance_in(&read, attempt)?
+        {
             read.commit()?;
             return request(&mut connection, attempt, candidate);
         }
@@ -115,9 +120,9 @@ pub(super) fn pause_one_stale_task(store: &crate::store::Store) -> Result<Option
 
 fn request(db: &mut Connection, attempt: &str, observed: Target) -> Result<Option<Value>> {
     let mode = match observed.evidence {
-        PauseEvidence::MissingBinding | PauseEvidence::InvalidScope { .. } => {
-            TransactionBehavior::Immediate
-        }
+        PauseEvidence::MissingBinding
+        | PauseEvidence::InvalidPlan
+        | PauseEvidence::InvalidScope { .. } => TransactionBehavior::Immediate,
         PauseEvidence::RequiresInspection { .. } => TransactionBehavior::Deferred,
     };
     let tx = db.transaction_with_behavior(mode)?;
@@ -148,9 +153,11 @@ fn request(db: &mut Connection, attempt: &str, observed: Target) -> Result<Optio
             json!({"grant_id":observed.grant,"task_id":observed.task}).to_string(),now],
     )?;
     tx.commit()?;
-    Ok(Some(
-        json!({"action":"task_access_pause_requested","attempt_id":attempt}),
-    ))
+    let mut result = json!({"action":"task_access_pause_requested","attempt_id":attempt});
+    if matches!(observed.evidence, PauseEvidence::InvalidPlan) {
+        result["reason"] = json!("Review this task's workspace and selected files again.");
+    }
+    Ok(Some(result))
 }
 
 #[cfg(test)]
@@ -265,6 +272,42 @@ mod tests {
         let error = pause_one_stale_task(&store).unwrap_err();
         assert!(error.is::<AccessChanged>(), "{error:#}");
         assert_no_request(&db)?;
+        drop(db);
+        drop(store);
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn damaged_plan_pauses_only_its_task_and_defers_after_repair() -> Result<()> {
+        let (root, store) = active_grant()?;
+        let mut db = store.admission_connection()?;
+        let original: String = db.query_row(
+            "SELECT review_json FROM task_workspace_plans WHERE task_id='t'",
+            [],
+            |r| r.get(0),
+        )?;
+        let update = "UPDATE task_workspace_plans SET review_json=?1 WHERE task_id='t'";
+        db.execute(update, ["{}"])?;
+        let damaged = target(&db, "a")?.unwrap();
+        assert!(matches!(damaged.evidence, PauseEvidence::InvalidPlan));
+        assert!(task_access::grant_id_in(&db, "a")?.is_none());
+        db.execute(update, [original])?;
+        assert!(request(&mut db, "a", damaged)
+            .unwrap_err()
+            .is::<AccessChanged>());
+        assert_no_request(&db)?;
+        db.execute(update, ["{}"])?;
+        db.execute_batch(
+            "UPDATE tasks SET version=version+1,lifecycle='in_progress' WHERE id='b';
+             INSERT INTO attempts(id,task_id,context_id,phase,base_revision,configuration_revision,
+                status,created_at,updated_at)
+             VALUES('other','b','other','planning','base',1,'running','now','now');",
+        )?;
+        assert_eq!(pause_one_stale_task(&store)?.unwrap()["attempt_id"], "a");
+        assert!(pause_one_stale_task(&store)?.is_none());
+        assert!(!task_access::can_advance_in(&db, "a")?);
+        assert!(task_access::can_advance_in(&db, "other")?);
         drop(db);
         drop(store);
         std::fs::remove_dir_all(root)?;

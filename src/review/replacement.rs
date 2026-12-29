@@ -210,7 +210,7 @@ pub(crate) fn offer(db: &Connection, bundles: &BundleSet, v: &Value) -> Result<O
         "SELECT r.id,g.role,g.id,s.id,s.transcript_epoch,r.settings_revision,s.capability_key,
              r.candidate_hash,snap.id,a.plan_hash,a.selected_checks_revision,r.handoff_hash,
              r.prompt_hash,r.review_scope_hash,f.closed_reason,a.final_repair_round,
-             b.initial_allowance+b.extension_allowance-b.spent,s.launch_config_json,s.invocation_input_json,
+             b.remaining,s.launch_config_json,s.invocation_input_json,
              p.profile_hash,p.adapter_hash
          FROM review_requests r JOIN attempts a ON a.id=r.attempt_id JOIN tasks t ON t.id=a.task_id
          JOIN role_generations g ON g.id=r.role_generation_id AND g.attempt_id=a.id AND g.status='exited'
@@ -227,7 +227,8 @@ pub(crate) fn offer(db: &Connection, bundles: &BundleSet, v: &Value) -> Result<O
            AND p.settings_revision=r.settings_revision AND p.capability_key=s.capability_key
          JOIN snapshots snap ON snap.id=?3 AND snap.attempt_id=a.id AND snap.manifest_hash=r.candidate_hash
            AND snap.source_role_generation_id IS NOT g.id
-         JOIN review_budgets b ON b.attempt_id=a.id AND b.review_kind=r.review_kind
+         JOIN (SELECT attempt_id,review_kind,initial_left+extension_left+followup AS remaining
+               FROM trip_review_balances) b ON b.attempt_id=a.id AND b.review_kind=r.review_kind
          LEFT JOIN final_repair_rechecks f ON f.attempt_id=a.id AND f.review_request_id=r.id
          WHERE r.id=?1 AND a.id=?2 AND r.budget_spent_at IS NOT NULL AND r.verdict IS NULL
            AND t.lifecycle='in_progress' AND a.plan_hash IS NOT NULL
@@ -249,7 +250,7 @@ pub(crate) fn offer(db: &Connection, bundles: &BundleSet, v: &Value) -> Result<O
              AND (r.delivery_state='abandoned' OR (f.closed_reason='delivery_failed' AND r.delivery_state='failed'))
              AND a.final_repair_round>0)
            OR (f.review_request_id IS NULL AND (r.review_kind='final' OR a.final_repair_round=0)
-             AND a.phase=r.review_kind||'_review' AND b.spent<b.initial_allowance+b.extension_allowance
+             AND a.phase=r.review_kind||'_review' AND b.remaining>0
              AND (r.delivery_state='delivered' OR (r.delivery_state='abandoned' AND EXISTS(
                SELECT 1 FROM trip_progression_decisions d WHERE d.attempt_id=a.id AND d.action='retire'
                  AND json_extract(d.detail_json,'$.latest_review.id')=r.id
@@ -345,6 +346,11 @@ pub(crate) fn reserve(
 ) -> Result<String> {
     let failed = &offer.failed_request_id;
     let old = frozen_request(db, failed)?;
+    crate::delivery::target::gate::ordinary(
+        db,
+        &old.attempt_id,
+        crate::delivery::target::gate::Step::FreshWork,
+    )?;
     crate::delivery::round::require(db, &old.attempt_id)?;
     ensure!(
         !db.query_row(
@@ -391,6 +397,7 @@ pub(crate) fn reserve(
         "UPDATE tasks SET attention='none' WHERE id=(SELECT task_id FROM attempts WHERE id=?1)",
         [&old.attempt_id],
     )?;
+    crate::operations::target_admission::bind_replacement(db, &old.attempt_id, &id)?;
     Ok(id)
 }
 
@@ -473,14 +480,17 @@ pub(super) fn bind(
         "The approved reviewer, candidate or task limit changed."
     );
     if !offer.dedicated {
+        // This request already occupies one ordinary reservation. Binding it needs
+        // coverage for committed calls, including this one, even at zero remaining.
         ensure!(
             db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM review_budgets WHERE attempt_id=?1 AND review_kind=?2
-               AND spent<initial_allowance+extension_allowance)",
+                "SELECT EXISTS(SELECT 1 FROM trip_review_balances WHERE attempt_id=?1 AND review_kind=?2
+                   AND spent<committed AND committed<=initial_allowance+extension_allowance
+                   AND ordinary_used<=initial_allowance+transferable)",
                 params![attempt, kind],
                 |r| r.get::<_, bool>(0),
             )?,
-            "The review allowance was exhausted."
+            "The reserved review is no longer covered. Refresh the task and check its allowance."
         );
         return Ok(());
     }

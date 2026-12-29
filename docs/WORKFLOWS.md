@@ -400,8 +400,11 @@ it in the ticket history without asking the writer to do more work.
 For a separate workspace, acceptance keeps the result in AgentPane and leaves
 your original folder untouched. Open the completed task’s **Changes** tab.
 Choose **View accepted changes** to compare files. A separate task branch
-keeps the work local until you choose **Push and create PR**. Review all
-outgoing commits first. A new revision must pass its own verification.
+keeps the work local until you approve publication. Review all outgoing
+commits. Choose **Push and create PR** on an unchanged target. After
+[reviewing a target change](TASKDECK_LEDGER_DELIVERY.md#when-the-target-branch-moves),
+confirm the push and PR creation separately. A new revision must pass its
+own verification.
 Choose **Push update to this PR** to publish that revision. Review the current PR
 before you choose **Approve and merge**. See
 [delivery limits and recovery](TASKDECK_LEDGER_DELIVERY.md#delivering-a-result).
@@ -748,6 +751,28 @@ required check, add a command under **Project settings → Tests** if
 needed. Explain the missing check and choose **Request a new plan…** in
 Decisions. The linked attempt starts from the reviewed files and requires
 a new plan, check selection, reviews and your approval.
+
+### Extra reviews after a target change
+
+Open **Review target changes** and check **Review capacity for a replacement**.
+Plan, code and final reviews each have an allowance. The total limit applies across all
+three. A paid resume counts. A delivery with an unknown outcome still uses
+capacity until the service can confirm what happened.
+
+For example, suppose your remaining plan and final reviews cover the next
+task, but you have no code reviews left. **Add missing rounds** adds one
+code review. If the combined calls exceed the total limit, review the
+minimum and choose **Set task review limit** separately. Raising that limit
+does not add individual rounds. You can also choose **Keep on hold**.
+
+A linked TRIP task inherits the remaining reviews and the earlier charges.
+It needs one plan review, one code review and one final review to start.
+Only the replacement can use those reviews. A dedicated recheck stays
+with its original repair.
+
+Creating the replacement ends Full access on the original task. Cancelling
+the replacement keeps the original on hold and leaves that grant closed.
+Review setup and permissions for the new task before you start it.
 
 ## Task reports and documents
 

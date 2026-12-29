@@ -639,6 +639,9 @@ private struct BoardCard: View {
     private var metadata: some View {
         VStack(alignment: .leading, spacing: studio.rowGap) {
             Text(verbatim: ticket.task.prioritySummary).fontWeight(.semibold).foregroundColor(studio.colors.text)
+            if let advisory = ticket.targetNotice.targetAdvisory {
+                Text(verbatim: advisory).foregroundColor(studio.colors.warning)
+            }
             Label(ticket.teamLabel, systemImage: ticket.boardWorkflow == "trip" ? "person.2" : "terminal")
             Label(ticket.location, systemImage: ticket.originalFolder ? "folder" : "arrow.triangle.branch")
             if ticket.task["task_access"]["state"] == "active" {

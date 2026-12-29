@@ -186,6 +186,9 @@ extension DesktopModel {
                 if target["kind"] == "session" { prompts.insert(target["session_id"].text) }
             }
             var summary = ticket == nil ? item["action"]["label"].text : item["title"].text
+            if let ticket, item["action"]["kind"] == "review_plan", target["phase"] == "awaiting_plan_approval" {
+                summary = ticket.task.targetPlanLabel(ticket.targetNotice)
+            }
             var deadline: Date?
             if target["kind"] == "permission_request" {
                 let session = sessions[target["session_id"].text] ?? .null
@@ -480,6 +483,9 @@ private struct QueueDetail: View {
             }
             Text(verbatim: row.title).font(studio.title).accessibilityAddTraits(.isHeader)
                 .lineLimit(model.queueWatchTaskID == nil ? nil : 2).textSelection(.enabled).help(row.title)
+            if let ticket = row.ticket {
+                TargetReviewEntry(model: model, task: ticket.task)
+            }
             if case .live = row.focus, let ticket = row.ticket {
                 HStack {
                     Text(verbatim: ticket.status).foregroundColor(studio.muted).lineLimit(2)

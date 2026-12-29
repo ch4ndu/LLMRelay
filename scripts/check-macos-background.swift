@@ -10,6 +10,7 @@ struct BackgroundFixture {
     @MainActor static func run() async throws {
         alarm(30)
         try await Task.detached { try exercise() }.value
+        verifyReleaseHold()
         try await verifyBackgroundInstallation()
         print("Background control, attention and installation checks passed")
     }
@@ -113,6 +114,8 @@ struct BackgroundFixture {
         let identity = #""instance_key":"\#(key)","incarnation":"\#(boot)","revision":"7""#
         let snapshot = result(#"{\#(identity),"projects":[],"tasks":[],"attention":[],"sessions":[]}"#)
         let empty = result(#"{\#(identity),"count":0,"state":"complete","entries":[]}"#)
+        let digest = desktopDigest("first target")
+        let observed = #"{\#(identity),"count":0,"state":"complete","entries":[],"target_observation":"\#(digest)"}"#
         let episode = "v1:" + String(repeating: "a", count: 64)
         func padded(_ size: Int) -> String {
             let body = #"{\#(identity),"count":1,"state":"complete","entries":[{"attention_id":"item…","category":"decision","episode_key":"\#(episode)","target":{"kind":"diagnostics"}}]"#
@@ -127,7 +130,7 @@ struct BackgroundFixture {
         guard case .status(let first) = initial, first.incarnation == boot, !first.draining else { preconditionFailure() }
         guard case .attention(let baseline) = try read(attention, serve: { try expect("attention_snapshot", empty) }),
               case .status = try read(.status, serve: { try expect("status", status(boot)) }),
-              case .attention(let repeated) = try read(attention, serve: { try expect("attention_snapshot", empty) }),
+              case .attention(let repeated) = try read(attention, serve: { try expect("attention_snapshot", result(observed)) }),
               case .workspace(let loaded) = try read(workspace, serve: { try expect("desktop_workspace", snapshot) })
         else { preconditionFailure() }
         precondition(connections == 1 && operations == [
@@ -139,6 +142,7 @@ struct BackgroundFixture {
         alerts.reconcile([])
         precondition(alerts.consume(baseline, enabled: true) == .save)
         precondition(alerts.consume(repeated, enabled: true) == .unchanged)
+        try verifyTargetObservation(baseline, repeated, payload: observed)
         precondition(alerts.accept(boot: loaded.incarnation, revision: loaded.revision))
         drop()
         let recovered = try read(attention) {
@@ -256,6 +260,105 @@ struct BackgroundFixture {
         guard case .failure(.changed) = try read(.status) else { preconditionFailure() }
         var pending = pollfd(fd: listener, events: Int16(POLLIN), revents: 0)
         precondition(Darwin.poll(&pending, 1, 0) == 0)
+    }
+
+    private static func verifyTargetObservation(_ baseline: BackgroundControl.Attention,
+                                                _ repeated: BackgroundControl.Attention, payload: String) throws {
+        var body = try JSONDecoder().decode(J.self, from: Data(payload.utf8))
+        let digest = body["target_observation"]
+        precondition(baseline.revision == repeated.revision && repeated.target_observation == digest.text)
+        let missing = TargetObservation(digest: baseline.target_observation)
+        let first = TargetObservation(digest: repeated.target_observation)
+        let next = desktopDigest("second target")
+        let second = TargetObservation(digest: next)
+        var displayed: J = ["revision": .string(baseline.revision)]
+        precondition(displayed.validTargetNotices && !missing.needsRefresh(in: displayed))
+        precondition(first.needsRefresh(in: displayed))
+        displayed["target_observation"] = digest
+        precondition(displayed.validTargetNotices && !first.needsRefresh(in: displayed))
+        precondition(second.needsRefresh(in: displayed) && missing.needsRefresh(in: displayed))
+        displayed["target_observation"] = .string(next)
+        precondition(!second.needsRefresh(in: displayed) && first.needsRefresh(in: displayed))
+        for invalid in [J.null, .string("v1:" + digest.text), .string(digest.text.uppercased())] {
+            displayed["target_observation"] = invalid
+            precondition(!displayed.validTargetNotices)
+            body["target_observation"] = invalid
+            let bytes = try JSONEncoder().encode(body)
+            precondition((try? JSONDecoder().decode(BackgroundControl.Attention.self, from: bytes)) == nil)
+        }
+    }
+
+    private static func verifyReleaseHold() {
+        let scope: J = ["project_id": "project", "task_id": "task", "attempt_id": "attempt", "task_version": 3]
+        let key = J.string(desktopDigest("fixture"))
+        let base = J.string(String(repeating: "a", count: 40)), head = J.string(String(repeating: "b", count: 40))
+        let tree = J.string(String(repeating: "c", count: 40))
+        let source: J = [
+            "task_id": "task", "attempt_id": "attempt", "task_version": 3, "workspace_id": "workspace",
+            "workspace_generation": key, "branch": .string("agentpane/task-" + String(desktopDigest("task").prefix(20))),
+            "branch_generation": "generation", "base": base, "head": head, "round_id": "round", "snapshot_id": "snapshot",
+            "candidate_hash": key, "accepted_snapshot_id": .null, "review": ["request_id": "review", "verdict": "request_changes"],
+            "cleared": true, "prior_hold": "needs_input"
+        ]
+        let target: J = ["registration": key, "branch": "main", "local": base, "remote": .null]
+        let point: J = ["source": source, "target": target, "method": "merge", "git_hash": key, "configuration_hash": key,
+                        "selected_input_hash": .null, "checks": [], "combined_tree": tree]
+        let comparison: J = ["target_changes": [], "task_changes": [], "affected_inputs": [],
+                             "original": [["parent": base, "commit": head, "tree": tree, "changes": []]],
+                             "combined": ["clean": ["tree": tree, "changes": []]]]
+        let report: J = [
+            "target": scope, "stage": "held", "reason": .null, "actions": [["action": "release_hold", "blocked": .null]],
+            "live_blocked": .null, "active_operation_id": .null, "proposal_id": .string(UUID().uuidString.lowercased()),
+            "approval_id": .null, "observed": .null, "checkpoint": point, "commands": [], "selected_input": .null,
+            "comparison": comparison, "evidence": .null, "quote": .null, "changed_scope": true, "replay_options": [],
+            "replacement": .null, "inspection": .null
+        ]
+        let offer: J = ["kind": "target_review", "authorization": key, "report": report, "receipt": .null]
+        var view = offer
+        let command = view.targetReviewCommand(["action": "release_hold"])
+        precondition(view.matchesTargetReviewView(scope.targetReviewQuery()) && view.permitsTargetReview(command))
+        precondition(view["report"].rejectedOnOriginalTarget)
+        precondition(!view.targetReviewCommand(["action": "release_hold", "live": false]).validTargetReviewCommand)
+        view["report"]["checkpoint"]["target"]["local"] = head
+        precondition(!view.matchesTargetReviewView(scope.targetReviewQuery()))
+        view["report"] = report
+        view["report"]["checkpoint"]["selected_input_hash"] = key
+        precondition(!view.matchesTargetReviewView(scope.targetReviewQuery()))
+        view["report"] = report
+        view["receipt"] = ["request": command, "state": "refused", "reason": "refresh_comparison"]
+        precondition(view.matchesTargetReviewView(command) && !view.permitsTargetReview(command))
+        view["receipt"] = ["request": command, "state": "applied", "reason": .null]
+        precondition(!view.matchesTargetReviewView(command))
+        view["report"]["actions"] = [["action": "release_hold", "blocked": "check_status"]]
+        precondition(view.matchesTargetReviewView(command))
+        view["report"]["actions"] = [["action": "hold", "blocked": .null]]
+        precondition(view.matchesTargetReviewView(command))
+        precondition(view.matchesTargetReviewView(scope.targetReviewQuery(lookup: command["operation_id"])))
+        view["report"]["proposal_id"] = .string(UUID().uuidString.lowercased())
+        precondition(!view.matchesAppliedTargetReview(command))
+
+        let approved: J = ["request_id": "review", "verdict": "approved"]
+        for review in [approved, .null] {
+            var current = offer
+            current["report"]["checkpoint"]["source"]["review"] = review
+            precondition(!current.matchesTargetReviewView(scope.targetReviewQuery()))
+            current["report"]["checkpoint"]["source"]["cleared"] = false
+            if review == approved {
+                current["report"]["checkpoint"]["source"]["prior_hold"] = .null
+                current["report"]["changed_scope"] = false
+            }
+            let release = current.targetReviewCommand(["action": "release_hold"])
+            precondition(current.matchesTargetReviewView(scope.targetReviewQuery()) && current.permitsTargetReview(release))
+            precondition(!current["report"].rejectedOnOriginalTarget)
+            current["report"]["actions"] = [["action": "hold", "blocked": .null]]
+            precondition(!current.permitsTargetReview(release))
+            if review == approved { current["report"]["stage"] = "idle" }
+            current["receipt"] = ["request": release, "state": "applied", "reason": .null]
+            precondition(current.matchesTargetReviewView(release))
+            precondition(current.matchesTargetReviewView(scope.targetReviewQuery(lookup: release["operation_id"])))
+            precondition(!current.matchesTargetReviewView(scope.targetReviewQuery(lookup: release["proposal_id"])))
+            precondition(current.matchesAppliedTargetReview(release))
+        }
     }
 
     private static func verifyEpisodes(_ pending: BackgroundAttention, first: BackgroundAttention.Delivery,

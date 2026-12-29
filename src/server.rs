@@ -659,6 +659,7 @@ pub(crate) async fn serve_locked(
         } else {
             let recovery = crate::recovery::reconcile_prior_boot(&app.store)?;
             app.supervisor.reconcile()?;
+            crate::delivery::target::service::recover(&app, &lock)?;
             let restart_candidates = crate::recovery::prepare_restart_candidates(&app.store)?;
             let restart_reconciliation = crate::recovery::reconcile_restart_candidates(&app.store)?;
             let interrupted_applies = crate::trip::reconcile_interrupted_applies(&app.store)?;
@@ -990,7 +991,9 @@ pub(crate) async fn serve_locked(
         let data = serde_json::to_vec_pretty(&final_record)?;
         atomic_write(&final_path, &data)?;
         if let Some(activation) = activation.filter(|_| healthy) {
-            if let Err(error) = crate::service::shutdown::finish(activation, app, &closing, &data) {
+            let finished = crate::delivery::target::service::require_quiet(&app.store)
+                .and_then(|()| crate::service::shutdown::finish(activation, app, &closing, &data));
+            if let Err(error) = finished {
                 tracing::warn!(%error, "Shutdown evidence is incomplete. Workspace changes are on hold.");
             }
         }

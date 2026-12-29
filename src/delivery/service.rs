@@ -644,6 +644,7 @@ impl Execution<'_> {
             "The reviewed destination changed."
         );
         self.worker.handoff(&mut |db| {
+            publication::combined::current(db, &self.link.target.attempt_id, None)?;
             journal::require_available(db, &review.local.repo.identity, &self.link.target.task_id)?;
             self.admit(db)?;
             ensure!(

@@ -1,3 +1,4 @@
+use crate::delivery::target::gate::{self, Step as TargetStep};
 use crate::diagnostics::baseline::{Outcome, Stage};
 use crate::domain::{
     AppStateDto, AttentionActionKind, AttentionCategory, AttentionItem, AttentionTarget,
@@ -32,6 +33,7 @@ mod notification_waits;
 pub(crate) mod progression;
 pub(crate) mod project_setup;
 pub(crate) mod start;
+pub(crate) mod target_admission;
 pub(crate) mod task_access;
 
 pub use chat_plans::{chat_plan_status, ChatPlanStatus};
@@ -2167,9 +2169,15 @@ fn approve_plan_in(
 ) -> Result<OperationResult> {
     task_version(transaction, task_id, expected_version)?;
     let approved_review: bool = transaction.query_row(
-                "SELECT EXISTS(SELECT 1 FROM review_requests WHERE attempt_id=?1 AND review_kind='plan' AND candidate_hash=?2 AND verdict='approved' AND delivery_state='finished')",
-                params![attempt_id, plan_hash], |row| row.get(0),
-            )?;
+        "SELECT EXISTS(SELECT 1 FROM review_requests WHERE attempt_id=?1 AND review_kind='plan'
+         AND candidate_hash=?2 AND verdict='approved' AND delivery_state='finished' AND id=?3)",
+        params![
+            attempt_id,
+            plan_hash,
+            gate::latest_relevant(transaction, attempt_id, Some("plan"))?
+        ],
+        |row| row.get(0),
+    )?;
     if !approved_review {
         bail!("The independent plan reviewer must approve the plan before you can approve it")
     }
@@ -2216,6 +2224,7 @@ pub(crate) fn execute_authorized(
     command: &HumanCommand,
 ) -> Result<OperationResult> {
     app.store.require_execution_unheld("task access")?;
+    let target = target_admission::Proof::read(&app.store, attempt, TargetStep::InitialWork)?;
     let mut connection = app.store.admission_connection()?;
     let read = connection.transaction()?;
     let grant = task_access::grant_id_in(&read, attempt)?
@@ -2259,6 +2268,7 @@ pub(crate) fn execute_authorized(
     let tx = inspected.write(&mut connection)?;
     task_access::recheck_grant_in(&tx, attempt, &grant)?;
     crate::trip::require_attempt_ready_state(&tx, attempt, None)?;
+    target.recheck(&tx, attempt, TargetStep::InitialWork)?;
     let op = command.operation_id();
     let now = Utc::now().to_rfc3339();
     let result = match command {
@@ -2364,24 +2374,27 @@ fn contended_receipt(
     mobile: Option<&mobile::Admission<'_>>,
     error: anyhow::Error,
 ) -> Result<OperationResult> {
-    if error
+    let busy = error
         .downcast_ref::<rusqlite::Error>()
         .and_then(|e| e.sqlite_error_code())
-        != Some(rusqlite::ErrorCode::DatabaseBusy)
-    {
+        == Some(rusqlite::ErrorCode::DatabaseBusy);
+    if !busy && !gate::held(&error) {
         return Err(error);
     }
     let actor = mobile.map_or("human_control", |m| m.actor());
     let kind = mobile.map_or(kind, |m| m.kind());
     let hash = mobile.map_or_else(|| json_hash(command), |m| m.hash())?;
-    // The stale transaction has dropped. Wait at most the Store busy timeout for
-    // the current writer, then read its receipt without replaying the command.
-    let mut db = store.admission_connection()?;
-    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let receipt = Store::operation_receipt_in(&tx, operation_id, actor, kind, &hash)
-        .map_err(|error| mobile::receipt_error(mobile.is_some(), error))?;
-    tx.rollback()?;
-    mobile::receipt_result(mobile.is_some(), Ok(receipt))?.ok_or(error)
+    let receipt = if busy {
+        // Wait for the competing writer only after the stale transaction has dropped.
+        let mut db = store.admission_connection()?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let receipt = Store::operation_receipt_in(&tx, operation_id, actor, kind, &hash);
+        tx.rollback()?;
+        receipt
+    } else {
+        store.operation_receipt(operation_id, actor, kind, &hash)
+    };
+    mobile::receipt_result(mobile.is_some(), receipt)?.ok_or(error)
 }
 
 fn rework_parent_receipt(
@@ -2603,6 +2616,7 @@ fn execute_human_once(
     if matches!(command, HumanCommand::RequestPlanChanges { .. }) {
         store.require_execution_unheld("plan revision")?;
     }
+    let target_proof = target_admission::human(store, command)?;
     if let HumanCommand::HumanReview {
         attempt_id,
         decision,
@@ -2620,9 +2634,13 @@ fn execute_human_once(
             }
         }
     }
-    if let HumanCommand::ReplaceReviewer { attempt_id, .. } = command {
+    let inherited = if let HumanCommand::ReplaceReviewer { attempt_id, .. } = command {
         crate::delivery::round::live(store, attempt_id)?;
-    }
+        let reader = store.admission_connection()?;
+        Some(gate::inherited::Inspection::read(&reader, attempt_id)?)
+    } else {
+        None
+    };
     if let HumanCommand::ResumeReviewCommit {
         task_id,
         expected_version,
@@ -2888,6 +2906,7 @@ fn execute_human_once(
             &store.compatibility_bundles,
             command,
             artifacts.context("Use the service to verify the candidate.")?,
+            inherited.context(gate::Held)?,
             &now,
         )?,
         HumanCommand::Progression { .. } => progression::apply(
@@ -2897,6 +2916,7 @@ fn execute_human_once(
             runtime,
             artifacts,
             inspected_repair,
+            target_proof.as_ref(),
             &mut publication,
             &now,
         )?,
@@ -2914,6 +2934,7 @@ fn execute_human_once(
             else {
                 bail!("Use Prepare next-run knowledge for an attempt continuation")
             };
+            start::require_editable(&transaction, task_id)?;
             require_task_state(
                 &transaction,
                 task_id,
@@ -2967,6 +2988,17 @@ fn execute_human_once(
             )
         }
         HumanCommand::PrepareNextRunKnowledge { request } => {
+            if matches!(
+                request.action,
+                crate::domain::KnowledgePreparationAction::SaveAndContinueRework
+            ) {
+                target_admission::recheck(
+                    target_proof.as_ref(),
+                    &transaction,
+                    &request.parent_attempt_id,
+                    TargetStep::FreshWork,
+                )?;
+            }
             prepare_next_run_knowledge(store, &transaction, request, &request_hash, &now, runtime)?
         }
         HumanCommand::UpsertProfileSet { .. }
@@ -3451,6 +3483,7 @@ fn execute_human_once(
             ..
         } => {
             task_version(&transaction, task_id, *expected_version)?;
+            start::require_editable(&transaction, task_id)?;
             if let Some(reason) = draft_deletion_blocker(&transaction, task_id)? {
                 bail!("{reason}")
             }
@@ -3571,6 +3604,7 @@ fn execute_human_once(
             files,
             commands,
         } => {
+            start::require_editable(&transaction, task_id)?;
             let detail = crate::workspace::reservation::approve(
                 &transaction,
                 task_id,
@@ -3633,6 +3667,7 @@ fn execute_human_once(
                 &["backlog"]
             };
             require_task_state(&transaction, task_id, *expected_version, allowed)?;
+            start::require_queue(&transaction, task_id)?;
             let (unarchived, was_ready, project_id): (bool, bool, String) = transaction.query_row(
                 "SELECT archived_at IS NULL,lifecycle='ready',project_id FROM tasks WHERE id=?1",
                 [task_id],
@@ -4089,6 +4124,7 @@ fn execute_human_once(
             expected_version,
             ..
         } => {
+            start::require_editable(&transaction, task_id)?;
             require_task_state(
                 &transaction,
                 task_id,
@@ -4157,6 +4193,7 @@ fn execute_human_once(
             config,
             ..
         } => {
+            start::require_editable(&transaction, task_id)?;
             require_task_state(
                 &transaction,
                 task_id,
@@ -4341,6 +4378,7 @@ fn execute_human_once(
                 cancelled.detail = serde_json::json!({"admission_id": admission});
                 cancelled
             } else if lifecycle == "ready" {
+                start::require_editable(&transaction, task_id)?;
                 if task_access::has_grant(&transaction, task_id)? {
                     bail!("This task already has its own start authorization. Revoke full access to change it.")
                 }
@@ -4368,6 +4406,16 @@ fn execute_human_once(
                     .optional()?;
                 let attempt =
                     attempt.ok_or_else(|| anyhow!("task has no attempt for control {action}"))?;
+                if action == "continue" && payload.get("rework_materialization").is_some() {
+                    bail!("Refresh the task and request Continue again.")
+                }
+                let materialization = target_admission::control(
+                    target_proof.as_ref(),
+                    &transaction,
+                    task_id,
+                    &attempt,
+                    action,
+                )?;
                 let pause_allowed = || -> Result<bool> {
                     let Some((expected, access)) = &paused_grant else {
                         return task_pause_control_allowed(&transaction, &attempt, action);
@@ -4624,6 +4672,9 @@ fn execute_human_once(
                     if *cancellation_pending {
                         bail!("pending rework cancellation accepts only the recovery cancellation decision")
                     }
+                    if action == "continue" && materialization.is_none() {
+                        bail!(target_admission::REWORK_CHANGED)
+                    }
                     let allowed = ordinary_control_allowed(
                         &lifecycle,
                         &attention,
@@ -4696,6 +4747,7 @@ fn execute_human_once(
                     }
                 }
                 if action == "continue"
+                    && materialization.is_none()
                     && !workspace_automatic_dispatch_allowed(&transaction, &attempt)?
                 {
                     record_workspace_dispatch_intent(
@@ -4956,7 +5008,9 @@ fn execute_human_once(
                     completed.detail = release;
                     completed
                 } else {
-                    let control_payload = if action == "retry" {
+                    let control_payload = if let Some(pin) = materialization {
+                        serde_json::json!({"rework_materialization":pin,"request":payload})
+                    } else if action == "retry" {
                         match crate::checks::retry_run(&transaction, &attempt)? {
                             Some((_,false)) => bail!("Retry requires proof the check never started. Review the result or recovery."),
                             Some((run,true)) => serde_json::json!({"prelaunch_run":run}),
@@ -5010,6 +5064,12 @@ fn execute_human_once(
             if needs_extra != *authorize_extra_review {
                 bail!("Refresh the task and confirm the required review allowance")
             }
+            target_admission::recheck(
+                target_proof.as_ref(),
+                &transaction,
+                attempt_id,
+                TargetStep::FreshWork,
+            )?;
             if needs_extra {
                 progression::extend_review_budget(
                     &transaction,
@@ -5058,6 +5118,12 @@ fn execute_human_once(
             ..
         } => {
             crate::trip::require_attempt_ready(&transaction, attempt_id, None)?;
+            target_admission::recheck(
+                target_proof.as_ref(),
+                &transaction,
+                attempt_id,
+                TargetStep::InitialWork,
+            )?;
             approve_plan_in(
                 &transaction,
                 operation_id,
@@ -5270,9 +5336,11 @@ fn execute_human_once(
                         checked.recheck(&transaction, attempt_id)?;
                     }
                     let (snapshot,candidate_hash,attempt_status): (Option<String>,Option<String>,String) = transaction.query_row(
-                        "SELECT accepted_snapshot_id,candidate_hash,status FROM attempts WHERE id=?1 AND task_id=?2",
+                        "SELECT accepted_snapshot_id,candidate_hash,status FROM attempts a
+                         WHERE a.id=?1 AND a.task_id=?2
+                           AND NOT EXISTS(SELECT 1 FROM attempts n WHERE n.task_id=a.task_id AND n.rowid>a.rowid)",
                         params![attempt_id, task_id], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)),
-                    )?;
+                    ).optional()?.context("Refresh the task and review its current attempt.")?;
                     if !matches!(attempt_status.as_str(), "running" | "held") {
                         bail!(
                             "accept requires a live running or held attempt without unresolved blockers"
@@ -5285,7 +5353,12 @@ fn execute_human_once(
                         "SELECT EXISTS(SELECT 1 FROM snapshots WHERE id=?1 AND attempt_id=?2 AND complete=1 AND manifest_hash=?3)",
                         params![snapshot_id,attempt_id,candidate_hash],|row|row.get(0),
                     )?;
-                    let final_gate: bool = transaction.query_row("SELECT EXISTS(SELECT 1 FROM review_requests WHERE attempt_id=?1 AND review_kind='final' AND candidate_hash=?2 AND verdict='approved' AND delivery_state='finished')",params![attempt_id,candidate_hash],|row|row.get(0))?;
+                    let final_gate: bool = transaction.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM review_requests WHERE id=?1 AND attempt_id=?2
+                         AND review_kind='final' AND candidate_hash=?3 AND verdict='approved' AND delivery_state='finished')",
+                        params![gate::latest_relevant(&transaction, attempt_id, None)?,attempt_id,candidate_hash],
+                        |row| row.get(0),
+                    )?;
                     let checks_ok = crate::checks::trip_checks_passed(
                         &transaction,
                         attempt_id,
@@ -5314,6 +5387,12 @@ fn execute_human_once(
                     if !(snapshot_matches && final_gate && checks_ok && conformance_ok && handoff) {
                         bail!("accept requires the exact immutable snapshot, final review, selected-check matrix, current manager conformance, yielded lanes, and manager handoff evidence")
                     }
+                    target_admission::recheck(
+                        target_proof.as_ref(),
+                        &transaction,
+                        attempt_id,
+                        TargetStep::Accept,
+                    )?;
                     transaction.execute("UPDATE tasks SET lifecycle='done',attention='none',version=version+1,updated_at=?1 WHERE id=?2", params![now, task_id])?;
                     transaction.execute(
                         "UPDATE attempts SET status='done',human_acceptance_at=?1,updated_at=?1 WHERE id=?2",
@@ -5357,6 +5436,12 @@ fn execute_human_once(
                     if *carry_plan_approval && !carry {
                         bail!("plan approval cannot carry because task scope or role configuration changed")
                     }
+                    target_admission::recheck(
+                        target_proof.as_ref(),
+                        &transaction,
+                        attempt_id,
+                        TargetStep::FreshWork,
+                    )?;
                     let lineage = stage_rework_lineage(
                         &transaction,
                         &LineageChild {
@@ -5429,6 +5514,12 @@ fn execute_human_once(
                     (&binding.0, &binding.1, &binding.2)
                 }
             };
+            target_admission::recheck(
+                target_proof.as_ref(),
+                &transaction,
+                attempt_id,
+                TargetStep::FreshWork,
+            )?;
             let (child, detail) = stage_terminal_replan(
                 &transaction,
                 runtime,
@@ -5482,6 +5573,7 @@ fn execute_human_once(
             }
             let attempt: String = transaction.query_row("SELECT rg.attempt_id FROM role_generations rg JOIN attempts a ON a.id=rg.attempt_id WHERE rg.id=?1 AND a.task_id=?2 AND rg.role='manager' AND rg.status='running'", params![role_generation_id,task_id], |row| row.get(0))
                 .optional()?.ok_or_else(||anyhow!("guidance targets only the current running manager generation"))?;
+            target_admission::current(&transaction, &attempt)?;
             let manager_session: Option<(String, String, Option<String>)> = transaction
                 .query_row(
                     "SELECT id,provider,capability_identity_json FROM sessions
@@ -5618,6 +5710,9 @@ fn execute_human_once(
             } else {
                 target.as_str()
             };
+            if let Some(step) = target_admission::transition(&target) {
+                target_admission::review(target_proof.as_ref(), &transaction, &attempt, step)?;
+            }
             transaction.execute(
                 "UPDATE attempts SET phase=?1,updated_at=?2 WHERE id=?3",
                 params![persisted_phase, now, attempt],
@@ -6086,6 +6181,7 @@ fn execute_human_once(
             files,
             ..
         } => {
+            target_admission::current(&transaction, attempt_id)?;
             let detail = crate::trip::reauthorize_attempt_guidance(
                 &transaction,
                 task_id,
@@ -6306,16 +6402,28 @@ fn execute_human_once(
             lifetime,
             reason,
             ..
-        } => crate::permissions::apply_human_decision(
-            store,
-            &transaction,
-            operation_id,
-            request_id,
-            *expected_revision,
-            *decision,
-            *lifetime,
-            reason,
-        )?,
+        } => {
+            if *decision != crate::domain::PermissionDecision::Deny {
+                let attempt: Option<String> = transaction.query_row(
+                    "SELECT attempt_id FROM permission_requests WHERE id=?1 AND revision=?2 AND state='pending'",
+                    params![request_id, expected_revision],
+                    |row| row.get(0),
+                ).optional()?;
+                if let Some(attempt) = attempt {
+                    target_admission::current(&transaction, &attempt)?;
+                }
+            }
+            crate::permissions::apply_human_decision(
+                store,
+                &transaction,
+                operation_id,
+                request_id,
+                *expected_revision,
+                *decision,
+                *lifetime,
+                reason,
+            )?
+        }
         HumanCommand::RevokePermissionRule {
             rule_id,
             expected_revision,
@@ -6338,6 +6446,12 @@ fn execute_human_once(
             result.entity_kind, result.entity_id, result.version, serde_json::to_string(&result)?, now, mobile.map(|m| m.actor_id())])?;
     transaction.execute("INSERT INTO operation_receipts(operation_id,actor_key,operation_kind,request_hash,result_json,created_at)
         VALUES(?1,?5,?6,?2,?3,?4)", params![operation_id, request_hash, serde_json::to_string(&result)?, now, actor, kind])?;
+    if let HumanCommand::StartTask { task_id, .. }
+    | HumanCommand::MakeReady { task_id, .. }
+    | HumanCommand::AuthorizeTaskAccess { task_id, .. } = command
+    {
+        start::require_retained_source(&transaction, task_id)?;
+    }
     if let Some(mobile::Admission::Companion { call, .. }) = mobile {
         (call.check_peer)()?;
         anyhow::ensure!(
@@ -6775,7 +6889,7 @@ fn check_desktop_revision(connection: &Connection, revision: &str) -> Result<()>
 pub(crate) fn desktop_attention(
     store: &Store,
     instance_key: &str,
-) -> Result<(String, Vec<crate::domain::DesktopAttentionEntry>)> {
+) -> Result<(AppStateDto, Vec<crate::domain::DesktopAttentionEntry>)> {
     let reader = desktop_reader(store)?;
     let (snapshot, _) = project_state(store, &reader, None, true, true)?;
     let connection = reader.lock()?;
@@ -6884,7 +6998,9 @@ pub(crate) fn desktop_attention(
             }
         })
         .collect();
-    Ok((snapshot.revision, entries))
+    // Returning the projection releases both the guard and the reader's outer
+    // transaction before the notification poll observes local refs.
+    Ok((snapshot, entries))
 }
 
 #[derive(serde::Serialize)]
@@ -8210,8 +8326,13 @@ fn project_state(
             redact_historical_report(request, &mut session, executable.as_deref())?;
         }
     }
+    let read = if poll {
+        crate::coordinator::DecisionRead::DesktopPoll
+    } else {
+        crate::coordinator::DecisionRead::Full
+    };
     let mut decisions =
-        crate::coordinator::read_only_decisions(&connection, &store.compatibility_bundles)?;
+        crate::coordinator::read_only_decisions(&connection, &store.compatibility_bundles, read)?;
     let (queue_decisions, start_requests) = crate::scheduler::read_only_decisions(
         &connection,
         &store.compatibility_bundles,
@@ -8222,7 +8343,10 @@ fn project_state(
         task.workspace_mode = task_workspace_mode(&connection, &task.id)?;
         task.workflow =
             task_workflow_projection(&connection, &task.id, &store.compatibility_bundles)?;
-        task.task_access = task_access::projection(&connection, store, task)?;
+        // Neither compact desktop reply exposes the grant or its approval preview.
+        if !poll {
+            task.task_access = task_access::projection(&connection, store, task)?;
+        }
     }
     let workspace_plans = crate::workspace::reservation::projection(&connection, &tasks)?;
     let mut start_baselines: std::collections::HashMap<
@@ -13928,7 +14052,7 @@ fn resource_observations_only_attribute_to_current_sampled_process_keys() {
     );
 }
 
-fn new_task_id() -> String {
+pub(crate) fn new_task_id() -> String {
     format!(
         "AP-{}",
         &uuid::Uuid::new_v4().simple().to_string()[..8].to_ascii_uppercase()
@@ -13963,7 +14087,7 @@ pub(crate) fn insert_task_rows(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn insert_task_with_id(
+pub(crate) fn insert_task_with_id(
     transaction: &Transaction<'_>,
     id: String,
     project_id: &str,
@@ -18318,8 +18442,10 @@ fn execute_workflow_once(
         )?),
         _ => None,
     };
-    if let WorkflowCommand::AcceptResult { attempt_id, .. } = command {
+    let target = if let WorkflowCommand::AcceptResult { attempt_id, .. } = command {
+        let proof = target_admission::Proof::read(store, attempt_id, TargetStep::Accept)?;
         crate::delivery::round::live(store, attempt_id)?;
+        Some(proof)
     } else if let WorkflowCommand::RequestRework { attempt_id, .. } = command {
         if let Some(result) = rework_parent_receipt(
             store,
@@ -18331,7 +18457,14 @@ fn execute_workflow_once(
         )? {
             return Ok(result);
         }
-    }
+        Some(target_admission::Proof::read(
+            store,
+            attempt_id,
+            TargetStep::FreshWork,
+        )?)
+    } else {
+        None
+    };
     let (prepared_lesson, checked_checkout) = match command {
         WorkflowCommand::AcceptResult {
             attempt_id,
@@ -19010,6 +19143,7 @@ fn execute_workflow_once(
                 &request_hash,
                 &decision,
                 guidance_change_hash.as_deref(),
+                target.as_ref().context(gate::Held)?,
                 &now,
             )?;
             record_accepted_lesson(
@@ -19041,6 +19175,12 @@ fn execute_workflow_once(
                 result_binding_id,
                 candidate_hash,
             };
+            target_admission::recheck(
+                target.as_ref(),
+                &transaction,
+                attempt_id,
+                TargetStep::FreshWork,
+            )?;
             let child = stage_single_agent_rework(
                 store,
                 &transaction,
@@ -20055,6 +20195,7 @@ fn accept_single_agent_result(
     request_hash: &str,
     decision: &SingleAgentDecision<'_>,
     reviewed_guidance_change: Option<&str>,
+    target: &target_admission::Proof,
     now: &str,
 ) -> Result<()> {
     let (result, quiescence, receipts, guidance_change) = acceptance_basis(transaction, decision)?;
@@ -20066,6 +20207,7 @@ fn accept_single_agent_result(
         (None, None) => {}
     }
     let owner = crate::workspace::branch::prepare_acceptance(transaction, decision.attempt_id)?;
+    target.recheck(transaction, decision.attempt_id, TargetStep::Accept)?;
     transaction.execute(
         "INSERT INTO workflow_result_acceptances(id,result_binding_id,operation_id,request_hash,decision,
            expected_task_version,candidate_hash,definition_hash,profile_binding_hash,criteria_hash,
@@ -20173,6 +20315,7 @@ fn authorize_single_agent_check(
         bail!("The check, its result or its permission changed since you reviewed it. Reload and review it again.")
     }
     if decision.decision == CheckAuthorizationDecision::Authorized {
+        target_admission::current(transaction, decision.attempt_id)?;
         identity.require_local()?;
     }
     if !crate::checks::single_agent_check_clear(transaction, decision.attempt_id, None)?
@@ -20292,6 +20435,7 @@ fn prepare_next_run_knowledge(
     runtime: Option<&crate::trip::CapabilityRuntime>,
 ) -> Result<OperationResult> {
     require_supported_attempt_execution(transaction, &request.parent_attempt_id)?;
+    target_admission::current(transaction, &request.parent_attempt_id)?;
     use crate::domain::{KnowledgeConsumer, KnowledgePreparationAction, KnowledgePreviewRequest};
     use crate::knowledge::{NextRunAuthorization, NextRunKnowledge, TaskKnowledgeConfirmation};
     if serde_json::to_vec(request)?.len() > crate::knowledge::PREVIEW_REQUEST_BYTES {
@@ -20425,10 +20569,11 @@ fn prepare_next_run_knowledge(
                    AND a.phase='needs_input' AND a.candidate_hash IS NULL
                    AND a.status IN ('running','needs_input','held') AND t.lifecycle IN ('in_progress','validation')
                    AND t.attention IN ('none','needs_input')
-                   AND r.rowid=(SELECT MAX(rowid) FROM review_requests WHERE attempt_id=r.attempt_id)
+                   AND r.id=?4
                    AND (SELECT COUNT(*) FROM role_results WHERE json_extract(metadata_json,'$.review_request_id')=r.id)=1
                  ORDER BY s.rowid DESC LIMIT 1",
-                params![request.parent_result_binding_id,request.parent_review_binding_id,request.parent_attempt_id],
+                params![request.parent_result_binding_id,request.parent_review_binding_id,
+                    request.parent_attempt_id,gate::latest_relevant(transaction, &request.parent_attempt_id, None)?],
                 |row|Ok((row.get(0)?,row.get(1)?)),
             ).optional()?.context("The terminal review result changed; refresh before preparing knowledge")?;
             authorized.unwrap_or(NextRunAuthorization::TerminalReplan {
@@ -20709,6 +20854,7 @@ fn stage_single_agent_rework(
         rework_basis(transaction, decision)?
     };
     crate::delivery::round::require(transaction, decision.attempt_id)?;
+    target_admission::same_base(transaction, decision.attempt_id)?;
     let (base_revision, configuration_revision, configuration_hash): (String, i64, Option<String>) =
         transaction.query_row(
             "SELECT a.base_revision,a.configuration_revision,a.configuration_hash FROM attempts a
@@ -21015,6 +21161,7 @@ fn stage_rework_lineage(
     child: &LineageChild<'_>,
     now: &str,
 ) -> Result<Option<(String, String)>> {
+    target_admission::same_base(transaction, child.parent_attempt_id)?;
     let knowledge = match crate::knowledge::continuation_knowledge_in(
         transaction,
         child.task_id,
@@ -21103,10 +21250,11 @@ pub(crate) fn missing_checks_source(
            AND rr.role_generation_id=r.role_generation_id
            AND json_extract(rr.metadata_json,'$.candidate_hash')=r.candidate_hash
            AND json_extract(rr.metadata_json,'$.review_kind')=r.review_kind
-           AND r.rowid=(SELECT MAX(rowid) FROM review_requests WHERE attempt_id=a.id)
+           AND r.id=?3
            AND (SELECT COUNT(*) FROM role_results other WHERE json_extract(other.metadata_json,'$.review_request_id')=r.id)=1
          ORDER BY r.rowid DESC,s.rowid DESC LIMIT 1",
-        params![attempt,candidate], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))
+        params![attempt,candidate,gate::latest_relevant(connection, attempt, None)?],
+        |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))
     ).optional()?)
 }
 
@@ -21250,8 +21398,7 @@ fn stage_terminal_replan(
              WHERE r.id=?2 AND r.attempt_id=?1 AND r.review_kind IN ('code','final')
                AND r.delivery_state='finished' AND (r.verdict IN ('request_changes','needs_rework') OR (?6 AND r.review_kind='code' AND r.verdict='approved'))
                AND r.candidate_hash=?4
-               AND r.rowid=(SELECT MAX(latest.rowid) FROM review_requests latest
-                 WHERE latest.attempt_id=r.attempt_id)
+               AND r.id=?7
                AND (SELECT COUNT(*) FROM role_results other
                  WHERE json_extract(other.metadata_json,'$.review_request_id')=r.id)=1",
             params![
@@ -21259,7 +21406,8 @@ fn stage_terminal_replan(
                 request.review_request_id,
                 request.role_result_id,
                 request.candidate_hash,
-                request.snapshot_id, missing_checks
+                request.snapshot_id, missing_checks,
+                gate::latest_relevant(transaction, request.attempt_id, None)?
             ],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
@@ -21538,6 +21686,7 @@ fn insert_dependency(
 
 fn require_task_editable(transaction: &Transaction<'_>, task_id: &str, version: i64) -> Result<()> {
     require_task_state(transaction, task_id, version, &["backlog", "ready"])?;
+    start::require_editable(transaction, task_id)?;
     let editable: bool = transaction.query_row(
         "SELECT archived_at IS NULL AND NOT EXISTS(SELECT 1 FROM attempts WHERE task_id=?1) FROM tasks WHERE id=?1",
         params![task_id], |row| row.get(0),

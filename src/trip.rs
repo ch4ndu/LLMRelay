@@ -1,4 +1,5 @@
 use crate::config::{atomic_write, InstancePaths};
+use crate::delivery::target::gate;
 use crate::domain::{
     CapabilityIdentity, CapabilityProofInput, FunctionalCapabilityProofInput,
     FunctionalObservation, FunctionalQualificationContract, FunctionalSessionMode, LaunchConfig,
@@ -6,7 +7,7 @@ use crate::domain::{
     RoleResultReport, TripHumanAction,
 };
 use crate::store::{json_hash, Store};
-use crate::workflow::progression;
+use crate::workflow::{progression, target_admission};
 use crate::workflow_resources::{OVERLAY, WORKFLOW};
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use chrono::Utc;
@@ -91,10 +92,12 @@ pub(crate) fn pending_plan_revision(
            AND json_extract(e.detail_json,'$.state')='plan_changes_requested'
            AND json_extract(e.detail_json,'$.detail.attempt_id')=a.id
            AND json_extract(e.detail_json,'$.detail.plan_hash')=(
-             SELECT candidate_hash FROM review_requests
-             WHERE attempt_id=a.id AND review_kind='plan' ORDER BY rowid DESC LIMIT 1)
+             SELECT candidate_hash FROM review_requests WHERE id=?2 AND attempt_id=a.id)
          ORDER BY e.rowid DESC LIMIT 1",
-            params![attempt_id],
+            params![
+                attempt_id,
+                gate::latest_relevant(connection, attempt_id, Some("plan"))?
+            ],
             |row| row.get(0),
         )
         .optional()?;
@@ -112,17 +115,18 @@ pub(crate) fn plan_revision_extension(
 ) -> Result<Option<bool>> {
     if crate::workflow::attempt_family(connection, attempt_id)?
         != crate::domain::WorkflowFamily::Trip
+        || !progression::installed(connection)?
         || crate::store::failure_stop_fence(connection, attempt_id)?.is_some()
         || crate::store::provider_failure_hold_in_attempt(connection, attempt_id)?.is_some()
     {
         return Ok(None);
     }
     let budget: Option<(i64, i64, i64)> = connection.query_row(
-        "SELECT b.initial_allowance,b.extension_allowance,b.spent
+        "SELECT b.initial_allowance,b.extension_allowance,b.committed
          FROM attempts a JOIN tasks t ON t.id=a.task_id
          JOIN trip_structured_plans p ON p.id=a.structured_plan_id AND p.attempt_id=a.id AND p.plan_hash=a.plan_hash
          JOIN review_requests r ON r.id=p.review_request_id AND r.attempt_id=a.id AND r.candidate_hash=p.plan_hash
-         JOIN review_budgets b ON b.attempt_id=a.id AND b.review_kind='plan'
+         JOIN trip_review_balances b ON b.attempt_id=a.id AND b.review_kind='plan'
          JOIN role_settings rs ON rs.task_id=t.id AND rs.role='manager'
          JOIN role_generations rg ON rg.id=rs.effective_generation_id AND rg.attempt_id=a.id AND rg.role='manager'
          WHERE t.project_id=?1 AND t.id=?2 AND a.id=?3 AND a.plan_hash=?4
@@ -132,28 +136,29 @@ pub(crate) fn plan_revision_extension(
            AND rg.status IN ('running','exited')
            AND p.reviewed_at IS NOT NULL AND p.approved_at IS NULL AND p.implementation_authorized_at IS NULL
            AND r.review_kind='plan' AND r.verdict='approved' AND r.delivery_state='finished'
-           AND r.rowid=(SELECT MAX(rowid) FROM review_requests WHERE attempt_id=a.id AND review_kind='plan')
+           AND r.id=?5
            AND EXISTS(SELECT 1 FROM trip_verification_checks c JOIN trip_project_state s ON s.project_id=c.project_id
              WHERE c.project_id=t.project_id AND c.enabled=1 AND c.config_revision_id=s.active_config_revision_id)
            AND NOT EXISTS(SELECT 1 FROM attempts newer WHERE newer.task_id=t.id
              AND (newer.created_at,newer.id)>(a.created_at,a.id))",
-        params![project_id, task_id, attempt_id, plan_hash],
+        params![project_id, task_id, attempt_id, plan_hash,
+            gate::latest_relevant(connection, attempt_id, Some("plan"))?],
         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     ).optional()?;
-    let Some((initial, extension, spent)) = budget else {
+    let Some((initial, extension, committed)) = budget else {
         return Ok(None);
     };
     let total = initial
         .checked_add(extension)
         .context("Invalid plan review allowance")?;
-    if spent < 0
-        || spent > total
-        || spent == i64::MAX
+    if committed < 0
+        || committed > total
+        || committed == i64::MAX
         || !progression::has_capacity(connection, attempt_id, 1)?
     {
         return Ok(None);
     }
-    Ok(Some(spent == total))
+    Ok(Some(committed == total))
 }
 
 const MAX_LANE_SOURCE_BINDINGS: usize = 4096;
@@ -613,6 +618,13 @@ pub(crate) fn active_team_checks(db: &Connection, project: &str) -> rusqlite::Re
     )
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TeamCheck {
+    Project,
+    Schedule,
+    LinkOffer,
+}
+
 /// A saved team alone is insufficient. Each role needs project-level proof
 /// for this activation. Avoid spawning CLI processes while projecting state.
 pub(crate) fn project_team_ready(
@@ -620,7 +632,7 @@ pub(crate) fn project_team_ready(
     project: &str,
     bundles: &crate::provider_compatibility::BundleSet,
 ) -> Result<bool> {
-    project_team_evidence(db, project, bundles, true)
+    project_team_evidence(db, project, bundles, TeamCheck::Project)
 }
 
 pub(crate) fn scheduled_team_current(
@@ -630,14 +642,24 @@ pub(crate) fn scheduled_team_current(
 ) -> Result<bool> {
     // Draft intake requires the exact recorded activation, even when the
     // installed provider catalog cannot currently authorize a launch.
-    project_team_evidence(db, project, bundles, false)
+    project_team_evidence(db, project, bundles, TeamCheck::Schedule)
+}
+
+/// Only for withholding Link. Creating a draft still requires project_team_ready.
+pub(crate) fn link_offer_team_problem(
+    db: &Connection,
+    project: &str,
+    bundles: &crate::provider_compatibility::BundleSet,
+) -> Result<Option<&'static str>> {
+    let saved = project_team_evidence(db, project, bundles, TeamCheck::LinkOffer)?;
+    Ok((!saved).then_some(TEAM_CHECK_REQUIRED))
 }
 
 fn project_team_evidence(
     db: &Connection,
     project: &str,
     bundles: &crate::provider_compatibility::BundleSet,
-    require_catalog: bool,
+    purpose: TeamCheck,
 ) -> Result<bool> {
     if !active_team_checks(db, project)? {
         return Ok(false);
@@ -690,7 +712,7 @@ fn project_team_evidence(
     let mut rows = roles.query(params![project, setup, fixture, identity])?;
     while let Some(row) = rows.next()? {
         let role: String = row.get(0)?;
-        if require_catalog && bundles.catalog().is_some() {
+        if purpose != TeamCheck::Schedule && bundles.catalog().is_some() {
             let id: String = row.get(1)?;
             let key: String = row.get(2)?;
             let Ok(source) = crate::store::require_capability_record_contract_in(db, &id, &key)
@@ -748,13 +770,19 @@ fn project_team_evidence(
                 else {
                     return Ok(false);
                 };
-                let identity: CapabilityIdentity =
-                    serde_json::from_value(first_use::identity(db, &id, &key)?)?;
-                crate::providers::require_current_capability_identity_with_bundles(
-                    &identity,
-                    Path::new(&root),
-                    bundles,
-                )?;
+                let saved = first_use::identity(db, &id, &key)?;
+                let identity = match purpose {
+                    TeamCheck::LinkOffer => saved_link_identity(saved, bundles)?,
+                    TeamCheck::Project | TeamCheck::Schedule => {
+                        let identity = serde_json::from_value(saved)?;
+                        crate::providers::require_current_capability_identity_with_bundles(
+                            &identity,
+                            Path::new(&root),
+                            bundles,
+                        )?;
+                        identity
+                    }
+                };
                 first_use::require_role_selection(&identity, bundles)?;
                 Ok(identity.provider == plan.config.provider
                     && identity.model == plan.config.model
@@ -774,6 +802,27 @@ fn project_team_evidence(
         }
     }
     Ok(true)
+}
+
+fn saved_link_identity(
+    saved: serde_json::Value,
+    bundles: &crate::provider_compatibility::BundleSet,
+) -> Result<CapabilityIdentity> {
+    crate::providers::require_recorded_profile(bundles, &saved)?;
+    let identity: CapabilityIdentity = serde_json::from_value(saved)?;
+    // Without a catalog, require_recorded_profile skips the embedded policy binding.
+    if bundles.catalog().is_none() {
+        let current = bundles.resolve(
+            identity.provider,
+            &identity.executable_version,
+            identity.role,
+        )?;
+        ensure!(
+            identity.compatibility.as_ref() == Some(&(&current).into()),
+            TEAM_CHECK_REQUIRED
+        );
+    }
+    Ok(identity)
 }
 
 pub fn require_task_profiles_activated(
@@ -1973,6 +2022,90 @@ fn read_only_profile_fence(
     Ok(None)
 }
 
+pub(crate) struct ReviewerInspection {
+    activation: String,
+    other_policy: String,
+    workspace: crate::workspace::admission::Inspected,
+}
+
+impl ReviewerInspection {
+    fn policy_except_reviewer(
+        db: &Connection,
+        attempt: &str,
+        role: RoleKind,
+        revision: i64,
+    ) -> Result<String> {
+        let raw: String = db.query_row(
+            "SELECT policy_json FROM workspaces WHERE attempt_id=?1 AND state='ready'",
+            [attempt],
+            |r| r.get(0),
+        )?;
+        let mut policy = validate_materialized_policy(&raw)?;
+        let role = role.to_string();
+        let reviewer = policy["task_profiles"]
+            .as_array_mut()
+            .and_then(|profiles| profiles.iter_mut().find(|p| p["role"] == role))
+            .context(gate::Held)?;
+        ensure!(reviewer["settings_revision"] == revision, gate::Held);
+        *reviewer = serde_json::Value::Null;
+        json_hash(&policy)
+    }
+
+    pub(crate) fn read(store: &Store, attempt: &str, role: RoleKind) -> Result<Option<Self>> {
+        let mut db = store.admission_connection()?;
+        let tx = db.transaction()?;
+        if role == RoleKind::CodeReviewer
+            && tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM final_repair_rechecks WHERE attempt_id=?1)",
+                [attempt],
+                |r| r.get::<_, bool>(0),
+            )?
+        {
+            return Ok(None);
+        }
+        let ReadOnlyProfileBoundary::Ready {
+            authority,
+            from_revision,
+        } = read_only_profile_boundary(&tx, attempt, role)?
+        else {
+            return Ok(None);
+        };
+        let workspace = crate::workspace::admission::Inspected::read(&tx, attempt)?;
+        verify_policy_files(&tx, attempt)?;
+        Ok(Some(Self {
+            activation: json_hash(&(attempt, authority, from_revision))?,
+            other_policy: Self::policy_except_reviewer(&tx, attempt, role, from_revision)?,
+            workspace,
+        }))
+    }
+}
+
+pub(crate) fn materialize_inspected_reviewer(
+    tx: &rusqlite::Transaction<'_>,
+    bundles: &crate::provider_compatibility::BundleSet,
+    attempt: &str,
+    role: RoleKind,
+    now: &str,
+    inspected: Option<ReviewerInspection>,
+) -> Result<ReadOnlyProfileBoundary> {
+    let boundary = read_only_profile_boundary(tx, attempt, role)?;
+    if let ReadOnlyProfileBoundary::Ready {
+        authority,
+        from_revision,
+    } = &boundary
+    {
+        let proof = inspected.as_ref().context(gate::Held)?;
+        ensure!(
+            proof.activation == json_hash(&(attempt, authority, from_revision))?,
+            gate::Held
+        );
+        proof.workspace.recheck(tx)?;
+    } else if matches!(boundary, ReadOnlyProfileBoundary::Current) {
+        ensure!(inspected.is_none(), gate::Held);
+    }
+    apply_read_only_profile(tx, bundles, attempt, now, boundary, inspected.as_ref())
+}
+
 /// Applies a `Ready` boundary inside the caller's transaction and records the
 /// replacement. Other outcomes are returned unchanged, so callers decide
 /// whether to wait.
@@ -1984,26 +2117,49 @@ pub(crate) fn materialize_read_only_profile(
     now: &str,
 ) -> Result<ReadOnlyProfileBoundary> {
     let boundary = read_only_profile_boundary(connection, attempt_id, role)?;
+    apply_read_only_profile(connection, bundles, attempt_id, now, boundary, None)
+}
+
+fn apply_read_only_profile(
+    connection: &Connection,
+    bundles: &crate::provider_compatibility::BundleSet,
+    attempt_id: &str,
+    now: &str,
+    boundary: ReadOnlyProfileBoundary,
+    inspected: Option<&ReviewerInspection>,
+) -> Result<ReadOnlyProfileBoundary> {
     if let ReadOnlyProfileBoundary::Ready {
         authority,
         from_revision,
     } = &boundary
     {
+        let role = authority.role;
         let identity = authority.identity(connection)?;
         crate::providers::require_recorded_profile(bundles, &identity)?;
-        // The ready workspace's reviewed policy and materialized files must be
-        // intact before its profile projection is rewritten, and still intact
-        // afterwards; any drift aborts the whole transaction.
         let ready_workspace: bool = connection.query_row(
             "SELECT EXISTS(SELECT 1 FROM workspaces WHERE attempt_id=?1 AND state='ready')",
             params![attempt_id],
             |row| row.get(0),
         )?;
-        if ready_workspace {
+        if inspected.is_some() {
+            ensure!(ready_workspace, gate::Held);
+            require_attempt_ready_state(connection, attempt_id, None)?;
+        } else if ready_workspace {
             require_attempt_ready(connection, attempt_id, None)?;
         }
         replace_attempt_profile(connection, attempt_id, authority, now)?;
-        if ready_workspace {
+        if let Some(proof) = inspected {
+            ensure!(
+                proof.other_policy
+                    == ReviewerInspection::policy_except_reviewer(
+                        connection,
+                        attempt_id,
+                        role,
+                        authority.settings_revision,
+                    )?,
+                gate::Held
+            );
+        } else if ready_workspace {
             require_attempt_ready(connection, attempt_id, None)?;
             let projected: Option<i64> = connection.query_row(
                 "SELECT (SELECT json_extract(profile.value,'$.settings_revision')
@@ -2059,6 +2215,7 @@ pub fn activate_task_profile(
     if matches!(lifecycle.as_str(), "done" | "cancelled") {
         bail!("terminal tasks do not accept task-profile activation")
     }
+    crate::workflow::start::require_editable(&connection, task_id)?;
     let (mut authority, config) =
         task_profile_descriptor(&connection, task_id, &role.to_string(), settings_revision)?;
     let launch = crate::providers::prepare_role_launch_with_bundles(
@@ -2085,6 +2242,7 @@ pub fn activate_task_profile(
     )?;
     let now = Utc::now().to_rfc3339();
     let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    crate::workflow::start::require_editable(&tx, task_id)?;
     let id = uuid::Uuid::new_v4().to_string();
     tx.execute("INSERT OR IGNORE INTO trip_task_profile_activations(id,task_id,role,settings_id,settings_revision,profile_json,profile_hash,project_config_revision_id,project_configuration_hash,adapter_name,adapter_hash,capability_id,capability_key,capability_proof_hash,first_use_id,activated_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)",params![id,task_id,role.to_string(),authority.settings_id,settings_revision,authority.profile_json.to_string(),authority.profile_hash,authority.project_config_revision_id,authority.project_configuration_hash,authority.adapter_name,authority.adapter_hash,authority.capability_id,authority.capability_key,authority.capability_proof_hash,authority.first_use_id,now])?;
     let activation:String=tx.query_row("SELECT id FROM trip_task_profile_activations WHERE task_id=?1 AND role=?2 AND settings_revision=?3 AND project_config_revision_id=?4 AND adapter_hash=?5 AND capability_id IS ?6 AND capability_key=?7 AND capability_proof_hash IS ?8 AND first_use_id IS ?9 ORDER BY activated_at DESC LIMIT 1",params![task_id,role.to_string(),settings_revision,authority.project_config_revision_id,authority.adapter_hash,authority.capability_id,authority.capability_key,authority.capability_proof_hash,authority.first_use_id],|row|row.get(0))?;
@@ -9303,6 +9461,9 @@ fn migrate_attempt(
         }
     }
     require_attempt_migration_boundary(&tx, attempt_id, &quiescence)?;
+    if !recovering {
+        target_admission::current(&tx, attempt_id)?;
+    }
     if recovering {
         if !matches!(pending_attempt_migration(&tx, attempt_id)?, Some(Ok(_))) {
             bail!("migration authorization changed during preparation")
@@ -9537,6 +9698,9 @@ fn authorize_check(
     if selection(&tx)? != selected_binding {
         bail!("selected check changed during authorization")
     }
+    if decision == "approved" {
+        target_admission::current(&tx, attempt_id)?;
+    }
     inspection.verify()?;
     let matching_rule_id = if let Some(family) = prepared_family {
         let matched = crate::permissions::service_check_rule_for_approval(&tx, attempt_id, family)?;
@@ -9684,6 +9848,7 @@ fn authorize_implementation(
     )?;
     read.commit()?;
 
+    let target = target_admission::Proof::read(store, attempt_id, gate::Step::InitialWork)?;
     let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     // A concurrent replay may have advanced the task while we checked the workspace.
     if let Some(result) = lookup_trip_receipt(&tx, receipt)? {
@@ -9691,6 +9856,7 @@ fn authorize_implementation(
     }
     inspected.recheck(&tx)?;
     require_attempt_ready_state(&tx, attempt_id, None)?;
+    target.recheck(&tx, attempt_id, gate::Step::InitialWork)?;
     let result = authorize_implementation_in(
         &tx,
         runtime,
@@ -9885,6 +10051,7 @@ fn authorize_additional_explorer(
     if contains_prohibited_key(&serde_json::json!({"justification":justification})) {
         bail!("Explorer authorization justification contains prohibited sensitive material")
     }
+    let target = target_admission::Proof::read(store, attempt_id, gate::Step::FreshWork)?;
     let now = Utc::now().to_rfc3339();
     let mut connection = store.admission_connection()?;
     let tx = connection.transaction()?;
@@ -9906,6 +10073,7 @@ fn authorize_additional_explorer(
     if !eligible {
         bail!("additional Explorer authorization requires exactly one prior rescue and current task authority")
     }
+    target.recheck(&tx, attempt_id, gate::Step::FreshWork)?;
     tx.execute(
         "INSERT INTO trip_explorer_extensions(id,attempt_id,stage,justification,authorized_at) VALUES(?1,?2,'rescue',?3,?4)",
         params![uuid::Uuid::new_v4().to_string(),attempt_id,justification,now],
@@ -10016,6 +10184,11 @@ fn authorize_final_repair_recheck(
     let Some((plan_hash, configuration_hash)) = current else {
         bail!("final-repair recheck recovery requires the task's current attempt at the given version, in its final repair round and held in needs_input")
     };
+    target_admission::same_base(&tx, attempt_id)?;
+    ensure!(
+        progression::repair_available(&tx, attempt_id)?,
+        "Allow a repair and two review deliveries on the current task."
+    );
     retire_unmatchable_transition_proposals(
         &tx,
         attempt_id,
@@ -10053,9 +10226,7 @@ fn authorize_final_repair_recheck(
                  AND code.candidate_hash=final_changes.candidate_hash
                  AND code.rowid<final_changes.rowid
                ORDER BY code.rowid DESC LIMIT 1)
-             JOIN review_requests rejected ON rejected.id=(
-               SELECT latest.id FROM review_requests latest
-               WHERE latest.attempt_id=final_changes.attempt_id ORDER BY latest.rowid DESC LIMIT 1)
+             JOIN review_requests rejected ON rejected.id=?2 AND rejected.attempt_id=final_changes.attempt_id
              JOIN role_results result ON result.role_generation_id=rejected.role_generation_id
                AND result.session_id=rejected.session_id AND result.outcome='needs_rework'
                AND result.consumed_at IS NOT NULL
@@ -10086,7 +10257,7 @@ fn authorize_final_repair_recheck(
                AND NOT EXISTS(SELECT 1 FROM role_generations newer
                  WHERE newer.attempt_id=reviewer.attempt_id AND newer.role=reviewer.role
                    AND newer.lane_id=reviewer.lane_id AND newer.generation>reviewer.generation)",
-            params![attempt_id],
+            params![attempt_id, gate::latest_relevant(&tx, attempt_id, None)?],
             |row| {
                 Ok((
                     row.get(0)?,
@@ -10300,7 +10471,11 @@ pub(crate) fn record_structured_plan(
     {
         bail!("plan_ready cannot advance while unresolved decisions remain")
     }
-    parse_parallel_lane_ownership(&structured["ownership"])?;
+    if parse_parallel_lane_ownership(&structured["ownership"])?.is_some()
+        && gate::inherited::linked(connection, &context.attempt_id)?
+    {
+        bail!(gate::inherited::SINGLE_WRITER)
+    }
     let (criteria_json, config_revision, config_json, selected_revision): (String, String, String, i64) = connection.query_row(
         "SELECT t.acceptance_criteria_json,s.active_config_revision_id,r.config_json,a.selected_checks_revision
          FROM attempts a JOIN tasks t ON t.id=a.task_id JOIN trip_project_state s ON s.project_id=t.project_id
@@ -13895,6 +14070,9 @@ pub fn record_explorer_decision(
     if serde_json::to_vec(input)?.len() > 128 * 1024 {
         bail!("Explorer decision is too large")
     }
+    let target = activated
+        .then(|| target_admission::Proof::read(store, &context.attempt_id, gate::Step::InitialWork))
+        .transpose()?;
     let id = uuid::Uuid::new_v4().to_string();
     let mut connection = store.admission_connection()?;
     let tx = manager_decision(&mut connection, context)?;
@@ -13963,12 +14141,16 @@ pub fn record_explorer_decision(
     if duplicate && !(stage == "rescue" && activated) {
         bail!("Explorer decision is already recorded for this stage and candidate")
     }
+    if let Some(target) = target {
+        target.recheck(&tx, &context.attempt_id, gate::Step::InitialWork)?;
+    }
     if stage == "rescue" && activated {
         let prior:i64=tx.query_row("SELECT COUNT(*) FROM trip_explorer_decisions WHERE attempt_id=?1 AND stage='rescue' AND activated=1",params![context.attempt_id],|row|row.get(0))?;
         if prior >= 2 {
             bail!("the approved Explorer policy permits at most two rescue invocations")
         }
         if prior == 1 {
+            target_admission::same_base(&tx, &context.attempt_id)?;
             let consumed=tx.execute(
                 "UPDATE trip_explorer_extensions SET consumed_at=?1 WHERE attempt_id=?2 AND stage='rescue' AND consumed_at IS NULL",
                 params![Utc::now().to_rfc3339(),context.attempt_id],
@@ -14247,10 +14429,15 @@ pub fn configure_lanes(
     let mut admitted_scopes: Vec<(String, Vec<String>, Vec<String>, Vec<String>)> = Vec::new();
     let mut dependency_map: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let now = Utc::now().to_rfc3339();
+    let target =
+        target_admission::Proof::read(store, &context.attempt_id, gate::Step::InitialWork)?;
     let mut connection = store.admission_connection()?;
     let tx = connection.transaction()?;
     require_current_manager_authority(&tx, context)?;
     require_attempt_ready(&tx, &context.attempt_id, None)?;
+    if gate::inherited::linked(&tx, &context.attempt_id)? {
+        bail!(gate::inherited::SINGLE_WRITER)
+    }
     let reviewed = approved_lane_ownership(&tx, &context.attempt_id)?.ok_or_else(|| {
         anyhow!("approved structured plan does not declare parallel ownership lanes")
     })?;
@@ -14448,6 +14635,7 @@ pub fn configure_lanes(
             remaining.remove(&key);
         }
     }
+    target.recheck(&tx, &context.attempt_id, gate::Step::InitialWork)?;
     tx.commit()?;
     Ok(
         serde_json::json!({"attempt_id":context.attempt_id,"lane_count":lanes.len(),"state":"admitted","manager_integration_owner":true,"per_file_os_sandbox":false}),
@@ -14480,6 +14668,8 @@ pub fn request_integration(
         bail!("integration capsule is oversized or contains prohibited secret or hidden-reasoning fields")
     }
     let ordered = string_array(capsule, "ordered_lanes")?;
+    let target =
+        target_admission::Proof::read(store, &context.attempt_id, gate::Step::InitialWork)?;
     let now = Utc::now().to_rfc3339();
     let mut connection = store.admission_connection()?;
     let tx = connection.transaction()?;
@@ -14519,6 +14709,7 @@ pub fn request_integration(
         bail!("integration request waits for every lane writer to become quiescent")
     }
     let worktree_scope = verify_lane_worktree_scope(&tx, &context.attempt_id, capsule)?;
+    target.recheck(&tx, &context.attempt_id, gate::Step::InitialWork)?;
     let mut stored_capsule = capsule.clone();
     stored_capsule
         .as_object_mut()

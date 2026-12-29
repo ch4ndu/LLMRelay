@@ -68,6 +68,7 @@ struct WorkspaceIndex {
         let access = projects.mapValues { TeamAccess(state: state, project: $0) }
         self.access = access
         let deliveries = Dictionary(grouping: state["deliveries"].items, by: { $0["target"]["task_id"].text })
+        let targets = Dictionary(grouping: state["target_notices"].items, by: { $0["task_id"].text })
         tickets = rows.map { task in
             let attemptID = task["active_attempt"].id
             let related = (attempts[attemptID] ?? []).filter {
@@ -84,7 +85,8 @@ struct WorkspaceIndex {
                                    access: access[task["project_id"].text], waitReason: wait,
                                    start: starts[task.id]?.first ?? .null,
                                    end: ends[task.id]?.first.flatMap { TaskEnd($0, task: task) },
-                                   deliveries: deliveries[task.id] ?? [], parked: state.parkedTask(task))
+                                   deliveries: deliveries[task.id] ?? [], parked: state.parkedTask(task),
+                                   targetNotice: targets[task.id]?.first { $0.isTargetNotice(for: task) } ?? .null)
         }
         byProject = Dictionary(grouping: tickets, by: { $0.project.id })
         runningProjects = Set(tickets.filter { $0.liveCount > 0 }.map { $0.project.id })
@@ -100,6 +102,7 @@ struct WorkspaceTicket: Identifiable {
     let task: J
     let project: J
     let sessions: [J]
+    let targetNotice: J
     let parked: Bool
     let lane: TicketLane
     let status: String
@@ -162,12 +165,14 @@ struct WorkspaceTicket: Identifiable {
     }
 
     init(task: J, project: J, sessions: [J], action: J, draftDecision: J = .null, access: TeamAccess? = nil,
-         waitReason: String? = nil, start: J = .null, end: TaskEnd? = nil, deliveries: [J] = [], parked: Bool = false) {
+         waitReason: String? = nil, start: J = .null, end: TaskEnd? = nil, deliveries: [J] = [], parked: Bool = false,
+         targetNotice: J = .null) {
+        self.targetNotice = targetNotice
         self.parked = parked
         self.task = task
         self.project = project
         self.sessions = sessions
-        let classification = Self.classify(task, project, action, sessions, draftDecision, access)
+        let classification = Self.classify(task, project, action, sessions, draftDecision, access, targetNotice)
         if let end, end.hasIntent {
             lane = end.phase == .stopping ? .running : end.phase == .ended ? .done : .attention
             status = end.phase.label
@@ -179,13 +184,7 @@ struct WorkspaceTicket: Identifiable {
                 status = waitReason ?? (delivery["reason"].present ? delivery["reason"].text : "Changes requested · Waiting for repair")
             } else {
                 lane = .done
-                if delivery.isNull {
-                    status = "Accepted locally"
-                } else if delivery["state"] == "local" {
-                    status = "Accepted locally · " + delivery.deliveryLabel
-                } else {
-                    status = delivery.deliveryLabel
-                }
+                status = task.acceptedResultLabel(delivery, notice: targetNotice)
             }
         } else if parked && classification.0 == .running {
             lane = .queued
@@ -206,7 +205,8 @@ struct WorkspaceTicket: Identifiable {
         lastActivity = times.compactMap(\.timestampDate).max()
     }
 
-    private static func classify(_ task: J, _ project: J, _ item: J, _ sessions: [J], _ draftDecision: J, _ access: TeamAccess?) -> (TicketLane, String) {
+    private static func classify(_ task: J, _ project: J, _ item: J, _ sessions: [J], _ draftDecision: J, _ access: TeamAccess?,
+                                 _ notice: J) -> (TicketLane, String) {
         let lifecycle = task["lifecycle"].text
         let phase = task["active_attempt"]["phase"].text
         let attention = task["attention"].text
@@ -215,7 +215,7 @@ struct WorkspaceTicket: Identifiable {
         let active = sessions.filter { $0["status"] == "running" }
         if !item.isNull && !(item["action"]["kind"] == "review_plan" && task.automaticTaskStep != nil) {
             switch item["action"]["kind"].text {
-            case "review_plan" where phase == "awaiting_plan_approval": return (.attention, "Approve plan")
+            case "review_plan" where phase == "awaiting_plan_approval": return (.attention, task.targetPlanLabel(notice))
             case "review_plan" where phase == "awaiting_implementation_authorization": return (.attention, "Allow file changes")
             case "review_result" where phase == "awaiting_checks": return (.attention, "Review checks")
             case "review_result": return (.attention, "Your review")
@@ -259,7 +259,10 @@ struct WorkspaceTicket: Identifiable {
         }
         if task["progress"]["reason_code"] == "workflow.checks_held" { return (.running, "Checks on hold") }
         switch stage.isEmpty ? phase : stage {
-        case "awaiting_plan_approval": return (.attention, "Approve plan")
+        case "planning" where task["workflow"]["family"] != "single_agent":
+            return (.running, task.targetPlanLabel(notice, waiting: true))
+        case "plan_review": return (.running, "Waiting for plan review")
+        case "awaiting_plan_approval": return (.attention, task.targetPlanLabel(notice))
         case "awaiting_implementation_authorization": return (.attention, "Allow file changes")
         case "awaiting_human" where !run["probe_admission_id"].isNull: return (.running, "Saving test result")
         case "awaiting_human", "awaiting_human_review": return (.attention, "Your review")
@@ -279,6 +282,23 @@ struct WorkspaceTicket: Identifiable {
 }
 
 extension J {
+    func acceptedResultLabel(_ delivery: J, notice: J) -> String {
+        let progression = self["active_attempt"]["progression"]
+        let replacement = self["workflow"]["family"] != "single_agent" && notice["state"] == "successor"
+        let acceptance = progression.acceptanceLabel ?? "Accepted locally"
+        let prefix = replacement ? "Replacement · " : ""
+        if delivery.isNull { return prefix + acceptance }
+        let reason = delivery["reason"]
+        if delivery["state"] == "local" {
+            if !reason.present { return prefix + acceptance }
+            return prefix + (progression.exceptionAccepted ? acceptance + " · " : "") + reason.text
+        }
+        if delivery["state"] == "merged" {
+            return prefix + "PR merge confirmed" + (reason.present ? " · " + reason.text : "")
+        }
+        return prefix + delivery.deliveryLabel
+    }
+
     var isAutomaticWait: Bool {
         let target = self["target"]
         return target["kind"] == "task" && ["queued_capacity", "run_next_requested", "pause_requested"].contains {

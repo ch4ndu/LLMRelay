@@ -475,6 +475,7 @@ struct DesktopRequest: Codable, Equatable {
         // Confirmation rechecks the files before removing the reviewed copies.
         if cleansWorkspace { return 300 }
         if isDelivery { return body?["action"] == "cancel" ? 30 : 1200 }
+        if isTargetReview { return body?["decision"]["action"] == "stop" ? 30 : 1200 }
         if path == "/api/delivery/preview", body?["live"] == true { return 600 }
         // A cold preview also verifies the installed packages and runs local
         // policy checks. Mixed team reviews inspect each CLI in sequence.
@@ -543,6 +544,7 @@ struct DesktopRequest: Codable, Equatable {
         if path == Self.chatCloseReceiptPath { return kind == "close" && body.validChatCommand }
         if path == "/api/delivery/repositories" { return body.fields.count == 1 && body["project_id"].deliveryIdentifier }
         if path == "/api/delivery/preview" { return body.validDeliveryQuery }
+        if path == "/api/delivery/target" { return body.validTargetReviewQuery }
         if path == "/api/workspace/cleanup-preview" {
             return body.fields.count == 2 && body["task_id"].boundedIdentifier && (body["expected_version"].number ?? 0) > 0
         }
@@ -566,7 +568,8 @@ struct DesktopRequest: Codable, Equatable {
         guard let body, !kind.isEmpty || path == "/api/ledger/memory", !isRead, !body.containsCredentials,
               kind != "checkout_delivery", kind != "record_integration", kind != "pull_request" || isDelivery,
               kind != "set_delivery_repository" || setsRepository,
-              !body["command"]["kind"].oneOf("checkout_delivery", "pull_request", "set_delivery_repository", "record_integration"),
+              kind != "target_review" || isTargetReview,
+              !body["command"]["kind"].oneOf("checkout_delivery", "pull_request", "set_delivery_repository", "record_integration", "target_review"),
               (!operationID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && operationID.utf8.count <= 128)
                 || (path == "/api/operation" && body["kind"].oneOf("provider_validation_cancel", "snapshot_freeze"))
         else { throw DesktopError.unsupported }
@@ -709,7 +712,7 @@ struct DesktopRequest: Codable, Equatable {
                 else { throw DesktopError.invalid }
             }
         case "/api/delivery/command":
-            guard body.validDeliveryCommand else { throw DesktopError.invalid }
+            guard isTargetReview ? body.validTargetReviewCommand : body.validDeliveryCommand else { throw DesktopError.invalid }
         case "/api/ledger/memory":
             guard body.fields.count == 4, body["project_id"].present, UUID(uuidString: operationID) != nil,
                   body["revision"].nonnegative, body["change"].validMemoryChange else { throw DesktopError.invalid }
@@ -1010,6 +1013,11 @@ struct NativeClient: Sendable {
     }
 
     func send(_ request: DesktopRequest) async throws -> J {
+        guard !request.isTargetReview else { throw DesktopError.unsupported }
+        return try await sendReviewed(request)
+    }
+
+    fileprivate func sendReviewed(_ request: DesktopRequest) async throws -> J {
         if !request.isRead { try request.validateMutation() }
         let input = try request.encoded(for: identity)
         try Task.checkCancellation()
@@ -1048,6 +1056,8 @@ struct NativeClient: Sendable {
             }
             let id = body["operation_id"]
             let exact = id.present && id.text == request.operationID
+            // An ID alone cannot distinguish a refusal from a collision with another decision.
+            if request.isTargetReview { throw DesktopError.uncertain }
             if request.setsCapacity || request.cleansWorkspace || request.approvesWorkspace || request.resumesReviewCommit ||
                 request.isDelivery || request.setsRepository || request.branchChoice != nil {
                 guard id.matchesIdentifier(.string(request.operationID)), body["error"].present,
@@ -1090,6 +1100,11 @@ struct NativeClient: Sendable {
                 }
             }
             throw DesktopError.refused(terminal: terminal)
+        }
+        if request.path == "/api/delivery/target" || request.isTargetReview {
+            guard envelope.fields.count == 4, DesktopRequest.targetReviewIntegers(data) else {
+                throw request.isRead ? DesktopError.invalid : DesktopError.uncertain
+            }
         }
         if request.isRead {
             let value = request.path == "/api/operation" ? body["result"] : body
@@ -1369,6 +1384,9 @@ private extension DesktopRequest {
         case "/api/delivery/preview":
             guard let body else { return false }
             return value.matchesDeliveryPreview(body)
+        case "/api/delivery/target":
+            guard let body else { return false }
+            return value.matchesTargetReviewView(body)
         case "/api/ledger/lessons":
             guard let body else { return false }
             return value.matchesLessons(body)
@@ -1455,6 +1473,10 @@ private extension DesktopRequest {
                   (response["automatic"] == body["automatic"] &&
                    (body["local_checks"].isNull || response["local_checks"] == body["local_checks"]))
             else { throw DesktopError.uncertain }
+            return
+        }
+        if isTargetReview {
+            guard response.matchesTargetReviewView(body) else { throw DesktopError.uncertain }
             return
         }
         let result = path == "/api/knowledge/command" ? response : response["result"]
@@ -1823,7 +1845,11 @@ private extension DesktopRequest {
                     && (version.isNull || version == command["expected_version"])
             }
             guard detail["workspace_path"].present else { return false }
-            if command["kind"] == "retry_workspace_reservation" { return state == "workspace_reservation_recovered" }
+            if command["kind"] == "retry_workspace_reservation" {
+                return state == "workspace_reservation_recovered" && (advanced || version == command["expected_version"]) &&
+                    detail["fresh_provider_call"] == false && (detail.matches(command, "task_id") ||
+                        (detail["task_id"].isNull && detail["borrowed_checkout_unchanged"] == true))
+            }
             return state == "workspace_reservation_cancelled" && advanced && detail["worktree_deleted"] == false
         case "resolve_recovery":
             guard type == "attempt", entity == command["attempt_id"], advanced else { return false }
@@ -2138,7 +2164,8 @@ private extension J {
                      "decisions", "continuation_actions", "recovery", "profile_sets", "task_recipes", "recipe_schedules",
                      "production_role_restrictions", "capabilities", "controls", "guidance", "check_suites", "checks",
                      "switches", "history", "restart_candidates", "workflow_execution"]
-        guard lists.allSatisfy({ self[$0].isArray }), validWorkspacePlans, validDeliveries else { throw DesktopError.invalid }
+        guard lists.allSatisfy({ self[$0].isArray }), validWorkspacePlans, validDeliveries, validTargetNotices
+        else { throw DesktopError.invalid }
         for key in ["projects", "tasks", "active_sessions", "attention", "permission_requests"] {
             var seen = Set<String>()
             guard self[key].items.allSatisfy({ $0["id"].present && seen.insert($0.id).inserted }) else {
@@ -2480,6 +2507,17 @@ private extension DesktopRequest {
                                       project["version"], task["active_attempt"], task["workflow"], task["lifecycle"],
                                       snapshot.workspacePlan(for: task)])
         }
+        if isTargetReview, let body {
+            let task = snapshot.row("tasks", taskID)
+            guard body.validTargetReviewCommand, body["target"].sameTargetReviewOwner(task.targetReviewScope),
+                  body["target"] == task.targetReviewScope, snapshot.workspacePlan(for: task)["task_branch"].validTaskBranch,
+                  snapshot.targetReviewPins(projectID: projectID, taskID: taskID) != nil,
+                  !WorkspaceIndex(snapshot).restoreHeld || body["decision"]["action"] == "stop",
+                  task["workflow"]["family"] != "single_agent" ||
+                    !body["decision"]["action"].oneOf("link", "cancel_link", "grant", "set_limit", "release_hold")
+            else { return nil }
+            return Self.reviewDigest(snapshot.targetReviewOwnerPins(body))
+        }
         if isDelivery, let body {
             let task = snapshot.row("tasks", taskID), project = snapshot.row("projects", projectID)
             let target = body["target"]
@@ -2493,7 +2531,7 @@ private extension DesktopRequest {
                   action.handlesExistingOperation || !WorkspaceIndex(snapshot).restoreHeld,
                   snapshot.taskEnd(for: task)?.hasIntent != true else { return nil }
             return Self.reviewDigest([body, project["repository_identity"], project["repository_path"], project["version"],
-                                      task["version"], task["active_attempt"], task["workflow"], task["lifecycle"],
+                                      task["title"], task["version"], task["active_attempt"], task["workflow"], task["lifecycle"],
                                       snapshot.workspacePlan(for: task), snapshot.delivery(for: target)])
         }
         if endsTask || redirectsDependency, let body {
@@ -2821,6 +2859,14 @@ struct SavedMutation: Codable, Equatable {
                   ticketReview?.count == 32 else { throw DesktopError.storage }
         }
         if request?.isDelivery == true { throw DesktopError.storage }
+        if let request, request.isTargetReview {
+            guard let body = request.body, body.validTargetReviewCommand,
+                  body["target"]["task_id"].matchesIdentifier(.string(taskID)),
+                  body["target"]["project_id"].matchesIdentifier(.string(projectID)), request.operationID == operationID,
+                  ticketReview?.count == 32, requestHash?.count == 32, formID == nil, formPhase == nil,
+                  draftVersion == nil, schedulePaused == nil, runtimeReview == nil, paneGeneration == nil,
+                  !title.isEmpty, !detail.isEmpty else { throw DesktopError.storage }
+        }
         if let request, request.chatCommand {
             guard request.closesChat, ticketReview?.count == 32, formID == nil, formPhase == nil,
                   draftVersion == nil, schedulePaused == nil, runtimeReview == nil, paneGeneration == nil
@@ -2894,7 +2940,7 @@ struct SavedMutation: Codable, Equatable {
 
     init(identity: DesktopIdentity, revision: String, projectID: String, taskID: String,
          request: DesktopRequest, title: String, detail: String, snapshot: J = .null, paneGeneration: String? = nil,
-         reviewedStatus: J? = nil) throws {
+         reviewedStatus: J? = nil, creationMode: DeliveryCreationMode? = nil) throws {
         guard !request.isCompatibilityChange else { throw DesktopError.unsupported }
         try request.validateMutation()
         let payload = try request.encoded(for: identity)
@@ -2907,13 +2953,18 @@ struct SavedMutation: Codable, Equatable {
         self.taskID = taskID
         operationID = request.operationID
         if request.isDelivery, let body = request.body, let action = DeliveryAction(rawValue: body["action"].text) {
+            guard let actionTitle = action.title(for: creationMode) else { throw DesktopError.stale }
             var scope: J = ["target": body["target"], "action": body["action"], "preview": body["preview"]]
             if action == .cancel { scope["prior"] = body["prior"] }
             deliveryScope = scope
-            self.title = action.title
-            self.detail = action == .cancel
-                ? "Original operation · " + body["prior"].text + ". Check its outcome separately. This stop request cannot be resent."
-                : "Check the operation and accepted snapshot in Changes. This request cannot be resent."
+            self.title = actionTitle
+            if action == .cancel {
+                self.detail = "Original operation · " + body["prior"].text + ". Check its outcome separately. This stop request cannot be resent."
+            } else if creationMode == .pushOnly {
+                self.detail = "Only the branch push was requested. Check request status before opening a pull request. This request cannot be resent."
+            } else {
+                self.detail = "Check the operation and accepted snapshot in Changes. This request cannot be resent."
+            }
         } else {
             deliveryScope = nil
             self.title = title
@@ -2934,7 +2985,7 @@ struct SavedMutation: Codable, Equatable {
             }
         }
         let retainRequest = request.recovery != .inspect || request.setsRepository || request.setsStartingBranch ||
-            request.resumesReviewCommit || request.cleansWorkspace || request.setsCapacity
+            request.resumesReviewCommit || request.cleansWorkspace || request.setsCapacity || request.isTargetReview
         self.request = retainRequest || request.closesChat ? request : nil
         requestHash = self.request == nil ? nil : Data(SHA256.hash(data: payload))
         let command = request.body ?? .null
@@ -2958,7 +3009,7 @@ struct SavedMutation: Codable, Equatable {
         }
         ticketReview = review
         if (request.startAction != nil || request.queuesTask || request.ideaCommand != nil || request.planCommand != nil || request.draftIntake ||
-            request.endsTask || request.redirectsDependency || request.chatCommand || request.approvesWorkspace || request.isDelivery ||
+            request.endsTask || request.redirectsDependency || request.chatCommand || request.approvesWorkspace || request.isDelivery || request.isTargetReview ||
             request.setsCapacity || request.cleansWorkspace || request.resumesReviewCommit || request.setsRepository || request.branchChoice != nil ||
             request.kind == "remove_dependency") && ticketReview == nil {
             throw DesktopError.stale
@@ -2989,7 +3040,7 @@ struct SavedMutation: Codable, Equatable {
     }
 
     fileprivate func matchesTaskScope(_ command: DesktopRequest, in snapshot: J) -> Bool {
-        guard command.endsTask || command.redirectsDependency || command.approvesWorkspace || command.isDelivery ||
+        guard command.endsTask || command.redirectsDependency || command.approvesWorkspace || command.isDelivery || command.isTargetReview ||
                 command.setsRepository || command.setsStartingBranch || command.resumesReviewCommit ||
                 command.cleansWorkspace || command.setsCapacity, let ticketReview,
               command.operationID == operationID, snapshot["incarnation"].text == identity.incarnation else { return false }
@@ -3001,6 +3052,11 @@ struct SavedMutation: Codable, Equatable {
               snapshot["incarnation"].text == identity.incarnation,
               let scope = snapshot.capacityReviewScope(body) else { return false }
         return DesktopRequest.reviewDigest(scope + [body]) == ticketReview
+    }
+
+    fileprivate func matchesTargetReviewOwner(in snapshot: J) -> Bool {
+        guard let command = request?.body, request?.isTargetReview == true, let ticketReview else { return false }
+        return DesktopRequest.reviewDigest(snapshot.targetReviewOwnerPins(command)) == ticketReview
     }
 
     fileprivate func matchesChatScope(_ command: DesktopRequest, in snapshot: J) -> Bool {
@@ -3576,6 +3632,7 @@ struct DesktopJournal: Sendable {
         guard saved.identity.instanceKey == key, !saved.identity.incarnation.isEmpty,
               (saved.request == nil) == (saved.requestHash == nil) else { throw DesktopError.storage }
         if let request = saved.request {
+            if request.isTargetReview, !DesktopRequest.targetReviewIntegers(bytes) { throw DesktopError.storage }
             if request.historicalDelivery {
                 guard request.body?["target"]["project_id"].text == saved.projectID,
                       request.body?["target"]["task_id"].text == saved.taskID else { throw DesktopError.storage }
@@ -3937,6 +3994,8 @@ struct DesktopConfirmation: Identifiable {
     fileprivate var commitPreview: J?
     fileprivate var cleanupPreview: J?
     fileprivate var delivery: DeliveryReview?
+    fileprivate var targetOffer: Data?
+    fileprivate var replacementRemoteRetry: J?
 
     var approvesWorkspace: Bool { workspacePreview != nil }
     var reviewsStartingBranch: Bool {
@@ -3948,7 +4007,7 @@ struct DesktopConfirmation: Identifiable {
     }
     var requiresExplicitConfirmation: Bool {
         if case .remove(let saved) = action, saved.request?.cleansWorkspace == true || saved.planThread != nil { return true }
-        if authorizesReviewerReplacement || chatDestructive || forceStop || approvesWorkspace ||
+        if authorizesReviewerReplacement || chatDestructive || forceStop || approvesWorkspace || replacementRemoteRetry != nil ||
             cleanupPreview != nil || commitPreview != nil || reviewsStartingBranch || reviewsDelivery || authorizesTaskAccess { return true }
         switch action {
         case .send(let request, let saved, _, _, _):
@@ -3961,8 +4020,9 @@ struct DesktopConfirmation: Identifiable {
         }
     }
     var reviewsDelivery: Bool {
-        if case .remove(let saved) = action { return saved.deliveryInspectionTarget != nil }
-        return delivery != nil
+        if case .remove(let saved) = action { return saved.deliveryInspectionTarget != nil || saved.request?.isTargetReview == true }
+        if case .stopTarget = action { return true }
+        return delivery != nil || targetOffer != nil
     }
 
     fileprivate mutating func rebindWriter(to revision: String) {
@@ -3974,13 +4034,13 @@ struct DesktopConfirmation: Identifiable {
 
     var isDestructive: Bool {
         switch action {
-        case .discardDraft, .remove: return true
+        case .discardDraft, .remove, .stopTarget: return true
         case .send(let request, let saved, _, _, _):
             return (saved.planThread != nil && request.ideaCommand?["kind"] == "delete_idea") ||
                 request.cleansWorkspace || request.endsTask || changesDependency || chatDestructive || request.ticketCommand?["kind"] == "delete_draft_task"
                 || ["cmux_discard_unknown", "force_stop_exact_process"].contains(request.kind)
                 || (request.path == "/api/ledger/memory" && request.body?["change"]["action"] == "clear")
-                || request.isDelivery
+                || request.isDelivery || request.isTargetReview
         case .recover: return false
         }
     }
@@ -4024,6 +4084,7 @@ struct DesktopConfirmation: Identifiable {
     }
 
     fileprivate enum Action {
+        case stopTarget(SavedMutation, J)
         case send(DesktopRequest, SavedMutation, DesktopForm?, ((J) -> Bool)?, ((J) -> Void)?)
         case recover(SavedMutation)
         case remove(SavedMutation)
@@ -4261,6 +4322,10 @@ final class DesktopModel: ObservableObject {
     @Published private(set) var target: J = .null
     @Published private(set) var pending: SavedMutation?
     @Published private(set) var activeDeliveryStop: ActiveDeliveryStop?
+    private var targetOffer: (route: DesktopBinding, identity: DesktopIdentity, pins: Data, digest: Data)?
+    private var targetReadID = UUID()
+    @Published private var stoppingTarget: UUID?
+    @Published private var runningTarget: UUID?
     private struct DeferredResolution: Equatable {
         let saved: SavedMutation
         let outcome: DesktopJournal.Resolution
@@ -4337,6 +4402,7 @@ final class DesktopModel: ObservableObject {
     @Published var taskID = "" {
         didSet {
             guard taskID != oldValue else { return }
+            targetOffer = nil
             if page == .history { history.selectTask(taskID) }
             if page == .tickets { ticketFilters.settingsTab = nil }
             clearLessonNavigation()
@@ -4862,7 +4928,8 @@ final class DesktopModel: ObservableObject {
             && !readOnly && !busy && confirmation == nil
     }
 
-    func connect(_ client: NativeClient, revision: String, force: Bool = false) {
+    func connect(_ client: NativeClient, revision: String, force: Bool = false,
+                 targetObservation: TargetObservation? = nil) {
         guard !draftDetached || !hasOpenWork else { return }
         if draftDetached || identity != client.identity {
             if hasOpenWork { suspend(changed: true); return }
@@ -4870,7 +4937,9 @@ final class DesktopModel: ObservableObject {
         }
         self.client = client
         awaitingServicePoll = false
-        if force || problem != nil || state.isNull || state["revision"].text != revision ||
+        // An in-flight read may already include the move. The next poll compares against what was applied.
+        let targetChanged = !refreshing && targetObservation?.needsRefresh(in: state) == true
+        if force || problem != nil || state.isNull || state["revision"].text != revision || targetChanged ||
             page == .chat || (page == .overview && settingsSection == .chats) || state["chat"].chatActiveCount > 0 {
             refresh(feedback: force || problem != nil || state.isNull)
         }
@@ -4910,6 +4979,9 @@ final class DesktopModel: ObservableObject {
         refreshTask?.cancel()
         mutationTask?.cancel()
         activeDeliveryStop = nil
+        targetOffer = nil
+        stoppingTarget = nil
+        runningTarget = nil
         refreshTask = nil
         mutationTask = nil
         client = nil
@@ -6095,15 +6167,134 @@ final class DesktopModel: ObservableObject {
               cleanupPreview: preview, onSuccess: nil)
     }
 
+    private func targetReviewPin(in snapshot: J) -> Data? {
+        guard let pins = snapshot.targetReviewPins(projectID: projectID, taskID: taskID),
+              snapshot["incarnation"].text == identity?.incarnation,
+              target.isNull || (snapshot.offers(target, attentionID: targetAttentionID) && snapshot.resolves(target)),
+              target["kind"] != "recovery_record" || target["attempt_id"] == task["active_attempt"]["id"]
+        else { return nil }
+        return DesktopRequest.reviewDigest(pins)
+    }
+
+    func readTargetReview(_ task: J) async throws -> J {
+        guard let client = deliveryClient else { throw DesktopError.unavailable }
+        guard let pin = targetReviewPin(in: state), task == self.task,
+              task.targetReviewScope.sameTargetReviewOwner(self.task.targetReviewScope) else { throw DesktopError.stale }
+        let route = preparationRoute
+        let saved = pending
+        let wasBusy = busy
+        let readID = UUID()
+        targetReadID = readID
+        targetOffer = nil
+        let view = try await client.read("/api/delivery/target", body: task.targetReviewScope.targetReviewQuery())
+        var active: UUID?
+        if !wasBusy, let saved, saved.identity == client.identity, saved.taskID == taskID, saved.projectID == projectID,
+           let request = saved.request, request.stoppableTargetReview, saved.matchesTaskScope(request, in: state),
+           view.canStopTargetReview(saved.operationID) {
+            let lookup = try await saved.targetReviewLookup(in: state, client: client)
+            if lookup["receipt"]["state"] == "pending", lookup.canStopTargetReview(saved.operationID),
+               lookup["authorization"] == view["authorization"] {
+                active = saved.id
+            }
+        }
+        try Task.checkCancellation()
+        guard readID == targetReadID, route == preparationRoute, deliveryClient?.identity == client.identity,
+              pending == saved, busy == wasBusy, pin == targetReviewPin(in: state), view.matchesTargetReviewPlan(in: state),
+              let digest = DesktopRequest.reviewDigest([view]) else { throw DesktopError.stale }
+        if !busy, saved?.taskID == taskID, saved?.projectID == projectID { runningTarget = active }
+        targetOffer = (route, client.identity, pin, digest)
+        return view
+    }
+
+    func stageTargetReview(_ view: J, decision: J, title: String, detail: String) {
+        let command = view.targetReviewCommand(decision)
+        guard !busy, confirmation == nil, deliveryBlock == nil, let offer = targetOffer,
+              offer.route == preparationRoute, offer.identity == deliveryClient?.identity,
+              offer.pins == targetReviewPin(in: state), offer.digest == DesktopRequest.reviewDigest([view]),
+              view.permitsTargetReview(command), view.matchesTargetReviewPlan(in: state),
+              J.string(title).present, J.string(detail).present else {
+            showError(deliveryBlock ?? "Refresh and review target changes again before deciding.")
+            return
+        }
+        let summary = task["title"].text + " · " + state.workspacePlan(for: task)["branch"].text
+        let proof = view["report"]["checkpoint"]
+        let identifiers = [("Attempt", command["target"]["attempt_id"]), ("Proposal", command["proposal_id"]),
+                           ("Task commit", proof["source"]["head"]), ("Target commit", proof["target"]["local"]),
+                           ("Combined tree", proof["combined_tree"]), ("Request", command["operation_id"])]
+        let technical = identifiers.filter { $0.1.present }.map { $0.0 + " · " + $0.1.text }
+        stage("/api/delivery/command", body: command, confirm: title, detail: summary + "\n" + detail,
+              technicalDetail: technical.joined(separator: "\n"),
+              recoveryDetail: summary + "\nCheck request status and review target changes. This request cannot be resent.",
+              targetOffer: offer.digest, onSuccess: nil)
+    }
+
+    var canStopTargetReview: Bool {
+        guard let saved = pending, saved.id == runningTarget, stoppingTarget == nil, confirmation == nil, storageAvailable,
+              saved.identity == deliveryClient?.identity, saved.taskID == taskID, saved.projectID == projectID,
+              let request = saved.request, request.stoppableTargetReview else { return false }
+        return saved.matchesTaskScope(request, in: state)
+    }
+
+    func stopTargetReview() {
+        guard canStopTargetReview, let pending else { return }
+        checkTargetStop(pending, confirmed: nil)
+    }
+
+    // The original request keeps the journal slot until its own receipt settles.
+    private func checkTargetStop(_ saved: SavedMutation, confirmed: J?) {
+        guard let client = deliveryClient, let request = saved.request else { return }
+        let origin = preparationRoute
+        let token = UUID()
+        stoppingTarget = token
+        Task {
+            defer { if stoppingTarget == token { stoppingTarget = nil } }
+            var sent = false
+            do {
+                let snapshot = try await client.read("/api/state")
+                guard saved.matchesTaskScope(request, in: snapshot), targetReviewPin(in: snapshot) != nil,
+                      try await journal.load(saved.identity.instanceKey, checkForms: true) == saved else { throw DesktopError.stale }
+                let view = try await saved.targetReviewLookup(in: snapshot, client: client)
+                let decision: J = ["action": "stop", "stops_operation_id": .string(saved.operationID)]
+                let stop = confirmed ?? view.targetReviewCommand(decision)
+                guard stoppingTarget == token, runningTarget == saved.id, pending == saved, confirmation == nil,
+                      origin == preparationRoute, deliveryClient?.identity == saved.identity,
+                      saved.matchesTaskScope(request, in: state), view["receipt"]["state"] == "pending",
+                      stop["decision"] == decision, view.permitsTargetReview(stop), !Task.isCancelled else { throw DesktopError.stale }
+                guard confirmed != nil else {
+                    confirmation = DesktopConfirmation(title: "Stop target review",
+                        detail: task["title"].text + "\nRequest a stop for " + saved.title + ". Work may still finish. Check request status afterward.",
+                        technicalDetail: "Original operation · " + saved.operationID,
+                        binding: binding, action: .stopTarget(saved, stop))
+                    return
+                }
+                sent = true
+                let response = try await client.sendReviewed(DesktopRequest(path: "/api/delivery/command", body: stop))
+                guard origin == preparationRoute, saved.identity == deliveryClient?.identity, pending == saved,
+                      saved.matchesTaskScope(request, in: state), !Task.isCancelled,
+                      response.matchesTargetReviewPlan(in: snapshot) else { throw DesktopError.uncertain }
+                if response["receipt"]["state"] == "applied" { runningTarget = nil }
+                message = "Stop request · " + response.targetReviewStatus + " Check the original operation separately."
+            } catch {
+                guard stoppingTarget == token, origin == preparationRoute, pending == saved else { return }
+                showError(sent ? "Stop unconfirmed. Refresh and check the original request before trying again."
+                    : "Couldn’t verify that this operation can still stop. Check request status. No stop was sent.")
+            }
+        }
+    }
+
     func reviewDelivery(_ review: DeliveryReview) {
         let command = review.command
-        guard !busy, confirmation == nil, deliveryBlock == nil, review.matches(command, model: self) else {
+        guard !busy, confirmation == nil, deliveryBlock == nil, let title = review.title,
+              review.matches(command, model: self) else {
             review.draft.invalidate(deliveryBlock ?? "This result changed. Request a new preview before continuing.")
             return
         }
         ChangesWindow.showWorkspace()
-        stage("/api/delivery/command", body: command, confirm: review.action.title, detail: review.detail,
-              delivery: review, onSuccess: nil)
+        let identifiers = [("Action", command["action"]), ("Request", command["operation_id"]),
+                           ("Previous request", command["prior"]), ("Preview", command["preview"])]
+        let technical = identifiers.filter { $0.1.present }.map { $0.0 + " · " + $0.1.text }
+        stage("/api/delivery/command", body: command, confirm: title, detail: review.detail,
+              technicalDetail: technical.joined(separator: "\n"), delivery: review, onSuccess: nil)
     }
 
     func openWorkspaceSetup(_ selected: J, origin: DesktopBinding) {
@@ -6343,7 +6534,7 @@ final class DesktopModel: ObservableObject {
                        paneGeneration: String? = nil,
                        form: DesktopForm? = nil, validate: ((J) -> Bool)? = nil,
                        chatPreview: J? = nil, workspacePreview: J? = nil, commitPreview: J? = nil, delivery: DeliveryReview? = nil,
-                       cleanupPreview: J? = nil, reviewedStatus: J? = nil,
+                       cleanupPreview: J? = nil, reviewedStatus: J? = nil, targetOffer: Data? = nil,
                        preparationRun: TaskPreparation? = nil, approvedStep: Bool = false, writerControl: WriterControl? = nil,
                        onSuccess: ((J) -> Void)?) {
         guard let identity, !state.isNull, !readOnly, !busy, confirmation == nil else { return }
@@ -6351,7 +6542,8 @@ final class DesktopModel: ObservableObject {
         guard pending == nil else { showError(DesktopError.pending.localizedDescription); return }
         let request = DesktopRequest(path: path, body: body)
         guard request.isDelivery == (delivery != nil),
-              !(request.isDelivery || request.setsRepository) || (!approvedStep && form == nil && preparationRun == nil)
+              request.isTargetReview == (targetOffer != nil),
+              !(request.isDelivery || request.isTargetReview || request.setsRepository) || (!approvedStep && form == nil && preparationRun == nil)
         else { showError(DesktopError.unsupported.localizedDescription); return }
         guard request.cleansWorkspace == (cleanupPreview != nil),
               cleanupPreview == nil || (form == nil && !approvedStep && preparationRun == nil &&
@@ -6409,15 +6601,26 @@ final class DesktopModel: ObservableObject {
                       (idea["kind"] == "delete_idea") != approvedStep else { throw DesktopError.unsupported }
                 owner = state.ideaRow(idea["idea_id"].text)["project_id"].text
             }
+            let remoteRetry = request.replacementRemoteRetry(in: state)
+            var effect = detail
+            if let remoteRetry {
+                let check = remoteRetry["detail"]["observed_filesystem"]["stage"] == "replacement_remote"
+                    ? "Recheck both branches on GitHub before applying the reviewed changes."
+                    : "If the comparison used GitHub, retry also rechecks both branches there before applying the reviewed changes."
+                effect = check + " The replacement stays paused. Nothing will be pushed.\n\n" + detail
+            }
             var saved = try SavedMutation(identity: identity, revision: binding.revision,
                                           projectID: owner, taskID: request.ideaCommand == nil && request.planCommand == nil && !request.setsStartingBranch && !request.setsRepository && !request.setsCapacity
                                             ? (preparationRun?.taskID ?? taskID) : "",
                                           request: request, title: confirm,
-                                          detail: recoveryDetail ?? detail, snapshot: state,
-                                          paneGeneration: paneGeneration, reviewedStatus: reviewedStatus)
+                                          detail: recoveryDetail ?? effect, snapshot: state,
+                                          paneGeneration: paneGeneration, reviewedStatus: reviewedStatus,
+                                          creationMode: delivery?.preview.deliveryCreationMode)
             saved.formID = form?.id
-            var review = DesktopConfirmation(presentation: presentation, title: confirm, detail: detail, technicalDetail: technicalDetail, binding: binding,
+            var review = DesktopConfirmation(presentation: presentation, title: confirm, detail: effect,
+                                             technicalDetail: technicalDetail, binding: binding,
                                              action: .send(request, saved, form, validate, onSuccess), writerControl: writerControl)
+            review.replacementRemoteRetry = remoteRetry
             review.setupPermission = setupPermissionReview(request, in: state)
             if request.stopsExactProcess {
                 guard !approvedStep, form == nil, preparationRun == nil,
@@ -6429,6 +6632,7 @@ final class DesktopModel: ObservableObject {
             review.commitPreview = commitPreview
             review.cleanupPreview = cleanupPreview
             review.delivery = delivery
+            review.targetOffer = targetOffer
             preparationRun?.requestID = review.id
             if approvedStep && (form != nil || request.startAction != nil || request.ideaCommand != nil || request.planCommand != nil ||
                                 (preparationRun != nil && preparationRun === preparation)) {
@@ -6515,6 +6719,13 @@ final class DesktopModel: ObservableObject {
                   latest >= previous, binding == review.binding, identity == saved.identity, chatBlock() == nil,
                   chatTarget?.row(in: snapshot).planThread == command["thread"] else { return false }
             return saved.ticketRetryBlock(in: snapshot) == nil
+        }
+        if case .send(let request, let saved, nil, _, _) = review.action, request.isTargetReview {
+            guard let previous = Int64(binding.revision), let latest = Int64(snapshot["revision"].text),
+                  latest >= previous, review.binding == binding, saved.identity == identity,
+                  saved.taskID == taskID, saved.projectID == projectID else { return false }
+            guard let pin = targetReviewPin(in: state), pin == targetReviewPin(in: snapshot) else { return false }
+            return saved.matchesTaskScope(request, in: snapshot)
         }
         if case .send(let request, let saved, nil, _, _) = review.action, request.chatCommand {
             guard let previous = Int64(binding.revision), let latest = Int64(snapshot["revision"].text),
@@ -6663,7 +6874,11 @@ final class DesktopModel: ObservableObject {
         try validateCancellation(request, in: state)
         try validateCheckpoint(request, in: state)
         try validateTaskAccess(request, in: state)
-        if request.path == "/api/delivery/command" {
+        if request.isTargetReview {
+            guard deliveryBlock == nil, task.targetReviewScope == body["target"],
+                  task.targetReviewScope.sameTargetReviewOwner(body["target"]),
+                  task["project_id"].matchesIdentifier(project["id"]) else { throw DesktopError.stale }
+        } else if request.path == "/api/delivery/command" {
             let context = DecisionContext(self, page: page)
             guard deliveryBlock == nil, let target = ChangeTarget(context), target.canInspectDelivery(self),
                   target.deliveryRequest.sameDeliveryTarget(body["target"]) else { throw DesktopError.stale }
@@ -6748,7 +6963,53 @@ final class DesktopModel: ObservableObject {
         }
     }
 
-    // A snapshot establishes the latest workspace state, never delivery or nondelivery.
+    private func settleTargetReview(_ saved: SavedMutation, client: NativeClient, snapshot: J,
+                                    origin: DesktopBinding, response: J? = nil) async throws {
+        guard let command = saved.request?.body, saved.identity == client.identity,
+              snapshot["incarnation"].text == saved.identity.incarnation,
+              saved.projectID == projectID, saved.taskID == taskID,
+              origin == binding, pending == saved, deliveryClient?.identity == saved.identity else { throw DesktopError.stale }
+        let view = try await saved.targetReviewLookup(in: snapshot, client: client)
+        guard try await journal.load(saved.identity.instanceKey, checkForms: true) == saved,
+              origin == binding, pending == saved, deliveryClient?.identity == saved.identity, !Task.isCancelled
+        else { throw DesktopError.stale }
+        let receipt = view["receipt"], scope = view["report"]["target"]
+        let applied = receipt["state"] == "applied"
+        let action = command["decision"]["action"], version = command["target"]["task_version"]
+        let parent = snapshot.row("tasks", saved.taskID)
+        let readmitted = applied && action == "cancel_link" && parent["active_attempt"]["accepted_snapshot_id"].isNull
+        let advances = readmitted || (applied && action.oneOf("grant", "set_limit"))
+        if let response {
+            // Cancellation can return the original scope before the unfinished parent is read back at +1.
+            guard response["receipt"] == receipt || response["receipt"]["state"].oneOf("pending", "uncertain"),
+                  response["report"]["target"] == scope ||
+                    (readmitted && response["report"]["target"] == command["target"]) else { throw DesktopError.uncertain }
+        }
+        let current = saved.matchesTargetReviewOwner(in: snapshot) &&
+            (advances ? scope["task_version"].follows(version) : scope["task_version"] == version)
+        if current && applied && !view.matchesAppliedTargetReview(command) { throw DesktopError.uncertain }
+        try apply(snapshot, selectInitial: false)
+        guard saved.projectID == projectID, saved.taskID == taskID, pending == saved else { throw DesktopError.stale }
+        let running = receipt["state"] == "pending" && view.canStopTargetReview(saved.operationID)
+        runningTarget = current && running ? saved.id : nil
+        if receipt["state"] != "pending" {
+            checkedRequest = saved.id
+            checkedRevision = binding.revision
+        }
+        guard current else {
+            message = "The task changed. Inspect the original request in History before removing its record. Nothing was resent."
+            return
+        }
+        if receipt["state"].oneOf("applied", "refused", "stopped", "interrupted") {
+            let refreshed = binding
+            try await release(saved, resolution: receipt["state"] == "applied" ? .confirmed : .refused)
+            guard binding == refreshed, identity == saved.identity else { return }
+        }
+        message = view.targetReviewStatus + (response == nil ? " Nothing was resent." : "")
+    }
+
+    // General commands have no read-only receipt endpoint. A snapshot can
+    // establish the latest workspace state, never delivery or nondelivery.
     func checkRequestStatus() {
         guard let saved = pending, !busy, !readOnly, storageAvailable, let client,
               confirmation == nil, !state.isNull else { return }
@@ -6782,6 +7043,19 @@ final class DesktopModel: ObservableObject {
                 }
                 let snapshot = try await client.read("/api/state")
                 var inspectionStatus: String?
+                if saved.request?.isTargetReview == true {
+                    let owner = snapshot.row("tasks", saved.taskID)
+                    if saved.identity == client.identity, let command = saved.request?.body,
+                       owner.targetReviewScope.sameTargetReviewOwner(command["target"]) {
+                        guard saved.projectID == projectID, saved.taskID == taskID else {
+                            showError("Choose Inspect task, then check request status. Nothing was resent.")
+                            return
+                        }
+                        try await settleTargetReview(saved, client: client, snapshot: snapshot, origin: origin)
+                        return
+                    }
+                    inspectionStatus = "The connection or attempt changed. Inspect the original work in History. The outcome is unconfirmed. Nothing was resent."
+                }
                 if saved.request?.setsCapacity == true, let command = saved.request?.body {
                     inspectionStatus = "Check the original limits. The saved change is unconfirmed. Nothing was resent."
                     if saved.identity == client.identity, saved.matchesCapacityOwner(in: snapshot) {
@@ -6902,7 +7176,12 @@ final class DesktopModel: ObservableObject {
                     showError("Couldn’t verify this request. Refresh and try again. " + thread.unconfirmedPlan)
                     return
                 }
-                showError("Couldn’t check this request. Refresh and try again. Nothing was resent.")
+                if saved.request?.isTargetReview == true {
+                    runningTarget = nil
+                    showError("Couldn’t match the saved target request to the current task and operation. Refresh and check request status again. Nothing was resent.")
+                } else {
+                    showError("Couldn’t check this request. Refresh and try again. Nothing was resent.")
+                }
             }
         }
     }
@@ -6955,7 +7234,8 @@ final class DesktopModel: ObservableObject {
 
     func reviewRemoval() {
         guard let pending, !busy, !readOnly, storageAvailable, confirmation == nil, !state.isNull else { return }
-        if (pending.deliveryInspectionTarget != nil || pending.request?.cleansWorkspace == true || pending.request?.setsCapacity == true ||
+        if (pending.deliveryInspectionTarget != nil || pending.request?.isTargetReview == true ||
+            pending.request?.cleansWorkspace == true || pending.request?.setsCapacity == true ||
             pending.request?.setsRepository == true || pending.request?.resumesReviewCommit == true) &&
             (checkedRequest != pending.id || checkedRevision != binding.revision) {
             showError("Check request status before removing the local record.")
@@ -6983,12 +7263,23 @@ final class DesktopModel: ObservableObject {
     }
 
     func confirm(endChoice: EndChoice? = nil) {
-        guard var review = confirmation, !busy else { return }
+        guard var review = confirmation else { return }
+        if busy {
+            guard case .stopTarget = review.action else { return }
+        }
         // Return and keypad Enter must be harmless even when the destructive button has focus.
         if review.requiresExplicitConfirmation || review.endsTask || review.changesDependency,
            let event = NSApp?.currentEvent,
            event.type == .keyDown || event.type == .keyUp, event.keyCode == 36 || event.keyCode == 76 { return }
         confirmation = nil
+        if case .stopTarget(let saved, let command) = review.action {
+            guard binding == review.binding, pending == saved, canStopTargetReview else {
+                showError("The operation changed. Refresh and check request status.")
+                return
+            }
+            checkTargetStop(saved, confirmed: command)
+            return
+        }
         if review.endsTask {
             guard let endChoice, case .send(let request, let saved, nil, nil, nil) = review.action,
                   review.binding == binding, identity == saved.identity, endEditBlock == nil,
@@ -7051,7 +7342,7 @@ final class DesktopModel: ObservableObject {
             }
             do {
                 switch review.action {
-                case .discardDraft: return
+                case .discardDraft, .stopTarget: return
                 case .send(let request, var saved, let form, let validate, let success):
                     let current: J
                     do {
@@ -7118,7 +7409,7 @@ final class DesktopModel: ObservableObject {
                     }
                     guard !request.conflictsWithEnd(in: current), saved.replacementCurrent(in: current), saved.localCheckCurrent(in: current),
                           saved.writerActivationCurrent(in: current),
-                          saved.teamGuidesCurrent(in: current),
+                          saved.teamGuidesCurrent(in: current), review.replacementRemoteRetry == request.replacementRemoteRetry(in: current),
                           review.setupPermission == self.setupPermissionReview(request, in: current) else {
                         throw DesktopError.stale
                     }
@@ -7196,6 +7487,16 @@ final class DesktopModel: ObservableObject {
                               DesktopRequest.reviewDigest([latest]) == digest, self.binding == review.binding,
                               self.reviewCommitBlock == nil else { throw DesktopError.stale }
                     }
+                    if request.isTargetReview {
+                        guard let command = request.body, let offer = review.targetOffer, saved.identity == client.identity,
+                              let pin = self.targetReviewPin(in: self.state), pin == self.targetReviewPin(in: current),
+                              saved.matchesTaskScope(request, in: current) else { throw DesktopError.stale }
+                        let view = try await client.read("/api/delivery/target", body: command["target"].targetReviewQuery())
+                        guard self.binding == review.binding, self.identity == saved.identity, pin == self.targetReviewPin(in: self.state),
+                              DesktopRequest.reviewDigest([view]) == offer, view.matchesTargetReviewPlan(in: current),
+                              view.permitsTargetReview(command) else { throw DesktopError.stale }
+                        try self.validateSelection(request)
+                    }
                     if request.isDelivery {
                         guard let delivery = review.delivery, let body = request.body, self.deliveryBlock == nil,
                               delivery.matches(body, model: self), saved.matchesTaskScope(request, in: current) else {
@@ -7243,7 +7544,8 @@ final class DesktopModel: ObservableObject {
                     do {
                         let checkEdits = request.kind == "authorize_task_access" || request.endsTask ||
                             request.redirectsDependency || request.approvesWorkspace || request.resumesReviewCommit || request.cleansWorkspace
-                        let version = request.isDelivery ? self.task["version"].number : (checkEdits ? request.body?["expected_version"].number : nil)
+                        let version = request.isDelivery || request.isTargetReview
+                            ? self.task["version"].number : (checkEdits ? request.body?["expected_version"].number : nil)
                         try await self.journal.save(saved, form: form, accessVersion: version)
                     } catch {
                         if form != nil, self.generation == review.binding.generation {
@@ -7261,7 +7563,7 @@ final class DesktopModel: ObservableObject {
                                 guard saved.matchesTaskScope(request, in: self.state), self.page == .projects,
                                       !self.hasOpenWork else { throw DesktopError.stale }
                             }
-                            if request.setsCapacity {
+                            if request.setsCapacity || request.isTargetReview {
                                 try self.validateSelection(request)
                                 guard self.identity == saved.identity, saved.matchesTaskScope(request, in: self.state)
                                 else { throw DesktopError.stale }
@@ -7348,7 +7650,7 @@ final class DesktopModel: ObservableObject {
                     _ = try await self.deliver(request, saved: saved, client: client, review: review, validate: nil, success: nil)
                 case .remove(let saved):
                     guard self.pending == saved else { throw DesktopError.stale }
-                    if saved.request?.cleansWorkspace == true || saved.request?.setsCapacity == true {
+                    if saved.request?.cleansWorkspace == true || saved.request?.setsCapacity == true || saved.request?.isTargetReview == true {
                         guard self.checkedRequest == saved.id, self.checkedRevision == self.binding.revision,
                               self.binding == review.binding else { throw DesktopError.stale }
                     }
@@ -7374,10 +7676,14 @@ final class DesktopModel: ObservableObject {
                     } else {
                         run.block(problem.localizedDescription)
                     }
+                } else if review.targetOffer != nil {
+                    self.showError(self.pending == nil
+                        ? problem.localizedDescription + " Refresh and review target changes again."
+                        : "Target request unconfirmed. Refresh and check request status before trying again. Nothing will be resent.")
                 } else if let delivery = review.delivery {
                     let note = self.pending == nil
                         ? problem.localizedDescription + " Request a fresh preview before continuing."
-                        : "Request unconfirmed. Check its status and the accepted result. Nothing will be resent."
+                        : review.title + " · Request unconfirmed. Refresh and choose Check request status. Nothing will be resent."
                     delivery.draft.invalidate(note)
                     self.showError(note)
                 } else if case .send(let request, _, _, _, _) = review.action, request.setsCapacity {
@@ -7462,6 +7768,8 @@ final class DesktopModel: ObservableObject {
             }
         }
         checkedRequest = nil
+        if runningTarget == saved.id { runningTarget = nil }
+        if case .stopTarget(let original, _) = confirmation?.action, original == saved { confirmation = nil }
         if pending == saved { pending = nil }
         // Let the ordinary save route use its result before an editor can
         // close. Deferred cleanup has only the previously confirmed outcome.
@@ -7524,6 +7832,13 @@ final class DesktopModel: ObservableObject {
                 body["kind"] = "provider_validation_reconcile"
                 response = try await client.send(DesktopRequest(path: request.path, body: body))
             case .resend, nil:
+                if request.isTargetReview {
+                    guard recovery == nil, review.targetOffer != nil, saved.request == request,
+                          saved.identity == client.identity, pending == saved else { throw DesktopError.uncertain }
+                    targetOffer = nil
+                    targetReadID = UUID()
+                    if request.stoppableTargetReview { runningTarget = saved.id }
+                }
                 if let delivery = review.delivery, request.isDelivery,
                    [.create, .open, .update, .merge].contains(delivery.action) {
                     activeDeliveryStop = ActiveDeliveryStop(delivery: delivery, saved: saved, binding: review.binding)
@@ -7531,7 +7846,7 @@ final class DesktopModel: ObservableObject {
                 defer {
                     if activeDeliveryStop?.saved.id == saved.id { activeDeliveryStop = nil }
                 }
-                response = try await client.send(request)
+                response = try await client.sendReviewed(request)
             }
         } catch {
             try Task.checkCancellation()
@@ -7552,6 +7867,11 @@ final class DesktopModel: ObservableObject {
             throw DesktopError.uncertain
         }
         try Task.checkCancellation()
+        if request.isTargetReview {
+            let snapshot = try await client.read("/api/state")
+            try await settleTargetReview(saved, client: client, snapshot: snapshot, origin: review.binding, response: response)
+            return nil
+        }
         let result = response["result"]
         guard review.binding == binding, saved.matchesReviewedResult(result, snapshot: state, replay: recovery == .resend),
               recovery != nil || matchesSnapshot(request, result: result),
@@ -7639,7 +7959,7 @@ final class DesktopModel: ObservableObject {
             catch {
                 guard binding == review.binding, !Task.isCancelled else { return nil }
                 let note = stopping ? "Stop request recorded. The original operation’s outcome is unconfirmed. Check request status." :
-                    "Request recorded. Couldn’t verify the outcome. Check request status before continuing."
+                    saved.title + " · Request recorded. Couldn’t verify the outcome. Check request status before continuing."
                 delivery.draft.invalidate(note)
                 showError(note)
                 return nil

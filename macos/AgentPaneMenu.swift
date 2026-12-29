@@ -1171,7 +1171,9 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
             guard let identity, let runner else { readFailed(.changed); return }
             let target = DesktopIdentity(instanceKey: identity.instance_key, incarnation: boot)
             let client = runner.desktopClient(root: identity.data_dir, identity: target)
-            desktop.connect(client, revision: snapshot.revision, force: force || (visible && desktopSources != sources))
+            let observation = visible ? TargetObservation(digest: snapshot.target_observation) : nil
+            desktop.connect(client, revision: snapshot.revision, force: force || (visible && desktopSources != sources),
+                            targetObservation: observation)
             if visible { desktopSources = sources }
             if let activation = waitingActivation {
                 waitingActivation = nil

@@ -1932,7 +1932,7 @@ private struct RecoveryRecord: View {
                           "operation_id": .string(UUID().uuidString), "task_id": task["id"], "attempt_id": attempt["id"],
                           "expected_version": task["version"], "workspace_id": detail["workspace_id"]]
         let effect = cancel ? "Cancel the task and its reservation. Any remaining files stay in place." :
-            "Inspect this workspace and retry preparation. Eligible work can continue after recovery."
+            model.state.workspaceRetryEffect(for: task, ordinary: "Inspect this workspace and retry preparation. Eligible work can continue after recovery.")
         model.submit("/api/command", body: command, confirm: cancel ? "Cancel task and workspace setup" : "Check and retry workspace setup",
                      detail: "\(effect)\n\n\(reviewDetail)\nWorkspace \(detail["workspace_id"].text)\n\(detail["worktree_path"].text)",
                      validate: { reply in

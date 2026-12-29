@@ -114,6 +114,8 @@ mod empty_store;
 mod project_setup;
 #[path = "support/provider_cli.rs"]
 mod provider_cli;
+#[path = "support/target_review.rs"]
+mod target_review;
 
 // Observation tests require the shared synthetic HOME to be socket-free.
 static SYNTHETIC_CODEX_HOME_LOCK: Mutex<()> = Mutex::new(());
@@ -16808,6 +16810,31 @@ fn assert_reviewer_fresh_route(missing_native: bool) {
         "SELECT spent FROM review_budgets WHERE id='fresh-review-budget'",
         1,
     );
+    let reviews = ReviewService::new(fixture.store.clone(), fixture.root.join("artifacts"));
+    let fresh = reviews
+        .reserve_request(
+            "a",
+            "code",
+            "Review the saved candidate",
+            serde_json::json!({"task_id":"t","attempt_id":"a","candidate_hash":"candidate"}),
+        )
+        .unwrap();
+    assert_ne!(fresh.request_id, "fresh-review-request");
+    fixture.assert_scalar::<String>(
+        "SELECT json_array(spent,reserved) FROM trip_review_usage WHERE task_id='t'",
+        "[1,1]".into(),
+    );
+    deliver_fresh_review(&fixture, &reviews, &fresh);
+    fixture.assert_scalar::<String>(
+        "SELECT json_array(u.spent,u.reserved,b.spent,b.extension_left)
+         FROM trip_review_usage u JOIN trip_review_balances b ON b.id='fresh-review-budget'
+         WHERE u.task_id='t'",
+        "[2,0,2,0]".into(),
+    );
+    fixture.assert_scalar::<i64>(
+        "SELECT COUNT(*) FROM trip_unsettled_reviews WHERE attempt_id='a'",
+        1,
+    );
 }
 
 #[test]
@@ -19560,6 +19587,13 @@ fn trip_legacy_migration_preserves_review_accounting_and_lineage() {
     )
     .unwrap();
     assert_eq!(result.state, "migration_review_required");
+    fixture.assert_scalar::<String>(
+        "SELECT json_array(u.spent,u.reserved,b.initial_left,b.extension_left)
+         FROM trip_review_usage u JOIN attempts a ON a.task_id=u.task_id
+         JOIN trip_review_balances b ON b.attempt_id=a.id AND b.review_kind='plan'
+         WHERE a.id=(SELECT attempt_id FROM review_requests WHERE id='historical-plan-review')",
+        "[1,0,4,0]".into(),
+    );
     fixture.assert_scalar::<i64>(
         "SELECT spent FROM review_budgets WHERE review_kind='plan'",
         1,
@@ -19665,6 +19699,54 @@ fn trip_legacy_migration_preserves_review_accounting_and_lineage() {
     fixture.assert_scalar::<i64>(
         "SELECT spent FROM review_budgets WHERE review_kind='plan'",
         1,
+    );
+
+    // Undo only the synthetic recovery hold before taking the ordinary fresh-plan route.
+    fixture.execute(
+        "UPDATE attempts SET status='needs_input' WHERE id=?1",
+        [&plan.attempt_id],
+    );
+    fixture.execute(
+        "UPDATE workspaces SET state='ready' WHERE attempt_id=?1",
+        [&plan.attempt_id],
+    );
+    fixture.execute(
+        "UPDATE tasks SET attention='needs_input' WHERE id=?1",
+        [&task],
+    );
+    let view = progression_view(&fixture.store, &task);
+    let fresh = progression_command(
+        &view,
+        "fresh-legacy",
+        "fresh_plan",
+        "planning",
+        0,
+        None,
+        false,
+    );
+    let returned = workflow::execute(&fixture.store, &fresh).unwrap();
+    workflow::execute_with_runtime(
+        &fixture.store,
+        &HumanCommand::MakeReady {
+            operation_id: "queue-after-migration".into(),
+            task_id: task.clone(),
+            expected_version: returned.version.unwrap(),
+            checkout_authorization: None,
+        },
+        Some(&capability_runtime(&fixture)),
+    )
+    .unwrap();
+    let child = claim(&fixture, fixture.root.join("artifacts"));
+    assert_eq!(child.task_id, task);
+    assert_ne!(child.attempt_id, plan.attempt_id);
+    fixture.assert_scalar::<String>(
+        &format!(
+            "SELECT json_array(b.initial_allowance,b.extension_allowance,b.spent)
+             FROM review_budgets b JOIN attempts a ON a.id=b.attempt_id
+             WHERE a.id='{}' AND a.parent_attempt_id='{}' AND b.review_kind='plan'",
+            child.attempt_id, plan.attempt_id
+        ),
+        "[4,0,0]".into(),
     );
 }
 
@@ -30000,7 +30082,7 @@ fn explicit_role_replacement_retires_only_the_replaced_roles_provider_holds() {
 #[test]
 fn t06_checkpoint_switch_fences_old_generation_and_preserves_later_request() {
     let fixture = Fixture::new("t06");
-    let (project, task, plan) = new_task(&fixture, "p", "task");
+    let (_, task, plan) = new_task(&fixture, "p", "task");
     let connection = fixture.connection();
     let candidate = prepare_code_review(&fixture, &plan);
     let snapshot: String = fixture.scalar(&format!(
@@ -30022,9 +30104,10 @@ fn t06_checkpoint_switch_fences_old_generation_and_preserves_later_request() {
     );
     fixture.execute("UPDATE role_settings SET effective_generation_id='old' WHERE task_id=?1 AND role='code_reviewer' AND revision=1",params![task]);
     fixture.execute(
-        "INSERT INTO review_requests(id,attempt_id,review_kind,candidate_hash,role_generation_id,prompt_hash,handoff_hash,delivery_state,created_at,updated_at)
-         VALUES('old-review',?1,'code',?2,'old','prompt','handoff','delivered','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')",
-        params![plan.attempt_id, candidate],
+        "INSERT INTO review_requests(id,attempt_id,review_kind,candidate_hash,role_generation_id,session_id,settings_revision,
+            prompt_hash,handoff_hash,delivery_state,budget_spent_at,created_at,updated_at)
+         VALUES('old-review',?1,'code',?2,'old','old-session',1,'prompt','handoff','delivered',?3,?3,?3)",
+        params![plan.attempt_id, candidate, "2026-01-01T00:00:00Z"],
     );
     let replacement = RoleOverride {
         provider: Provider::Codex,
@@ -30044,19 +30127,19 @@ fn t06_checkpoint_switch_fences_old_generation_and_preserves_later_request() {
     .unwrap();
     seed_supported_capabilities_for_config(&fixture, &replacement);
     let service = role_service(&fixture);
-    let request_switch = |version| {
+    let request_switch = |generation: &str, version| {
         service.request_switch(
             "switch",
             &plan.attempt_id,
             "code_reviewer",
-            "old",
+            generation,
             2,
             &snapshot,
             serde_json::json!({"checkpoint":snapshot}),
             version,
         )
     };
-    let rejected = request_switch(3).unwrap_err().to_string();
+    let rejected = request_switch("old", 3).unwrap_err().to_string();
     assert!(
         rejected.contains("current role authority remains active"),
         "unexpected switch rejection: {rejected}"
@@ -30084,7 +30167,7 @@ fn t06_checkpoint_switch_fences_old_generation_and_preserves_later_request() {
     };
     activate_profile("activate-settings-2", 3).unwrap();
     fixture.execute("UPDATE capabilities SET proof_json=json_set(proof_json,'$.runtime_scope.scope_hash','refreshed-task-scope','$.runtime_scopes[0].scope_hash','refreshed-task-scope') WHERE id=(SELECT capability_id FROM trip_task_profile_activations WHERE task_id=?1 AND role='code_reviewer' AND settings_revision=2)",params![task]);
-    let refreshed_error = request_switch(4).unwrap_err();
+    let refreshed_error = request_switch("old", 4).unwrap_err();
     assert!(
         refreshed_error.chain().any(|cause| cause
             .to_string()
@@ -30094,8 +30177,32 @@ fn t06_checkpoint_switch_fences_old_generation_and_preserves_later_request() {
     activate_profile("reactivate-settings-2", 4).unwrap();
     fixture.assert_scalar::<i64>(&format!("SELECT COUNT(*) FROM trip_task_profile_activations WHERE task_id='{task}' AND role='code_reviewer' AND settings_revision=2"),2);
     fixture.assert_scalar::<i64>(&format!("SELECT COUNT(DISTINCT capability_proof_hash) FROM trip_task_profile_activations WHERE task_id='{task}' AND role='code_reviewer' AND settings_revision=2"),2);
-    let intent = request_switch(5).unwrap();
-    assert_eq!(request_switch(5).unwrap(), intent);
+    // A held validation switch needs an already bound profile. Adopt revision 2
+    // at the ordinary review boundary after the first reviewer has stopped.
+    fixture.execute_batch(
+        "UPDATE role_generations SET status='exited' WHERE id='old';
+         UPDATE review_requests SET delivery_state='abandoned' WHERE id='old-review';",
+    );
+    let app = synthetic_coordinator(&fixture);
+    let prior = app
+        .reviews
+        .reserve_request(
+            &plan.attempt_id,
+            "code",
+            "Review the saved candidate",
+            serde_json::json!({"checkpoint":snapshot}),
+        )
+        .unwrap();
+    let session = app.dispatch_reserved_review(&prior).unwrap();
+    let reviewer = app
+        .synthetic_role_context_for_tests(&session.session_id)
+        .unwrap();
+    finish_synthetic_role(&fixture, &reviewer);
+    let intent = request_switch(&reviewer.role_generation_id, 5).unwrap();
+    assert_eq!(
+        request_switch(&reviewer.role_generation_id, 5).unwrap(),
+        intent
+    );
     workflow::execute(
         &fixture.store,
         &HumanCommand::SetRoleSettings {
@@ -30113,33 +30220,23 @@ fn t06_checkpoint_switch_fences_old_generation_and_preserves_later_request() {
     .unwrap();
     service.finish_switch(&intent).unwrap();
     fixture.assert_scalar::<String>(
-        "SELECT delivery_state FROM review_requests WHERE id='old-review'",
+        &format!(
+            "SELECT delivery_state FROM review_requests WHERE id='{}'",
+            prior.request_id
+        ),
         "replaced".into(),
     );
     assert!(fixture
         .store
         .save_role_result(
-            &RoleContext {
-                project_id: project.clone(),
-                task_id: task.clone(),
-                attempt_id: plan.attempt_id.clone(),
-                role_generation_id: "old".into(),
-                session_id: "old-session".into(),
-                credential_id: "old-credential".into(),
-                transcript_epoch: "e".into(),
-                role: RoleKind::CodeReviewer,
-                provider: Provider::Codex,
-                configuration_revision: 1,
-                lane_id: "default".into(),
-                permissions: vec!["report_result".into()],
-            },
+            &reviewer,
             &RoleResultReport {
                 operation_id: "stale-report".into(),
                 outcome: "approved".into(),
                 summary: "stale generation".into(),
                 evidence: vec!["old evidence".into()],
                 metadata: serde_json::json!({
-                    "review_request_id":"old-review",
+                    "review_request_id":prior.request_id,
                     "review_kind":"code",
                     "candidate_hash":candidate
                 }),
@@ -30161,6 +30258,30 @@ fn t06_checkpoint_switch_fences_old_generation_and_preserves_later_request() {
         "UPDATE tasks SET lifecycle='validation',attention='paused' WHERE id=?1",
         params![task],
     );
+    let missing = reopened
+        .switched_validation_role_launch_context(&intent)
+        .err()
+        .unwrap();
+    assert!(
+        missing.to_string().contains("Review target changes"),
+        "{missing:#}"
+    );
+    fixture.assert_scalar::<i64>(
+        "SELECT COUNT(*) FROM launch_permits WHERE switch_intent_id IS NOT NULL",
+        0,
+    );
+    let reviews = ReviewService::new(reopened.clone(), app.paths.artifacts.clone());
+    let request = reviews
+        .reserve_request(
+            &plan.attempt_id,
+            "code",
+            "replacement validation invocation",
+            serde_json::json!({"validation_cell":"L07","task_id":task,"attempt_id":plan.attempt_id,
+            "purpose":"same_context_capability_validation"}),
+        )
+        .unwrap();
+    assert_eq!(request.state, "reserved");
+    assert_ne!(request.request_id, prior.request_id);
     let abandoned = reopened
         .switched_validation_role_launch_context(&intent)
         .unwrap();
@@ -30193,6 +30314,7 @@ fn t06_checkpoint_switch_fences_old_generation_and_preserves_later_request() {
         "held".into(),
     );
     assert_eq!(captured.config.model, "replacement-model");
+    assert_eq!(captured.settings_revision, 2);
     let runtime = capability_runtime(&fixture);
     let invocation = providers::prepare_role_launch(
         captured.config.provider,
@@ -30200,7 +30322,7 @@ fn t06_checkpoint_switch_fences_old_generation_and_preserves_later_request() {
         "replacement-model",
         "high",
         &plan.workspace_path,
-        "replacement validation invocation",
+        &request.prompt,
         &runtime.role_socket,
         "replacement-validation-token",
         &captured.role_generation_id,
@@ -30222,6 +30344,15 @@ fn t06_checkpoint_switch_fences_old_generation_and_preserves_later_request() {
             "reviewer-validation-request",
         )
         .unwrap();
+    seed_reserved_review_input(&fixture, &captured.session_id, &request);
+    reviews
+        .bind_launch_intent(
+            &request.request_id,
+            &captured.session_id,
+            &captured.role_generation_id,
+            captured.settings_revision,
+        )
+        .unwrap();
     fixture.assert_scalar::<String>(
         &format!(
             "SELECT status FROM attempts WHERE id='{owner_attempt}'",
@@ -30238,8 +30369,8 @@ fn t06_checkpoint_switch_fences_old_generation_and_preserves_later_request() {
     );
     fixture.execute(
         "INSERT INTO guidance_messages(id,attempt_id,role_generation_id,body,state,created_at)
-         VALUES('switch-guidance',?1,'old','Carry this forward','queued','2026-01-01T00:00:00Z')",
-        params![plan.attempt_id],
+         VALUES('switch-guidance',?1,?2,'Carry this forward','queued','2026-01-01T00:00:00Z')",
+        params![plan.attempt_id, reviewer.role_generation_id],
     );
     let switch_state = "SELECT json_array(si.state,si.new_generation_id,rs.effective_generation_id,
            gm.role_generation_id,(SELECT revision FROM state_revision))
@@ -30327,6 +30458,14 @@ fn t06_checkpoint_switch_fences_old_generation_and_preserves_later_request() {
             &validation_process,
         )
         .unwrap();
+    reviews
+        .bind_delivery(
+            &request.request_id,
+            &captured.session_id,
+            &captured.role_generation_id,
+            captured.settings_revision,
+        )
+        .unwrap();
     fixture.execute(
         "UPDATE sessions SET native_session_id='reviewer-validation-native' WHERE id=?1",
         params![captured.session_id],
@@ -30339,6 +30478,11 @@ fn t06_checkpoint_switch_fences_old_generation_and_preserves_later_request() {
             &serde_json::json!({"code":0,"process_group_quiescent":true}).to_string(),
         )
         .unwrap());
+    // Remove the delivered request only after the guarded launch and exit.
+    fixture.execute(
+        "DELETE FROM review_requests WHERE id=?1",
+        [&request.request_id],
+    );
     let missing_workflow_review_token = auth::issue_secret();
     assert!(reopened
         .reserve_session_resume(
@@ -30580,18 +30724,18 @@ fn t06_checkpoint_switch_fences_old_generation_and_preserves_later_request() {
         .store
         .role_launch_context(&manager_plan.attempt_id, RoleKind::Manager)
         .unwrap();
-    let manager_launch = prepared_launch(
-        &manager_fixture,
-        &ordinary_context,
-        RoleKind::Manager,
-        "manager capability fixture",
-    );
-    assert_eq!(
-        manager_launch.capability_status,
-        CapabilityStatus::Unverified
-    );
+    let manager_launch = |context: &RoleLaunchContext| {
+        let launch = prepared_launch(
+            &manager_fixture,
+            context,
+            RoleKind::Manager,
+            "manager capability fixture",
+        );
+        assert_eq!(launch.capability_status, CapabilityStatus::Unverified);
+        launch
+    };
     let ordinary_capability_error =
-        manager_fixture.reserve_error(&ordinary_context, &manager_launch);
+        manager_fixture.reserve_error(&ordinary_context, &manager_launch(&ordinary_context));
     assert!(
         ordinary_capability_error.contains("provider capability is not proven"),
         "{ordinary_capability_error}"
@@ -30627,10 +30771,20 @@ fn t06_checkpoint_switch_fences_old_generation_and_preserves_later_request() {
         params![manager_task],
     );
     manager_fixture.assert_scalar::<String>(&format!("SELECT a.status || ':' || t.lifecycle FROM attempts a JOIN tasks t ON t.id=a.task_id WHERE a.id='{owner_attempt}'", owner_attempt = manager_plan.attempt_id), "running:validation".into());
+    // Workspace promotion establishes the validation hold before the launch permit pins it.
+    manager_fixture.execute(
+        "UPDATE attempts SET status='held' WHERE id=?1",
+        params![manager_plan.attempt_id],
+    );
+    manager_fixture.execute(
+        "UPDATE tasks SET attention='paused' WHERE id=?1",
+        params![manager_task],
+    );
     let manager_context = manager_fixture
         .store
         .validation_role_launch_context(&manager_plan.attempt_id, RoleKind::Manager)
         .unwrap();
+    assert_eq!(manager_context.config.provider, Provider::Codex);
     let validation_permit: i64 = manager_fixture
         .connection()
         .query_row(
@@ -30640,7 +30794,7 @@ fn t06_checkpoint_switch_fences_old_generation_and_preserves_later_request() {
         )
         .unwrap();
     assert_eq!(validation_permit, 1);
-    manager_fixture.reserve_role(&manager_context, &manager_launch);
+    manager_fixture.reserve_role(&manager_context, &manager_launch(&manager_context));
     assert!(manager_fixture
         .store
         .release_unconsumed_launch_permits(
@@ -30660,14 +30814,6 @@ fn t06_checkpoint_switch_fences_old_generation_and_preserves_later_request() {
     assert_eq!(
         workflow::state(&manager_fixture.store).unwrap().resources["capacity"]["occupied_global"],
         1
-    );
-    manager_fixture.execute(
-        "UPDATE attempts SET status='held' WHERE id=?1",
-        params![manager_plan.attempt_id],
-    );
-    manager_fixture.execute(
-        "UPDATE tasks SET attention='paused' WHERE id=?1",
-        params![manager_task],
     );
     manager_fixture
         .store
@@ -30692,20 +30838,10 @@ fn t06_checkpoint_switch_fences_old_generation_and_preserves_later_request() {
         "fixture-boot",
         &manager_process,
     );
-    let manager_role = RoleContext {
-        project_id: manager_project,
-        task_id: manager_task,
-        attempt_id: manager_plan.attempt_id.clone(),
-        role_generation_id: manager_context.role_generation_id.clone(),
-        session_id: manager_context.session_id.clone(),
-        credential_id: manager_context.credential_id.clone(),
-        transcript_epoch: manager_context.transcript_epoch.clone(),
-        role: RoleKind::Manager,
-        provider: Provider::Codex,
-        configuration_revision: manager_context.settings_revision,
-        lane_id: "default".into(),
-        permissions: vec!["request_next_role".into()],
-    };
+    let manager_role = manager_fixture
+        .store
+        .role_context(&manager_context.token)
+        .unwrap();
     let manager_proposal = manager_fixture
         .store
         .save_transition_proposal(
@@ -30855,6 +30991,7 @@ fn t06_checkpoint_switch_fences_old_generation_and_preserves_later_request() {
         .store
         .switched_validation_role_launch_context(&writer_intent)
         .unwrap();
+    assert_eq!(writer_context.config.provider, Provider::Claude);
     let writer_launch = prepared_launch(
         &writer_fixture,
         &writer_context,
@@ -30868,7 +31005,7 @@ fn t06_checkpoint_switch_fences_old_generation_and_preserves_later_request() {
         .store
         .reserve_workflow_validation(
             &writer_context.session_id,
-            "L05",
+            "L06",
             "writer-validation-launch",
             "writer-validation-request",
         )
@@ -30905,12 +31042,33 @@ fn t06_checkpoint_switch_fences_old_generation_and_preserves_later_request() {
         .store
         .validation_role_launch_context(&writer_plan.attempt_id, RoleKind::Implementer)
         .unwrap();
+    let drift_launch = prepared_launch(
+        &writer_fixture,
+        &drift_context,
+        RoleKind::Implementer,
+        "writer replacement validation",
+    );
     writer_fixture.execute(
         "UPDATE tasks SET lifecycle='in_progress' WHERE id=?1",
         params![writer_task],
     );
-    let lifecycle_drift_error = writer_fixture.reserve_error(&drift_context, &writer_launch);
-    assert!(lifecycle_drift_error.contains("requires current validation task lifecycle"));
+    let lifecycle_drift_error = writer_fixture.reserve_error(&drift_context, &drift_launch);
+    // The managed permit checks its pinned lifecycle before the validation-only guard.
+    assert!(
+        lifecycle_drift_error.contains("Review target changes before starting more work"),
+        "{lifecycle_drift_error}"
+    );
+    let fresh_error = writer_fixture
+        .store
+        .validation_role_launch_context(&writer_plan.attempt_id, RoleKind::Implementer)
+        .err()
+        .unwrap();
+    assert!(
+        fresh_error
+            .to_string()
+            .contains("requires validation task lifecycle"),
+        "{fresh_error:#}"
+    );
     let drift_authority: i64 = writer_connection
         .query_row(
             "SELECT
@@ -34059,6 +34217,7 @@ fn t08_review_resume_replacement_and_extension_account_exactly() {
             serde_json::json!({"candidate":"candidate"}),
         )
         .unwrap();
+    seed_reserved_review_input(&fixture, "s", &second);
     reviews
         .bind_launch_intent(&second.request_id, "s", "g", 1)
         .unwrap();
@@ -36363,6 +36522,7 @@ fn assert_mb10_needs_rework_returns_to_plan_review(automatic: bool) {
             serde_json::json!({"plan_hash":rejected_hash}),
         )
         .unwrap();
+    seed_reserved_review_input(&fixture, "reviewer-session", &request);
     reviews
         .bind_launch_intent(
             &request.request_id,
@@ -36634,6 +36794,7 @@ fn assert_mb10_needs_rework_returns_to_plan_review(automatic: bool) {
             "revised-reviewer-session",
             "running",
         );
+        seed_reserved_review_input(&fixture, "revised-reviewer-session", &pending);
         reviews
             .bind_launch_intent(
                 &pending.request_id,
@@ -37270,6 +37431,7 @@ fn mb10_human_plan_rejection_consumes_exact_result_and_requires_fresh_manager_pl
          VALUES('first-reviewer-credential','first-reviewer-generation','first-reviewer-hash','[\"report_result\"]','2026-01-01T00:00:00Z')",
         [],
     ).unwrap();
+    seed_reserved_review_input(&fixture, "first-reviewer-session", &first_review);
     reviews
         .bind_launch_intent(
             &first_review.request_id,
@@ -37879,6 +38041,7 @@ fn mb10_human_plan_rejection_consumes_exact_result_and_requires_fresh_manager_pl
             params![task],
         )
         .unwrap();
+    seed_reserved_review_input(&fixture, "second-reviewer-session", &second_review);
     reviews
         .bind_launch_intent(
             &second_review.request_id,
@@ -37943,12 +38106,12 @@ fn mb10_human_plan_rejection_consumes_exact_result_and_requires_fresh_manager_pl
            VALUES('automatic-manager-setting','t','manager',1,'{}','automatic-manager-generation','2026-01-01T00:00:00Z');
          INSERT INTO role_settings(id,task_id,role,revision,config_json,effective_generation_id,created_at)
            VALUES('automatic-reviewer-setting','t','plan_reviewer',1,'{}','automatic-reviewer-generation','2026-01-01T00:00:00Z');
-         INSERT INTO review_budgets(id,attempt_id,review_kind,initial_allowance,spent)
-           VALUES('automatic-review-budget','a','plan',2,1);
-         INSERT INTO review_requests(id,attempt_id,review_kind,candidate_hash,role_generation_id,prompt_hash,handoff_hash,delivery_state,session_id,created_at,updated_at)
-           VALUES('automatic-review-request','a','plan','automatic-rejected-hash','automatic-reviewer-generation','prompt','handoff','delivered','automatic-reviewer-session','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z');
-         INSERT INTO role_results(id,operation_id,session_id,role_generation_id,outcome,summary,evidence_json,metadata_json,created_at)
-           VALUES('automatic-review-result','automatic-review-report','automatic-reviewer-session','automatic-reviewer-generation','request_changes','automatic feedback','[]','{\"review_request_id\":\"automatic-review-request\",\"review_kind\":\"plan\",\"candidate_hash\":\"automatic-rejected-hash\"}','2026-01-01T00:00:00Z');",
+         INSERT INTO review_budgets(id,attempt_id,review_kind,initial_allowance)
+           VALUES('automatic-review-budget','a','plan',2);
+         INSERT INTO review_requests(id,attempt_id,review_kind,candidate_hash,role_generation_id,prompt_hash,handoff_hash,
+           delivery_state,session_id,settings_revision,created_at,updated_at)
+           VALUES('automatic-review-request','a','plan','automatic-rejected-hash','automatic-reviewer-generation','prompt','handoff',
+             'launching','automatic-reviewer-session',1,'2026-01-01T00:00:00Z','2026-01-01T00:00:00Z');",
     );
     let automatic_paths = instance_paths(&automatic);
     let automatic_app = Application::new(
@@ -37957,6 +38120,32 @@ fn mb10_human_plan_rejection_consumes_exact_result_and_requires_fresh_manager_pl
         std::env::current_exe().unwrap(),
     )
     .unwrap();
+    automatic_app
+        .reviews
+        .bind_delivery(
+            "automatic-review-request",
+            "automatic-reviewer-session",
+            "automatic-reviewer-generation",
+            1,
+        )
+        .unwrap();
+    let charge = automatic.scalar::<String>(
+        "SELECT budget_spent_at FROM review_requests WHERE id='automatic-review-request'",
+    );
+    automatic.assert_scalar::<String>(
+        "SELECT json_array(u.spent,u.reserved,b.initial_left,b.extension_left)
+         FROM trip_review_usage u JOIN attempts a ON a.task_id=u.task_id
+         JOIN trip_review_balances b ON b.attempt_id=a.id WHERE b.id='automatic-review-budget'",
+        "[1,0,1,0]".into(),
+    );
+    automatic.execute(
+        "INSERT INTO role_results(id,operation_id,session_id,role_generation_id,outcome,summary,evidence_json,metadata_json,created_at)
+         SELECT 'automatic-review-result','automatic-review-report',session_id,role_generation_id,
+           'request_changes','automatic feedback','[]',
+           json_object('review_request_id',id,'review_kind',review_kind,'candidate_hash',candidate_hash),updated_at
+         FROM review_requests WHERE id='automatic-review-request'",
+        [],
+    );
     let automatic_result = automatic_app.coordinator_tick().unwrap();
     assert_eq!(automatic_result["action"], "review_applied");
     assert_eq!(automatic_result["request_id"], "automatic-review-request");
@@ -38003,6 +38192,10 @@ fn mb10_human_plan_rejection_consumes_exact_result_and_requires_fresh_manager_pl
         "SELECT spent FROM review_budgets WHERE id='automatic-review-budget'",
         1,
     );
+    automatic.assert_scalar(
+        "SELECT budget_spent_at FROM review_requests WHERE id='automatic-review-request'",
+        charge,
+    );
     drop(automatic_app);
     assert!(!consumed_at.is_empty());
 }
@@ -38018,6 +38211,11 @@ fn t09_pending_rework_controls_preserve_parent_ownership_until_cancelled() {
 }
 
 #[test]
+fn t09_paused_rework_transfers_but_cannot_dispatch_on_a_moved_target() {
+    exercise_trip_rework(TripReworkCase::PausedAdvance);
+}
+
+#[test]
 fn taskdeck_parallel_trip_rework_preserves_descendant_commit_and_transfers_claim() {
     exercise_trip_rework(TripReworkCase::Parallel);
 }
@@ -38026,6 +38224,7 @@ enum TripReworkCase {
     Interrupted,
     Parallel,
     PendingControls,
+    PausedAdvance,
 }
 
 fn exercise_trip_rework(case: TripReworkCase) {
@@ -38094,7 +38293,7 @@ fn exercise_trip_rework(case: TripReworkCase) {
     let executable = plan.workspace_path.join("executable.sh");
     std::fs::write(&executable, "#!/bin/sh\nexit 0\n").unwrap();
     std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o750)).unwrap();
-    if !matches!(case, TripReworkCase::PendingControls) {
+    if matches!(case, TripReworkCase::Interrupted | TripReworkCase::Parallel) {
         // Keep materialization active after both clones cross the barrier.
         std::fs::write(
             plan.workspace_path.join("race-padding.bin"),
@@ -38216,7 +38415,7 @@ fn exercise_trip_rework(case: TripReworkCase) {
     ).unwrap();
     connection
         .execute(
-            "UPDATE tasks SET lifecycle='awaiting_review',title='Changed scope' WHERE id=?1",
+            "UPDATE tasks SET lifecycle='awaiting_review' WHERE id=?1",
             params![task],
         )
         .unwrap();
@@ -38235,7 +38434,74 @@ fn exercise_trip_rework(case: TripReworkCase) {
         feedback: "preserve both changes".into(),
         carry_plan_approval,
     };
-    assert!(app.execute_human_command(&command("carry", true)).is_err());
+    let target = connection
+        .query_row(
+            "SELECT 'refs/heads/' || branch FROM task_workspace_plans
+             WHERE task_id=?1 AND reserved_base=?2",
+            params![task, plan.base_revision],
+            |row| row.get::<_, String>(0),
+        )
+        .unwrap();
+    assert_eq!(
+        output(&plan.repository_path, &["rev-parse", &target]).trim(),
+        later
+    );
+    let evidence = replan_parent_evidence(&fixture, &plan.attempt_id);
+    let moved = app
+        .execute_human_command(&command("moved-target", true))
+        .unwrap_err();
+    assert!(
+        moved
+            .to_string()
+            .contains("Review target changes before starting more work"),
+        "{moved:#}"
+    );
+    fixture.assert_scalar("SELECT COUNT(*) FROM rework_intents", 0_i64);
+    assert_eq!(replan_parent_evidence(&fixture, &plan.attempt_id), evidence);
+    assert!(connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM attempts a JOIN tasks t ON t.id=a.task_id
+             JOIN claims c ON c.attempt_id=a.id JOIN task_branch_owners o ON o.attempt_id=a.id
+             WHERE a.id=?1 AND t.version=?2 AND t.lifecycle='awaiting_review'
+               AND a.phase='awaiting_human_review' AND a.accepted_snapshot_id=?3
+               AND c.state='running' AND o.state='owned' AND o.head=?4
+               AND NOT EXISTS(SELECT 1 FROM attempts WHERE parent_attempt_id=a.id))",
+            params![
+                plan.attempt_id,
+                version + 1,
+                snapshot_id,
+                manifest.snapshot_base
+            ],
+            |row| row.get::<_, bool>(0),
+        )
+        .unwrap());
+    let parent = workspace::inspect(&plan.workspace_path).unwrap();
+    assert_eq!(parent.branch.as_ref(), Some(&branch));
+    assert_eq!(parent.head, manifest.snapshot_base);
+
+    // Keep the later commit and dirty editor checkout while testing ordinary rework.
+    run(
+        &plan.repository_path,
+        &[
+            "-c",
+            "core.hooksPath=/dev/null",
+            "update-ref",
+            &target,
+            &plan.base_revision,
+            &later,
+        ],
+    );
+    fixture.execute(
+        "UPDATE tasks SET title='Changed scope' WHERE id=?1",
+        [&task],
+    );
+    let carry = app
+        .execute_human_command(&command("carry", true))
+        .unwrap_err();
+    assert!(
+        carry.to_string().contains("plan approval cannot carry"),
+        "{carry:#}"
+    );
     connection
         .execute("UPDATE tasks SET title='task' WHERE id=?1", params![task])
         .unwrap();
@@ -38246,6 +38512,48 @@ fn exercise_trip_rework(case: TripReworkCase) {
         );
     }
     let rework = command("rework", true);
+    if matches!(case, TripReworkCase::PausedAdvance) {
+        let child = workflow::execute_with_runtime(
+            &fixture.store,
+            &rework,
+            Some(&capability_runtime(&fixture)),
+        )
+        .unwrap()
+        .entity_id;
+        let control = |action: &str| {
+            app.execute_human_command(&HumanCommand::Control {
+                operation_id: format!("rework-{action}"),
+                task_id: task.clone(),
+                expected_version: fixture
+                    .scalar(&format!("SELECT version FROM tasks WHERE id='{task}'")),
+                action: action.into(),
+                payload: serde_json::json!({}),
+            })
+            .unwrap();
+            app.coordinator_tick().unwrap()
+        };
+        assert_eq!(control("pause_now")["action"], "pause_now");
+        run(
+            &plan.repository_path,
+            &[
+                "-c",
+                "core.hooksPath=/dev/null",
+                "update-ref",
+                &target,
+                &later,
+                &plan.base_revision,
+            ],
+        );
+        assert_eq!(control("continue")["action"], "continued");
+        assert_eq!(
+            app.coordinator_tick().unwrap()["action"],
+            "rework_materialized"
+        );
+        assert_transferred_rework_held(&fixture, &reviews, &child);
+        drop(app);
+        let _ = std::fs::remove_dir_all(paths.socket_dir);
+        return;
+    }
     if matches!(case, TripReworkCase::PendingControls) {
         assert_pending_rework_controls(&fixture, &app, &plan, rework);
         drop(app);
@@ -38529,6 +38837,43 @@ fn exercise_trip_rework(case: TripReworkCase) {
     let _ = std::fs::remove_dir_all(paths.socket_dir);
 }
 
+fn assert_transferred_rework_held(fixture: &Fixture, reviews: &ReviewService, child: &str) {
+    assert_eq!(
+        fixture.scalar::<String>("SELECT attempt_id FROM claims WHERE state='running'"),
+        child
+    );
+    let state = workflow::state(&fixture.store).unwrap();
+    let decision = state
+        .decisions
+        .iter()
+        .find(|d| d.subject.attempt_id.as_deref() == Some(child))
+        .unwrap();
+    assert_eq!(decision.reason_code, "workflow.target_review_required");
+    assert!(decision
+        .control_policy
+        .allowed_controls
+        .iter()
+        .any(|c| c == "cancel"));
+    let manager = fixture.store.role_launch_context(child, RoleKind::Manager);
+    let review = reviews.reserve_request(
+        child,
+        "plan",
+        "Review the plan",
+        serde_json::json!({"plan_hash":"plan"}),
+    );
+    for error in [manager.err().unwrap(), review.err().unwrap()] {
+        assert!(
+            error.to_string().contains("Review target changes"),
+            "{error:#}"
+        );
+    }
+    fixture.assert_scalar(
+        "SELECT count(*) FROM review_requests
+         WHERE attempt_id=(SELECT new_attempt_id FROM rework_intents)",
+        0_i64,
+    );
+}
+
 fn assert_pending_rework_controls(
     fixture: &Fixture,
     app: &Application,
@@ -38632,6 +38977,33 @@ fn assert_pending_rework_controls(
             .unwrap(),
         "paused:held:paused"
     );
+    app.execute_human_command(&HumanCommand::Control {
+        operation_id: "continue-stale-rework-reservation".into(),
+        task_id: task.clone(),
+        expected_version: fixture.scalar(&format!("SELECT version FROM tasks WHERE id='{task}'")),
+        action: "continue".into(),
+        payload: serde_json::json!({}),
+    })
+    .unwrap();
+    // The same child is still paused, but the queued control saw a different reservation.
+    connection
+        .execute(
+            "UPDATE rework_intents SET updated_at='2026-01-01T00:00:00Z' WHERE new_attempt_id=?1",
+            params![first.entity_id],
+        )
+        .unwrap();
+    assert_eq!(
+        app.coordinator_tick().unwrap()["action"],
+        "continue_rejected"
+    );
+    assert_eq!(
+        fixture.scalar::<String>(
+            "SELECT i.state || ':' || a.status || ':' || t.attention || ':' || c.state
+             FROM rework_intents i JOIN attempts a ON a.id=i.new_attempt_id
+             JOIN tasks t ON t.id=a.task_id JOIN claims c ON c.attempt_id=i.parent_attempt_id"
+        ),
+        "paused:held:paused:running"
+    );
     let version = fixture.scalar::<i64>(&format!(
         "SELECT version FROM tasks WHERE id='{}'",
         plan.task_id
@@ -38699,6 +39071,13 @@ fn assert_pending_rework_controls(
          JOIN attempts a ON a.id=ri.new_attempt_id"
         ),
         "reserved:materialization_pending"
+    );
+    assert_eq!(
+        fixture.scalar::<i64>(
+            "SELECT count(*) FROM audit_events e JOIN rework_intents i ON i.new_attempt_id=e.entity_id
+             WHERE e.event_code='workspace.dispatch_intent'"
+        ),
+        0
     );
     let before_stale = (
         fixture.scalar::<i64>(&format!("SELECT version FROM tasks WHERE id='{}'",plan.task_id)),
@@ -59964,6 +60343,20 @@ const KNOWLEDGE_CURSOR_TABLES: [(&str, &str, bool, bool); 7] = [
     ),
 ];
 
+// Target records are retained. Only these lifecycle fields can change after insertion.
+const TARGET_CURSOR_TABLES: [(&str, &[&str]); 7] = [
+    ("target_operations", &["state", "result_json"]),
+    ("target_proposals", &[]),
+    ("target_evidence", &[]),
+    ("target_residuals", &[]),
+    ("target_links", &["disposition", "consumed_attempt_id"]),
+    (
+        "target_grants",
+        &["disposition", "link_id", "consumed_attempt_id"],
+    ),
+    ("target_materializations", &["result_json"]),
+];
+
 fn state_untracked_columns(table: &str) -> &'static [&'static str] {
     match table {
         // Only the on-demand inventory comparison reads the per-path hashes.
@@ -60012,6 +60405,7 @@ fn state_revision_triggers_cover_exactly_the_projection_tables() {
         .chain(STATE_UNPROJECTED_TABLES.iter())
         .chain(["state_revision", "project_memory"].iter())
         .chain(KNOWLEDGE_CURSOR_TABLES.iter().map(|(table, ..)| table))
+        .chain(TARGET_CURSOR_TABLES.iter().map(|(table, _)| table))
         // The schedule tests exercise stop-target cursors and immutable identity.
         // The immutable project ledger has its own per-project sequence cursor.
         .chain(["recipe_schedule_stop_targets", "project_ledger"].iter())
@@ -60051,6 +60445,19 @@ fn state_revision_triggers_cover_exactly_the_projection_tables() {
         .execute_batch(
             "DROP TRIGGER progression_decision_update; DROP TRIGGER progression_decision_delete;
              DROP TRIGGER repair_history_update; DROP TRIGGER repair_history_delete;",
+        )
+        .unwrap();
+    connection
+        .execute_batch(
+            "DROP TRIGGER target_link_lineage; DROP TRIGGER target_grant_scope;
+             DROP TRIGGER target_operation_transition; DROP TRIGGER target_proposal_fixed;
+             DROP TRIGGER target_residual_fixed; DROP TRIGGER target_link_transition;
+             DROP TRIGGER target_grant_transition; DROP TRIGGER target_operations_keep;
+             DROP TRIGGER target_proposals_keep; DROP TRIGGER target_links_keep;
+             DROP TRIGGER target_residuals_keep; DROP TRIGGER target_grants_keep;
+             DROP TRIGGER target_evidence_scope; DROP TRIGGER target_evidence_fixed;
+             DROP TRIGGER target_evidence_keep; DROP TRIGGER target_materialization_insert;
+             DROP TRIGGER target_materialization_finish; DROP TRIGGER target_materialization_keep;",
         )
         .unwrap();
     // Knowledge immutability has causal module coverage; isolate cursor effects here.
@@ -60095,18 +60502,24 @@ fn state_revision_triggers_cover_exactly_the_projection_tables() {
         .chain(STATE_UNPROJECTED_TABLES.iter())
         .chain(["project_memory"].iter())
         .chain(KNOWLEDGE_CURSOR_TABLES.iter().map(|(table, ..)| table))
+        .chain(TARGET_CURSOR_TABLES.iter().map(|(table, _)| table))
     {
         // Only open observations are projected; their cursor has its own test.
         if *table == "attention_observations" {
             continue;
         }
         let projected = STATE_PROJECTED_TABLES.contains(table);
+        let target_columns = TARGET_CURSOR_TABLES
+            .iter()
+            .find(|(name, _)| name == table)
+            .map(|(_, columns)| *columns);
         let (insert_advances, update_advances, delete_advances) = KNOWLEDGE_CURSOR_TABLES
             .iter()
             .find(|(name, ..)| name == table)
             .map(|(_, _, update, delete)| (true, *update, *delete))
             .unwrap_or(match *table {
                 "project_memory" => (true, true, false),
+                _ if target_columns.is_some() => (true, true, false),
                 _ => (projected, projected, projected),
             });
         let columns = connection
@@ -60173,6 +60586,7 @@ fn state_revision_triggers_cover_exactly_the_projection_tables() {
                 .unwrap();
             assert_eq!(updated, 1, "{table}.{column}");
             let semantic = update_advances
+                && target_columns.is_none_or(|fields| fields.contains(&column.as_str()))
                 && !state_untracked_columns(table).contains(&column.as_str())
                 && !(*table == "recipe_schedule_authorizations"
                     && authorization_scope_columns.contains(&column.as_str()));
@@ -64925,6 +65339,7 @@ fn a_second_candidate_after_an_implementer_question_is_frozen_exactly_once() {
         "publication-reviewer-session",
         "running",
     );
+    seed_reserved_review_input(&fixture, "publication-reviewer-session", &review);
     reviews
         .bind_launch_intent(
             &review.request_id,
@@ -66856,6 +67271,11 @@ fn a_reviewer_settings_change_binds_the_next_review_and_keeps_the_invalid_one_sp
         "next-session",
         "running",
     );
+    fixture.execute(
+        "UPDATE role_generations SET config_revision=?1 WHERE id='next'",
+        [bound()],
+    );
+    seed_reserved_review_input(&fixture, "next-session", &request);
     assert!(reviews
         .bind_launch_intent(&request.request_id, "next-session", "next", 1)
         .is_err());
@@ -69071,6 +69491,52 @@ fn guidance_reauthorization_never_repins_protected_workflow_artifacts() {
     }
 }
 
+fn seed_reserved_review_input(
+    fixture: &Fixture,
+    session: &str,
+    request: &agentpane::review::ReviewDispatch,
+) {
+    // Manual intent bindings need the same invocation bytes as ReviewDispatch::invocation_prompt.
+    let prompt = format!(
+        "{}\n\nReview request: {}\nCandidate hash: {}\nStructured handoff: {}\nInclude review_request_id, review_kind, and candidate_hash in report metadata.",
+        request.prompt, request.request_id, request.candidate_hash, request.handoff
+    );
+    fixture.execute(
+        "UPDATE sessions SET invocation_input_json=json_set(COALESCE(invocation_input_json,'{}'),
+           '$.review_request_id',?1,'$.prompt',?2,'$.prompt_hash',?3) WHERE id=?4",
+        params![
+            request.request_id,
+            prompt,
+            agentpane::store::json_hash(&prompt).unwrap(),
+            session
+        ],
+    );
+}
+
+fn deliver_fresh_review(
+    fixture: &Fixture,
+    reviews: &ReviewService,
+    request: &agentpane::review::ReviewDispatch,
+) {
+    let generation = "new-review-generation";
+    let session = "new-review-session";
+    seed_session(
+        fixture,
+        &request.attempt_id,
+        &request.role.to_string(),
+        generation,
+        session,
+        "running",
+    );
+    seed_reserved_review_input(fixture, session, request);
+    reviews
+        .bind_launch_intent(&request.request_id, session, generation, 1)
+        .unwrap();
+    reviews
+        .bind_delivery(&request.request_id, session, generation, 1)
+        .unwrap();
+}
+
 fn seed_review_input(fixture: &Fixture, session: &str, role: RoleKind, request: &str) {
     let prompt = format!("Review the saved candidate for request {request}.");
     let role_hash = workflow_resources::prompt_hash(role);
@@ -69212,9 +69678,11 @@ fn reserve_final_repair_recheck(
 fn record_retained_recheck(fixture: &Fixture, request: &str, session: &str, state: &str) {
     fixture.execute(
         "INSERT INTO resume_invocations(id,session_id,resume_ordinal,transcript_epoch,launch_config_json,
-           capability_key,capability_identity_json,state,created_at,updated_at,prior_exit_json,prior_transcript_epoch)
+           capability_key,capability_identity_json,state,created_at,updated_at,prior_exit_json,prior_transcript_epoch,
+           prior_launch_boot_identity,prior_recovery_anchor_json,prior_recovery_root_pid,prior_recovery_process_group_id)
          SELECT 'recheck-turn',s.id,s.resume_count+1,'recheck-epoch',s.launch_config_json,
-           s.capability_key,s.capability_identity_json,'reserved',f.updated_at,f.updated_at,s.exit_json,s.transcript_epoch
+           s.capability_key,s.capability_identity_json,'reserved',f.updated_at,f.updated_at,s.exit_json,s.transcript_epoch,
+           s.launch_boot_identity,s.recovery_anchor_json,s.recovery_root_pid,s.recovery_process_group_id
          FROM final_repair_rechecks f JOIN trip_recheck_lineage pin ON pin.operation_id=f.operation_id
          JOIN sessions s ON s.id=f.reviewer_session_id AND s.role_generation_id=f.reviewer_generation_id
            AND s.native_session_id=pin.native_session_id AND s.transcript_epoch=pin.prior_epoch
@@ -71236,6 +71704,13 @@ fn finish_repaired_recheck(fixture: &Fixture, request: &str, verdict: &str) {
 /// The normal repair with its dedicated recheck delivered to the original approver.
 fn delivered_normal_recheck(name: &str) -> (Fixture, String) {
     let fixture = normal_final_repair_fixture(name, 5);
+    fixture.execute(
+        "INSERT INTO claims(id,task_id,attempt_id,repository_identity,state,created_at,updated_at)
+         SELECT 'repair-claim',t.id,a.id,p.repository_identity,'running',a.created_at,a.updated_at
+         FROM attempts a JOIN tasks t ON t.id=a.task_id JOIN projects p ON p.id=t.project_id
+         WHERE a.id='a' AND a.status='running' AND t.lifecycle='in_progress'",
+        [],
+    );
     normal_final_request_changes(&fixture, "final-verdict").unwrap();
     freeze_repaired_candidate(&fixture);
     let reviews = ReviewService::new(fixture.store.clone(), fixture.root.join("artifacts"));
@@ -71339,10 +71814,85 @@ const REPAIR_FINAL_GATE: &str =
     FROM attempts a JOIN tasks t ON t.id=a.task_id
     JOIN review_budgets b ON b.attempt_id=a.id AND b.review_kind='final' WHERE a.id='a'";
 
+fn assert_repaired_final_accounting(fixture: &Fixture, reviews: &ReviewService) {
+    let balance = |expected: &str| {
+        fixture.assert_scalar::<String>(
+            "SELECT json_array(b.spent,u.reserved,b.followup,b.extension_left)
+             FROM trip_review_balances b JOIN trip_review_usage u ON u.task_id='t'
+             WHERE b.id='final-budget'",
+            expected.into(),
+        );
+    };
+    let reserve = || {
+        reviews.reserve_request(
+            "a",
+            "final",
+            "Verify the repaired candidate",
+            serde_json::json!({"task_id":"t","attempt_id":"a","plan_hash":"plan-hash",
+                "candidate_hash":"repaired-candidate"}),
+        )
+    };
+    balance("[1,0,1,0]");
+    let first = reserve().unwrap();
+    balance("[1,1,0,0]");
+    reviews
+        .mark_delivery_failure(&first.request_id, None, false, "Refused before launch")
+        .unwrap();
+    balance("[1,0,1,0]");
+    workflow::execute(
+        &fixture.store,
+        &HumanCommand::ExtendReviewBudget {
+            operation_id: "extra-final".into(),
+            task_id: "t".into(),
+            attempt_id: "a".into(),
+            expected_version: fixture.scalar("SELECT version FROM tasks WHERE id='t'"),
+            review_kind: "final".into(),
+            additional: 1,
+        },
+    )
+    .unwrap();
+    balance("[1,0,1,1]");
+    fixture.execute(
+        "UPDATE attempts SET candidate_hash='other' WHERE id='a'",
+        [],
+    );
+    balance("[1,0,0,1]");
+    let view = progression_view(&fixture.store, "t");
+    assert!(
+        view["actions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|action| { action["action"] == "revoke" && action["gate"] == "final_review" }),
+        "Expected to revoke the purchased final review. Blocker was {}",
+        view["blocker"]
+    );
+    let revoke = progression_command(
+        &view,
+        "revoke-final",
+        "revoke",
+        "final_review",
+        0,
+        None,
+        false,
+    );
+    workflow::execute(&fixture.store, &revoke).unwrap();
+    balance("[1,0,0,0]");
+    fixture.execute(
+        "UPDATE attempts SET candidate_hash='repaired-candidate' WHERE id='a'",
+        [],
+    );
+    balance("[1,0,1,0]");
+    let retry = reserve().unwrap();
+    deliver_fresh_review(fixture, reviews, &retry);
+    balance("[2,0,0,0]");
+}
+
 #[test]
 fn second_final_review_requires_the_approved_dedicated_recheck_of_the_candidate() {
     for case in [
         "approved receipt",
+        "candidate changed after checks",
         "missing receipt",
         "receipt for another candidate",
     ] {
@@ -71375,10 +71925,36 @@ fn second_final_review_requires_the_approved_dedicated_recheck_of_the_candidate(
             _ => {}
         }
         fixture.assert_scalar::<String>(REPAIR_FINAL_GATE, "checks:1+0/1:none".into());
-        if case == "approved receipt" {
+        if matches!(case, "approved receipt" | "candidate changed after checks") {
             let approved = app.coordinator_tick().unwrap();
             assert_eq!(approved["action"], "checks_approved", "{approved}");
             fixture.assert_scalar::<String>(REPAIR_FINAL_GATE, "final_review:1+1/1:none".into());
+            if case == "approved receipt" {
+                assert_repaired_final_accounting(&fixture, &app.reviews);
+            } else {
+                fixture.execute(
+                    "UPDATE attempts SET candidate_hash='other' WHERE id='a'",
+                    [],
+                );
+                assert!(app
+                    .reviews
+                    .reserve_request(
+                        "a",
+                        "final",
+                        "Verify the changed candidate",
+                        serde_json::json!({"task_id":"t","attempt_id":"a","plan_hash":"plan-hash",
+                            "candidate_hash":"other"}),
+                    )
+                    .is_err());
+                fixture.assert_scalar::<String>(
+                    REPAIR_FINAL_GATE,
+                    "final_review:1+1/1:needs_review_budget".into(),
+                );
+                fixture.assert_scalar::<i64>(
+                    "SELECT COUNT(*) FROM review_requests WHERE review_kind='final'",
+                    1,
+                );
+            }
         } else {
             // The ordinary approval alone never opens the second final review: the
             // gate records its hold, and the refusal then holds only this attempt.
@@ -71835,7 +72411,7 @@ fn reviewer_replacement_binds_failed_delivery_and_preserves_repair_lineage() {
     let project = add_project(&fixture, fixture.repository("repo"), "p");
     let task = create_task(&fixture, &project, "reviewer replacement", 1);
     let plan = claim(&fixture, paths.artifacts.clone());
-    exercise_repair_review(&fixture, paths, task, plan, false);
+    exercise_repair_review(&fixture, paths, task, plan, RepairReview::Replacement);
 }
 
 #[test]
@@ -72757,8 +73333,6 @@ fn first_use_final_repair_resumes_the_retained_code_reviewer() -> anyhow::Result
         .unwrap();
     assert_eq!(plan.base_revision, chosen);
     assert_ne!(chosen, registered);
-    std::fs::write(repo.join("later.txt"), "later")?;
-    commit_workspace_input(&repo, "later.txt", "Advance during TRIP");
     run(
         &repo,
         &[
@@ -72778,7 +73352,13 @@ fn first_use_final_repair_resumes_the_retained_code_reviewer() -> anyhow::Result
         "SELECT base_revision FROM projects WHERE internal_purpose IS NULL",
         registered,
     );
-    exercise_repair_review(&fixture, paths, task.entity_id, plan, true);
+    exercise_repair_review(
+        &fixture,
+        paths,
+        task.entity_id,
+        plan,
+        RepairReview::Retained,
+    );
     assert_eq!(
         workspace::inspect(&repo)?.branch.as_deref(),
         Some("editor-during-trip")
@@ -72787,6 +73367,17 @@ fn first_use_final_repair_resumes_the_retained_code_reviewer() -> anyhow::Result
         std::fs::read_to_string(repo.join("fixture.txt"))?,
         "uncommitted guide edit"
     );
+    Ok(())
+}
+
+#[test]
+fn first_use_target_advance_releases_the_reserved_final_without_spending() -> anyhow::Result<()> {
+    let (fixture, paths, _, task) =
+        first_use_task_with_guides("local-target-advance", &["fixture.txt"])?;
+    let plan = scheduler(&fixture, paths.artifacts.clone())
+        .claim_next()?
+        .unwrap();
+    exercise_repair_review(&fixture, paths, task.entity_id, plan, RepairReview::Advance);
     Ok(())
 }
 
@@ -72815,13 +73406,20 @@ fn seed_stopped_round(fixture: &Fixture, attempt: &str, task: &str) {
         params![chrono::Utc::now().to_rfc3339(),attempt]);
 }
 
+enum RepairReview {
+    Retained,
+    Advance,
+    Replacement,
+}
+
 fn exercise_repair_review(
     fixture: &Fixture,
     paths: InstancePaths,
     task: String,
     plan: DispatchPlan,
-    local: bool,
+    scenario: RepairReview,
 ) {
+    let local = !matches!(scenario, RepairReview::Replacement);
     let attempt = &plan.attempt_id;
     authorize_ordinary_implementation(fixture, &plan);
     std::fs::write(plan.workspace_path.join("candidate.txt"), "review me").unwrap();
@@ -72866,20 +73464,24 @@ fn exercise_repair_review(
         [attempt],
     );
     grant("final_repair", 1);
-    let launch = |kind: &str| {
+    let plan_hash = view()["plan_hash"].clone();
+    let reserve = |kind: &str| {
         fixture.execute(
             "UPDATE attempts SET phase=?1,candidate_hash=?2 WHERE id=?3",
             params![format!("{kind}_review"), hash, attempt],
         );
-        let request = app
-            .reviews
+        app.reviews
             .reserve_request(
                 attempt,
                 kind,
                 "Review the frozen candidate",
-                serde_json::json!({"attempt_id":attempt,"candidate_hash":hash}),
+                serde_json::json!({"task_id":task,"attempt_id":attempt,"plan_hash":plan_hash,
+                    "candidate_hash":hash,"phase":format!("{kind}_review")}),
             )
-            .unwrap();
+            .unwrap()
+    };
+    let launch = |kind: &str| {
+        let request = reserve(kind);
         let session = app.dispatch_reserved_review(&request).unwrap();
         assert_eq!(workspace::head(&plan.workspace_path).unwrap(), commit);
         (request.request_id, session.session_id)
@@ -72959,6 +73561,31 @@ fn exercise_repair_review(
     if local {
         let (request, original) = launch("code");
         decide(&request, &original, "code", "approved");
+        if matches!(scenario, RepairReview::Advance) {
+            let pending = reserve("final");
+            let before = view();
+            assert_eq!(before["spent"], 1);
+            assert_eq!(before["reserved"], 1);
+            let repo = fixture.root.join("repo");
+            std::fs::write(repo.join("later.txt"), "later").unwrap();
+            commit_workspace_input(&repo, "later.txt", "Advance during TRIP");
+            assert_ne!(workspace::head(&repo).unwrap(), plan.base_revision);
+            assert!(app.dispatch_reserved_review(&pending).is_err());
+            let released = app.coordinator_tick().unwrap();
+            assert_eq!(released["action"], "review_not_dispatched", "{released}");
+            assert_eq!(released["request_id"], pending.request_id);
+            let after = view();
+            assert_eq!(after["spent"], before["spent"]);
+            assert_eq!(after["reserved"], 0);
+            fixture.assert_scalar(
+                "SELECT COUNT(*) FROM review_requests r WHERE r.review_kind='final'
+                   AND r.delivery_state='nondelivered' AND r.ambiguity_state='proven_nondelivery'
+                   AND r.budget_spent_at IS NULL AND r.session_id IS NULL
+                   AND NOT EXISTS(SELECT 1 FROM target_relevant_requests WHERE id=r.id)",
+                1_i64,
+            );
+            return;
+        }
         let (request, verifier) = launch("final");
         decide(&request, &verifier, "final", "request_changes");
         let (recheck, resumed) = launch("code");
@@ -73016,6 +73643,18 @@ fn exercise_repair_review(
         let offer = &action["replacement"];
         assert_eq!(offer["failed_request_id"], failed);
         assert_eq!(offer["dedicated"], dedicated);
+        let remaining = |v: &serde_json::Value| {
+            v["budgets"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|budget| budget["kind"] == kind)
+                .unwrap()["remaining"]
+                .as_i64()
+                .unwrap()
+        };
+        let available = remaining(&before);
+        assert_eq!(offer["remaining"], if dedicated { 1 } else { available });
         let command: HumanCommand = serde_json::from_value(serde_json::json!({
             "kind":"replace_reviewer","operation_id":format!("replace-{gate}"),
             "task_id":task,"attempt_id":attempt,"expected_version":before["expected_version"],
@@ -73050,6 +73689,11 @@ fn exercise_repair_review(
         assert_eq!(receipt.state, "reviewer_replacement_reserved");
         assert_eq!(receipt.detail["effect"]["version"], 1);
         assert_eq!(receipt.detail["effect"]["replacement"], *offer);
+        if !dedicated {
+            let reserved = view();
+            assert_eq!(reserved["reserved"], 1);
+            assert_eq!(remaining(&reserved), available - 1);
+        }
         assert_eq!(
             app.execute_human_command(&command).unwrap().detail,
             receipt.detail
@@ -73074,6 +73718,7 @@ fn exercise_repair_review(
             offer["generation_id"]
         );
         if !dedicated {
+            assert_eq!(remaining(&after), available - 1);
             fixture.assert_scalar::<i64>(
                 &format!("SELECT spent FROM review_budgets WHERE review_kind='{kind}' AND attempt_id='{attempt}'"),
                 2,
@@ -73321,6 +73966,7 @@ fn progression_fourth_code_rejection_continues_but_fifth_waits_for_repair() {
                 .reserve_request(attempt, "code", "review", serde_json::json!({}))
                 .unwrap();
             let id = &request.request_id;
+            seed_reserved_review_input(&fixture, "s-reviewer", &request);
             app.reviews
                 .bind_launch_intent(id, "s-reviewer", "g-reviewer", 1)
                 .unwrap();
@@ -73440,6 +74086,7 @@ fn progression_grants_and_exhaustion_survive_replan_and_restart() {
                     .reserve_request(attempt, "plan", "review", serde_json::json!({}))
                     .unwrap();
                 let id = &request.request_id;
+                seed_reserved_review_input(fixture, "s-plan", &request);
                 reviews
                     .bind_launch_intent(id, "s-plan", "g-plan", 1)
                     .unwrap();
@@ -73595,6 +74242,7 @@ fn progression_until_approved_counts_reservations_and_keeps_missing_verdict_char
         "UPDATE role_generations SET status='exited' WHERE id='g'",
         [],
     );
+    seed_reserved_review_input(&fixture, "s", &request);
     app.reviews
         .bind_launch_intent(&request.request_id, "s", "g", 1)
         .unwrap();
@@ -73622,12 +74270,37 @@ fn progression_until_approved_counts_reservations_and_keeps_missing_verdict_char
 #[test]
 fn progression_legacy_readonly_upgrade_keeps_exhausted_identity_and_human_acceptance() {
     let (fixture, paths, _, task, _) = terminal_replan_fixture("progression-legacy");
-    fixture.execute_batch(
-        "DROP TRIGGER trip_review_retry_limit;
+    // The original parking view must remain readable without the progression ledger.
+    let initial = include_str!("../migrations/001_initial.sql");
+    let parking = &initial[initial.find("CREATE VIEW parkable_claims AS").unwrap()
+        ..initial.find("CREATE VIEW parked_claims AS").unwrap()];
+    let target_extensions: String = fixture.scalar(
+        "SELECT group_concat(printf('DROP %s IF EXISTS \"%w\";',type,name),' ')
+         FROM sqlite_schema WHERE type IN ('trigger','view','table') AND name GLOB 'target_*'",
+    );
+    fixture.execute_batch(&format!(
+        "DROP VIEW parkable_claims;
+         {parking}
+         -- Target operations and proposals reference each other.
+         PRAGMA foreign_keys=OFF;
+         {target_extensions}
+         PRAGMA foreign_keys=ON;
+         DROP TRIGGER trip_review_retry_limit;
          DROP TRIGGER repair_abandoned;
+         DROP TRIGGER trip_repair_started;
+         DROP TRIGGER trip_review_resume_delivery;
+         DROP TRIGGER trip_followup_candidate;
          DROP VIEW trip_review_usage;
+         DROP VIEW trip_review_balances;
+         DROP VIEW trip_final_followups;
+         DROP VIEW trip_final_recheck_receipts;
+         DROP VIEW trip_unsettled_reviews;
+         DROP VIEW trip_review_calls;
+         DROP VIEW trip_request_charges;
          DROP VIEW trip_counted_repairs;
          DROP VIEW trip_repair_cycles;
+         DROP TABLE trip_review_resumes;
+         DROP TABLE trip_recheck_lineage;
          DROP TABLE trip_repair_history;
          DROP TABLE trip_review_limits;
          DROP TABLE trip_progression_decisions;
@@ -73635,7 +74308,7 @@ fn progression_legacy_readonly_upgrade_keeps_exhausted_identity_and_human_accept
            workflow_hash='old-hash',legacy_migration_required=1
            WHERE id=(SELECT attempt_id FROM review_requests WHERE id='terminal-review');
          UPDATE review_budgets SET initial_allowance=2,spent=2 WHERE review_kind='code';",
-    );
+    ));
     let readonly = Store::open_current_readonly(&fixture.database).unwrap();
     assert!(progression_view(&readonly, &task).is_null());
     drop(readonly);
@@ -74309,10 +74982,10 @@ fn progression_repeat_final_repair_archives_exact_recheck_and_replays_after_rest
         let (fixture, paths, plan, task, hash) =
             terminal_replan_fixture(&format!("progression-repeat-{outcome}"));
         let attempt = &plan.attempt_id;
-        let state = if outcome == "approved" {
-            "approved"
-        } else {
-            "closed"
+        let state = match outcome {
+            "approved" => "approved",
+            "unanswered" => "spent",
+            _ => "closed",
         };
         if outcome == "unanswered" {
             authorize_ordinary_implementation(&fixture, &plan);
@@ -74333,9 +75006,9 @@ fn progression_repeat_final_repair_archives_exact_recheck_and_replays_after_rest
                 "UPDATE role_generations SET status='exited' WHERE id='g-writer';
                  UPDATE role_settings SET effective_generation_id='g-manager' WHERE task_id='{task}' AND role='manager';
                  UPDATE role_settings SET effective_generation_id='g-writer' WHERE task_id='{task}' AND role='implementer';
-                 UPDATE attempts SET phase='needs_input' WHERE id='{attempt}';
+                 UPDATE attempts SET phase='code_review',candidate_hash='{hash}' WHERE id='{attempt}';
                  DELETE FROM role_results WHERE id='terminal-result';
-                 UPDATE review_requests SET delivery_state='abandoned',verdict=NULL WHERE id='terminal-review';"
+                 UPDATE review_requests SET delivery_state='delivered',verdict=NULL WHERE id='terminal-review';"
             ));
         }
         seed_session(
@@ -74390,18 +75063,12 @@ fn progression_repeat_final_repair_archives_exact_recheck_and_replays_after_rest
              SELECT a.id,a.task_id,'normal_final_request_changes','first-cycle','h',1,a.plan_hash,a.configuration_hash,
                'first-code','{hash}','first-final','first-result','g-reviewer','s-reviewer',1,p.profile_hash,
                '{{}}','{state}','{hash}',(SELECT snapshot_id FROM local_review_rounds WHERE attempt_id=a.id),'terminal-review',r.budget_spent_at,
-               CASE WHEN '{state}'='approved' THEN 'approved' ELSE 'needs_rework' END,
+               CASE WHEN '{state}'='approved' THEN 'approved' WHEN '{state}'='closed' THEN 'needs_rework' END,
                CASE WHEN '{state}'='closed' THEN 'nonapproval' END,'2026-01-01','2026-01-02'
              FROM attempts a JOIN trip_attempt_profiles p ON p.attempt_id=a.id AND p.role='code_reviewer'
              JOIN review_requests r ON r.attempt_id=a.id AND r.id='terminal-review';"
         ));
-        if outcome == "unanswered" {
-            fixture.execute(
-                "UPDATE final_repair_rechecks SET verdict=NULL,closed_reason='reviewer_exited_without_result'
-                 WHERE operation_id='first-cycle'",
-                [],
-            );
-        } else if state == "approved" {
+        if state == "approved" {
             fixture.execute_batch(
                 "UPDATE review_requests SET verdict='approved' WHERE id='terminal-review';
                  UPDATE role_results SET outcome='approved' WHERE id='terminal-result';
@@ -74421,7 +75088,11 @@ fn progression_repeat_final_repair_archives_exact_recheck_and_replays_after_rest
             std::env::current_exe().unwrap(),
         )
         .unwrap();
-        let view = progression_view(&fixture.store, &task);
+        let view = if outcome == "unanswered" {
+            target_review::retire_recheck(&fixture, &app, &task, "terminal-review").unwrap()
+        } else {
+            progression_view(&fixture.store, &task)
+        };
         assert_eq!(view["repair_remaining"], 0);
         assert_eq!(view["review_history"][2]["epoch"], "e");
         let repair =

@@ -35,6 +35,7 @@ pub(super) fn confirm_restored_subject(
     let (owner, end_id): (String, String) = tx.query_row(
         "SELECT e.task_id,e.end_id FROM task_end_attempts ea
          JOIN task_ends e ON e.task_id=ea.task_id
+         JOIN attempts a ON a.id=ea.attempt_id AND a.task_id=?3
          JOIN tasks t ON t.id=e.task_id AND t.version=e.version AND t.lifecycle='ending'
          JOIN recovery_records r ON r.attempt_id=ea.attempt_id
          JOIN recovery_records h ON h.id='database-restore-hold' AND h.state='attention_required'
@@ -55,8 +56,11 @@ pub(super) fn confirm_restored_subject(
                        OR (json_extract(current_restore.detail_json,'$.kind')='database_restore_check'
                            AND r.session_id IS NULL AND json_extract(current_restore.detail_json,'$.check_id')
                              =json_extract(r.detail_json,'$.check_id'))))))",
-        params![attempt, recovery], |r| Ok((r.get(0)?, r.get(1)?)),
+        params![attempt, recovery, task], |r| Ok((r.get(0)?, r.get(1)?)),
     ).optional()?.context("End owns this attempt. Check the current restore record or retry End.")?;
+    if crate::workspace::cleanup::replacement_protected(tx, &owner)? {
+        bail!("Review the linked replacement before retrying End.");
+    }
     tx.execute(
         "UPDATE recovery_records SET detail_json=json_set(detail_json,'$.held_end_id',?2)
         WHERE id=?1",
@@ -106,6 +110,9 @@ fn dependents(db: &Connection, task: &str) -> Result<Vec<EndDependent>> {
 
 // Review binds choices and affected work. Output and heartbeat updates do not invalidate it.
 fn scope(db: &Connection, task: &str, affected: &[EndDependent]) -> Result<String> {
+    if crate::workspace::cleanup::replacement_protected(db, task)? {
+        bail!("Review the linked replacement before ending this task.");
+    }
     let binding: String = db.query_row(
         "SELECT json_array(t.id,t.version,t.lifecycle,t.archived_at,t.project_id,t.title,t.description,
             t.acceptance_criteria_json,t.role_overrides_json,p.repository_identity,p.repository_path,
@@ -253,6 +260,12 @@ pub(super) fn projection(db: &Connection, task: &str) -> Result<TaskEndDto> {
             })
         })?;
     record.dependents = dependents(db, task)?;
+    if record.phase != EndPhase::Ended
+        && crate::workspace::cleanup::replacement_protected(db, task)?
+    {
+        record.phase = EndPhase::Unavailable;
+        record.reason = "Review the linked replacement before ending this task.".into();
+    }
     if matches!(record.phase, EndPhase::Available | EndPhase::Held) {
         record.review_key = scope(db, task, &record.dependents)?;
     }
@@ -489,9 +502,25 @@ fn generations(db: &Connection, task: &str) -> Result<Vec<Generation>> {
 }
 
 pub(crate) fn cleanup_evidence(db: &Connection, task: &str) -> Result<String> {
+    review_evidence(db, task, None)
+}
+
+pub(crate) fn review_evidence(
+    db: &Connection,
+    task: &str,
+    turn: Option<&crate::delivery::target::settlement::Turn>,
+) -> Result<String> {
     let actors = task_generations(db, task, true)?;
     for actor in &actors {
-        actor.check_exit(None)?;
+        let recovered = turn.is_some_and(|t| {
+            t.accounts_for(
+                &actor.id,
+                actor.role_generation.as_deref(),
+                actor.epoch.as_deref(),
+                actor.kind == "previous session",
+            )
+        });
+        actor.check_exit(None, recovered)?;
     }
     json_hash(&actors)
 }
@@ -583,10 +612,14 @@ impl Generation {
     }
 
     fn verify(&self, boot: &str, inventory: &[(u32, i32, String)]) -> Result<()> {
-        self.check_exit(Some((boot, inventory)))
+        self.check_exit(Some((boot, inventory)), false)
     }
 
-    fn check_exit(&self, live: Option<(&str, &[(u32, i32, String)])>) -> Result<()> {
+    fn check_exit(
+        &self,
+        live: Option<(&str, &[(u32, i32, String)])>,
+        recovered: bool,
+    ) -> Result<()> {
         let exit: Value = serde_json::from_str(self.exit.as_deref().unwrap_or("null"))?;
         if self.members.is_empty()
             && self.root.is_none()
@@ -640,7 +673,19 @@ impl Generation {
                 inventory,
             )?;
         }
-        if !self.settled {
+        if recovered
+            && (exit["capture_incomplete"] == true
+                || exit["descendants_remained_after_kill"] == true
+                || !exit["capture_write_error"].is_null()
+                || !self.members.iter().any(|(pid, start, group)| {
+                    *pid == anchor.pid
+                        && *group == anchor.process_group_id
+                        && crate::domain::same_process_start(start, &anchor.native_start_marker)
+                }))
+        {
+            bail!("Check the interrupted reviewer's recorded process group.")
+        }
+        if !self.settled && !(recovered && self.kind == "session") {
             bail!("Output is not settled")
         }
         if self.kind == "check" {
@@ -671,7 +716,9 @@ impl Generation {
                 bail!("Session exit did not establish quiescence")
             }
             if self.kind == "previous session" {
-                if !matches!(self.status.as_str(), "exited" | "proven_nondelivery") {
+                if !matches!(self.status.as_str(), "exited" | "proven_nondelivery")
+                    && !(recovered && self.status == "delivery_unknown")
+                {
                     bail!("An earlier invocation has uncertain delivery")
                 }
             } else {
@@ -681,10 +728,11 @@ impl Generation {
                         .context("Missing session identity")?,
                 )?;
                 if self.status != "exited"
-                    || self.launch != "finished"
+                    || (self.launch != "finished" && !recovered)
                     || identity.process_group_id != anchor.process_group_id
-                    || !self.members.iter().any(|(pid, start, _)| {
+                    || !self.members.iter().any(|(pid, start, group)| {
                         *pid == identity.pid
+                            && (!recovered || *group == anchor.process_group_id)
                             && crate::domain::same_process_start(
                                 start,
                                 &identity.native_start_marker,

@@ -35,6 +35,7 @@ mod remote_tests;
 pub(crate) mod round;
 mod runners;
 pub(crate) mod service;
+pub(crate) mod target;
 pub(crate) use runners::close_inherited_descriptors;
 #[cfg(all(test, target_os = "macos"))]
 mod tests;
@@ -492,6 +493,10 @@ pub(crate) fn request(app: &Application, path: &str, body: Value) -> Result<Valu
         "Invalid request."
     );
     match path {
+        target::wire::QUERY => target::service::query(app, target::wire::query(path, &body)?),
+        target::wire::COMMAND if body["kind"] == "target_review" => {
+            target::service::command(app, target::wire::command(path, &body)?)
+        }
         "/api/delivery/repositories" => {
             let project = body["project_id"].as_str().context("Missing project.")?;
             ensure!(body == json!({"project_id":project}), "Unexpected fields.");
@@ -561,7 +566,9 @@ pub(crate) fn summaries(db: &Connection) -> Result<Vec<Value>> {
             }
             Some(p)
                 if p.state == "merged"
-                    && !dependencies::recorded(db, &target.snapshot_id).unwrap_or(false) =>
+                    && !dependencies::merged(db, &target.snapshot_id).is_ok_and(|record| {
+                        record.is_some_and(|r| r.id == p.id && r.target == target)
+                    }) =>
             {
                 (
                     "blocked",
@@ -581,6 +588,36 @@ pub(crate) fn summaries(db: &Connection) -> Result<Vec<Value>> {
             Some(p) if p.pending() => ("interrupted", p.reason.as_str()),
             Some(p) if p.target == target => (p.state.as_str(), p.reason.as_str()),
             _ => ("local", "Accepted locally. Review publication separately."),
+        };
+        let local = dependencies::local_integration(db, &target.snapshot_id);
+        let reason = match local {
+            Ok(Some(local)) if !matches!(state, "blocked" | "interrupted" | "queued") => {
+                let publication = if state == "local" {
+                    "GitHub publication is separate."
+                } else {
+                    reason
+                };
+                format!(
+                    "Verified local integration on {} at {}. {publication}",
+                    local.branch, local.commit
+                )
+            }
+            Ok(None)
+                if matches!(state, "pushed" | "open" | "failed")
+                    && dependencies::installed(db)?
+                    && db.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM target_operations i JOIN target_bound_sources b
+                         ON b.proposal_id=i.proposal_id WHERE i.attempt_id=?1 AND i.task_id=?2
+                         AND b.accepted_snapshot_id=?3 AND i.action='inspect_integration' AND i.state='applied')",
+                        params![target.attempt_id, target.task_id, target.snapshot_id],
+                        |row| row.get::<_, bool>(0),
+                    )?
+                    && !reconcile::can_record_local(db, &target.task_id)? =>
+            {
+                format!("{reason} Resolve publication on GitHub and refresh before recording local integration.")
+            }
+            Err(_) if state == "local" => "Check the saved local integration record.".to_owned(),
+            _ => reason.to_owned(),
         };
         let head = head.or_else(|| {
             prior

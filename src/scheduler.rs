@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 pub(crate) mod run_controls;
+mod successor;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DispatchPlan {
@@ -1766,6 +1767,14 @@ impl Scheduler {
                     )?;
                 }
                 SchedulerMutation::BacklogNeedsInput => {
+                    // A linked draft has exactly one authorized queue transition.
+                    // Rewriting its version here would invalidate the parent's parking proof.
+                    if crate::delivery::target::materialize::activation::queued(
+                        transaction,
+                        task_id,
+                    )? {
+                        continue;
+                    }
                     // A version bump deletes the pending Start. Keep a returned task withdrawable.
                     if evaluation.task.start.is_none()
                         || crate::workspace::branch::returned_parent(transaction, task_id)?
@@ -1972,6 +1981,7 @@ impl Scheduler {
         }
         transaction.execute("INSERT INTO scheduler_projects(project_id,last_claimed_at) VALUES(?1,?2) ON CONFLICT(project_id) DO UPDATE SET last_claimed_at=excluded.last_claimed_at", params![project_id,now])?;
         transaction.execute("UPDATE tasks SET lifecycle='in_progress',attention='none',version=version+1,updated_at=?1 WHERE id=?2", params![now,task_id])?;
+        crate::delivery::target::materialize::activation::reserved(transaction, &attempt_id)?;
         let dispatch_id = start
             .map(|request| request.id)
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
@@ -2439,9 +2449,31 @@ impl Scheduler {
             &plan.attempt_id,
             crate::ledger::lesson_deadline(),
         );
+        let replay =
+            match successor::prepare(&self.store, &plan.attempt_id, &mut successor::Mode::Create) {
+                Ok(replay) => replay,
+                Err(error) if error.is::<successor::RemoteRequired>() => {
+                    record_workspace_reservation_recovery(
+                        &self.store,
+                        &plan.attempt_id,
+                        &plan.workspace_id,
+                        &error.to_string(),
+                        serde_json::json!({"stage":"replacement_remote"}),
+                    )?;
+                    return Ok(None);
+                }
+                Err(error) => {
+                    return self.fail_claim(
+                        &plan,
+                        &error.to_string(),
+                        serde_json::json!({"stage":"replacement_files"}),
+                    );
+                }
+            };
         let now = Utc::now().to_rfc3339();
         let mut connection = self.store.admission_connection()?;
-        let transaction = connection.transaction()?;
+        let transaction =
+            connection.transaction_with_behavior(successor::publication(replay.as_ref()))?;
         let workspace_started = std::time::Instant::now();
         let policy_json: String = transaction.query_row(
             "SELECT policy_json FROM workspaces WHERE id=?1 AND attempt_id=?2 AND repository_identity=?3
@@ -2474,8 +2506,10 @@ impl Scheduler {
             bail!("Workspace setup changed before publication.");
         }
         let held = plan.single_step
-            || !task_access::dispatch_allowed_in(&transaction, &plan.attempt_id)?
+            || (replay.is_none()
+                && !task_access::dispatch_allowed_in(&transaction, &plan.attempt_id)?)
             || start::workspace_held(&transaction, &plan.attempt_id, &plan.workspace_id)?;
+        successor::publish(&transaction, &plan.attempt_id, &plan.workspace_id, replay)?;
         let workspace_elapsed = workspace_started.elapsed();
         let workspace_changed = transaction.execute(
             "UPDATE workspaces SET state='ready',updated_at=?1 WHERE id=?2 AND attempt_id=?3 AND state='reserved'",
@@ -2644,6 +2678,16 @@ impl Scheduler {
         plan: &DispatchPlan,
         reason: &str,
     ) -> Result<Option<DispatchPlan>> {
+        if crate::delivery::target::materialize::activation::linked(
+            &*self.store.lock()?,
+            &plan.attempt_id,
+        )? {
+            return self.fail_claim(
+                plan,
+                reason,
+                serde_json::json!({"stage":"replacement_reservation"}),
+            );
+        }
         let mut connection = self.store.lock()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let now = Utc::now().to_rfc3339();
@@ -2863,6 +2907,16 @@ impl Scheduler {
                             continue;
                         }
                         Ok(false) => continue,
+                        Err(error) if error.is::<successor::RemoteRequired>() => {
+                            record_workspace_reservation_recovery(
+                                &self.store,
+                                &attempt,
+                                &workspace,
+                                &error.to_string(),
+                                serde_json::json!({"stage":"replacement_remote"}),
+                            )?;
+                            continue;
+                        }
                         Err(error) => {
                             let error = local_workspace_recovery_error(error)?;
                             Some(format!("{error:#}"))
@@ -2940,7 +2994,7 @@ impl Scheduler {
             let connection = self.store.lock()?;
             crate::workflow::require_supported_attempt_execution(&connection, attempt_id)?;
         }
-        let _preparation = self.store.try_root_preparation_guard()?;
+        let preparation_guard = self.store.try_root_preparation_guard()?;
         let request = serde_json::json!({
             "operation":"retry_workspace_reservation","task_id":task_id,
             "attempt_id":attempt_id,"workspace_id":workspace_id,
@@ -2970,7 +3024,7 @@ impl Scheduler {
             params![workspace_id, attempt_id],
             |row| row.get(0),
         )?;
-        let _access = self
+        let repository_guard = self
             .store
             .cleanup
             .prepare(&identity)?
@@ -3273,7 +3327,19 @@ impl Scheduler {
                 "workspace_path":tuple.workspace_path.to_string_lossy(),
                 "worktree_deleted":false,"fresh_provider_call":false})
         };
-        match publish_workspace_recovery(&self.store, operation_id, &request_hash, &tuple, detail) {
+        let mut mode = successor::Mode::Retry {
+            operation: operation_id,
+            tuple: &tuple,
+            guards: Some((preparation_guard, repository_guard)),
+        };
+        match publish_workspace_recovery(
+            &self.store,
+            operation_id,
+            &request_hash,
+            &tuple,
+            detail,
+            &mut mode,
+        ) {
             Ok(result) => Ok(result),
             Err(error) => retain_workspace_recovery(
                 &self.store,
@@ -3446,7 +3512,7 @@ struct WorkspaceRecoveryTuple {
 }
 
 fn workspace_recovery_tuple_in(
-    transaction: &rusqlite::Transaction<'_>,
+    transaction: &Connection,
     task_id: &str,
     attempt_id: &str,
     workspace_id: &str,
@@ -3557,17 +3623,20 @@ fn reserve_workspace_recovery_operation(
     Ok(Some(tuple))
 }
 
-fn publish_workspace_recovery(
-    store: &Store,
+fn publish_workspace_recovery<'a>(
+    store: &'a Store,
     operation_id: &str,
     request_hash: &str,
     tuple: &WorkspaceRecoveryTuple,
     detail: serde_json::Value,
+    mode: &mut successor::Mode<'a>,
 ) -> Result<OperationResult> {
-    let prepared = prepare_workspace_promotion(store, &tuple.workspace_id, &tuple.attempt_id)?;
+    let prepared =
+        prepare_workspace_promotion(store, &tuple.workspace_id, &tuple.attempt_id, mode)?;
     let now = Utc::now().to_rfc3339();
     let mut connection = store.admission_connection()?;
-    let transaction = connection.transaction()?;
+    let transaction =
+        connection.transaction_with_behavior(successor::publication(prepared.replay.as_ref()))?;
     if workspace_recovery_tuple_in(
         &transaction,
         &tuple.task_id,
@@ -3577,6 +3646,7 @@ fn publish_workspace_recovery(
     )?
     .as_ref()
         != Some(tuple)
+        || !latest_recovery(&transaction, &tuple.workspace_id, operation_id)?
     {
         bail!("workspace recovery tuple is stale or terminal")
     }
@@ -3643,6 +3713,18 @@ fn finalize_workspace_recovery_operation_in(
     Ok(())
 }
 
+// A GitHub read releases preparation ownership. A newer recovery can then
+// supersede the reader even if the workspace tuple has not changed.
+fn latest_recovery(db: &Connection, workspace: &str, operation: &str) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT operation_id=?1 FROM audit_events
+         WHERE entity_kind='workspace' AND entity_id=?2 AND event_code='workspace.recovery.reserved'
+         ORDER BY rowid DESC LIMIT 1",
+        params![operation, workspace],
+        |r| r.get(0),
+    )?)
+}
+
 fn retain_workspace_recovery(
     store: &Store,
     operation_id: &str,
@@ -3662,7 +3744,9 @@ fn retain_workspace_recovery(
     )?;
     // Filesystem work can outlive cancellation or another recovery. Only the
     // original recovery tuple may be held again; a late failure owns its receipt.
-    let result = if current.as_ref() == Some(tuple) {
+    let result = if current.as_ref() == Some(tuple)
+        && latest_recovery(&transaction, &tuple.workspace_id, operation_id)?
+    {
         record_workspace_reservation_recovery_in(
             &transaction,
             &tuple.attempt_id,
@@ -4101,6 +4185,7 @@ fn single_agent_promotion_identity(
 }
 
 struct PreparedWorkspacePromotion {
+    replay: Option<successor::Verified>,
     setup_binding: Option<String>,
     policy_json: String,
     main: bool,
@@ -4122,10 +4207,11 @@ fn lost_owned_workspace(db: &Connection, attempt: &str) -> Result<bool> {
     )?)
 }
 
-fn prepare_workspace_promotion(
-    store: &Store,
+fn prepare_workspace_promotion<'a>(
+    store: &'a Store,
     workspace_id: &str,
     attempt_id: &str,
+    mode: &mut successor::Mode<'a>,
 ) -> Result<PreparedWorkspacePromotion> {
     let (policy_json, single_agent_identity) = {
         let reader = store.independent_reader()?;
@@ -4183,6 +4269,7 @@ fn prepare_workspace_promotion(
             attempt_id,
             crate::ledger::lesson_deadline(),
         ),
+        replay: successor::prepare(store, attempt_id, mode)?,
     })
 }
 
@@ -4191,9 +4278,15 @@ pub(crate) fn promote_workspace_reservation(
     workspace_id: &str,
     attempt_id: &str,
 ) -> Result<bool> {
-    let prepared = prepare_workspace_promotion(store, workspace_id, attempt_id)?;
+    let prepared = prepare_workspace_promotion(
+        store,
+        workspace_id,
+        attempt_id,
+        &mut successor::Mode::Inspect,
+    )?;
     let mut connection = store.admission_connection()?;
-    let transaction = connection.transaction()?;
+    let transaction =
+        connection.transaction_with_behavior(successor::publication(prepared.replay.as_ref()))?;
     let promoted = promote_workspace_reservation_in(
         &transaction,
         workspace_id,
@@ -4218,7 +4311,9 @@ fn promote_workspace_reservation_in(
     {
         bail!("Workspace setup changed during recovery.");
     }
-    crate::workspace::branch::verify(transaction, attempt_id)?;
+    if prepared.replay.is_none() {
+        crate::workspace::branch::verify(transaction, attempt_id)?;
+    }
     let (task_id, lifecycle, policy_json, workspace_state, attempt_status): (
         String,
         String,
@@ -4261,14 +4356,16 @@ fn promote_workspace_reservation_in(
             &serde_json::from_str(&policy_json)?,
         )?;
     }
-    let held = serde_json::from_str::<serde_json::Value>(&policy_json)
-        .ok()
-        .and_then(|value| value.get("validation").and_then(serde_json::Value::as_bool))
-        == Some(true)
+    let held = prepared.replay.is_some()
+        || serde_json::from_str::<serde_json::Value>(&policy_json)
+            .ok()
+            .and_then(|value| value.get("validation").and_then(serde_json::Value::as_bool))
+            == Some(true)
         || lifecycle == "validation"
         || !crate::workflow::workspace_automatic_dispatch_allowed(transaction, attempt_id)?
         || !task_access::dispatch_allowed_in(transaction, attempt_id)?
         || start::workspace_held(transaction, attempt_id, workspace_id)?;
+    successor::publish(transaction, attempt_id, workspace_id, prepared.replay)?;
     let workspace_elapsed = workspace_started.elapsed();
     let workspace_changed = transaction.execute(
         "UPDATE workspaces SET state='ready',updated_at=?1 WHERE id=?2 AND attempt_id=?3

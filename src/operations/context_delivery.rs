@@ -606,6 +606,8 @@ impl Application {
         let task:String=connection.query_row("SELECT json_object('id',id,'project_id',project_id,'title',title,'description',description,'acceptance_criteria',json(acceptance_criteria_json),'priority',priority,'lifecycle',lifecycle,'attention',attention,'version',version) FROM tasks WHERE id=?1",params![context.task_id],|row|row.get(0))?;
         let attempt:String=connection.query_row("SELECT json_object('id',id,'phase',phase,'status',status,'base_revision',base_revision,'plan_hash',plan_hash,'candidate_hash',candidate_hash,'accepted_snapshot_id',accepted_snapshot_id,'parent_attempt_id',parent_attempt_id,'scope_hash',scope_hash,'configuration_hash',configuration_hash,'workflow_version',workflow_version,'workflow_hash',workflow_hash) FROM attempts WHERE id=?1",params![context.attempt_id],|row|row.get(0))?;
         let mut attempt: serde_json::Value = serde_json::from_str(&attempt)?;
+        let inherited = ordinary_task
+            && crate::delivery::target::gate::inherited::linked(&connection, &context.attempt_id)?;
         if ordinary_task
             && attempt["candidate_hash"].is_string()
             && matches!(
@@ -1543,6 +1545,17 @@ impl Application {
                 params![context.session_id,context.role_generation_id], |row| row.get::<_,bool>(0),
             )?;
         drop(connection);
+        if inherited {
+            let reader = self.store.independent_reader()?;
+            let db = reader.lock()?;
+            let read = db.unchecked_transaction()?;
+            attempt["inherited_changes"] = crate::delivery::target::gate::inherited::context(
+                &read,
+                &context.attempt_id,
+                independent_review,
+            )?
+            .context("Review the replacement task before continuing.")?;
+        }
         let plan = if let Some((id, hash)) = plan_record {
             let path = self
                 .paths
@@ -1585,6 +1598,16 @@ impl Application {
                 }
                 if ordinary_task {
                     commands["schemas"] = manager_command_schemas();
+                }
+                if inherited {
+                    for key in ["configure_lanes", "request_integration"] {
+                        if let Some(entries) = commands.as_object_mut() {
+                            entries.remove(key);
+                        }
+                        if let Some(schemas) = commands["schemas"].as_object_mut() {
+                            schemas.remove(key);
+                        }
+                    }
                 }
                 commands
             }

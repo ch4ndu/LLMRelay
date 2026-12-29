@@ -64,7 +64,9 @@ final class DeliveryDraft: ObservableObject {
         preview = latest
         if latest["state"] == "rework" { feedback = "" }
         if latest["state"] == "merged" {
-            invalidate("Merge confirmed. Check History for the recorded result.")
+            invalidate("PR merge confirmed. Check History for the recorded result.")
+        } else if latest["state"] == "pushed" {
+            invalidate("Branch pushed. " + DeliveryAction.afterPush)
         } else if latest["state"] == "rework" {
             let reason = latest["reason"].present ? latest["reason"].text : "Check the task for repair status."
             invalidate(reason + " The PR stays unchanged until you approve an update.")
@@ -81,7 +83,7 @@ final class DeliveryDraft: ObservableObject {
         invalidate("")
         let id = requestID, binding = model.binding
         let propose = !currentText && preview["pr_number"].isNull &&
-            preview["actions"].items.contains { $0.oneOf("create", "open") }
+            (preview["state"] == "pushed" || preview["actions"].items.contains { $0.oneOf("create", "open") })
         let query: J = ["target": target.deliveryRequest, "title": propose ? title.map(J.string) ?? .null : .null,
                         "body": propose ? body.map(J.string) ?? .null : .null,
                         "method": method.map(J.string) ?? .null, "live": true]
@@ -133,6 +135,16 @@ struct DeliveryReview {
     let action: DeliveryAction
     let id = UUID()
 
+    var title: String? { action.title(for: preview.deliveryCreationMode) }
+
+    var effect: String {
+        let operation = action == .create && preview.deliveryCreationMode == .pushOnly
+            ? "Push only the listed commits to the task branch. " + DeliveryAction.afterPush + " Merge needs separate approval."
+            : action.effect
+        guard action.publishesInput || action == .merge else { return operation }
+        return operation + " The Mac cannot lock both GitHub branches together. Either branch can change during publication. The Mac checks the result before confirming integration."
+    }
+
     var command: J {
         var value: J = ["kind": "pull_request", "operation_id": .string(id.uuidString.lowercased()),
          "target": preview["target"], "action": .string(action.rawValue), "preview": preview["preview"],
@@ -171,20 +183,28 @@ struct DeliveryReview {
     }
 
     var detail: String {
-        var lines = [comparison.target.title, action.effect, preview.destinationDescription,
+        var lines = [comparison.target.title, effect, preview.destinationDescription,
+                     "Task · " + preview["target"]["task_id"].text,
                      "Snapshot · " + preview["target"]["snapshot_id"].text,
-                     "Title · " + preview["title"].text, preview["body"].text]
+                     (preview.deliveryCreationMode == .pushOnly ? "Draft PR title · " : "PR title · ") + preview["title"].text,
+                     preview["body"].text]
         lines += preview.inputHistoryLines
         if command["allow_input"].flag {
-            lines.append(action == .update
-                ? "You authorize keeping the listed input in this PR. Only the new commits below will be pushed."
-                : "You authorize including this input commit and each listed version, including content later changed or removed.")
+            if preview.deliveryCreationMode == .pushOnly {
+                lines.append("You authorize pushing the listed input commit and versions to the task branch, including content later removed.")
+            } else if action == .update {
+                lines.append("You authorize keeping the listed input in this PR. Only the new commits below will be pushed.")
+            } else {
+                lines.append("You authorize including this input commit and each listed version, including content later changed or removed.")
+            }
         }
         if action == .cancel { lines.append("Stopping operation · " + preview["operation_id"].text) }
         if action == .merge || action == .rework {
             lines.append(comparison.target.single ? "Single agent · Human acceptance" : "TRIP · Reviewed revision")
             lines.append("Attempt · " + preview["target"]["attempt_id"].text)
             lines.append("Candidate · " + preview["target"]["candidate_hash"].text)
+        }
+        if action.publishesInput || action == .merge || action == .rework {
             lines.append("Changes against the target")
             lines += preview["files"].items.map { $0.fileSummary }
         }
@@ -282,6 +302,12 @@ struct ReviewDelivery: View {
                     DeliveryStopControls(model: model, stop: stop)
                 }
                 Text(verbatim: model.project["display_name"].text + " · " + comparison.target.title).font(.headline)
+                let notice = model.state.targetNotice(for: model.task)
+                if comparison.target.canInspectDelivery(model), notice["state"].oneOf("changed", "held", "unavailable"),
+                   let advisory = notice.targetAdvisory {
+                    Text(verbatim: advisory + ". Open Review target changes on the task before delivery.")
+                        .foregroundColor(studio.colors.warning)
+                }
                 Text(comparison.target.single ? "Single agent · Human acceptance and recorded checks" : "TRIP · Acceptance alone does not authorize publication.")
                 Text("Review uses your GitHub CLI sign-in. Pushing shares every listed commit, including earlier versions and deleted files. Public repositories are visible to everyone. CI may run. Merge needs separate approval.")
                 Text("Large transfers can take several minutes. An interruption after you send a request can leave the outcome unconfirmed. Checking the outcome won’t resend the request.")
@@ -350,8 +376,8 @@ struct ReviewDelivery: View {
                     if case .array = preview["files"] {
                         Text("Changes against target · \(preview["files"].items.count)").font(.headline)
                         inventory(preview["files"].items)
-                        let history = inputAction == .update ? "New commits to push" :
-                            (inputAction == .open ? "Already pushed commits" : "Outgoing commits")
+                        let history = preview["actions"].items.contains("update") ? "New commits to push" :
+                            (preview["actions"].items.contains("open") ? "Already pushed commits" : "Outgoing commits")
                         Text(verbatim: history + " · " + String(preview["commits"].items.count)).font(.headline)
                         ForEach(preview["commits"].items, id: \.commitID) { commit in
                             if commit["commit"] == preview["selected_input"]["commit"] {
@@ -371,7 +397,9 @@ struct ReviewDelivery: View {
                             let verified = draft.current(model) && comparison.verified && preview.inputHistoryShown(for: inputAction) &&
                                 preview.matchesSelectedInput(plan) && preview["target_branch"].sameBranch(plan["branch"]) &&
                                 preview["branch"] == plan["task_branch"] && preview["head"] == plan["task_head"]
-                            let consent = inputAction == .update
+                            let consent = preview.deliveryCreationMode == .pushOnly
+                                ? "I authorize pushing the listed input commit and versions to the task branch, including content later removed."
+                                : inputAction == .update
                                 ? "I authorize keeping the listed input commit and versions in this PR, including content later removed."
                                 : "I authorize including the listed input commit and versions in this PR, including content later removed."
                             Toggle(consent, isOn: $draft.allowInput)
@@ -459,7 +487,7 @@ struct ReviewDelivery: View {
                 if let action = DeliveryAction(rawValue: name) {
                     let review = DeliveryReview(comparison: comparison, draft: draft, preview: preview, action: action)
                     let available = review.matches(review.command, model: model)
-                    Text(verbatim: action.effect).font(.callout)
+                    Text(verbatim: review.effect).font(.callout)
                     let feedbackIssue = action == .rework ? draft.feedbackIssue : nil
                     if action == .rework {
                         Text("Feedback for this revision").font(.headline)
@@ -471,14 +499,16 @@ struct ReviewDelivery: View {
                         }
                     }
                     if action.publishesInput && !preview["selected_input"].isNull && !draft.allowInput {
-                        Text("Review the selected input above and authorize its inclusion in this PR.")
+                        Text("Review the selected input above and authorize sharing it for this step.")
                     } else if !available && !locked && !comparison.loading && feedbackIssue == nil {
                         Text("Check the saved comparison, task branch and latest request status. Refresh the workspace and pull request before approving.")
                             .foregroundColor(studio.colors.warning)
                     }
-                    Button(action.title + "…") { model.reviewDelivery(review) }
-                        .desktopAction(action == .cancel || action == .merge ? .destructive : .primary)
-                        .disabled(locked || !available)
+                    if let title = review.title {
+                        Button(action == .create || action == .open ? title : title + "…") { model.reviewDelivery(review) }
+                            .desktopAction(action == .cancel || action == .merge ? .destructive : .primary)
+                            .disabled(locked || !available)
+                    }
                 }
             }
         }

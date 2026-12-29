@@ -1208,7 +1208,7 @@ private struct ProjectWorktrees: View {
     private func resolve(_ task: J, _ record: J, cancel: Bool) {
         let kind: J = cancel ? "cancel_workspace_reservation" : "retry_workspace_reservation"
         let effect = cancel ? "Verify ownership and cancel this attempt and task. Files remain on disk." :
-            "Check the reserved path and base. The service can recreate a missing worktree."
+            context.state.workspaceRetryEffect(for: task, ordinary: "Check the reserved path and base. The service can recreate a missing worktree.")
         context.send(["kind": kind, "task_id": task["id"], "attempt_id": record["attempt_id"],
                       "workspace_id": record["detail"]["workspace_id"], "expected_version": task["version"]],
                      cancel ? "Cancel task and workspace setup" : "Check and retry workspace setup",

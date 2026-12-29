@@ -327,6 +327,11 @@ struct HistoryView: View {
 
     private func outcomeLabel(_ task: J) -> String {
         if let end = model.state.taskEnd(for: task), end.hasIntent { return end.phase.label }
+        let target = task.acceptedDeliveryTarget
+        if target.deliveryTargetValid {
+            let record = model.readOnly ? J.null : model.state.delivery(for: target)
+            return task.acceptedResultLabel(record, notice: model.state.targetNotice(for: task))
+        }
         return task["active_attempt"]["progression"].acceptanceLabel ?? historyLabel(task["lifecycle"].text)
     }
 
@@ -335,6 +340,7 @@ struct HistoryView: View {
         return VStack(alignment: .leading, spacing: studio.gap) {
             historyText(task["title"].text).font(studio.title).accessibilityAddTraits(.isHeader)
             HistoryNote(projectName(task) + "  ·  " + outcomeLabel(task) + (task["archived"].flag ? "  ·  Archived" : ""))
+            TargetReviewEntry(model: model, task: task)
             DeliveryStatus(model: model, task: task)
             TaskPlaces(state: model.state, task: task)
             if task.isolatedTask && !model.state.agentCheckTaskIDs.contains(task.id) {
@@ -357,7 +363,7 @@ struct HistoryView: View {
                         .accessibilityLabel("Reports for " + task["title"].text)
                     Button("Recorded output") { open(task, .output, origin: origin) }
                         .accessibilityLabel("Recorded output for " + task["title"].text)
-                    CurrentTaskLink(model: model, taskID: task.id, projectID: task["project_id"].text)
+                    CurrentTaskLink(model: model, taskID: task.id, projectID: task["project_id"].text, showTarget: false)
                 }.desktopAction(.navigation)
             }
             if !task["active_attempt"]["progression"].isNull {
@@ -366,7 +372,7 @@ struct HistoryView: View {
             StudioDisclosure("Task details") { historyFields(task, ["id", "project_id"]) }
             if tab != .tasks {
                 HStack {
-                    CurrentTaskLink(model: model, taskID: task.id, projectID: task["project_id"].text)
+                    CurrentTaskLink(model: model, taskID: task.id, projectID: task["project_id"].text, showTarget: false)
                     Button("Decisions and checks") {
                         guard model.binding == origin, model.task == task else {
                             model.showError(DesktopError.stale.localizedDescription)
@@ -394,9 +400,7 @@ struct HistoryView: View {
         return LazyVStack(alignment: .leading, spacing: studio.rowGap) {
             if rows.isEmpty { HistoryNote("No tasks in this view.") }
             ForEach(rows, id: \.id) { row in
-                let record = model.state.delivery(for: row.acceptedDeliveryTarget)
-                let delivery = model.readOnly || record.isNull ? "" : " · " + record.deliveryLabel
-                let status = outcomeLabel(row) + delivery + (row["archived"].flag ? " · Archived" : "")
+                let status = outcomeLabel(row) + (row["archived"].flag ? " · Archived" : "")
                 LibraryRow(title: row["title"].text, subtitle: projectName(row) + " · " + status,
                            selected: row.id == selected?.id) {
                     guard origin == model.binding, section == tab else { return }
@@ -501,12 +505,14 @@ private struct CurrentTaskLink: View {
     @ObservedObject var model: DesktopModel
     let taskID: String
     let projectID: String
+    var showTarget = true
 
     var body: some View {
         let origin = model.binding
         if let task = model.state["tasks"].items.first(where: {
             model.historyIncludes($0) && $0.id == taskID && (projectID.isEmpty || $0["project_id"].text == projectID)
         }) {
+            if showTarget { TargetReviewEntry(model: model, task: task) }
             Button("Open task") {
                 guard model.binding == origin, model.historyIncludes(task),
                       model.state.row("tasks", taskID) == task else { return }

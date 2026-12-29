@@ -308,11 +308,28 @@ history even if a later change removed it. Before publication I have to
 approve its inclusion. Verify those exact inputs on the current remote
 target. A local commit alone is insufficient.
 
-I can keep the result local or choose **Push and create PR** after I
-review the repository, target branch, all outgoing commits, files and PR
-text. I approve each later update separately. A success message must say
-whether the push succeeded, a PR opened or the change merged. I can review
-the PR, request changes or approve a merge. If the head or effective change
+If another task moves my target branch, let the current round finish and
+save its verdict. At the next decision point I can compare the saved work
+with the new target, review the combined files and choose whether to run
+checks in a private copy. If I need a repair, show the reviews still available
+and the smallest increase needed. Let me keep the task on hold. If the
+target is unchanged, I can lift that hold on the same saved work. Reviews,
+charges and other pauses stay in place. I decide separately how to continue.
+
+I can preserve an accepted result and review a linked TRIP replacement.
+Show which work came from the earlier task, which files conflicted and what
+still needs review. Starting a replacement, approving the comparison,
+accepting a result, opening a PR and merging it each need their own decision.
+For a verified change of target, confirm the branch push and PR creation
+separately. If either commit changes, show me the changes and ask for a
+fresh decision.
+
+I can keep the result local. For an unchanged target, I can choose
+**Push and create PR** after reviewing the repository, target branch,
+outgoing commits, files and PR text. I approve later updates separately.
+Tell me which steps succeeded. Did my branch reach GitHub, did a PR open
+or did the change merge? I can review the PR, request changes or approve
+a merge. If the head or effective change
 moves, I must see the new review before I decide again. If an operation
 stops, the app must show what it confirmed and which steps remain
 uncertain. I can find past decisions and saved reports after cleanup.

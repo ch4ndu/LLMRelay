@@ -798,6 +798,31 @@ fn workspace_switch_surviving_child_blocks_close_despite_parent_exit() -> Result
     assert!(shutdown::check_children(&store, &[], &boot).is_err());
     shutdown::check_children(&store, &[(101, 201, "new process".into())], &later)?;
     shutdown::check_children(&store, &[(200, 100, "reused group".into())], &later)?;
+    store.lock()?.execute_batch(
+        "SAVEPOINT interrupted;
+         INSERT INTO role_generations(id,attempt_id,role,provider,generation,config_revision,status,
+            authority_generation,created_at,updated_at)
+            VALUES('reviewer','a','code_reviewer','fixture',1,1,'exited','gen','t','t');
+         INSERT INTO sessions(id,role_generation_id,provider,status,launch_config_json,executable_version,
+            transcript_epoch,exit_json,launch_state,capture_state,created_at,updated_at)
+            VALUES('review','reviewer','fixture','exited','{}','1','turn',
+              json_object('process_group_quiescent',1),'started','capturing','t','t');
+         INSERT INTO session_processes VALUES('review',1234,'birth',1234,NULL,'t')",
+    )?;
+    assert!(shutdown::check_children(&store, &[], &later).is_err());
+    store.lock()?.execute_batch(
+        "UPDATE sessions SET capture_state='complete',launch_state='finished' WHERE id='review'",
+    )?;
+    shutdown::check_children(&store, &[], &later)?;
+    store.lock()?.execute_batch(
+        "INSERT INTO resume_invocations(id,session_id,resume_ordinal,transcript_epoch,launch_config_json,
+            capability_key,capability_identity_json,state,created_at,updated_at)
+            VALUES('unknown','review',1,'turn','{}','fixture','{}','delivery_unknown','t','t')",
+    )?;
+    assert!(shutdown::check_children(&store, &[], &later).is_err());
+    store
+        .lock()?
+        .execute_batch("ROLLBACK TO interrupted; RELEASE interrupted")?;
     store.lock()?.execute(
         "INSERT INTO cmux_task_workspaces(id,service_boot_id,task_id,generation,state,created_at,updated_at)
          VALUES('external','old','t',1,'unknown','now','now')", [],
@@ -1211,6 +1236,69 @@ fn workspace_switch_fresh_delete_needs_distinct_consent_and_keeps_foreign_conten
             &evidence,
         ))
     };
+    let original = uuid::Uuid::new_v4();
+    let mut review = journal.clone();
+    review["taskID"] = json!("task");
+    review["operationID"] = json!(original);
+    review["title"] = json!("Compare");
+    review["detail"] = json!("Compare task changes");
+    review["savedAt"] = json!(1);
+    review["ticketReview"] = json!(base64::engine::general_purpose::STANDARD.encode([1; 32]));
+    review["request"] = json!({"path":"/api/delivery/command","body":{
+        "kind":"target_review","operation_id":original,"authorization":"a".repeat(64),
+        "target":{"task_id":"task","project_id":"p","task_version":2,"attempt_id":"attempt"},
+        "proposal_id":null,"decision":{"action":"compare","live":false}
+    }});
+    let mut stop = review.clone();
+    let stop_id = uuid::Uuid::new_v4();
+    stop["operationID"] = json!(stop_id);
+    stop["request"]["body"]["operation_id"] = json!(stop_id);
+    stop["request"]["body"]["decision"] = json!({"action":"stop","stops_operation_id":original});
+    for saved in [&mut review, &mut stop] {
+        assert!(!owns_pending(saved, 5)?);
+        assert!(owns_pending(saved, 6)?);
+    }
+    stop["request"]["body"]["decision"]["stops_operation_id"] = json!(stop_id);
+    assert!(!owns_pending(&mut stop, 6)?);
+    for (field, invalid) in [
+        ("/projectID", json!("other")),
+        ("/taskID", json!("other")),
+        ("/operationID", json!(stop_id)),
+        ("/ticketReview", json!("AQ==")),
+        ("/detail", json!("")),
+        ("/identity/instanceKey", json!("other")),
+        ("/request/path", json!("/api/command")),
+        ("/request/body/target/task_version", json!(0)),
+        ("/request/body/target/attempt_id", json!(null)),
+        (
+            "/request/body/decision",
+            json!({"action":"compare","live":false,"extra":true}),
+        ),
+    ] {
+        let mut invalid_review = review.clone();
+        *invalid_review.pointer_mut(field).unwrap() = invalid;
+        assert!(!owns_pending(&mut invalid_review, 6)?, "{field}");
+    }
+    let mut mixed = review.clone();
+    mixed["draftVersion"] = json!(1);
+    assert!(!owns_pending(&mut mixed, 6)?);
+    let mut wrapped = review.clone();
+    wrapped["request"] = json!({"path":"/api/operation","body":{
+        "kind":"workflow","command":review["request"]["body"]
+    }});
+    assert!(!owns_pending(&mut wrapped, 6)?);
+    let mut query = review.clone();
+    query["request"] = json!({"path":"/api/delivery/target","body":{
+        "kind":"target_review","target":review["request"]["body"]["target"],"lookup_id":original
+    }});
+    assert!(!owns_pending(&mut query, 6)?);
+    review["request"]["body"]["decision"]["live"] = json!(true);
+    assert!(!ownership::desktop_owned(
+        "pending.json",
+        &serde_json::to_vec(&review)?,
+        &paths.root_key(),
+        &proof,
+    ));
     for kind in [
         "replace_reviewer",
         "start_task",

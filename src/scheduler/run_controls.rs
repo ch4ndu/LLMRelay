@@ -161,22 +161,36 @@ pub(crate) fn settle_places(db: &Connection) -> Result<()> {
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let mut verified = Vec::new();
     for (id, task, attempt, generation) in candidates {
-        if let Err(error) =
-            crate::operations::require_schedule_member_effects_quiescent_in(db, &attempt)
-                .and_then(|()| crate::workflow::end::cleanup_evidence(db, &task))
+        // Only the link transaction can establish the original place. A later
+        // scheduler refresh must not repair lost evidence on an applied link.
+        if crate::workspace::cleanup::replacement_protected(db, &task)?
+            && !db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM target_parking_sources b
+                 JOIN target_operations op ON op.operation_id=b.link_id AND op.state='pending'
+                 WHERE b.task_id=?1 AND b.attempt_id=?2 AND b.disposition='held')",
+                params![task, attempt],
+                |row| row.get::<_, bool>(0),
+            )?
+        {
+            continue;
+        }
+        if let Err(error) = crate::operations::require_schedule_member_effects_quiescent_in(
+            db, &attempt,
+        )
+        .and_then(|()| crate::delivery::target::settlement::parking_evidence(db, &task, true))
         {
             if error.is::<rusqlite::Error>() {
                 return Err(error);
             }
             continue;
         }
-        verified.push((id, attempt, generation));
+        verified.push((id, task, attempt, generation));
     }
-    for (id, attempt, generation) in verified {
+    for (id, task, attempt, generation) in verified {
         db.execute(
-            "UPDATE claims SET parked_generation=?2 WHERE id=?1 AND attempt_id=?3
+            "UPDATE claims SET parked_generation=?2 WHERE id=?1 AND attempt_id=?3 AND task_id=?4
             AND parked_generation IS NULL AND state='running'",
-            params![id, generation, attempt],
+            params![id, generation, attempt, task],
         )?;
     }
     Ok(())
@@ -194,12 +208,68 @@ pub(crate) fn wait_reason(db: &Connection, task: &str) -> Result<Option<String>>
     )?)
 }
 
+// A consumed replacement can itself be replaced. Every earlier source in
+// that chain must still own its place, even when the current claim is new.
+pub(crate) fn sources_parked(db: &Connection, task: &str) -> Result<bool> {
+    if !crate::workflow::progression::installed(db)? {
+        return Ok(false);
+    }
+    let mut sources = db.prepare(
+        "SELECT parent.source_task_id,EXISTS(
+           SELECT 1 FROM target_parking_sources b JOIN parked_claims pc
+             ON pc.task_id=b.task_id AND pc.attempt_id=b.attempt_id
+           WHERE b.link_id=parent.link_id),p.request_id IS NULL
+         FROM target_links child JOIN target_links parent
+         ON parent.root_task_id=child.root_task_id AND parent.disposition='consumed'
+         LEFT JOIN target_proposals p ON p.proposal_id=parent.proposal_id
+         WHERE child.successor_task_id=?1 AND child.disposition='consumed'",
+    )?;
+    let mut rows = sources.query([task])?;
+    while let Some(row) = rows.next()? {
+        if !row.get::<_, bool>(1)? {
+            return Ok(false);
+        }
+        if row.get::<_, bool>(2)? {
+            let source: String = row.get(0)?;
+            if crate::delivery::target::settlement::parking_evidence(db, &source, false).is_err() {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
 pub(crate) fn reacquire(tx: &Transaction<'_>, attempt: &str) -> Result<()> {
     crate::delivery::require_local_write(tx, attempt)?;
+    let task: String =
+        tx.query_row("SELECT task_id FROM attempts WHERE id=?1", [attempt], |r| {
+            r.get(0)
+        })?;
+    ensure!(
+        sources_parked(tx, &task)?,
+        "Check the original parked tasks."
+    );
+    if crate::workspace::cleanup::replacement_protected(tx, &task)? {
+        crate::delivery::target::settlement::parking_evidence(tx, &task, false)?;
+        // The readmission trigger additionally requires the exact pending
+        // cancellation. A missing place must never turn into a successful no-op.
+        ensure!(
+            tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM parked_claims pc JOIN target_parking_sources b
+                 ON b.task_id=pc.task_id AND b.attempt_id=pc.attempt_id
+                 JOIN target_operations op ON op.operation_id=b.link_id AND op.state='applied'
+                 WHERE pc.task_id=?1 AND pc.attempt_id=?2 AND b.disposition='held'
+                   AND EXISTS(SELECT 1 FROM sqlite_schema WHERE type='trigger' AND name='target_source_readmission'))",
+                params![task, attempt],
+                |r| r.get::<_, bool>(0),
+            )?,
+            "Check the parked source before cancelling the replacement."
+        );
+    }
     tx.execute(
-        "UPDATE claims SET parked_generation=NULL WHERE attempt_id=?1
+        "UPDATE claims SET parked_generation=NULL WHERE attempt_id=?1 AND task_id=?2
         AND state='running' AND parked_generation IS NOT NULL",
-        [attempt],
+        params![attempt, task],
     )?;
     Ok(())
 }

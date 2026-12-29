@@ -285,7 +285,7 @@ pub(super) fn check_children(
     let uncertain: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM sessions WHERE status NOT IN ('exited','launch_failed')
             OR (status='exited' AND (coalesce(json_extract(exit_json,'$.process_group_quiescent'),0)!=1
-                OR capture_state!='complete' OR capture_error IS NOT NULL
+                OR capture_error IS NOT NULL
                 OR (coalesce(json_extract(exit_json,'$.delivery'),'')!='proven_nondelivery' AND NOT EXISTS(
                     SELECT 1 FROM session_processes p WHERE p.session_id=sessions.id))))
             OR coalesce(json_extract(exit_json,'$.capture_incomplete'),0)!=0
@@ -300,7 +300,6 @@ pub(super) fn check_children(
          OR EXISTS(SELECT 1 FROM trip_setup_permits WHERE state='issued')
          OR EXISTS(SELECT 1 FROM delivery_holds)
          OR EXISTS(SELECT 1 FROM permission_requests WHERE state='pending' OR delivery_state IN ('reserved','unknown'))
-         OR EXISTS(SELECT 1 FROM resume_invocations WHERE state NOT IN ('exited','proven_nondelivery'))
          OR EXISTS(SELECT 1 FROM provider_validation_invocations WHERE state IN ('pending','reserved','running','delivery_unknown','cancel_requested'))
          OR EXISTS(SELECT 1 FROM input_leases WHERE revoked_at IS NULL AND coalesce(julianday(expires_at)>=julianday('now'),1))
          OR EXISTS(SELECT 1 FROM cmux_task_workspaces WHERE state IN ('opening','open','unknown'))
@@ -312,6 +311,7 @@ pub(super) fn check_children(
         !uncertain && !unverified_retirement(&db)?,
         "Unresolved launches, work or external attachments remain."
     );
+    crate::delivery::target::settlement::require_settled(&db, None)?;
     let mut statement = db.prepare(
         "SELECT pid,process_group_id,native_start_marker,NULL FROM session_processes
          UNION ALL SELECT p.pid,p.process_group_id,p.native_start_marker,c.launch_boot_identity
@@ -337,7 +337,7 @@ pub(super) fn check_children(
     }
     let mut parked = db.prepare("SELECT task_id FROM parked_claims")?;
     for task in parked.query_map([], |row| row.get::<_, String>(0))? {
-        crate::workflow::end::cleanup_evidence(&db, &task?)?;
+        crate::delivery::target::settlement::parking_evidence(&db, &task?, false)?;
     }
     check_births(&db, system_boot, true)
 }

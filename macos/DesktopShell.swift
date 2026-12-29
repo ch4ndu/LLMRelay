@@ -246,6 +246,7 @@ private struct StudioWorkspace: View {
     @State private var afterDismissal: (WorkspaceAction, ServiceStatus)?
     @State private var offlinePage: DesktopPage?
     @State private var offlineSettings: FocusSettingsSection?
+    @State private var targetReview: DesktopBinding?
     @State private var noticeHeight: CGFloat = 0
     @AppStorage("workspaceAppearance") private var appearance = "system"
 
@@ -258,6 +259,13 @@ private struct StudioWorkspace: View {
                             refresh: { send(.refresh) }, sidebar: $sidebar)
                 .disabled(model.workspaceSetup != nil && !offline)
             Divider()
+            if !offline && model.canStopTargetReview {
+                Button("Stop target comparison or verification") { model.stopTargetReview() }
+                    .desktopAction(.secondary).padding(.vertical, 6)
+            }
+            if !offline && model.busy && targetReview == nil && model.terminalOwner.isEmpty && model.workspaceSetup == nil {
+                TargetReviewEntry(model: model, task: model.task)
+            }
             notices
             HStack(spacing: 0) {
                 if sidebar && model.workspaceSetup == nil {
@@ -266,7 +274,15 @@ private struct StudioWorkspace: View {
                 }
                 pageContent
             }
+            .onChange(of: model.preparationRoute) { route in
+                if targetReview != route { targetReview = nil }
+            }
+            .onChange(of: offline) { if $0 { targetReview = nil } }
+            .onChange(of: model.workspaceSetup != nil) { if $0 { targetReview = nil } }
+            .onChange(of: model.terminalOwner) { if !$0.isEmpty { targetReview = nil } }
+            .onChange(of: model.task["archived"]) { if $0.flag { targetReview = nil } }
         }
+        .environment(\.openTargetReview, { targetReview = model.preparationRoute })
         .background(InitialDialogFocus().frame(width: 0, height: 0))
         .disabled(workspace.shutdown != nil)
         .onAppear { applyAppearance() }
@@ -471,6 +487,7 @@ private struct StudioWorkspace: View {
     private var pageContent: some View {
         let keepPage = model.hasOpenWork || model.reconnecting
         let overlay = offline && (offlinePage != nil || !keepPage)
+        let reviewing = !offline && targetReview == model.preparationRoute
         return ZStack {
             VStack(spacing: 0) {
                 if let draft = model.workspaceSetup {
@@ -483,8 +500,12 @@ private struct StudioWorkspace: View {
                     if !overlay || keepPage { content.frame(maxWidth: .infinity, maxHeight: .infinity) }
                 }
             }
-            .disabled(!model.canTypeInTicket || offline).opacity(overlay ? 0 : 1).accessibilityHidden(overlay)
-            .allowsHitTesting(!overlay)
+            .disabled(!model.canTypeInTicket || offline || reviewing)
+            .opacity(overlay || reviewing ? 0 : 1).accessibilityHidden(overlay || reviewing)
+            .allowsHitTesting(!overlay && !reviewing)
+            if reviewing {
+                TargetReviewPage(model: model) { targetReview = nil }
+            }
             if overlay {
                 if let offlineSettings {
                     FocusSettings(model: model, workspace: workspace, send: send, section: offlineSettings, offline: true,
@@ -924,6 +945,8 @@ private struct StudioWorkspace: View {
                 Text("This action is saved in the original workspace. Reconnect to check it. Nothing is resent automatically.")
             } else if record.identity != model.identity {
                 Text("This request belongs to a previous service session. Inspect the current workspace before removing the record.")
+            } else if record.request?.isTargetReview == true {
+                Text("Choose Inspect task, then Check request status for this target review. A stop request can still leave a result. This request cannot be resent.")
             } else if record.deliveryInspectionTarget != nil {
                 Text("Inspect the operation in Changes. Check request status before removing this record. It cannot be resent.")
             } else if record.request?.kind == "set_delivery_repository" {
@@ -971,7 +994,7 @@ private struct StudioWorkspace: View {
                     Button("Remove saved request…") {
                         model.reviewRemoval()
                     }.disabled(!checked && (record.request?.setsCapacity == true || record.request?.cleansWorkspace == true ||
-                        record.request?.resumesReviewCommit == true ||
+                        record.request?.resumesReviewCommit == true || record.request?.isTargetReview == true ||
                         record.deliveryInspectionTarget != nil || record.request?.kind == "set_delivery_repository"))
                 }
             }.controlSize(.small)
@@ -1026,7 +1049,10 @@ private struct StudioWorkspace: View {
                             Text(verbatim: roster).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
                         }
                     }
-                    if !review.technicalDetail.isEmpty {
+                    if review.reviewsDelivery && !review.technicalDetail.isEmpty {
+                        Text(verbatim: review.technicalDetail).font(.caption.monospaced()).textSelection(.enabled)
+                        CopyReviewText(title: "Copy technical details", text: review.technicalDetail)
+                    } else if !review.technicalDetail.isEmpty {
                         StudioDisclosure("Technical details") {
                             Text(verbatim: review.technicalDetail).font(studio.secondary).textSelection(.enabled)
                             CopyReviewText(title: "Copy technical details", text: review.technicalDetail)

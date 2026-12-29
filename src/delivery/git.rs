@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-const INVENTORY: u64 = 4 * 1024 * 1024;
+pub(super) const INVENTORY: u64 = 4 * 1024 * 1024;
 const PACK: u64 = 128 * 1024 * 1024;
 
 pub(super) struct Git {
@@ -623,22 +623,19 @@ impl Git {
         Ok(())
     }
 
-    fn writer(&self, root: &Path) -> Result<Command> {
+    pub(super) fn private_merge(&self, root: &Path) -> Result<Command> {
         let mut cmd = self.private_git(root)?;
         cmd.env("GIT_AUTHOR_NAME", &self.name)
             .env("GIT_AUTHOR_EMAIL", &self.email)
             .env("GIT_COMMITTER_NAME", &self.name)
             .env("GIT_COMMITTER_EMAIL", &self.email)
-            .args([
-                "-c",
-                "core.hooksPath=/dev/null",
-                "-c",
-                "core.fsmonitor=false",
-                "-c",
-                "core.splitIndex=false",
-                "-c",
-                "gc.auto=0",
-            ]);
+            .args(["-c", "core.hooksPath=/dev/null", "-c", "gc.auto=0"]);
+        Ok(cmd)
+    }
+
+    fn writer(&self, root: &Path) -> Result<Command> {
+        let mut cmd = self.private_merge(root)?;
+        cmd.args(["-c", "core.fsmonitor=false", "-c", "core.splitIndex=false"]);
         Ok(cmd)
     }
 
@@ -718,6 +715,60 @@ impl Git {
                     == format!("{0}\0{1}\0{0}\0{1}", self.name, self.email),
             "The commit's identity, parent or tree changed."
         );
+        Ok(())
+    }
+
+    // Unlike import (promotion), the destination here is only the private store.
+    pub(super) fn copy_objects(
+        &self,
+        root: &Path,
+        objects: &Path,
+        ids: &BTreeSet<String>,
+    ) -> Result<()> {
+        let list = ids
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        let read = |args: &[&str], limit| {
+            output(
+                self.private_git(root)?
+                    .env("GIT_ALTERNATE_OBJECT_DIRECTORIES", objects)
+                    .args(args),
+                root,
+                list.as_bytes(),
+                limit,
+            )
+        };
+        let sizes = read(&["cat-file", "--batch-check=%(objectsize)"], INVENTORY)?;
+        let mut total = 0u64;
+        for size in std::str::from_utf8(&sizes)?.lines() {
+            total = total
+                .checked_add(size.parse()?)
+                .context("Invalid Git object size.")?;
+        }
+        ensure!(
+            total < PACK && crate::database::available_capacity(root)? > total * 4 + PACK,
+            "The comparison needs more private storage or a smaller review history."
+        );
+        let pack = read(
+            &[
+                "pack-objects",
+                "--stdout",
+                "--no-reuse-delta",
+                "--no-reuse-object",
+                "--window=0",
+                "--threads=1",
+            ],
+            PACK,
+        )?;
+        output(
+            self.private_git(root)?.args(["unpack-objects", "-q"]),
+            root,
+            &pack,
+            PACK,
+        )?;
         Ok(())
     }
 

@@ -606,6 +606,8 @@ fn latest_run_and_identical_refreeze_block_preview_and_confirmation() -> Result<
     for change in [
         "INSERT INTO workspace_cleanup VALUES('task','cleanup_held','pending',1,NULL,'intent')",
         "UPDATE task_branch_owners SET head=lower(hex(zeroblob(20)))",
+        "INSERT INTO target_operations(operation_id,task_id,attempt_id,task_version,action,request_hash,state,created_at)
+         VALUES('comparison','task','attempt',1,'compare',hex(zeroblob(32)),'pending','2026-01-03')",
         "UPDATE claims SET state='complete'",
         "UPDATE role_results SET consumed_at=NULL",
         "INSERT INTO check_runs(id,attempt_id,candidate_hash,executable,arguments_json,cwd,status,created_at,check_id,selected_check_revision)

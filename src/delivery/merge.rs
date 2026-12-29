@@ -215,23 +215,51 @@ pub(super) fn prove(
     local: &preview::Local,
     remote: &Remote,
     approved: Option<(&str, &str)>,
+    combined: Option<&publication::combined::Proof>,
 ) -> Result<Integration> {
     let rounds: Vec<_> = local
         .rounds
         .iter()
         .map(|r| (r.parent.as_str(), r.commit.as_str()))
         .collect();
-    let proof = prove_history(c, local.source(), &rounds, remote, approved)?;
+    let proof = prove_result(
+        c,
+        local.source(),
+        &rounds,
+        remote,
+        approved,
+        combined
+            .map(|proof| {
+                proof
+                    .point
+                    .combined_tree
+                    .as_deref()
+                    .context("Missing approved tree.")
+            })
+            .transpose()?,
+    )?;
     local.check_input(c, &proof.parent)?;
     Ok(proof)
 }
 
+#[cfg(test)]
 pub(super) fn prove_history(
     c: &Transport,
     source: &str,
     rounds: &[(&str, &str)],
     remote: &Remote,
     approved: Option<(&str, &str)>,
+) -> Result<Integration> {
+    prove_result(c, source, rounds, remote, approved, None)
+}
+
+pub(super) fn prove_result(
+    c: &Transport,
+    source: &str,
+    rounds: &[(&str, &str)],
+    remote: &Remote,
+    approved: Option<(&str, &str)>,
+    combined_tree: Option<&str>,
 ) -> Result<Integration> {
     let base = rounds.first().context("Missing reviewed base.")?.0;
     let head = rounds.last().context("Missing reviewed revision.")?.1;
@@ -249,10 +277,24 @@ pub(super) fn prove_history(
         &["merge-base", "--is-ancestor", result, &remote.target],
     )?;
     let direct = parents(c, result)?;
-    let expected = delta(c, base, head)?;
+    let expected = if let Some(tree) = combined_tree {
+        ensure!(
+            direct.len() == 1
+                && approved == Some((direct[0].as_str(), "squash"))
+                && oid(tree)
+                && c.git.run(&c.root, &["log", "-1", "--format=%T", result])?
+                    == format!("{tree}\n").as_bytes(),
+            "The squash parent or combined tree differs from approval."
+        );
+        delta(c, &direct[0], result)?
+    } else {
+        delta(c, base, head)?
+    };
     ensure!(!expected.is_empty(), "No effective task changes.");
     let mut parent = direct[0].clone();
-    let method = if direct.len() == 2 {
+    let method = if combined_tree.is_some() {
+        "squash"
+    } else if direct.len() == 2 {
         ensure!(direct[1] == head, "Unexpected merge parent.");
         "merge"
     } else if rounds.len() == 1 && approved.is_none() {

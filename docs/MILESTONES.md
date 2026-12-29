@@ -94,12 +94,18 @@ approvals in **While away**. [Permission signals](PERMISSION_SIGNAL_MATRIX.md)
 
 ### Git worktrees and PR follow-up
 
+Use [Review target changes](TASKDECK_LEDGER_DELIVERY.md#when-the-target-branch-moves)
+on the Mac to verify a combined result or prepare a linked TRIP repair.
+Review [extra rounds and the total limit](WORKFLOWS.md#extra-reviews-after-a-target-change)
+before starting replacement work.
+
 Build on [existing delivery](TASKDECK_LEDGER_DELIVERY.md#delivering-a-result).
 Show the worktree, base, branch and saved revision in Queue. Preserve review
 evidence after cleanup. Track one linked PR’s exact head, target, CI, open
 comments and last refresh. Flag changed revisions and stale checks. Recheck
 each issue before offering an editable repair draft. Evaluate capped repairs
-separately. Push, PR creation, updates and merge each require their own approval.
+separately. Preserve the existing approval steps for publication, updates
+and merge.
 
 Local studies · [Git delivery and review](../.local/GIT_DELIVERY_AND_REVIEW.html) · [Interactive PR example](../.local/GIT_DELIVERY_AND_REVIEW.html#loop) · [Recommended order](../.local/GIT_DELIVERY_AND_REVIEW.html#next) · [Worktrees and remote access](../.local/WORKTREES_AND_REMOTE_ACCESS.html)
 

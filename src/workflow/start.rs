@@ -1,6 +1,6 @@
 use super::{result, task_access, task_execution_retirement_problem, task_workspace_mode};
 use crate::domain::{OperationResult, WorkspaceMode};
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 
 pub(super) fn pending(db: &Connection, task: &str) -> Result<bool> {
@@ -9,6 +9,66 @@ pub(super) fn pending(db: &Connection, task: &str) -> Result<bool> {
         [task],
         |row| row.get(0),
     )?)
+}
+
+fn held_draft(db: &Connection, task: &str) -> Result<bool> {
+    if !crate::workspace::cleanup::replacement_protected(db, task)? {
+        return Ok(false);
+    }
+    ensure!(
+        crate::delivery::target::materialize::activation::queued(db, task)?,
+        "Open the current linked task to make changes."
+    );
+    Ok(true)
+}
+
+pub(crate) fn require_editable(db: &Connection, task: &str) -> Result<()> {
+    ensure!(
+        !held_draft(db, task)?,
+        "Cancel the replacement in Target changes before editing the reviewed draft."
+    );
+    Ok(())
+}
+
+// A missing plan would make prepare_queue create a new review without
+// validating the one bound to the link.
+pub(super) fn require_queue(db: &Connection, task: &str) -> Result<()> {
+    if !held_draft(db, task)? {
+        return Ok(());
+    }
+    ensure!(
+        !restore_held(db)? && crate::workspace::reservation::ordinary(db, task)? && db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM target_links l
+             JOIN target_bound_sources p ON p.proposal_id=l.proposal_id
+             JOIN task_starting_branches b ON b.task_id=l.successor_task_id
+               AND b.branch=p.target_branch AND b.selected_tip=p.target_oid
+             JOIN task_workspace_plans q ON q.task_id=b.task_id AND q.branch=b.branch
+               AND q.reviewed_base=b.selected_tip AND q.reserved_base IS NULL AND q.explicit_review=0
+             JOIN task_workflow_selections w ON w.task_id=b.task_id AND w.family='trip'
+               AND w.workspace_mode='isolated_worktree' AND w.allow_parallel=0 AND w.admission_state='draft'
+             WHERE l.successor_task_id=?1 AND l.disposition='held' AND l.consumed_attempt_id IS NULL
+               AND NOT EXISTS(SELECT 1 FROM attempts WHERE task_id=?1))",
+            [task],
+            |r| r.get::<_, bool>(0),
+        )?,
+        "Open Target changes and review the replacement and its workspace again."
+    );
+    Ok(())
+}
+
+pub(super) fn require_retained_source(db: &Connection, task: &str) -> Result<()> {
+    if held_draft(db, task)? {
+        ensure!(
+            db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM target_parking_sources
+                 WHERE successor_task_id=?1 AND disposition='held')",
+                [task],
+                |r| r.get::<_, bool>(0),
+            )?,
+            "The replacement can’t start from this queue state. Review Target changes."
+        );
+    }
+    Ok(())
 }
 
 pub(crate) fn restore_held(db: &Connection) -> Result<bool> {

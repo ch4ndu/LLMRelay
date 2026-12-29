@@ -4295,6 +4295,8 @@ pub struct DesktopSnapshot {
     pub instance_key: String,
     pub incarnation: String,
     pub revision: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_observation: Option<String>,
     pub count: usize,
     pub state: DesktopSnapshotState,
     pub entries: Vec<DesktopAttentionEntry>,

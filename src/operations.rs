@@ -1,3 +1,5 @@
+pub(crate) mod target_admission;
+
 use crate::auth;
 use crate::checks::CheckService;
 use crate::config::InstancePaths;
@@ -373,6 +375,49 @@ impl Application {
         self.store.role_context(&token)
     }
 
+    #[doc(hidden)]
+    pub fn synthetic_local_target_review_for_tests(
+        &self,
+        body: serde_json::Value,
+    ) -> Result<serde_json::Value> {
+        use crate::delivery::request;
+        use crate::delivery::target::wire::{self, Decision};
+        use serde_json::{json, Value};
+
+        if !self.synthetic_dispatch_for_tests {
+            bail!("Synthetic target review is unavailable on a production application.")
+        }
+        if body.get("decision").is_none() {
+            if wire::query(wire::QUERY, &body)?.lookup_id.is_some() {
+                bail!("Synthetic target review cannot recover operations.")
+            }
+            return request(self, wire::QUERY, body);
+        }
+        let command = wire::command(wire::COMMAND, &body)?;
+        match command.decision {
+            Decision::Compare { live: false } => {}
+            Decision::Hold {}
+            | Decision::ReleaseHold {}
+            | Decision::Link { .. }
+            | Decision::Grant { .. }
+            | Decision::SetLimit { .. }
+            | Decision::CancelLink { .. } => {
+                // Follow-up decisions can refresh a remote comparison. Bind this
+                // restriction to the same proposal the service will authorize.
+                let query =
+                    json!({"kind":"target_review","target":command.target,"lookup_id":null});
+                let view = request(self, wire::QUERY, query)?;
+                if view["report"]["proposal_id"].as_str() != command.proposal_id.as_deref()
+                    || view.pointer("/report/checkpoint/target/remote") != Some(&Value::Null)
+                {
+                    bail!("Select a local comparison for synthetic target review.")
+                }
+            }
+            _ => bail!("Unsupported synthetic target decision."),
+        }
+        request(self, wire::COMMAND, body)
+    }
+
     pub(crate) fn interrupt_completed_role(&self, session_id: &str) -> Result<()> {
         if self.synthetic_dispatch_for_tests {
             self.store.mark_interrupt_requested(session_id)
@@ -675,11 +720,22 @@ impl Application {
         instance_key: String,
         boot: &str,
     ) -> Result<crate::domain::DesktopSnapshot> {
+        use crate::delivery::target::notice;
         use crate::domain::{DesktopSnapshot, DesktopSnapshotState};
         let projected = crate::workflow::desktop_attention(store, &instance_key);
-        let (revision, mut entries, state) = match projected {
-            Ok((revision, entries)) => (revision, entries, DesktopSnapshotState::Complete),
-            Err(_) => ("0".into(), Vec::new(), DesktopSnapshotState::Unavailable),
+        let (target_observation, revision, mut entries, state) = match projected {
+            Ok((snapshot, entries)) => (
+                notice::observe_targets(&snapshot).digest(),
+                snapshot.revision,
+                entries,
+                DesktopSnapshotState::Complete,
+            ),
+            Err(_) => (
+                None,
+                "0".into(),
+                Vec::new(),
+                DesktopSnapshotState::Unavailable,
+            ),
         };
         let count = entries.len();
         entries.retain(|entry| !entry.attention_id.is_empty() && entry.attention_id.len() <= 512);
@@ -694,6 +750,7 @@ impl Application {
             instance_key,
             incarnation: boot.into(),
             revision,
+            target_observation,
             count,
             state: if count > entries.len() {
                 DesktopSnapshotState::Truncated
@@ -715,11 +772,11 @@ impl Application {
         activation: &crate::domain::DesktopActivation,
     ) -> Result<crate::domain::DesktopTarget> {
         activation.validate()?;
-        let (revision, entries) =
+        let (snapshot, entries) =
             crate::workflow::desktop_attention(&self.store, &self.paths.root_key())?;
         let target = activation.resolve(
             &self.paths.root_key(),
-            &revision,
+            &snapshot.revision,
             self.service_boot_id(),
             entries,
         );
@@ -1773,6 +1830,13 @@ impl Application {
                     continue;
                 }
                 if crate::store::failure_stop_fence(&connection, &attempt)?.is_some() {
+                    continue;
+                }
+                use crate::delivery::target::gate::{self, Status, Step};
+                if !matches!(
+                    gate::poll(&connection, &attempt, Step::FreshWork),
+                    Status::Ordinary | Status::CheckApproval
+                ) {
                     continue;
                 }
                 // A batch selected before revocation is not fresh consent to resume.
@@ -3151,8 +3215,7 @@ impl Application {
             return Ok(BrowserLaunchDispatch::Existing(existing));
         }
         let process = if self.synthetic_dispatch_for_tests {
-            self.store
-                .mark_session_spawning(session_id, &epoch, "synthetic-resume-no-process")?;
+            self.synthetic_resume_intent(session_id, &epoch)?;
             ProcessIdentity {
                 pid: std::process::id(),
                 process_group_id: 0,
@@ -3934,8 +3997,7 @@ impl Application {
             });
         }
         let process = if self.synthetic_dispatch_for_tests {
-            self.store
-                .mark_session_spawning(session_id, &epoch, "synthetic-resume-no-process")?;
+            self.synthetic_resume_intent(session_id, &epoch)?;
             ProcessIdentity {
                 pid: std::process::id(),
                 process_group_id: 0,
@@ -4644,6 +4706,16 @@ impl Application {
         &self,
         request: &crate::review::ReviewDispatch,
     ) -> Result<ValidationLaunchResult> {
+        use crate::delivery::target::gate;
+        let linked = {
+            let db = self.store.lock()?;
+            request.require_reserved(&db)?;
+            gate::inherited::linked(&db, &request.attempt_id)?
+        };
+        if linked {
+            let reader = self.store.independent_reader()?;
+            gate::inherited::inspect(&*reader.lock()?, &request.attempt_id).context(gate::Held)?;
+        }
         if request.role != crate::domain::RoleKind::PlanReviewer {
             crate::delivery::round::live(&self.store, &request.attempt_id)?;
         }
@@ -4745,6 +4817,11 @@ impl Application {
                 },
             )?;
             crate::store::require_switch_dispatch_unpaused(&connection, &selected.0)?;
+            crate::delivery::target::gate::ordinary(
+                &connection,
+                &selected.0,
+                crate::delivery::target::gate::Step::FreshWork,
+            )?;
             selected
         };
         let role_kind: crate::domain::RoleKind =
@@ -5139,11 +5216,31 @@ impl Application {
                 .mark_switch_dispatched(intent, &context.role_generation_id)?;
         }
         let process = if self.synthetic_dispatch_for_tests {
-            self.store.mark_session_spawning(
+            if let Err(error) = self.store.mark_session_spawning(
                 &context.session_id,
                 &context.transcript_epoch,
                 "synthetic-dispatch-no-process",
-            )?;
+            ) {
+                if crate::delivery::target::gate::held(&error) {
+                    self.store
+                        .update_session_launch_failed(&context.session_id, &error.to_string())?;
+                    if let Some(request) = review_request {
+                        self.reviews.mark_delivery_failure(
+                            request,
+                            Some(&context.session_id),
+                            false,
+                            &error.to_string(),
+                        )?;
+                    }
+                    if let Some(intent) = switch_intent {
+                        self.store.restore_switch_after_proven_nondelivery(
+                            intent,
+                            &context.role_generation_id,
+                        )?;
+                    }
+                }
+                return Err(error);
+            }
             ProcessIdentity {
                 pid: std::process::id(),
                 process_group_id: 0,
@@ -5257,6 +5354,19 @@ impl Application {
                 .finalize_workflow_validation(operation, &serde_json::to_value(&result)?)?;
         }
         Ok(BrowserLaunchDispatch::Launched(result))
+    }
+
+    fn synthetic_resume_intent(&self, session: &str, epoch: &str) -> Result<()> {
+        let result =
+            self.store
+                .mark_session_spawning(session, epoch, "synthetic-resume-no-process");
+        if let Err(error) = &result {
+            if crate::delivery::target::gate::held(error) {
+                self.store
+                    .restore_resume_after_proven_nondelivery(session, &error.to_string())?;
+            }
+        }
+        result
     }
 
     fn record_spawn_failure(
@@ -9072,7 +9182,13 @@ impl Application {
                 monotonic_deadline,
                 Some(&self.dispatch_enabled),
             ) {
-                if context.review_delivery_id.is_some()
+                if crate::delivery::target::gate::held(&error) && resume.is_some() {
+                    self.store.restore_resume_after_proven_nondelivery(
+                        &context.session_id,
+                        &error.to_string(),
+                    )?;
+                } else if (context.review_delivery_id.is_some()
+                    || crate::delivery::target::gate::held(&error))
                     && !error.is::<crate::review::SingleAgentReviewDeferred>()
                 {
                     self.store

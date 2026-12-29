@@ -1,14 +1,24 @@
 import Foundation
 
+enum DeliveryCreationMode: String {
+    case pushOnly = "push_only"
+    case pushAndOpen = "push_and_open"
+
+    var title: String { self == .pushOnly ? "Push branch" : "Push and create PR" }
+}
+
 enum DeliveryAction: String, CaseIterable {
     case create, open, update, merge, refresh, cancel, rework
+
+    static let afterPush = "To open a pull request, choose Refresh pull request, then review and confirm Finish creating PR."
 
     var handlesExistingOperation: Bool { self == .cancel || self == .refresh }
     var publishesInput: Bool { self == .create || self == .open || self == .update }
 
-    var title: String {
+    func title(for mode: DeliveryCreationMode?) -> String? {
+        guard self == .create || mode == nil else { return nil }
         switch self {
-        case .create: return "Push and create PR"
+        case .create: return mode?.title
         case .open: return "Finish creating PR"
         case .update: return "Push update to this PR"
         case .merge: return "Approve and merge"
@@ -20,7 +30,7 @@ enum DeliveryAction: String, CaseIterable {
 
     var effect: String {
         switch self {
-        case .create: return "Push the listed commits and open a pull request. This does not approve a merge."
+        case .create: return "Push the listed commits and open a pull request. Merge needs separate approval."
         case .open: return "Open a pull request for the published branch. No additional push."
         case .update: return "Push only the branch update. The PR title and description stay unchanged. Merge requires separate approval."
         case .merge: return "Request a merge of this PR revision into the target on GitHub using the selected method. Approval on this Mac does not count as a GitHub review. Further checks or a merge queue may delay or prevent the merge. Your checkout stays unchanged."
@@ -117,7 +127,7 @@ extension J {
               fields["prior"] == J.null || self["prior"].deliveryUUID,
               UUID(uuidString: self["prior"].text) != UUID(uuidString: self["operation_id"].text),
               let action = DeliveryAction(rawValue: self["action"].text) else { return false }
-        if self["action"].oneOf("cancel", "merge", "rework") && !self["prior"].deliveryUUID { return false }
+        if self["action"].oneOf("open", "cancel", "merge", "rework") && !self["prior"].deliveryUUID { return false }
         if action == .merge && !self["method"].mergeMethod { return false }
         return action == .rework ? self["feedback"].validPRFeedback : fields["feedback"] == J.null
     }
@@ -160,6 +170,7 @@ extension J {
             let target = row["target"]
             return row.fields.count == 5 && row.deliveryStatusValid &&
                 (row.fields["commit"] == J.null || row["commit"].validWorkspaceCommit) &&
+                (row["state"] != "merged" || (row["operation_id"].deliveryUUID && row["commit"].present)) &&
                 seen.insert(["project_id", "task_id", "attempt_id", "snapshot_id", "candidate_hash"].map { target[$0].text }).inserted
         }
     }
@@ -206,7 +217,7 @@ extension J {
         return previous == nil || previous == self["head"]
     }
 
-    private var validSelectedInput: Bool {
+    var validSelectedInput: Bool {
         let input = self["selected_input"]
         if input.isNull { return true }
         guard input.fields.count == 3, input["commit"].validWorkspaceCommit, input["parent"].validWorkspaceCommit,
@@ -257,6 +268,10 @@ extension J {
                 "Reviewed remote target · " + self["target_head"].text] + input["files"].items.map(\.editEvidence)
     }
 
+    var deliveryCreationMode: DeliveryCreationMode? {
+        DeliveryCreationMode(rawValue: self["creation_mode"].text)
+    }
+
     func matchesDeliveryPreview(_ query: J) -> Bool {
         guard query.validDeliveryQuery, self["target"].sameDeliveryTarget(query["target"]),
               case .array(let actions) = self["actions"], actions.count <= DeliveryAction.allCases.count,
@@ -266,11 +281,16 @@ extension J {
             return self["state"] == "blocked" && actions.isEmpty && self["reason"].present &&
                 self["reason"].deliveryText(16384, multiline: true)
         }
-        let keys = ["target", "state", "reason", "actions", "preview", "repository", "actor", "visibility", "branch",
+        var keys = ["target", "state", "reason", "actions", "preview", "repository", "actor", "visibility", "branch",
                     "base", "head", "target_branch", "target_head", "remote_head", "pr_number", "pr_url", "pr_head",
                     "title", "body", "method", "methods", "files", "commits", "checks", "reviews", "hooks", "progress",
                     "operation_id", "merged_commit"]
-        guard Set(fields.keys) == Set(keys + (fields["selected_input"] == nil ? [] : ["selected_input"])),
+        if fields["selected_input"] != nil { keys.append("selected_input") }
+        if actions == ["create"] {
+            guard query["live"] == true else { return false }
+            keys.append("creation_mode")
+        }
+        guard Set(fields.keys) == Set(keys),
               validSelectedInput, deliveryStatusValid,
               self["preview"].isNull ? actions.isEmpty : self["preview"].validWorkspaceKey,
               self["repository"].isNull || self["repository"].validRepository,
@@ -282,7 +302,10 @@ extension J {
               self["title"].validPRTitle || (actions.isEmpty && self["title"] == ""), self["body"].validPRBody,
               case .array(let methods) = self["methods"], methods.count <= 3,
               methods.allSatisfy({ $0.mergeMethod }), Set(methods.map(\.text)).count == methods.count,
-              self["method"].isNull || methods.contains(self["method"]) else { return false }
+              self["method"].isNull || methods.contains(self["method"]) ||
+                (self["method"] == "squash" && methods.isEmpty && self["operation_id"].deliveryUUID &&
+                 self["state"].oneOf("interrupted", "queued", "closed") && actions.allSatisfy({ $0 == "refresh" }))
+        else { return false }
         for key in ["title", "body", "method"] where !query[key].isNull {
             guard self[key].text.utf8.elementsEqual(query[key].text.utf8) else { return false }
         }
@@ -293,13 +316,15 @@ extension J {
         let ids = ["base", "head", "target_head", "remote_head", "pr_head", "merged_commit"].map { self[$0] }.filter { !$0.isNull }
         guard ids.allSatisfy({ $0.validWorkspaceCommit }), Set(ids.map { $0.text.count }).count <= 1,
               (self["state"] == "merged") == self["merged_commit"].present,
-              self["state"] != "merged" || (self["pr_head"].present && self["preview"].isNull && actions.isEmpty),
+              self["state"] != "merged" || (self["operation_id"].deliveryUUID && self["pr_head"].present &&
+                  self["pr_head"] == self["head"] && self["preview"].isNull && actions.isEmpty),
               !self["state"].oneOf("blocked", "failed", "conflict", "interrupted") || self["reason"].present
         else { return false }
         return actions.allSatisfy { permitsAction($0.text) }
     }
 
     private func permitsAction(_ action: String) -> Bool {
+        if action != "create" && fields["creation_mode"] != nil { return false }
         if action == "cancel" { return self["operation_id"].deliveryUUID && self["state"].oneOf("creating", "pushing", "updating", "merging") }
         if action == "refresh" { return true }
         guard has("repository", "actor", "visibility", "branch", "base", "head", "target_branch", "target_head"),
@@ -309,10 +334,12 @@ extension J {
         let source = self["selected_input"].isNull ? self["base"] : self["selected_input"]["parent"]
         switch action {
         case "create":
-            return self["state"].oneOf("local", "ready", "failed") && self["pr_number"].isNull &&
+            return self["actions"] == ["create"] && deliveryCreationMode != nil &&
+                self["state"] == "ready" && self["pr_number"].isNull &&
                 self["remote_head"].isNull && first?["parent"] == source
         case "open":
-            return self["operation_id"].deliveryUUID && self["pr_number"].isNull && self["remote_head"] == self["head"]
+            return self["state"] == "pushed" && self["operation_id"].deliveryUUID && self["pr_number"].isNull &&
+                self["remote_head"] == self["head"] && first?["parent"] == source
         case "update":
             return !self["pr_number"].isNull && self["pr_head"].present && self["remote_head"] == self["pr_head"] &&
                 self["head"] != self["pr_head"] && (first?["parent"] == self["pr_head"] ||

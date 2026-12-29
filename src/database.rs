@@ -1084,8 +1084,9 @@ fn finish_release(paths: &InstancePaths, journal: &mut RestoreJournal) -> Result
     crate::workflow::start::invalidate_restored(&tx, &now)?;
     tx.execute("UPDATE projects SET queue_paused=1,updated_at=?1", [&now])?;
     crate::delivery::reconcile::release_integrated_claims(&tx, paths)?;
+    require_restored_links(&tx)?;
     tx.execute("DELETE FROM restored_parked_claims", [])?;
-    tx.execute("UPDATE tasks SET attention='paused',updated_at=?1 WHERE lifecycle NOT IN ('done','cancelled')", [&now])?;
+    pause_restored_tasks(&tx, &now, true)?;
     tx.execute(
         "UPDATE sessions SET desired_running=0 WHERE desired_running!=0",
         [],
@@ -1183,6 +1184,18 @@ fn complete_replacement(paths: &InstancePaths, journal: &mut RestoreJournal) -> 
     Ok(())
 }
 
+fn pause_restored_tasks(db: &Connection, now: &str, release: bool) -> Result<()> {
+    // A frozen source keeps the exact review or pause state in its parking proof.
+    db.execute(
+        "UPDATE tasks SET attention=CASE WHEN ?2 THEN 'paused'
+            WHEN attention='none' THEN 'pause_requested' ELSE attention END,updated_at=?1
+         WHERE lifecycle NOT IN ('done','cancelled') AND NOT EXISTS(
+            SELECT 1 FROM target_links WHERE source_task_id=tasks.id AND disposition!='retired')",
+        rusqlite::params![now, release],
+    )?;
+    Ok(())
+}
+
 fn establish_restore_hold(paths: &InstancePaths, journal: &RestoreJournal) -> Result<()> {
     validate_restore_file_bindings(paths, journal)?;
     crate::service::ownership::restored_database(
@@ -1204,7 +1217,8 @@ fn record_restore_hold(
 ) -> Result<()> {
     require_current_schema(tx)?;
     // An older snapshot must never reinstate unattended task access.
-    if matching_restore_hold_state_in(tx, journal)?.is_none() {
+    let first = matching_restore_hold_state_in(tx, journal)?.is_none();
+    if first {
         tx.execute(
             "UPDATE task_access_grants SET state='expired' WHERE state IN ('queued','active')",
             [],
@@ -1245,13 +1259,19 @@ fn record_restore_hold(
     )?;
     crate::delivery::reconcile::restore_history(tx, paths)?;
     cleanup::restore(tx, paths)?;
-    tx.execute("DELETE FROM restored_parked_claims", [])?;
+    tx.execute(
+        "DELETE FROM restored_parked_claims WHERE ?1 OR NOT EXISTS(
+            SELECT 1 FROM claims c JOIN target_links l ON l.source_task_id=c.task_id
+            WHERE c.id=restored_parked_claims.claim_id AND l.disposition!='retired')",
+        [first],
+    )?;
     let candidates = tx
         .prepare(
             "SELECT c.id FROM claims c JOIN task_branch_owners o
-        ON o.attempt_id=c.attempt_id WHERE c.state='running' AND o.state='owned'",
+        ON o.attempt_id=c.attempt_id AND o.task_id=c.task_id WHERE c.state='running' AND o.state='owned'
+        AND (?1 OR NOT EXISTS(SELECT 1 FROM target_links WHERE source_task_id=c.task_id AND disposition!='retired'))",
         )?
-        .query_map([], |r| r.get::<_, String>(0))?
+        .query_map([first], |r| r.get::<_, String>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     for claim in candidates {
         if let Ok(proof) = cleanup::parked(tx, &claim) {
@@ -1473,7 +1493,7 @@ fn record_restore_hold(
     crate::workflow::end::hold_interrupted(tx, &now)?;
     crate::workflow::start::invalidate_restored(tx, &now)?;
     tx.execute("UPDATE projects SET queue_paused=1,updated_at=?1", [&now])?;
-    tx.execute("UPDATE tasks SET attention=CASE WHEN attention='none' THEN 'pause_requested' ELSE attention END,updated_at=?1 WHERE lifecycle NOT IN ('done','cancelled')", [&now])?;
+    pause_restored_tasks(tx, &now, false)?;
     let restart_candidates = {
         let mut statement = tx.prepare(
             "SELECT session_id,state,result_json FROM restart_candidates
@@ -1658,12 +1678,29 @@ fn capture_inventory(connection: &Connection) -> Result<serde_json::Value> {
         connection,
         "SELECT json_object('kind','claim','id',id,'attempt_id',attempt_id,'state',state,'repository_identity',repository_identity,'process_identity',process_identity_json) FROM claims WHERE state IN ('reserved','launching','running','unknown','stopping')",
     )?;
+    let mut linked = cleanup::linked_places(connection)?
+        .into_iter()
+        .map(|source| {
+            source
+                .claim
+                .context("Missing linked source claim before restore")
+        })
+        .collect::<Result<std::collections::BTreeSet<_>>>()?;
     for claim in &mut claims {
         if let Some(id) = claim["id"].as_str() {
-            if let Ok(proof) = cleanup::parked(connection, id) {
+            let proof = cleanup::parked(connection, id);
+            if linked.remove(id) {
+                claim["parked"] = proof
+                    .context("Cannot verify the linked source before restore")?
+                    .into();
+                claim["linked"] = true.into();
+            } else if let Ok(proof) = proof {
                 claim["parked"] = proof.into();
             }
         }
+    }
+    if !linked.is_empty() {
+        bail!("A linked source changed during restore preparation.")
     }
     let mut worktrees = collect_json_rows(
         connection,
@@ -1703,7 +1740,23 @@ fn collect_json_rows(connection: &Connection, sql: &str) -> Result<Vec<serde_jso
     .collect()
 }
 
+fn require_restored_links(db: &Connection) -> Result<()> {
+    if db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM target_links l WHERE l.disposition!='retired'
+         AND NOT EXISTS(SELECT 1 FROM target_parking_sources b
+           JOIN parked_claims pc ON pc.task_id=b.task_id AND pc.attempt_id=b.attempt_id
+           JOIN restored_parked_claims r ON r.claim_id=pc.id
+           WHERE b.link_id=l.link_id AND b.task_id=l.source_task_id))",
+        [],
+        |r| r.get::<_, bool>(0),
+    )? {
+        bail!("The linked source lost its parked claim. Keep the restore hold and review the task.")
+    }
+    Ok(())
+}
+
 fn validate_external_references(connection: &Connection) -> Result<()> {
+    require_restored_links(connection)?;
     let mut parked = connection.prepare("SELECT claim_id,evidence FROM restored_parked_claims")?;
     for pair in parked.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
         let (id, proof) = pair?;
@@ -1748,10 +1801,10 @@ fn verify_displaced_inventory(
                 let store = Store::open_current_readonly(&paths.database)?;
                 let connection = store.lock()?;
                 let merged: Option<String> = connection.query_row(
-                    "SELECT a.accepted_snapshot_id FROM claims c JOIN attempts a ON a.id=c.attempt_id
-                     WHERE c.id=?1 AND c.attempt_id=?2 AND c.state='complete'
+                    "SELECT a.accepted_snapshot_id FROM claims c JOIN attempts a ON a.id=c.attempt_id AND a.task_id=c.task_id
+                     WHERE c.id=?1 AND c.attempt_id=?2 AND c.state='complete' AND NOT ?3
                        AND a.accepted_snapshot_id IS NOT NULL",
-                    rusqlite::params![id,entry["attempt_id"].as_str()], |r| r.get(0)).optional()?;
+                    rusqlite::params![id,entry["attempt_id"].as_str(),entry["linked"] == true], |r| r.get(0)).optional()?;
                 if let Some(snapshot) = merged {
                     if crate::delivery::dependencies::recorded(&connection, &snapshot)? {
                         continue;
@@ -2870,6 +2923,9 @@ fn app_owned_snapshot(path: &Path) -> Result<bool> {
             std::ffi::OsString::from("manifest.json"),
         ])
 }
+
+#[cfg(test)]
+mod parked_tests;
 
 #[cfg(test)]
 mod tests {

@@ -4,8 +4,25 @@ use std::path::{Path, PathBuf};
 
 pub(crate) fn installed(db: &Connection) -> Result<bool> {
     Ok(db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='trip_progression_decisions')",
+        "SELECT COUNT(*)=8 FROM sqlite_schema WHERE name IN
+           ('trip_progression_decisions','trip_review_limits','trip_review_usage','trip_review_resumes',
+            'target_links','target_frozen_attempts','trip_review_balances','trip_final_recheck_receipts')",
         [],
+        |r| r.get(0),
+    )?)
+}
+
+pub(crate) fn can_spend(db: &Connection, attempt: &str) -> Result<bool> {
+    if !installed(db)? {
+        return Ok(false);
+    }
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM attempts a WHERE a.id=?1
+         AND NOT EXISTS(SELECT 1 FROM target_frozen_attempts WHERE id=a.id)
+         AND NOT EXISTS(SELECT 1 FROM target_links l JOIN attempts newer
+           ON newer.task_id=l.successor_task_id AND newer.rowid>a.rowid
+           WHERE l.successor_task_id=a.task_id))",
+        [attempt],
         |r| r.get(0),
     )?)
 }
@@ -13,6 +30,11 @@ pub(crate) fn installed(db: &Connection) -> Result<bool> {
 // Copy the residual base and extension separately so revoking a grant still
 // works after a replan. Zero is an exhausted allowance, never a new task.
 pub(crate) fn seed(tx: &Transaction<'_>, attempt: &str) -> Result<()> {
+    ensure!(installed(tx)?, "Open the workspace before starting work.");
+    if crate::delivery::target::capacity::seed_link(tx, attempt)? {
+        return Ok(());
+    }
+    ensure!(can_spend(tx, attempt)?, "Choose the current linked task.");
     let previous: Option<String> = tx
         .query_row(
             "SELECT id FROM attempts WHERE task_id=(SELECT task_id FROM attempts WHERE id=?1)
@@ -23,14 +45,20 @@ pub(crate) fn seed(tx: &Transaction<'_>, attempt: &str) -> Result<()> {
         .optional()?;
     if let Some(parent) = &previous {
         let pending: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM review_requests r JOIN attempts a
-            ON a.id=r.attempt_id WHERE a.task_id=(SELECT task_id FROM attempts WHERE id=?1)
-              AND r.delivery_state IN ('reserved','launching','delivered','ambiguous'))",
+            "SELECT EXISTS(SELECT 1 FROM attempts a
+             WHERE a.task_id=(SELECT task_id FROM attempts WHERE id=?1)
+              AND (EXISTS(SELECT 1 FROM trip_unsettled_reviews r WHERE r.attempt_id=a.id)
+                OR EXISTS(SELECT 1 FROM trip_review_resumes m JOIN review_requests r ON r.id=m.request_id
+                   JOIN resume_invocations i ON i.id=m.invocation_id WHERE r.attempt_id=a.id
+                    AND i.state NOT IN ('exited','proven_nondelivery')
+                    AND NOT (i.state IN ('delivery_unknown','proven_nondelivery_cleanup_unknown')
+                      AND EXISTS(SELECT 1 FROM recovery_records rc WHERE rc.session_id=i.session_id
+                        AND rc.state='resolved_quiescent' AND rc.resolved_at>=i.updated_at)))))",
             [attempt],
             |r| r.get(0),
         )?;
         if pending {
-            bail!("Settle pending review deliveries before creating a new attempt.")
+            bail!("Settle pending reviews and resumes before creating a new attempt.")
         }
         tx.execute("UPDATE attempts SET parent_attempt_id=?1 WHERE id=?2 AND parent_attempt_id IS NULL
             AND EXISTS(SELECT 1 FROM trip_progression_decisions WHERE attempt_id=?1 AND action='fresh_plan')",
@@ -39,15 +67,13 @@ pub(crate) fn seed(tx: &Transaction<'_>, attempt: &str) -> Result<()> {
     for (kind, default) in crate::workflow_resources::progression_allowances() {
         let (initial, extension) = if let Some(parent) = &previous {
             tx.query_row(
-                "SELECT MAX(0,initial_allowance-spent),
-                        MAX(0,extension_allowance-MAX(0,spent-initial_allowance))
-                 FROM (SELECT b.initial_allowance,b.extension_allowance,MAX(b.spent,(
-                    SELECT COUNT(*) FROM review_requests r WHERE r.attempt_id=b.attempt_id
-                      AND r.review_kind=b.review_kind AND r.budget_spent_at IS NOT NULL
-                      AND NOT EXISTS(SELECT 1 FROM trip_repair_cycles f WHERE f.review_request_id=r.id)
-                 )) AS spent FROM review_budgets b WHERE b.attempt_id=?1 AND b.review_kind=?2)",
-                params![parent,kind], |r| Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?)),
-            ).optional()?.unwrap_or((0,0))
+                "SELECT initial_left,extension_left FROM trip_review_balances
+                 WHERE attempt_id=?1 AND review_kind=?2",
+                params![parent, kind],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+            )
+            .optional()?
+            .unwrap_or((0, 0))
         } else {
             (default, 0)
         };
@@ -68,6 +94,7 @@ pub(crate) fn extend_review_budget(
     kind: &str,
     additional: i64,
 ) -> Result<i64> {
+    ensure!(can_spend(tx, attempt)?, "Choose the current linked task.");
     if !matches!(kind, "plan" | "code" | "final") || additional <= 0 {
         bail!("Choose a positive number of plan, code or final reviews.")
     }
@@ -110,6 +137,27 @@ pub(crate) fn extend_review_budget(
         .checked_add(extension)
         .and_then(|n| n.checked_add(additional))
         .context("Choose a smaller review extension.")?;
+    if kind == "final" {
+        // Freeze only the unexplained legacy surplus before the first new purchase.
+        // Subsequent purchases and revocations then affect ordinary capacity as usual.
+        tx.execute(
+            "INSERT INTO audit_events(id,operation_id,actor_kind,event_code,entity_kind,entity_id,detail_json,created_at)
+             SELECT 'final-legacy:'||b.id,?2,'service','attempt.final_legacy.withheld','attempt',?1,
+                json_object('withheld',MAX(0,b.extension_allowance-MAX(0,b.ordinary_used-b.initial_allowance
+                    -(SELECT COALESCE(SUM(reserved),0) FROM trip_review_calls
+                      WHERE attempt_id=?1 AND review_kind='final'))
+                    -(SELECT COUNT(*) FROM trip_final_followups WHERE attempt_id=?1))),?3
+             FROM trip_review_balances b WHERE b.attempt_id=?1 AND b.review_kind='final'
+               AND EXISTS(SELECT 1 FROM trip_final_recheck_receipts r
+                 WHERE r.attempt_id=?1 AND NOT r.pending AND NOT r.issued)
+               AND NOT EXISTS(SELECT 1 FROM audit_events WHERE id='final-legacy:'||b.id)",
+            params![
+                attempt,
+                uuid::Uuid::new_v4().to_string(),
+                chrono::Utc::now().to_rfc3339()
+            ],
+        )?;
+    }
     tx.execute(
         "UPDATE review_budgets SET extension_allowance=extension_allowance+?1,version=version+1
          WHERE attempt_id=?2 AND review_kind=?3",
@@ -119,25 +167,39 @@ pub(crate) fn extend_review_budget(
 }
 
 pub(crate) fn has_capacity(db: &Connection, attempt: &str, count: i64) -> Result<bool> {
-    if !installed(db)? {
-        return Ok(true);
+    if count < 0 || !can_spend(db, attempt)? {
+        return Ok(false);
     }
     Ok(db.query_row(
-        "SELECT NOT EXISTS(SELECT 1 FROM attempts a JOIN trip_review_limits l ON l.task_id=a.task_id
-         JOIN trip_review_usage u ON u.task_id=a.task_id WHERE a.id=?1
-           AND l.delivery_cap-u.spent-u.reserved<?2)", params![attempt,count], |r| r.get(0),
+        "SELECT EXISTS(SELECT 1 FROM attempts a JOIN trip_review_usage u ON u.task_id=a.task_id
+         LEFT JOIN trip_review_limits l ON l.task_id=a.task_id WHERE a.id=?1
+           AND (l.delivery_cap IS NULL OR l.delivery_cap-u.spent-u.reserved>=?2))",
+        params![attempt, count],
+        |r| r.get(0),
+    )?)
+}
+
+pub(crate) fn used_repairs(db: &Connection, task: &str) -> Result<i64> {
+    Ok(db.query_row(
+        "SELECT (SELECT COUNT(*) FROM trip_counted_repairs WHERE task_id=?1)
+           + COALESCE((SELECT used_repairs FROM target_links
+                       WHERE successor_task_id=?1 AND disposition='consumed'),0)",
+        [task],
+        |r| r.get(0),
     )?)
 }
 
 pub(crate) fn repair_available(db: &Connection, attempt: &str) -> Result<bool> {
-    let available: bool = db.query_row(
-        "SELECT (SELECT COUNT(*) FROM trip_counted_repairs WHERE task_id=a.task_id)
-             < 1+COALESCE(l.extra_repairs,0)
+    if !has_capacity(db, attempt, 2)? {
+        return Ok(false);
+    }
+    let (task, extra): (String, i64) = db.query_row(
+        "SELECT a.task_id,COALESCE(l.extra_repairs,0)
          FROM attempts a LEFT JOIN trip_review_limits l ON l.task_id=a.task_id WHERE a.id=?1",
         [attempt],
-        |r| r.get(0),
+        |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
-    Ok(available && has_capacity(db, attempt, 2)?)
+    Ok(used_repairs(db, &task)? <= extra)
 }
 
 pub(crate) fn cycles(db: &Connection, task: &str) -> Result<Vec<Value>> {
@@ -279,13 +341,7 @@ pub(crate) fn projection(
     attempt: &str,
     bundles: &crate::provider_compatibility::BundleSet,
 ) -> Result<Value> {
-    if !installed(db)?
-        || !db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='trip_review_resumes')",
-            [],
-            |row| row.get::<_, bool>(0),
-        )?
-    {
+    if !installed(db)? {
         return Ok(Value::Null);
     }
     let raw: Option<String> = db.query_row(
@@ -317,7 +373,7 @@ pub(crate) fn projection(
                  AND json_extract(rr.metadata_json,'$.review_request_id')=r.id
                  AND json_extract(rr.metadata_json,'$.review_kind')=r.review_kind
                  AND json_extract(rr.metadata_json,'$.candidate_hash')=r.candidate_hash HAVING COUNT(*)=1))
-             FROM review_requests r WHERE r.attempt_id=a.id ORDER BY r.rowid DESC LIMIT 1)),
+             FROM review_requests r WHERE r.attempt_id=a.id AND r.id=?2)),
            'candidate',json(({PROJECTED_CANDIDATE})),
            'plan',json((SELECT json_object('id',p.id,'hash',p.plan_hash,'body',json(p.plan_json),
                'snapshot_id',s.id,'approved_at',p.approved_at)
@@ -328,7 +384,7 @@ pub(crate) fn projection(
          LEFT JOIN trip_review_limits l ON l.task_id=t.id LEFT JOIN workspaces w ON w.attempt_id=a.id
          WHERE a.id=?1 AND NOT EXISTS(SELECT 1 FROM workflow_run_bindings
            WHERE attempt_id=a.id AND family='single_agent')"),
-        [attempt], |r| r.get(0),
+        params![attempt, gate::latest_relevant(db, attempt, None)?], |r| r.get(0),
     ).optional()?;
     let Some(raw) = raw else {
         return Ok(Value::Null);
@@ -354,10 +410,13 @@ pub(crate) fn projection(
     view["policy_version"] = json!(crate::trip::PACKAGE_VERSION);
     view["policy_allowances"] = json!(crate::workflow_resources::progression_allowances());
     let task = view["task_id"].as_str().context("Missing task")?.to_owned();
+    if !can_spend(db, attempt)? {
+        view["live"] = json!(0);
+    }
     view["budgets"] = json!(json_rows(db,
         "SELECT json_object('kind',review_kind,'initial',initial_allowance,'extension',extension_allowance,
-           'spent',spent,'remaining',initial_allowance+extension_allowance-spent,'version',version)
-         FROM review_budgets WHERE attempt_id=?1 ORDER BY review_kind", attempt)?);
+           'spent',spent,'remaining',initial_left+extension_left+followup,'version',version)
+         FROM trip_review_balances WHERE attempt_id=?1 ORDER BY review_kind", attempt)?);
     view["checks"] = json!(json_rows(db,
         "SELECT json_object('id',id,'check_id',check_id,'status',status,'exit_code',exit_code,
           'inputs_hash',inputs_hash,'finished_at',finished_at,
@@ -408,9 +467,7 @@ pub(crate) fn projection(
     ).optional()?;
     view["unlaunched_request"] = json!(unlaunched);
     view["repair_remaining"] = json!((view["repair_allowance"].as_i64().unwrap_or_default()
-        - view["repair_cycles"]
-            .as_array()
-            .map_or(0, |c| c.len() as i64))
+        - used_repairs(db, &task)?)
     .max(0));
     view["delivery_remaining"] = json!(view["delivery_cap"].as_i64().map(|limit| (limit
         - view["spent"].as_i64().unwrap_or_default()
@@ -488,17 +545,18 @@ pub(crate) fn prepare_correction(
                 now,
             )?);
     }
+    // Settle the verdict without opening a correction against a moved target.
+    if gate::poll(db, attempt, TargetStep::FreshWork) != gate::Status::Ordinary {
+        return Ok(true);
+    }
     ordinary_correction_held(db, attempt, kind)
 }
 
 pub(crate) fn ordinary_correction_held(db: &Connection, attempt: &str, kind: &str) -> Result<bool> {
-    let available: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM review_budgets WHERE attempt_id=?1 AND review_kind=?2
-           AND spent<initial_allowance+extension_allowance)",
-        params![attempt, kind],
-        |row| row.get(0),
-    )?;
-    Ok(!available || !has_capacity(db, attempt, 1)?)
+    if !has_capacity(db, attempt, 1)? {
+        return Ok(true);
+    }
+    Ok(!crate::review::review_available(db, attempt, kind)?)
 }
 
 fn plan_checks_match(v: &Value) -> bool {
@@ -728,6 +786,7 @@ fn change_capacity(
     let task = v["task_id"].as_str().context("Missing task")?;
     let attempt = v["attempt_id"].as_str().context("Missing attempt")?;
     let version = v["expected_version"].as_i64().context("Missing version")?;
+    ensure!(can_spend(tx, attempt)?, "Choose the current linked task.");
     let used = v["spent"]
         .as_i64()
         .context("Missing spend")?
@@ -758,10 +817,7 @@ fn change_capacity(
         return Ok(());
     }
     if gate == "final_repair" {
-        let cycles = v["repair_cycles"]
-            .as_array()
-            .context("Missing repair history")?
-            .len() as i64;
+        let cycles = used_repairs(tx, task)?;
         let allowance = v["repair_allowance"]
             .as_i64()
             .context("Missing repair allowance")?;
@@ -786,7 +842,8 @@ fn change_capacity(
     let kind = budget_kind(gate)?;
     if action == "revoke" {
         tx.execute(
-            "UPDATE review_budgets SET extension_allowance=MAX(0,spent-initial_allowance),
+            "UPDATE review_budgets SET extension_allowance=extension_allowance-(
+                SELECT extension_left FROM trip_review_balances WHERE attempt_id=?1 AND review_kind=?2),
             version=version+1 WHERE attempt_id=?1 AND review_kind=?2",
             params![attempt, kind],
         )?;
@@ -796,9 +853,10 @@ fn change_capacity(
         return Ok(());
     }
     let remaining: i64 = tx.query_row(
-        "SELECT initial_allowance+extension_allowance-spent FROM review_budgets
-         WHERE attempt_id=?1 AND review_kind=?2",
-        params![attempt, kind],
+        "SELECT initial_left+extension_left+CASE WHEN a.candidate_hash=?3 THEN followup ELSE 0 END
+         FROM trip_review_balances b JOIN attempts a ON a.id=b.attempt_id
+         WHERE b.attempt_id=?1 AND b.review_kind=?2",
+        params![attempt, kind, v["candidate"]["manifest_hash"].as_str()],
         |r| r.get(0),
     )?;
     let extra = if action == "until_approved" {
@@ -1116,6 +1174,7 @@ fn accept(
     v: &Value,
     artifacts: &Path,
     saved_only: bool,
+    target: &target_admission::Proof,
     publication: &mut Option<Publication>,
     now: &str,
 ) -> Result<Value> {
@@ -1156,6 +1215,20 @@ fn accept(
         bail!("Workspace ownership changed before acceptance.")
     }
     let owner = crate::workspace::branch::prepare_acceptance(tx, attempt)?;
+    if owner.is_some() {
+        ensure!(
+            tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sealed_local_candidates s
+                 WHERE s.attempt_id=?1 AND s.snapshot_id=?2 AND s.candidate_hash=?3
+                   AND s.snapshot_id=(SELECT snapshot_id FROM local_review_rounds
+                     WHERE attempt_id=?1 ORDER BY rowid DESC LIMIT 1))",
+                params![attempt, v["candidate"]["snapshot_id"].as_str(), hash],
+                |row| row.get::<_, bool>(0),
+            )?,
+            "Review the current saved candidate before accepting."
+        );
+    }
+    target.recheck(tx, attempt, TargetStep::Accept)?;
     if copy_candidate {
         if tx.execute(
             "INSERT INTO snapshots(id,attempt_id,kind,snapshot_base,manifest_hash,manifest_json,complete,
@@ -1466,6 +1539,7 @@ pub(super) fn replace_reviewer(
     bundles: &crate::provider_compatibility::BundleSet,
     command: &HumanCommand,
     artifacts: &Path,
+    inherited: gate::inherited::Inspection,
     now: &str,
 ) -> Result<OperationResult> {
     let HumanCommand::ReplaceReviewer {
@@ -1515,8 +1589,9 @@ pub(super) fn replace_reviewer(
     {
         bail!("The failed request or its handoff changed. Review the current replacement.")
     }
-    crate::scheduler::run_controls::reacquire(tx, attempt_id)?;
     checked_source(tx, &view, artifacts, false)?;
+    inherited.recheck(tx, attempt_id)?;
+    crate::scheduler::run_controls::reacquire(tx, attempt_id)?;
     let request_id = crate::review::replacement::reserve(tx, &offer, operation_id, now)?;
     bump_task(tx, task_id, *expected_version, now)?;
     let effect = crate::review::replacement::ReplacementReceipt {
@@ -1535,6 +1610,7 @@ pub(super) fn apply(
     runtime: Option<&crate::trip::CapabilityRuntime>,
     artifacts: Option<&Path>,
     inspected_repair: Option<InspectedRepair>,
+    target: Option<&target_admission::Proof>,
     publication: &mut Option<Publication>,
     now: &str,
 ) -> Result<OperationResult> {
@@ -1605,12 +1681,6 @@ pub(super) fn apply(
             {
                 bail!("The saved plan changed. Review the current plan.")
             }
-            tx.execute(
-                "UPDATE guidance_messages SET state='cancelled',reason='human_plan_decision'
-                WHERE attempt_id=?1 AND state='queued' AND reason IN
-                ('engine_plan_rejection_notice','engine_plan_rejection_notice_blocked_hold')",
-                [attempt_id],
-            )?;
         } else if let Some(inspection) = inspected_repair {
             ensure!(
                 action == "repair" && gate == "code_review",
@@ -1625,6 +1695,29 @@ pub(super) fn apply(
                 false,
             )?;
         }
+    }
+    if action == "replan" {
+        checked_source(
+            tx,
+            &view,
+            artifacts.context("Use the service to verify the planning source.")?,
+            *accept_saved_bytes,
+        )?;
+    }
+    if let Some(step) = target_admission::progression_step(action, gate) {
+        if action == "review" {
+            target_admission::review(target, tx, attempt_id, step)?;
+        } else if step != TargetStep::Accept {
+            target_admission::recheck(target, tx, attempt_id, step)?;
+        }
+    }
+    if gate == "plan_review" && matches!(action.as_str(), "review" | "repair" | "waive") {
+        tx.execute(
+            "UPDATE guidance_messages SET state='cancelled',reason='human_plan_decision'
+            WHERE attempt_id=?1 AND state='queued' AND reason IN
+            ('engine_plan_rejection_notice','engine_plan_rejection_notice_blocked_hold')",
+            [attempt_id],
+        )?;
     }
     change_capacity(tx, &view, action, gate, *additional, *delivery_cap)?;
     let effect = match action.as_str() {
@@ -1695,16 +1788,11 @@ pub(super) fn apply(
             &view,
             artifacts.context("Use the service to accept saved files.")?,
             *accept_saved_bytes,
+            target.context(gate::Held)?,
             publication,
             now,
         )?,
         "replan" => {
-            checked_source(
-                tx,
-                &view,
-                artifacts.context("Use the service to verify the planning source.")?,
-                *accept_saved_bytes,
-            )?;
             let staged = replan(tx, &view, runtime, operation_id, note, now)?;
             if *additional > 0 {
                 let child = staged["child_attempt_id"]
@@ -1921,12 +2009,11 @@ pub(crate) fn waived(db: &Connection, attempt: &str, gate: &str, subject: &str) 
              WHEN 'plan_review' THEN json_extract(d.detail_json,'$.plan_hash')=?3
              ELSE json_extract(d.detail_json,'$.candidate.manifest_hash')=?3
               AND json_extract(d.detail_json,'$.checks_revision')=a.selected_checks_revision
-              AND json_extract(d.detail_json,'$.latest_review.id') IS
-                  (SELECT id FROM review_requests WHERE attempt_id=a.id ORDER BY rowid DESC LIMIT 1)
+              AND json_extract(d.detail_json,'$.latest_review.id') IS ?4
               AND json_extract(d.detail_json,'$.candidate.freeze_id') IS
                   (SELECT id FROM freeze_intents WHERE attempt_id=a.id AND kind='candidate'
                     AND state='complete' ORDER BY rowid DESC LIMIT 1) END)",
-        params![attempt,gate,subject],|r| r.get(0),
+        params![attempt,gate,subject,gate::latest_relevant(db, attempt, None)?],|r| r.get(0),
     )?)
 }
 

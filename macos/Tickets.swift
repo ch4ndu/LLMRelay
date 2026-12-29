@@ -2602,6 +2602,7 @@ private struct TicketDetail: View {
                     Button("Task notes and recipes") { scope.open(.automation) }
                 }.fixedSize()
             }
+            TargetReviewEntry(model: model, task: task)
             Picker("Task sections", selection: $tab) {
                 ForEach(["Details", "Workflow", "Dependencies", "Reports"], id: \.self) {
                     Text($0).tag($0)

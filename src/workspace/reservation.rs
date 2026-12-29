@@ -203,7 +203,7 @@ fn agents(db: &Connection, task: &str) -> Result<String> {
     json_hash(&bindings)
 }
 
-fn guidance(db: &Connection, task: &str, project: &str) -> Result<BTreeSet<String>> {
+pub(crate) fn guidance(db: &Connection, task: &str, project: &str) -> Result<BTreeSet<String>> {
     let raw: String = db.query_row(
         "SELECT coalesce(json_extract(coalesce(e.config_json,r.config_json),'$.guidance'),'[]')
          FROM projects p LEFT JOIN task_workflow_selections s ON s.task_id=?1
@@ -235,36 +235,45 @@ fn guidance(db: &Connection, task: &str, project: &str) -> Result<BTreeSet<Strin
         .collect()
 }
 
+pub(crate) fn policy_input(path: &str) -> bool {
+    policy_path(&path.to_ascii_lowercase())
+}
+
+fn policy_path(lower: &str) -> bool {
+    let leaf = lower.rsplit('/').next().unwrap_or_default();
+    matches!(
+        leaf,
+        "agents.md"
+            | "agents.override.md"
+            | "claude.md"
+            | "gemini.md"
+            | "codeowners"
+            | "copilot-instructions.md"
+            | ".cursorrules"
+            | ".gitignore"
+            | ".gitattributes"
+            | ".gitmodules"
+            | ".npmrc"
+    ) || leaf.ends_with(".instructions.md")
+        || lower.split('/').any(|part| {
+            matches!(
+                part,
+                ".agents" | ".claude" | ".codex" | ".gemini" | ".cursor" | ".husky" | "hooks"
+            )
+        })
+}
+
 pub(super) fn relevant(path: &str, guides: &BTreeSet<String>) -> bool {
     let lower = path.to_ascii_lowercase();
     let leaf = lower.rsplit('/').next().unwrap_or_default();
     guides.contains(path)
-        || lower.split('/').any(|part| {
-            matches!(
-                part,
-                ".agents"
-                    | ".claude"
-                    | ".codex"
-                    | ".gemini"
-                    | ".github"
-                    | ".cursor"
-                    | ".husky"
-                    | "scripts"
-                    | "hooks"
-                    | "gradle"
-            )
-        })
+        || policy_path(&lower)
+        || lower
+            .split('/')
+            .any(|part| matches!(part, ".github" | "scripts" | "gradle"))
         || matches!(
             leaf,
-            "agents.md"
-                | "agents.override.md"
-                | "claude.md"
-                | "gemini.md"
-                | ".gitignore"
-                | ".gitattributes"
-                | ".gitmodules"
-                | ".npmrc"
-                | "makefile"
+            "makefile"
                 | "dockerfile"
                 | "gemfile"
                 | "podfile"
@@ -742,7 +751,7 @@ fn inspect_inputs(
     reference: &str,
     explicit: bool,
     live: bool,
-) -> Result<(BTreeMap<String, String>, u64)> {
+) -> Result<(BTreeMap<String, String>, u64, bool)> {
     let guides = guidance(db, task, project)?;
     let mut watched = guides.clone();
     let mut checks = db.prepare(
@@ -768,13 +777,8 @@ fn inspect_inputs(
         watched.insert(path);
     }
     let (mut inputs, bytes) = tree(repo, selected, &watched)?;
-    if selected != reference && !explicit {
-        let (original, _) = tree(repo, reference, &watched)?;
-        ensure!(
-            original == inputs,
-            "Project instructions, scripts or package files changed. Review workspace setup."
-        );
-    }
+    let inputs_changed =
+        selected != reference && !explicit && tree(repo, reference, &watched)?.0 != inputs;
     ensure!(
         watched
             .difference(&guides)
@@ -834,7 +838,7 @@ fn inspect_inputs(
         inputs.insert(format!("working/{path}"), live);
     }
     inputs.extend(local_policy(repo)?);
-    Ok((inputs, bytes))
+    Ok((inputs, bytes, inputs_changed))
 }
 
 struct Candidate {
@@ -850,6 +854,7 @@ pub(crate) struct Inspection {
     head: String,
     checkout: Value,
     inputs: BTreeMap<String, String>,
+    inputs_changed: bool,
     copies: Vec<setup::CopyInput>,
     commands: Vec<String>,
     free: u64,
@@ -890,11 +895,23 @@ impl Inspection {
     }
 
     pub(crate) fn queue_new_trip(self, tx: &Transaction<'_>, task: &str) -> Result<()> {
-        ensure!(ordinary(tx,task)? && self.free >= self.required && tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM task_starting_branches b JOIN task_workflow_selections s ON s.task_id=b.task_id
-              WHERE b.task_id=?1 AND b.branch=?2 AND b.selected_tip=?3 AND s.family='trip')",
-            params![task,self.branch,self.head], |r|r.get::<_,bool>(0))?,
-            "Review the new task workspace before queuing.");
+        // Only the replacement transaction binds a held draft. A Ready task
+        // must still match the registered inputs before automatic setup.
+        ensure!(
+            ordinary(tx, task)?
+                && self.free >= self.required
+                && tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM task_starting_branches b
+                     JOIN task_workflow_selections s ON s.task_id=b.task_id
+                     JOIN tasks t ON t.id=b.task_id
+                     WHERE b.task_id=?1 AND b.branch=?2 AND b.selected_tip=?3 AND s.family='trip'
+                       AND (NOT ?4 OR (t.lifecycle='backlog' AND t.ready_at IS NULL
+                         AND s.admission_state='draft' AND s.allow_parallel=0)))",
+                    params![task, self.branch, self.head, self.inputs_changed],
+                    |r| r.get::<_, bool>(0)
+                )?,
+            "Review the new task workspace before queuing."
+        );
         save(tx, task, &self.bind(tx, task)?.review, false)
     }
 }
@@ -942,10 +959,14 @@ fn candidate(
         })?;
     let (repo, reference) = starting_project(db, &project, task)?;
     let choice = super::branch::selected(db, task, &repo, requested, explicit)?;
-    inspect_candidate(
+    let inspection = inspect_candidate(
         db, task, &project, repo, reference, choice, files, commands, explicit,
-    )?
-    .bind(db, task)
+    )?;
+    ensure!(
+        !inspection.inputs_changed,
+        "Project instructions, scripts or package files changed. Review workspace setup."
+    );
+    inspection.bind(db, task)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -972,7 +993,7 @@ fn inspect_candidate(
     }
     let live = repo.head == head && repo.branch.as_deref() == Some(branch.as_str());
     check_checkout(&repo, &head, &extra, live)?;
-    let (mut inputs, size) =
+    let (mut inputs, size, inputs_changed) =
         inspect_inputs(db, task, project, &repo, &head, &reference, explicit, live)?;
     let commit = crate::delivery::round::policy(&repo, storage(db)?)?;
     ensure!(!cfg!(target_os="macos") || (files.is_empty() && commands.is_empty()) ||
@@ -1035,6 +1056,7 @@ fn inspect_candidate(
         branch,
         head,
         inputs,
+        inputs_changed,
         copies,
         commands: commands.to_vec(),
         free,
@@ -1166,6 +1188,7 @@ pub(crate) fn prepare_queue(db: &Connection, task: &str) -> Result<Option<QueueR
     }
     if let Some(existing) = saved(db, task)? {
         let selected = current(db, task, &existing)?;
+        crate::delivery::target::materialize::activation::queue(db, task, &selected.review.base)?;
         return Ok(Some(QueueReview {
             base: selected.review.base,
             review: existing.review,
@@ -1275,6 +1298,7 @@ pub(crate) fn selected_base(db: &Connection, task: &str) -> Result<Option<String
 pub(crate) struct ReservationWrite;
 
 pub(crate) fn reserve(tx: &Transaction<'_>, task: &str, selected: &str) -> Result<String> {
+    crate::delivery::target::materialize::activation::queue(tx, task, selected)?;
     if let Some(base) = selected_base(tx, task)? {
         let pin = input(tx, task)?.map_or_else(|| base.clone(), |i| i.commit);
         ensure!(
@@ -1518,11 +1542,22 @@ pub(crate) fn check_binding(db: &Connection, attempt: &str) -> Result<Option<Str
 }
 
 pub(crate) fn setup_binding(db: &Connection, attempt: &str) -> Result<Option<String>> {
+    binding(db, attempt, false)
+}
+
+// The activation proof checks the exact reservation or recovery tuple separately.
+// Its file intent must survive the transition to needs_recovery.
+pub(crate) fn replay_binding(db: &Connection, attempt: &str) -> Result<Option<String>> {
+    binding(db, attempt, true)
+}
+
+fn binding(db: &Connection, attempt: &str, replay: bool) -> Result<Option<String>> {
     let Some((task, base)) = pin_binding(db, attempt)? else {
         return Ok(None);
     };
     let facts: String = db.query_row(
-        "SELECT json_array(t.version,a.status,w.id,w.path,w.state,
+        "SELECT json_array(CASE WHEN NOT ?2 THEN t.version END,
+        CASE WHEN NOT ?2 THEN a.status END,w.id,w.path,CASE WHEN NOT ?2 THEN w.state END,
         w.worktree_head,w.policy_json,o.generation,o.state,o.head,q.review_json,b.branch,
         s.state,s.inventory_json,d.generation,
         (SELECT json_group_array(json_array(id,state,scope_hash,attempt_id) ORDER BY id)
@@ -1533,7 +1568,7 @@ pub(crate) fn setup_binding(db: &Connection, attempt: &str) -> Result<Option<Str
         LEFT JOIN workspace_setup_runs s ON s.workspace_id=w.id
         LEFT JOIN delivery_workspaces d ON d.workspace_id=w.id
         LEFT JOIN task_branch_owners o ON o.attempt_id=a.id WHERE a.id=?1",
-        [attempt],
+        params![attempt, replay],
         |r| r.get(0),
     )?;
     Ok(Some(json_hash(&(

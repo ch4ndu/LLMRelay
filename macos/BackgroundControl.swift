@@ -14,7 +14,7 @@ final class BackgroundControl {
         let draining: Bool
     }
 
-    struct Attention: Decodable {
+    struct Attention {
         struct Entry: Decodable {
             let attention_id, category: String
             let episode_key: String?
@@ -25,6 +25,7 @@ final class BackgroundControl {
         let count: Int
         let state: String
         let entries: [Entry]
+        var target_observation: String? = nil
 
         fileprivate func validate() throws {
             guard entries.count <= 100, count >= entries.count,
@@ -100,6 +101,28 @@ final class BackgroundControl {
     func cancel() {
         stream?.cancel()
         stream = nil
+    }
+}
+
+extension BackgroundControl.Attention: Decodable {
+    private enum Field: String, CodingKey {
+        case instance_key, incarnation, revision, count, state, entries, target_observation
+    }
+
+    init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: Field.self)
+        instance_key = try fields.decode(String.self, forKey: .instance_key)
+        incarnation = try fields.decode(String.self, forKey: .incarnation)
+        revision = try fields.decode(String.self, forKey: .revision)
+        count = try fields.decode(Int.self, forKey: .count)
+        state = try fields.decode(String.self, forKey: .state)
+        entries = try fields.decode([Entry].self, forKey: .entries)
+        // Older services omit the hint. An explicit null must not signal a disappearance.
+        if fields.contains(.target_observation) {
+            let digest = try fields.decode(String.self, forKey: .target_observation)
+            guard J.string(digest).validWorkspaceKey else { throw BackgroundControl.Failure.invalid }
+            target_observation = digest
+        }
     }
 }
 

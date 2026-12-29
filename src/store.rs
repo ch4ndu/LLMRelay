@@ -1,4 +1,5 @@
 use crate::auth;
+use crate::delivery::target::gate::{self, Step as TargetStep};
 use crate::diagnostics::baseline::{Outcome, Stage};
 use crate::domain::{
     AttachmentBinding, CapabilityIdentity, CapabilityProofInput, CmuxAttachmentControlDirective,
@@ -12,6 +13,7 @@ use crate::domain::{
     QualificationContract, RestartCandidateResult, RoleContext, RoleKind, RolePeerProvenance,
     RoleResultReport, SessionOwner, ValidationLaunchRequest,
 };
+use crate::operations::target_admission;
 use crate::providers::codex::CapacityFileIdentity;
 use anyhow::{anyhow, bail, Context, Result};
 use chrono::Utc;
@@ -3038,6 +3040,7 @@ impl InspectedReminder {
 
 #[derive(Clone, Debug)]
 pub struct RoleLaunchContext {
+    target_pin: Option<String>,
     pub task_id: String,
     pub workspace: std::path::PathBuf,
     pub config: crate::domain::RoleOverride,
@@ -6204,6 +6207,14 @@ impl Store {
         let lease_hash = lease.map(auth::hash_secret);
         let mut connection = self.admission_connection()?;
         let inspected = InspectedReminder::read(&mut connection, guidance_id, session_id)?;
+        let inherited = if inspected.is_none() {
+            Some(gate::inherited::Inspection::session(
+                &connection,
+                session_id,
+            )?)
+        } else {
+            None
+        };
         let transaction =
             connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let now = Utc::now().to_rfc3339();
@@ -6212,6 +6223,19 @@ impl Store {
             reminder.recheck(&transaction)?;
         } else if is_report_reminder(&transaction, guidance_id)? {
             return Err(ReportReminderRefused("The guidance reservation changed.".into()).into());
+        }
+        if let Some(inherited) = inherited {
+            if let Some(attempt) = transaction
+                .query_row(
+                    "SELECT attempt_id FROM guidance_messages WHERE id=?1 AND state='queued'",
+                    [guidance_id],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?
+            {
+                inherited.recheck(&transaction, &attempt)?;
+                gate::ordinary(&transaction, &attempt, TargetStep::InitialWork)?;
+            }
         }
         require_no_session_provider_failure_hold(&transaction, session_id)?;
         require_session_failure_stop_released(&transaction, session_id)?;
@@ -6555,6 +6579,7 @@ impl Store {
             crate::delivery::round::live(self, attempt)?;
         }
         if let Some(session) = &checked {
+            gate::inherited::inspect(&read, &session.attempt).context(gate::Held)?;
             if !crate::workflow::task_access::can_advance_in(&read, &session.attempt)? {
                 bail!("The task's access changed before launch. Refresh the task and review its permissions.")
             }
@@ -6585,6 +6610,13 @@ impl Store {
             [session_id], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)),
         ).optional()?;
         if let Some((attempt, trip_role, direct_writer)) = attempt {
+            // The target pin also covers local access. Report a withdrawn session binding first.
+            crate::trip::first_use::require_session(
+                &connection,
+                session_id,
+                &self.compatibility_bundles,
+            )?;
+            target_admission::spawn(&connection, session_id, transcript_epoch)?;
             if reviewer.is_some() {
                 crate::delivery::round::require(&connection, &attempt)?;
             }
@@ -6603,11 +6635,6 @@ impl Store {
                 }
             }
             crate::workflow::require_supported_attempt_execution(&connection, &attempt)?;
-            crate::trip::first_use::require_session(
-                &connection,
-                session_id,
-                &self.compatibility_bundles,
-            )?;
             if direct_writer {
                 if dispatch_enabled
                     .is_some_and(|enabled| !enabled.load(std::sync::atomic::Ordering::SeqCst))
@@ -9161,6 +9188,11 @@ impl Store {
         setup_runtime_probe: Option<bool>,
         dry_run: bool,
     ) -> Result<RoleLaunchContext> {
+        let target = if dry_run || role.is_reviewer() {
+            None
+        } else {
+            gate::prepare(self, attempt_id, TargetStep::InitialWork)?
+        };
         let mut connection = self.lock()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let verifying: bool=transaction.query_row("SELECT EXISTS(SELECT 1 FROM controls WHERE attempt_id=?1 AND kind='main_checkout_verify'
@@ -9314,6 +9346,9 @@ impl Store {
             bail!("only implementer authority can be scoped to an implementation lane")
         }
         let lane_id = if role == RoleKind::Implementer && lane_key != "default" {
+            if gate::inherited::linked(&transaction, attempt_id)? {
+                bail!(gate::inherited::SINGLE_WRITER)
+            }
             transaction.query_row(
                 "SELECT l.id FROM implementation_lanes l WHERE l.attempt_id=?1 AND l.lane_key=?2 AND l.state='admitted'
                    AND NOT EXISTS(SELECT 1 FROM json_each(l.dependencies_json) dependency
@@ -9390,11 +9425,17 @@ impl Store {
             bail!("attempt is held by a pending control or recovery decision")
         }
         let permit_id = uuid::Uuid::new_v4().to_string();
+        let target_pin = if dry_run {
+            None
+        } else {
+            target_admission::launch(&transaction, attempt_id, role, target.as_ref())?
+        };
         if !dry_run {
             transaction.execute("INSERT INTO launch_permits(id,attempt_id,role,settings_revision,state,created_at,validation_dispatch,setup_permit_id,lane_id) VALUES(?1,?2,?3,?4,'issued',?5,?6,?7,?8)",params![permit_id,attempt_id,role.to_string(),revision,Utc::now().to_rfc3339(),validation_dispatch,setup_permit_id,lane_id])?;
             transaction.commit()?;
         }
         Ok(RoleLaunchContext {
+            target_pin,
             task_id,
             workspace: workspace.into(),
             config: resolved_config,
@@ -9432,6 +9473,15 @@ impl Store {
         intent_id: &str,
         validation_dispatch: bool,
     ) -> Result<RoleLaunchContext> {
+        let inherited = {
+            let reader = self.admission_connection()?;
+            let attempt: String = reader.query_row(
+                "SELECT attempt_id FROM switch_intents WHERE id=?1 AND state='ready_for_dispatch'",
+                [intent_id],
+                |r| r.get(0),
+            )?;
+            gate::inherited::Inspection::read(&reader, &attempt)?
+        };
         let mut connection = self.lock()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let (attempt_id,task_id,role_text,revision,config_json,workspace,phase,attempt_status,lifecycle,attention,workflow_version,workflow_hash):(String,String,String,i64,String,String,String,String,String,String,String,String)=transaction.query_row(
@@ -9548,6 +9598,8 @@ impl Store {
         }
         let permit_id = uuid::Uuid::new_v4().to_string();
         let now = Utc::now().to_rfc3339();
+        inherited.recheck(&transaction, &attempt_id)?;
+        let target_pin = target_admission::launch(&transaction, &attempt_id, role, None)?;
         transaction.execute("INSERT INTO launch_permits(id,attempt_id,role,settings_revision,switch_intent_id,state,created_at,validation_dispatch,setup_permit_id,lane_id) VALUES(?1,?2,?3,?4,?5,'issued',?6,?7,?8,?9)",params![permit_id,attempt_id,role_text,revision,intent_id,now,validation_dispatch,setup_permit_id,old_lane])?;
         if validation_dispatch {
             let changed = transaction.execute(
@@ -9560,6 +9612,7 @@ impl Store {
         }
         transaction.commit()?;
         Ok(RoleLaunchContext {
+            target_pin,
             task_id,
             workspace: workspace.into(),
             config,
@@ -9872,6 +9925,10 @@ impl Store {
             params![context.workspace.to_string_lossy(),context.permit_id],
             |row| row.get(0),
         )?;
+        anyhow::ensure!(
+            gate::pin(&transaction, &attempt_id).context(gate::Held)? == context.target_pin,
+            gate::Held
+        );
         let main = config.security_policy.get("checkout_scope").is_some();
         require_main_readonly_command_binding(&transaction, &attempt_id, config)?;
         let pending_main_verification: bool = transaction.query_row(
@@ -10232,6 +10289,15 @@ impl Store {
         {
             bail!("The launch permit changed before its role generation was reserved")
         }
+        target_admission::bind_session(
+            &transaction,
+            &context.session_id,
+            &context.transcript_epoch,
+        )?;
+        anyhow::ensure!(
+            gate::pin(&transaction, &attempt_id).context(gate::Held)? == context.target_pin,
+            gate::Held
+        );
         transaction.commit()?;
         Ok(BrowserLaunchReservation::Reserved)
     }
@@ -14142,6 +14208,8 @@ impl Store {
         prompt_hash: Option<&str>,
     ) -> Result<BrowserLaunchReservation> {
         self.require_execution_unheld("session resume reservations")?;
+        let inherited =
+            gate::inherited::Inspection::session(&self.admission_connection()?, session_id);
         self.check_checkout_preparation(launch.security_policy.get("checkout_scope"))?;
         {
             let connection = self.lock()?;
@@ -14168,6 +14236,8 @@ impl Store {
             "SELECT rg.attempt_id,s.setup_permit_id,a.status FROM sessions s JOIN role_generations rg ON rg.id=s.role_generation_id JOIN attempts a ON a.id=rg.attempt_id WHERE s.id=?1",
             params![session_id], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?))
         )?;
+        inherited?.recheck(&transaction, &admission_attempt)?;
+        gate::ordinary(&transaction, &admission_attempt, TargetStep::FreshWork)?;
         let main = launch.security_policy.get("checkout_scope").is_some();
         let task: String = transaction.query_row(
             "SELECT task_id FROM attempts WHERE id=?1",
@@ -14608,6 +14678,8 @@ impl Store {
             crate::review::reserve_review_resume(&transaction, session_id, epoch, false)?;
         }
         transaction.execute("UPDATE review_requests SET resume_count=resume_count+1,updated_at=?1 WHERE session_id=?2 AND delivery_state='delivered'",params![now,session_id])?;
+        target_admission::bind_session(&transaction, session_id, epoch)?;
+        gate::ordinary(&transaction, &admission_attempt, TargetStep::FreshWork)?;
         transaction.commit()?;
         Ok(BrowserLaunchReservation::Reserved)
     }
@@ -14791,6 +14863,20 @@ impl Store {
         if let Some(existing) = check_reservation(&read)? {
             return Ok(existing);
         }
+        let inherited = if launch.role.is_reviewer() {
+            Some(gate::inherited::Inspection::session(&read, session_id)?)
+        } else {
+            None
+        };
+        let target = if !launch.role.is_reviewer() {
+            let attempt: String = read.query_row(
+                "SELECT g.attempt_id FROM sessions s JOIN role_generations g ON g.id=s.role_generation_id
+                 WHERE s.id=?1", [session_id], |r| r.get(0),
+            )?;
+            gate::prepare(self, &attempt, TargetStep::FreshWork)?
+        } else {
+            None
+        };
         let checked = crate::workspace::admission::Session::read(&read, session_id)?;
         let prepared = checked.is_some();
         let tx = if let Some(session) = checked {
@@ -14866,6 +14952,9 @@ impl Store {
             "SELECT rg.attempt_id,s.setup_permit_id FROM sessions s JOIN role_generations rg ON rg.id=s.role_generation_id WHERE s.id=?1",
             params![session_id], |row| Ok((row.get(0)?,row.get(1)?))
         )?;
+        if let Some(inherited) = inherited {
+            inherited.recheck(&tx, &admission_attempt)?;
+        }
         let main = launch.security_policy.get("checkout_scope").is_some();
         let task: String = tx.query_row(
             "SELECT task_id FROM attempts WHERE id=?1",
@@ -14966,6 +15055,12 @@ impl Store {
                 bail!("The prepared reviewer input differs from the reserved recheck.")
             }
             turn.bind(&tx, &self.compatibility_bundles, &now)?;
+        } else if let Some(permit) = &target {
+            permit
+                .recheck(&tx, &attempt, TargetStep::FreshWork)
+                .context(gate::Held)?;
+        } else {
+            gate::ordinary(&tx, &attempt, TargetStep::FreshWork)?;
         }
         let (lifecycle_current, phase_allowed, review_current, held_workflow_validation): (bool, bool, bool, bool) = tx.query_row(
             "SELECT a.status IN ('running','needs_input','held') AND t.lifecycle IN ('in_progress','validation','awaiting_review') AND t.archived_at IS NULL,
@@ -15102,6 +15197,16 @@ impl Store {
             crate::review::reserve_review_resume(&tx, session_id, epoch, retained.is_some())?;
         }
         tx.execute("UPDATE review_requests SET resume_count=resume_count+1,updated_at=?1 WHERE session_id=?2 AND delivery_state='delivered'",params![now,session_id])?;
+        target_admission::bind_session(&tx, session_id, epoch)?;
+        if let Some(turn) = retained {
+            target_admission::review(&tx, &attempt, &turn.request)?;
+        } else if let Some(permit) = &target {
+            permit
+                .recheck_binding(&tx, &attempt, TargetStep::FreshWork)
+                .context(gate::Held)?;
+        } else {
+            gate::ordinary(&tx, &attempt, TargetStep::FreshWork)?;
+        }
         tx.commit()?;
         Ok(BrowserLaunchReservation::Reserved)
     }
@@ -17570,6 +17675,7 @@ impl Store {
         human: Option<&SingleAgentResumeBinding<'_>>,
     ) -> Result<()> {
         self.require_execution_unheld("Single agent resume reservations")?;
+        let admission = gate::prepare(self, &context.attempt_id, TargetStep::FreshWork);
         let target = context
             .resume
             .as_ref()
@@ -17583,6 +17689,13 @@ impl Store {
         if existing_schedule_reservation_in(&transaction, context, launch, true)? {
             return Ok(());
         }
+        let admission = admission?;
+        target_admission::single(
+            &transaction,
+            &context.attempt_id,
+            TargetStep::FreshWork,
+            admission.as_ref(),
+        )?;
         let schedule_binding = crate::recipes::reserve_schedule_invocation_in(
             &transaction,
             &self.compatibility_bundles,
@@ -17809,6 +17922,16 @@ impl Store {
                 ],
             )?;
         }
+        target_admission::bind_session(
+            &transaction,
+            &context.session_id,
+            &context.transcript_epoch,
+        )?;
+        if let Some(permit) = admission {
+            permit
+                .single_reserved(&transaction, released)
+                .context(gate::Held)?;
+        }
         transaction.commit()?;
         Ok(())
     }
@@ -17821,6 +17944,7 @@ impl Store {
         launch: &crate::providers::SingleAgentLaunch,
     ) -> Result<()> {
         self.require_execution_unheld("Single agent launch reservations")?;
+        let admission = gate::prepare(self, &context.attempt_id, TargetStep::InitialWork);
         if context.verification
             && launch
                 .identity
@@ -17839,6 +17963,13 @@ impl Store {
         if existing_schedule_reservation_in(&transaction, context, launch, false)? {
             return Ok(());
         }
+        let admission = admission?;
+        target_admission::single(
+            &transaction,
+            &context.attempt_id,
+            TargetStep::InitialWork,
+            admission.as_ref(),
+        )?;
         let schedule_binding = crate::recipes::reserve_schedule_invocation_in(
             &transaction,
             &self.compatibility_bundles,
@@ -17972,6 +18103,16 @@ impl Store {
             ],
         )?;
         bind_codex_proof(&transaction, &context.session_id, &now)?;
+        target_admission::bind_session(
+            &transaction,
+            &context.session_id,
+            &context.transcript_epoch,
+        )?;
+        if let Some(permit) = admission {
+            permit
+                .single_reserved(&transaction, false)
+                .context(gate::Held)?;
+        }
         transaction.commit()?;
         Ok(())
     }

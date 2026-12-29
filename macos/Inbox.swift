@@ -296,7 +296,7 @@ struct AllProjects: View {
 
     private func taskRow(_ ticket: WorkspaceTicket, revision: String, reason: String?) -> some View {
         let outcome = ticket.task["active_attempt"]["progression"]
-        let status = outcome.acceptanceLabel ?? ticket.status
+        let status = outcome.exceptionAccepted ? (outcome.acceptanceLabel ?? ticket.status) : ticket.status
         let warning = outcome.exceptionAccepted || ticket.lane == .attention
         return Button {
             model.openBoardTicket(ticket, revision: revision)

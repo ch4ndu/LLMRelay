@@ -1,5 +1,21 @@
 import SwiftUI
 
+extension DesktopRequest {
+    func replacementRemoteRetry(in snapshot: J) -> J? {
+        guard path == "/api/command", kind == "retry_workspace_reservation", let body else { return nil }
+        // A failed retry replaces the original replacement_remote stage with the failed preparation step.
+        let linked = snapshot["target_notices"].items.contains {
+            $0.matches(body, "task_id", "attempt_id") && $0["other_task_id"].present
+        }
+        return snapshot["recovery"].items.first { record in
+            let detail = record["detail"]
+            return record["state"] == "attention_required" && record.matches(body, "attempt_id") &&
+                detail["kind"] == "workspace_reservation" && detail.matches(body, "task_id", "attempt_id", "workspace_id") &&
+                (detail["observed_filesystem"]["stage"] == "replacement_remote" || linked)
+        }
+    }
+}
+
 extension J {
     func delivery(for target: J) -> J {
         guard target.deliveryTargetValid else { return .null }
@@ -24,7 +40,7 @@ extension J {
 
     var deliveryLabel: String {
         switch self["state"].text {
-        case "local": return "No merge recorded"
+        case "local": return "No pull request recorded for this result"
         case "ready": return "Ready for pull request review"
         case "blocked": return "Pull request unavailable"
         case "pushing": return "Push in progress"
@@ -35,7 +51,7 @@ extension J {
         case "closed": return "Pull request closed without merge"
         case "merging": return "Merge in progress"
         case "queued": return "Merge queued · Not confirmed"
-        case "merged": return "Merge confirmed"
+        case "merged": return "GitHub merge confirmed"
         case "interrupted", "failed", "conflict": return desktopWords(self["state"].text) + " · Check the PR outcome before continuing"
         case "rework": return "Changes requested locally · PR unchanged"
         default: return "Delivery status unknown"
@@ -44,7 +60,7 @@ extension J {
 
     var deliveryStatusLines: [String] {
         var lines = [deliveryLabel]
-        if self["commit"].present { lines.append("Verified local commit · " + self["commit"].text) }
+        if self["commit"].present { lines.append("Accepted task commit · " + self["commit"].text) }
         if self["merged_commit"].present { lines.append("Merged revision · " + self["merged_commit"].text) }
         if self["operation_id"].present { lines.append("Last request · " + self["operation_id"].text) }
         if self["state"].oneOf("failed", "interrupted", "creating"), self["remote_head"].present,
@@ -57,6 +73,19 @@ extension J {
 }
 
 extension SavedMutation {
+    func targetReviewLookup(in snapshot: J, client: NativeClient) async throws -> J {
+        let task = snapshot.row("tasks", taskID)
+        let scope = task.targetReviewScope
+        guard identity == client.identity, snapshot["incarnation"].text == identity.incarnation,
+              let request, request.isTargetReview, let command = request.body,
+              scope.sameTargetReviewOwner(command["target"]),
+              snapshot.targetReviewPins(projectID: projectID, taskID: taskID) != nil else { throw DesktopError.stale }
+        let view = try await client.read("/api/delivery/target", body: scope.targetReviewQuery(lookup: .string(operationID)))
+        guard view.matchesTargetReviewPlan(in: snapshot),
+              view["receipt"].isNull || view["receipt"]["request"] == command else { throw DesktopError.uncertain }
+        return view
+    }
+
     var inspectionDetail: String {
         if request?.historicalDelivery == true {
             return "Earlier copy request. Inspect the original files and task. The request cannot be resent."
@@ -90,8 +119,11 @@ extension SavedMutation {
         guard current["operation_id"].text == operationID, current["target"].sameDeliveryTarget(target) else {
             return "The service has not confirmed this request ID. Inspect the original task before removing the local record. Nothing was resent."
         }
-        return (["The operation ID matches this saved result. Nothing was resent."] + current.deliveryStatusLines)
-            .joined(separator: "\n")
+        var lines = ["The operation ID matches this saved result. Nothing was resent."] + current.deliveryStatusLines
+        if deliveryScope?["action"] == "create", current["state"] == "pushed" {
+            lines.append(DeliveryAction.afterPush)
+        }
+        return lines.joined(separator: "\n")
     }
 }
 
