@@ -311,57 +311,91 @@ func writerTestStatus(_ task: J, project: J, state: J) -> String {
     }
 }
 
-private struct ProviderObservation {
+struct ProviderObservation {
     let installation: J
     let checks: [J]
     let hash: String
     let checked = Date()
     var agy: J = .null
 
-    func check(_ choice: ModelChoice) -> J? {
+    fileprivate func check(_ choice: ModelChoice) -> J? {
         checks.first { ModelChoice($0).payload == choice.payload }
+    }
+
+    func claudeSuggestions(for role: String) -> (choices: [TicketRole], issue: String?) {
+        let trip = role == "single_agent" ? nil : RuntimeInspection(preview: [
+            "installations": [installation], "checks": .array(checks)
+        ])
+        func issue(_ choice: ModelChoice) -> String? {
+            if let trip { return trip.issue(choice.payload, role: role) }
+            return modeIssue("writer", choice: choice)
+        }
+        let presets = [ModelChoice.claudeOpus56, .claudeOpus56Medium, ModelChoice(provider: "claude")]
+        let choices = presets.compactMap { issue($0) == nil ? TicketRole($0.payload) : nil }
+        return (choices, choices.isEmpty ? issue(.claudeOpus56) : nil)
     }
 }
 
 private struct SetupClaudeKey: EnvironmentKey {
-    struct Status {
-        let observation: ProviderObservation?
-        let checking: Bool
-    }
-    static let defaultValue = Status(observation: nil, checking: false)
+    static let defaultValue: ProviderInspections? = nil
 }
 
 private extension EnvironmentValues {
-    var setupClaude: SetupClaudeKey.Status {
+    var setupClaude: ProviderInspections? {
         get { self[SetupClaudeKey.self] }
         set { self[SetupClaudeKey.self] = newValue }
     }
 }
 
 @MainActor
+struct ClaudeModelLookup: DynamicProperty {
+    @ObservedObject var inspections: ProviderInspections
+
+    init(setup: ProviderInspections?, standalone: ProviderInspections) {
+        inspections = setup ?? standalone
+    }
+
+    var checking: Bool { inspections.checking.contains("claude") }
+    var failure: String? { inspections.failures["claude"] }
+
+    func suggestions(for role: String) -> (choices: [TicketRole], issue: String?)? {
+        inspections.current("claude")?.claudeSuggestions(for: role)
+    }
+}
+
+@MainActor
 struct ClaudeTaskModels: View {
-    @ObservedObject var model: DesktopModel
-    let single: Bool
+    let model: DesktopModel
+    let role: String
     @Binding var choice: TicketRole
     @Environment(\.setupClaude) private var setup
-    @StateObject private var lookup = ProviderInspections()
+    @StateObject private var standalone = ProviderInspections()
 
     var body: some View {
-        let observation = setup.observation ?? lookup.current("claude")
-        let mode = single ? "writer" : "trip"
-        let choices = [ModelChoice.claudeOpus56, .claudeOpus56Medium, ModelChoice(provider: "claude")].filter {
-            guard let observation else { return false }
-            return observation.modeIssue(mode, choice: $0) == nil
-        }
+        ClaudeModelChoices(model: model, role: role, choice: $choice,
+                           lookup: ClaudeModelLookup(setup: setup, standalone: standalone))
+            .onDisappear { standalone.reset() }
+    }
+}
+
+@MainActor
+private struct ClaudeModelChoices: View {
+    @ObservedObject var model: DesktopModel
+    let role: String
+    @Binding var choice: TicketRole
+    var lookup: ClaudeModelLookup
+
+    var body: some View {
+        let suggestions = lookup.suggestions(for: role)
+        let choices = suggestions?.choices ?? []
         VStack(alignment: .leading, spacing: 5) {
             if choices.isEmpty {
-                let checking = setup.checking || lookup.checking.contains("claude")
-                Button(checking ? "Checking…" : "Find model suggestions") {
-                    lookup.checkLocalTools(["claude"], model: model)
-                }.disabled(checking || model.readOnly)
-                if let failure = lookup.failures["claude"] {
+                Button(lookup.checking ? "Checking…" : "Find model suggestions") {
+                    lookup.inspections.recheck("claude", model: model)
+                }.disabled(lookup.checking || model.readOnly)
+                if let failure = lookup.failure {
                     Text(verbatim: failure)
-                } else if let observation, let issue = observation.modeIssue(mode, choice: .claudeOpus56) {
+                } else if let issue = suggestions?.issue {
                     Text(verbatim: issue)
                 }
             } else {
@@ -370,7 +404,7 @@ struct ClaudeTaskModels: View {
                         let preset = choices[index]
                         let name = preset.model == ModelChoice.claudeOpus56.model ? "Opus 5.6" : "Opus 5.5"
                         Button(name + " · " + preset.effort.readable) {
-                            choice = TicketRole(preset.payload)
+                            choice = preset
                         }
                     }
                 }
@@ -379,7 +413,6 @@ struct ClaudeTaskModels: View {
                 }
             }
         }
-        .onDisappear { lookup.reset() }
     }
 }
 
@@ -461,8 +494,7 @@ struct SetupToolsVisit<Content: View>: View {
     var body: some View {
         let input = SetupToolsInput(model: model, scope: InspectionScope(model, visit: visit), active: active)
         content().environmentObject(inspections)
-            .environment(\.setupClaude, .init(observation: inspections.current("claude"),
-                                              checking: inspections.checking.contains("claude")))
+            .environment(\.setupClaude, inspections)
             .onAppear { update(input) }
             .onChange(of: input) { update($0) }
             .onDisappear {
@@ -612,6 +644,13 @@ final class ProviderInspections: ObservableObject {
         check(providers.filter { providerIDs.contains($0) }.map { ModelChoice(provider: $0) }, model: model)
     }
 
+    fileprivate func recheck(_ provider: String, model: DesktopModel) {
+        guard !checking.contains(provider) else { return }
+        // A different tool may still be finishing the batch that covered this provider.
+        covered.removeAll { $0["provider"].text == provider }
+        checkLocalTools([provider], model: model)
+    }
+
     fileprivate func check(_ choices: [ModelChoice], model: DesktopModel) {
         guard !model.readOnly, !choices.isEmpty, choices.allSatisfy(\.valid) else { return }
         if let visitScope, !visitScope.matches(model) { return }
@@ -675,7 +714,8 @@ final class ProviderInspections: ObservableObject {
     }
 
     private func refresh(_ values: [J], model: DesktopModel, scope: InspectionScope) async throws {
-        let preview = try await inspectSelections(values, model: model)
+        // The role editor reuses these checks for Claude suggestions.
+        let preview = try await inspectSelections(values, model: model, trip: true)
         guard scope.matches(model) else { throw DesktopError.stale }
         var fresh: [String: ProviderObservation] = [:]
         for installation in preview["installations"].items {
@@ -704,12 +744,15 @@ final class ProviderInspections: ObservableObject {
         try Task.checkCancellation()
         guard scope.matches(model) else { throw DesktopError.stale }
         compatibility = status ?? .null
-        for (id, observation) in fresh {
-            results[id] = observation
-            previous[id] = nil
-            failures[id] = nil
-        }
+        for observation in fresh.values { record(observation) }
         if let agyFailure { failures["agy"] = agyFailure }
+    }
+
+    func record(_ observation: ProviderObservation) {
+        let id = observation.installation["provider"].text
+        results[id] = observation
+        previous[id] = nil
+        failures[id] = nil
     }
 }
 
@@ -753,12 +796,22 @@ private struct ProviderInspection: View {
     }
 }
 
-private func matchesLocalPreview(_ result: J, _ values: [J]) -> Bool {
+func matchesLocalPreview(_ result: J, _ values: [J], trip: Bool) -> Bool {
     let checks = result["checks"].items, installations = result["installations"].items
     let providers = Set(values.map { $0["provider"].text })
-    guard result["model_calls_required"] == 0, checks.count == values.count,
+    guard !values.isEmpty, result["model_calls_required"] == 0, checks.count == values.count,
           installations.count == providers.count, Set(installations.map { $0["provider"].text }) == providers,
           installations.allSatisfy({ $0["ready"] == true || $0["ready"] == false }) else { return false }
+    if trip && checks.contains(where: { $0.fields["trip_roles"] != nil }) {
+        let selections = values.map(TicketRole.init)
+        guard selections.allSatisfy(\.complete), Set(selections).count == selections.count else { return false }
+        var seen = Set<Int>()
+        return checks.allSatisfy { check in
+            guard let ordinal = check["ordinal"].number, let index = Int(exactly: ordinal),
+                  selections.indices.contains(index), seen.insert(index).inserted else { return false }
+            return check["plan"] == "unavailable" && TicketRole(check) == selections[index]
+        }
+    }
     return checks.enumerated().allSatisfy { index, check in
         check["ordinal"].number == Int64(index) && check["plan"] == "unavailable" &&
             values[index].fields.allSatisfy { check[$0.key] == $0.value }
@@ -766,11 +819,11 @@ private func matchesLocalPreview(_ result: J, _ values: [J]) -> Bool {
 }
 
 @MainActor
-func inspectSelections(_ selections: [J], model: DesktopModel) async throws -> J {
+func inspectSelections(_ selections: [J], model: DesktopModel, trip: Bool = false) async throws -> J {
     let request: J = ["kind": "provider_validation_preview", "selections": .array(selections)]
     let result = try await model.read("/api/operation", body: request)["result"]
     try Task.checkCancellation()
-    guard !selections.isEmpty, matchesLocalPreview(result, selections) else { throw DesktopError.invalid }
+    guard matchesLocalPreview(result, selections, trip: trip) else { throw DesktopError.invalid }
     model.providerInspections.invalidateChangedTools(result["installations"].items)
     return result
 }
@@ -801,6 +854,10 @@ func writerInspection(_ installation: J, check: J, model: DesktopModel, fullAcce
 
 func taskAccessProfileIssue(_ installation: J, single: Bool) -> String? {
     guard installation[single ? "writer_task_access" : "trip_task_access"] != true else { return nil }
+    return taskAccessPromptIssue(installation)
+}
+
+func taskAccessPromptIssue(_ installation: J) -> String {
     let version = installation["executable_version"].text
     let name = version.isEmpty ? "This agent" : version
     return "\(name) needs the usual prompts. Use those or choose another agent."
@@ -815,18 +872,17 @@ private func checkAgySignIn(_ installation: J, model: DesktopModel) async throws
 }
 
 @MainActor
-func preflightTripProbe(_ profile: J, model: DesktopModel, expectedVersion: String = "",
-                        submit: @escaping () -> Void) {
+func preflightTripProbe(_ probe: TripSessionProbe?, model: DesktopModel, submit: @escaping () -> Void) {
+    guard let probe else {
+        model.showError("Couldn’t confirm the session’s role, folder or access. Refresh and review the task.")
+        return
+    }
     let project = model.projectID, revision = model.state["revision"], identity = model.identity, page = model.page
     Task {
         do {
-            let (installation, check) = try await inspectSelection(profile, model: model)
-            if let reason = try tripProbeIssue(installation, check: check, expectedVersion: expectedVersion) {
-                model.showError(reason)
-                return
-            }
-            if let reason = try await checkAgySignIn(installation, model: model) {
-                model.showError(reason)
+            let local = try await RuntimeInspection.inspect([probe.profile], model: model)
+            if let reason = probe.issue(in: local) {
+                model.showError(probe.role.roleTitle + " · " + reason)
                 return
             }
             guard project == model.projectID, revision == model.state["revision"],
@@ -843,7 +899,7 @@ func preflightTripProbe(_ profile: J, model: DesktopModel, expectedVersion: Stri
 @MainActor
 func preflightTripResume(_ profile: J, model: DesktopModel, expectedVersion: String, submit: @escaping (String) -> Void) {
     guard !expectedVersion.isEmpty else {
-        preflightTripProbe(profile, model: model) { submit("") }
+        preflightTripProbe(TripSessionProbe(unversionedLaunch: profile), model: model) { submit("") }
         return
     }
     submit("Argus Prime checks the original \(expectedVersion) installation before resuming. If its files changed, review recovery options in Watch.")
@@ -862,22 +918,31 @@ func managerTerminalIssue(provider: J, supported: J) -> String? {
 
 func tripProbeIssue(_ installation: J, check: J, expectedVersion: String = "") throws -> String? {
     if let reason = try versionIssue(installation, mode: "trip") { return reason }
+    if let issue = tripVersionIssue(installation, expectedVersion: expectedVersion) { return issue }
+    return try profileIssue(installation, check: check, mode: "trip")
+}
+
+func tripVersionIssue(_ installation: J, expectedVersion: String) -> String? {
     let version = installation["executable_version"].text
     if !expectedVersion.isEmpty && version != expectedVersion {
         return "Prepared with \(expectedVersion). The service now sees \(version). Return to Project setup and check the team again."
     }
-    return try profileIssue(installation, check: check, mode: "trip")
+    return nil
 }
 
 func mainCheckoutIssue(_ installation: J, check: J, single: Bool) throws -> String? {
     let mode = single ? "writer" : "trip"
     if let issue = try versionIssue(installation, mode: mode) { return issue }
     if installation[mode + "_requires_worktree"].flag {
-        let provider = providerName(installation["provider"].text)
-        let feature = single ? "Single agent" : "TRIP"
-        return "Argus Prime can’t verify original folder access for \(provider) \(installation["executable_version"].text) in \(feature). Choose a different agent or Separate workspace."
+        return separateWorkspaceIssue(installation, single: single)
     }
     return try profileIssue(installation, check: check, mode: mode)
+}
+
+func separateWorkspaceIssue(_ installation: J, single: Bool) -> String {
+    let provider = providerName(installation["provider"].text)
+    let feature = single ? "Single agent" : "TRIP"
+    return "Argus Prime can’t verify original folder access for \(provider) \(installation["executable_version"].text) in \(feature). Choose a different agent or Separate workspace."
 }
 
 private func versionIssue(_ installation: J, mode: String) throws -> String? {
@@ -893,9 +958,12 @@ private func versionIssue(_ installation: J, mode: String) throws -> String? {
     return nil
 }
 
-// Only shorten a mismatch when the service names the same settings as this app.
 func settingsIssue(_ check: J, mode: String) -> String {
-    let issue = check[mode + "_profile_issue"].text
+    settingsIssue(check, issue: check[mode + "_profile_issue"].text)
+}
+
+// Only shorten a mismatch when the service names the same settings as this app.
+func settingsIssue(_ check: J, issue: String) -> String {
     guard !issue.isEmpty, let model = recommendedAgentModel(check["provider"].text),
           issue.contains(model), issue.contains("high effort") else { return issue }
     let effort = check["effort"].text
@@ -931,16 +999,20 @@ func writerProbeIssue(_ installation: J, check: J) throws -> String? {
     return try profileIssue(installation, check: check, mode: "writer")
 }
 
-func agyProbeIssue(_ installation: J, status: J) -> String? {
+func agyProbeIssue(_ installation: J, status: J, exactTripRole: Bool = false) -> String? {
     guard installation["provider"] == "agy", status["state"] == "installed",
           validAgyInspection(status), status["version"] == installation["executable_version"] else {
         return "The service couldn’t match the installed AGY version to this profile. Inspect the installation in AI tools."
     }
-    guard status["runtime"] == "interactive_role_tools_observed" else {
+    let supported = exactTripRole
+        ? status["version"] != "1.5.20" && status["runtime"] != "managed_sign_in_blocked_in_qualification"
+        : status["runtime"] == "interactive_role_tools_observed"
+    guard supported else {
         return "AGY \(status["version"].text) is unavailable for this check. Review supported versions in AI tools → Overview."
     }
     switch status["sign_in"].text {
-    case "cli_available", "unchecked": return nil
+    case "cli_available": return nil
+    case "unchecked" where !exactTripRole: return nil
     case "authentication_required": return "Open agy in Terminal as the user running Argus Prime and sign in."
     default: return "Couldn’t confirm Antigravity sign-in. Open agy in Terminal with this Mac account."
     }

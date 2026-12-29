@@ -360,11 +360,10 @@ private struct HandoffEditor: View {
                     scope.model.prepareReplacement(check)
                     return
                 }
-                let preview = try await RuntimeInspection.inspect([choice.config], model: scope.model)
+                let local = try await RuntimeInspection.inspect([choice.config], model: scope.model)
                 guard scope.current, request == binding else { throw DesktopError.stale }
-                let local = RuntimeInspection(preview: preview, fullAccess: false)
-                if let reason = local.issue(choice.config, expectedVersion: row["compatibility"]["observed_version"].text) {
-                    problem = reason
+                if let reason = local.issue(choice.config, role: "implementer", expectedVersion: row["compatibility"]["observed_version"].text) {
+                    problem = "Implementer · " + reason
                     return
                 }
                 if row["status"] == "first_use" && !local.installation(choice.config).mapsFirstUse("trip:implementer") {

@@ -35,40 +35,27 @@ func nextTeamPreparation(_ scope: PreparationScope, model: DesktopModel) async t
         }
         return .send(command)
     }
-    let roles = checkingTeam ? setupRoles : [request["role"].text]
+    var roles = checkingTeam ? setupRoles : [request["role"].text]
+    if !roles.contains("manager") { roles.append("manager") }
     let profiles = roles.compactMap { scope.roles[$0]?.config }
-    guard let manager = scope.roles["manager"], profiles.count == roles.count else {
+    guard profiles.count == roles.count else {
         return .blocked("The session changed. Refresh and check the team before continuing.")
     }
     let batch = command.grant?.key.hasPrefix("team-checks-") == true
-    let inspected = batch ? setupRoles.compactMap { scope.roles[$0]?.config } : profiles + [manager.config]
-    let preview = try await RuntimeInspection.inspect(inspected, model: model)
+    let inspected = batch ? setupRoles.compactMap { scope.roles[$0]?.config } : profiles
+    let local = try await RuntimeInspection.inspect(inspected, model: model)
     try Task.checkCancellation()
-    let local = RuntimeInspection(preview: preview, fullAccess: scope.fullAccess)
-    if let issue = managerTerminalIssue(local.installation(manager.config)) { return .blocked(issue) }
-    if !profiles.contains(manager.config), let issue = local.issue(manager.config) {
-        return .blocked("Manager · " + issue)
-    }
     for (role, profile) in zip(roles, profiles) {
-        if let issue = local.issue(profile) {
+        if let issue = local.issue(profile, role: role, main: scope.main, fullAccess: scope.fullAccess) {
             return .blocked(role.roleTitle + " · " + issue)
         }
         if localTeam && !local.installation(profile).mapsFirstUse("trip:" + role) {
             return .blocked("\(role.roleTitle) · No first-use mapping for \(providerName(profile["provider"].text)) on this Mac. Check AI tools or choose a different tool. For a supported version you can review paid tests in Project setup.")
         }
-        if scope.main, let check = preview["checks"].items.first(where: { TicketRole($0).config == profile }),
-           let issue = try mainCheckoutIssue(local.installation(profile), check: check, single: false) {
-            return .blocked(role.roleTitle + " · " + issue)
-        }
-    }
-    if let agy = profiles.first(where: { $0["provider"] == "agy" }) {
-        let status = try await model.read("/api/providers/agy/installation")
-        try Task.checkCancellation()
-        if let issue = agyProbeIssue(local.installation(agy), status: status) { return .blocked(issue) }
     }
     if var grant = command.grant, localTeam || batch || request["kind"] == "trip_setup_dispatch" {
-        guard preview["preview_hash"].present else { return .blocked("Return to Tools in setup and choose Check again.") }
-        grant.setupPreview = preview["preview_hash"].text
+        guard local.preview["preview_hash"].present else { return .blocked("Return to Tools in setup and choose Check again.") }
+        grant.setupPreview = local.preview["preview_hash"].text
         for profile in inspected {
             let version = local.installation(profile)["executable_version"]
             guard version.present else { return .blocked("Return to Tools and choose Check again to confirm the installed versions.") }

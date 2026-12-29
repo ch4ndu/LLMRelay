@@ -33,10 +33,6 @@ private extension J {
             || !workflow["reviewer_profile_revision_id"].isNull)
     }
     var mainCheckout: Bool { self["workflow"]["workspace_mode"] == "main_checkout" }
-    var workspaceCurrent: Bool {
-        let mode = self["workflow"].isNull ? J.string("isolated_worktree") : self["workflow"]["workspace_mode"]
-        return (mode == "isolated_worktree" || mode == "main_checkout") && self["workspace_mode"] == mode
-    }
     var finished: Bool { self["archived"].flag || self["lifecycle"].oneOf("done", "cancelled", "ended") }
     var editable: Bool {
         !finished && self["active_attempt"].isNull && (self["lifecycle"] == "backlog" || self["lifecycle"] == "ready")
@@ -53,6 +49,11 @@ private extension J {
 }
 
 extension J {
+    var workspaceCurrent: Bool {
+        let mode = self["workflow"].isNull ? J.string("isolated_worktree") : self["workflow"]["workspace_mode"]
+        return (mode == "isolated_worktree" || mode == "main_checkout") && self["workspace_mode"] == mode
+    }
+
     var canEditQueueOrder: Bool { editable && completeFields }
 
     var additionalTaskCriteria: [J] {
@@ -91,7 +92,7 @@ extension J {
     }
 }
 
-struct TicketRole: Equatable, Codable {
+struct TicketRole: Hashable, Codable {
     var provider: String
     var model: String
     var effort: String
@@ -1786,7 +1787,7 @@ private struct TicketEditor: View {
     let chooseProject: (String) -> Void
     @FocusState private var writingTitle: Bool
     @FocusState private var writingRequest: Bool
-    @State private var inspection: J = .null
+    @State private var inspection = RuntimeInspection(preview: .null)
     @State private var inspected: J = .null
     @State private var inspectionFailed = false
     @State private var retryInspection = 0
@@ -2173,10 +2174,10 @@ private struct TicketEditor: View {
         }
         guard inspected == inspectionKey, compatibilityIssue == nil else { return nil }
         for (role, profile) in plannedProfiles {
-            let installation = inspection["installations"].items.first { $0["provider"] == profile["provider"] } ?? .null
-            if let issue = taskAccessProfileIssue(installation, single: draft.workflow.single) {
-                return ticketLabel(role) + " · " + issue
-            }
+            let issue = draft.workflow.single
+                ? inspection.writerAccessIssue
+                : inspection.issue(profile, role: role, fullAccess: true)
+            if let issue { return ticketLabel(role) + " · " + issue }
         }
         return nil
     }
@@ -2333,7 +2334,7 @@ private struct TicketEditor: View {
 
     private var changedTool: String? {
         guard inspected == inspectionKey, currentWorkflowReady else { return nil }
-        return draft.workflow.changedTool(in: model.state, project: scope.project, profiles: plannedProfiles, inspection: inspection)
+        return draft.workflow.changedTool(in: model.state, project: scope.project, profiles: plannedProfiles, inspection: inspection.preview)
     }
 
     private var originalFolderIssue: String? {
@@ -2349,17 +2350,9 @@ private struct TicketEditor: View {
         if inspectionFailed { return "Couldn’t check installed tools. Save a draft or check again." }
         do {
             for (role, profile) in plannedProfiles {
-                let install = inspection["installations"].items.first { $0["provider"] == profile["provider"] } ?? .null
-                let check = inspection["checks"].items.first { row in
-                    ["provider", "model", "effort"].allSatisfy { row[$0] == profile[$0] }
-                } ?? .null
-                if role == "manager", let issue = managerTerminalIssue(install) { return issue }
-                let problem: String?
-                if main {
-                    problem = try mainCheckoutIssue(install, check: check, single: draft.workflow.single)
-                } else {
-                    problem = try draft.workflow.single ? writerProbeIssue(install, check: check) : tripProbeIssue(install, check: check)
-                }
+                let problem = try draft.workflow.single
+                    ? inspection.writerIssue(profile, main: main)
+                    : inspection.issue(profile, role: role, main: main)
                 if let problem { return ticketLabel(role) + " · " + problem }
             }
         } catch { return "Couldn’t confirm compatibility. Review installed tools in AI tools." }
@@ -2373,7 +2366,7 @@ private struct TicketEditor: View {
         inspectionFailed = false
         inspected = .null
         do {
-            let preview = try await RuntimeInspection.inspect(profiles, model: model)
+            let preview = try await RuntimeInspection.inspect(profiles, model: model, single: draft.workflow.single)
             guard !Task.isCancelled, inspectionKey == key else { return }
             inspection = preview
         } catch {
@@ -2510,7 +2503,7 @@ struct TicketRoleFields: View {
             if value.provider == "agy" {
                 AgyModelMenu(model: model, selection: $value.model, effort: $value.effort)
             } else if value.provider == "claude" {
-                ClaudeTaskModels(model: model, single: role == "single_agent", choice: $value)
+                ClaudeTaskModels(model: model, role: role, choice: $value)
                     .id(model.generation)
             }
             HStack {

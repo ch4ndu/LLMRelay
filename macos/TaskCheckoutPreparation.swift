@@ -13,15 +13,9 @@ func nextCheckoutPreparation(_ scope: PreparationScope, model: DesktopModel) asy
     // A queued or running check needs only the state snapshot. Avoid polling the CLIs while waiting.
     if let step = try checkout.next() { return step }
     let profiles = RunRole.tripOrder.compactMap { scope.roles[$0]?.config }
-    let preview = try await RuntimeInspection.inspect(profiles, model: model)
+    let local = try await RuntimeInspection.inspect(profiles, model: model)
     try Task.checkCancellation()
-    if let agy = profiles.first(where: { $0["provider"] == "agy" }) {
-        let local = RuntimeInspection(preview: preview, fullAccess: false)
-        let status = try await model.read("/api/providers/agy/installation")
-        try Task.checkCancellation()
-        if let issue = agyProbeIssue(local.installation(agy), status: status) { return .blocked(issue) }
-    }
-    guard let step = try checkout.next(preview: preview) else { throw DesktopError.stale }
+    guard let step = try checkout.next(local: local) else { throw DesktopError.stale }
     return step
 }
 
@@ -139,7 +133,7 @@ struct TaskCheckoutPreparation {
     }
 
     // A nil result requests a live, free version/sign-in check before the next paid action.
-    func next(preview: J? = nil) throws -> PreparationStep? {
+    func next(local: RuntimeInspection? = nil) throws -> PreparationStep? {
         guard bound, scope.writer == nil, workflow["family"] == "trip", scope.roles.count == order.count,
               order.allSatisfy({ role in
                   let setting = task.setting(role)
@@ -213,16 +207,14 @@ struct TaskCheckoutPreparation {
             let checked = Dictionary(uniqueKeysWithValues: zip(order, controls.map { $0["payload"]["executable_version"] }))
             return resumeManager(controls[0]["payload"], grant: try consent(controls, versions: checked))
         }
-        guard let preview else { return nil }
+        guard let local else { return nil }
         var versions: [String: J] = [:]
         for (index, role) in order.enumerated() {
-            guard let selected = scope.roles[role],
-                  let check = preview["checks"].items.first(where: { TicketRole($0) == selected }),
-                  let cli = preview["installations"].items.first(where: { $0["provider"].text == selected.provider })
-            else { return .blocked("Check the \(role.roleTitle) provider before continuing.") }
-            if let issue = try mainCheckoutIssue(cli, check: check, single: false) {
+            guard let selected = scope.roles[role] else { return review }
+            if let issue = local.issue(selected.config, role: role, main: true) {
                 return .blocked("\(role.roleTitle) · " + issue)
             }
+            let cli = local.installation(selected.config)
             if index < controls.count && controls[index]["payload"]["executable_version"] != cli["executable_version"] {
                 return .blocked("The \(role.roleTitle) provider changed. Review the task before continuing.")
             }

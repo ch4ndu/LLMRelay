@@ -897,22 +897,12 @@ final class TaskPreparation: ObservableObject {
 
     private func teamAccessIssue(_ model: DesktopModel) async throws -> String? {
         let profiles = RunRole.tripOrder.compactMap { roles[$0]?.config }
-        let preview = try await RuntimeInspection.inspect(profiles, model: model)
-        let local = RuntimeInspection(preview: preview, fullAccess: fullAccess)
+        guard profiles.count == RunRole.tripOrder.count else { throw DesktopError.stale }
+        let local = try await RuntimeInspection.inspect(profiles, model: model)
         for (role, profile) in zip(RunRole.tripOrder, profiles) {
-            let installation = local.installation(profile)
-            if let issue = local.issue(profile) {
+            if let issue = local.issue(profile, role: role, main: main, fullAccess: fullAccess) {
                 return role.roleTitle + " · " + issue
             }
-            if main {
-                guard let check = preview["checks"].items.first(where: { TicketRole($0).config == profile }) else {
-                    return "Check the \(role.roleTitle) provider before continuing."
-                }
-                if let issue = try mainCheckoutIssue(installation, check: check, single: false) {
-                    return role.roleTitle + " · " + issue
-                }
-            }
-            if role == "manager", let issue = managerTerminalIssue(installation) { return issue }
         }
         inspectedTeam = true
         return nil

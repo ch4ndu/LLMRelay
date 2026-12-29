@@ -1742,23 +1742,38 @@ func taskTeamProposal(project: J, setup: J, roles: [String: TicketRole], checks:
     return proposal
 }
 
-struct RuntimeInspection {
-    let preview: J
-    let fullAccess: Bool
-
+extension RuntimeInspection {
     @MainActor
-    static func inspect(_ profiles: [J], model: DesktopModel) async throws -> J {
+    static func inspect(_ profiles: [J], model: DesktopModel, single: Bool = false) async throws -> RuntimeInspection {
         var selections: [J] = []
-        for profile in profiles where profile.completeProfile {
+        for profile in profiles {
+            guard profile.completeProfile else { throw DesktopError.invalid }
             let selection: J = ["provider": profile["provider"], "model": profile["model"], "effort": profile["effort"]]
             if !selections.contains(selection) { selections.append(selection) }
         }
         guard !selections.isEmpty else { throw DesktopError.invalid }
-        return try await inspectSelections(selections, model: model)
+        let preview = try await inspectSelections(selections, model: model, trip: !single)
+        var status = J.null
+        if !single && selections.contains(where: { $0["provider"] == "agy" }) {
+            status = try await model.read("/api/providers/agy/installation")
+            try Task.checkCancellation()
+        }
+        return RuntimeInspection(preview: preview, agyStatus: status)
+    }
+
+    func writerIssue(_ profile: J, main: Bool) throws -> String? {
+        guard let tool = preview["installations"].items.first, tool["provider"] == profile["provider"],
+              let check = preview["checks"].items.first, check.matches(profile, "provider", "model", "effort")
+        else { throw DesktopError.invalid }
+        return try main ? mainCheckoutIssue(tool, check: check, single: true) : writerProbeIssue(tool, check: check)
+    }
+
+    var writerAccessIssue: String? {
+        taskAccessProfileIssue(preview["installations"].items.first ?? .null, single: true)
     }
 
     @MainActor
-    static func authorizationIssue(_ admission: J, model: DesktopModel, fullAccess: Bool) async throws -> String? {
+    static func authorizationIssue(_ admission: J, model: DesktopModel, main: Bool, fullAccess: Bool) async throws -> String? {
         let probes = admission["probes"].items
         let requested = probes.filter { ["pending_approval", "authorized"].contains($0["state"].text) }
         guard !requested.isEmpty, admission["fresh_call_count"].number == Int64(requested.count),
@@ -1768,37 +1783,14 @@ struct RuntimeInspection {
                   ["pending_approval", "authorized", "current"].contains($0["state"].text) }) else {
             return "The task checks changed. Refresh and reopen the task."
         }
-        let preview = try await inspect(probes.map { $0["profile"] }, model: model)
-        let local = RuntimeInspection(preview: preview, fullAccess: fullAccess)
+        let local = try await inspect(probes.map { $0["profile"] }, model: model)
         for probe in probes {
-            if let issue = local.issue(probe["profile"], expectedVersion: probe["executable_version"].text) {
-                return probe["role"].text.roleTitle + " · " + issue
+            let role = probe["role"].text
+            if let issue = local.issue(probe["profile"], role: role, expectedVersion: probe["executable_version"].text,
+                                       main: main, fullAccess: fullAccess) {
+                return role.roleTitle + " · " + issue
             }
         }
-        if let agy = requested.first(where: { $0["profile"]["provider"] == "agy" }) {
-            let status = try await model.read("/api/providers/agy/installation")
-            try Task.checkCancellation()
-            return agyProbeIssue(local.installation(agy["profile"]), status: status)
-        }
         return nil
-    }
-
-    func installation(_ profile: J) -> J {
-        preview["installations"].items.first { $0["provider"] == profile["provider"] } ?? .null
-    }
-
-    @MainActor
-    func issue(_ profile: J, expectedVersion: String = "") -> String? {
-        let check = preview["checks"].items.first { row in
-            ["provider", "model", "effort"].allSatisfy { row[$0] == profile[$0] }
-        }
-        guard let check else { return "No local check matched this profile." }
-        do {
-            let cli = installation(profile)
-            if let reason = try tripProbeIssue(cli, check: check, expectedVersion: expectedVersion) { return reason }
-            return fullAccess ? taskAccessProfileIssue(cli, single: false) : nil
-        } catch {
-            return "The service could not confirm compatibility. Check the service version and inspect again."
-        }
     }
 }

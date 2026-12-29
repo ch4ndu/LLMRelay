@@ -30,6 +30,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 pub(crate) mod direct_writer;
 mod manager_notice;
+mod provider_validation_roles;
 mod receipt;
 pub mod task_reports;
 
@@ -393,7 +394,7 @@ fn provider_validation_preview_in(
             bail!("Each provider, model and effort can be inspected only once per request")
         }
     }
-    let installations = inspections
+    let (installations, trip_roles): (Vec<_>, Vec<_>) = inspections
         .iter()
         .map(|inspection| {
             let installation = inspection.installation.as_ref().ok();
@@ -426,6 +427,7 @@ fn provider_validation_preview_in(
             let trip=profile(if workers_only { "trip:explorer" } else { "trip:manager" });
             let writer=profile("writer");
             let diagnostics=profile("diagnostics");
+            let roles = provider_validation_roles::inspect(bundles, inspection, &diagnostics);
             let trip_requires_worktree = installation
                 .filter(|cli| trip_supported_versions.contains(&cli.executable_version))
                 .map(|cli| {
@@ -437,25 +439,25 @@ fn provider_validation_preview_in(
             if let Some(cli) = installation.filter(|cli| cli.executable.sha256.is_some()
                 && inspection.package_issue.is_none()) {
                 let mapped = |scope: &str, profile: &str| {
-                    crate::providers::check_artifact(bundles,cli,scope).is_ok()
-                        && crate::providers::require_first_use_mapping(bundles,cli.provider,
-                            &cli.executable_version,profile,&cli.executable,scope).is_ok()
+                    crate::providers::require_first_use_mapping(
+                        bundles, cli.provider, &cli.executable_version, profile, &cli.executable, scope,
+                    ).is_ok()
                 };
-                for role in crate::provider_compatibility::TRIP_ROLES {
-                    let scope = format!("trip:{role}");
-                    if bundles.resolve(cli.provider,&cli.executable_version,role)
-                        .is_ok_and(|binding| mapped(&scope,binding.profile_version())) {
+                for role in &roles {
+                    let scope = format!("trip:{}", role.role);
+                    if role.compatible_profile().is_some_and(|profile| mapped(&scope, profile)) {
                         first_use_mapping_scopes.push(scope);
                     }
                 }
                 if bundles.resolve_policy(cli.provider,&cli.executable_version,
                     crate::provider_compatibility::PolicyMode::SingleAgentWriter)
                     .is_ok_and(|binding| binding.native_calls_disabled_reason().is_none()
-                        && mapped("writer",binding.profile_version())) {
+                        && crate::providers::check_artifact(bundles, cli, "writer").is_ok()
+                        && mapped("writer", binding.profile_version())) {
                     first_use_mapping_scopes.push("writer".to_owned());
                 }
             }
-            ProviderInstallationDto {
+            let summary = ProviderInstallationDto {
                 first_use_mapping_scopes,
                 locally_checked_scopes,
                 provider: inspection.provider,
@@ -523,31 +525,12 @@ fn provider_validation_preview_in(
                     )
                 }),
                 trip_unavailable_reason: installation.and_then(|cli| {
-                    if !cfg!(target_os = "macos")
-                        && cli.provider == Provider::Codex
-                        && codex::is_structured_version(&trip)
-                    {
-                        return Some(format!(
-                            "Codex CLI {} TRIP roles require macOS.",
-                            cli.executable_version.trim_start_matches("codex-cli ")
-                        ));
+                    if let Some(issue) = provider_validation_roles::platform_issue(cli, &trip) {
+                        return Some(issue);
                     }
-                    if !cfg!(target_os = "macos")
-                        && cli.provider == Provider::Claude
-                        && crate::providers::claude::uses_isolated_trip_policy(&trip)
-                    {
-                        return Some("These Claude Code TRIP roles require macOS.".into());
-                    }
-                    if !cfg!(target_os = "macos") && cli.provider == Provider::Agy {
-                        return Some("AGY TRIP roles require macOS.".into());
-                    }
-                    crate::provider_compatibility::TRIP_ROLES.into_iter().find_map(|role| {
-                        if workers_only && role == RoleKind::Manager { return None; }
-                        if let Err(error)=bundles.resolve(inspection.provider,&cli.executable_version,role) {
-                            return inspection.local_issue.clone().or_else(|| Some(error.explanation().message.clone()));
-                        }
-                        crate::providers::check_artifact(bundles,cli,&format!("trip:{role}")).err().map(|e|e.to_string())
-                    })
+                    roles.iter()
+                        .filter(|role| !workers_only || role.role != RoleKind::Manager)
+                        .find_map(|role| role.compatibility_issue().cloned())
                         .or_else(|| inspection.package_issue.clone())
                 }),
                 writer_unavailable_reason: match &inspection.installation {
@@ -573,9 +556,10 @@ fn provider_validation_preview_in(
                         "AgentPane cannot check sign-in for {}. Run claude auth status in Terminal to check your account. Review the supported versions before verifying a project.",
                         cli.executable_version
                     ))),
-            }
+            };
+            (summary, roles)
         })
-        .collect::<Vec<_>>();
+        .unzip();
     let mut checks = Vec::new();
     for (ordinal, selection) in selections.iter().enumerate() {
         let index = inspections
@@ -626,6 +610,9 @@ fn provider_validation_preview_in(
             proof_observed_at: None,
             proof_expires_at: None,
             trip_profile_issue,
+            trip_roles: trip_roles[index]
+                .each_ref()
+                .map(|role| role.selection(selection, installed.executable_version.as_deref())),
             writer_profile_issue,
             model_listed: inspections[index].catalog.as_ref().map(|catalog| {
                 catalog.iter().any(|(model, efforts)| {

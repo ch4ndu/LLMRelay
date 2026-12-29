@@ -1702,7 +1702,7 @@ private struct TaskControls: View {
                 binding["resume_count"] == session["resume_count"] && binding["config_revision"] == session["config_revision"] &&
                 binding["role"] == session["role"] && session["has_newer_generation"].no {
                 Button("Start a fresh session") {
-                    preflightTripProbe(session["launch"], model: context.model) {
+                    preflightTripProbe(TripSessionProbe(retrying: session, task: task), model: context.model) {
                         context.control("continue", "Start a fresh session", "Use one of the remaining paid calls or reviews. The earlier session stays in history.\n" + detail,
                                         payload: ["resume_rejection": binding])
                     }

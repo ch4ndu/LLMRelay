@@ -23,21 +23,15 @@ func nextRuntimePreparation(_ scope: PreparationScope, model: DesktopModel) asyn
             return chosen.config
         }
         guard profiles.count == pending.count else { throw DesktopError.stale }
-        let preview = try await RuntimeInspection.inspect(profiles, model: model)
-        let local = RuntimeInspection(preview: preview, fullAccess: scope.fullAccess)
+        let local = try await RuntimeInspection.inspect(profiles, model: model)
         for (row, profile) in zip(pending, profiles) {
             let role = TaskRuntimeRole(row: row)
-            if let reason = local.issue(profile, expectedVersion: role.version.text) {
+            if let reason = local.issue(profile, role: role.role, expectedVersion: role.version.text, fullAccess: scope.fullAccess) {
                 return .blocked(role.name + " · " + reason)
             }
             if local.installation(profile).mapsFirstUse("trip:" + role.role) {
                 localRoles.insert(role.role)
             }
-        }
-        if let agy = profiles.first(where: { $0["provider"] == "agy" }) {
-            let status = try await model.read("/api/providers/agy/installation")
-            try Task.checkCancellation()
-            if let issue = agyProbeIssue(local.installation(agy), status: status) { return .blocked(issue) }
         }
     }
     let evidence = try await runtimeEvidence(for: rows.items, snapshot: scope.state) {
@@ -49,21 +43,14 @@ func nextRuntimePreparation(_ scope: PreparationScope, model: DesktopModel) asyn
     let admission = setup.row("runtime_admissions", command.body["admission_id"].text)
     let issue: String?
     if command.body["action"] == "authorize_runtime_admission" {
-        issue = try await RuntimeInspection.authorizationIssue(admission, model: model, fullAccess: scope.fullAccess)
+        issue = try await RuntimeInspection.authorizationIssue(admission, model: model, main: scope.main, fullAccess: scope.fullAccess)
     } else if command.body["kind"] == "runtime_probe_launch" {
         guard let probe = admission["probes"].items.first(where: { $0["role"] == command.body["role"] })
         else { throw DesktopError.stale }
-        let profile = probe["profile"]
-        let preview = try await RuntimeInspection.inspect([profile], model: model)
-        let local = RuntimeInspection(preview: preview, fullAccess: scope.fullAccess)
-        if let reason = local.issue(profile, expectedVersion: probe["executable_version"].text) {
-            issue = reason
-        } else if profile["provider"] == "agy" {
-            let status = try await model.read("/api/providers/agy/installation")
-            issue = agyProbeIssue(local.installation(profile), status: status)
-        } else {
-            issue = nil
-        }
+        let profile = probe["profile"], role = probe["role"].text
+        let local = try await RuntimeInspection.inspect([profile], model: model)
+        issue = local.issue(profile, role: role, expectedVersion: probe["executable_version"].text,
+                            main: scope.main, fullAccess: scope.fullAccess).map { role.roleTitle + " · " + $0 }
     } else {
         issue = nil
     }

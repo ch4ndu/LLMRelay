@@ -336,6 +336,18 @@ pub struct ProviderInstallationDto {
     pub guidance: Option<String>,
 }
 
+/// Local compatibility for one role. Project qualification and first-use checks still apply.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ProviderTripRolePreviewDto {
+    pub role: RoleKind,
+    pub executable_version: Option<String>,
+    pub profile_version: Option<String>,
+    pub issue: Option<String>,
+    pub requires_worktree: bool,
+    pub task_access: bool,
+    pub manager_terminal_supported: bool,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ProviderCheckPreviewDto {
     pub ordinal: u32,
@@ -351,6 +363,7 @@ pub struct ProviderCheckPreviewDto {
     /// Model and effort restrictions for this selection, separate from installation and sign-in.
     pub writer_profile_issue: Option<String>,
     pub trip_profile_issue: Option<String>,
+    pub trip_roles: [ProviderTripRolePreviewDto; 6],
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

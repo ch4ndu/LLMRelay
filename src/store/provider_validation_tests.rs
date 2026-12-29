@@ -1,5 +1,5 @@
 use super::*;
-use crate::domain::ExecutableFingerprint;
+use crate::domain::{ExecutableFingerprint, ProviderTripRolePreviewDto};
 use crate::provider_compatibility::{BundleSet, PolicyMode};
 use crate::providers::{ProviderAccountObservation, ProviderInstallation};
 
@@ -260,6 +260,14 @@ fn check_state(store: &Store, invocation: &str) -> String {
     )
 }
 
+fn trip_role(check: &ProviderCheckPreviewDto, role: RoleKind) -> &ProviderTripRolePreviewDto {
+    check
+        .trip_roles
+        .iter()
+        .find(|row| row.role == role)
+        .unwrap()
+}
+
 #[test]
 fn claude_account_inspection_distinguishes_writer_trip_and_unknown_versions() {
     let bundles = BundleSet::embedded();
@@ -397,6 +405,16 @@ fn preview_lists_only_reviewed_versions_even_when_the_cli_is_missing() {
     );
     assert_eq!(installation.trip_requires_worktree, None);
     assert!(release.checks[0].trip_profile_issue.is_none());
+    assert!(release.checks[0].trip_roles.iter().all(|row| {
+        row.executable_version.is_none()
+            && row.profile_version.is_none()
+            && row
+                .issue
+                .as_ref()
+                .is_some_and(|issue| !issue.trim().is_empty())
+            && !row.task_access
+            && !row.manager_terminal_supported
+    }));
     assert_eq!(release.model_calls_required, 0);
     let synthetic = preview(&policy_bundles(true));
     assert!(synthetic.installations[0]
@@ -435,12 +453,53 @@ fn agy_trip_preview_allows_other_profiles_and_checks_effort_separately() {
     assert!(preview.checks[0].trip_profile_issue.is_none());
     if cfg!(target_os = "macos") {
         assert!(installation.trip_unavailable_reason.is_none());
+        let manager = trip_role(&preview.checks[0], RoleKind::Manager);
+        assert!(manager.issue.is_none() && manager.manager_terminal_supported);
+        assert!(manager.requires_worktree && !manager.task_access);
+        assert!(preview.checks[1].trip_roles.iter().all(|row| {
+            row.issue == preview.checks[1].trip_profile_issue && !row.manager_terminal_supported
+        }));
         assert!(preview.checks[1]
             .trip_profile_issue
             .as_deref()
             .unwrap()
             .contains("Unknown AGY effort"));
     }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn agy_worker_preview_does_not_require_a_manager_or_writer_mapping() {
+    let provider = Provider::Agy;
+    let profile = crate::providers::agy::EMBEDDED_SERVER_VERSION;
+    let bundles = BundleSet::embedded().with_catalog(crate::catalog::Catalog::for_tests(
+        provider,
+        "1.6.2",
+        profile,
+        "trip:explorer",
+    ));
+    let mut local = inspection(&bundles, Provider::Claude, None);
+    local.provider = provider;
+    local.account = Err("Check AGY sign-in separately".into());
+    let cli = local.installation.as_mut().unwrap();
+    cli.provider = provider;
+    cli.executable_version = "1.6.2".into();
+    cli.executable.sha256 = Some("0".repeat(64));
+    let choices = [select(provider, "other")];
+    let preview =
+        provider_validation_preview_in(&bundles, &choices, std::slice::from_ref(&local)).unwrap();
+    let check = &preview.checks[0];
+    assert!(trip_role(check, RoleKind::Manager).issue.is_some());
+    let explorer = trip_role(check, RoleKind::Explorer);
+    assert_eq!(explorer.profile_version.as_deref(), Some(profile));
+    assert!(explorer.issue.is_none() && !explorer.manager_terminal_supported);
+
+    local.installation.as_mut().unwrap().executable_version = "1.5.20".into();
+    let blocked = provider_validation_preview_in(&bundles, &choices, &[local]).unwrap();
+    assert!(blocked.checks[0]
+        .trip_roles
+        .iter()
+        .all(|row| row.issue.is_some()));
 }
 
 #[test]
@@ -586,6 +645,102 @@ fn structured_writer_preview_separates_version_account_and_profile() {
     );
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn codex_trip_preview_checks_package_helpers_without_a_writer_mapping() -> Result<()> {
+    use crate::provider_compatibility::TRIP_ROLES;
+    use crate::providers::codex;
+    use std::os::unix::fs::PermissionsExt;
+
+    let provider = Provider::Codex;
+    let version = codex::structured_writer::ULTRA_VERSION;
+    let profile = codex::CATALOG_BRIDGE_VERSION;
+    let workers = TRIP_ROLES
+        .into_iter()
+        .filter(|role| *role != RoleKind::Manager)
+        .map(|role| format!("trip:{role}"))
+        .chain(["diagnostics".to_owned()]);
+    let bundles = BundleSet::embedded().with_catalog(crate::catalog::Catalog::for_test_scopes(
+        provider, version, profile, workers,
+    ));
+    let root = Path::new(".local").join(format!("trip-package-{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(&root)?;
+    let mut local = inspection(&bundles, provider, Some("chatgpt:fixture"));
+    let cli = local.installation.as_mut().unwrap();
+    cli.executable_version = version.into();
+    cli.executable.canonical_path = root.canonicalize()?.join("codex");
+    cli.executable.sha256 = Some("0".repeat(64));
+    fs::write(&cli.executable.canonical_path, b"fixture")?;
+    fs::set_permissions(
+        &cli.executable.canonical_path,
+        fs::Permissions::from_mode(0o700),
+    )?;
+    let valid = ProviderValidationSelection {
+        provider,
+        model: codex::structured_writer::MODEL.into(),
+        effort: "ultra".into(),
+    };
+    let choices = [
+        valid.clone(),
+        ProviderValidationSelection {
+            model: "other".into(),
+            ..valid
+        },
+    ];
+    let preview = |local: &ProviderLocalInspection| {
+        provider_validation_preview_in(&bundles, &choices, std::slice::from_ref(local))
+    };
+    let missing = preview(&local)?;
+    let [first, second] = codex::PACKAGE_HELPERS;
+    for name in [first, second] {
+        fs::write(root.join(name), b"fixture")?;
+    }
+    fs::set_permissions(root.join(first), fs::Permissions::from_mode(0o700))?;
+    let blocked = preview(&local)?;
+    fs::set_permissions(root.join(second), fs::Permissions::from_mode(0o700))?;
+    let complete = preview(&local)?;
+    let mut older = local.clone();
+    older.installation.as_mut().unwrap().executable_version = codex::ORIGINAL_BRIDGE_VERSION.into();
+    let mut high = choices[0].clone();
+    high.effort = "high".into();
+    let read_only = provider_validation_preview_in(&bundles, &[high], &[older])?;
+    local.account = Err("Sign-in required".into());
+    let signed_out = preview(&local)?;
+    fs::remove_dir_all(root)?;
+
+    for (refused, helper) in [(&missing, first), (&blocked, second)] {
+        assert_eq!(refused.installations, complete.installations);
+        assert_ne!(refused.preview_hash, complete.preview_hash);
+        let explorer = trip_role(&refused.checks[0], RoleKind::Explorer);
+        assert!(explorer.issue.as_ref().unwrap().contains(helper));
+        assert!(!explorer.task_access);
+    }
+    assert!(complete.installations[0]
+        .writer_unavailable_reason
+        .is_some());
+    let check = &complete.checks[0];
+    assert!(trip_role(check, RoleKind::Manager).issue.is_some());
+    let explorer = trip_role(check, RoleKind::Explorer);
+    assert!(explorer.issue.is_none() && explorer.task_access && explorer.requires_worktree);
+    assert!(!explorer.manager_terminal_supported);
+    let wrong_model = trip_role(&complete.checks[1], RoleKind::Explorer);
+    assert!(wrong_model.issue.as_ref().unwrap().contains("Astra"));
+    assert!(!wrong_model.task_access);
+    let manager = trip_role(&read_only.checks[0], RoleKind::Manager);
+    assert!(manager
+        .issue
+        .as_ref()
+        .unwrap()
+        .contains("interactive Manager"));
+    assert!(!manager.manager_terminal_supported);
+    assert!(trip_role(&read_only.checks[0], RoleKind::Explorer)
+        .issue
+        .is_none());
+    let refused = trip_role(&signed_out.checks[0], RoleKind::Explorer);
+    assert!(refused.issue.as_ref().unwrap().contains("sign-in"));
+    Ok(())
+}
+
 #[test]
 fn writer_profile_preview_checks_each_selection_with_the_installed_cli() {
     let bundles = BundleSet::embedded();
@@ -667,11 +822,13 @@ fn writer_profile_preview_checks_each_selection_with_the_installed_cli() {
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     {
         use crate::providers::claude::{OPUS_56_VERSIONS, WRITER_VERSION_351};
+        let mut local = local.clone();
+        local.account.as_mut().unwrap().authentication = "cli_available".into();
         for version in OPUS_56_VERSIONS {
             let scopes = crate::provider_compatibility::TRIP_ROLES
                 .iter()
                 .map(|role| format!("trip:{role}"))
-                .chain(["writer".to_owned()]);
+                .chain(["writer".to_owned(), "diagnostics".to_owned()]);
             let mapped = bundles
                 .clone()
                 .with_catalog(crate::catalog::Catalog::for_test_scopes(
@@ -704,11 +861,26 @@ fn writer_profile_preview_checks_each_selection_with_the_installed_cli() {
             ]) {
                 assert_eq!(check.trip_profile_issue.as_deref(), expected, "{version}");
                 assert_eq!(check.writer_profile_issue.as_deref(), expected, "{version}");
+                let manager = trip_role(check, RoleKind::Manager);
+                assert_eq!(manager.issue.as_deref(), expected, "{version}");
+                assert_eq!(manager.task_access, expected.is_none());
+                assert_eq!(
+                    manager.requires_worktree,
+                    version != crate::providers::claude::WRITER_VERSION_356
+                );
             }
         }
     }
-    local.installation.as_mut().unwrap().executable_version = "2.1.328 (Claude Code)".into();
+    let legacy_version = crate::providers::claude::WRITER_VERSION_328;
+    local.installation.as_mut().unwrap().executable_version = legacy_version.into();
     let preview = provider_validation_preview_in(&bundles, &selections, &[local]).unwrap();
+    assert_eq!(
+        preview.installations[0].authentication.as_deref(),
+        Some("not_inspected")
+    );
+    let legacy = trip_role(&preview.checks[0], RoleKind::Manager);
+    assert_eq!(legacy.profile_version.as_deref(), Some(legacy_version));
+    assert!(legacy.issue.is_none());
     assert_eq!(preview.installations[0].trip_requires_worktree, Some(false));
     assert!(preview
         .checks
@@ -719,6 +891,133 @@ fn writer_profile_preview_checks_each_selection_with_the_installed_cli() {
         .checks
         .iter()
         .all(|check| check.writer_profile_issue.is_none()));
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[test]
+fn trip_preview_keeps_manager_evidence_when_workers_are_unmapped() {
+    use crate::catalog::Catalog;
+    use crate::provider_compatibility::{AuthorityBinding, TRIP_ROLES};
+    use crate::providers::claude;
+
+    let bundles = BundleSet::embedded();
+    let provider = Provider::Claude;
+    let version = claude::WRITER_VERSION_358;
+    let profile = claude::WRITER_VERSION_351;
+    let choices = [ProviderValidationSelection {
+        provider,
+        model: claude::OPUS_56.into(),
+        effort: "high".into(),
+    }];
+    let mut local = inspection(&bundles, provider, None);
+    let cli = local.installation.as_mut().unwrap();
+    cli.executable_version = version.into();
+    cli.executable.sha256 = Some("0".repeat(64));
+    local.account.as_mut().unwrap().authentication = "cli_available".into();
+    local.catalog = None;
+    let inspections = [local];
+    let preview = |bundles: &BundleSet| {
+        let result = provider_validation_preview_in(bundles, &choices, &inspections).unwrap();
+        assert_eq!(result.model_calls_required, 0);
+        result
+    };
+    let mapped = |roles: &[RoleKind]| {
+        let scopes = roles
+            .iter()
+            .map(|role| format!("trip:{role}"))
+            .chain(["diagnostics".to_owned()]);
+        let catalog = Catalog::for_test_scopes(provider, version, profile, scopes);
+        bundles.clone().with_catalog(catalog)
+    };
+    let original = preview(&bundles);
+    assert!(bundles
+        .resolve(provider, version, RoleKind::Manager)
+        .is_err());
+    assert!(original.installations[0]
+        .first_use_mapping_scopes
+        .is_empty());
+
+    let partial = mapped(&[RoleKind::Manager]);
+    let result = preview(&partial);
+    let manager = partial
+        .resolve(provider, version, RoleKind::Manager)
+        .unwrap();
+    assert_eq!(manager.profile_version(), profile);
+    let check = &result.checks[0];
+    crate::providers::require_installed_trip_selection(
+        check.provider,
+        version,
+        manager.profile_version(),
+        &check.model,
+        &check.effort,
+    )
+    .unwrap();
+    let authority = AuthorityBinding::from(&manager);
+    claude::literal_guidance_submission(Some(&authority), "Continue").unwrap();
+    let missing = partial
+        .resolve(provider, version, RoleKind::Explorer)
+        .unwrap_err();
+    let cli = &result.installations[0];
+    assert!(cli.ready);
+    assert_eq!(cli.first_use_mapping_scopes, ["trip:manager"]);
+    assert!(!cli.trip_supported_versions.contains(&version.to_owned()));
+    assert_eq!(cli.trip_unavailable_reason, Some(missing.to_string()));
+    assert_eq!(
+        serde_json::to_value(trip_role(check, RoleKind::Manager)).unwrap(),
+        serde_json::json!({
+            "role": "manager",
+            "executable_version": version,
+            "profile_version": profile,
+            "issue": null,
+            "requires_worktree": true,
+            "task_access": true,
+            "manager_terminal_supported": true
+        })
+    );
+    for role in TRIP_ROLES {
+        let row = trip_role(check, role);
+        if role != RoleKind::Manager {
+            assert!(row.issue.is_some() && row.profile_version.is_none());
+            assert!(!row.task_access && !row.manager_terminal_supported);
+        }
+    }
+    let mut invalid = choices.clone();
+    invalid[0].effort = "low".into();
+    let refused = provider_validation_preview_in(&partial, &invalid, &inspections).unwrap();
+    let manager = trip_role(&refused.checks[0], RoleKind::Manager);
+    assert!(manager.issue.as_ref().unwrap().contains("Medium or High"));
+    assert!(!manager.manager_terminal_supported && !manager.task_access);
+
+    let mut unchecked = inspections.clone();
+    unchecked[0].account.as_mut().unwrap().authentication = "not_inspected".into();
+    let refused = provider_validation_preview_in(&partial, &choices, &unchecked).unwrap();
+    let manager = trip_role(&refused.checks[0], RoleKind::Manager);
+    assert!(manager.issue.as_ref().unwrap().contains("sign-in"));
+    assert!(!manager.manager_terminal_supported && !manager.task_access);
+    let no_diagnostics = bundles.clone().with_catalog(Catalog::for_tests(
+        provider,
+        version,
+        profile,
+        "trip:manager",
+    ));
+    let unmapped = provider_validation_preview_in(&no_diagnostics, &choices, &unchecked).unwrap();
+    assert!(!unmapped.installations[0].ready);
+    assert_eq!(unmapped.installations[0].requires_cli_sign_in, Some(false));
+    assert_eq!(trip_role(&unmapped.checks[0], RoleKind::Manager), manager);
+
+    let complete = preview(&mapped(&TRIP_ROLES));
+    let cli = &complete.installations[0];
+    assert!(cli.trip_supported_versions.contains(&version.to_owned()));
+    assert!(cli.trip_unavailable_reason.is_none());
+    assert!(cli.manager_terminal_supported);
+    assert!(complete.checks[0].trip_profile_issue.is_none());
+    assert_eq!(
+        trip_role(&complete.checks[0], RoleKind::Manager),
+        trip_role(check, RoleKind::Manager)
+    );
+    assert!(complete.checks[0].trip_roles.iter().all(|row| {
+        row.issue.is_none() && row.manager_terminal_supported == (row.role == RoleKind::Manager)
+    }));
 }
 
 #[test]

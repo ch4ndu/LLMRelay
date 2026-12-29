@@ -97,6 +97,14 @@ choose **Check locally** or **Check again**. Expand **Details** to see
 the version. Check sign-in, Single agent writing and TRIP separately. **Project settings → History** shows past project
 checks. Use **Setup** there to review new checks and their cost.
 
+**AI tools** summarizes support for the whole CLI. During TRIP setup,
+AgentPane checks each selected role against the installed version, model,
+effort, folder and requested access. A CLI can run the Manager even if it
+cannot run every worker. Choose another tool for an unavailable role.
+A local check does not grant project access or replace role verification.
+To type in **Watch**, the Manager also needs a supported interactive
+terminal. A read-only session still shows its output.
+
 Expand **Compatibility updates** in **AI tools** to change these options.
 **Test new tool versions on this Mac** is on by default. For an eligible
 newer release, the service checks the publisher’s Mac signature and tests

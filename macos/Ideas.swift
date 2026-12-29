@@ -1236,23 +1236,21 @@ struct IdeaEditor: View {
         guard rows.count == 1, first.ideaChoiceIssue(in: model.state) == nil, !locked else { return }
         let chosen = profiles
         do {
-            let preview = try await RuntimeInspection.inspect(chosen.map { $0.1 }, model: model)
+            let local = try await RuntimeInspection.inspect(chosen.map { $0.1 }, model: model, single: single)
             guard !Task.isCancelled, key == inspectionKey else { return }
-            let check = RuntimeInspection(preview: preview, fullAccess: false)
             var problem: String?
             var access = taskAccessIssue(main: main, providers: chosen.map { $0.1["provider"].text })
             for (role, profile) in chosen {
-                let tool = check.installation(profile)
-                let exact = preview["checks"].items.first { $0.matches(profile, "provider", "model", "effort") } ?? .null
-                if role == "manager" { problem = managerTerminalIssue(tool) }
+                problem = try single
+                    ? local.writerIssue(profile, main: main)
+                    : local.issue(profile, role: role, main: main).map { role.roleTitle + " · " + $0 }
                 if problem != nil { break }
-                if main { problem = try mainCheckoutIssue(tool, check: exact, single: single) }
-                else if single { problem = try writerProbeIssue(tool, check: exact) }
-                else { problem = check.issue(profile) }
-                if problem != nil { break }
-                access = access ?? taskAccessProfileIssue(tool, single: single)
+                if access == nil {
+                    access = single ? local.writerAccessIssue
+                        : local.issue(profile, role: role, fullAccess: true).map { role.roleTitle + " · " + $0 }
+                }
             }
-            issue = problem ?? workflow.changedTool(in: model.state, project: owner, profiles: chosen, inspection: preview)
+            issue = problem ?? workflow.changedTool(in: model.state, project: owner, profiles: chosen, inspection: local.preview)
             accessIssue = access
         } catch {
             guard !Task.isCancelled, key == inspectionKey else { return }
