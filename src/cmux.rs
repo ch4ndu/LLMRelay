@@ -2905,6 +2905,55 @@ mod g14_tests {
             "a settled failure never leaves a request still opening"
         );
         clear_test_cmux_rpc_results();
+
+        let store = &app.store;
+        let request = crate::store::HistoryPaneRequest {
+            operation_id: &uuid::Uuid::new_v4().to_string(),
+            session_id: &binding.session_id,
+            transcript_epoch: &binding.transcript_epoch,
+            acknowledged_unknown_view_id: None,
+        };
+        let HistoryPaneReservation::Reserved(pending) =
+            store.reserve_history_pane_view(&request, &boot).unwrap()
+        else {
+            panic!("a fresh operation must reserve a history pane")
+        };
+        assert_eq!(store.retire_prior_boot_history_views(&boot).unwrap(), 0);
+        assert_eq!(
+            store.history_pane_view(&pending.id).unwrap().state,
+            HistoryPaneViewState::Reserved
+        );
+        let competing = crate::store::HistoryPaneRequest {
+            operation_id: &uuid::Uuid::new_v4().to_string(),
+            ..request
+        };
+        assert!(matches!(
+            store.reserve_history_pane_view(&competing, &boot),
+            Err(error) if error.is::<crate::store::HistoryPaneRefused>()
+        ));
+
+        let next_boot = uuid::Uuid::new_v4().to_string();
+        let retired_count = store.retire_prior_boot_history_views(&next_boot).unwrap();
+        assert_eq!(retired_count, 1);
+        let late = HistoryPaneFinish::Opened {
+            workspace_id: &uuid::Uuid::new_v4().to_string(),
+            surface_id: &uuid::Uuid::new_v4().to_string(),
+        };
+        let error = store
+            .finish_history_pane_view(&pending.id, late)
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "history pane outcome was already recorded"
+        );
+        let views = store
+            .history_pane_views(&binding.session_id, &binding.transcript_epoch)
+            .unwrap();
+        assert_eq!(views.len(), 3);
+        let retired = views.iter().find(|view| view.id == pending.id).unwrap();
+        assert_eq!(retired.state, HistoryPaneViewState::Unknown);
+        assert!(!retired.retry_allowed);
+
         drop(sink);
         drop(app);
         std::fs::remove_dir_all(root).unwrap();
