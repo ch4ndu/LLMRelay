@@ -22,8 +22,10 @@ def digest(path):
 
 def inputs():
     files = [root / 'LICENSE']
-    for folder in ('src', 'tests', 'migrations', 'resources', 'macos', 'scripts', 'docs', '.cargo'):
+    for folder in ('src', 'tests', 'migrations', 'resources', 'macos', 'scripts', 'docs', 'contracts', '.cargo'):
         directory = root / folder
+        if folder == 'contracts' and directory.is_symlink():
+            raise SystemExit('Contract input directory must not be a symlink: contracts')
         for path in directory.rglob('*'):
             if folder == 'scripts' and (
                 path.name.endswith('.pyc') or '__pycache__' in path.relative_to(directory).parent.parts
