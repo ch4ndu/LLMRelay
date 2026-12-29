@@ -12,9 +12,20 @@ paperwork. Apply the [coding standards](CODING_STANDARDS.md) and
   operation owner responsibility for admission, domain decisions, persistence
   and effects. Share policy across clients with the same contract. Recheck
   mutable authority at the handoff that depends on it.
-- Name the use case in a function or method in the owning feature. Extract
-  pure decisions where practical. Keep cohesive helpers in a private module
-  beside their callers. Widen visibility deliberately and avoid mechanical splits.
+- Group code by feature and the state transition it owns. Name the use case in
+  a function or method there. Extract pure decisions where practical. Keep
+  cohesive helpers in a private child module beside their callers. Inherent
+  methods in that module can keep existing method paths without a wrapper.
+  Widen visibility deliberately and avoid mechanical splits.
+- A private module can still reach parent state, so privacy alone does not
+  establish ownership. Review dependency direction, shared data and intentional
+  coupling. Avoid cycles and layers that own no decision. Treat about 1,000 lines
+  of handwritten implementation, counted apart from tests, as a signal to review
+  cohesion.
+- Prefer one cohesive extraction at a time, separate from behavior changes.
+  Preserve guard order, commit points and uncertain outcomes. Reuse existing
+  reservations and receipts when they suffice. Keep one package unless a second
+  consumer, an enforceable boundary or a measured build benefit justifies a crate.
 - Assemble long-lived services when constructing `Application`. Pass helpers
   borrowed values or a specific capability. Move or clone only when the receiver
   needs independent ownership. Cloning an `Arc` shares the underlying state.
@@ -64,6 +75,12 @@ paperwork. Apply the [coding standards](CODING_STANDARDS.md) and
   connection settings. Choose transaction mode for contention and intent.
   A consistent read can be deferred. A read that determines a write may need
   immediate writer admission. Check expected row counts on conditional updates.
+  Preserve each operation's response when zero rows change. If refusal, replay
+  and a lost race are all possible, check which occurred in the same transaction.
+- Let the operation owner commit. Extracted helpers may borrow its connection
+  or transaction but must not hide a commit. Keep invariants that span features
+  or tables with the whole operation, including rollback, late generations,
+  version checks, restore and recovery. Tables need not map one-to-one to owners.
 - For database-only changes, commit related state, audit and receipt together
   where required. Handle commit errors explicitly. After interruption or
   uncertain commit, check durable state and receipts to establish what persisted.
@@ -100,6 +117,8 @@ Start with the smallest focused regression and reuse existing fixtures.
 Use real temporary SQLite files for locking, persistence or reopening.
 Control timing with channels, barriers or hooks. For real processes, bound
 the wait for an observable condition. Keep live providers out of app tests.
+When moving tests, keep their names and module paths or update the selectors.
+Compare the active and ignored tests actually selected before and after.
 
 | Changed path | Evidence to check |
 | --- | --- |
