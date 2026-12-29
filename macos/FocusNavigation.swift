@@ -19,7 +19,7 @@ struct QueueFindRequest {
     weak var workspace: WorkspaceModel?
 
     static func editingOrPending(_ model: DesktopModel) -> Bool {
-        model.pending != nil || model.hasOpenWork || model.composingTask || model.addProjectRequest != nil || model.folderReview != nil
+        model.pending != nil || model.hasOpenWork || model.composingTask || model.addProjectRequest != nil
     }
 
     static func allowed(_ model: DesktopModel, workspace: WorkspaceModel, window: NSWindow) -> Bool {
